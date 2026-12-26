@@ -44,7 +44,7 @@ def test_packaged_mobile_lists_the_selected_remote(override, tmp_path, monkeypat
     else:
         monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
         monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote.as_uri()}.insteadOf")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/xcagi/XCagi.git")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/42433422/XCagi.git")
     monkeypatch.setattr(routes_ai_groups, "_mobile_git_repo_root", lambda: None)
     app = FastAPI()
     app.include_router(mobile.extension_router, prefix="/api/mobile/v1")

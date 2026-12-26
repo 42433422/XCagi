@@ -68,7 +68,7 @@ def _checkout_repository(source: str) -> str:
         raise ValueError("release candidate must use the verified main checkout")
     origin = subprocess.check_output([*git, "remote", "get-url", "origin"], text=True).strip()
     match = re.fullmatch(
-        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)(xcagi/XCagi)(?:\.git)?/?",
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)(42433422/XCagi)(?:\.git)?/?",
         origin,
         re.IGNORECASE,
     )

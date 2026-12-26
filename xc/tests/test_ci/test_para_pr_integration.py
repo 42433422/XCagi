@@ -61,9 +61,9 @@ def test_api_guard_accepts_exact_repository_root_and_rejects_prefix_attack(monke
 @pytest.mark.parametrize(
     ("endpoint", "method", "body", "retry"),
     [
-        ("repos/xcagi/XCagi", "GET", None, True),
+        ("repos/42433422/XCagi", "GET", None, True),
         ("graphql", "POST", {"query": "query($n:Int!){ viewer { login } }"}, True),
-        ("repos/xcagi/XCagi/git/refs", "POST", {}, False),
+        ("repos/42433422/XCagi/git/refs", "POST", {}, False),
         ("graphql", "POST", {"query": "mutation { unknown }"}, False),
     ],
 )

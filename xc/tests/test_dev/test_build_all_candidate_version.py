@@ -115,7 +115,7 @@ def test_windows_signing_is_opt_in_and_receipt_precedes_upload():
     assert mode["default"] == "unsigned" and mode["options"] == ["unsigned", "signed"]
     steps = workflow["jobs"]["desktop-windows"]["steps"]
     resolve = next(step for step in steps if step.get("id") == "windows_signing")
-    assert "'refs/heads/main'" in resolve["run"] and "'xcagi/XCagi'" in resolve["run"]
+    assert "'refs/heads/main'" in resolve["run"] and "'42433422/XCagi'" in resolve["run"]
     setup = next(step for step in steps if "SSLcom/esigner-codesign@" in step.get("uses", ""))
     build = next(step for step in steps if step.get("name") == "Build Windows installer")
     assert setup["if"] == "steps.windows_signing.outputs.required == '1'"

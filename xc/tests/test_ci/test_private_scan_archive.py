@@ -27,7 +27,7 @@ def archive():
 @pytest.fixture
 def env():
     return {
-        "GITHUB_REPOSITORY": "xcagi/XCagi",
+        "GITHUB_REPOSITORY": "42433422/XCagi",
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_SHA": "a" * 40,

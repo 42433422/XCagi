@@ -60,7 +60,7 @@ def test_harmony_candidate_is_registered_without_claiming_artifact_acceptance():
     candidate = candidates[0]
     if candidate["publication_scope"] == "para-nightly":
         assert "HarmonyOS" in candidate["platforms"]
-        assert candidate["provenance"]["repository"] == "xcagi/XCagi"
+        assert candidate["provenance"]["repository"] in {"xcagi/XCagi", "42433422/XCagi"}
     else:
         assert candidate["publication_scope"] == "harmonyos-arm64-unsigned-candidate"
         assert candidate["provenance"]["artifact_reconciliation"] == "pending"
