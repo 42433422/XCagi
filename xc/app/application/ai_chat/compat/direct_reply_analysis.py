@@ -103,7 +103,9 @@ class _Inventory(str):
             if any(re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", text)
                    for alias in aliases if len(alias) >= 2):
                 selected[tool] = actions
-        return selected
+        exact = {key: value for key, value in selected.items()
+                 if re.search(r"(?<![a-z0-9-])" + re.escape(key[5:]) + r"(?![a-z0-9-])", text)}
+        return exact or selected
 
 
 def _requires_read_answer(message: str) -> bool:
