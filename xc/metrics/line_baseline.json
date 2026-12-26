@@ -1,5 +1,5 @@
 {
-  "lines": 3117250,
+  "lines": 3117279,
   "updated": "2026-12-27",
-  "note": "Validate registered module choice and reject ungrounded read replies after WMS mobile regression"
+  "note": "Use scoped action ordinals and render verified empty result pages with regression tests"
 }
