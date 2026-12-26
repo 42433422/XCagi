@@ -32,7 +32,6 @@ import 'package:xcagi_flutter_poc/src/features/discover/discover_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/finance/longtail_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/groups/ai_group_screens.dart';
 import 'package:xcagi_flutter_poc/src/features/im/im_messenger_screen.dart';
-import 'package:xcagi_flutter_poc/src/features/legal/legal_consent_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/market/market_list_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/messages/message_list_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/notifications/notification_list_screen.dart';
@@ -2108,7 +2107,7 @@ void main() {
     expect(find.text('连接'), findsOneWidget);
     expect(
       tester.getSize(find.byKey(const ValueKey('we_block_button_连接'))).height,
-      44,
+      48,
     );
     final connectButton = tester.widget<FilledButton>(
       find.descendant(
@@ -2575,41 +2574,6 @@ void main() {
     expect(find.text('稍后'), findsNothing);
   });
 
-  testWidgets('combined legal document must be readable before consent',
-      (tester) async {
-    final opened = <Uri>[];
-    var readable = false;
-    var saves = 0;
-    await tester.pumpWidget(MaterialApp(
-      theme: AppTheme.light(),
-      home: LegalConsentScreen(
-        onAccepted: () async {
-          saves++;
-        },
-        openDocument: (_, __, uri) async {
-          opened.add(uri);
-          return readable;
-        },
-      ),
-    ));
-    FilledButton agree() => tester.widget(find.widgetWithText(
-          FilledButton,
-          '同意并继续',
-        ));
-    expect(agree().onPressed, isNull);
-    await tester.tap(find.text('《用户协议与隐私政策》'));
-    await tester.pumpAndSettle();
-    expect(agree().onPressed, isNull);
-    expect(saves, 0);
-    readable = true;
-    await tester.tap(find.text('《用户协议与隐私政策》'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('同意并继续'));
-    await tester.pumpAndSettle();
-    expect(saves, 1);
-    expect(opened.map((uri) => uri.path), ['/privacy.html', '/privacy.html']);
-  });
-
   testWidgets('login shows a single white wordmark in either host theme', (tester) async {
     for (final dark in [false, true]) {
       await tester.pumpWidget(MaterialApp(
@@ -2662,7 +2626,7 @@ void main() {
       registerRect.bottom,
       lessThanOrEqualTo(tester.view.physicalSize.height),
     );
-    expect(find.text('已阅读并同意 '), findsOneWidget);
+    expect(find.byKey(const ValueKey('auth-legal-consent-checkbox')), findsNothing);
     expect(find.text('服务协议'), findsOneWidget);
     expect(find.text('隐私政策'), findsOneWidget);
 
@@ -2712,7 +2676,6 @@ void main() {
       const Offset(0, -500),
     );
     await tester.pumpAndSettle();
-    final agreement = tester.widgetList<Text>(find.text('已阅读并同意 ')).last;
 
     final link = tester.widget<Text>(find.text('隐私政策'));
     expect(link.style?.color, const Color(0xFF70B5FF));
@@ -2720,7 +2683,6 @@ void main() {
     expect(title.style?.color, Colors.white);
     expect(passwordButton.style?.backgroundColor?.resolve({}),
         colors.textPrimary);
-    expect(agreement.style?.color, colors.textSecondary);
   });
 
   testWidgets('auth page restores and saves Flutter remembered credentials', (
@@ -2759,12 +2721,9 @@ void main() {
             find.widgetWithText(FilledButton, '进入企业工作台'),
           )
           .onPressed,
-      isNull,
+      isNotNull,
     );
-    await tester.ensureVisible(
-        find.byKey(const ValueKey('auth-legal-consent-checkbox')));
-    await tester.tap(find.byKey(const ValueKey('auth-legal-consent-checkbox')));
-    await tester.pump();
+    expect(find.byKey(const ValueKey('auth-legal-consent-checkbox')), findsNothing);
     await tester.ensureVisible(find.widgetWithText(FilledButton, '进入企业工作台'));
     await tester.tap(find.widgetWithText(FilledButton, '进入企业工作台'));
     await tester.pumpAndSettle();
@@ -2813,12 +2772,9 @@ void main() {
             find.widgetWithText(FilledButton, '进入企业工作台'),
           )
           .onPressed,
-      isNull,
+      isNotNull,
     );
-    await tester.ensureVisible(
-        find.byKey(const ValueKey('auth-legal-consent-checkbox')));
-    await tester.tap(find.byKey(const ValueKey('auth-legal-consent-checkbox')));
-    await tester.pump();
+    expect(find.byKey(const ValueKey('auth-legal-consent-checkbox')), findsNothing);
     await tester.ensureVisible(find.widgetWithText(FilledButton, '进入企业工作台'));
     await tester.tap(find.widgetWithText(FilledButton, '进入企业工作台'));
     await tester.pumpAndSettle();
@@ -3042,7 +2998,7 @@ void main() {
     expect(find.text('驳回'), findsOneWidget);
     expect(find.byType(WeBlockButton), findsOneWidget);
     expect(find.byType(WeBlockOutlinedButton), findsOneWidget);
-    expect(tester.getSize(find.byType(FilledButton).last).height, 44);
+    expect(tester.getSize(find.byType(FilledButton).last).height, 48);
     expect(tester.getSize(find.byType(OutlinedButton).last).height, 48);
 
     await tester.tap(find.text('驳回'));
@@ -4237,6 +4193,7 @@ void main() {
         (widget) =>
             widget is Icon &&
             widget.icon == Icons.forum &&
+            widget.size == 20 &&
             widget.color == AppTheme.momentAccent,
       ),
       findsOneWidget,
@@ -5896,7 +5853,7 @@ class _FakeStreamingChatRepository extends _FakeRealtimeRepository {
     bool cacheUserMessage = true,
     int userId = 0,
     List<ChatMessage> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -5940,7 +5897,7 @@ class _FakeFailThenStreamingRepository extends _FakeRealtimeRepository {
     bool cacheUserMessage = true,
     int userId = 0,
     List<ChatMessage> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -5989,7 +5946,8 @@ class _FakeDiscoverRepository extends MobileRepository {
   final List<MobileNavMenuItem> menu;
 
   @override
-  Future<List<MobileNavMenuItem>> loadNavMenu() async => menu;
+  Future<MobileNavMenuData> loadWorkbench() async =>
+      MobileNavMenuData(accountKind: 'enterprise', items: menu, nativeModules: const []);
 
   @override
   Future<List<MobileDesktopDevice>> loadDesktopDevices() async => const [];

@@ -43,13 +43,9 @@ class _LoginCheckbox extends StatelessWidget {
 
 class _AgreementRow extends StatelessWidget {
   const _AgreementRow({
-    required this.agreed,
-    required this.onToggle,
     required this.openExternalUrl,
   });
 
-  final bool agreed;
-  final VoidCallback onToggle;
   final ExternalUrlLauncher openExternalUrl;
 
   @override
@@ -76,15 +72,6 @@ class _AgreementRow extends StatelessWidget {
         alignment: WrapAlignment.center,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            key: const ValueKey('auth-legal-consent-checkbox'),
-            onTap: onToggle,
-            child: Padding(
-                padding: const EdgeInsets.all(8),
-                child: _CheckBoxMark(checked: agreed, radius: 8.5)),
-          ),
-          Text('已阅读并同意 ', style: style),
           link('服务协议', mobileTermsUrl),
           Text(' 和 ', style: style),
           link('隐私政策', mobilePrivacyUrl),

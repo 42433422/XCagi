@@ -20,6 +20,11 @@ web = [
     "websockets>=15,<17",
     "python-multipart>=0.0.33",
     "httpx[socks]>=0.27",
+    "async-lru==2.0.5",
+    "lxml==6.2.1",
+    "trafilatura==2.3.1",
+    "PySocks==1.7.1",
+    "bm25s==0.3.16",
     # Starlette 1.7 removes deprecated portal imports required by AnyIO 4.15.
     "starlette>=1.7,<2",
     "anyio>=4.15.1,<4.16",

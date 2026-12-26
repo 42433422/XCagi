@@ -63,12 +63,32 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     }
   }
 
-  Future<List<MobileNavMenuItem>> loadNavMenu() async {
+  Future<List<MobileNavMenuItem>> loadNavMenu() async => (await loadWorkbench()).items;
+
+  Future<MobileNavMenuData> loadWorkbench() async {
     final response = await _client.navMenu();
     if (!response.success) {
       throw MobileRepositoryException(response.message.ifEmpty('侧栏菜单加载失败'));
     }
-    return response.data?.items ?? const <MobileNavMenuItem>[];
+    final nav = response.data;
+    if (nav == null) throw const MobileRepositoryException('工作台内容缺失');
+    final kind = (await _client.loadSession()).accountKind;
+    final admin = MobileConversationRuntimePolicy.isAdminAccountKind(kind) ||
+        MobileConversationRuntimePolicy.isAdminAccountKind(nav.accountKind);
+    final enterprise = !admin && nav.accountKind == 'enterprise' && kind != 'personal';
+    // Legacy menus include every discoverable industry package. Only signed market
+    // installations can supply business entries until the server sends native_modules.
+    final verified = nav.nativeModules;
+    final modules = !enterprise ? const <Map<String, Object?>>[] : verified ??
+        (await loadMarketCapabilities(employees: false))
+            .where((m) => m.payload['is_installed'] == true)
+            .map((m) => <String, Object?>{'id': m.id, 'name': m.title}).toList();
+    return MobileNavMenuData(
+      accountKind: admin ? 'admin' : nav.accountKind,
+      nativeModules: modules,
+      items: nav.items.where((m) => m.source == 'core' ||
+          (enterprise && verified != null && m.source == 'mod')).toList(),
+    );
   }
 
   Future<List<AiCirclePost>> loadAiCirclePosts() async {
@@ -256,7 +276,7 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     var offset = 0;
     final generation = _client.authGeneration;
     while (true) {
-      final response = await _client.getJson('api/mod-store/market-catalog', query: {
+      final response = await _client.getJson(XcagiMobileEndpoints.marketCatalog, query: {
         'material_category': employees ? 'ai_employee' : 'mod_asset',
         'limit': '200', 'offset': '$offset',
       });
@@ -277,6 +297,8 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     }
   }
 
+  Stream<void> get marketChanges => _marketChanges.stream;
+
   Future<void> changeMarketInstallation(MarketCapability item) async {
     final data = item.payload;
     final remove = data['is_installed'] == true;
@@ -293,6 +315,7 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     if (response['success'] != true) {
       throw MobileRepositoryException((response['detail'] ?? response['error'] ?? response['message'] ?? '操作失败').toString());
     }
+    if (!_marketChanges.isClosed) _marketChanges.add(null);
   }
 
   Future<List<PaymentPlan>> loadPaymentPlans() async {

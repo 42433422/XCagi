@@ -68,7 +68,7 @@ class _Api extends MobileApiClient {
     bool resumeOnly = false,
     ({String mode, int generation, String base, String sessionId})? approval,
     List<Map<String, String>> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
     expect(sessionId, _conversation.id);
     expect(resumeOnly, isFalse);

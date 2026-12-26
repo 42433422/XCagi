@@ -7,7 +7,7 @@ import '../../data/mobile_repository_scope.dart';
 import '../../platform/external_url_launcher.dart';
 import '../../theme/app_theme.dart';
 import '../legal/legal_consent_screen.dart'
-    show mobilePrivacyUrl, mobileTermsUrl;
+    show mobilePrivacyUrl, mobileTermsUrl, MobileLegalReader;
 import '../scan/scan_qr_screen.dart';
 import '../../policy/mobile_error_policy.dart';
 
@@ -31,13 +31,17 @@ class AuthScreen extends StatefulWidget {
     this.repository,
     this.onDone,
     this.openExternalUrl,
-    this.legalConsentAlreadyRecorded = false,
+    this.onFirstUse,
+    this.openLegalDocument,
+    this.resumePending = false,
   });
 
   final MobileRepository? repository;
   final VoidCallback? onDone;
   final ExternalUrlLauncher? openExternalUrl;
-  final bool legalConsentAlreadyRecorded;
+  final Future<bool> Function()? onFirstUse;
+  final MobileLegalReader? openLegalDocument;
+  final bool resumePending;
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();

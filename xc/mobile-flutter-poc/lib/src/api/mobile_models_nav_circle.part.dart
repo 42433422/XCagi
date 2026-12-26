@@ -51,13 +51,17 @@ class WalletBalanceData {
 }
 
 class MobileNavMenuData {
-  const MobileNavMenuData({required this.items, required this.accountKind});
+  const MobileNavMenuData({required this.items, required this.accountKind, this.nativeModules});
 
   final List<MobileNavMenuItem> items;
   final String accountKind;
+  final List<Map<String, Object?>>? nativeModules;
 
   factory MobileNavMenuData.fromJson(Map<String, Object?> json) {
     return MobileNavMenuData(
+      nativeModules: json.containsKey('native_modules')
+          ? _readList(json['native_modules']).whereType<Map<String, Object?>>().toList()
+          : null,
       items: _readList(
         json['items'],
       ).map(MobileNavMenuItem.fromJson).toList(growable: false),

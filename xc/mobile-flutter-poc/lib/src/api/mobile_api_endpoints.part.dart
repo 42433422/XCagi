@@ -79,6 +79,7 @@ class XcagiMobileEndpoints {
   static const approvalDetailTemplate = '$base/approval/requests/{id}';
   static const approvalApproveTemplate = '$base/approval/requests/{id}/approve';
   static const approvalRejectTemplate = '$base/approval/requests/{id}/reject';
+  static const marketCatalog = 'api/mod-store/market-catalog';
   static const marketAccountSync = 'api/market/account-sync';
   static const marketSessionHandoff = 'api/market/session-handoff';
   static const marketSendPhoneCode = 'api/market/send-phone-code';

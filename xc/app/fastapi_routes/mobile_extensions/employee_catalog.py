@@ -135,6 +135,20 @@ class EmployeeCatalog:
 
                             if not is_mod_visible_for_enterprise(mid):
                                 continue
+                            # The registry also contains packaged industry seeds. They must
+                            # not populate /mods, /home or /platform-shell as installations.
+                            artifact = (
+                                m.get("artifact")
+                                if isinstance(m, dict)
+                                else getattr(m, "artifact", None)
+                            )
+                            if artifact == "mod" or item["industry"].get("id"):
+                                from app.infrastructure.mods.install_receipts import (
+                                    visible_install_version,
+                                )
+
+                                if not visible_install_version(mid):
+                                    continue
                         except RECOVERABLE_ERRORS:
                             continue
                         items.append(item)

@@ -17,6 +17,28 @@ const _conversation = ConversationItem(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('legacy pending turns stay together before newer server messages', () async {
+    final api = _ReplyApi();
+    final store = MobileOfflineStore.forExecutor(NativeDatabase.memory());
+    final repository = _CacheRaceRepository(api, store, (_) async {});
+    addTearDown(() async {
+      await repository.dispose();
+      api.dispose();
+      await store.close();
+    });
+    for (final role in ['user', 'assistant']) {
+      await store.appendMessage(_conversation.id, {
+        'id': 'turn-old-$role', 'conversation_id': _conversation.id, 'role': role,
+        'ts': 1000, 'turn_id':'old', 'time_text':'2026-01-02T02:00:00',
+        'body': role == 'user' ? '上次提问' : '任务已受理，正在等待后台执行。',
+        'status': role == 'user' ? 'sent' : 'pending',
+      });
+    }
+    final history = await repository.loadInitialMessages(_conversation);
+    expect(history.map((m) => m.body), ['上次提问','正在恢复回复…','本次提问','本次回答']);
+    expect(history[1].status, ChatDeliveryStatus.pending);
+  });
+
   for (final change in ['logout', 'backend']) {
     test('attachment reply cannot enter cache after $change during cache open',
         () async {
@@ -123,6 +145,16 @@ Future<MobileChatAttachment> _receipt(MobileApiClient api) async =>
     );
 
 class _ReplyApi extends MobileApiClient {
+  @override
+  Future<Map<String, Object?>> workspaceRequest(String path, {String method = 'GET',
+      Map<String, String> query = const {}, Map<String, Object?>? body,
+      required int expectedGeneration, required String expectedBase, String activeModId = ''}) async =>
+    {'id': _conversation.id, 'mod_id':'', 'durable':true, 'success':true, 'messages': [
+      for (final role in ['user','assistant'])
+        {'id': role, 'session_id': _conversation.id, 'role':role, 'turn_id':'new',
+          'timestamp':'2026-01-03T01:00:00', 'content': role == 'user' ? '本次提问' : '本次回答'}
+    ]};
+
   _ReplyApi()
       : super(
           config: const MobileApiConfig(baseUrl: 'https://cloud.example/'),
@@ -146,7 +178,7 @@ class _ReplyApi extends MobileApiClient {
       String? sessionId,
       int userId = 0,
       List<Map<String, String>> recentMessages = const [],
-      void Function(String)? onToken}) async {
+      void Function(String)? onProgress, void Function(String)? onToken}) async {
     normalCalls++;
     await beforeNormalReply?.call();
     return 'private ordinary reply';
@@ -161,7 +193,7 @@ class _ReplyApi extends MobileApiClient {
           required List<MobileChatAttachment> attachments,
           required String idempotencyKey,
           List<Map<String, String>> recentMessages = const [],
-          void Function(String)? onToken}) async =>
+          void Function(String)? onProgress, void Function(String)? onToken}) async =>
       'private attachment reply';
 }
 

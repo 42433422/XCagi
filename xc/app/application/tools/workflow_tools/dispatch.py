@@ -129,6 +129,11 @@ def execute_registered_workflow_tool(
         return _run_awaitable(
             execute_mod_action(tool_id, action, params, runtime_context, managed=managed_mod_write)
         )
+    if (tool_id, action) == ("internet_search", "query"):
+        from app.application.tools.internet_search import search
+        from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable
+
+        return _run_awaitable(search(params, runtime_context))
     if tool_id in {"market", "delivery"}:
         from app.application.tools.platform_read import execute_platform_read
         from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable

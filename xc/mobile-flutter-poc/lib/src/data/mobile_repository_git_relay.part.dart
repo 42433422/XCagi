@@ -244,7 +244,6 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     required String message,
     required Map<String, Object?> dispatch,
     required Future<void> Function() requireScope,
-    void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -259,12 +258,12 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     } catch (error) {
       if (error is MobileApiException && error.statusCode >= 400 && error.statusCode < 500) rethrow;
       return _readRelayTurn(conversationId: conversationId, dispatch: dispatch,
-          requireScope: requireScope, onToken: onToken, onStatus: onStatus, isCancelled: isCancelled);
+          requireScope: requireScope, onStatus: onStatus, isCancelled: isCancelled);
     }
     await requireScope();
     if (!created.success) {
       return _readRelayTurn(conversationId: conversationId, dispatch: dispatch,
-          requireScope: requireScope, onToken: onToken, onStatus: onStatus, isCancelled: isCancelled);
+          requireScope: requireScope, onStatus: onStatus, isCancelled: isCancelled);
     }
     final task = _objectMap(created.data?['task']);
     final taskId = _stringField(task, 'task_id');
@@ -278,7 +277,7 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     if (taskId.isEmpty || task['client_request_id'] != dispatch['client_request_id'] ||
         task['relay_id'] != relayId || task['kind'] != relayKind) {
       return _readRelayTurn(conversationId: conversationId, dispatch: dispatch,
-          requireScope: requireScope, onToken: onToken, onStatus: onStatus, isCancelled: isCancelled);
+          requireScope: requireScope, onStatus: onStatus, isCancelled: isCancelled);
     }
     await _setInflightRelayTask(conversationId, taskId,
         requireScope: requireScope);
@@ -288,13 +287,11 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
       onStatus?.call(
         RelayTaskProgress(taskId: taskId, status: 'queued', toolLabel: toolLabel),
       );
-      onToken?.call('思考中...');
     }
     return _pollRelayTask(
       taskId: taskId,
       toolLabel: toolLabel,
       conversationId: conversationId,
-      onToken: onToken,
       onStatus: onStatus,
       isCancelled: isCancelled,
       requireScope: requireScope,
@@ -307,7 +304,7 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
 
   Future<String> _readRelayTurn({required String conversationId,
       required Map<String, Object?> dispatch, required Future<void> Function() requireScope,
-      void Function(String)? onToken, void Function(RelayTaskProgress)? onStatus,
+      void Function(RelayTaskProgress)? onStatus,
       bool Function()? isCancelled, String? expectedKind,
       void Function(Map<String, Object?> task)? onCompleted}) async {
     final kind = expectedKind ?? relayKindForConversation(conversationId);
@@ -339,7 +336,7 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     await _setInflightRelayTask(conversationId, taskId, requireScope: requireScope);
     return _pollRelayTask(taskId: taskId, toolLabel: toolLabelForRelayKind('${task['kind'] ?? ''}'),
         conversationId: conversationId, requireScope: requireScope,
-        onToken: onToken, onStatus: onStatus, isCancelled: isCancelled,
+        onStatus: onStatus, isCancelled: isCancelled,
         baseUrl: base, expectedConnectionBase: connection, initialStatus: status,
         clientRequestId: key, relayId: relay,
         relayKind: kind, onCompleted: onCompleted);
@@ -350,7 +347,6 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
     required String toolLabel,
     required String conversationId,
     required Future<void> Function() requireScope,
-    void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
     String? baseUrl,
@@ -425,15 +421,6 @@ abstract class _RepoRelayBase extends _RepoHelpersBase {
             toolLabel: toolLabel,
           ),
         );
-        switch (currentStatus) {
-          case 'running':
-          case 'assigned':
-            onToken?.call('\n电脑工具正在运行 $toolLabel。');
-            break;
-          case 'queued':
-            onToken?.call('\n任务仍在服务器队列中。');
-            break;
-        }
         lastStatus = currentStatus;
       }
       if (current['canonical'] == true && currentStatus == 'waiting_approval') {

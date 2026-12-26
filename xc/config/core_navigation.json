@@ -1,5 +1,37 @@
 {
   "version": 1,
+  "admin_sections": [
+    {"id": "chat", "label": "小X对话", "iconClass": "fa-comments-o", "keys": ["chat"]},
+    {"id": "business", "label": "经营", "iconClass": "fa-line-chart", "keys": ["market-overview", "founder-autonomy", "server-functions", "data-sources", "live-studio"]},
+    {"id": "tickets", "label": "工单", "iconClass": "fa-ticket", "keys": ["customer-service-tickets", "im", "approval-hub"]},
+    {"id": "engineering", "label": "工程", "iconClass": "fa-code", "keys": ["employee-workflow", "employee-autonomy", "duty-roster-graph", "workflow-visualization", "tools", "ai-ecosystem", "persy-knowledge", "chat-debug"]},
+    {"id": "delivery", "label": "交付", "iconClass": "fa-truck", "keys": ["delivery-center"]},
+    {"id": "system", "label": "系统", "iconClass": "fa-cog", "keys": ["xcmax-admin", "admin-entitlements", "desktop-runtime", "settings"]}
+  ],
+  "admin_pages": [
+    {"key": "chat", "name": "智能对话", "iconClass": "fa-comments-o", "path": "/admin/chat", "mobile_group": "小X对话"},
+    {"key": "market-overview", "name": "市场总览", "iconClass": "fa-line-chart", "path": "/admin/market-overview", "mobile_group": "经营"},
+    {"key": "founder-autonomy", "name": "创始人状态", "iconClass": "fa-compass", "path": "/admin/founder-autonomy", "mobile_group": "经营"},
+    {"key": "server-functions", "name": "每日摘要", "iconClass": "fa-file-text-o", "path": "/admin/server-functions", "mobile_group": "经营"},
+    {"key": "data-sources", "name": "客来来", "iconClass": "fa-comments", "path": "/admin/data-sources", "mobile_group": "经营"},
+    {"key": "live-studio", "name": "小X直播", "iconClass": "fa-video", "path": "/admin/live-studio", "mobile_group": "经营"},
+    {"key": "customer-service-tickets", "name": "客服工单 · 客户反馈", "iconClass": "fa-comments", "path": "/admin/customer-service-tickets", "mobile_group": "工单"},
+    {"key": "im", "name": "信息", "iconClass": "fa-envelope-o", "path": "/admin/im", "mobile_group": "工单"},
+    {"key": "approval-hub", "name": "自治审批中心", "iconClass": "fa-check-square-o", "path": "/admin/autonomy-approval-hub", "mobile_group": "工单"},
+    {"key": "employee-workflow", "name": "编制工作台", "iconClass": "fa-users", "path": "/admin/employee-workbench", "mobile_group": "工程"},
+    {"key": "employee-autonomy", "name": "员工自治", "iconClass": "fa-users", "path": "/admin/employee-autonomy", "mobile_group": "工程"},
+    {"key": "duty-roster-graph", "name": "员工可视化", "iconClass": "fa-sitemap", "path": "/admin/duty-roster-graph", "mobile_group": "工程"},
+    {"key": "workflow-visualization", "name": "流程可视化", "iconClass": "fa-sitemap", "path": "/admin/workflow-visualization", "mobile_group": "工程"},
+    {"key": "tools", "name": "工具表", "iconClass": "fa-wrench", "path": "/admin/tools", "mobile_group": "工程"},
+    {"key": "ai-ecosystem", "name": "智能生态", "iconClass": "fa-sitemap", "path": "/admin/ai-ecosystem", "mobile_group": "工程"},
+    {"key": "persy-knowledge", "name": "知识库", "iconClass": "fa-book", "path": "/admin/persy/knowledge", "mobile_group": "工程"},
+    {"key": "chat-debug", "name": "对话调试", "iconClass": "fa-sitemap", "path": "/admin/chat-debug", "mobile_group": "工程"},
+    {"key": "delivery-center", "name": "客户交付中心", "iconClass": "fa-truck", "path": "/admin/delivery-center", "mobile_group": "交付"},
+    {"key": "xcmax-admin", "name": "服务器后台总览", "iconClass": "fa-dashboard", "path": "/admin/xcmax-admin", "mobile_group": "系统"},
+    {"key": "admin-entitlements", "name": "用户管理", "iconClass": "fa-shield", "path": "/admin/entitlements", "mobile_group": "系统"},
+    {"key": "desktop-runtime", "name": "桌面运行时", "iconClass": "fa-sitemap", "path": "/admin/desktop-runtime", "mobile_group": "系统"},
+    {"key": "settings", "name": "系统设置", "iconClass": "fa-cog", "path": "/admin/settings", "mobile_group": "系统"}
+  ],
   "core": [
     {"key": "chat", "name": "智能对话", "iconClass": "fa-comments-o", "path": "/chat", "description": "找小C办事、下指令、看任务进度"},
     {"key": "im", "name": "信息", "iconClass": "fa-envelope-o", "path": "/im", "description": "联系已安装的AI同事、专属客服，一对一聊"},

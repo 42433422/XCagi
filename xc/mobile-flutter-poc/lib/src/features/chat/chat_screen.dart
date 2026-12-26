@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:wolt_modal_sheet/wolt_modal_sheet.dart';
-import '../../api/mobile_api.dart' show MobileApiException, MobileChatAttachment;
+import '../../api/mobile_api.dart' show MobileApiException, MobileChatAttachment, chatTurnProcessing;
 import '../../api/mobile_session_store.dart' show MobileSessionData;
 import '../../policy/pinned_ids.dart';
 import 'package:flutter/services.dart';
@@ -27,6 +27,7 @@ import '../../models/conversation.dart';
 import '../../policy/mobile_error_policy.dart';
 import '../../policy/avatar_policy.dart';
 import '../../platform/workspace_file_export.dart';
+import '../../platform/android_camera_permission.dart';
 import '../workspace/native_workspace_session.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/app_icons.dart';
@@ -139,6 +140,7 @@ class _ChatScreenState extends _ChatStateActions
     });
     unawaited(_restoreChatDraft());
     _employeeRef = _parseEmployeeConversationRef(widget.conversation.id);
+    _loadingHistory = _repository != null && _messages.isEmpty && _assistantLayout;
     _loadRemoteMessages();
     _loadUserAvatar();
     _loadEmployeeProfile();
@@ -193,6 +195,7 @@ class _ChatScreenState extends _ChatStateActions
     _stopObservers();
     _persistChatDraftSnapshot();
     _controller.removeListener(_scheduleChatDraftSave);
+    _replyPhase.dispose();
     _streamTokenBatcher.dispose();
     _replyScroll.dispose();
     _flyerChatController.dispose();
@@ -231,7 +234,8 @@ class _ChatScreenState extends _ChatStateActions
     }
     final colors = AppTheme.colors(context);
     final theme = Theme.of(context).textTheme;
-    final motion = AppTheme.motionDuration(context, milliseconds: 320);
+    if (_loadingHistory) return const Center(child: CircularProgressIndicator.adaptive());
+    final motion = AppTheme.motionDuration(context);
     return Center(
       key: const ValueKey('core_assistant_empty'),
       child: SingleChildScrollView(
@@ -423,7 +427,7 @@ class _ChatScreenState extends _ChatStateActions
       _draftFocus.unfocus();
       final chosen = await showGeneralDialog<int>(
         context: context, barrierDismissible: true, barrierLabel: '关闭智能等级',
-        barrierColor: Colors.black26, transitionDuration: const Duration(milliseconds:150),
+        barrierColor: Colors.black26, transitionDuration: AppTheme.motionDuration(context),
         pageBuilder: (_, __, ___) => IntelligenceSlider(
           bottomInset: composerHeight + 4,
           title: platform ? '小 X 智能等级' : enterprise ? '企业智能等级' : '个人智能等级',
@@ -488,6 +492,7 @@ class _ChatScreenState extends _ChatStateActions
     final toolCalls = _toolCallsFor(original);
     return MessageBubble(
       message: original,
+      progress: _activeAssistantId == original.id ? _replyPhase : null,
       observing: _watchers.containsKey(original.turnId),
       conversation: widget.conversation,
       showAvatar: _showAvatarAt(originalIndex),
@@ -580,10 +585,10 @@ class _ChatScreenState extends _ChatStateActions
                         reversed: !coreAssistant,
                         scrollController: coreAssistant ? _replyScroll : null,
                         physics: coreAssistant ? const _ReplyScrollPhysics() : null,
-                        insertAnimationDuration: coreAssistant ? Duration.zero : const Duration(milliseconds: 250),
-                        scrollToEndAnimationDuration: coreAssistant ? Duration.zero : const Duration(milliseconds: 250),
+                        insertAnimationDuration: coreAssistant ? Duration.zero : AppTheme.motionDuration(context),
+                        scrollToEndAnimationDuration: coreAssistant ? Duration.zero : AppTheme.motionDuration(context),
                         handleSafeArea: false,
-                        bottomPadding: 8,
+                        bottomPadding: XcagiSpacing.sm,
                       ),
                   // 输入区由外层 Column 提供，Chat 只负责消息列表。
                   composerBuilder: (context) => const SizedBox.shrink(),
@@ -612,7 +617,13 @@ class _ChatScreenState extends _ChatStateActions
                 VoiceInputBar(
                   review: _reviewVoice,
                   onKeyboard: () => setState(() => _voiceMode = false),
+                  onDraft: (text) {
+                    if (!_chatScopeCurrent || !_chatForeground) return;
+                    _insertVoiceText(text);
+                    setState(() => _voiceMode = false);
+                  },
                   onResult: (text) {
+                    if (!_chatScopeCurrent || !_chatForeground) return;
                     final review = _reviewVoice;
                     _insertVoiceText(text);
                     if (review) {
@@ -636,6 +647,7 @@ class _ChatScreenState extends _ChatStateActions
                       ? null : _send,
               onStop: _stopChat,
               busy: _sending,
+              hasAttachments: _attachments.isNotEmpty,
               topContent: _composerTopContent(
                 activeGitBranches,
                 activeGitBranch,

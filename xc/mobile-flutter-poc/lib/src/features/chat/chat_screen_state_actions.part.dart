@@ -219,7 +219,11 @@ abstract class _ChatStateActions extends _ChatAttachmentActions {
         _ChatToolAction(icon: AppIcons.mic, title: '语音输入', onTap: _startVoiceInput),
       ],
       _ChatToolAction(icon: AppIcons.attach, title: assistant ? '添加文件' : '文件交给小C', onTap: _pickAttachments),
-      if (assistant) _ChatToolAction(icon: AppIcons.camera, title: '拍照上传', onTap: _takeAttachmentPhoto),
+      if (assistant) ...[
+        _ChatToolAction(icon: Icons.photo_library_outlined, title: '图片和视频', onTap: () => _pickAttachments('gallery')),
+        _ChatToolAction(icon: AppIcons.camera, title: '拍照上传', onTap: () => _pickAttachments('camera')),
+        _ChatToolAction(icon: Icons.videocam_outlined, title: '录制视频', onTap: () => _pickAttachments('video')),
+      ],
       _ChatToolAction(icon: AppIcons.clients, title: '任务派工', onTap: _sendTaskDispatch),
       _ChatToolAction(icon: AppIcons.approval, title: '验收回访', onTap: _sendAcceptanceFollowUp),
       _ChatToolAction(icon: AppIcons.spark, title: '问题修复', onTap: _sendProblemFix),

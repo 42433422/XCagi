@@ -129,7 +129,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
     required String idempotencyKey,
     bool resumeOnly = false,
     List<ChatMessage> recentMessages = const [],
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
   }) async {
     if (conversation.type != ConversationType.pinnedAssistant) {
       throw const MobileRepositoryException('请在小C对话中处理附件');
@@ -141,7 +141,10 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         _cacheChatMessage(conversation.id, role: role, body: text,
             turnId: idempotencyKey, status: status,
             expectedAuthGeneration: generation, expectedBaseUrl: base);
-    if (!resumeOnly) await cache(ChatRole.user, body);
+    if (!resumeOnly) {
+      await cache(ChatRole.user, attachments.any((a) => a.kind != null)
+          ? MobileChatAttachment.displayText(attachments, body) : body);
+    }
     late final String reply;
     try {
       reply = await _client.streamAttachmentChat(body,
@@ -151,7 +154,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
           idempotencyKey: idempotencyKey,
           resumeOnly: resumeOnly,
           recentMessages: _recentChatContext(recentMessages),
-          onToken: onToken);
+          onProgress: onProgress, onToken: onToken);
     } on MobileApiException catch (error) {
       if (!resumeOnly && error.errorCode == 'CHAT_RECEIPT_PENDING') {
         await cache(ChatRole.assistant, error.message, status: ChatDeliveryStatus.pending);
@@ -223,19 +226,43 @@ abstract class _RepoChatBase extends _RepoRelayBase {
       final turn = (row['turn_id'] ?? summary['turn_id'] ?? harness['turn_id'] ??
           (meta is Map ? meta['idempotency_key'] : null) ?? '').toString();
       final user = row['role'] == 'user';
-      final state = summary['status'] ?? summary['execution_state'];
-      final pending = !user && turn.isNotEmpty && (const {'running','queued','accepted','planning','retrying'}.contains(state)
+      final state = summary['execution_state'] ?? summary['status'];
+      final pending = !user && turn.isNotEmpty && (chatTurnProcessing(summary)
           || (state == null && harness['queued_reply'] == true));
       final key = turn.isEmpty ? 'server-${row['id']}' : 'turn-$turn-${row['role']}';
+      var content = (row['content'] ?? '').toString();
+      if (user && turn.isNotEmpty) {
+        final saved = cached.where((m) => m.role == ChatRole.user && m.turnId == turn).firstOrNull?.body;
+        if (saved != null && saved.startsWith('📎 ') && saved.endsWith('\n$content')) content = saved;
+      }
       rows[key] = ChatMessage(id: key, conversationId: id, turnId: turn,
-          role: user ? ChatRole.user : ChatRole.assistant, body: (row['content'] ?? '').toString(),
+          role: user ? ChatRole.user : ChatRole.assistant, body: pending ? '' : content,
           timeText: (row['timestamp'] ?? '').toString(),
           status: pending ? ChatDeliveryStatus.pending : ChatDeliveryStatus.sent);
     }
-    final unresolved = cached.where((m) => m.status != ChatDeliveryStatus.sent &&
-        !rows.containsKey('turn-${m.turnId}-assistant')).map((m) => m.turnId).toSet();
-    return [...rows.values, for (final m in cached)
-      if (unresolved.contains(m.turnId) && !rows.containsKey('turn-${m.turnId}-${m.role.name}')) m];
+    // Keep authoritative order. Older pending rows outside this server page
+    // must not be appended after today's replies on every reopen.
+    final history = rows.values.toList();
+    int time(ChatMessage m) {
+      final micros = RegExp(r'^mobile-(\d{16})-').firstMatch(m.turnId)?.group(1);
+      if (micros != null) return int.parse(micros) ~/ 1000;
+      return DateTime.tryParse(m.timeText)?.millisecondsSinceEpoch ?? m.cacheTimestampMs;
+    }
+    for (final reply in cached.where((m) => m.role == ChatRole.assistant &&
+        m.turnId.isNotEmpty && m.status != ChatDeliveryStatus.sent)) {
+      final turn = reply.turnId;
+      if (rows.containsKey('turn-$turn-assistant')) continue;
+      final original = history.indexWhere((m) => m.role == ChatRole.user && m.turnId == turn);
+      if (original >= 0) {
+        history.insert(original + 1, reply);
+        continue;
+      }
+      final user = cached.where((m) => m.role == ChatRole.user && m.turnId == turn).firstOrNull;
+      final stamp = time(user ?? reply);
+      final next = history.indexWhere((m) => m.role == ChatRole.user && time(m) > stamp);
+      history.insertAll(next < 0 ? history.length : next, [if (user != null) user, reply]);
+    }
+    return history;
   }
 
   Future<List<ChatMessage>> loadInitialMessages(
@@ -289,7 +316,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
     bool resumeOnly = false,
     List<ChatMessage> recentMessages = const [],
     bool cacheUserMessage = true,
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -328,7 +355,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         if (dispatch.isNotEmpty) {
           final reply = dispatch['channel'] == 'relay'
               ? await _readRelayTurn(conversationId: conversation.id, dispatch: dispatch,
-                  requireScope: requireScope, onToken: onToken, onStatus: onStatus,
+                  requireScope: requireScope, onStatus: onStatus,
                   isCancelled: isCancelled)
               : await _client.readSuperEmployeeTurn(tool: tool, conversationId: conversation.id,
                   idempotencyKey: idempotencyKey, baseUrl: '${dispatch['base_url']}',
@@ -370,7 +397,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
             },
             onStatus: (status) {
               if (isCancelled != null && isCancelled()) return;
-              onToken?.call('\n$status\n');
+              onProgress?.call(status);
             },
             isCancelled: isCancelled,
           );
@@ -427,7 +454,6 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         conversationId: conversation.id,
         message: text,
         dispatch: relayDispatch,
-        onToken: onToken,
         onStatus: onStatus,
         isCancelled: isCancelled,
         requireScope: requireScope,
@@ -452,12 +478,12 @@ abstract class _RepoChatBase extends _RepoRelayBase {
           ? await _client.streamEmployeeChat(message: text, approval: resumeOnly ? null : approval,
               employeeId: employeeRef.employeeId, modId: employeeRef.modId,
               conversationId: conversation.id, userId: effectiveUserId,
-              idempotencyKey: idempotencyKey, resumeOnly: resumeOnly, onToken: onToken)
+              idempotencyKey: idempotencyKey, resumeOnly: resumeOnly, onProgress: onProgress, onToken: onToken)
           : await _client.streamChat(text, sessionId: conversation.id,
               approval: conversation.type == ConversationType.pinnedAssistant && !resumeOnly ? approval : null,
               userId: effectiveUserId, idempotencyKey: idempotencyKey,
               resumeOnly: resumeOnly, recentMessages: _recentChatContext(recentMessages),
-              onToken: onToken);
+              onProgress: onProgress, onToken: onToken);
     } on MobileApiException catch (error) {
       if (!resumeOnly && error.errorCode == 'CHAT_RECEIPT_PENDING') {
         await cache(ChatRole.assistant, error.message, status: ChatDeliveryStatus.pending);
@@ -497,14 +523,12 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         toolLabel: toolLabel,
       ),
     );
-    onToken?.call('思考中...');
     final reply = await _pollRelayTask(
       taskId: taskId,
       baseUrl: base,
       expectedConnectionBase: base,
       toolLabel: toolLabel,
       conversationId: conversationId,
-      onToken: onToken,
       onStatus: onStatus,
       isCancelled: isCancelled,
       requireScope: requireScope,

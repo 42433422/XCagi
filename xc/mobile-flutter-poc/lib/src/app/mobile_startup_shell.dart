@@ -190,18 +190,17 @@ class _MobileStartupAppState extends _MobileStartupStateBase with WidgetsBinding
 
     switch (_route!) {
       case MobileStartupRoute.legal:
-        return LegalConsentScreen(
-          key: ValueKey(_legalVersion),
-          openDocument: widget.openLegalDocument,
-          onAccepted: _acceptLegalAndRefresh,
-        );
       case MobileStartupRoute.authAutoLogin:
       case MobileStartupRoute.auth:
         return AuthScreen(
           repository: widget.repository,
           onDone: _refreshRouteFromSession,
           openExternalUrl: widget.openExternalUrl,
-          legalConsentAlreadyRecorded: true,
+          onFirstUse: _route == MobileStartupRoute.legal ? _acceptLegalAndRefresh : null,
+          openLegalDocument: widget.openLegalDocument,
+          resumePending: _route == MobileStartupRoute.legal &&
+              (_session.hasAuth || _session.canAutoLogin || _pendingDeepLinkRoute != null ||
+                  _session.legalAcceptedVersion.trim().isNotEmpty),
         );
       case MobileStartupRoute.onboarding:
         return MobileOnboardingScreen(
@@ -229,7 +228,7 @@ class _MobileStartupAppState extends _MobileStartupStateBase with WidgetsBinding
   Future<void> _continueAfterLegal(MobileSessionData session) async {
     if (!_checkedRemoteConfig) {
       // Do not unlock operational screens until checking the remote version.
-      setState(() => _route = null);
+      if (_route != MobileStartupRoute.legal) setState(() => _route = null);
       try {
         _appConfig = await _client.appConfig();
       } catch (_) {
@@ -306,10 +305,12 @@ class _MobileStartupAppState extends _MobileStartupStateBase with WidgetsBinding
     _tryHandlePendingDeepLink();
   }
 
-  Future<void> _acceptLegalAndRefresh() async {
+  Future<bool> _acceptLegalAndRefresh() async {
+    final pending = _pendingDeepLinkRoute != null;
     await _client.saveLegalAcceptedVersion(_legalVersion);
     final session = await _client.loadSession();
     if (mounted) await _continueAfterLegal(session);
+    return mounted && !pending && _route == MobileStartupRoute.auth;
   }
 
   Future<void> _finishOnboarding() async {
@@ -371,7 +372,7 @@ class _MobileStartupAppState extends _MobileStartupStateBase with WidgetsBinding
   void _queueDeepLink(String route) {
     final normalized = route.trim();
     if (normalized.isEmpty || !mounted) return;
-    _pendingDeepLinkRoute = normalized;
+    setState(() => _pendingDeepLinkRoute = normalized);
     _tryHandlePendingDeepLink();
   }
 

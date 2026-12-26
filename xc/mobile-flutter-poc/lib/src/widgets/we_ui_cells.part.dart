@@ -78,18 +78,14 @@ class WeBlockButton extends StatelessWidget {
     final colors = AppTheme.colors(context);
     final textTheme = Theme.of(context).textTheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: XcagiSpacing.lg),
       child: SizedBox(
         key: ValueKey('we_block_button_$text'),
         width: double.infinity,
-        height: 44,
         child: FilledButton(
           style: FilledButton.styleFrom(
             disabledBackgroundColor: colors.brand.withValues(alpha: 0.4),
             disabledForegroundColor: Colors.white.withValues(alpha: 0.7),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
             textStyle: textTheme.bodyLarge?.copyWith(
               fontWeight: FontWeight.w500,
             ),
@@ -119,17 +115,13 @@ class WeBlockOutlinedButton extends StatelessWidget {
     final colors = AppTheme.colors(context);
     final textTheme = Theme.of(context).textTheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: XcagiSpacing.lg),
       child: SizedBox(
         width: double.infinity,
-        height: 48,
         child: OutlinedButton(
           style: OutlinedButton.styleFrom(
             foregroundColor: colors.brand,
             side: BorderSide(color: colors.divider),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
             textStyle: textTheme.bodyLarge,
           ),
           onPressed: enabled ? onPressed : null,

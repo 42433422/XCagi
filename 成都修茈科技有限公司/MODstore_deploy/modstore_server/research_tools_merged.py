@@ -515,36 +515,12 @@ async def web_search_with_fallback(
 ) -> _facade().Tuple[
     _facade().List[_facade().Dict[str, _facade().Any]], str, _facade().Optional[str]
 ]:
-    """网页检索：多引擎并行爬虫（各 3–5 条合并）→ Tavily → DDG/SearXNG。"""
-    q = (query or "").strip()
+    from .web_retrieval import retrieve
+
+    q = (query or "").strip()[:500]
     if len(q) < 2:
-        return ([], "", "query 过短")
-    rn = max(1, min(int(max_results), 50))
-    err_parts: _facade().List[str] = []
-    crawled, via, crawl_errors = await _facade().web_search_crawl_parallel(q, max_results=rn)
-    err_parts.extend(crawl_errors)
-    if crawled:
-        return (crawled, via, None)
-    per_engine = _facade().web_crawl_per_engine_limit()
-    if _facade().tavily_api_key():
-        try:
-            tv = await _facade().tavily_search(q, max_results=per_engine)
-            if tv:
-                for it in tv:
-                    if isinstance(it, dict):
-                        it["crawl_engine"] = "tavily"
-                return (tv, "tavily", None)
-        except RECOVERABLE_ERRORS as e:
-            err_parts.append(f"tavily: {_facade()._request_error_fragment(e)}"[:140])
-    free_results, free_err, free_via = await _facade()._web_search_free_tier(q, per_engine)
-    if free_results:
-        for it in free_results:
-            if isinstance(it, dict):
-                it["crawl_engine"] = free_via or "duckduckgo"
-        return (free_results, free_via or "duckduckgo", None)
-    if free_err:
-        err_parts.append(free_err[:200])
-    return ([], "", (" ; ".join(err_parts) if err_parts else "无可用结果")[:320])
+        return [], "", "query 过短"
+    return await retrieve(q, max(1, min(int(max_results), 50)))
 
 
 # --- from research_tools_part03.py ---
@@ -885,13 +861,16 @@ def consume_agent_tool_quota() -> bool:
 
 
 async def _web_results_for_llm(
-    results: _facade().List[_facade().Dict[str, _facade().Any]], *, max_results: int
+    results: _facade().List[_facade().Dict[str, _facade().Any]],
+    *,
+    max_results: int,
+    query: str = "",
 ) -> _facade().List[_facade().Dict[str, _facade().Any]]:
     """SERP 结果 + 可选抓取链接正文（供 LLM）。"""
     from modstore_server.web_page_fetch import enrich_web_results_with_pages
 
     rows = results[:max_results]
-    return await enrich_web_results_with_pages(rows)
+    return await enrich_web_results_with_pages(rows, query=query)
 
 
 async def fetch_web_search_context_pack(
@@ -903,7 +882,7 @@ async def fetch_web_search_context_pack(
     skip_rate_limit: bool = False,
     rate_limit_bucket: _facade().Optional[str] = None,
 ) -> _facade().Dict[str, _facade().Any]:
-    """工作台直接对话：Bing/爬虫/Tavily 检索网页并拼成 LLM 上下文（不含 GitHub）。"""
+    """工作台和员工共用同一检索、正文与引文投影，按调用方计额。"""
     q = (query or "").strip()
     if len(q) < 2:
         return {
@@ -932,76 +911,38 @@ async def fetch_web_search_context_pack(
                 "web_error": None,
                 "error": "rate_limited",
             }
-    rn = max(1, min(int(max_results), 12))
-    results, via, web_err = await _facade().web_search_with_fallback(q, max_results=rn)
-    warnings: _facade().List[str] = []
-    if via and "+" in via:
-        warnings.append(f"已并行检索：{via.replace('+', '、')}。")
-    elif via == "bing":
-        warnings.append("已使用 Bing 网页检索。")
-    elif via == "tavily":
-        warnings.append("已使用 Tavily API 检索。")
-    elif via in ("duckduckgo", "searxng"):
-        warnings.append(f"已使用 {via} 检索。")
-    elif web_err:
-        warnings.append(f"联网检索失败：{web_err}"[:220])
-    enriched = await _facade()._web_results_for_llm(results, max_results=rn)
-    body = _facade().format_web_results_combined(enriched, per_content_cap=420)
-    pages_ok = sum((1 for it in enriched if isinstance(it, dict) and it.get("page_fetched")))
-    if pages_ok:
-        warnings.append(f"已抓取 {pages_ok} 条链接页正文。")
-    sources: _facade().List[_facade().Dict[str, str]] = []
-    for it in enriched:
-        if not isinstance(it, dict):
-            continue
-        url = str(it.get("url") or "").strip()
-        title = str(it.get("title") or "").strip()
-        if url or title:
-            sources.append({"url": url, "title": title or url, "kind": "web"})
-    if not body.strip():
+    from .web_retrieval import NoEvidence, evidence, project, uncached_evidence
+
+    limit = max(1, min(int(max_results), 12))
+    try:
+        async with _facade().asyncio.timeout(14):
+            if ck is None or ck.startswith("bucket:"):
+                # Shared system buckets do not identify individual callers.
+                result = await uncached_evidence(ck or "", q[:500], limit)
+            else:
+                result = await evidence(ck, q[:500], limit)
+            return project(*result, cap=max(500, min(int(max_chars), 12000)))
+    except (TimeoutError, NoEvidence):
         return {
             "ok": False,
             "context_pack": "",
-            "sources": sources,
-            "warnings": warnings,
-            "via": via or "",
-            "web_error": web_err,
-            "error": web_err or "无可用结果",
+            "sources": [],
+            "warnings": [],
+            "error": "no_evidence",
+            "via": "",
+            "web_error": "未取得可核实的公开网页",
         }
-    pack = "## 网页检索摘要\n\n" + _facade().truncate(body, max(500, int(max_chars)))
-    return {
-        "ok": True,
-        "context_pack": pack,
-        "sources": sources,
-        "warnings": warnings,
-        "via": via or "",
-        "web_error": web_err,
-        "error": None,
-    }
 
 
-async def internet_search_tool(
-    query: str, *, max_results: int = 8
-) -> _facade().Dict[str, _facade().Any]:
-    """Agent 工具：Bing 搜索 → 抓取前 N 条链接正文 → 拼上下文。"""
-    q = (query or "").strip()
-    if len(q) < 2:
-        return {"ok": False, "error": "query 过短", "text": ""}
-    if not _facade().consume_agent_tool_quota():
-        return {"ok": False, "error": "今日 Agent 联网检索次数已达上限", "text": ""}
-    results, via, err = await _facade().web_search_with_fallback(q, max_results=max_results)
-    if not results:
-        return {"ok": False, "error": err or "无结果", "text": "", "via": via}
-    enriched = await _facade()._web_results_for_llm(results, max_results=max_results)
-    text = _facade().format_web_results_combined(enriched, per_content_cap=380)
-    pages_fetched = sum((1 for it in enriched if it.get("page_fetched")))
-    return {
-        "ok": True,
-        "text": _facade().truncate(text, 12000),
-        "result_count": len(enriched),
-        "via": via,
-        "pages_fetched": pages_fetched,
-    }
+async def internet_search_tool(query: str, *, max_results: int = 8) -> dict[str, object]:
+    result = await _facade().fetch_web_search_context_pack(
+        query=query,
+        user_id=0,
+        rate_limit_bucket="agent_tool",
+        max_results=max_results,
+        max_chars=12000,
+    )
+    return {**result, "text": result["context_pack"], "result_count": len(result["sources"])}
 
 
 async def github_repo_snapshot_tool(

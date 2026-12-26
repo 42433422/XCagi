@@ -66,6 +66,7 @@ class _HomeShellState extends State<HomeShell> {
   _HomeData? _visibleHomeData;
   StreamSubscription<int>? _tabSubscription;
   var _index = 0;
+  bool _workbenchOpened = false;
   var _homeLoading = false;
 
   @override
@@ -139,7 +140,7 @@ class _HomeShellState extends State<HomeShell> {
         },
       ),
       AiEmployeesScreen(repository: _repository),
-      DiscoverScreen(
+      if (!_workbenchOpened) const SizedBox.shrink() else DiscoverScreen(
         repository: _repository,
         assistantName: _visibleHomeData?.conversations
                 .where((item) => item.type == ConversationType.pinnedAssistant)
@@ -279,7 +280,10 @@ class _HomeShellState extends State<HomeShell> {
       return;
     }
     HapticFeedback.selectionClick();
-    setState(() => _index = index);
+    setState(() {
+      _index = index;
+      if (index == 2) _workbenchOpened = true;
+    });
     if (index == 0) {
       unawaited(_refreshHomeData());
     }

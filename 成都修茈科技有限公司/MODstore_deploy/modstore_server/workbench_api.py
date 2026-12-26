@@ -502,7 +502,7 @@ async def _run_pipeline(sid: str, user_id: int, payload: Dict[str, Any]) -> None
 async def workbench_web_search(
     body: WorkbenchWebSearchBody, user: User = Depends(_get_current_user)
 ):
-    """与 Agent `internet_search` 同源：Bing 爬虫 → Tavily → DDG/SearXNG，并抓取结果页正文。"""
+    """工作台与员工共享公开网页检索和编号引用。"""
     return await research_api.workbench_web_search(
         body,
         user,

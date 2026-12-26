@@ -806,6 +806,24 @@ def _bound_turn(source, message, **updates):
     return _body(message).model_copy(update={"source": source, "context": context})
 
 
+async def test_direct_context_reads_overlap_within_one_turn(monkeypatch):
+    from threading import Barrier
+
+    barrier = Barrier(3, timeout=5)
+    def read(context, *args):
+        assert (context["tenant_id"], context["local_user_id"], context["turn_id"]) == (7, 41, "turn-1")
+        barrier.wait()
+        return ""
+
+    _patch_answer(monkeypatch, '{"action":"reply","reply":"你好！"}')
+    monkeypatch.setattr("app.application.tools.platform_read.platform_read_allowed", read)
+    monkeypatch.setattr(lane, "_capability_summary", read)
+    monkeypatch.setattr(lane, "_personal_recall", read)
+    monkeypatch.setattr("app.application.ai_chat.dialogue_memory.recent_conversation_messages", lambda _: [])
+    body = _bound_turn("pro", "你好", _actor_authorization={})
+    assert (await lane.direct_reply(Mock(), body, body.context))["response"] == "你好！"
+
+
 @pytest.mark.parametrize("source", ["normal", "pro"])
 async def test_stream_bound_turn_uses_only_owner_history(monkeypatch, source):
     call = _patch_answer(monkeypatch, '{"action":"reply","reply":"你好！"}')

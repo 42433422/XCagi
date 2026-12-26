@@ -22,8 +22,15 @@ import '../business/native_orders_screen.dart';
 import '../business/native_materials_screen.dart';
 import '../chat/chat_screen.dart';
 import '../circle/ai_circle_screen.dart';
+import '../cs/admin_cs_console_screen.dart';
+import '../settings/settings_screen.dart';
+import 'platform_users.dart';
+import 'platform_panel.dart';
+import '../im/im_messenger_screen.dart';
+import '../../policy/mobile_runtime_policy.dart';
 import '../scan/scan_qr_screen.dart';
 import '../market/market_list_screen.dart';
+import '../market/module_workspace.dart';
 import '../tasks/task_list_screen.dart';
 import '../webview/desktop_tool_webview_screen.dart';
 import '../workspace/employee_workspace_screen.dart';
@@ -62,6 +69,7 @@ const _discoverNativeRouteMap = <String, String>{
 const _discoverHiddenKeys = {'chat', 'im', 'admin-entitlements'};
 const _groups = {
   'tasks': '待办与任务',
+  'installed': '已安装模块',
   'business': '业务应用',
   'data': '资料与数据',
   'community': 'AI交流',
@@ -106,9 +114,10 @@ class DiscoverScreen extends StatefulWidget {
 
 class _DiscoverScreenState extends State<DiscoverScreen> {
   late final MobileRepository _repository;
-  late Future<List<MobileNavMenuItem>> _navMenuFuture;
+  late Future<MobileNavMenuData> _navMenuFuture;
   late Future<List<MobileDesktopDevice>> _devicesFuture;
   StreamSubscription<MobileSessionData>? _sessionSubscription;
+  late final StreamSubscription<void> _marketSubscription;
   String? _sessionKey, _search;
 
   @override
@@ -118,8 +127,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       context,
       explicit: widget.repository,
     );
-    _navMenuFuture = _loadScoped(_repository.loadNavMenu);
+    _navMenuFuture = _loadScoped(_repository.loadWorkbench);
     _devicesFuture = _loadScoped(_repository.loadDesktopDevices);
+    _marketSubscription = _repository.marketChanges.listen((_) { if (mounted) unawaited(_refresh()); });
     _sessionSubscription = _repository.client.sessionChanges.listen((session) {
       final next =
           '${_repository.client.authGeneration}|${session.serverMode}|${session.fhdHost}|${session.localBaseUrl}';
@@ -134,11 +144,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
 
   @override
   void dispose() {
+    _marketSubscription.cancel();
     _sessionSubscription?.cancel();
     super.dispose();
   }
 
-  Future<List<T>> _loadScoped<T>(Future<List<T>> Function() load) async {
+  Future<T> _loadScoped<T>(Future<T> Function() load) async {
     final api = _repository.client;
     final generation = api.authGeneration;
     final base = await api.resolveSessionBaseUrl();
@@ -152,7 +163,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   Future<void> _refresh() async {
-    final nav = _loadScoped(_repository.loadNavMenu);
+    final nav = _loadScoped(_repository.loadWorkbench);
     final devices = _loadScoped(_repository.loadDesktopDevices);
     setState(() {
       _navMenuFuture = nav;
@@ -201,7 +212,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 ],
               ),
               Expanded(
-                child: FutureBuilder<List<MobileNavMenuItem>>(
+                child: FutureBuilder<MobileNavMenuData>(
                   future: _navMenuFuture,
                   builder: (context, nav) =>
                       FutureBuilder<List<MobileDesktopDevice>>(
@@ -216,20 +227,33 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       );
 
   Widget _content(
-    AsyncSnapshot<List<MobileNavMenuItem>> nav,
+    AsyncSnapshot<MobileNavMenuData> nav,
     AsyncSnapshot<List<MobileDesktopDevice>> devices,
   ) {
     final loading = nav.connectionState != ConnectionState.done;
+    final data = loading ? null : nav.data;
+    final admin = MobileConversationRuntimePolicy.isAdminAccountKind(
+        data?.accountKind ?? _repository.client.authenticatedAccountKind);
+    if (admin) return _platform(data, nav.hasError, devices);
+    final menu = data?.items ?? const <MobileNavMenuItem>[];
     final items = {for (final item in _staticItems) item.key: item};
+    final installed = {
+      for (final row in data?.nativeModules ?? const <Map<String, Object?>>[])
+        if (row['id'] is String) row['id']: MarketCapability.fromJson({...row, 'is_installed': true}),
+    };
+    for (final mod in installed.values) {
+      items['installed/${mod.id}'] = _WorkbenchItem('installed/${mod.id}', mod.title,
+          'installed', Icons.view_in_ar_outlined, module: mod);
+    }
     if (!loading && !nav.hasError) {
-      for (final item in nav.data ?? const <MobileNavMenuItem>[]) {
-        if (_discoverHiddenKeys.contains(item.key)) continue;
+      for (final item in menu) {
+        if (installed.containsKey(item.modId) && item.source == 'mod' || _discoverHiddenKeys.contains(item.key)) continue;
         final group = _groups.containsKey(item.mobileGroup) ||
                 item.mobileGroup == 'computer'
             ? item.mobileGroup
             : 'business';
         if (item.key == 'ai-ecosystem' && !item.requiresDesktop &&
-            !nav.data!.any((e) => e.key == 'mod-store' || isNativeMarketPath(e.path))) {
+            !menu.any((e) => e.key == 'mod-store' || isNativeMarketPath(e.path))) {
           items['mod-store'] = const _WorkbenchItem('mod-store', 'AI 市场', 'business',
               Icons.storefront_outlined, path: '/mod-store');
         }
@@ -240,7 +264,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           existing?.group ?? group,
           existing?.icon ?? _iconFor(item),
           path: item.path.trim().isNotEmpty
-              ? _nativeBusinessPath(item.path, nav.data ?? const [])
+              ? _nativeBusinessPath(item.path, menu)
               : _authorizedRouteFallbacks[item.key] ?? existing?.path ?? '',
           requiresDesktop: item.requiresDesktop,
           employeeGraphPath: item.employeeGraphPath,
@@ -274,7 +298,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   '应用加载失败',
                   '任务与基础入口仍可使用',
                   () => setState(() {
-                    _navMenuFuture = _loadScoped(_repository.loadNavMenu);
+                    _navMenuFuture = _loadScoped(_repository.loadWorkbench);
                   }),
                 ),
               ]),
@@ -315,6 +339,40 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         ],
       ),
     );
+  }
+
+  Widget _platform(MobileNavMenuData? data, bool failed, AsyncSnapshot<List<MobileDesktopDevice>> devices) {
+    final groups = <String, List<_WorkbenchItem>>{};
+    void add(_WorkbenchItem item) {
+      if (item.title.toLowerCase().contains(_search ?? '')) {
+        groups.putIfAbsent(item.group, () => []).add(item);
+      }
+    }
+    if (data != null && data.items.any((item) => item.source == 'core' && item.key == 'admin-entitlements')) {
+      for (final item in platformPages) {
+        if (item.key == 'chat') continue;
+        add(item.key == 'ai-ecosystem'
+            ? const _WorkbenchItem('mod-store', 'AI 市场', '工程', Icons.storefront_outlined, path: '/mod-store')
+            : item);
+        if (item.key == 'im') {
+          add(const _WorkbenchItem('admin-cs', '专属客服', '工单', Icons.support_agent));
+        }
+
+      }
+    }
+    return RefreshIndicator(onRefresh: _refresh, child: ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      children: [
+        if (_search == null) _assistantCard(),
+        if (failed) _status('管理菜单加载失败', '', _refresh)
+        else if (data == null) const LinearProgressIndicator()
+        else if (groups.isEmpty) _status(_search == null ? '暂无管理权限' : '没有找到匹配的入口', '', null)
+        else for (final group in groups.entries) ...[
+          _heading(group.key),
+          _groupPanel(group.value, devices),
+        ],
+      ],
+    ));
   }
 
   Widget _heading(String title) => Padding(
@@ -560,10 +618,24 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   );
 
   void _open(_WorkbenchItem item) {
+    if (platformPages.contains(item)) {
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => switch (item.key) {
+        'im' => ImMessengerScreen(repository: _repository),
+        'settings' => SettingsScreen(api: _repository.client),
+        'employee-workflow' => EmployeeWorkspaceScreen(repository: _repository),
+        'ai-ecosystem' => MarketListScreen(repository: _repository),
+        'admin-entitlements' => PlatformUsers(_repository),
+        _ => PlatformPanel(_repository, item.key, item.title, item.icon),
+      }));
+      return;
+    }
+    if (item.module != null) {
+      openModule(context, _repository, item.module!);
+      return;
+    }
     if (item.key == 'mod-store' || isNativeMarketPath(item.path)) {
       Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => MarketListScreen(repository: _repository)))
-          .then((_) { if (mounted) unawaited(_refresh()); });
+          builder: (_) => MarketListScreen(repository: _repository)));
       return;
     }
     final inventory = nativeInventoryModForPath(item.path);
@@ -625,6 +697,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
     final Widget screen;
     switch (item.key) {
+      case 'admin-cs':
+        screen = AdminCsConsoleScreen(repository: _repository);
       case 'employee-workflow':
       case 'workflow-employee-space':
         screen = EmployeeWorkspaceScreen(
@@ -672,9 +746,11 @@ class _WorkbenchItem {
     this.icon, {
     this.path = '',
     this.employeeGraphPath,
+    this.module,
     this.subtitle = '',
     this.requiresDesktop = false,
   });
+  final MarketCapability? module;
   final String key, title, group, path, subtitle;
   final String? employeeGraphPath;
   final IconData icon;
@@ -701,3 +777,29 @@ String _lastSeen(String raw) {
   String two(int value) => value.toString().padLeft(2, '0');
   return '${parsed.year}-${two(parsed.month)}-${two(parsed.day)} ${two(parsed.hour)}:${two(parsed.minute)}';
 }
+
+// Offline projection of config/core_navigation.json, checked by workbench_screen_test.
+const platformPages = [
+  _WorkbenchItem('chat', '智能对话', '小X对话', Icons.chat_outlined, path: '/admin/chat'),
+  _WorkbenchItem('market-overview', '市场总览', '经营', Icons.insights_outlined, path: '/admin/market-overview'),
+  _WorkbenchItem('founder-autonomy', '创始人状态', '经营', Icons.explore_outlined, path: '/admin/founder-autonomy'),
+  _WorkbenchItem('server-functions', '每日摘要', '经营', Icons.article_outlined, path: '/admin/server-functions'),
+  _WorkbenchItem('data-sources', '客来来', '经营', Icons.contact_page_outlined, path: '/admin/data-sources'),
+  _WorkbenchItem('live-studio', '小X直播', '经营', Icons.live_tv_outlined, path: '/admin/live-studio'),
+  _WorkbenchItem('customer-service-tickets', '客服工单 · 客户反馈', '工单', Icons.confirmation_number_outlined, path: '/admin/customer-service-tickets'),
+  _WorkbenchItem('im', '信息', '工单', Icons.mail_outline, path: '/admin/im'),
+  _WorkbenchItem('approval-hub', '自治审批中心', '工单', Icons.fact_check_outlined, path: '/admin/autonomy-approval-hub'),
+  _WorkbenchItem('employee-workflow', '编制工作台', '工程', Icons.account_tree_outlined, path: '/admin/employee-workbench'),
+  _WorkbenchItem('employee-autonomy', '员工自治', '工程', Icons.groups_outlined, path: '/admin/employee-autonomy'),
+  _WorkbenchItem('duty-roster-graph', '员工可视化', '工程', Icons.hub_outlined, path: '/admin/duty-roster-graph'),
+  _WorkbenchItem('workflow-visualization', '流程可视化', '工程', Icons.schema_outlined, path: '/admin/workflow-visualization'),
+  _WorkbenchItem('tools', '工具表', '工程', Icons.build_outlined, path: '/admin/tools'),
+  _WorkbenchItem('ai-ecosystem', '智能生态', '工程', Icons.auto_awesome_outlined, path: '/admin/ai-ecosystem'),
+  _WorkbenchItem('persy-knowledge', '知识库', '工程', Icons.menu_book_outlined, path: '/admin/persy/knowledge'),
+  _WorkbenchItem('chat-debug', '对话调试', '工程', Icons.bug_report_outlined, path: '/admin/chat-debug'),
+  _WorkbenchItem('delivery-center', '客户交付中心', '交付', Icons.local_shipping_outlined, path: '/admin/delivery-center'),
+  _WorkbenchItem('xcmax-admin', '服务器后台总览', '系统', Icons.dns_outlined, path: '/admin/xcmax-admin'),
+  _WorkbenchItem('admin-entitlements', '用户管理', '系统', Icons.manage_accounts_outlined, path: '/admin/entitlements'),
+  _WorkbenchItem('desktop-runtime', '桌面运行时', '系统', Icons.desktop_windows_outlined, path: '/admin/desktop-runtime'),
+  _WorkbenchItem('settings', '系统设置', '系统', Icons.settings_outlined, path: '/admin/settings'),
+];

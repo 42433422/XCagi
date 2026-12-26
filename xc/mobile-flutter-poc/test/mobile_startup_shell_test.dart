@@ -410,30 +410,49 @@ void main() {
     }
   });
 
-  testWidgets('clean startup and refusal make no app config requests',
-      (tester) async {
-    final api = _FakeStartupApi(
-      session: const MobileSessionData(),
-      config: _appConfig('1'),
-      delayedConfig: Completer<MobileAppConfigData>().future,
-    );
-    final app = MobileStartupApp(
-      repository: _StartupRepository(api),
-      enableBiometricGate: false,
-    );
-    await tester.pumpWidget(app);
+  testWidgets('first launch shows Earth login and optional links without accepting or networking', (tester) async {
+    final api = _FakeStartupApi(session: const MobileSessionData(), config: _appConfig('1'));
+    final repo = _StartupRepository(api);
+    final opened = <Uri>[];
+    await tester.pumpWidget(MobileStartupApp(repository: repo, enableBiometricGate: false,
+      openLegalDocument: (_, __, url) async { opened.add(url); return true; }));
     await tester.pumpAndSettle();
-    expect(find.text('不同意'), findsOneWidget);
-    expect(find.text('密码登录'), findsNothing);
-    await tester.tap(find.text('不同意'));
+    expect(find.image(const AssetImage('assets/brand/login-earth.jpg')), findsOneWidget);
+    expect(find.text('同意并继续'), findsNothing);
+    await tester.tap(find.text('隐私政策'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('你已拒绝'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
-    await tester.pumpWidget(app);
+    expect(opened.single.path, '/privacy.html');
+    await tester.tap(find.text('密码登录'));
     await tester.pumpAndSettle();
-    expect(find.text('不同意'), findsOneWidget);
     expect(api.configCalls, 0);
     expect(api.acceptedVersions, isEmpty);
+    expect(repo.logins, isEmpty);
+    expect(find.byKey(const ValueKey('auth-legal-consent-checkbox')), findsNothing);
+    expect(find.text('同意并登录'),findsOneWidget);
+  });
+
+  testWidgets('one password submission starts the first login without opening a document', (tester) async {
+    final config = Completer<MobileAppConfigData>();
+    final api = _FakeStartupApi(session: const MobileSessionData(),
+        config: _appConfig('1'), delayedConfig: config.future);
+    final repo = _StartupRepository(api);
+    await tester.pumpWidget(MobileStartupApp(repository: repo, enableBiometricGate: false,
+        openLegalDocument: (_, __, ___) async => fail('Unexpected reader')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('密码登录'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'demo');
+    await tester.enterText(find.byType(TextField).last, 'password');
+    await tester.pump();
+    await tester.ensureVisible(find.text('同意并登录'));
+    await tester.tap(find.text('同意并登录'));
+    await tester.pump();
+    expect(api.acceptedVersions, ['1']);
+    expect(repo.logins, isEmpty);
+    config.complete(_appConfig('1'));
+    await tester.pumpAndSettle();
+    expect(repo.logins.single['username'], 'demo');
+    expect(api.configCalls, 1);
   });
 
   testWidgets('new remote version is gated before auth and saved once',
@@ -449,7 +468,8 @@ void main() {
     ));
     await tester.pumpAndSettle();
     expect(api.configCalls, 0);
-    await _agree(tester);
+    await tester.tap(find.text('同意并扫码登录'));
+    await tester.pumpAndSettle();
     expect(api.acceptedVersions, ['1']);
     expect(find.text('密码登录'), findsNothing);
     await _agree(tester);
@@ -638,7 +658,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(opened, isEmpty);
-    expect(find.text('不同意'), findsOneWidget);
+    expect(find.text('同意并继续'), findsOneWidget);
 
     await _agree(tester);
 
@@ -725,7 +745,7 @@ void main() {
     await tester.pump();
 
     expect(repository.pairingAttempts, isEmpty);
-    expect(find.text('不同意'), findsOneWidget);
+    expect(find.text('同意并继续'), findsOneWidget);
 
     await _agree(tester);
 
@@ -770,10 +790,8 @@ Future<bool> _readableLegal(
     true;
 
 Future<void> _agree(WidgetTester tester) async {
-  for (final label in ['《用户协议与隐私政策》', '同意并继续']) {
-    await tester.tap(find.text(label));
-    await tester.pumpAndSettle();
-  }
+  await tester.tap(find.text('同意并继续'));
+  await tester.pumpAndSettle();
 }
 
 MobileAppConfigData _appConfig(String legalVersion) {
