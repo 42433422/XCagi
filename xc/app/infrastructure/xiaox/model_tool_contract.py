@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import Any, NoReturn, get_args
 
 from fastapi import HTTPException
+from xcagi_core import delta_channel
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
+from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
-# 0.171 registers these local helper functions even when no business permission
-# was granted to them. Keep the model's catalog limited to the bound MCP bridge.
-# Unknown functions still fail admission; this list is tied to the pinned CLI.
+# Native plans only report progress. Business effects still require the bound MCP bridge.
+_FLAT_TOOLS = {"update_plan", *(f"mcp__xcmax__{name}" for name in XIAOX_TOOL_NAMES)}
 _LOCAL_HELPERS = frozenset(
     {
         "list_mcp_resources",
@@ -38,50 +39,32 @@ class _ModelOutputItemError(ValueError):
         self.diagnostic = {"reason": reason, **fields}
 
 
-def _validate_tools(tools: Any) -> None:
-    from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
-
-    if not isinstance(tools, list):
-        raise HTTPException(400, "Invalid model tool list")
-    for tool in tools:
-        if not isinstance(tool, dict):
-            raise HTTPException(400, "Invalid model tool")
-        name = tool.get("name", "")
-        # Xiaox can group MCP functions in a namespace. Only our bridge is valid.
-        if tool.get("type") == "namespace" and name == "mcp__xcmax":
-            children = tool.get("tools")
-            if not isinstance(children, list) or any(
-                not isinstance(item, dict) for item in children
-            ):
-                raise HTTPException(400, "Invalid model tool namespace")
-            _validate_tools(
-                [{**item, "name": f"mcp__xcmax__{item.get('name', '')}"} for item in children]
-            )
-        elif tool.get("type") != "function" or name not in {
-            f"mcp__xcmax__{item}" for item in XIAOX_TOOL_NAMES
-        }:
-            raise HTTPException(403, "Only the controlled XCMAX MCP tools are allowed")
-
-
 def _controlled_tools(tools: Any) -> list[dict[str, Any]]:
     if not isinstance(tools, list):
         raise HTTPException(400, "Invalid model tool list")
-    controlled = [
-        tool
-        for tool in tools
-        if not (
-            isinstance(tool, dict)
-            and tool.get("type") == "function"
-            and tool.get("name") in _LOCAL_HELPERS
-        )
-    ]
-    _validate_tools(controlled)
+    controlled = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name", ""), str):
+            raise HTTPException(400, "Invalid model tool")
+        name, kind = tool.get("name"), tool.get("type")
+        if kind == "function" and name in _LOCAL_HELPERS:
+            continue
+        if kind == "namespace" and name == "mcp__xcmax":
+            children = tool.get("tools")
+            if not isinstance(children, list) or any(not isinstance(c, dict) for c in children):
+                raise HTTPException(400, "Invalid model tool namespace")
+            if any(
+                c.get("type") != "function" or c.get("name") not in XIAOX_TOOL_NAMES
+                for c in children
+            ):
+                raise HTTPException(403, "Only bound MCP functions are allowed")
+        elif kind != "function" or name not in _FLAT_TOOLS:
+            raise HTTPException(403, "Only approved runtime tools are allowed")
+        controlled.append(tool)
     return controlled
 
 
 def _validate_output_item(item: Any) -> None:
-    from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
-
     if not isinstance(item, dict):
         raise _ModelOutputItemError("item_not_object")
     kind = item.get("type")
@@ -101,10 +84,9 @@ def _validate_output_item(item: Any) -> None:
             "item_type_not_allowed", item_type=kind if known_type else "unrecognized"
         )
     name, namespace = item.get("name"), item.get("namespace")
-    flat_names = {f"mcp__xcmax__{tool}" for tool in XIAOX_TOOL_NAMES}
     if isinstance(name, str) and (
         (namespace == "mcp__xcmax" and name in XIAOX_TOOL_NAMES)
-        or (namespace in (None, "") and name in flat_names)
+        or (namespace in (None, "") and name in _FLAT_TOOLS)
     ):
         return
     raise _ModelOutputItemError(
@@ -112,7 +94,7 @@ def _validate_output_item(item: Any) -> None:
         item_type=kind,
         namespace=namespace if namespace in (None, "", "mcp__xcmax") else "unrecognized",
         name=name
-        if isinstance(name, str) and name in flat_names.union(XIAOX_TOOL_NAMES, _LOCAL_HELPERS)
+        if isinstance(name, str) and name in _FLAT_TOOLS.union(XIAOX_TOOL_NAMES, _LOCAL_HELPERS)
         else "unrecognized",
     )
 
@@ -162,6 +144,7 @@ def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> lis
         for index, item in enumerate(output)
         if item.get("type") == "function_call"
     }
+    tool_ids = {output[i].get("id") for i in final_arguments} - {None}
     retained: list[bytes] = []
     seen: dict[tuple[str, int], str] = {}
     fragments: dict[int, list[str]] = {}
@@ -184,10 +167,15 @@ def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> lis
             "response.function_call_arguments.delta",
             "response.function_call_arguments.done",
         }
+        index, item_id = event.get("output_index"), event.get("item_id")
         if not (item_event or argument_event):
+            if delta_channel(str(kind)) and (
+                index is not None and (type(index) is not int or index in final_arguments)
+                or item_id is not None and (not isinstance(item_id, str) or item_id in tool_ids)
+            ):
+                conflict()
             retained.append(frame)
             continue
-        index = event.get("output_index")
         if type(index) is not int or not 0 <= index < len(output):
             conflict()
         final = output[index]
@@ -204,7 +192,7 @@ def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> lis
         else:
             if (
                 not final.get("id")
-                or event.get("item_id") != final["id"]
+                or item_id != final["id"]
                 or ("name" in event and event["name"] != final["name"])
             ):
                 conflict()

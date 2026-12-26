@@ -31,9 +31,8 @@ from app.application.agent_runtime.verification_budget import (
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
 from app.infrastructure.xiaox.stuck_detection import (
-    ToolStuckDetector,
     build_observation_record,
-    events_from_history,
+    loop_pattern,
     record_loop_stop,
 )
 
@@ -751,7 +750,7 @@ class XiaoxBindingStore:
                 return
             history = (history + [record])[-_TOOL_OBSERVATION_WINDOW:]
             stop_msg = _TOOL_STOP_MESSAGES["tool_loop_detected"]
-            if pattern := ToolStuckDetector(events_from_history(history)).detect():
+            if pattern := loop_pattern(history):
                 record_loop_stop(run, metadata, history, {"signal": pattern}, stop_msg)
                 return
             seen = list(metadata.get("tool_observation_seen") or [])

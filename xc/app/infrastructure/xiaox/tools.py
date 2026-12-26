@@ -566,16 +566,13 @@ class XiaoxToolBridge:
         preferred = {f"{tool}.query" for tool in batches}
         plan = binding.run.metadata.get("runtime_hierarchy")
         actor = binding.context.get("_actor_authorization") or {}
-        if not plan and (actor.get("market_authorization") or {}).get("account_kind") == "admin":
-            # These are ranking hints only. visible_actions still resolves the live actor,
-            # allowed actions, tenant and schema independently for every projection.
-            from app.application.desktop_consent import permits_admin_action
-
-            if permits_admin_action(actor, "computer_status"):
-                preferred.update(("desktop_automation.computer_status", "desktop_automation.computer_observe",
-                                  "desktop_automation.computer_execute"))
-            preferred.update(("market.overview", "delivery.overview", "enterprise_cognition.query", ".".join(OFFICE_ACTION)))
         if not plan:
+            from app.application.desktop_consent import allows
+
+            if allows(actor):
+                preferred.update(f"desktop_automation.computer_{op}" for op in ("status", "observe", "execute"))
+            if (actor.get("market_authorization") or {}).get("account_kind") == "admin":
+                preferred.update(("market.overview", "delivery.overview", "enterprise_cognition.query", ".".join(OFFICE_ACTION)))
             preferred.add("internet_search.query")
         if plan:
             try:

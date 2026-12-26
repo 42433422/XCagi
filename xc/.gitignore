@@ -330,3 +330,4 @@ assets/models/fastembed/
 
 # AIOPEN 语义草稿：生成物，审核后移入 overlay/generated/ 才提交
 app/application/aiopen/overlay/drafts/
+/packages/xcagi_core/target/

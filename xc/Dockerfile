@@ -9,7 +9,7 @@ FROM python:3.11-slim AS builder
 WORKDIR /build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
+    build-essential cargo rustc \
     && rm -rf /var/lib/apt/lists/*
 
 # 生产镜像用 server-api 锁定依赖；XCAGI/requirements.txt 含 -e .. 仅适合本地 editable 安装
@@ -81,7 +81,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    git \
+    git cargo rustc build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-server-api.txt requirements.txt

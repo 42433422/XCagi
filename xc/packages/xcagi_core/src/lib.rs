@@ -1,0 +1,206 @@
+//! XCAGI native turn reduction. See NOTICE for Codex 0.171.0 provenance.
+#[cfg(feature = "python")]
+use pyo3::prelude::*;
+use std::collections::{HashMap, HashSet};
+
+pub mod admission;
+pub mod employee;
+pub mod memory;
+pub mod recovery;
+mod stream;
+pub mod stuck;
+pub mod task;
+pub use stream::delta_channel;
+
+// Codex app-server-protocol v2/{turn,item}.rs. Only statusless variants
+// may derive their status from the authenticated notification.
+pub const TURN_ENDS: [&str; 3] = ["completed", "failed", "interrupted"];
+pub const ITEM_ENDS: [&str; 4] = [TURN_ENDS[0], TURN_ENDS[1], TURN_ENDS[2], "declined"];
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn observation_status(kind: &str, started: bool, status: Option<&str>) -> Option<&'static str> {
+    match status {
+        Some("inProgress") if started => Some("inProgress"),
+        Some(value) if !started => {
+            let allowed: &[&str] = if kind == "turn" {
+                &TURN_ENDS
+            } else {
+                &ITEM_ENDS
+            };
+            allowed.iter().copied().find(|&s| s == value)
+        }
+        None => match kind {
+            "agentMessage" | "contextCompaction" | "enteredReviewMode" | "exitedReviewMode"
+            | "functionCallOutput" | "hookPrompt" | "imageView" | "plan" | "reasoning"
+            | "sleep" | "subAgentActivity" | "userMessage" | "webSearch" => {
+                Some(if started { "inProgress" } else { "completed" })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// Adapted from Codex core/src/stream_events_utils.rs::assistant_message_is_final.
+// Unrecognized phases must not become a public reply.
+fn assistant_message_is_final(phase: Option<&str>, text: &str) -> bool {
+    match phase {
+        Some("final_answer") => true,
+        Some(_) => false,
+        None => !text.trim().is_empty(),
+    }
+}
+
+/// Identity-only observations. Transport notifications and committed receipts
+/// use separate instances so a network event cannot authorize a public reply.
+#[derive(Default)]
+#[cfg_attr(feature = "python", pyclass(module = "xcagi_core"))]
+pub struct TurnItems {
+    pending: HashMap<String, String>,
+    completed: HashSet<String>,
+}
+
+#[cfg_attr(feature = "python", pymethods)]
+impl TurnItems {
+    #[cfg(feature = "python")]
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start(&mut self, id: &str, kind: &str) {
+        if !self.completed.contains(id) && !self.pending.contains_key(id) {
+            self.pending.insert(id.to_owned(), kind.to_owned());
+        }
+    }
+
+    pub fn finish(&mut self, id: &str) -> bool {
+        let key = self
+            .pending
+            .remove_entry(id)
+            .map_or_else(|| id.to_owned(), |(key, _)| key);
+        self.completed.insert(key)
+    }
+
+    #[cfg(feature = "python")]
+    fn readback_indices(
+        &self,
+        expected: &str,
+        turn: &Bound<'_, pyo3::types::PyDict>,
+    ) -> PyResult<Vec<usize>> {
+        recovery::python::indices(self, expected, turn)
+    }
+
+    pub fn pending_kind(&self, id: &str) -> Option<&str> {
+        self.pending.get(id).map(String::as_str)
+    }
+
+    pub fn unsettled(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
+#[derive(Default)]
+#[cfg_attr(feature = "python", pyclass(module = "xcagi_core"))]
+pub struct TurnMessages {
+    items: TurnItems,
+    explicit: bool,
+    answer: String,
+}
+
+#[cfg_attr(feature = "python", pymethods)]
+impl TurnMessages {
+    #[cfg(feature = "python")]
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn delta(&mut self, id: &str) {
+        self.items.start(id, "agentMessage");
+    }
+
+    pub fn pending(&self, id: &str) -> bool {
+        self.items.pending_kind(id).is_some()
+    }
+
+    pub fn unsettled(&self) -> bool {
+        self.items.unsettled()
+    }
+
+    // Online form of sdk/python/_run.py::_final_assistant_response_from_items:
+    // last explicit final wins, otherwise keep the last visible unphased message.
+    pub fn complete(&mut self, id: &str, text: &str, phase: Option<&str>, settled: bool) {
+        if !self.items.finish(id) {
+            return;
+        }
+        if !settled {
+            self.answer.clear();
+            return;
+        }
+        if assistant_message_is_final(phase, text) && (phase.is_some() || !self.explicit) {
+            self.explicit = phase.is_some();
+            text.clone_into(&mut self.answer);
+        }
+    }
+
+    pub fn response(&self) -> &str {
+        if self.unsettled() {
+            ""
+        } else {
+            &self.answer
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymodule]
+fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    use pyo3::types::PyFrozenSet;
+    m.add("TURN_ENDS", PyFrozenSet::new(m.py(), TURN_ENDS)?)?;
+    m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
+    m.add_function(wrap_pyfunction!(observation_status, m)?)?;
+    m.add_function(wrap_pyfunction!(delta_channel, m)?)?;
+    m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
+    m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
+    m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
+    m.add_class::<memory::MemoryQuery>()?;
+    m.add_class::<TurnItems>()?;
+    m.add_class::<TurnMessages>()?;
+    m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
+    admission::register(m)?;
+    employee::register(m)?;
+    m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)
+}
+
+#[test]
+fn only_settled_answers_survive() {
+    let mut turn = TurnMessages::default();
+    turn.complete("a", "draft", Some("partial_answer"), true);
+    assert_eq!(turn.response(), "");
+    turn.complete("b", "legacy", None, true);
+    turn.delta("c");
+    assert_eq!(turn.response(), "");
+    turn.complete("c", "确认", Some("final_answer"), true);
+    turn.delta("c");
+    turn.complete("d", "late", None, true);
+    assert_eq!(turn.response(), "确认");
+}
+
+#[test]
+fn observations_require_original_status() {
+    assert_eq!(
+        observation_status("agentMessage", true, None),
+        Some("inProgress")
+    );
+    assert_eq!(observation_status("mcpToolCall", false, None), None);
+    assert_eq!(observation_status("turn", false, Some("declined")), None);
+    assert_eq!(
+        observation_status("fileChange", false, Some("declined")),
+        Some("declined")
+    );
+    assert_eq!(
+        observation_status("agentMessage", false, Some("inProgress")),
+        None
+    );
+}

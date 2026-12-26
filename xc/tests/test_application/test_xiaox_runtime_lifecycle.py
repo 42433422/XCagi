@@ -228,6 +228,47 @@ def test_transport_interruption_has_durable_unknown_terminal(
     assert run_state_dimensions(store.run)["execution_status"] == "unknown"
 
 
+def test_native_completion_contract_matches_pinned_codex_item_variants():
+    from typing import get_args
+
+    from openai_codex.generated.v2_all import ThreadItem, TurnStatus
+    from xcagi_core import TURN_ENDS, observation_status
+
+    assert {v.value for v in TurnStatus if v != TurnStatus.in_progress} == TURN_ENDS
+    for item in get_args(ThreadItem.model_fields["root"].annotation):
+        kind, = get_args(item.model_fields["type"].annotation)
+        assert observation_status(kind, False, None) == (
+            None if "status" in item.model_fields else "completed"
+        ), kind
+
+
+def test_native_answers_match_pinned_codex_for_every_three_message_phase_order():
+    from itertools import product
+
+    from openai_codex._run import _final_assistant_response_from_items
+    from openai_codex.generated.v2_all import MessagePhase, ThreadItem
+    from xcagi_core import TurnMessages
+
+    for phases in product([None, *MessagePhase], repeat=3):
+        turn, items = TurnMessages(), []
+        for i, phase in enumerate(phases):
+            item = {"type": "agentMessage", "id": str(i), "text": f"答复{i}", "phase": phase}
+            items.append(ThreadItem.model_validate(item))
+            turn.complete(item["id"], item["text"], phase and phase.value, True)
+        assert turn.response() == (_final_assistant_response_from_items(items) or ""), phases
+
+
+@pytest.mark.parametrize("phase", ["partial_answer", "commentary", None, "final_answer"])
+def test_turn_preserves_explicit_final_over_late_nonfinal(setup_runtime, phase):
+    start, message, finish = completed("已确认")
+    message["payload"]["item"]["phase"] = "final_answer"
+    later = {"id": "later", "type": "agentMessage", "text": "后到", "phase": phase}
+    events = [start, message, event("item/completed", {"item": later}), finish]
+    _, transport, result = _reply(setup_runtime, events)
+    assert result["ok"] and len(transport.inputs) == 1
+    assert result["output"] == ("后到" if phase == "final_answer" else "已确认")
+
+
 @pytest.mark.parametrize("phase", ["final_answer", "commentary"])
 def test_late_delta_cannot_change_completed_message_or_block_final_answer(setup_runtime, phase):
     start, message, finish = completed("原始完整答复")

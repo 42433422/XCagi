@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from xcagi_core import TURN_ENDS, TurnItems, TurnMessages, notice_scope
+
 from app.infrastructure.xiaox.launcher import (
     WindowsRuntimeJob,
     launch_arguments,
@@ -139,49 +141,17 @@ def _deny_runtime_approval(method: str, _params: dict | None) -> dict:
     return {}  # No affirmative authorization for an unknown server request.
 
 
-def _event_turn(payload: dict[str, Any], thread_id: str, turn_id: str = "") -> str:
-    """Validate every declared identity before attaching the host's scope.
-
-    SDK 0.171 routes known and unknown notices by one selected turn identity.
-    Product adapters must reject conflicting fields instead of masking them
-    with the currently selected thread/turn. This never schedules or retries.
-    """
-    if payload.get("threadId") != thread_id:
-        raise XiaoxTransportError(
-            "xiaox_scope_mismatch",
-            "Runtime event belongs to a different thread",
-            outcome_unknown=True,
-        )
-    identities = [payload["turnId"]] if "turnId" in payload else []
-    if "turn" in payload:
-        turn = payload["turn"]
-        identities.append(turn.get("id") if isinstance(turn, dict) else None)
-    if not identities or any(
-        not isinstance(value, str) or not value.strip() for value in identities
-    ):
-        raise XiaoxTransportError(
-            "xiaox_invalid_event", "Runtime event has no valid turn identity", outcome_unknown=True
-        )
-    if any(value != (turn_id or identities[0]) for value in identities):
-        raise XiaoxTransportError(
-            "xiaox_scope_mismatch",
-            "Runtime event belongs to a different turn",
-            outcome_unknown=True,
-        )
-    item_ids = [payload["itemId"]] if "itemId" in payload else []
-    if "item" in payload:
-        item = payload["item"]
-        item_ids.append(item.get("id") if isinstance(item, dict) else None)
-    if item_ids and (
-        any(not isinstance(value, str) or not value.strip() for value in item_ids)
-        or any(value != item_ids[0] for value in item_ids)
-    ):
-        raise XiaoxTransportError(
-            "xiaox_invalid_event",
-            "Runtime event has conflicting item identity",
-            outcome_unknown=True,
-        )
-    return str(identities[0])
+def _notice(notice: Any, thread_id: str, turn_id: str, *, exclude_unset: bool = True):
+    """Validate every declared identity, even on unknown SDK notifications."""
+    raw = notice.payload
+    payload = (
+        raw.model_dump(by_alias=True, mode="json", exclude_unset=exclude_unset)
+        if hasattr(raw, "model_dump") else dict(raw.params)
+    )
+    try:
+        return payload, notice_scope(thread_id, turn_id, payload)
+    except ValueError as exc:
+        raise XiaoxTransportError(str(exc), "Invalid notification identity", outcome_unknown=True) from exc
 
 
 def _close_sdk_client(client: Any, job: WindowsRuntimeJob | None = None) -> None:
@@ -281,34 +251,16 @@ class XiaoxTransport:
             'otel.exporter = "none"',
             "agents.enabled = false",
             "tools.experimental_request_user_input.enabled = false",
-            "tools.update_plan.enabled = false",
-            "features.api_key_model_discovery = false",
-            "features.api_key_cyber_access_programs = false",
-            "features.shell_tool = false",
-            "features.shell_snapshot = false",
-            "features.unified_exec = false",
-            "features.apply_patch_freeform = false",
-            "features.default_mode_request_user_input = false",
-            "features.goals = false",
-            "features.view_image = false",
-            "features.browser_use = false",
-            "features.computer_use = false",
-            "features.image_generation = false",
-            "features.code_mode = false",
-            "features.apps = false",
-            "features.plugins = false",
-            "features.remote_plugin = false",
-            "features.hooks = false",
-            "features.memories = false",
-            "features.memory_tool = false",
-            "features.multi_agent = false",
-            "features.multi_agent_v2 = false",
-            "features.request_permissions_tool = false",
-            "features.skill_search = false",
+            "tools.update_plan.enabled = true",
             "features.skip_host_skill_discovery = true",
-            "features.skill_mcp_dependency_install = false",
-            "features.search_tool = false",
-            "features.tool_search = false",
+            *(f"features.{name} = false" for name in (
+                "api_key_model_discovery", "api_key_cyber_access_programs", "shell_tool",
+                "shell_snapshot", "unified_exec", "apply_patch_freeform", "default_mode_request_user_input",
+                "goals", "view_image", "browser_use", "computer_use", "image_generation", "code_mode",
+                "apps", "plugins", "remote_plugin", "hooks", "memories", "memory_tool", "multi_agent",
+                "multi_agent_v2", "request_permissions_tool", "skill_search", "skill_mcp_dependency_install",
+                "search_tool", "tool_search",
+            )),
             "plugins._default.enabled = false",
             "skills.include_instructions = false",
             "skills.bundled.enabled = false",
@@ -464,6 +416,15 @@ class XiaoxTransport:
                 code, "Xiaox runtime request failed", outcome_unknown=outcome_unknown
             ) from None
 
+    async def _next_notice(self, receive: Callable, route: Any) -> Any:
+        # The turn deadline, not the short RPC timeout, covers real model latency.
+        notice = await self._call(
+            receive, route, timeout=self.config.turn_timeout_seconds, outcome_unknown=True
+        )
+        if notice is None:
+            raise XiaoxTransportError("xiaox_connection_lost", "Notification EOF", outcome_unknown=True)
+        return notice
+
     def _thread_params(self, instructions: str | None) -> dict:
         if self._client is None or self.thread_id:
             raise XiaoxTransportError(
@@ -491,14 +452,7 @@ class XiaoxTransport:
         actual = result.model_dump(
             by_alias=True,
             mode="json",
-            include={
-                "model_provider",
-                "model",
-                "cwd",
-                "approval_policy",
-                "sandbox",
-                "instruction_sources",
-            },
+            include={"model_provider", "model", "cwd", "approval_policy", "sandbox", "instruction_sources"},
         )
         if (
             actual.get("modelProvider") != _PROVIDER
@@ -578,8 +532,6 @@ class XiaoxTransport:
 
     async def _read_terminal_turn(self, turn_id: str) -> dict[str, Any] | None:
         """Read the original scoped turn, never start a second execution."""
-        from openai_codex.generated.v2_all import ThreadReadResponse
-
         try:
             async with asyncio.timeout(min(self.config.timeout_seconds, 5.0)):
                 # The notification can disappear just before the original turn
@@ -589,56 +541,32 @@ class XiaoxTransport:
                         await asyncio.sleep(delay)
                     try:
                         response = await self._call(
-                            self._client.request,
-                            "thread/read",
-                            {"threadId": self.thread_id, "includeTurns": True},
-                            response_model=ThreadReadResponse,
+                            self._client.thread_read, self.thread_id, include_turns=True
                         )
                     except XiaoxTransportError:
                         return None
-                    thread = response.thread.model_dump(
-                        by_alias=True, mode="json", exclude_unset=True
-                    )
-                    if thread.get("id") != self.thread_id:
+                    if response.thread.id != self.thread_id:
                         raise XiaoxTransportError(
                             "xiaox_scope_mismatch", "Readback belongs to another thread",
                             outcome_unknown=True,
                         )
-                    matches = [row for row in thread.get("turns", []) if row.get("id") == turn_id]
+                    matches = [turn for turn in response.thread.turns if turn.id == turn_id]
                     if len(matches) != 1:
                         return None
-                    status = matches[0].get("status")
-                    if status in {"completed", "failed", "interrupted"}:
-                        return matches[0]
+                    status = matches[0].status.value
+                    if status in TURN_ENDS:
+                        return matches[0].model_dump(by_alias=True, mode="json", exclude_unset=True)
                     if status != "inProgress":
                         return None
         except TimeoutError:
             return None
         return None
 
-    def _readback_items(self, turn: dict[str, Any], open_items: dict[str, str]):
+    def _readback_items(self, turn: dict[str, Any], observations: TurnItems):
         """Recover observed items only from the full original native terminal turn."""
-        from app.infrastructure.xiaox.lifecycle import native_snapshot_item_terminal
-
-        if (
-            turn.get("id") != self.turn_id
-            or turn.get("status") != "completed"
-            or turn.get("itemsView") != "full"
-        ):
-            return
-        items = turn.get("items") or []
-        # Keep native order, not lexical item ID order. Duplicate identities,
-        # changed types and unfinished bodies are not completion evidence.
-        for item in items:
-            identity = item.get("id")
-            if identity not in open_items or item.get("type") != open_items[identity]:
-                continue
-            if sum(row.get("id") == identity for row in items) != 1:
-                continue
-            if not native_snapshot_item_terminal(item):
-                continue
-            if item["type"] == "agentMessage" and not isinstance(item.get("text"), str):
-                continue
+        for index in observations.readback_indices(self.turn_id, turn):
+            item = turn["items"][index]
+            identity = item["id"]
             yield {
                 "method": "item/completed",
                 "thread_id": self.thread_id,
@@ -647,10 +575,10 @@ class XiaoxTransport:
                 "observation_source": "native_snapshot",
                 "payload": {"threadId": self.thread_id, "turnId": self.turn_id, "item": item},
             }
-            del open_items[identity]
+            observations.finish(identity)
 
     def _terminal_readback_events(
-        self, terminal: dict[str, Any], open_items: dict[str, str]
+        self, terminal: dict[str, Any], observations: TurnItems
     ) -> Iterator[dict[str, Any]]:
         """Project the original native terminal and only its observed items."""
         yield {
@@ -659,9 +587,9 @@ class XiaoxTransport:
             "turn_id": self.turn_id,
             "observation_source": "native_snapshot",
             "payload": {"threadId": self.thread_id, "turn": terminal},
-            "terminal_readback_pending": bool(terminal["status"] == "completed" and open_items),
+            "terminal_readback_pending": terminal["status"] == "completed" and observations.unsettled(),
         }
-        yield from self._readback_items(terminal, open_items)
+        yield from self._readback_items(terminal, observations)
 
     async def stream_turn(
         self,
@@ -679,50 +607,31 @@ class XiaoxTransport:
         self._streaming = True
         completed = False
         client = self._client
-        open_items: dict[str, str] = {}
-        completed_items: set[str] = set()
+        observations = TurnItems()
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
-                if goal_feedback is None:
-                    from openai_codex.generated.v2_all import TurnStartParams
+                from openai_codex.generated.v2_all import (
+                    FunctionCallOutputBody,
+                    TurnStartParams,
+                    TurnToolOutput,
+                )
 
-                    params = (
-                        TurnStartParams(
-                            thread_id=self.thread_id, input=[], output_schema=output_schema
-                        )
-                        if output_schema
-                        else None
-                    )
-                    start_options: dict[str, Any] = {"params": params} if params else {}
-                    result = await self._call(
-                        client.turn_start,
-                        self.thread_id,
-                        text,
-                        **start_options,
-                        outcome_unknown=True,
-                    )
-                else:
-                    from openai_codex.generated.v2_all import (
-                        FunctionCallOutputBody,
-                        TurnStartParams,
-                        TurnToolOutput,
-                    )
-
-                    # Same tool-level input as SDK ExternalMessage, with our low-level
-                    # client's deny-by-default approval handler still in place.
+                params = None
+                if output_schema or goal_feedback is not None:
                     params = TurnStartParams(
                         thread_id=self.thread_id,
                         input=[],
-                        tool_output=TurnToolOutput(
+                        output_schema=output_schema or None,
+                        tool_output=None if goal_feedback is None else TurnToolOutput(
                             name="verify_runtime_goal",
                             output=FunctionCallOutputBody(root=goal_feedback),
                             retain=False,
                         ),
-                        output_schema=output_schema or None,
                     )
-                    result = await self._call(
-                        client.turn_start, self.thread_id, [], params, outcome_unknown=True
-                    )
+                result = await self._call(
+                    client.turn_start, self.thread_id, text if text is not None else [], params,
+                    outcome_unknown=True,
+                )
                 self.turn_id = result.turn.id
                 if not isinstance(self.turn_id, str) or not self.turn_id.strip():
                     raise XiaoxTransportError(
@@ -742,22 +651,8 @@ class XiaoxTransport:
                     },
                 }
                 while True:
-                    # A notification wait covers real model latency; the turn budget
-                    # below is the only ceiling. A short per-call limit would turn a
-                    # slow model into an unsettled (unknown) business outcome.
                     try:
-                        notice = await self._call(
-                            client.next_turn_notification,
-                            self.turn_id,
-                            outcome_unknown=True,
-                            timeout=self.config.turn_timeout_seconds,
-                        )
-                        if notice is None:
-                            raise XiaoxTransportError(
-                                "xiaox_connection_lost",
-                                "Xiaox notification stream reached EOF",
-                                outcome_unknown=True,
-                            )
+                        notice = await self._next_notice(client.next_turn_notification, self.turn_id)
                     except XiaoxTransportError as exc:
                         if exc.code not in {"xiaox_connection_lost", "xiaox_request_failed", "xiaox_timeout"}:
                             raise
@@ -765,15 +660,10 @@ class XiaoxTransport:
                         if terminal is None:
                             raise
                         completed = True
-                        for recovered in self._terminal_readback_events(terminal, open_items):
+                        for recovered in self._terminal_readback_events(terminal, observations):
                             yield recovered
                         break
-                    payload = notice.payload
-                    if hasattr(payload, "model_dump"):
-                        payload = payload.model_dump(by_alias=True, mode="json", exclude_unset=True)
-                    else:
-                        payload = dict(payload.params)
-                    _event_turn(payload, self.thread_id, self.turn_id)
+                    payload, _ = _notice(notice, self.thread_id, self.turn_id)
                     if notice.method == "turn/started":
                         continue
                     event = {
@@ -782,26 +672,18 @@ class XiaoxTransport:
                         "turn_id": self.turn_id,
                         "payload": payload,
                     }
-                    if isinstance(payload.get("item"), dict):
-                        event["item_id"] = payload["item"].get("id")
-                    elif "itemId" in payload:
-                        event["item_id"] = payload["itemId"]
-                    identity = event.get("item_id")
-                    if notice.method == "item/completed" and identity:
-                        completed_items.add(identity)
-                        open_items.pop(identity, None)
-                    elif identity and identity not in completed_items:
-                        if notice.method == "item/started":
-                            open_items.setdefault(identity, payload["item"]["type"])
+                    item = payload.get("item", {})
+                    if identity := item.get("id") or payload.get("itemId"):
+                        event["item_id"] = identity
+                        if notice.method == "item/completed":
+                            observations.finish(identity)
+                        elif notice.method == "item/started":
+                            observations.start(identity, item["type"])
                         elif notice.method == "item/agentMessage/delta":
-                            open_items.setdefault(identity, "agentMessage")
+                            observations.start(identity, "agentMessage")
                     if notice.method == "turn/completed":
                         turn = payload.get("turn", {})
-                        if turn.get("id") != self.turn_id or turn.get("status") not in {
-                            "completed",
-                            "failed",
-                            "interrupted",
-                        }:
+                        if turn.get("id") != self.turn_id or turn.get("status") not in TURN_ENDS:
                             raise XiaoxTransportError(
                                 "xiaox_invalid_event",
                                 "Runtime completion is invalid",
@@ -810,17 +692,17 @@ class XiaoxTransport:
                         # Persist the authenticated terminal before any optional
                         # readback can block, fail, or be cancelled by the host.
                         completed = True
-                        event["terminal_readback_pending"] = bool(
-                            turn["status"] == "completed" and open_items
+                        event["terminal_readback_pending"] = (
+                            turn["status"] == "completed" and observations.unsettled()
                         )
                         yield event
                         if event["terminal_readback_pending"]:
-                            for recovered in self._readback_items(turn, open_items):
+                            for recovered in self._readback_items(turn, observations):
                                 yield recovered
-                            if open_items:
+                            if observations.unsettled():
                                 terminal = await self._read_terminal_turn(self.turn_id)
                                 if terminal and terminal["status"] == turn["status"]:
-                                    for recovered in self._readback_items(terminal, open_items):
+                                    for recovered in self._readback_items(terminal, observations):
                                         yield recovered
                         break
                     yield event
@@ -838,7 +720,7 @@ class XiaoxTransport:
                 terminal = await self._read_terminal_turn(self.turn_id)
                 if terminal is not None:
                     completed = True
-                    for recovered in self._terminal_readback_events(terminal, open_items):
+                    for recovered in self._terminal_readback_events(terminal, observations):
                         yield recovered
                     return
             raise XiaoxTransportError(
@@ -881,36 +763,14 @@ class XiaoxTransport:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 await self._call(client.thread_compact, self.thread_id, outcome_unknown=True)
                 while True:
-                    notice = await self._call(
-                        client.next_goal_notification,
-                        subscription,
-                        timeout=self.config.turn_timeout_seconds,
-                        outcome_unknown=True,
-                    )
-                    if notice is None:
-                        raise XiaoxTransportError(
-                            "xiaox_connection_lost",
-                            "Xiaox compaction notification stream reached EOF",
-                            outcome_unknown=True,
-                        )
-                    payload = notice.payload
-                    if hasattr(payload, "model_dump"):
-                        payload = payload.model_dump(by_alias=True, mode="json")
-                    else:
-                        payload = dict(payload.params)
-                    compact_turn = _event_turn(payload, self.thread_id, compact_turn)
+                    notice = await self._next_notice(client.next_goal_notification, subscription)
+                    payload, compact_turn = _notice(notice, self.thread_id, compact_turn, exclude_unset=False)
                     if (
                         notice.method == "item/completed"
                         and payload.get("item", {}).get("type") == "contextCompaction"
                     ):
                         item_id = payload["item"].get("id")
-                        if (
-                            not isinstance(item_id, str)
-                            or not item_id.strip()
-                            or len(item_id) > 256
-                            or payload.get("itemId", item_id) != item_id
-                            or (compact_item_id and compact_item_id != item_id)
-                        ):
+                        if len(item_id) > 256 or (compact_item_id and compact_item_id != item_id):
                             raise XiaoxTransportError(
                                 "xiaox_invalid_event",
                                 "Ambiguous compaction item",
@@ -960,6 +820,11 @@ def verify_packaged_runtime() -> None:
     executable branch. This proves packaging/protocol startup, not provider or
     business qualification; it cannot write a qualification receipt.
     """
+    messages = TurnMessages()
+    messages.complete("final", "XCAGI", "final_answer", True)
+    messages.complete("late", "draft", "partial_answer", True)
+    if messages.response() != "XCAGI" or notice_scope("t", "", {"threadId": "t", "turnId": "a"}) != "a":
+        raise RuntimeError("XCAGI native turn probe failed")
     with tempfile.TemporaryDirectory(prefix="xcagi-xiaox-probe-") as temporary:
         config = XiaoxTransportConfig(
             runtime_root=Path(temporary).resolve(),

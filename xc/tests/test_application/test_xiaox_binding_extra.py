@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import copy
+
+import pytest
+
+from app.application.agent_orchestrator.run_models import AgentRun
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_binding import (
-    AgentRun,
+    _assert_quarantined,
     _binding_with_observed_time,
-    binding_error,
-    copy,
-    pytest,
-    trusted_actor,
+    _reject_time_edit,
 )
+
 
 @pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
 @pytest.mark.parametrize("archive", ["move", "mixed", "foreign", "empty", "null", "marker"])
@@ -38,9 +42,7 @@ def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
     damaged = copy.deepcopy(original)
     damaged.metadata["codex_runtime"] = damaged.metadata.pop("xiaox_runtime")
     damaged.metadata["codex_runtime"]["calls"].clear()
-    with pytest.raises(ValueError):
-        persist(damaged, original)
-    assert store.repository.get(run.run_id).to_dict() == original.to_dict()
+    _reject_time_edit(store.repository, original, damaged, save_kind)
 
     saved = copy.deepcopy(original)
     if archive == "marker":
@@ -86,50 +88,35 @@ def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
             changed.intent = "xiaox.runtime"
             changed.metadata["runtime_type"] = "xiaox"
             changed.metadata["xiaox_runtime"] = copy.deepcopy(original.metadata["xiaox_runtime"])
-        with pytest.raises(ValueError):
-            persist(changed, before)
-        assert store.repository.get(run.run_id).to_dict() == before.to_dict()
+        _reject_time_edit(store.repository, before, changed, save_kind)
     # A host time transaction also cannot authorize a protocol migration.
-    with time_budget_write(run.run_id), pytest.raises(ValueError):
-        persist(changed, before)
-    assert store.repository.get(run.run_id).to_dict() == before.to_dict()
-    for operation in (
-        lambda: store.get(run.run_id),
-        lambda: store.authenticate(grant.mcp_token),
-        lambda: store.create(run.run_id),
-        lambda: store.close(run.run_id),
-    ):
-        with binding_error("runtime_migration_required"):
-            operation()
-        assert store.repository.get(run.run_id).to_dict() == before.to_dict()
+    with time_budget_write(run.run_id):
+        _reject_time_edit(store.repository, before, changed, save_kind)
+    _assert_quarantined(store, before, grant.mcp_token)
+
+
+@pytest.fixture
+def checked_read():
+    from tests.fixtures.xiaox_runtime import receipt
+
+    row = receipt(verified=False, child_run_id="r1", child_task_id="t1")
+    row["receipt"].pop("tool_calls")
+    row["receipt"]["verification"]["protocol"] = "xcagi.result-verification.v1"
+    return row
 
 
 @pytest.mark.parametrize("peer_state", ["failed", "cancelled", "rejected"])
-def test_contract_checked_read_stays_continuation_ready_after_peer_failure(peer_state):
+def test_contract_checked_read_stays_continuation_ready_after_peer_failure(peer_state, checked_read):
     from app.domain.task_lifecycle.agent_runtime_results import read_failure_message
     from app.infrastructure.xiaox.receipt_projection import _continuation_ready
 
-    verification = {
-        "protocol": "xcagi.result-verification.v1",
-        "status": "not_required",
-        "accepted": True,
-        "code": "read_only_output_contract_checked",
-        "checks": [
-            {
-                "check_id": "output_schema",
-                "status": "passed",
-                "source": "host_tool_contract",
-                "evidence": {"schema_sha256": "a" * 64},
-            }
-        ],
-    }
     read_row = {
         "call_id": "status",
         "tool_id": "desktop_automation",
         "action": "computer_status",
         "state": "completed",
         "read_only": True,
-        "receipt": {"status": "completed", "success": True, "verified": False, "verification": verification},
+        "receipt": {k: checked_read["receipt"][k] for k in ("status", "success", "verified", "verification")},
     }
     failed_row = {
         "call_id": "observe",
@@ -150,45 +137,18 @@ def test_contract_checked_read_stays_continuation_ready_after_peer_failure(peer_
         assert read_failure_message([read_row, failed_row]) == "操作已取消，未执行。"
 
 
-def test_contract_checked_read_counts_as_complete_except_desktop_observation():
+def test_contract_checked_read_counts_as_complete_except_desktop_observation(checked_read):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.agent_runtime_results import receipt_read_complete
 
-    verification = {
-        "protocol": "xcagi.result-verification.v1",
-        "status": "not_required",
-        "accepted": True,
-        "code": "read_only_output_contract_checked",
-        "checks": [
-            {
-                "check_id": "output_schema",
-                "status": "passed",
-                "source": "host_tool_contract",
-                "evidence": {"schema_sha256": "a" * 64},
-            }
-        ],
-    }
-
     def row(tool_id, action, *, read_only=True):
-        params = {"limit": 1}
+        operation = {"tool_id": tool_id, "action": action, "params": {"limit": 1}}
         return {
+            **checked_read,
+            **operation,
             "call_id": "c1",
-            "tool_id": tool_id,
-            "action": action,
-            "params": params,
             "read_only": read_only,
-            "state": "completed",
-            "fingerprint": canonical_digest({"tool_id": tool_id, "action": action, "params": params}),
-            "child_run_id": "r1",
-            "child_task_id": "t1",
-            "receipt": {
-                "status": "completed",
-                "success": True,
-                "verified": False,
-                "run_id": "r1",
-                "task_id": "t1",
-                "verification": verification,
-            },
+            "fingerprint": canonical_digest(operation),
         }
 
     assert receipt_read_complete(row("enterprise_cognition", "catalog"))

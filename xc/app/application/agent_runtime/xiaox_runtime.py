@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from xcagi_core import TurnMessages
+
 from app.application.agent_orchestrator import run_events, run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
 from app.application.agent_orchestrator.trace_observation import (
@@ -212,7 +214,7 @@ async def run_xiaox_agent(
     transport = None
     runtime_status = "failed"
     generation = None
-    texts: dict[str, str] = {}
+    public_text = ""
     relay_text = ""
     rows: list[dict[str, Any]] = []
     cancelled: asyncio.CancelledError | None = None
@@ -450,7 +452,7 @@ async def run_xiaox_agent(
         try:
             rows = store.receipt_snapshot(run_id)
             binding = store.get(run_id)
-            result["output"] = "\n\n".join(text for text in texts.values() if text.strip())
+            result["output"] = public_text if public_text.strip() else ""
             verification_interrupted = bool(
                 (binding.run.metadata.get(JOB_KEY) or {}).get("state") == "running"
                 and runtime_status == "interrupted"
@@ -1313,7 +1315,7 @@ async def run_xiaox_agent(
                 from app.application.agent_runtime.plan_delivery import render_action_plan
 
                 plan_delivery = await asyncio.to_thread(render_action_plan, binding, output)
-            texts["verification_candidate"] = (
+            public_text = (
                 plan_delivery.output if plan_delivery is not None else output
             )
             result["thread_id"] = binding.thread_id
@@ -1335,7 +1337,7 @@ async def run_xiaox_agent(
                               {"child_run_id": rows[0]["child_run_id"]})
 
             mutate(relay)
-            texts["employee_reply"] = relay_text
+            public_text = relay_text
             result["thread_id"] = binding.thread_id
             runtime_status = "completed"
         else:
@@ -1480,9 +1482,8 @@ async def run_xiaox_agent(
                             host_attempt=attempt + 1,
                             admit=admit,
                         )
-                        texts.clear()
-                        pending_message_keys: set[str] = set()
-                        completed_message_keys: set[str] = set()
+                        public_text = ""
+                        messages = TurnMessages()
                         result.pop("goal_response", None)
                         runtime_status = "running"
                         if goal_feedback is not None:
@@ -1561,7 +1562,7 @@ async def run_xiaox_agent(
                                     ).get(identity, {})
                                     observed = prior_item.get("type") == item.get("type") or (
                                         item.get("type") == "agentMessage"
-                                        and identity in pending_message_keys
+                                        and messages.pending(identity)
                                     )
                                     if (
                                         method != "item/completed"
@@ -1595,26 +1596,14 @@ async def run_xiaox_agent(
                                 if method == "turn/started":
                                     result.update(turn_id=turn_id, rounds=attempt + 1)
                                 if method == "item/agentMessage/delta":
-                                    key = str(
-                                        event.get("item_id") or payload.get("itemId") or "message"
+                                    messages.delta(event.get("item_id") or payload.get("itemId") or "message")
+                                elif method == "item/completed" and item.get("type") == "agentMessage":
+                                    messages.complete(
+                                        item.get("id") or event.get("item_id") or "message",
+                                        str(item.get("text") or ""),
+                                        item.get("phase"),
+                                        data["status"] == "completed",
                                     )
-                                    # Deltas only identify outstanding messages. Their text
-                                    # cannot amend a durably observed completion body.
-                                    if key not in completed_message_keys:
-                                        pending_message_keys.add(key)
-                                if (
-                                    method == "item/completed"
-                                    and item.get("type") == "agentMessage"
-                                ):
-                                    key = str(item.get("id") or event.get("item_id") or "message")
-                                    completed_message_keys.add(key)
-                                    pending_message_keys.discard(key)
-                                    if item.get("phase") != "commentary":
-                                        # Only the last durably completed agent message is
-                                        # the public answer, never its subsequent deltas.
-                                        texts.clear()
-                                        if data["status"] == "completed":
-                                            texts[key] = str(item.get("text") or "")
                                 if method == "turn/plan/updated":
                                     from app.infrastructure.xiaox.lifecycle import (
                                         RuntimeEventUnchanged,
@@ -1676,11 +1665,11 @@ async def run_xiaox_agent(
 
                         # A completed turn alone cannot authorize delta-only or unfinished items.
                         completed = store.get(run_id).run.metadata["xiaox_runtime"]
-                        if native_item_completion_missing(completed) or pending_message_keys:
+                        if native_item_completion_missing(completed) or messages.unsettled():
                             result["native_item_completion_missing"] = True
-                            texts.clear()
+                            public_text = ""
                             break
-                        output = "\n\n".join(value for value in texts.values() if value.strip())
+                        public_text = output = messages.response()
                         rows = store.receipt_snapshot(run_id)
                         with observe_read_completion(run_id):
                             binding = store.update(
@@ -1693,7 +1682,7 @@ async def run_xiaox_agent(
                         progress = binding.run.metadata["xiaox_runtime"]
                         received_feedback = (progress.get("user_feedback_window") or {}).get("received")
                         if received_feedback:
-                            texts.clear()  # Never publish the superseded answer.
+                            public_text = ""  # Never publish the superseded answer.
                         if (
                             outcomes.model_unsettled(progress)
                             or runtime_budget_stop_reason(progress)
@@ -1716,7 +1705,7 @@ async def run_xiaox_agent(
                             )
                             continue
                         if hierarchy_feedback := _hierarchy_feedback(binding, rows):
-                            texts.clear()
+                            public_text = ""
                             goal_feedback = await recover_without_review(
                                 output,
                                 rows,
@@ -1734,7 +1723,7 @@ async def run_xiaox_agent(
                             if not rows and binding.context.get("employee_id") and (
                                 conflicts := employee_numeric_conflicts(output)
                             ):
-                                texts.clear()
+                                public_text = ""
                                 if not reserve_retry():
                                     runtime_status = "failed"
                                     result.update(error_code="numeric_conflict", error="员工答复数值仍不一致，未通过复核。")
@@ -1762,7 +1751,7 @@ async def run_xiaox_agent(
                                 )
 
                                 hint = EXCEL_EXPORT_HINT if office_suffix == ".xlsx" else WORD_DRAFT_HINT
-                                texts.clear()
+                                public_text = ""
                                 goal_feedback = json.dumps(
                                     {
                                         "status": "needs_work",
@@ -1783,9 +1772,8 @@ async def run_xiaox_agent(
                             if needs_evidence:
                                 if is_honest_unavailable_reply(output):
                                     # An admission does not attest to any other model claims.
-                                    texts.clear()
                                     unavailable = ("capability_not_found", "permission_denied", "未注册")
-                                    texts["unverified_reply"] = (
+                                    public_text = (
                                         "所需工具或动作未注册或未授权，平台未返回可用执行回执，本轮未能完成操作，未提供推测结果。"
                                         if any(token in output for token in unavailable)
                                         else "当前查不到已核实的业务数据，本轮未取得平台工具回执。"
@@ -1798,9 +1786,7 @@ async def run_xiaox_agent(
                             plan_delivery = await asyncio.to_thread(
                                 render_action_plan, binding, output
                             )
-                            texts.clear()
-                            if plan_delivery.output:
-                                texts["validated_plan"] = plan_delivery.output
+                            public_text = plan_delivery.output or ""
                             if plan_delivery.unavailable:
                                 result["plan_unavailable"] = plan_delivery.output
                         control = binding.metadata[CONTROL_KEY]
@@ -1827,7 +1813,7 @@ async def run_xiaox_agent(
                             # new prose may be valid progress without invoking any tool.
                             # An independently identified business gap still needs
                             # a new host receipt, not another wording of the same claim.
-                            texts.clear()
+                            public_text = ""
                             goal_feedback = await recover_without_review(output, rows, channel)
                             continue
                         review = await review_candidate(output, rows, plan_delivery=plan_delivery)

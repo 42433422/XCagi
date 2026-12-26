@@ -439,6 +439,11 @@ jobs:
             tests/test_application/test_admin_duty_dispatch.py::test_solution_reception_reads_scoped_original_employee_calls \
             tests/test_routes/test_enterprise_solution_handoff.py \
             tests/integration/test_enterprise_solution_chain.py
+      - name: Verify standalone Rust kernel and host turn receipts
+        run: |
+          cargo test --locked --manifest-path packages/xcagi_core/Cargo.toml
+          uv run --no-sync pytest -q tests/test_application/test_xiaox_runtime_lifecycle.py \
+            tests/test_infrastructure/test_xiaox_transport_contract.py tests/test_application/test_xiaox_gateway_integration.py
       - name: Verify pinned Xiaox Event Pump pressure and cancellation
         run: |
           set -euo pipefail

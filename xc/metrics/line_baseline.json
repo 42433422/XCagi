@@ -1,5 +1,5 @@
 {
-  "lines": 3123531,
+  "lines": 3123462,
   "updated": "2026-12-27",
-  "note": "Refs #3412 用户要求小X与获授权员工共用联网检索。新增会话校验、并行检索和正文引用、权限与无证据回归测试，替换重复的员工和工作台搜索逻辑。"
+  "note": "Refs #3555: consolidate task, admission, recovery and memory rules in xcagi_core"
 }

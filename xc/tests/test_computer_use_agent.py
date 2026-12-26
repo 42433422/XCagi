@@ -337,6 +337,15 @@ def test_native_consent_scopes_the_real_agent_to_one_desktop_login(
     signature = hmac.digest(b"test-host", f"xcagi-control-v1:{challenge}".encode(), "sha256").hex()
     allow = DesktopConsent(action="allow", signature=signature)
     assert desktop_control(allow, actor.request)["active"]
+    from types import SimpleNamespace
+    from app.infrastructure.xiaox.tools import XiaoxToolBridge
+
+    run = SimpleNamespace(message="继续", metadata={"xiaox_runtime": {}})
+    binding = SimpleNamespace(run=run, context=full, metadata=run.metadata["xiaox_runtime"])
+    assert any(s.action == "computer_observe" for s in XiaoxToolBridge._task_specs(binding))
+    assert "输入仍需审批" in consent.device_guidance(full)
+    assert "已开启" not in consent.device_guidance(other.context)
+    assert not consent.device_guidance(dict(full, parent_run_id="child"))
     if role == "user":
         assert RunRepair.can_auto_execute(observe, full)
         assert not RunRepair.can_auto_execute(observe, actor.context)
@@ -410,6 +419,7 @@ def test_native_consent_scopes_the_real_agent_to_one_desktop_login(
     current["effective_autonomy_level"] = platform.return_value = 3
     assert not desktop_control(DesktopConsent(action="state"), actor.request)["active"]
     assert not desktop_control(DesktopConsent(action="stop"), actor.request)["active"]
+    assert "输入仍需审批" not in consent.device_guidance(full)
     if role == "user":
         assert not RunRepair.can_auto_execute(inputs, active)
     assert not RunRepair.can_auto_execute(observe, full)

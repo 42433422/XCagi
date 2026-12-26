@@ -7,6 +7,8 @@ import json
 import os
 from typing import TYPE_CHECKING, Any, NoReturn
 
+import xcagi_core as core
+
 from app.application.agent_runtime.verification_budget import (
     fold_runtime_time as fold_runtime_time,
 )
@@ -17,7 +19,6 @@ if TYPE_CHECKING:
 
 PROTOCOL = "xiaox.lifecycle.v1"
 METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
-_TERMINAL = frozenset({"completed", "failed", "interrupted", "declined"})
 _MAX_EXECUTED_CALLS = 256
 MAX_PARALLEL_READ_CEILING = 32
 
@@ -37,83 +38,45 @@ def host_parallel_read_limit() -> int:
         cpus = os.cpu_count() or 1
     return max(1, min(8, cpus))
 
-# Terminal children no longer occupy a dispatch slot. Unknown outcomes retain
-# the original fence until reconciliation.
-_TERMINAL_CHILD_STATES = frozenset({"completed", "failed", "cancelled", "rejected", "blocked"})
 _MAX_CALL_RECEIPT_IDENTITIES = 1024
 _ATTEMPT_ADMITTED = "runtime.xiaox.attempt.admitted"
 _HOST_EXIT = "runtime.xiaox.attempt.interrupted"
 _RECOVERY_COMPACT = "runtime.xiaox.recovery_compaction.completed"
-# Status-less SDK ThreadItem variants cannot invent tool-style successful completion.
-_STATUSLESS_ITEMS = frozenset(
-    {
-        "agentMessage",
-        "contextCompaction",
-        "enteredReviewMode",
-        "exitedReviewMode",
-        "functionCallOutput",
-        "hookPrompt",
-        "imageView",
-        "plan",
-        "reasoning",
-        "sleep",
-        "subAgentActivity",
-        "userMessage",
-        "webSearch",
-    }
-)
 
 
-def active_child_calls(metadata: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Deduplicate receipt aliases by the original durable business task."""
-    return {
-        call["child_task_id"]: call
-        for call in (metadata.get("calls") or {}).values()
-        if call.get("state") not in _TERMINAL_CHILD_STATES
-    }
+def _dispatch_window(metadata: dict, parallel: bool = True, fingerprint: str | None = None):
+    """Borrow immutable SQL snapshot references for the duration of the admission check."""
+    limit = host_parallel_read_limit()
+    active, slots, refusal = core.dispatch_window(
+        metadata.get("calls") or {},
+        metadata.get("model_requests") or {},
+        (limit, _MAX_EXECUTED_CALLS, _MAX_CALL_RECEIPT_IDENTITIES),
+        bool(metadata.get("model_reconciliation_required")), parallel, fingerprint,
+    )
+    return limit, active, slots, refusal
 
 
 def parallel_read_capacity(metadata: dict[str, Any]) -> dict[str, int]:
-    """Project the very same concurrency fence used by the SQL claim."""
-    active = active_child_calls(metadata)
-    calls = tuple((metadata.get("calls") or {}).values())
-    # A receipt alias is not a separate slot, but a stale alias must never hide
-    # a more restrictive observation of the same in-flight original child.
-    active_aliases = [call for call in calls if call["child_task_id"] in active]
-    limit = host_parallel_read_limit()
-    remaining_calls = max(0, _MAX_EXECUTED_CALLS - len({call["child_task_id"] for call in calls}))
-    model_calls = (metadata.get("model_requests") or {}).values()
-    blocked = (
-        metadata.get("active_phase") == "verification"
-        or bool(metadata.get("waiting_input"))
-        or bool(metadata.get("model_reconciliation_required"))
-        or any(call.get("state") in {"reserved", "unknown"} for call in model_calls)
-        or any((call.get("receipt") or {}).get("pending_approval") for call in calls)
-        or any(
-            call.get("parallel_read") is not True
-            or call.get("read_only") is not True
-            or call.get("state") not in {"claimed", "submitted"}
-            or bool(call.get("receipt"))
-            or call.get("fingerprint") != active[call["child_task_id"]].get("fingerprint")
-            for call in active_aliases
-        )
-    )
+    limit, active, slots, _ = _dispatch_window(metadata)
+    held = metadata.get("waiting_input") or metadata.get("active_phase") == "verification"
     return {
         "max_active_children": limit,
         "max_active_write_children": 1,
-        "active_children": len(active),
-        "available_parallel_read_slots": (
-            0 if blocked else min(remaining_calls, max(0, limit - len(active)))
-        ),
+        "active_children": active,
+        "available_parallel_read_slots": 0 if held else slots,
     }
 
 
+def _native_status(kind: str, native: dict[str, Any], started: bool = False) -> str | None:
+    status = native.get("status")
+    if "status" in native and not isinstance(status, str):
+        return None  # An explicit null is not an absent field.
+    return core.observation_status(kind, started, status)
+
+
 def native_snapshot_item_terminal(item: dict[str, Any]) -> bool:
-    """Use the same status contract for readback and live native observations."""
-    if "status" not in item:
-        return item.get("type") in _STATUSLESS_ITEMS
-    status = item["status"]
-    return isinstance(status, str) and status in _TERMINAL
+    kind = item.get("type")
+    return isinstance(kind, str) and _native_status(kind, item) is not None
 
 
 class RuntimeEventUnchanged(Exception):
@@ -132,37 +95,18 @@ def _identity(value: Any) -> str:
     return value
 
 
-# SDK error messages and additionalDetails may contain private request data.
-# Keep only known discriminants from the authenticated terminal event.
-_NATIVE_ERRORS = {
-    "contextWindowExceeded": "xiaox_context_limit",
-    "sessionBudgetExceeded": "xiaox_session_budget",
-    "usageLimitExceeded": "xiaox_usage_limit",
-    "rateLimitExceeded": "xiaox_rate_limit",
-    "serverOverloaded": "xiaox_overloaded",
-    "modelNotFound": "xiaox_model_missing",
-    "unauthorized": "xiaox_unauthorized",
-    "badRequest": "xiaox_bad_request",
-    "internalServerError": "xiaox_service_error",
-}
-_NATIVE_TRANSPORT_ERRORS = {
-    "httpConnectionFailed": "xiaox_connection_failed",
-    "responseStreamConnectionFailed": "xiaox_stream_connection",
-    "responseStreamDisconnected": "xiaox_stream_lost",
-    "responseTooManyFailedAttempts": "xiaox_attempt_limit",
-}
-
-
 def _native_error_facts(error: Any) -> dict[str, Any]:
     info = error.get("codexErrorInfo") if isinstance(error, dict) else None
-    if isinstance(info, str) and info in _NATIVE_ERRORS:
-        return {"native_error_kind": _NATIVE_ERRORS[info]}
+    if isinstance(info, str):
+        kind = core.native_error_kind(info, False)
+        return {"native_error_kind": kind} if kind else {}
     if not isinstance(info, dict) or len(info) != 1:
         return {}
     variant, details = next(iter(info.items()))
-    if variant not in _NATIVE_TRANSPORT_ERRORS or not isinstance(details, dict):
+    kind = core.native_error_kind(variant, True) if isinstance(variant, str) else None
+    if not kind or not isinstance(details, dict):
         return {}
-    fields: dict[str, Any] = {"native_error_kind": _NATIVE_TRANSPORT_ERRORS[variant]}
+    fields: dict[str, Any] = {"native_error_kind": kind}
     status = details.get("httpStatusCode")
     if type(status) is int and 400 <= status <= 599:
         fields["native_http_status"] = status
@@ -228,18 +172,9 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     if native.get("id", item_id if item_event else turn) != (item_id if item_event else turn):
         _conflict("运行事件的原生记录身份不一致")
     kind = _identity(native.get("type")) if item_event else "turn"
-    native_status = native.get("status")
-    if "status" not in native and kind in _STATUSLESS_ITEMS:
-        native_status = "inProgress" if method.endswith("/started") else "completed"
-    if (
-        not isinstance(native_status, str)
-        or native_status not in {"inProgress", *_TERMINAL}
-        or (method.endswith("/started") and native_status != "inProgress")
-        or (method.endswith("/completed") and native_status not in _TERMINAL)
-    ):
+    native_status = _native_status(kind, native, method.endswith("/started"))
+    if native_status is None:
         _conflict("运行事件状态与生命周期不一致")
-    if not item_event and native_status == "declined":
-        _conflict("原生轮次状态无效")
     # Hash the complete original body; a second completion with changed text,
     # arguments or output conflicts even if status is unchanged. Private bodies stay unstored.
     native.update(id=item_id if item_event else turn, status=native_status)
@@ -265,33 +200,30 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return fact, native
 
 
-def native_terminal_observed(metadata: dict[str, Any]) -> bool:
+def _current_turn(metadata: dict[str, Any]) -> dict[str, Any]:
     prior = metadata.get("runtime_attempt") or {}
     turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id")) or {}
-    return bool(prior) and turn.get("native_status") in _TERMINAL and all(
-        turn.get(key) == prior.get(key) for key in ("generation", "host_attempt")
-    )
+    if prior and all(turn.get(key) == prior.get(key) for key in ("generation", "host_attempt")):
+        return turn
+    return {}
+
+
+def native_terminal_observed(metadata: dict[str, Any]) -> bool:
+    return _current_turn(metadata).get("native_status") in core.TURN_ENDS
 
 
 def native_attempt_unsettled(metadata: dict[str, Any]) -> bool:
     """Host termination is not proof of native completion or safe replay."""
-    if not metadata.get("runtime_attempt"):
-        return False
-    return not native_terminal_observed(metadata) or native_item_completion_missing(metadata)
+    return bool(metadata.get("runtime_attempt")) and (
+        not native_terminal_observed(metadata) or native_item_completion_missing(metadata)
+    )
 
 
 def native_item_completion_missing(metadata: dict[str, Any]) -> bool:
     """Identify unfinished items on the authenticated completed native turn."""
-    prior = metadata.get("runtime_attempt") or {}
-    if not prior:
-        return False
-    turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(
-        prior.get("turn_id")
-    ) or {}
-    return (
-        turn.get("native_status") == "completed"
-        and all(turn.get(key) == prior.get(key) for key in ("generation", "host_attempt"))
-        and any(item.get("native_status") not in _TERMINAL for item in (turn.get("items") or {}).values())
+    turn = _current_turn(metadata)
+    return turn.get("native_status") == "completed" and any(
+        item.get("native_status") not in core.ITEM_ENDS for item in (turn.get("items") or {}).values()
     )
 
 
@@ -309,10 +241,10 @@ def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:
     prior["host_exit"] = fact["reason"]
     turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id"))
     if turn:
-        if turn["state"] not in _TERMINAL:
+        if turn["state"] not in core.TURN_ENDS:
             turn["state"] = "interrupted"
         for item in turn["items"].values():
-            if item["state"] not in _TERMINAL:
+            if item["state"] not in core.ITEM_ENDS:
                 item["state"] = "interrupted"
 
 
@@ -450,7 +382,7 @@ def _advance_lifecycle(
                 raise RuntimeEventUnchanged
             _conflict("相同运行事件身份出现不同的原始回执")
         raise RuntimeEventUnchanged
-    if phase == "started" and (target["state"] in _TERMINAL or turn["state"] in _TERMINAL):
+    if phase == "started" and (target["state"] in core.ITEM_ENDS or turn["state"] in core.TURN_ENDS):
         raise RuntimeEventUnchanged
     if attempt:
         attempt["turn_id"] = turn_id
@@ -504,40 +436,29 @@ def _stage_summary(fact: dict[str, Any], target: dict[str, Any]) -> str:
     )
 
 
+def _matches_action(fact: dict, call: dict, server: Any, tool: Any) -> bool:
+    """Correlate a native tool item, without granting dispatch or proving the effect."""
+    return (
+        (fact.get("item_type"), server, tool, fact.get("method"))
+        == ("mcpToolCall", "xcmax", "execute_action", "item/completed")
+        and all(call.get(k) == fact[k] for k in ("thread_id", "turn_id", "generation"))
+    )
+
+
 def reduce_runtime_event(
     run: AgentRun, metadata: dict[str, Any], event: dict[str, Any], *, generation: int, host_attempt: int
 ) -> RunEvent:
     """Pure mutation retried only by the existing SQL run CAS boundary."""
     fact, native = _event_fact(event)
     target = _advance_lifecycle(metadata, fact, generation=generation, host_attempt=host_attempt)
-    if fact["item_type"] == "mcpToolCall" and fact["method"] == "item/completed":
-        arguments = native.get("arguments")
-        if isinstance(arguments, dict):
-            call_id = arguments.get("call_id")
-            call = metadata.get("calls", {}).get(call_id) if isinstance(call_id, str) else None
-            if (
-                call is not None
-                and (
-                    call.get("thread_id"),
-                    call.get("turn_id"),
-                    call.get("generation"),
-                    native.get("server"),
-                    native.get("tool"),
-                )
-                == (fact["thread_id"], fact["turn_id"], generation, "xcmax", "execute_action")
-                and call.get("fingerprint")
-                == canonical_digest(
-                    {
-                        "tool_id": arguments.get("tool_id"),
-                        "action": arguments.get("action"),
-                        "params": arguments.get("params"),
-                    }
-                )
-            ):
-                # Correlation only: the native item never authorizes a call or changes business facts.
-                target["call_id"] = call_id
-                fact["call_id"] = call_id
-                fact["child_run_id"] = call.get("child_run_id") or None
+    arguments = native.get("arguments")
+    call_id = arguments.get("call_id") if isinstance(arguments, dict) else None
+    call = metadata.get("calls", {}).get(call_id) if isinstance(call_id, str) else None
+    if call is not None and _matches_action(fact, call, native.get("server"), native.get("tool")):
+        operation = {key: arguments.get(key) for key in ("tool_id", "action", "params")}
+        if call.get("fingerprint") == canonical_digest(operation):
+            target["call_id"] = call_id
+            fact.update(call_id=call_id, child_run_id=call.get("child_run_id") or None)
     if summary := _stage_summary(fact, target):
         # The summary and its source observation share one immutable SQL event.
         # A duplicate SDK notice or failed CAS cannot publish a second summary.
@@ -653,18 +574,14 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
             _conflict("原生状态转换与原始事件不一致")
         # Older records/writers may lack a summary; never invent one on read.
         # New summaries must match the original lifecycle state in this transaction.
-        if "stage_summary" in fact and (
-            not _stage_summary(fact, target) or fact["stage_summary"] != _stage_summary(fact, target)
-        ):
-            _conflict("阶段性总结与原始运行事件不一致")
+        if "stage_summary" in fact:
+            summary = _stage_summary(fact, target)
+            if not summary or fact["stage_summary"] != summary:
+                _conflict("阶段性总结与原始运行事件不一致")
         if fact.get("call_id"):
             call = metadata.get("calls", {}).get(fact["call_id"]) or {}
             if (
-                (fact.get("item_type"), fact.get("tool_id"), fact.get("action"), method)
-                != ("mcpToolCall", "xcmax", "execute_action", "item/completed")
-                or any(
-                    call.get(key) != fact.get(key) for key in ("thread_id", "turn_id", "generation")
-                )
+                not _matches_action(fact, call, fact.get("tool_id"), fact.get("action"))
                 or (call.get("child_run_id") or None) != fact.get("child_run_id")
             ):
                 _conflict("原生条目没有对应的原业务调用身份")
@@ -700,6 +617,11 @@ def publication_error_in_session(
     )
     from app.infrastructure.xiaox.binding import XiaoxBindingError, _identity
 
+    def locked(model: Any, **scope: Any) -> Any:
+        # Never publish from a stale identity map or wait on a concurrent revocation.
+        query = db.query(model).filter_by(**scope).populate_existing()
+        return query.with_for_update(skip_locked=True).one_or_none()
+
     try:
         if generation is not None and metadata.get("generation") != generation:
             raise XiaoxBindingError("token_invalid", "原运行授权已被更新")
@@ -734,13 +656,7 @@ def publication_error_in_session(
             parent_id = (current.metadata.get("runtime_context") or {}).get("parent_run_id")
             if not parent_id:
                 break
-            parent = (
-                db.query(AgentRunRecord)
-                .filter_by(run_id=parent_id)
-                .populate_existing()
-                .with_for_update(skip_locked=True)
-                .one_or_none()
-            )
+            parent = locked(AgentRunRecord, run_id=parent_id)
             parent_run = store.repository._record_to_run(parent) if parent is not None else None
             if parent_run is None or (
                 parent_run.user_id,
@@ -768,20 +684,8 @@ def publication_error_in_session(
         binding = context.get("_actor_authorization") or {}
         if type(binding.get("session_row_id")) is not int or not str(run.user_id).isdecimal():
             raise AgentModAuthorizationError("原账号会话绑定无效")
-        user = (
-            db.query(User)
-            .filter_by(id=int(run.user_id))
-            .populate_existing()
-            .with_for_update(skip_locked=True)
-            .one_or_none()
-        )
-        session = (
-            db.query(UserSession)
-            .filter_by(id=binding["session_row_id"])
-            .populate_existing()
-            .with_for_update(skip_locked=True)
-            .one_or_none()
-        )
+        user = locked(User, id=int(run.user_id))
+        session = locked(UserSession, id=binding["session_row_id"])
         if user is None or session is None:
             raise AgentModAuthorizationError("原账号会话已失效或正在变更")
         actor = _bound_actor(context, session=db)
@@ -793,17 +697,10 @@ def publication_error_in_session(
             from app.db.models.ai import AIConversationSession
             from app.domain.conversation.storage_scope import storage_tenant
 
-            row = (
-                db.query(AIConversationSession)
-                .filter_by(
-                    public_session_id=conversation,
-                    scope_tenant_id=storage_tenant(actor.id, str(context.get("tenant_id") or "")),
-                    scope_mod_id="",
-                    user_id=actor.id,
-                )
-                .populate_existing()
-                .with_for_update(skip_locked=True)
-                .one_or_none()
+            row = locked(
+                AIConversationSession, public_session_id=conversation, user_id=actor.id,
+                scope_tenant_id=storage_tenant(actor.id, str(context.get("tenant_id") or "")),
+                scope_mod_id="",
             )
             if (
                 row is None
@@ -895,6 +792,14 @@ def claim_call_in_store(
                     "hierarchy_capability_mismatch",
                     "动作契约与目标计划不一致，请读取原任务回执",
                 )
+
+        def check_identity() -> str:
+            # Recheck each SQL snapshot. A new alias needs a receipt slot but no dispatch.
+            *_, reason = _dispatch_window(metadata, parallel_read, fingerprint)
+            if reason == "receipt_limit":
+                raise XiaoxBindingError("call_limit", "原回执别名已达到上限")
+            return reason
+
         siblings = []
         # A direct read can also have settled siblings. Never group mixed or in-flight work.
         if read_only and existing is None and all(
@@ -918,8 +823,7 @@ def claim_call_in_store(
                     raise XiaoxBindingError(
                         "hierarchy_call_conflict", "目标已有原业务调用，不能更换内容或重复执行"
                     )
-                if len(calls) >= _MAX_CALL_RECEIPT_IDENTITIES:
-                    raise XiaoxBindingError("call_limit", "原回执别名已达到上限")
+                check_identity()
                 calls[call_id] = copy.deepcopy(issued[0])
                 return
             groups = receipt_groups(calls)
@@ -993,8 +897,7 @@ def claim_call_in_store(
                     raise XiaoxBindingError("draft_scope_changed", "草稿原请求与本轮不同")
         if existing is not None:
             return
-        if len(calls) >= _MAX_CALL_RECEIPT_IDENTITIES:
-            raise XiaoxBindingError("call_limit", "原回执别名已达到上限")
+        refusal = check_identity()
         if matches:
             if any(row.get("goal_node_id", "") != goal_node_id for row in matches):
                 raise XiaoxBindingError(
@@ -1009,7 +912,7 @@ def claim_call_in_store(
             raise XiaoxBindingError(
                 "employee_patch_budget_scope", "专项修复不能委派至未纳入原预算的执行循环"
             )
-        if len({row["child_task_id"] for row in calls.values()}) >= _MAX_EXECUTED_CALLS:
+        if refusal == "call_limit":
             raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
         from app.domain.task_lifecycle.execution_migration import (
             MigrationError,
@@ -1044,32 +947,14 @@ def claim_call_in_store(
             )
         ):
             raise XiaoxBindingError("autonomy_level_denied", "L2 每项任务仅允许一次明确的业务操作")
-        # Existing calls above only read their durable receipt. New work must
-        # wait until the model that proposed it has a settled usage receipt.
-        model_calls = (metadata.get("model_requests") or {}).values()
-        if metadata.get("model_reconciliation_required") or any(
-            item.get("state") == "unknown" for item in model_calls
-        ):
-            raise XiaoxBindingError(
-                "reconciliation_required", "原模型计量结果尚待核对，未创建业务任务"
-            )
-        if any(item.get("state") == "reserved" for item in model_calls):
-            raise XiaoxBindingError("call_in_progress", "原模型请求尚未结束，请先等待其计量回执")
-        if any((c.get("receipt") or {}).get("pending_approval") for c in calls.values()):
-            raise XiaoxBindingError("waiting_user", "请先处理原业务任务的审批")
-        # Count original children rather than receipt aliases. Only freshly
-        # claimed/submitted budget-bounded reads overlap. Writes, legacy calls,
-        # pending/unknown receipts and duplicate inputs keep the existing fence.
-        in_flight = active_child_calls(metadata)
-        if in_flight and not (
-            parallel_read
-            and parallel_read_capacity(metadata)["available_parallel_read_slots"] > 0
-            and all(
-                c.get("fingerprint") != fingerprint
-                for c in calls.values() if c["child_task_id"] in in_flight
-            )
-        ):
-            raise XiaoxBindingError("call_in_progress", "原业务任务尚未结束，请先读取其回执")
+        if refusal:
+            code, message = {
+                "reconciliation_required": ("reconciliation_required", "原模型计量结果尚待核对，未创建业务任务"),
+                "reserved": ("call_in_progress", "原模型请求尚未结束，请先等待其计量回执"),
+                "waiting_user": ("waiting_user", "请先处理原业务任务的审批"),
+                "call_in_progress": ("call_in_progress", "原业务任务尚未结束，请先读取其回执"),
+            }[refusal]
+            raise XiaoxBindingError(code, message)
         from app.application.agent_orchestrator.subtask_contracts import (
             recorded_budget_units,
             unaccounted_child_budget,
@@ -1091,75 +976,32 @@ def claim_call_in_store(
             )
         except SubtaskContractError as exc:
             raise XiaoxBindingError(exc.code, str(exc)) from exc
-        if budget_exceeded_payload(
-            run,
-            additional_cost_units=reserved + child_commitments + cost_units + verification_cost,
-            scope="xiaox_child",
-        ):
+        committed = reserved + child_commitments + verification_cost
+        if budget_exceeded_payload(run, additional_cost_units=committed + cost_units, scope="xiaox_child"):
             raise XiaoxBindingError("budget_exceeded", "父任务剩余预算不足，未创建业务任务")
         budget = run.metadata.get("ai_cost_budget_units")
-        if parallel_read and cost_units and budget is None:
-            raise XiaoxBindingError(
-                "budget_required", "有费用的并行查询需要原任务明确预算上限"
-            )
-        capacity = (
-            None
-            if budget is None
-            else max(
-                int(budget)
-                - int(run.metadata.get("ai_cost_units_total") or 0)
-                - reserved
-                - child_commitments
-                - verification_cost,
-                0,
-            )
-        )
+        scope = None
         if node.get("budget_units") is not None:
             if plan is None:
                 raise XiaoxBindingError("hierarchy_node_required", "子目标预算缺少原目标计划")
-            remaining = dict(node["budget_scope_limits"])
-            original_calls = {row["child_task_id"]: row for row in calls.values()}
-            plan_nodes = plan["nodes"]
-            for row in original_calls.values():
-                prior_node_id = row.get("goal_node_id")
-                consumed = int(row.get("accounted_cost_units") or 0) + int(
-                    row.get("reservation_units") or 0
-                )
-                scopes = [prior_node_id, *(row.get("repair_source_node_ids") or [])]
-                charged = set()
-                while scopes:
-                    scope = scopes.pop()
-                    if not scope or scope not in plan_nodes or scope in charged:
-                        continue
-                    charged.add(scope)
-                    if scope in remaining:
-                        remaining[scope] -= consumed
-                    scopes.append(plan_nodes[scope]["parent_node_id"])
-            node_budget = max(0, min(remaining.values()))
-            if cost_units > node_budget:
-                raise XiaoxBindingError("budget_exceeded", "子目标预算不足，未创建业务任务")
-            capacity = min(capacity, node_budget) if capacity is not None else node_budget
-        # The active child receives only the execution envelope. Independent
-        # final review keeps its earmark in the same original task budget.
-        # Each eligible catalog read receives only its declared cost envelope.
-        # Paid reads require a finite parent budget and are reserved within
-        # this same CAS claim; never allocate the entire balance to each child.
-        # Other actions retain the exclusive remaining-budget reservation.
-        if parallel_read:
-            if capacity is not None and cost_units > capacity:
-                raise XiaoxBindingError("budget_exceeded", "原任务剩余预算不足")
-            capacity = cost_units
-        elif capacity is not None:
-            # 独占子任务等待审批期间仍占用预算上限；给父任务留出模型续跑余量，
-            # 否则父模型读完子任务回执的下一步会被 402 拒绝，整轮直接失败。
-            headroom = min(
-                parent_model_step_headroom(run.metadata),
-                max(0, capacity - cost_units),
+            scope = core.remaining_scope_budget(
+                node["budget_scope_limits"],
+                {key: n["parent_node_id"] for key, n in plan["nodes"].items()},
+                {c["child_task_id"]: (
+                    [c.get("goal_node_id") or "", *(c.get("repair_source_node_ids") or [])],
+                    int(c.get("accounted_cost_units") or 0) + int(c.get("reservation_units") or 0),
+                ) for c in calls.values()},
             )
-            capacity -= headroom
-        reservation = cost_units if capacity is None else capacity
+        capacity, reservation, reason = core.child_budget(
+            cost_units, parallel_read, committed + int(run.metadata.get("ai_cost_units_total") or 0),
+            parent_model_step_headroom(run.metadata), int(budget) if budget is not None else None, scope,
+        )
+        if reason == "budget_required":
+            raise XiaoxBindingError(reason, "有费用的并行查询需要原任务明确预算上限")
+        if reason:
+            message = "子目标预算不足，未创建业务任务" if reason == "scope" else "原任务剩余预算不足"
+            raise XiaoxBindingError("budget_exceeded", message)
         run.metadata["reserved_cost_units"] = reserved + reservation
-        from app.infrastructure.xiaox.lifecycle import call_origin
 
         publication = {}
         if draft:

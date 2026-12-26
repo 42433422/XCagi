@@ -22,24 +22,21 @@ def test_is_active_filters_superseded_and_expired() -> None:
 def test_lexical_overlap_rewards_keyword_match() -> None:
     assert lexical_overlap("预算 80", "预算：80万元") > 0
     assert lexical_overlap("预算 80", "仓库：华东") == 0
+    assert lexical_overlap("中—文 a_B A_b", "中\ud800文 A_B") == 1
+    assert lexical_overlap("单", "单字") == 0
+    assert lexical_overlap("中🧑文 A_B", "中abc文") == 0.5
 
 
 def test_stale_projection_does_not_take_a_ranked_slot() -> None:
+    source = {"memory_type": "fact", "source_memory_id": "预算", "source_revision": 2}
     hits = [
-        {
-            "chunk_id": "old",
-            "content": "预算：50万元",
-            "score": 0.99,
-            "metadata": {"memory_type": "fact", "superseded_by": "new"},
-        },
-        {
-            "chunk_id": "new",
-            "content": "预算：80万元",
-            "score": 0.5,
-            "metadata": {"memory_type": "fact"},
-        },
+        {"chunk_id": "old", "content": "预算：50万元", "score": 0.99,
+         "metadata": {"memory_type": "fact", "superseded_by": "new"}},
+        {"chunk_id": "new", "content": "预算：80万元", "score": 0.5, "metadata": source},
     ]
-    assert [row["chunk_id"] for row in rank_hits(hits, query="预算 80", limit=3)] == ["new"]
+    ranked = rank_hits(hits, query="预算 80", limit=3)
+    assert [row["chunk_id"] for row in ranked] == ["new"]
+    assert ranked[0]["metadata"] == source and ranked[0]["retrieval"]["lexical"] == 1
 
 
 def test_candidate_deduplication_and_reconfirmation_do_not_duplicate_projections(governed_memory):

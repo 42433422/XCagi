@@ -650,7 +650,7 @@ def test_deployment_upgrade_preserves_original_waiting_request_and_thread(
         get_deployment_runtime_settings,
     )
     from app.infrastructure.xiaox import qualification
-    from app.infrastructure.xiaox.policy import QUALIFICATION_CHECKS
+    from app.infrastructure.xiaox.policy import QUALIFICATION_CHECKS, QualificationUpgradeRequired
     from tests.fixtures.xiaox_qualification import synthetic_qualification
 
     state = setup_gateway
@@ -692,8 +692,10 @@ def test_deployment_upgrade_preserves_original_waiting_request_and_thread(
         "run_id": first["run_id"],
         "runtime_context": {**state.context, "turn_id": "continue-original"},
     }
-    denied = asyncio.run(state.invoke(**resume))
-    assert denied["error_code"] == "runtime_policy_blocked"
+    # Deployment qualification owns certificate upgrades. Chat uses execution_routes.
+    with pytest.raises(QualificationUpgradeRequired):
+        state.settings.qualified_routes()
+    assert state.settings.execution_routes() == (state.settings.route,)
     assert len(state.calls) == 1
     assert state.repository.get(first["run_id"]).to_dict() == original.to_dict()
 
