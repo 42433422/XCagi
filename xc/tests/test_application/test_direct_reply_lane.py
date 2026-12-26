@@ -867,7 +867,9 @@ async def test_bound_module_read_uses_registered_receipt_after_long_catalog(monk
     body = _bound_turn("pro", "查询新模块列表", _actor_authorization={})
     payload = await lane.direct_reply(Mock(), body, body.context)
     assert tool in call.await_args_list[0].args[0][0]["content"]
-    assert payload["message"] == "共3项" and payload["data"]["run_id"] == "real"
+    assert "app100" not in call.await_args_list[0].args[0][0]["content"]
+    assert payload["message"] == "共3项" and payload["data"]["module_run_id"] == "real"
+    assert payload["run_id"] == "direct-run"
     spec.read_only = False
     assert await lane._module_read(decision, body.context, "", None, None) is None
     execute.assert_called_once()

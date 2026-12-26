@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import unicodedata
 from decimal import ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation
@@ -77,14 +78,32 @@ def _capability_summary(context: Context) -> str:
         if desc:
             entry += f":{desc[:24]}"
         items.append(entry)
-    import json
-
     summary = "；".join(items)[:1800]
-    if modules:
-        summary += "。已授权模块索引（动作说明和必填参数）：" + json.dumps(
+    return _Inventory(summary, modules)
+
+
+class _Inventory(str):
+    """Keep the authorized module index separate from free-form descriptions."""
+
+    def __new__(cls, text, modules):
+        value = super().__new__(cls, text + ("。已授权模块索引：" + json.dumps(
             modules, ensure_ascii=False, separators=(",", ":")
-        )
-    return summary
+        ) if modules else ""))
+        value.modules = modules
+        return value
+
+    def matching(self, text):
+        text = text.casefold()
+        selected = {}
+        for tool, actions in self.modules.items():
+            aliases = set(tool[5:].removeprefix("xcagi-").split("-")) | {tool}
+            for info in actions.values():
+                if isinstance(info, list):
+                    aliases.update(re.findall(r"[一-鿿]{2,}", info[0].split(" 查询 ")[0]))
+            if any(re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", text)
+                   for alias in aliases if len(alias) >= 2):
+                selected[tool] = actions
+        return selected
 
 
 def _requires_read_answer(message: str) -> bool:
