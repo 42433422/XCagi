@@ -8,6 +8,10 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from app.mod_sdk.employee_tools.customer_service import (
+    registered_employee_path,
+    support_policy,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -15,22 +19,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-try:
-    from xcagi_common import customer_service as support_policy
-except ImportError:
-    # Source checkouts can run without installing the local shared wheel.
-    from packages.xcagi_common.xcagi_common import customer_service as support_policy
-
 EMPLOYEE_MOD_ID = support_policy.EMPLOYEE_ID
 EMPLOYEE_STEM = "user_customer_service_officer"
 
 
 def _resolve_employee_mod_path() -> str:
     try:
-        from app.infrastructure.mods.registry import get_mod_registry
-
-        meta = get_mod_registry().get_mod_metadata(EMPLOYEE_MOD_ID)
-        mod_path = getattr(meta, "mod_path", "") if meta else ""
+        mod_path = registered_employee_path()
         if mod_path and os.path.isdir(mod_path):
             return str(mod_path)
     except (ImportError, AttributeError, OSError):

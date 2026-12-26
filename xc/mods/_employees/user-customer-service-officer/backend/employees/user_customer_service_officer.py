@@ -71,7 +71,7 @@ def _normalize_ticket(payload: dict) -> Optional[Dict[str, Any]]:
 
 async def serve_turn(invoke):
     """Handle one live turn through channel-owned tools, without receiving credentials."""
-    from app.domain.shared_services.user_cs_employee_runner import support_policy
+    from app.mod_sdk.employee_tools.customer_service import support_policy
 
     await support_policy.serve_turn(invoke)
 
