@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   train:
-    if: github.repository == 'xcagi/XCagi' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && github.ref == 'refs/heads/main' && github.ref_protected
     concurrency:
       group: capability-trainer
       cancel-in-progress: false

@@ -172,7 +172,7 @@ jobs:
 
   agent-stability:
     if: >-
-      github.repository == 'xcagi/XCagi' && github.ref == 'refs/heads/main' &&
+      github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && github.ref == 'refs/heads/main' &&
       github.ref_protected && (github.event_name == 'schedule' || inputs.acceptance_profile == 'agent-stability' || inputs.acceptance_profile == 'autonomy')
     runs-on: ubuntu-22.04
     timeout-minutes: 15

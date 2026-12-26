@@ -31,7 +31,7 @@ permissions:
 
 jobs:
   closeout:
-    if: github.repository == 'xcagi/XCagi' && github.ref == 'refs/heads/main'
+    if: github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
