@@ -185,7 +185,10 @@ async def run_xiaox_agent(
     tool_bridge: Any | None = None,
 ) -> dict[str, Any]:
     """Run one authenticated turn; no action is executed outside the MCP bridge."""
-    from app.domain.task_lifecycle.runtime_receipts import verified_employee_reply
+    from app.domain.task_lifecycle.runtime_receipts import (
+        employee_numeric_conflicts,
+        verified_employee_reply,
+    )
     from app.infrastructure.xiaox import CODEX_RUNTIME_VERSION, CODEX_SDK_VERSION, XiaoxTransport
 
     result = outcomes.base_runtime_result(run_id)
@@ -1728,6 +1731,19 @@ async def run_xiaox_agent(
                                 requires_host_tool_evidence,
                             )
 
+                            if not rows and binding.context.get("employee_id") and (
+                                conflicts := employee_numeric_conflicts(output)
+                            ):
+                                texts.clear()
+                                if not reserve_retry():
+                                    runtime_status = "failed"
+                                    result.update(error_code="numeric_conflict", error="员工答复数值仍不一致，未通过复核。")
+                                    break
+                                goal_feedback = json.dumps({
+                                    "status": "needs_work", "error_code": "numeric_conflict",
+                                    "feedback": "仅更正答复并完整重发，不要调用工具。" + "".join(conflicts),
+                                }, ensure_ascii=False)
+                                continue
                             missing_file = office_suffix and all(
                                 row.get("read_only") is True and receipt_read_complete(row) for row in rows
                             )

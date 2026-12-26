@@ -305,7 +305,10 @@ def _refresh_queued_turn(
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.ai_chat.conversation_history import QUEUE_CONTROL_MESSAGES
-    from app.application.ai_chat.queued_chat_delivery import valid_chat_queue_metadata
+    from app.application.ai_chat.queued_chat_delivery import (
+        child_continuation,
+        valid_chat_queue_metadata,
+    )
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     run = get_agent_run_repository().get(view["run_id"])
@@ -335,6 +338,17 @@ def _refresh_queued_turn(
                     "business_completed": False, "model_reconciliation_required": True,
                     "requires_reconciliation": False, "retryable": False}
     pending = run.metadata.get("_xiaox_queued_request") or {}
+    if (
+        view["status"] in {"waiting_approval", "waiting_user", "queued", "running"}
+        and run.status in {"queued", "running", "planning", "retrying", "completed", "paused", "cancelled", "failed", "blocked"}
+        and (run.metadata.get("runtime_context") or {}).get("turn_id") == view["turn_id"]
+        and child_continuation(run)
+    ):
+        # The superseded approval stays in history until the new reply is durably delivered.
+        status = "unknown" if requires_retry_reconciliation(run) else run.status
+        if status == "completed":
+            return _turn_progress(view, None, "running", {"running": "原任务已完成，正在同步最终回复。"})
+        return _turn_progress(view, run, status, QUEUE_CONTROL_MESSAGES)
     if view["status"] in _TERMINAL_TURNS or (
         pending.get("request_key") != key
         and not (

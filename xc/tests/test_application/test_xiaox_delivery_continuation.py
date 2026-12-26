@@ -15,7 +15,7 @@ from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_ch
 from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
-from tests.fixtures.xiaox_runtime import Store, Transport, receipt
+from tests.fixtures.xiaox_runtime import Store, Transport, completed, receipt
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 from tests.test_application.test_xiaox_chat_delivery import (
     assert_only_delivery_changed,
@@ -335,7 +335,7 @@ def test_same_text_repair_requires_current_complete_public_result(changed):
 
 
 @pytest.mark.parametrize("delivery_state", ["pending", "failed", "delivered"])
-def test_verified_child_receipt_continuation_repairs_original_turn(delivery_state):
+def test_verified_child_receipt_continuation_repairs_original_turn(delivery_state, monkeypatch):
     from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.ai_chat.queued_chat_delivery import (
         queued_delivery_result,
@@ -405,6 +405,23 @@ def test_verified_child_receipt_continuation_repairs_original_turn(delivery_stat
             },
         },
     )
+    from unittest.mock import Mock
+
+    from app.application.task_conversation_store import _refresh_queued_turn
+
+    pending = copy.deepcopy(run)
+    pending.metadata["_xiaox_queued_request"]["state"] = "queued"
+    pending.metadata["runtime_requests"][continuation_key] = {"source": "verified_child_receipts", "state": "queued"}
+    monkeypatch.setattr("app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+                        Mock(return_value=Mock(get=Mock(return_value=pending))))
+    context = {**scope, "_conversation_revision": 1, "local_user_id": run.user_id}
+    view = {"turn_id": "original", "run_id": run.run_id, "status": "waiting_approval"}
+    pending.status = {"pending": "queued", "failed": "running", "delivered": "completed"}[delivery_state]
+    progress = _refresh_queued_turn(context, view.copy(), {})
+    assert progress["status"] == ("queued" if pending.status == "queued" else "running")
+    pending.metadata["_xiaox_queued_request"]["task"] = "另一项任务"
+    assert _refresh_queued_turn(context, view.copy(), {}) == view
+
     before = copy.deepcopy(run.to_dict())
     for _ in range(2):
         assert queued_delivery_status(run) == delivery_state
@@ -477,3 +494,42 @@ def test_delivery_scope_projection_preserves_saved_identity(context, expected_se
     )
     assert delivery_scope(run) == expected
     assert run.to_dict() == before
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime, corrected):
+    from app.application.agent_runtime import xiaox_runtime as runtime
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
+    from app.domain.task_lifecycle.runtime_receipts import employee_numeric_conflicts
+
+    _, config = setup_runtime
+    monthly = "|月份|应有期末|\n|---|---|\n" + "".join(f"|{n}月|{n * 100}|\n" for n in range(1, 13))
+    bad = monthly + "\n|季度|应有期末|\n|---|---|\n|一季度|300|\n|二季度（4–6月）|500|\n\n1,000.00 × 25% ≈ 251.00"
+    good = bad.replace("月）|500", "月）|600").replace("251.00", "250.00")
+    assert len(employee_numeric_conflicts(bad)) == 2
+    assert employee_numeric_conflicts(good) == []
+
+    class Answers(Transport):
+        async def stream_turn(self, text, **kwargs):
+            self.events = completed(good if corrected and self.inputs else bad)
+            async for part in super().stream_turn(text, **kwargs):
+                yield part
+
+    store = Store(goal_kind="reply")
+    run = store.run
+    run.metadata.update(runtime_context={"employee_id": "accountant"}, runtime_completion_basis="receipts",
+                        runtime_completion_mode="auto")
+    goal = build_goal_contract(run)
+    run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
+    transport = Answers(store)
+    result = asyncio.run(runtime.run_xiaox_agent(
+        run_id=run.run_id, task=run.message, system_prompt="复核报表", config=config,
+        binding_store=store, transport_factory=transport.factory, completion_mode="auto",
+        runtime_config={"provider_id": "qualified-provider", "route_identity": "route-v1", "completion_basis": "receipts"},
+    ))
+    assert len(transport.inputs) == 2 and "numeric_conflict" in transport.inputs[1]
+    assert result["ok"] is corrected and bad not in result["output"]
+    if corrected:
+        assert result["output"] == good
+    else:
+        assert result["error_code"] == "numeric_conflict"
