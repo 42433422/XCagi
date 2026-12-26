@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 5
     environment: security-evidence-main
     steps:
-      - run: test "$GITHUB_REPOSITORY" = xcagi/XCagi && test "$GITHUB_REF" = refs/heads/main
+      - run: test "$GITHUB_REPOSITORY" = 42433422/XCagi && test "$GITHUB_REPOSITORY_ID" = 1484367460 && test "$GITHUB_REF" = refs/heads/main
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false

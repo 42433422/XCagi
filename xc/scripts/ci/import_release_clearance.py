@@ -35,7 +35,7 @@ def unpack(envelope: str, key: str, sha: str, output: Path) -> None:
         )
     payload = json.loads(data)
     if (
-        payload["repository"] != "xcagi/XCagi"
+        payload["repository"] != "42433422/XCagi"
         or not re.fullmatch("[0-9a-f]{40}", sha)
         or set(payload["reports"]) != set(REQUIRED_SCANNERS)
     ):
