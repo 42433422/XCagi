@@ -111,7 +111,8 @@ def xiaox_queue_outcome(result: dict[str, Any]) -> tuple[str, str]:
         # A dedicated child-wait state requires coordinated lifecycle migration.
         return "waiting_approval", ""
     if state == "failed":
-        return "failed", str(result.get("error_code") or "xiaox_request_failed")
+        denied = result.get("failure_stage") == "model" and result.get("failure_kind") == "model_admission_denied"
+        return "failed", str(result.get("error_code") or ("model_admission_denied" if denied else "xiaox_request_failed"))
     return "unknown", "needs_verification"
 
 

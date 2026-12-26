@@ -165,7 +165,17 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
             gateway_state = payload.get("state")
             if not isinstance(gateway_state, str):
                 continue
-            if gateway_state != "completed":
+            # Only the original authenticated ledger can certify a released
+            # attempt. A stale processing row also reads "failed" without this flag.
+            diagnostic = claimed.get("diagnostic") or {}
+            released = (
+                gateway_state == "failed" and payload.get("retry_safe") is True
+                and set(payload) == {"state", "client_request_id", "retry_safe"}
+                and diagnostic.get("failure_kind") == "usage_unsettled"
+                and diagnostic.get("http_status") == 409 and diagnostic.get("output_started") is False
+                and not claimed.get("observed_model")
+            )
+            if gateway_state != "completed" and not released:
                 if gateway_state in {
                     "processing",
                     "settling",
@@ -202,7 +212,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
             call = (live.get("model_requests") or {}).get(key) or {}
             if live.get("coordinator_active") or call != claimed:
                 continue
-            rejection = payload.get("rejection")
+            rejection = payload if released else payload.get("rejection")
             if isinstance(rejection, dict):
                 if (
                     repair_inventory
@@ -210,7 +220,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                     or call.get("provider_response_digest")
                 ):
                     continue
-                if verified_refusal(expected, rejection, execution=True):
+                if released or verified_refusal(expected, rejection, execution=True):
                     _finish(
                         store,
                         run.run_id,

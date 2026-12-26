@@ -175,7 +175,12 @@ def record_checkpoint_rejection(run: Any, request_id: str, call: dict) -> None:
         run.status != "blocked"
         or result.get("pending_model_checkpoint") != request_id
         or call.get("state") != "failed"
-        or call.get("gateway_receipt_state") != "completed"
+        or not (
+            call.get("gateway_receipt_state") == "completed"
+            or (call.get("gateway_receipt_state") == "failed" and call.get("reconciled_rejection") == {
+                "state": "failed", "client_request_id": request_id, "retry_safe": True,
+            })
+        )
         or not (
             isinstance(call.get("reconciled_rejection"), dict)
             or (call.get("reconciled_response") or {}).get("status") in {"failed", "incomplete"}

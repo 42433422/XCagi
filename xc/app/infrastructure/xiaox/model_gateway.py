@@ -661,7 +661,7 @@ def _finish(
                     "model_receipt_conflict", "Original terminal receipt cannot change"
                 )
             call.setdefault(field, original)
-            call["gateway_receipt_state"] = "completed"
+            call["gateway_receipt_state"] = (reconciled_rejection or {}).get("state", "completed")
             if reconciled_response is not None:
                 call.update(
                     observed_model=reconciled_response["model"],
@@ -684,13 +684,14 @@ def _finish(
                 )
 
                 kind, reason = {
+                    None: ("model_request_released", "原模型请求已失败，市场确认无需计费。"),
                     MODEL_CONTEXT_LIMIT: (
                         "model_input_over_budget",
                         "模型拒绝了超出上下文上限的输入。",
                     ),
                     MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
                 }.get(
-                    reconciled_rejection["code"],
+                    reconciled_rejection.get("code"),
                     ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
                 )
                 call["diagnostic"] = {
