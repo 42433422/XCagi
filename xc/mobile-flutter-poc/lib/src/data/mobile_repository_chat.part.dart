@@ -240,10 +240,29 @@ abstract class _RepoChatBase extends _RepoRelayBase {
           timeText: (row['timestamp'] ?? '').toString(),
           status: pending ? ChatDeliveryStatus.pending : ChatDeliveryStatus.sent);
     }
-    final unresolved = cached.where((m) => m.status != ChatDeliveryStatus.sent &&
-        !rows.containsKey('turn-${m.turnId}-assistant')).map((m) => m.turnId).toSet();
-    return [...rows.values, for (final m in cached)
-      if (unresolved.contains(m.turnId) && !rows.containsKey('turn-${m.turnId}-${m.role.name}')) m];
+    // Keep authoritative order. Older pending rows outside this server page
+    // must not be appended after today's replies on every reopen.
+    final history = rows.values.toList();
+    int time(ChatMessage m) {
+      final micros = RegExp(r'^mobile-(\d{16})-').firstMatch(m.turnId)?.group(1);
+      if (micros != null) return int.parse(micros) ~/ 1000;
+      return DateTime.tryParse(m.timeText)?.millisecondsSinceEpoch ?? m.cacheTimestampMs;
+    }
+    for (final reply in cached.where((m) => m.role == ChatRole.assistant &&
+        m.turnId.isNotEmpty && m.status != ChatDeliveryStatus.sent)) {
+      final turn = reply.turnId;
+      if (rows.containsKey('turn-$turn-assistant')) continue;
+      final original = history.indexWhere((m) => m.role == ChatRole.user && m.turnId == turn);
+      if (original >= 0) {
+        history.insert(original + 1, reply);
+        continue;
+      }
+      final user = cached.where((m) => m.role == ChatRole.user && m.turnId == turn).firstOrNull;
+      final stamp = time(user ?? reply);
+      final next = history.indexWhere((m) => m.role == ChatRole.user && time(m) > stamp);
+      history.insertAll(next < 0 ? history.length : next, [if (user != null) user, reply]);
+    }
+    return history;
   }
 
   Future<List<ChatMessage>> loadInitialMessages(

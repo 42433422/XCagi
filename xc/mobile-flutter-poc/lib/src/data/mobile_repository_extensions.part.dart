@@ -48,7 +48,8 @@ ChatMessage? _chatMessageFromCache(Map<String, Object?> json) {
     ).ifEmpty('cache-${conversationId.hashCode}-${body.hashCode}'),
     conversationId: conversationId,
     role: role,
-    body: body,
+    body: role == ChatRole.assistant && status == ChatDeliveryStatus.pending &&
+        body.trim() == '任务已受理，正在等待后台执行。' ? '正在恢复回复…' : body,
     timeText: _stringField(
       json,
       'time_text',

@@ -1,5 +1,5 @@
 {
-  "lines": 3122682,
+  "lines": 3122734,
   "updated": "2026-12-27",
-  "note": "Refs #3412 Flutter image/video transport, original-turn stream recovery and regressions for media-only sends and dropped terminal events"
+  "note": "Refs #3412 Keep cached pending turns in chronological order on chat reopen and test history merge against scoped SQLite"
 }
