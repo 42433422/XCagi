@@ -131,7 +131,6 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         pytest.skip("This integration requires the exact pinned CLI, never a newer system binary")
 
     from app.infrastructure.billing import model_usage as ledger
-    from app.infrastructure.xiaox import model_gateway
 
     actor = trusted_actor()
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
@@ -147,20 +146,6 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     ledger.set_model_wallet_balance(str(actor.user_id), initial_balance)
     upstream = FastAPI()
     requests = []
-    model_tools = []
-    original_prepare = model_gateway._prepare_body
-
-    def prepare(body, route):
-        model_tools.append(
-            [{key: item.get(key) for key in ("type", "name")} for item in body.get("tools", [])]
-        )
-        (tmp_path / "model-tools.json").write_text(
-            json.dumps(body.get("tools", []), ensure_ascii=False, indent=2)
-        )
-        return original_prepare(body, route)
-
-    monkeypatch.setattr(model_gateway, "_prepare_body", prepare)
-
     stream_count = 0
 
     @upstream.post("/v1/responses")
@@ -194,30 +179,31 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             )
         stream_count += 1
         index = stream_count
-        if index == 1:
+        if index in (1, 3):
             assert any(tool.get("name") == "update_plan" for tool in body["tools"])
+            target = _request_input_target(body["tools"]) if index == 1 else {"name": "update_plan"}
+            args = (
+                {"question": "请确认月份"}
+                if index == 1
+                else {"plan": [{"step": "确认月份", "status": "completed"}]}
+            )
             item = {
                 "type": "function_call",
-                "id": "fc-fixture-1",
-                "call_id": "call-fixture-1",
-                **_request_input_target(body.get("tools", [])),
-                "arguments": json.dumps({"question": "请确认月份"}, ensure_ascii=False),
+                "id": f"fc-fixture-{index}",
+                "call_id": f"call-fixture-{index}",
+                **target,
+                "arguments": json.dumps(args, ensure_ascii=False),
                 "status": "completed",
             }
         else:
+            text = "请确认月份" if index == 2 else "已收到月份回答"
             item = {
                 "type": "message",
                 "id": f"msg-fixture-{index}",
                 "status": "completed",
                 "role": "assistant",
                 "phase": "final_answer",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": "请确认月份" if index == 2 else "已收到月份回答",
-                        "annotations": [],
-                    }
-                ],
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
             }
         return StreamingResponse(
             iter(_events(index, item, body["model"])), media_type="text/event-stream"
@@ -271,7 +257,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
                     if event["method"] == "error"
                     or (event.get("payload", {}).get("item", {}).get("status") == "failed")
                 ],
-                "request_tools": model_tools,
+                "request_tools": [[t.get("name") for t in r["tools"]] for r in requests],
             },
             ensure_ascii=False,
         )
@@ -351,23 +337,25 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         ("queued", "running"),
         ("running", "completed"),
     ]
+    plan = next(e for e in saved.events if e.event_type == "runtime.xiaox.turn.plan.updated")
+    assert plan.data["step_status_counts"] == {"completed": 1}
     measured = second["context_capacity"]
     assert measured["window_capacity"] == 32000 and measured["auto_compact_at"] == 28000
     assert measured["recent_input"] == 128 and measured["status"] == "observed"
     assert measured["current_remaining"] is None and measured["recent_input_ratio"] is None
     assert runtime["model_requests"][measured["request_id"]]["purpose"] == "execution"
     assert second["business_completed"] is False and second["output"] == "已收到月份回答"
-    assert saved.metadata["xiaox_runtime"]["thread_id"] == thread_id
-    assert "waiting_input" not in saved.metadata["xiaox_runtime"]
-    assert saved.metadata["xiaox_runtime"]["revoked"] is True
-    assert saved.metadata["xiaox_runtime"]["coordinator_active"] is False
+    assert runtime["thread_id"] == thread_id
+    assert "waiting_input" not in runtime
+    assert runtime["revoked"] is True
+    assert runtime["coordinator_active"] is False
     calls = runtime["model_requests"].values()
-    expected = 4 if pre_receipt else 3
+    expected = 4 + int(pre_receipt)
     assert len(requests) == len(saved.llm_calls) == len(calls) == expected
-    assert sum(bool(body.get("tools")) for body in requests) == 3
+    assert sum(bool(body.get("tools")) for body in requests) == 4
     assert all(not call.get("inventory_job_id") for call in calls)
     assert {entry["state"] for entry in calls} == {"completed"}
-    assert sum(call["purpose"] == "execution" for call in calls) == 3
+    assert sum(call["purpose"] == "execution" for call in calls) == 4
     assert sum(call["purpose"] == "verification" for call in calls) == int(pre_receipt)
     assert metadata["reserved_cost_units"] == 0
     assert metadata["ai_cost_budget_units"] == task_budget
@@ -382,9 +370,15 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         coverage = goal_report_coverage(
             metadata["runtime_goal_contract"], [], second["output"], answers, verification
         )
-        assert coverage["completed"] and coverage["basis"] == "receipts" and coverage["mode"] == "reply"
+        assert (
+            coverage["completed"]
+            and coverage["basis"] == "receipts"
+            and coverage["mode"] == "reply"
+        )
     assert metadata["ai_cost_units_total"] == expected
-    assert ledger.get_model_wallet(str(actor.user_id))["balance_units"] == initial_balance - expected
+    assert (
+        ledger.get_model_wallet(str(actor.user_id))["balance_units"] == initial_balance - expected
+    )
     assert all(body["model"] == route.model and body["store"] is False for body in requests)
     assert saved.final_output["business_result"]["status"] == "reply_completed"
     assert saved.final_output["business_result"]["success"] is False

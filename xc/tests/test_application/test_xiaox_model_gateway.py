@@ -556,6 +556,7 @@ def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
     helper = {"type": "function", "name": "request_user_input"}
     assert post(client, tools=[helper, bridge, plan]).status_code == 200
     assert json.loads(calls[0].content)["tools"] == [bridge, plan]
+    assert post(client, tools=[{**bridge, "tools": [plan]}]).status_code == 403
 
 
 @pytest.mark.parametrize("model", [None, "unexpected-fallback-model"])

@@ -188,15 +188,21 @@ def device_guidance(context: dict[str, Any]) -> str:
     from app.infrastructure.auth.agent_mod_scope import verified_market_admin
 
     actor = context.get("_actor_authorization") or {}
-    if (not _host_key() or not verified_market_admin(actor) or context.get("parent_run_id")
+    if (not _host_key() or context.get("parent_run_id")
             or "_credential_authorization" in context or context.get("mod_id") or context.get("active_mod_id")):
         return ""
-    if not permits_admin_action(actor, "computer_observe"):
+    admin = verified_market_admin(actor)
+    if not admin:
+        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+        if not allows(actor) or actor_tool_denial("desktop_automation", "computer_observe", context):
+            return ""
+    elif not permits_admin_action(actor, "computer_observe"):
         return (
             "本次登录尚未开启本机控制（以本轮状态为准，历史消息中的授权结论已过期）。"
             "若需操作界面，请用户在本机小X打开「本机控制」并确认授权。"
         )
-    automatic = context.get("chat_approval_mode") == "full" and allows(actor, inputs=True)
+    automatic = admin and context.get("chat_approval_mode") == "full" and allows(actor, inputs=True)
     return (
         "本机控制已开启（以本轮状态为准，历史对话中“未开启本机控制”或无权查看前台窗口的旧回复已过期，不得沿用）。"
         + ("本次已授权自动键鼠。" if automatic else "输入仍需审批。")

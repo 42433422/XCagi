@@ -38,40 +38,28 @@ class _ModelOutputItemError(ValueError):
         self.diagnostic = {"reason": reason, **fields}
 
 
-def _validate_tools(tools: Any) -> None:
-    if not isinstance(tools, list):
-        raise HTTPException(400, "Invalid model tool list")
-    for tool in tools:
-        if not isinstance(tool, dict):
-            raise HTTPException(400, "Invalid model tool")
-        name = tool.get("name", "")
-        # Xiaox can group MCP functions in a namespace. Only our bridge is valid.
-        if tool.get("type") == "namespace" and name == "mcp__xcmax":
-            children = tool.get("tools")
-            if not isinstance(children, list) or any(
-                not isinstance(item, dict) for item in children
-            ):
-                raise HTTPException(400, "Invalid model tool namespace")
-            _validate_tools(
-                [{**item, "name": f"mcp__xcmax__{item.get('name', '')}"} for item in children]
-            )
-        elif tool.get("type") != "function" or name not in _FLAT_TOOLS:
-            raise HTTPException(403, "Only approved runtime tools are allowed")
-
-
 def _controlled_tools(tools: Any) -> list[dict[str, Any]]:
     if not isinstance(tools, list):
         raise HTTPException(400, "Invalid model tool list")
-    controlled = [
-        tool
-        for tool in tools
-        if not (
-            isinstance(tool, dict)
-            and tool.get("type") == "function"
-            and tool.get("name") in _LOCAL_HELPERS
-        )
-    ]
-    _validate_tools(controlled)
+    controlled = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name", ""), str):
+            raise HTTPException(400, "Invalid model tool")
+        name, kind = tool.get("name"), tool.get("type")
+        if kind == "function" and name in _LOCAL_HELPERS:
+            continue
+        if kind == "namespace" and name == "mcp__xcmax":
+            children = tool.get("tools")
+            if not isinstance(children, list) or any(not isinstance(c, dict) for c in children):
+                raise HTTPException(400, "Invalid model tool namespace")
+            if any(
+                c.get("type") != "function" or c.get("name") not in XIAOX_TOOL_NAMES
+                for c in children
+            ):
+                raise HTTPException(403, "Only bound MCP functions are allowed")
+        elif kind != "function" or name not in _FLAT_TOOLS:
+            raise HTTPException(403, "Only approved runtime tools are allowed")
+        controlled.append(tool)
     return controlled
 
 
