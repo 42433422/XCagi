@@ -34,6 +34,7 @@ from modstore_server.models import OutboxDeadLetter, OutboxEvent, get_session_fa
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+XIAOX_ISSUE_EVENT = "ops.support.xiaox_issue"
 
 DispatcherFn = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -232,12 +233,19 @@ def _session_scope() -> Iterator[Session]:
 
 
 def fetch_pending(
-    limit: int = 50, *, aggregate_prefix: str = "", include_dispatched: bool = False
+    limit: int = 50,
+    *,
+    aggregate_prefix: str = "",
+    include_dispatched: bool = False,
+    issue_reviews: bool | None = None,
 ) -> list[OutboxRecord]:
     with get_session_factory()() as session:
         query = session.query(OutboxEvent).filter(
             OutboxEvent.status.in_(["pending", "dispatched"] if include_dispatched else ["pending"])
         )
+        if issue_reviews is not None:
+            is_review = OutboxEvent.event_name == XIAOX_ISSUE_EVENT
+            query = query.filter(is_review if issue_reviews else ~is_review)
         if aggregate_prefix:
             query = query.filter(
                 OutboxEvent.aggregate_id.startswith(aggregate_prefix, autoescape=True)
@@ -291,7 +299,7 @@ def recover_expired_claims() -> int:
             except json.JSONDecodeError:
                 payload = None
             replayable = (
-                row.event_name == "ops.intake.customer_ticket"
+                row.event_name in {"ops.intake.customer_ticket", XIAOX_ISSUE_EVENT}
                 and isinstance(payload, dict)
                 and payload.get("intake_source") != "private_mod_rework"
             )
@@ -396,6 +404,7 @@ def drain(
     *,
     limit: int = 50,
     publish_to_neuro_bus: bool = True,
+    issue_reviews: bool | None = None,
 ) -> dict[str, int]:
     """Drain pending outbox rows once.
 
@@ -413,18 +422,22 @@ def drain(
     skipped = 0
     max_attempts = _max_attempts()
     recover_expired_claims()
-    for record in fetch_pending(limit=limit):
+    for record in fetch_pending(limit=limit, issue_reviews=issue_reviews):
         token = claim_record(record.id)
         if not token:
             skipped += 1
             continue
-        if publish_to_neuro_bus:
+        if publish_to_neuro_bus and record.event_name != XIAOX_ISSUE_EVENT:
             try:
                 neuro_bus.publish(record.to_domain_event())
             except RECOVERABLE_ERRORS:
                 logger.exception("neuro_bus publish failed event_id=%s", record.event_id)
         try:
-            if record.event_name == "ops.intake.customer_ticket":
+            if record.event_name == XIAOX_ISSUE_EVENT:
+                from modstore_server.customer_ticket_xiaox import dispatch
+
+                result = dispatch(record)
+            elif record.event_name == "ops.intake.customer_ticket":
                 from modstore_server.customer_issue_intake import dispatch_issue_event
 
                 result = dispatch_issue_event(record.to_envelope())
@@ -476,6 +489,7 @@ class OutboxDispatcherWorker:
         self.interval_seconds = max(0.1, float(interval_seconds))
         self.batch_size = max(1, int(batch_size))
         self._thread: threading.Thread | None = None
+        self._reviews: threading.Thread | None = None
         self._stop = threading.Event()
 
     def start(self) -> None:
@@ -486,6 +500,14 @@ class OutboxDispatcherWorker:
             target=self._run, name="modstore-outbox-dispatcher", daemon=True
         )
         self._thread.start()
+        # Model and GitHub latency must not delay customer intake or other deliveries.
+        if os.getenv("MODSTORE_XIAOX_AUTO_ISSUE") == "1" and not (
+            self._reviews and self._reviews.is_alive()
+        ):
+            self._reviews = threading.Thread(
+                target=self._run_reviews, name="xiaox-issue-review", daemon=True
+            )
+            self._reviews.start()
 
     def stop(self, timeout: float | None = 2.0) -> None:
         self._stop.set()
@@ -493,10 +515,29 @@ class OutboxDispatcherWorker:
             self._thread.join(timeout=timeout)
             self._thread = None
 
+        if self._reviews is not None:
+            self._reviews.join(timeout=timeout)
+            if not self._reviews.is_alive():
+                self._reviews = None
+
+    def _run_reviews(self) -> None:
+        from modstore_server.customer_ticket_xiaox import sync_progress
+
+        next_check = 0.0
+        while not self._stop.is_set():
+            try:
+                drain(limit=2, issue_reviews=True)
+                if time.monotonic() >= next_check:
+                    next_check = time.monotonic() + 60
+                    sync_progress()
+            except RECOVERABLE_ERRORS:
+                logger.exception("XiaoX issue worker failed")
+            self._stop.wait(self.interval_seconds)
+
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                drain(limit=self.batch_size)
+                drain(limit=self.batch_size, issue_reviews=False)
                 from modstore_server.customer_issue_intake import (
                     recover_pending_incidents,
                 )

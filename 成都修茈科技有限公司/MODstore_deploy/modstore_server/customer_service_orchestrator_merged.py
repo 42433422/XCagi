@@ -629,6 +629,7 @@ def handle_customer_message(
     intake_review: IntakeReview | None = None,
     target_ticket_id: int | None = None,
     intake_confirmation: NegativeIntakeConfirmation | None = None,
+    status_number: str | None = None,
 ) -> _facade().Dict[str, _facade().Any]:
     context = _facade()._enrich_cs_context(user, context, db=db)
     text = (message or "").strip()
@@ -745,6 +746,24 @@ def handle_customer_message(
                 "reason": "privilege_escalation_refused",
             },
         }
+    if status_number is not None:
+        from modstore_server.customer_service_employee import status_for_owner
+
+        return record_chat_only_reply(
+            db,
+            original=user_msg,
+            user=user,
+            session=_facade().session_payload(session),
+            default_reply=status_for_owner(
+                db, user.id, session.id, status_number, text, target_ticket_id
+            ),
+            intent="ticket_status",
+            classified={"intent": "ticket_status", "need_ticket": False, "source": "cs_status"},
+            extracted={},
+            reviewed_report=None,
+            intake_review=None,
+            may_offer_confirmation=False,
+        )
     anchored = target_ticket_id is not None and open_ticket is not None
     same_source_report = bool(
         open_ticket
@@ -1156,6 +1175,8 @@ def handle_customer_message(
     public = loaded.get("loop_public") if isinstance(loaded, dict) else None
     if not held_for_review and isinstance(public, dict) and public.get("conclusion"):
         reply = f"{reply} {public['conclusion']}"
+    if (open_ticket is None or open_ticket.id != ticket.id) and ticket.ticket_no not in reply:
+        reply = f"{reply}\n工单编号：{ticket.ticket_no}。"
     assistant_msg = _facade().CustomerServiceMessage(
         session_id=session.id,
         ticket_id=ticket.id,

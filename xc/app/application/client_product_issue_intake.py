@@ -580,16 +580,6 @@ async def _existing_ticket_for_source_ref(token: str, source_ref: str) -> dict[s
     return None
 
 
-_STATUS_REQUEST = re.compile(r"查|进度|状态|处理到|处理完|怎么样|到哪|修好|解决|办好")
-_FEATURE_REFERENCE = re.compile(r"工单(?:进度|状态)?(?:查询|查看)?(?:页面|按钮|入口|功能)")
-_NUMBERLESS_QUERY = re.compile(
-    r"(?:查(?:询|一下|看|查)?|看一下|我的).{0,20}工单(?:的?(?:处理)?(?:进度|状态))?[？?。\s]*$"
-)
-_TICKET_FOLLOWUP = re.compile(
-    r"(?:请问|麻烦|请)?(?:帮我|我)?(?:刚才|之前|上次)?(?:提交|反馈|报修|说)?的?"
-    r"(?:这|那|原)?[张个条]?(?:工单|问题|故障|反馈)[，, ]?(?:现在|目前|已经)?"
-    r"(?:(?:处理得?怎么样|处理到哪一步|进度如何|状态如何)了?(?:呢|了没)?|(?:处理完|修好|解决|有结果|好)了?(?:没有|没|吗|呢|[？?]))[。？！!?]*"
-)
 _VAGUE_FAULT = re.compile(
     r"(?:请问)?(?:我|你们|咱们)?的?(?:这个)?(?:软件|系统|客户端|小[Xx])"
     r"(?:好像|突然|又)?(?:有|出现?|报)了?(?:一点|点|个|一些)?(?:问题|故障|异常|错误)"
@@ -601,18 +591,7 @@ def needs_fault_details(text: str) -> bool:
     return bool(_VAGUE_FAULT.fullmatch(text.strip()))
 
 
-_TICKET_NUMBER = re.compile(
-    r"(?<![a-z0-9-])(?:c[disx]-?[a-f0-9][a-z0-9-]{1,61}|[0-9]{3,18})(?![a-z0-9-])",
-    re.I | re.ASCII,
-)
-_LIFECYCLE_LABELS = frozenset({"已收到", "处理中", "有结果", "待补充", "待客户确认", "已完成"})
 TICKET_AUTH_REQUIRED = "当前无法验证企业账号身份，请重新登录企业账号后查询工单。"
-_TERMINAL_LABELS = {
-    "closed": "已关闭",
-    "rejected": "已拒绝",
-    "cancelled": "已取消",
-    "expired": "已过期不再处理",
-}
 
 
 async def reply_to_ticket_status_request(
@@ -623,47 +602,13 @@ async def reply_to_ticket_status_request(
     history: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> str | None:
     """Return the current customer-visible status for an explicit ticket enquiry."""
-    text = text.strip()
-    followup = bool(_TICKET_FOLLOWUP.fullmatch(text))
-    if _TICKET_NUMBER.fullmatch(text) and (not text.isdigit() or len(text) >= 6):
-        numbers = [text]
-    elif followup or (
-        "工单" in text
-        and (
-            _STATUS_REQUEST.search(text)
-            or re.fullmatch(r"工单(?:号|编号)?\s*[:：]?\s*[A-Za-z0-9-]{3,64}", text, re.I)
-        )
-        and not _FEATURE_REFERENCE.search(text)
-    ):
-        numbers = list(dict.fromkeys(_TICKET_NUMBER.findall(text)))
-    else:
+    from app.domain.shared_services.user_cs_employee_runner import support_policy
+
+    number = support_policy.status_number(text, history)
+    if number is None:
         return None
-    if not numbers and (followup or _NUMBERLESS_QUERY.search(text)) and history:
-        # Never use a customer-typed number or a model guess as an implicit receipt.
-        receipts = {
-            m.group(1)
-            for turn in history()
-            if turn["role"] == "service"
-            and turn["origin"] == "system"
-            and (
-                m := re.match(
-                    r"(?:工单已受理，编号：|已登记原始反馈，市场工单 )([a-zA-Z0-9-]+)。",
-                    turn["body"],
-                )
-            )
-            and _TICKET_NUMBER.fullmatch(m.group(1))
-        }
-        if len(receipts) == 1:
-            numbers = list(receipts)
-    if len(numbers) != 1:
-        if numbers or followup or _NUMBERLESS_QUERY.search(text):
-            return "请发送要查询的一个完整工单编号，我会核对后台状态。"
-        return None
-    number = numbers[0]
-    if re.fullmatch(r"(?:CI[a-f0-9]{48}|CS[a-f0-9]{32})", number, re.I):
-        number = number[:2].upper() + number[2:].lower()
-    elif not number.isdigit():
-        number = number.upper()
+    if not number:
+        return support_policy.ASK_NUMBER
     if not market_token or market_user_id <= 0:
         return TICKET_AUTH_REQUIRED
 
@@ -685,10 +630,5 @@ async def reply_to_ticket_status_request(
             and str(ticket.get("user_id")) == str(market_user_id)
             and ticket.get("ticket_no") == number
         ):
-            label = _TERMINAL_LABELS.get(
-                str(ticket.get("status")), str(ticket.get("lifecycle_label") or "")
-            )
-            if label in _LIFECYCLE_LABELS or label in _TERMINAL_LABELS.values():
-                return f"工单 {number} 当前为「{label}」。具体进度和待补充事项可在原工单查看。"
-            return f"已找到工单 {number}，当前状态请打开原工单查看。"
+            return support_policy.status_reply(number, ticket)
     return "当前企业账号下未查到该工单，请核对完整工单编号。"
