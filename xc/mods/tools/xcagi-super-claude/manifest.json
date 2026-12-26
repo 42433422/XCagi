@@ -1,0 +1,53 @@
+{
+  "id": "xcagi-super-claude",
+  "name": "超级员工 · Claude",
+  "mod_category": "base",
+  "version": "1.0.0",
+  "author": "成都修茈科技有限公司",
+  "description": "调用 Claude 审查实现方案，分析变更风险，查看本账号的任务记录。仅供管理端管理员使用，需另行配置并授权对应工具。",
+  "artifact": "mod",
+  "scope": "global",
+  "public_listing": true,
+  "primary": false,
+  "dependencies": {
+    "host:super-employee": "==1"
+  },
+  "backend": {
+    "entry": "blueprints",
+    "init": "mod_init"
+  },
+  "hooks": {},
+  "comms": {
+    "exports": []
+  },
+  "tags": [
+    "开发工具",
+    "Claude",
+    "超级员工"
+  ],
+  "required_entitlement_mod_ids": [
+    "xcagi-super-claude"
+  ],
+  "frontend": {
+    "menu": [
+      {
+        "id": "xcagi-super-claude",
+        "label": "超级员工 · Claude",
+        "path": "/mod/xcagi-super-claude/chat",
+        "icon": "fa-terminal"
+      }
+    ],
+    "runtime": {
+      "sdk_version": 1,
+      "source": "frontend/src/index.js",
+      "entry": "frontend/runtime/index.js",
+      "routes": [
+        {
+          "path": "/mod/xcagi-super-claude/chat",
+          "title": "超级员工 · Claude"
+        }
+      ],
+      "compiler": "vue"
+    }
+  }
+}

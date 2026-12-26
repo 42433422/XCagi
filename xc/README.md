@@ -1,4 +1,5 @@
 # XCAGI 企业 AI 桌面平台
+超级员工模块复用 [Vue 3.5.46](https://github.com/vuejs/core/tree/v3.5.46)（MIT）与宿主 Mod SDK v1。四个包分别绑定管理员账号已开通的工具，需宿主支持 host:super-employee v1。
 
 XCAGI 源码位于本仓 `xc/`，产品宪章见[仓库首页](../README.md)。Windows 与 macOS 共用由 `main` 构建的宿主；客户定制通过版本化 Mod、账号权益和数据归属隔离交付。
 
