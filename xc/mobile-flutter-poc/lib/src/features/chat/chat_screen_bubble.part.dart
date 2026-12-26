@@ -154,7 +154,8 @@ class _LiveReplyState extends State<_LiveReply> with SingleTickerProviderStateMi
   Widget build(BuildContext context) {
     final body = widget.body;
     final phase = widget.progress;
-    if (widget.live && body.text.isEmpty && phase != null) {
+    if (widget.live && body.text.isEmpty) {
+      if (phase == null) return Text('正在处理…', style: Theme.of(context).textTheme.bodyMedium);
       return ValueListenableBuilder<String>(
         valueListenable: phase,
         builder: (context, label, _) => Semantics(liveRegion: true, child: AnimatedSwitcher(
@@ -261,7 +262,7 @@ class MessageBubble extends StatelessWidget {
             : colors.surface;
     final textColor = isUser && !core ? colors.chatUserBubbleText : colors.textPrimary;
     final bodyStyle = TextStyle(color: textColor, fontSize: core ? 16 : 15, height: 1.6, letterSpacing: 0);
-    final live = !isUser && (observing || message.status == ChatDeliveryStatus.sending);
+    final live = !isUser && (observing || (core && message.status == ChatDeliveryStatus.pending) || message.status == ChatDeliveryStatus.sending);
     final body = _ChatRichBody(text: message.body, style: bodyStyle,
         formatProse: openReply && message.body.length <= 32768, codeBackground: colors.surfaceHigh);
     final quote = message.quote?.trim() ?? '';

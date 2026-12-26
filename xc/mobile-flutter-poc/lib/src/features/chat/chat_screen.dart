@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:wolt_modal_sheet/wolt_modal_sheet.dart';
-import '../../api/mobile_api.dart' show MobileApiException, MobileChatAttachment;
+import '../../api/mobile_api.dart' show MobileApiException, MobileChatAttachment, chatTurnProcessing;
 import '../../api/mobile_session_store.dart' show MobileSessionData;
 import '../../policy/pinned_ids.dart';
 import 'package:flutter/services.dart';
@@ -27,6 +27,7 @@ import '../../models/conversation.dart';
 import '../../policy/mobile_error_policy.dart';
 import '../../policy/avatar_policy.dart';
 import '../../platform/workspace_file_export.dart';
+import '../../platform/android_camera_permission.dart';
 import '../workspace/native_workspace_session.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/app_icons.dart';
@@ -646,6 +647,7 @@ class _ChatScreenState extends _ChatStateActions
                       ? null : _send,
               onStop: _stopChat,
               busy: _sending,
+              hasAttachments: _attachments.isNotEmpty,
               topContent: _composerTopContent(
                 activeGitBranches,
                 activeGitBranch,

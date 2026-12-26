@@ -13,6 +13,7 @@ class _Composer extends StatelessWidget {
     required this.onSend,
     required this.onStop,
     required this.busy,
+    required this.hasAttachments,
     this.topContent,
     required this.showTools,
     required this.onToggleTools,
@@ -27,7 +28,7 @@ class _Composer extends StatelessWidget {
   final String approvalLabel;
   final VoidCallback? onSend;
   final VoidCallback onStop;
-  final bool busy;
+  final bool busy, hasAttachments;
   final Widget? topContent;
   final bool showTools;
   final VoidCallback onToggleTools;
@@ -75,7 +76,7 @@ class _Composer extends StatelessWidget {
     final send = ValueListenableBuilder<TextEditingValue>(
       valueListenable: controller,
       builder: (context, value, _) {
-        final empty = !busy && value.text.trim().isEmpty;
+        final empty = !busy && !hasAttachments && value.text.trim().isEmpty;
         final VoidCallback? activeSend = onSend == null
             ? null
             : () {

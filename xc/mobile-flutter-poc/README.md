@@ -1,5 +1,7 @@
 # XCAGI 移动客户端（Flutter 主线）
 
+图片与视频使用 [image_picker 1.2.2](https://github.com/flutter/packages/tree/main/packages/image_picker/image_picker) 和 [mime 2.0.0](https://github.com/dart-lang/tools/tree/main/pkgs/mime)（均为 BSD-3-Clause），每件最多 12 MB，每次最多四件，与办公文件分开发送。
+
 已安装模块页复用 [Flutter Material 3](https://github.com/flutter/flutter/tree/3.44.7/packages/flutter/lib/src/material) 的 ChoiceChip、ExpansionTile 和 ListView（3.44.7，BSD-3-Clause），按登录账号读取授权查询，业务数据请求绑定模块。
 
 

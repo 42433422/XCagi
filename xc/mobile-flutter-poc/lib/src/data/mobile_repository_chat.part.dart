@@ -141,7 +141,10 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         _cacheChatMessage(conversation.id, role: role, body: text,
             turnId: idempotencyKey, status: status,
             expectedAuthGeneration: generation, expectedBaseUrl: base);
-    if (!resumeOnly) await cache(ChatRole.user, body);
+    if (!resumeOnly) {
+      await cache(ChatRole.user, attachments.any((a) => a.kind != null)
+          ? MobileChatAttachment.displayText(attachments, body) : body);
+    }
     late final String reply;
     try {
       reply = await _client.streamAttachmentChat(body,
@@ -223,12 +226,17 @@ abstract class _RepoChatBase extends _RepoRelayBase {
       final turn = (row['turn_id'] ?? summary['turn_id'] ?? harness['turn_id'] ??
           (meta is Map ? meta['idempotency_key'] : null) ?? '').toString();
       final user = row['role'] == 'user';
-      final state = summary['status'] ?? summary['execution_state'];
-      final pending = !user && turn.isNotEmpty && (const {'running','queued','accepted','planning','retrying'}.contains(state)
+      final state = summary['execution_state'] ?? summary['status'];
+      final pending = !user && turn.isNotEmpty && (chatTurnProcessing(summary)
           || (state == null && harness['queued_reply'] == true));
       final key = turn.isEmpty ? 'server-${row['id']}' : 'turn-$turn-${row['role']}';
+      var content = (row['content'] ?? '').toString();
+      if (user && turn.isNotEmpty) {
+        final saved = cached.where((m) => m.role == ChatRole.user && m.turnId == turn).firstOrNull?.body;
+        if (saved != null && saved.startsWith('📎 ') && saved.endsWith('\n$content')) content = saved;
+      }
       rows[key] = ChatMessage(id: key, conversationId: id, turnId: turn,
-          role: user ? ChatRole.user : ChatRole.assistant, body: (row['content'] ?? '').toString(),
+          role: user ? ChatRole.user : ChatRole.assistant, body: pending ? '' : content,
           timeText: (row['timestamp'] ?? '').toString(),
           status: pending ? ChatDeliveryStatus.pending : ChatDeliveryStatus.sent);
     }

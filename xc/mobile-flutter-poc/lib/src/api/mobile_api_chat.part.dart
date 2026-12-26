@@ -17,13 +17,21 @@ class _MobileChatStreamError extends MobileApiException {
   }) : super(statusCode: 422);
 }
 
+List<int> _encodeChatRequest(Map<String, Object?> body) => utf8.encode(jsonEncode(body));
+
 class MobileChatAttachment {
   const MobileChatAttachment(
       {required this.uploadId,
       required this.name,
       required this.baseUrl,
       required this.authGeneration,
-      required this.conversationId});
+      required this.conversationId}) : _media = null;
+  MobileChatAttachment._visual(this.name, this.baseUrl, this.authGeneration,
+      this.conversationId, this._media) : uploadId = '';
+  static String displayText(List<MobileChatAttachment> items, String body) =>
+      [for (final item in items) '📎 ${item.name}', body].join('\n');
+  final Map<String, String>? _media;
+  String? get kind => _media?['kind'];
   final String uploadId, name, baseUrl, conversationId;
   final int authGeneration;
 }
@@ -54,14 +62,27 @@ abstract class _ApiChatBase extends _ApiWorkBase {
           statusCode: 401, message: '请先登录再上传附件', body: {});
     }
     final base = expectedBaseUrl ?? await resolveSessionBaseUrl();
+    final mime = lookupMimeType(name, headerBytes: bytes) ?? '';
+    if (mime.startsWith('image/') || mime.startsWith('video/')) {
+      if (bytes.length > 12 * 1024 * 1024) {
+        throw const MobileApiException(statusCode: 413, message: '图片或视频超过 12 MB', body: {});
+      }
+      if (!const {'image/jpeg', 'image/png', 'image/webp', 'image/gif',
+        'video/mp4', 'video/webm', 'video/x-m4v', 'video/quicktime'}.contains(mime)) {
+        throw const MobileApiException(statusCode: 415, message: '请选用 JPG、PNG、WebP、GIF 或 MP4、MOV、WebM 视频', body: {});
+      }
+      final data = bytes.length < 128 * 1024 ? base64Encode(bytes) : await compute(base64Encode, bytes);
+      await _requireStreamScope(generation, base);
+      return MobileChatAttachment._visual(name, base, generation, conversationId, {
+        'kind': mime.split('/').first, 'filename': name, 'name': name, 'mime_type': mime,
+        'data_url': 'data:$mime;base64,$data',
+      });
+    }
     final boundary = 'xcagi-${DateTime.now().microsecondsSinceEpoch}';
     final safeName = name.replaceAll(RegExp(r'[\r\n"\\]'), '_');
-    final payload = <int>[
-      ...utf8.encode(
-          '--$boundary\r\nContent-Disposition: form-data; name="file"; filename="$safeName"\r\nContent-Type: application/octet-stream\r\n\r\n'),
-      ...bytes,
-      ...utf8.encode('\r\n--$boundary--\r\n'),
-    ];
+    final header = utf8.encode(
+          '--$boundary\r\nContent-Disposition: form-data; name="file"; filename="$safeName"\r\nContent-Type: application/octet-stream\r\n\r\n');
+    final trailer = utf8.encode('\r\n--$boundary--\r\n');
     final request = await _open(
         'POST', 'api/platform-shell/chat-office-file-upload',
         baseUrl: base);
@@ -73,8 +94,8 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     }
     request.headers.set(HttpHeaders.contentTypeHeader,
         'multipart/form-data; boundary=$boundary');
-    request.contentLength = payload.length;
-    request.add(payload);
+    request.contentLength = header.length + bytes.length + trailer.length;
+    request..add(header)..add(bytes)..add(trailer);
     final response = await _readJsonResponse(request);
     final afterUploadBase = await resolveSessionBaseUrl();
     if (generation != _authGeneration || base != afterUploadBase) {
@@ -122,16 +143,21 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       throw const MobileApiException(
           statusCode: 409, message: '附件与当前账号、连接或会话不一致，请移除后重新上传', body: {});
     }
+    final media = attachments.map((a) => a._media).nonNulls.toList();
+    if (media.isNotEmpty && media.length != attachments.length) {
+      throw const MobileApiException(statusCode: 422, message: '请将图片视频和办公文件分开发送', body: {});
+    }
     return _streamChat(message,
         sessionId: conversationId,
-        recentMessages: recentMessages,
+        media: media,
+        recentMessages: media.isEmpty ? recentMessages : const [],
         onProgress: onProgress, onToken: onToken,
         baseUrl: base,
         idempotencyKey: idempotencyKey,
         resumeOnly: resumeOnly,
         approval: approval,
         attachmentUploadIds:
-            attachments.map((a) => a.uploadId).toSet().toList());
+            attachments.map((a) => a.uploadId).where((id) => id.isNotEmpty).toSet().toList());
   }
 
   Future<Map<String, Object?>> chat(
@@ -179,6 +205,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     void Function(String)? onProgress, void Function(String)? onToken,
     String? baseUrl,
     List<String> attachmentUploadIds = const [],
+    List<Map<String, String>> media = const [],
     ({String mode, int generation, String base, String sessionId})? approval,
     String idempotencyKey = '',
     bool resumeOnly = false,
@@ -188,10 +215,13 @@ abstract class _ApiChatBase extends _ApiWorkBase {
         ? 'mobile-${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32).toRadixString(16)}'
         : idempotencyKey.trim();
     final context = <String, Object?>{
-      'idempotency_key': turnId,
+      // As on desktop, turn_id owns the original visual turn. A separate
+      // idempotency_key marks an execution/retry and excludes direct vision.
+      if (media.isEmpty) 'idempotency_key': turnId,
       'turn_id': turnId,
       'conversation_id': sessionId ?? '',
       if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+      if (media.isNotEmpty) 'multimodal_attachments': media,
       if (attachmentUploadIds.isNotEmpty)
         'attachment_upload_ids': attachmentUploadIds,
     };
@@ -243,7 +273,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     bool allowTypedLegacyFrames = false,
     void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
-    final bytes = utf8.encode(jsonEncode(body));
+    final context = body['context'];
+    final bytes = context is Map && context.containsKey('multimodal_attachments')
+        ? await compute(_encodeChatRequest, body) : _encodeChatRequest(body);
     final host = path == XcagiMobileEndpoints.aiChatStream;
     MobileApiException? httpFailure;
     for (var attempt = 0; attempt < 2; attempt++) {
@@ -289,9 +321,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
             case 'tool_call':
               final phase = eventType == 'tool_progress' ? json['phase'] : eventType;
               final label = switch (phase) {
-                'accepted' => '已收到，正在准备',
-                'started' || 'running' => '正在处理',
-                'queued' => '正在排队',
+                'running' when json['label'] == '正在读取附件画面' => '正在读取附件画面',
+                'running' when json['label'] == '正在分析画面' => '正在分析画面',
+                'accepted' || 'queued' || 'started' || 'running' => '正在处理',
                 'model_activity' => '正在生成回复',
                 'tool_call' => '正在使用工具',
                 _ => null,
@@ -425,10 +457,10 @@ abstract class _ApiChatBase extends _ApiWorkBase {
             expectedAuthGeneration: generation);
         await _requireStreamScope(generation, scopeBase);
         final data = _asObjectMap(history['data']);
-        final candidate = _asObjectMap(history['turn_receipt'] ?? history['active_turn'] ??
-            data['turn_receipt'] ?? data['active_turn']);
+        final candidate = [history['turn_receipt'], data['turn_receipt'], history['active_turn'], data['active_turn']]
+            .map(_asObjectMap).firstWhere((item) => item['turn_id'] == turnId, orElse: () => {});
         if ((history['id'] == null || history['id'] == conversationId) && candidate['turn_id'] == turnId &&
-            ((candidate['run_id']?.toString().trim().isNotEmpty ?? false) ||
+            (((candidate['run_id'] ?? candidate['agent_run_id'])?.toString().trim().isNotEmpty ?? false) ||
                 (candidate['receipt_kind'] == 'turn' && candidate['durable'] == true))) {
           receipt = candidate;
         }
@@ -733,14 +765,16 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     final base = await resolveSessionBaseUrl();
     final page = await workspaceRequest('api/conversations/${Uri.encodeComponent(room)}',
         query: {'turn_id': turn}, expectedGeneration: generation, expectedBase: base);
-    final receipt = _asObjectMap(page['active_turn'] ?? page['turn_receipt']);
-    final run = receipt['run_id'];
+    final receipt = [page['turn_receipt'], page['active_turn']].map(_asObjectMap)
+        .firstWhere((item) => item['turn_id'] == turn, orElse: () => {});
+    final run = receipt['run_id'] ?? receipt['agent_run_id'];
     if (page['id'] != room || page['mod_id'] != '' || page['durable'] != true ||
         receipt['turn_id'] != turn || receipt['durable'] != true || receipt['receipt_kind'] != 'run' ||
         run is! String || !RegExp(r'^[\w.:-]{1,256}$').hasMatch(run) ||
         const {'completed','failed','cancelled','rejected'}.contains(receipt['status'])) { return; }
     final seen = <String>{};
     var text = '';
+    Object? requestId;
     final path = 'api/agent/runs/${Uri.encodeComponent(run)}/events/stream';
     await for (final event in _events(path, base, generation, base, '')) {
       final id = event['event_id'];
@@ -750,12 +784,13 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       if (bound != null && bound != '' && bound != turn) continue;
       final type = event['event_type'];
       if (type == 'runtime.model.delta' && data['reply'] is String) {
+        // A tool round can start a fresh completion on the same run.
+        if (data['request_id'] != requestId) {
+          requestId = data['request_id'];
+          text = '';
+        }
         text += data['reply'] as String;
         if (text.isNotEmpty) yield text;
-      } else if (text.isEmpty && type == 'runtime.worker.claimed') {
-        yield '正在处理…';
-      } else if (text.isEmpty && type == 'runtime.model.started') {
-        yield '正在生成回复…';
       }
       if (const {'runtime.xiaox.finished','run.completed','run.failed','run.cancelled','run.rejected'}.contains(type)) break;
     }

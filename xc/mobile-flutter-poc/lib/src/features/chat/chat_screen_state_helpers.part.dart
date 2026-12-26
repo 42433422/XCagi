@@ -33,7 +33,7 @@ abstract class _ChatStateHelpers extends State<ChatScreen> {
   bool _resumingPendingChat = false;
   int _chatEpoch = 0;
   int _chatGeneration = 0;
-  List<MobileChatAttachment> _lastSentAttachments = const [];
+  bool _sendingAttachments = false;
   var _runningGitOp = false;
   String? _selectedGitBranch;
   ChatMessage? _replyTo;
