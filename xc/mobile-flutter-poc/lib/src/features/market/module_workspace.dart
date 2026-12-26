@@ -1,13 +1,17 @@
 import 'package:flutter/material.dart';
 import '../../data/mobile_repository.dart';
 import '../../policy/mobile_error_policy.dart';
+import '../../policy/mobile_runtime_policy.dart';
 import '../../theme/app_theme.dart';
 import '../workspace/native_workspace_session.dart';
 
 bool installedModule(MarketCapability item) =>
     item.payload['is_installed'] == true && RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(item.id);
 void openModule(BuildContext context, MobileRepository repo, MarketCapability item) {
-  if (!installedModule(item)) return;
+  if (!installedModule(item) ||
+      MobileConversationRuntimePolicy.isAdminAccountKind(repo.client.authenticatedAccountKind)) {
+    return;
+  }
   Navigator.push(context, MaterialPageRoute(builder: (_) => ModuleWorkspace(repo, item)));
 }
 

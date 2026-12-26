@@ -4237,6 +4237,7 @@ void main() {
         (widget) =>
             widget is Icon &&
             widget.icon == Icons.forum &&
+            widget.size == 20 &&
             widget.color == AppTheme.momentAccent,
       ),
       findsOneWidget,
@@ -5989,7 +5990,8 @@ class _FakeDiscoverRepository extends MobileRepository {
   final List<MobileNavMenuItem> menu;
 
   @override
-  Future<List<MobileNavMenuItem>> loadNavMenu() async => menu;
+  Future<MobileNavMenuData> loadWorkbench() async =>
+      MobileNavMenuData(accountKind: 'enterprise', items: menu, nativeModules: const []);
 
   @override
   Future<List<MobileDesktopDevice>> loadDesktopDevices() async => const [];

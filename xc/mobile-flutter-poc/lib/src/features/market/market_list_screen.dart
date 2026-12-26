@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../data/mobile_repository.dart';
 import '../../data/mobile_repository_scope.dart';
 import '../../policy/mobile_error_policy.dart';
+import '../../policy/mobile_runtime_policy.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/app_avatar.dart';
 import '../../policy/avatar_policy.dart';
@@ -278,7 +279,8 @@ class _MarketListScreenState extends State<MarketListScreen> {
     final busy = working.isNotEmpty;
     final installed = _installed(item);
     final manage = busy || loading ? null : () => _detail(item);
-    final native = !employees && installedModule(item);
+    final native = !employees && installedModule(item) &&
+        !MobileConversationRuntimePolicy.isAdminAccountKind(repo.client.authenticatedAccountKind);
     final open = native && manage != null ? () => openModule(context, repo, item) : manage;
     return Material(
         color: c.surface,

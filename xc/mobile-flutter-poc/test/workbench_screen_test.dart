@@ -62,6 +62,46 @@ Future<void> _show(
 }
 
 void main() {
+  for (final kind in ['admin', 'admin_portal', 'enterprise', 'personal']) {
+    test('legacy nav with industry seeds is filtered for $kind', () async {
+      final api = _NavApi(kind);
+      final repo = MobileRepository(client: api);
+      addTearDown(repo.dispose);
+      addTearDown(api.dispose);
+      final result = await repo.loadWorkbench();
+      expect(result.items.map((m) => m.key), ['settings']);
+      expect(result.nativeModules!.map((m) => m['id']), kind == 'enterprise' ? ['signed'] : isEmpty);
+      expect(api.catalogCalls, kind == 'enterprise' ? 1 : 0);
+    });
+  }
+  test('verified empty list remains authoritative after uninstall', () async {
+    final api = _NavApi('enterprise', verified: true);
+    final repo = MobileRepository(client: api);
+    addTearDown(repo.dispose);
+    addTearDown(api.dispose);
+    expect((await repo.loadWorkbench()).nativeModules, isEmpty);
+    expect(api.catalogCalls, 0);
+  });
+
+  testWidgets('admin workbench and search never list business or industry apps', (tester) async {
+    final repo = _Repository()..kind = 'admin'
+      ..menu = [_nav('admin-entitlements','用户管理','business'), _nav('industry','行业工作区','business')]
+      ..modules = [const MarketCapability(id:'xcagi-qms',title:'质量管理',subtitle:'',payload:{'is_installed':true})];
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    expect(find.text('平台管理'), findsOneWidget);
+    expect(find.text('用户目录'), findsOneWidget);
+    expect(find.text('AI 市场'), findsOneWidget);
+    for (final label in ['已安装模块','行业工作区','质量管理','我的电脑','业务应用']) {
+      expect(find.text(label), findsNothing);
+    }
+    await tester.tap(find.byTooltip('搜索工作台'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '质量');
+    await tester.pumpAndSettle();
+    expect(find.text('质量管理'), findsNothing);
+  });
+
   test('business permissions restrict purchase selectors and BI drilldown', () {
     for (final key in ['suppliers', 'warehouses']) {
       expect(moduleTabVisible('xcagi-scm', key, {}), isFalse);
@@ -480,6 +520,7 @@ class _Repository extends MobileRepository {
       : super(
             client: api ??
                 MobileApiClient(sessionStore: MemoryMobileSessionStore()));
+  String kind = 'enterprise';
   List<MarketCapability> modules = [];
   @override
   Future<List<MarketCapability>> loadMarketCapabilities({required bool employees}) async => modules;
@@ -491,9 +532,12 @@ class _Repository extends MobileRepository {
   bool navError = false;
   int deviceCalls = 0;
   @override
-  Future<List<MobileNavMenuItem>> loadNavMenu() async {
+  Future<MobileNavMenuData> loadWorkbench() async {
     if (navError) throw StateError('offline');
-    return pendingNav == null ? menu : await pendingNav!.future;
+    return MobileNavMenuData(items: pendingNav == null ? menu : await pendingNav!.future,
+      accountKind: kind, nativeModules: [
+        for (final m in modules) if (m.payload['is_installed'] == true) {'id':m.id,'name':m.title}
+      ]);
   }
 
   @override
@@ -515,4 +559,30 @@ class _Repository extends MobileRepository {
   Future<List<AiEmployeeProfile>> loadAiEmployees() async => [];
   @override
   Future<List<AiCirclePost>> loadAiCirclePosts() async => [];
+}
+
+class _NavApi extends MobileApiClient {
+  _NavApi(this.kind, {this.verified = false}) : super(sessionStore: MemoryMobileSessionStore(
+      MobileSessionData.empty.copyWith(accountKind: kind, accessToken: 'test')));
+  final String kind;
+  final bool verified;
+  int catalogCalls = 0;
+
+  @override
+  Future<Map<String, Object?>> getJson(String path, {Map<String,String> query = const {}}) async {
+    if (path == XcagiMobileEndpoints.navMenu) {
+      return {'success': true, 'data': {'account_kind': 'enterprise',
+        if (verified) 'native_modules': [],
+        'items': [
+          {'source': 'core', 'key': 'settings'},
+          if (!verified) for (var i=0;i<62;i++) {'source':'mod','key':'seed-$i','mod_id':'seed-$i'}
+        ]}};
+    }
+    expect(path, XcagiMobileEndpoints.marketCatalog);
+    catalogCalls++;
+    return {'success': true, 'data': {'items': [
+      {'id':'signed','is_installed':true},
+      {'id':'seed','is_installed':false}
+    ]}};
+  }
 }

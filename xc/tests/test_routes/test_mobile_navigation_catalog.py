@@ -186,6 +186,10 @@ async def test_endpoint_loads_current_session_grants_before_listing_mods(monkeyp
             mod for mod in mods if mod["id"] in grants.get_cached_entitled_client_mod_ids()
         ],
     )
+    monkeypatch.setattr(
+        "app.fastapi_routes.mobile_extensions.routes_workspace._installed_workspaces",
+        lambda request: ports.mobile_mod_items(),
+    )
     route = WorkspaceRoutes(ports, lambda: None).mobile_nav_menu
     with grants.request_entitlement_scope():
         for current in ("customer-one", "customer-two"):
@@ -270,3 +274,84 @@ async def test_tenant_endpoint_requires_typed_user_and_current_permissions(
     keys = {item["key"] for item in result["data"]["items"]}
     assert keys == ({"settings", "business-docking"} if grants else {"settings"})
     assert calls == ([] if principal == "unknown" else [user])
+
+
+def test_platform_workbench_does_not_inherit_business_menus():
+    menu = _menu(
+        [_installed("industry/accounting-tax-services-industry"), _installed("system/xcagi-qms")],
+        account_kind="admin",
+    )
+    assert set(menu) == {
+        "chat",
+        "im",
+        "ai-ecosystem",
+        "employee-workflow",
+        "settings",
+        "admin-entitlements",
+    }
+    assert all(row["source"] == "core" for row in menu.values())
+
+
+def test_only_verified_active_receipts_for_current_owner_are_listed(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.fastapi_routes.mobile_extensions.routes_workspace import _installed_workspaces
+    from app.infrastructure.mods import mod_manager
+    from app.mod_sdk import runtime_frontend
+
+    for mid in ("active", "unlicensed", "other-owner", "seed"):
+        directory = tmp_path / ".install-receipts" / mid
+        directory.mkdir(parents=True)
+        (directory / ("receipt.json" if mid != "seed" else ".state.lock")).touch()
+    monkeypatch.setattr(mod_manager, "get_mod_manager", lambda: SimpleNamespace(mods_root=tmp_path))
+    monkeypatch.setattr(
+        "app.enterprise.mod_entitlements.is_mod_visible_for_enterprise",
+        lambda mid: mid != "unlicensed",
+    )
+
+    def verify(request, mid, *, active):
+        assert active and mid in {"active", "other-owner"}
+        if mid == "other-owner":
+            raise HTTPException(403)
+        return {}, {"id": mid, "frontend": {"menu": [{"id": mid}]}}, "owner"
+
+    monkeypatch.setattr(runtime_frontend, "authorized_install", verify)
+    result = _installed_workspaces(Request({"type": "http", "headers": []}))
+    assert [row["id"] for row in result] == ["active"]
+
+
+@pytest.mark.asyncio
+async def test_enterprise_owner_gets_verified_modules_while_platform_admin_never_scans(monkeypatch):
+    from app.enterprise import mod_entitlements as grants
+    from app.fastapi_routes.mobile_extensions import routes_workspace as routes
+
+    async def sync(sid):
+        grants.set_session_entitlements(
+            market_user_id=1, market_username=sid, entitled_client_mod_ids={"xcagi-qms"}
+        )
+
+    calls = []
+
+    def installed(request):
+        calls.append(request)
+        return [_installed("system/xcagi-qms")]
+
+    monkeypatch.setattr(grants, "sync_entitlements_for_session", sync)
+    monkeypatch.setattr(
+        "app.application.session_account_meta.load_session_account_meta",
+        lambda sid: {"account_kind": "enterprise"},
+    )
+    monkeypatch.setattr(routes, "_installed_workspaces", installed)
+    route = routes.WorkspaceRoutes(
+        SimpleNamespace(mobile_session_id_from_request=lambda _: "session"), lambda: None
+    ).mobile_nav_menu
+    request = Request({"type": "http", "headers": []})
+    with grants.request_entitlement_scope():
+        for role in ("admin", "owner"):
+            result = await route(request, user=SimpleNamespace(id=1, tenant_id=7, role=role))
+            data = result["data"]
+            assert data["account_kind"] == ("enterprise" if role == "owner" else "admin")
+            expected = ["xcagi-qms"] if role == "owner" else []
+            assert [m["id"] for m in data["native_modules"]] == expected
+            assert [m["mod_id"] for m in data["items"] if m["source"] == "mod"] == expected
+        assert calls == [request]

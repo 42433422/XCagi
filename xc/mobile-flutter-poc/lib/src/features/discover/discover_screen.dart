@@ -22,6 +22,10 @@ import '../business/native_orders_screen.dart';
 import '../business/native_materials_screen.dart';
 import '../chat/chat_screen.dart';
 import '../circle/ai_circle_screen.dart';
+import '../cs/admin_cs_console_screen.dart';
+import '../settings/settings_screen.dart';
+import 'platform_users.dart';
+import '../../policy/mobile_runtime_policy.dart';
 import '../scan/scan_qr_screen.dart';
 import '../market/market_list_screen.dart';
 import '../market/module_workspace.dart';
@@ -108,10 +112,8 @@ class DiscoverScreen extends StatefulWidget {
 
 class _DiscoverScreenState extends State<DiscoverScreen> {
   late final MobileRepository _repository;
-  late Future<List<MobileNavMenuItem>> _navMenuFuture;
+  late Future<MobileNavMenuData> _navMenuFuture;
   late Future<List<MobileDesktopDevice>> _devicesFuture;
-  late Future<List<MarketCapability>> _modules;
-  Future<List<MarketCapability>> _installed() => _loadScoped(() async => (await _repository.loadMarketCapabilities(employees: false)).where(installedModule).toList());
   StreamSubscription<MobileSessionData>? _sessionSubscription;
   late final StreamSubscription<void> _marketSubscription;
   String? _sessionKey, _search;
@@ -123,8 +125,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       context,
       explicit: widget.repository,
     );
-    _navMenuFuture = _loadScoped(_repository.loadNavMenu);
-    _modules = _installed();
+    _navMenuFuture = _loadScoped(_repository.loadWorkbench);
     _devicesFuture = _loadScoped(_repository.loadDesktopDevices);
     _marketSubscription = _repository.marketChanges.listen((_) { if (mounted) unawaited(_refresh()); });
     _sessionSubscription = _repository.client.sessionChanges.listen((session) {
@@ -146,7 +147,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     super.dispose();
   }
 
-  Future<List<T>> _loadScoped<T>(Future<List<T>> Function() load) async {
+  Future<T> _loadScoped<T>(Future<T> Function() load) async {
     final api = _repository.client;
     final generation = api.authGeneration;
     final base = await api.resolveSessionBaseUrl();
@@ -160,18 +161,15 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   Future<void> _refresh() async {
-    final modules = _installed();
-    final nav = _loadScoped(_repository.loadNavMenu);
+    final nav = _loadScoped(_repository.loadWorkbench);
     final devices = _loadScoped(_repository.loadDesktopDevices);
     setState(() {
-      _modules = modules;
       _navMenuFuture = nav;
       _devicesFuture = devices;
     });
     await Future.wait([
       nav,
       devices,
-      modules,
     ]).then<void>((_) {}, onError: (Object _, StackTrace __) {});
   }
 
@@ -212,13 +210,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 ],
               ),
               Expanded(
-                child: FutureBuilder<List<MobileNavMenuItem>>(
+                child: FutureBuilder<MobileNavMenuData>(
                   future: _navMenuFuture,
                   builder: (context, nav) =>
                       FutureBuilder<List<MobileDesktopDevice>>(
                     future: _devicesFuture,
-                    builder: (context, devices) => FutureBuilder<List<MarketCapability>>(
-                      future: _modules, builder: (_, modules) => _content(nav, devices, modules)),
+                    builder: (context, devices) => _content(nav, devices),
                   ),
                 ),
               ),
@@ -228,27 +225,33 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       );
 
   Widget _content(
-    AsyncSnapshot<List<MobileNavMenuItem>> nav,
+    AsyncSnapshot<MobileNavMenuData> nav,
     AsyncSnapshot<List<MobileDesktopDevice>> devices,
-    AsyncSnapshot<List<MarketCapability>> modules,
   ) {
     final loading = nav.connectionState != ConnectionState.done;
+    final data = loading ? null : nav.data;
+    final admin = MobileConversationRuntimePolicy.isAdminAccountKind(
+        data?.accountKind ?? _repository.client.authenticatedAccountKind);
+    if (admin) return _platform(data, nav.hasError, devices);
+    final menu = data?.items ?? const <MobileNavMenuItem>[];
     final items = {for (final item in _staticItems) item.key: item};
-    final installed = {if (modules.connectionState == ConnectionState.done)
-      for (final mod in modules.data ?? const <MarketCapability>[]) mod.id: mod};
+    final installed = {
+      for (final row in data?.nativeModules ?? const <Map<String, Object?>>[])
+        if (row['id'] is String) row['id']: MarketCapability.fromJson({...row, 'is_installed': true}),
+    };
     for (final mod in installed.values) {
       items['installed/${mod.id}'] = _WorkbenchItem('installed/${mod.id}', mod.title,
           'installed', Icons.view_in_ar_outlined, module: mod);
     }
     if (!loading && !nav.hasError) {
-      for (final item in nav.data ?? const <MobileNavMenuItem>[]) {
+      for (final item in menu) {
         if (installed.containsKey(item.modId) && item.source == 'mod' || _discoverHiddenKeys.contains(item.key)) continue;
         final group = _groups.containsKey(item.mobileGroup) ||
                 item.mobileGroup == 'computer'
             ? item.mobileGroup
             : 'business';
         if (item.key == 'ai-ecosystem' && !item.requiresDesktop &&
-            !nav.data!.any((e) => e.key == 'mod-store' || isNativeMarketPath(e.path))) {
+            !menu.any((e) => e.key == 'mod-store' || isNativeMarketPath(e.path))) {
           items['mod-store'] = const _WorkbenchItem('mod-store', 'AI 市场', 'business',
               Icons.storefront_outlined, path: '/mod-store');
         }
@@ -259,7 +262,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           existing?.group ?? group,
           existing?.icon ?? _iconFor(item),
           path: item.path.trim().isNotEmpty
-              ? _nativeBusinessPath(item.path, nav.data ?? const [])
+              ? _nativeBusinessPath(item.path, menu)
               : _authorizedRouteFallbacks[item.key] ?? existing?.path ?? '',
           requiresDesktop: item.requiresDesktop,
           employeeGraphPath: item.employeeGraphPath,
@@ -293,13 +296,11 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   '应用加载失败',
                   '任务与基础入口仍可使用',
                   () => setState(() {
-                    _navMenuFuture = _loadScoped(_repository.loadNavMenu);
+                    _navMenuFuture = _loadScoped(_repository.loadWorkbench);
                   }),
                 ),
               ]),
             ),
-          if (modules.connectionState != ConnectionState.done) const LinearProgressIndicator(),
-          if (modules.hasError) _status('已安装模块加载失败', '点击重试刷新目录', _refresh),
           if (query.isNotEmpty) ...[
             const WeSectionCaption('搜索结果'),
             WeCellGroup(children: [
@@ -336,6 +337,30 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         ],
       ),
     );
+  }
+
+  Widget _platform(MobileNavMenuData? data, bool failed, AsyncSnapshot<List<MobileDesktopDevice>> devices) {
+    final core = {for (final row in data?.items ?? const <MobileNavMenuItem>[])
+      if (row.source == 'core') row.key: row};
+    final entries = [
+      if (core.containsKey('admin-entitlements'))
+        const _WorkbenchItem('admin-users', '用户目录', 'platform', Icons.manage_accounts_outlined),
+      const _WorkbenchItem('admin-cs', '专属客服', 'platform', Icons.support_agent),
+      const _WorkbenchItem('mod-store', 'AI 市场', 'platform', Icons.storefront_outlined, path: '/mod-store'),
+      const _WorkbenchItem('employee-workflow', '员工工作流', 'platform', Icons.account_tree_outlined),
+      const _WorkbenchItem('platform-settings', '系统设置', 'platform', Icons.settings_outlined),
+    ].where((item) => item.title.toLowerCase().contains(_search ?? '')).toList();
+    return RefreshIndicator(onRefresh: _refresh, child: ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      children: [
+        if (_search == null) _assistantCard(),
+        _heading(_search == null ? '平台管理' : '搜索结果'),
+        if (failed) _status('管理菜单加载失败', '', _refresh),
+        if (data == null && !failed) const LinearProgressIndicator(),
+        if (entries.isEmpty) _status('没有找到匹配的入口', '', null)
+        else _groupPanel(entries, devices),
+      ],
+    ));
   }
 
   Widget _heading(String title) => Padding(
@@ -649,6 +674,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
     final Widget screen;
     switch (item.key) {
+      case 'admin-users':
+        screen = PlatformUsers(_repository);
+      case 'platform-settings':
+        screen = SettingsScreen(api: _repository.client);
+      case 'admin-cs':
+        screen = AdminCsConsoleScreen(repository: _repository);
       case 'employee-workflow':
       case 'workflow-employee-space':
         screen = EmployeeWorkspaceScreen(
