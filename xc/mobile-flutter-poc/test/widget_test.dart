@@ -2935,6 +2935,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('AI 市场'), findsOneWidget);
     expect(find.text('钱包充值'), findsNothing);
+    for (final tab in ['系统', '定制']) {
+      await tester.tap(find.text(tab));
+      await tester.pumpAndSettle();
+      expect(find.text('业务看板'), tab == '定制' ? findsOneWidget : findsNothing);
+    }
     expect(find.text('业务看板'), findsOneWidget);
     expect(tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
         AppTheme.colors(tester.element(find.byType(MarketListScreen))).page);
@@ -2942,6 +2947,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('业务看板'), findsNothing);
     expect(find.text('销售助理'), findsOneWidget);
+    await tester.tap(find.text('办公'));
+    await tester.pumpAndSettle();
+    expect(find.text('销售助理'), findsOneWidget);
+    await tester.tap(find.text('仅看已安装'));
+    await tester.pumpAndSettle();
+    expect(find.text('销售助理'), findsNothing);
+    await tester.tap(find.text('仅看已安装'));
     await tester.enterText(find.byType(TextField), '财务');
     await tester.pump();
     expect(find.text('没有匹配的结果'), findsOneWidget);
@@ -6665,7 +6677,7 @@ class _MarketClient extends MobileApiClient {
     final employee = query['material_category'] == 'ai_employee';
     return {'success': true, 'data': {'items': [
       {'id': 'host', 'pkg_id': 'package', 'is_installed': installed,
-       'name': employee ? '销售助理' : '业务看板'}
+       'name': employee ? '销售助理' : '业务看板', 'mod_category': 'custom', 'store_collection': 'office_employee_pack'}
     ], 'total': 1}};
   }
 
