@@ -60,7 +60,7 @@ class _AdminCsInputBar extends StatelessWidget {
               icon: const Icon(Icons.send),
               tooltip: '发送',
               style: IconButton.styleFrom(
-                backgroundColor: colors.brand,
+                backgroundColor: AppTheme.brand,
                 foregroundColor: Colors.white,
                 disabledBackgroundColor: colors.divider,
                 disabledForegroundColor: colors.textTertiary,

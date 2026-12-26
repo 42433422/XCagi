@@ -289,6 +289,8 @@ class AppTheme {
 
   static FilledButtonThemeData _filledButtonTheme() => FilledButtonThemeData(
         style: FilledButton.styleFrom(
+          backgroundColor: brand,
+          foregroundColor: surface,
           minimumSize: const Size(0, DesignTokens.mobileGeometryButtonMinHeight),
           elevation: DesignTokens.elevationNone,
           shape: RoundedRectangleBorder(

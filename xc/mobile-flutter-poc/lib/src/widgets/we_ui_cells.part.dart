@@ -85,11 +85,8 @@ class WeBlockButton extends StatelessWidget {
         height: 44,
         child: FilledButton(
           style: FilledButton.styleFrom(
-            backgroundColor: colors.brand,
-            foregroundColor: Colors.white,
             disabledBackgroundColor: colors.brand.withValues(alpha: 0.4),
             disabledForegroundColor: Colors.white.withValues(alpha: 0.7),
-            elevation: 0,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(8),
             ),

@@ -1,25 +1,25 @@
 /* Generated from xc/config/mobile_design_tokens.json. DO NOT EDIT. */
 :root {
-  --xc-token-colors-brand-primary: #5B5DE5;
-  --xc-token-colors-brand-primary-light: #818CF8;
-  --xc-token-colors-brand-primary-dark: #4F46E5;
-  --xc-token-colors-brand-primary-container: #EAEBFE;
-  --xc-token-colors-brand-gradient-end: #7C3AED;
+  --xc-token-colors-brand-primary: #104D94;
+  --xc-token-colors-brand-primary-light: #72B6FF;
+  --xc-token-colors-brand-primary-dark: #103E78;
+  --xc-token-colors-brand-primary-container: #E5EFFC;
+  --xc-token-colors-brand-gradient-end: #0B356A;
   --xc-token-colors-status-success: #10B981;
   --xc-token-colors-status-success-light: #34D399;
   --xc-token-colors-status-success-container: #E7FAF3;
   --xc-token-colors-status-warning: #F59E0B;
   --xc-token-colors-status-danger: #EF4444;
-  --xc-token-colors-chat-user-bubble-light: #6366F1;
-  --xc-token-colors-chat-user-bubble-dark: #4F46E5;
+  --xc-token-colors-chat-user-bubble-light: #104D94;
+  --xc-token-colors-chat-user-bubble-dark: #103E78;
   --xc-token-colors-chat-user-text-light: #FFFFFF;
-  --xc-token-colors-chat-user-text-dark: #EEF0FF;
-  --xc-token-colors-moment-accent-light: #5145CD;
-  --xc-token-colors-moment-accent-dark: #A5B0FF;
-  --xc-token-colors-moment-chip-bg-light: #ECEDFE;
-  --xc-token-colors-moment-chip-bg-dark: #2A2A3D;
+  --xc-token-colors-chat-user-text-dark: #FFFFFF;
+  --xc-token-colors-moment-accent-light: #104D94;
+  --xc-token-colors-moment-accent-dark: #92C6FF;
+  --xc-token-colors-moment-chip-bg-light: #E5EFFC;
+  --xc-token-colors-moment-chip-bg-dark: #162F4B;
   --xc-token-colors-moment-reply-bg-light: #F4F5F7;
-  --xc-token-colors-moment-reply-bg-dark: #26262E;
+  --xc-token-colors-moment-reply-bg-dark: #202731;
   --xc-token-colors-neutral-light-page: #F5F6FA;
   --xc-token-colors-neutral-light-n00: #FFFFFF;
   --xc-token-colors-neutral-light-n50: #F5F6F7;
