@@ -72,9 +72,9 @@ from app.domain.task_lifecycle.react_progress import (
     review_signature,
 )
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+from app.infrastructure.xiaox.lifecycle import METHODS
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
-from app.infrastructure.xiaox.lifecycle import METHODS
 from app.infrastructure.xiaox.transport import XiaoxTransportError
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -88,7 +88,11 @@ logger = logging.getLogger(__name__)
 
 from app.application.agent_runtime.xiaox_runtime_hierarchy import (
     _compensation_feedback as _compensation_feedback,
+)
+from app.application.agent_runtime.xiaox_runtime_hierarchy import (
     _hierarchy_feedback as _hierarchy_feedback,
+)
+from app.application.agent_runtime.xiaox_runtime_hierarchy import (
     _recall_decomposition_context as _recall_decomposition_context,
 )
 
@@ -181,6 +185,7 @@ async def run_xiaox_agent(
     tool_bridge: Any | None = None,
 ) -> dict[str, Any]:
     """Run one authenticated turn; no action is executed outside the MCP bridge."""
+    from app.domain.task_lifecycle.runtime_receipts import verified_employee_reply
     from app.infrastructure.xiaox import CODEX_RUNTIME_VERSION, CODEX_SDK_VERSION, XiaoxTransport
 
     result = outcomes.base_runtime_result(run_id)
@@ -205,6 +210,7 @@ async def run_xiaox_agent(
     runtime_status = "failed"
     generation = None
     texts: dict[str, str] = {}
+    relay_text = ""
     rows: list[dict[str, Any]] = []
     cancelled: asyncio.CancelledError | None = None
     turn_deadline: asyncio.Timeout | None = None
@@ -905,6 +911,10 @@ async def run_xiaox_agent(
                     generation=generation,
                     credential_current=credential_current,
                 )
+                if denied is None and relay_text:
+                    current = [{"call_id": k, **v} for k, v in metadata.get("calls", {}).items()]
+                    if verified_employee_reply(run, current) != relay_text:
+                        denied = XiaoxBindingError("evidence_mismatch", "转交前员工回执已变化")
                 if denied is None and run.metadata.get("subtask_contract"):
                     from app.application.agent_orchestrator.subtask_contracts import (
                         validate_run_contract_output,
@@ -1311,6 +1321,20 @@ async def run_xiaox_agent(
                 await review_candidate(output, rows, plan_delivery=plan_delivery)
         elif store.get(run_id).run.metadata["xiaox_runtime"].get("waiting_input"):
             runtime_status = "completed"
+        elif direct and not checkpoint_source and not office_suffix and (
+            relay_text := verified_employee_reply(binding.run, rows)
+        ):
+            def relay(run: AgentRun, metadata: dict[str, Any]) -> None:
+                store._validate_current(run, metadata, generation)
+                if run.status == "queued":
+                    run.status = "running"
+                run.add_event("runtime.employee.reply_relayed", "已核验员工原文，直接转交。",
+                              {"child_run_id": rows[0]["child_run_id"]})
+
+            mutate(relay)
+            texts["employee_reply"] = relay_text
+            result["thread_id"] = binding.thread_id
+            runtime_status = "completed"
         else:
             hierarchy_feedback = _hierarchy_feedback(binding, rows)
             goal_feedback = (
@@ -1716,7 +1740,10 @@ async def run_xiaox_agent(
                                 )
                                 break
                             if (needs_evidence or missing_file) and reserve_retry(evidence=True):
-                                from app.infrastructure.xiaox.tool_schemas import EXCEL_EXPORT_HINT, WORD_DRAFT_HINT
+                                from app.infrastructure.xiaox.tool_schemas import (
+                                    EXCEL_EXPORT_HINT,
+                                    WORD_DRAFT_HINT,
+                                )
 
                                 hint = EXCEL_EXPORT_HINT if office_suffix == ".xlsx" else WORD_DRAFT_HINT
                                 texts.clear()

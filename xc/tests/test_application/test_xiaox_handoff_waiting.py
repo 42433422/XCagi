@@ -122,6 +122,32 @@ def test_late_child_receipt_does_not_resume_a_controlled_parent(receipt_task, ac
     assert state.effect_count() == 1 and state.resume_count == 0
 
 
+def test_live_dispatcher_wakes_only_original_parent_once(receipt_task):
+    import threading
+
+    from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
+
+    state = receipt_task
+    state.complete_child()
+    dispatcher = AgentTaskDispatcher(execution_repository=state.queue, run_repository=state.repository)
+    dispatcher._coordinator = threading.current_thread()
+    try:
+        dispatcher._observe_settled(state.queue.get(state.child_id))
+        with dispatcher._active_lock:
+            readers = list(dispatcher._recovery_reads.values())
+        for reader in readers:
+            reader.join(timeout=10)
+            assert not reader.is_alive()
+        assert dispatcher._wake.is_set()
+        assert state.queue.get(state.parent_id).state == "queued"
+        assert resume_ready_xiaox_runs(repository=state.repository) == 0
+    finally:
+        dispatcher._coordinator = None
+        dispatcher.stop(timeout=10)
+    assert state.drain(state.parent_id).status == "completed"
+    assert state.effect_count() == state.resume_count == 1
+
+
 def test_failed_wakeup_commit_is_recovered_once_after_repository_reopen(receipt_task, monkeypatch):
     from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository

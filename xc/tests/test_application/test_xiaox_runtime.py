@@ -858,3 +858,53 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
     assert result["execution_state"] == "blocked" and not result["ok"]
     assert "现有资料不足" in result["output"] and not result["tool_calls"]
     assert len(transport.schemas) == 1
+
+
+def test_verified_employee_relay_finishes_without_another_native_turn(setup_runtime):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.runtime_receipts import verified_employee_reply
+
+    _, config = setup_runtime
+    row = receipt()
+    params = {"employee_id": "accountant", "task": "核对总账。"}
+    invocation = {"tool_id": "employee", "action": "execute", "params": params}
+    row.update(invocation, fingerprint=canonical_digest(invocation), read_only=False)
+    answer = {"handler": "agent", "runtime": "xiaox", "ok": True, "runtime_completed": True,
+                  "reply_completed": True, "business_completed": False, "execution_state": "completed",
+                  "exit_status": "reply_completed", "goal_coverage": {"completed": True},
+                  "tool_calls": [], "business_receipts": [], "artifacts": [], "output": "已核对，差额为零。"}
+    data = {"success": True, "employee_id": "accountant", "result": {"task": params["task"], "outputs": [answer]}}
+    row["receipt"]["tool_calls"][0].update(invocation, output={"success": True, "data": data})
+    store = Store(rows=[row], metadata={"thread_id": "thread-one"})
+    run = store.run
+    run.message = "请调用会计，原样转交员工回复。核对总账。"
+    run.status = "queued"
+    run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto")
+    goal = build_goal_contract(run, review_at_delivery=True)
+    key = "receipt_" + canonical_digest({"goal": goal["digest"], "receipts": [row]})
+    request = {"source": "verified_child_receipts", "digest": canonical_digest([row]), "state": "queued"}
+    run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"],
+                        runtime_current_request_key=key, runtime_requests={key: request})
+    for verified, complete in ((False, True), (True, False)):
+        bad = copy.deepcopy(row)
+        bad["receipt"]["verified"] = verified
+        bad["receipt"]["tool_calls"][0]["output"]["data"]["result"]["outputs"][0]["reply_completed"] = complete
+        bad_key = "receipt_" + canonical_digest({"goal": goal["digest"], "receipts": [bad]})
+        run.metadata.update(runtime_current_request_key=bad_key, runtime_requests={
+            bad_key: {**request, "digest": canonical_digest([bad])}
+        })
+        assert not verified_employee_reply(run, [bad])
+    run.metadata.update(runtime_current_request_key=key, runtime_requests={key: request})
+    assert verified_employee_reply(run, [row, row]) == ""
+    assert verified_employee_reply(run, [row]) == answer["output"]
+    request["digest"] = "stale"
+    assert not verified_employee_reply(run, [row])
+    request["digest"] = canonical_digest([row])
+    result = asyncio.run(runtime.run_xiaox_agent(
+        run_id=run.run_id, task=run.message, system_prompt="员工说明", config=config,
+        binding_store=store, transport_factory=lambda *_: pytest.fail("重复调用模型"),
+        completion_mode="auto", runtime_config={"provider_id": "qualified-provider",
+            "route_identity": "route-v1", "completion_basis": "receipts"},
+    ))
+    assert result["ok"] and result["output"] == answer["output"], result
+    assert store.run.status == store.run.tool_calls[0].status == "completed"

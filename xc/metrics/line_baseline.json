@@ -1,5 +1,5 @@
 {
-  "lines": 3116850,
-  "updated": "2026-12-26",
-  "note": "Refs #3412: Android market reproduction exposed orphaned CRM tools. Enforce versioned signed dependencies before publish and detach, share employee revision traversal, and test missing, incompatible and wrong-owner prerequisites (+129 lines)."
+  "lines": 3117032,
+  "updated": "2026-12-27",
+  "note": "Refs #3412: 按用户要求同步父子任务与工具终态、减少重复推理和等待。复用队列与回执，增加身份核对、原文转交和交付前复核，含并发唤醒与 SQL 回归，计量净增 182 行。"
 }

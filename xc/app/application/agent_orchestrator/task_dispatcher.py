@@ -1132,6 +1132,15 @@ class AgentTaskDispatcher:
 
             committed = self._run_repo.get(finished.run_id)
             if same_execution_run(committed, finished):
+                if self._coordinator is not None and (
+                    committed.metadata.get("runtime_context") or {}
+                ).get("parent_run_id"):
+                    from app.infrastructure.xiaox.policy import resume_ready_xiaox_runs
+
+                    if resume_ready_xiaox_runs(
+                        repository=self._run_repo, stopped=self._stop.is_set, settled_child=committed
+                    ):
+                        self._wake.set()
                 observe_recovery_learning(self._run_repo, committed)
 
         def outcome() -> None:
