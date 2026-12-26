@@ -592,3 +592,25 @@ def make_binding(
     grant = store.create(run.run_id, runtime_config=runtime_config)
     store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60))
     return store, run, grant
+
+
+def complexity_report(message="执行企业任务", *, tools=()):
+    from app.domain.task_lifecycle.task_complexity import DIMENSIONS
+
+    return {
+        "intent": "execution",
+        "explicit_goals": [
+            {"goal_id": "g1", "source_id": "request", "source_excerpt": message, "text": message}
+        ],
+        "implicit_prerequisites": [],
+        "constraints": [],
+        "conflicts": [],
+        "dimensions": {
+            name: {"score": 0, "confidence": 0.9, "evidence": [message]} for name in DIMENSIONS
+        },
+        "required_tools": list(tools),
+        "dependency_edges": [],
+        "collaboration": {"needed": False, "benefit": 0.0, "cost": 0.0, "reason": "无需委派"},
+        "persistent_goal": {"requested": False, "evidence": []},
+        "confidence": 0.9,
+    }

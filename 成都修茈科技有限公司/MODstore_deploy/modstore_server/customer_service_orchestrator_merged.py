@@ -59,19 +59,11 @@ class InactiveTicketConversation(ValueError):
     """The original ticket is closed or no longer belongs to this conversation."""
 
 
-# --- from customer_service_orchestrator_part01.py ---
-"""Implementation extracted from the public facade module."""
-
-
 def _facade():
     return importlib.import_module("modstore_server.customer_service_orchestrator")
 
 
 # _parse_domain_clarify_reply moved to a pure policy module (re-exported above).
-
-
-# --- from customer_service_orchestrator_part02_part01_part02.py ---
-"""Implementation extracted from the public facade module."""
 
 
 def extract_fields(
@@ -492,10 +484,6 @@ def _llm_classify_intent(
         return None
 
 
-# --- from customer_service_orchestrator_part02_part01_part01.py ---
-"""Implementation extracted from the public facade module."""
-
-
 def _enrich_cs_context(
     user: _facade().User,
     context: _facade().Optional[_facade().Dict[str, _facade().Any]] = None,
@@ -570,10 +558,6 @@ def ensure_session(
         detail={"channel": row.channel, "context": context or {}},
     )
     return row
-
-
-# --- from customer_service_orchestrator_part02_part01.py ---
-"""Implementation extracted from the public facade module."""
 
 
 def _anchored_intake_report(ticket: CustomerServiceTicket, message: str) -> str:
@@ -1239,10 +1223,6 @@ def handle_customer_message(
     }
 
 
-# --- from customer_service_orchestrator_part02_part02.py ---
-"""Implementation extracted from the public facade module."""
-
-
 def _chat_only_reply(
     text: str,
     *,
@@ -1280,10 +1260,6 @@ def _chat_only_reply(
     if xiaoc:
         return xiaoc
     return "我是小C。已收到你的问题。你可以继续补充细节；若需要平台正式受理，点击「提交工单」即可。"
-
-
-# --- from customer_service_orchestrator_part03.py ---
-"""Implementation extracted from the public facade module."""
 
 
 def choose_standard(
@@ -1650,10 +1626,6 @@ def _maybe_dispatch_employee_followup(
         action.error = str(exc)[:1000]
         db.flush()
         return action
-
-
-# --- from customer_service_orchestrator_part04_part01_part01.py ---
-"""Implementation extracted from the public facade module."""
 
 
 def _looks_like_raw_kb_line(line: str) -> bool:
@@ -2063,10 +2035,6 @@ def resolve_issue_domain(
     return _pack("platform", "default")
 
 
-# --- from customer_service_orchestrator_part04_part01_part02.py ---
-"""Implementation extracted from the public facade module."""
-
-
 def title_for_intent(intent: str, extracted: _facade().Dict[str, _facade().Any]) -> str:
     domain = str(extracted.get("issue_domain") or "").strip().lower()
     domain_title = {
@@ -2208,10 +2176,6 @@ def session_payload(
         "created_at": row.created_at.isoformat() if row.created_at else "",
         "updated_at": row.updated_at.isoformat() if row.updated_at else "",
     }
-
-
-# --- from customer_service_orchestrator_part05.py ---
-"""Implementation extracted from the public facade module."""
 
 
 CLOSED_CUSTOMER_ISSUE_STATES = frozenset({"resolved", "closed", "done", "rejected", "expired"})
