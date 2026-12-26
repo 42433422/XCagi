@@ -1,5 +1,5 @@
-<script setup lang="ts">
-import { onScopeDispose, ref, watch } from 'vue'
+<script lang="ts">
+import { onScopeDispose, ref, shallowReactive, watch } from 'vue'
 import api from '@host/api/core'
 import { useAgentTaskCenterStore } from '@host/stores/agentTaskCenter'
 import { getAuthSessionEpoch } from '@host/utils/authSessionCache'
@@ -12,11 +12,84 @@ type Order = {
     task: string
     input: {
       management_skill_id?: string
-      management_source_ref: { job_run_id: number; scheduled_for: string }
+      management_source_ref: { job_run_id: number; scheduled_for: string; contract_sha256: string; job_id: string }
     }
   }
 }
 const path = '/api/xcmax/market-proxy/admin/duty-graph/handoffs'
+const read = { retry: false, quiet: true, authRetried: true }
+const detailFor = (id: number) => api.get<{ original_order?: Order; can_accept?: boolean }>(path + '/cron/' + id, {}, read)
+async function missing(task: string) {
+  try { await api.get('/api/agent/tasks/' + encodeURIComponent(task), {}, read) }
+  catch (error) {
+    if ((error as { status?: number }).status === 404) return true
+    throw error
+  }
+  return false
+}
+async function dispatch(item: Order) {
+  const result = await api.post<{ success: boolean; data?: { run_id?: string } }>('/api/agent/tasks', item, read)
+  if (!result.success || !result.data?.run_id) throw new Error()
+}
+
+// A reviewed contract lives only for this tab and this authenticated account.
+const subscriptions = shallowReactive(new Map<string, AbortController>())
+const alerts = shallowReactive(new Map<string, string>())
+function stop(job: string) {
+  subscriptions.get(job)?.abort()
+  subscriptions.delete(job)
+}
+watch([productReadAccountEpoch, getAuthSessionEpoch], () => {
+  subscriptions.forEach((_, job) => stop(job))
+  alerts.clear()
+}, { flush: 'sync' })
+
+function subscribe(item: Order, latest: number) {
+  const { employee_id, input } = item.params
+  const { job_id: job, contract_sha256: digest, job_run_id } = input.management_source_ref
+  if (!job || !digest || subscriptions.has(job)) return
+  const controller = new AbortController()
+  subscriptions.set(job, controller)
+  alerts.delete(job)
+  let timer: ReturnType<typeof setTimeout>
+  controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+  const since = Date.now()
+  let cursor = Math.max(job_run_id, latest)
+  const options = { ...read, signal: controller.signal }
+  async function poll() {
+    if (controller.signal.aborted) return
+    try {
+      const page = await api.get<{ kind: string; records: number[] }>(path, { kind: 'cron', employee_id, limit: 30 }, options)
+      if (page.kind !== 'cron' || !page.records.every(id => Number.isSafeInteger(id) && id > 0)) throw new Error()
+      const fresh = page.records.filter(id => id > cursor)
+      if (fresh.length === 30) throw new Error()
+      for (const id of fresh.sort((a, b) => a - b)) {
+        if (controller.signal.aborted) return
+        const detail = await detailFor(id)
+        const next = detail.original_order
+        const source = next?.params.input.management_source_ref
+        cursor = id
+        if (!source || source.job_run_id !== id || next?.params.employee_id !== employee_id) throw new Error()
+        if (source.job_id !== job) continue
+        if (detail.can_accept !== true || source.contract_sha256 !== digest || !next.task_id) throw new Error()
+        const due = Date.parse(source.scheduled_for)
+        if (!Number.isFinite(due) || (due > since && Date.now() - due > 300_000)) throw new Error()
+        if (due <= since || controller.signal.aborted || !await missing(next.task_id)) continue
+        if (controller.signal.aborted) return
+        await dispatch(next)
+      }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 60_000)
+    } catch {
+      if (controller.signal.aborted) return
+      stop(job)
+      alerts.set(job, '自动接单已暂停，请核对授权和原回执。')
+    }
+  }
+  void poll()
+}
+</script>
+
+<script setup lang="ts">
 const props = defineProps<{ employeeId?: string }>()
 const center = useAgentTaskCenterStore()
 const records = ref<number[]>([])
@@ -28,7 +101,6 @@ const ready = ref(false)
 const refused = ref(false)
 const expanded = ref(false)
 const more = ref(false)
-const read = { retry: false, quiet: true, authRetried: true }
 let epoch = 0
 
 function reset() {
@@ -73,7 +145,7 @@ async function preview() {
   ready.value = refused.value = false
   message.value = ''
   try {
-    const detail = await api.get<{ original_order?: Order; can_accept?: boolean }>(path + '/cron/' + id, {}, read)
+    const detail = await detailFor(id)
     if (start !== epoch) return
     const item = detail.original_order
     if (!item?.task_id || (props.employeeId && item.params.employee_id !== props.employeeId)
@@ -89,12 +161,12 @@ async function preview() {
     }
     // Market receipts remain deferred. Check for prior host admission on reopen.
     try {
-      await api.get('/api/agent/tasks/' + encodeURIComponent(item.task_id), {}, read)
-      if (start === epoch) message.value = '已有原任务，请核对执行结果。'
-    } catch (error) {
+      const absent = await missing(item.task_id)
       if (start !== epoch) return
-      if ((error as { status?: number }).status === 404) ready.value = true
-      else message.value = '无法确认原任务状态，请稍后重新读取。'
+      ready.value = absent
+      if (!absent) message.value = '已有原任务，请核对执行结果。'
+    } catch {
+      if (start === epoch) message.value = '无法确认原任务状态，请稍后重新读取。'
     }
   } catch {
     if (start === epoch) message.value = '读取原回执失败，请刷新。'
@@ -109,11 +181,8 @@ async function submit() {
   busy.value = true
   ready.value = false
   try {
-    const result = await api.post<{ success: boolean; data?: { run_id?: string } }>(
-      '/api/agent/tasks', order.value, read,
-    )
+    await dispatch(order.value)
     if (start !== epoch) return
-    if (!result.success || !result.data?.run_id) throw new Error()
     message.value = '小 X 已受理，请在原任务查看审批和结果。'
   } catch (error) {
     if (start !== epoch) return
@@ -138,6 +207,8 @@ async function submit() {
     <button class="dg-btn dg-btn--outline" :disabled="busy" @click="list()">
       {{ expanded ? '刷新定时回执' : '查看定时交接' }}
     </button>
+    <button v-for="job in subscriptions.keys()" :key="job" class="dg-btn dg-btn--outline" @click="stop(job)">停止自动接单 · {{ job }}</button>
+    <span v-for="[job, alert] in alerts" :key="job" role="alert">{{ job }} · {{ alert }}</span>
     <template v-if="expanded">
       <select v-if="records.length" v-model="selected" aria-label="定时回执" :disabled="busy" @change="preview">
         <option disabled :value="undefined">选择原始回执</option>
@@ -149,6 +220,9 @@ async function submit() {
         {{ order.params.input.management_source_ref.scheduled_for }} · {{ order.params.employee_id }}
         {{ order.params.input.management_skill_id }} · {{ order.task_id }}<br>{{ order.params.task }}
       </p>
+      <button v-if="order && !busy && !refused && order.params.input.management_source_ref.contract_sha256
+        && !subscriptions.has(order.params.input.management_source_ref.job_id)" class="dg-btn dg-btn--outline"
+        @click="subscribe(order, records[0])">本页签登录期间自动接取此任务后续轮次</button>
       <button v-if="ready" class="dg-btn dg-btn--outline" :disabled="busy" @click="submit">交给小 X</button>
       <button v-if="order && !ready && !refused" class="dg-btn dg-btn--outline" :disabled="busy"
         @click="center.openTask(order.task_id)">核对原任务</button>
