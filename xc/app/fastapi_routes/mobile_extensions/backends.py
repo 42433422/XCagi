@@ -158,30 +158,18 @@ def execute_employee(
             raise AgentModAuthorizationError("mobile actor mismatch")
     except AgentModAuthorizationError:
         return {"success": False, "error_code": "tool_identity_required"}
-    from app.application.admin_control.duty_dispatch import (
-        dispatch_management_employee,
-        requires_management_dispatch,
-    )
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskError
+    from app.application.admin_control.duty_dispatch import requires_management_dispatch
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
     if requires_management_dispatch(employee_id, runtime_context):
-        try:
-            return dispatch_management_employee(
-                {"employee_id": employee_id, "task": task, "input": {}}, runtime_context
-            )
-        except UnifiedTaskError as exc:
-            return {"success": False, "execution_state": "blocked", "error": str(exc)}
-    return cast(
-        "dict[str, Any]",
-        operation(
-            employee_id,
-            task,
-            input_data,
-            user_id=user_id,
-            workspace_root=workspace_root,
-            session_id=session_id,
-            runtime_context=runtime_context,
-        ),
+        # Chat carries text only. Never accept a skill, write grant or business payload here.
+        input_data = {}
+        params = {"employee_id": employee_id, "task": task, "input": input_data}
+        if denial := actor_tool_denial("employee", "execute", runtime_context, params):
+            return {**denial, "success": False, "execution_state": "blocked"}
+    return operation(
+        employee_id, task, input_data, user_id=user_id, workspace_root=workspace_root,
+        session_id=session_id, runtime_context=runtime_context,
     )
 
 

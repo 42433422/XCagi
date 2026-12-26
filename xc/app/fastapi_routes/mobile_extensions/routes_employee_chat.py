@@ -264,16 +264,11 @@ class EmployeeChatRoutes:
                 client_surface="mobile_app",
             )
             payload = {
-                "trigger": "mobile_chat",
-                "invoke_mode": "interactive_chat",
-                "source": "mobile_app",
-                "conversation_id": conversation_id,
-                "client_surface": "mobile_app",
-                "mod_id": str((body or {}).get("mod_id") or "").strip(),
-                "employee_id": pid,
-                "turn_id": turn_id,
-                "idempotency_key": turn_id,
+                key: runtime_context[key] for key in (
+                    "invoke_mode", "source", "conversation_id", "client_surface", "turn_id", "idempotency_key"
+                )
             }
+            payload.update(trigger="mobile_chat", employee_id=pid, mod_id=str(body.get("mod_id") or "").strip())
 
             def execute_turn() -> dict[str, Any]:
                 from app.application.ai_chat.conversation_history import persist_chat_turn
@@ -306,20 +301,10 @@ class EmployeeChatRoutes:
                             runtime_context=runtime_context,
                         )
                         result = result if isinstance(result, dict) else {}
-                        if result.get("runtime") == "xiaox":
-                            from app.application.agent_runtime.chat import runtime_chat_payload
-                            from app.application.agent_runtime.public_result import (
-                                public_runtime_result,
-                            )
-
-                            receipt = runtime_chat_payload(
-                                public_runtime_result(result), conversation_id=conversation_id
-                            )
-                        else:
-                            receipt = _employee_receipt(result)
-                            receipt["response"] = (
-                                ports.extract_employee_reply_text(result) or "（员工未返回内容）"
-                            )
+                        receipt = _employee_receipt(result)
+                        receipt["response"] = (
+                            ports.extract_employee_reply_text(result) or "（员工未返回内容）"
+                        )
                     except RECOVERABLE_ERRORS:
                         logger.exception("mobile employee execution interrupted")
                         receipt = {
