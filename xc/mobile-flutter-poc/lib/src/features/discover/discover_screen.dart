@@ -24,6 +24,7 @@ import '../chat/chat_screen.dart';
 import '../circle/ai_circle_screen.dart';
 import '../scan/scan_qr_screen.dart';
 import '../market/market_list_screen.dart';
+import '../market/module_workspace.dart';
 import '../tasks/task_list_screen.dart';
 import '../webview/desktop_tool_webview_screen.dart';
 import '../workspace/employee_workspace_screen.dart';
@@ -62,6 +63,7 @@ const _discoverNativeRouteMap = <String, String>{
 const _discoverHiddenKeys = {'chat', 'im', 'admin-entitlements'};
 const _groups = {
   'tasks': '待办与任务',
+  'installed': '已安装模块',
   'business': '业务应用',
   'data': '资料与数据',
   'community': 'AI交流',
@@ -108,7 +110,10 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   late final MobileRepository _repository;
   late Future<List<MobileNavMenuItem>> _navMenuFuture;
   late Future<List<MobileDesktopDevice>> _devicesFuture;
+  late Future<List<MarketCapability>> _modules;
+  Future<List<MarketCapability>> _installed() => _loadScoped(() async => (await _repository.loadMarketCapabilities(employees: false)).where(installedModule).toList());
   StreamSubscription<MobileSessionData>? _sessionSubscription;
+  late final StreamSubscription<void> _marketSubscription;
   String? _sessionKey, _search;
 
   @override
@@ -119,7 +124,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       explicit: widget.repository,
     );
     _navMenuFuture = _loadScoped(_repository.loadNavMenu);
+    _modules = _installed();
     _devicesFuture = _loadScoped(_repository.loadDesktopDevices);
+    _marketSubscription = _repository.marketChanges.listen((_) { if (mounted) unawaited(_refresh()); });
     _sessionSubscription = _repository.client.sessionChanges.listen((session) {
       final next =
           '${_repository.client.authGeneration}|${session.serverMode}|${session.fhdHost}|${session.localBaseUrl}';
@@ -134,6 +141,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
 
   @override
   void dispose() {
+    _marketSubscription.cancel();
     _sessionSubscription?.cancel();
     super.dispose();
   }
@@ -152,15 +160,18 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   Future<void> _refresh() async {
+    final modules = _installed();
     final nav = _loadScoped(_repository.loadNavMenu);
     final devices = _loadScoped(_repository.loadDesktopDevices);
     setState(() {
+      _modules = modules;
       _navMenuFuture = nav;
       _devicesFuture = devices;
     });
     await Future.wait([
       nav,
       devices,
+      modules,
     ]).then<void>((_) {}, onError: (Object _, StackTrace __) {});
   }
 
@@ -206,7 +217,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   builder: (context, nav) =>
                       FutureBuilder<List<MobileDesktopDevice>>(
                     future: _devicesFuture,
-                    builder: (context, devices) => _content(nav, devices),
+                    builder: (context, devices) => FutureBuilder<List<MarketCapability>>(
+                      future: _modules, builder: (_, modules) => _content(nav, devices, modules)),
                   ),
                 ),
               ),
@@ -218,12 +230,19 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   Widget _content(
     AsyncSnapshot<List<MobileNavMenuItem>> nav,
     AsyncSnapshot<List<MobileDesktopDevice>> devices,
+    AsyncSnapshot<List<MarketCapability>> modules,
   ) {
     final loading = nav.connectionState != ConnectionState.done;
     final items = {for (final item in _staticItems) item.key: item};
+    final installed = {if (modules.connectionState == ConnectionState.done)
+      for (final mod in modules.data ?? const <MarketCapability>[]) mod.id: mod};
+    for (final mod in installed.values) {
+      items['installed/${mod.id}'] = _WorkbenchItem('installed/${mod.id}', mod.title,
+          'installed', Icons.view_in_ar_outlined, module: mod);
+    }
     if (!loading && !nav.hasError) {
       for (final item in nav.data ?? const <MobileNavMenuItem>[]) {
-        if (_discoverHiddenKeys.contains(item.key)) continue;
+        if (installed.containsKey(item.modId) && item.source == 'mod' || _discoverHiddenKeys.contains(item.key)) continue;
         final group = _groups.containsKey(item.mobileGroup) ||
                 item.mobileGroup == 'computer'
             ? item.mobileGroup
@@ -279,6 +298,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 ),
               ]),
             ),
+          if (modules.connectionState != ConnectionState.done) const LinearProgressIndicator(),
+          if (modules.hasError) _status('已安装模块加载失败', '点击重试刷新目录', _refresh),
           if (query.isNotEmpty) ...[
             const WeSectionCaption('搜索结果'),
             WeCellGroup(children: [
@@ -560,10 +581,13 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   );
 
   void _open(_WorkbenchItem item) {
+    if (item.module != null) {
+      openModule(context, _repository, item.module!);
+      return;
+    }
     if (item.key == 'mod-store' || isNativeMarketPath(item.path)) {
       Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => MarketListScreen(repository: _repository)))
-          .then((_) { if (mounted) unawaited(_refresh()); });
+          builder: (_) => MarketListScreen(repository: _repository)));
       return;
     }
     final inventory = nativeInventoryModForPath(item.path);
@@ -672,9 +696,11 @@ class _WorkbenchItem {
     this.icon, {
     this.path = '',
     this.employeeGraphPath,
+    this.module,
     this.subtitle = '',
     this.requiresDesktop = false,
   });
+  final MarketCapability? module;
   final String key, title, group, path, subtitle;
   final String? employeeGraphPath;
   final IconData icon;

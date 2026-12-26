@@ -11,6 +11,7 @@ import 'package:xcagi_flutter_poc/src/data/ai_employee_profile.dart';
 import 'package:xcagi_flutter_poc/src/features/chat/chat_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/circle/ai_circle_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/discover/discover_screen.dart';
+import 'package:xcagi_flutter_poc/src/features/market/module_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/approval/native_approval_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/tasks/task_list_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/webview/desktop_tool_webview_screen.dart';
@@ -61,6 +62,30 @@ Future<void> _show(
 }
 
 void main() {
+  test('only expose registered read actions for the installed module', () {
+    expect(moduleQueries({'ai_tools': [
+      {'tool_id': 'mod__other', 'actions': [{'action': 'query_other', 'read_only': true}]},
+      {'tool_id': 'mod__fresh', 'actions': [
+        for (final name in ['query_orders', 'query_orders', 'query_../invalid', 'write'])
+          {'action': name, 'read_only': true},
+        {'action': 'query_wrong', 'read_only': false},
+      ]},
+    ]}, 'fresh'), ['orders']);
+  });
+
+  testWidgets('a new installation appears and disappears on refresh without a nav row', (tester) async {
+    final repo = _Repository();
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    for (final installed in [true, false]) {
+      repo.modules = [MarketCapability(id: 'new-mod', title: '新装模块', subtitle: '',
+          payload: {'is_installed': installed})];
+      await tester.tap(find.byTooltip('刷新工作台'));
+      await tester.pumpAndSettle();
+      expect(find.text('新装模块'), installed ? findsOneWidget : findsNothing);
+    }
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets('workbench keeps distinct shortcuts and themed list icons in $brightness',
         (tester) async {
@@ -447,6 +472,9 @@ class _Repository extends MobileRepository {
       : super(
             client: api ??
                 MobileApiClient(sessionStore: MemoryMobileSessionStore()));
+  List<MarketCapability> modules = [];
+  @override
+  Future<List<MarketCapability>> loadMarketCapabilities({required bool employees}) async => modules;
   List<MobileNavMenuItem> menu = [];
   List<MobileDesktopDevice> devices = [];
   Completer<List<MobileNavMenuItem>>? pendingNav;

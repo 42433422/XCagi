@@ -277,6 +277,8 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     }
   }
 
+  Stream<void> get marketChanges => _marketChanges.stream;
+
   Future<void> changeMarketInstallation(MarketCapability item) async {
     final data = item.payload;
     final remove = data['is_installed'] == true;
@@ -293,6 +295,7 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     if (response['success'] != true) {
       throw MobileRepositoryException((response['detail'] ?? response['error'] ?? response['message'] ?? '操作失败').toString());
     }
+    if (!_marketChanges.isClosed) _marketChanges.add(null);
   }
 
   Future<List<PaymentPlan>> loadPaymentPlans() async {
