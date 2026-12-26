@@ -76,6 +76,19 @@ def test_unbound_employee_reference_does_not_dispatch(bridge_setup):
     assert not setup.store.get(setup.run.run_id).metadata["calls"]
 
 
+def test_mcp_wire_order_and_schema_isolation():
+    from app.infrastructure.xiaox.tools import mcp_tool_definitions
+
+    tools = {tool.name: tool.input_schema for tool in mcp_tool_definitions()}
+    assert list(tools)[:2] == ["assess_task", "capability_search"]
+    assert list(tools)[-2:] == ["task_plan_read", "task_plan_revise"]
+    search = tools["capability_search"]
+    assert list(search) == ["type", "properties", "required", "additionalProperties"]
+    assert search["required"] == [] and "required" not in tools["task_plan_read"]
+    search["properties"]["query"]["type"] = "integer"
+    assert mcp_tool_definitions()[1].input_schema["properties"]["query"]["type"] == "string"
+
+
 def test_employee_mcp_action_uses_canonical_nested_contract():
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.infrastructure.xiaox.tools import mcp_tool_definitions

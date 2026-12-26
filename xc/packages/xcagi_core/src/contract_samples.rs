@@ -851,6 +851,70 @@ pub fn catalog() -> Vec<(&'static str, &'static str, Vec<Value>)> {
                 {"memory_id": "mem_1", "reason": "user removed memory"},
                 {"memory": {"memory_id": "mem_1", "status": "deleted"}}];
     );
+
+    let source = "a".repeat(64);
+    let binding = "b".repeat(64);
+    let table = format!("table:{binding}");
+    let mut coordinates = json!({
+        "file_path": "owned-document.docx", "table_id": table, "expected_sha256": source,
+        "row_range": [2, 100], "native_columns": [2], "column_types": {"c2": "number"}
+    });
+    let mut aggregate = coordinates.clone();
+    aggregate["metrics"] = json!([{"column": "c2", "op": "sum"}]);
+    let statistics = coordinates.clone();
+    coordinates["query_expression"] = json!("c2 >= 0");
+    tool!("excel_analysis",
+        "read" =>
+            ["workbook_typed_native_value_lookup_contract", {
+                "file_path": "sample.xlsx", "view": "cells", "sheet_name": "Sheet1",
+                "value_match": {"value_type": "boolean", "value_state": "present", "value": false},
+                "expected_sha256": source, "max_rows": 1
+            }, {"data": {
+                "view": "cells", "sheet_name": "Sheet1", "source_sha256": source,
+                "lookup_binding": binding, "total_items": 1,
+                "cells": [{"address": "A2", "value_type": "boolean", "value_state": "present", "value": false}],
+                "has_more": false, "next_offset": null, "next_cursor": null
+            }}],
+            ["workbook_native_cells_page_contract", {
+                "file_path": "sample.xlsx", "view": "cells", "sheet_name": "Sheet1",
+                "offset": 1, "max_rows": 1, "expected_sha256": source
+            }, {"data": {
+                "view": "cells", "sheet_name": "Sheet1", "source_sha256": source, "offset": 1,
+                "cells": [{"address": "A2", "value": 7}], "has_more": false, "next_offset": null
+            }}],
+            ["document_native_table_cell_readback_contract", {
+                "file_path": "owned-document.docx", "view": "cells", "table_id": table,
+                "expected_sha256": source, "max_rows": 1
+            }, {"data": {
+                "view": "cells", "source_sha256": source, "source_status": "complete",
+                "items": [{"cell_id": format!("cell:{}", "c".repeat(64)), "value": "0"}],
+                "has_more": false, "next_offset": null, "next_cursor": null
+            }}];
+    );
+    let exports = ["xlsx", "csv"].map(|ext| {
+        sample(
+            &format!("workbook_export_{ext}_contract"),
+            json!({"file_path": format!("result.{ext}"), "rows": [{"name": "item", "quantity": 1}]}),
+            json!({"data": {"file_path": format!("/workspace/result.{ext}"),
+                             "row_count": 1, "columns": ["name", "quantity"]}}),
+        )
+    });
+    rows.push(("excel_analysis", "export", exports.into()));
+    tool!("excel_analysis",
+        "aggregate" =>
+            ["workbook_aggregate_contract", {"file_path": "sample.xlsx", "metrics": [{"column": "amount", "op": "sum"}]}, {}],
+            ["native_table_aggregate_contract", aggregate, {}];
+        "query" => ["native_table_coordinate_query_contract", coordinates, {"data": {"items": [], "known_total": 0}}];
+        "statistics" =>
+            ["workbook_statistics_contract", {"file_path": "sample.xlsx", "expected_row_count": 1}, {"row_count": 1, "data": {}}],
+            ["native_table_statistics_contract", statistics, {"row_count": 99, "data": {}}];
+    );
+    tool!("excel_join_compare",
+        "join" => ["workbook_join_contract", {"file_paths": ["left.xlsx", "right.xlsx"], "join_keys": ["id"]},
+                   {"action": "join", "row_count": 1}];
+        "diff" => ["workbook_diff_contract", {"file_path_a": "left.xlsx", "file_path_b": "right.xlsx", "key_columns": ["id"]},
+                   {"action": "diff", "rows_with_value_changes": {"count": 1}}];
+    );
     rows
 }
 

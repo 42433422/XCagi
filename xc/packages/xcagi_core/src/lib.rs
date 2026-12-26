@@ -5,11 +5,16 @@ use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 pub mod admission;
+#[cfg(feature = "python")]
+mod context;
 pub mod contract_samples;
 pub mod employee;
 pub mod input_schemas;
+pub mod lifecycle;
+pub mod mcp;
 pub mod memory;
 pub mod output_schemas;
+pub mod plan;
 pub mod recovery;
 mod schema;
 mod stream;
@@ -166,6 +171,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TURN_ENDS", PyFrozenSet::new(m.py(), TURN_ENDS)?)?;
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
+    m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
+    context::register(m)?;
+    mcp::register(m)?;
+    plan::register(m)?;
     stream::register(m)?;
     m.add_function(wrap_pyfunction!(input_schemas::input_schemas, m)?)?;
     m.add_function(wrap_pyfunction!(contract_samples::contract_samples, m)?)?;

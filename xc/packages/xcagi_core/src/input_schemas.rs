@@ -7,6 +7,62 @@ fn closed(mut schema: Value) -> Value {
     schema
 }
 
+fn reports() -> Value {
+    fn merge(mut fields: Value, more: Value) -> Value {
+        if let (Value::Object(lhs), Value::Object(rhs)) = (&mut fields, more) {
+            lhs.extend(rhs);
+        }
+        fields
+    }
+    let period = json!({"type": "string", "enum": ["this_month"],
+        "description": "用户要求本月或这个月时传 this_month，由宿主计算完整自然月，勿同时传日期"});
+    let dates = |kind: Value| {
+        json!({
+            "start_date": {"type": kind, "description": "开始日期 YYYY-MM-DD"},
+            "end_date": {"type": kind, "description": "结束日期 YYYY-MM-DD，包含当天"}
+        })
+    };
+    let sales = |extra: Value| {
+        let common = merge(
+            dates(json!("string")),
+            json!({
+                "customer_id": {"type": "integer"}, "customer_name": {"type": "string", "description": "客户完整名称"},
+                "status": {"type": "string", "description": "订单状态，已确认用 confirmed"},
+                "payment_state": {"type": "string"}, "min_amount_exclusive": {"type": "number"}, "region": {"type": "string"}
+            }),
+        );
+        json!({"type": "object", "additionalProperties": false, "properties": merge(common, extra)})
+    };
+    let ledger = merge(
+        dates(json!(["string", "null"])),
+        json!({
+            "period": period, "account_id": {"type": ["integer", "string", "null"]},
+            "account_code": {"type": ["string", "null"]}, "status": {"type": ["string", "null"]},
+            "page": {"type": "integer"}, "per_page": {"type": "integer"}
+        }),
+    );
+    json!([
+        ["excel_analysis", "statistics", object(&["file_path"], json!({
+            "file_path": "string", "sheet_name": "string", "expected_row_count": "integer",
+            "expected_totals": {"type": "object", "additionalProperties": {"type": "number"}}
+        }))],
+        ["sales", "execute_closed_loop", object(&["payload"], json!({
+            "payload": {"type": "object", "description": "销售闭环包含 order、fulfillment、invoice、payment_allocation。部分交付按 order.items 顺序在 fulfillment.line_quantities 提供各行正数交付量，fulfillment.quantity 为交付总量，invoice 和 payment_allocation 的 requested 均为 false。整单交付并开票时，payment_allocation.amount 仅填写明确的实收金额，可低于开票总额。"}
+        }))],
+        ["sales", "query", sales(json!({"keyword": {"type": "string"}, "search": {"type": "string"},
+            "page": {"type": "integer"}, "per_page": {"type": "integer"}}))],
+        ["reports", "sales_summary", sales(json!({"period": period, "group_by": {"type": "string"}}))],
+        ["finance", "ledger_query", {"type": "object", "properties": ledger}],
+        ["reports", "export", sales(json!({
+            "report_type": {"type": "string", "enum": ["sales", "inventory", "purchase"]},
+            "group_by": {"type": "string"}, "filename": {"type": "string"},
+            "order_no": {"type": "string", "description": "只导出这一张销售订单"},
+            "data": {"type": "array"}, "warehouse_id": {"type": "integer"},
+            "category": {"type": "string"}, "model_number": {"type": "string"}
+        }))]
+    ])
+}
+
 pub fn catalog() -> Value {
     let shipment_products = json!({
         "type": "array",
@@ -715,6 +771,7 @@ pub fn catalog() -> Value {
 
     json!({
         "shared":shared,
+        "reports": reports(),
         "history":history,
         "business":business,
         "operations":operations,

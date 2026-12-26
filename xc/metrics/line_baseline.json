@@ -1,5 +1,5 @@
 {
-  "lines": 3123099,
+  "lines": 3123094,
   "updated": "2026-12-27",
-  "note": "Consolidate tool contracts, time accounting, stream order and memory rank in Rust"
+  "note": "Unify workflow order, receipt transitions, request context and MCP/report/workbook contracts in Rust"
 }

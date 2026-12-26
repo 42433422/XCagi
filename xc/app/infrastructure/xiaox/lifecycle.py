@@ -372,17 +372,14 @@ def _advance_lifecycle(
         if target["type"] != fact["item_type"]:
             _conflict("原生条目身份不能改变类型")
     phase = fact["method"].split("/")[1]
-    prior_digest = target["seen"].get(phase)
-    if prior_digest is not None:
-        if prior_digest != fact["receipt_digest"]:
-            # Repeated message-start snapshots can contain evolving draft text.
-            # Start never proves delivery. Keep the first receipt and all identity
-            # checks; conflicting terminal content or tool receipts still fail closed.
-            if phase == "started" and fact["item_type"] == "agentMessage":
-                raise RuntimeEventUnchanged
-            _conflict("相同运行事件身份出现不同的原始回执")
-        raise RuntimeEventUnchanged
-    if phase == "started" and (target["state"] in core.ITEM_ENDS or turn["state"] in core.TURN_ENDS):
+    previous = target["state"]
+    state = core.receipt_transition(
+        phase == "started", fact["item_type"], turn["state"], previous,
+        fact["status"], fact["receipt_digest"], target["seen"].get(phase),
+    )
+    if state == "conflict":
+        _conflict("相同运行事件身份出现不同的原始回执")
+    if state == "unchanged":
         raise RuntimeEventUnchanged
     if attempt:
         attempt["turn_id"] = turn_id
@@ -393,11 +390,7 @@ def _advance_lifecycle(
                 fact["thread_id"],
             ) and not call.get("turn_id"):
                 call["turn_id"] = turn_id
-    previous = target["state"]
-    target.update(
-        state="running" if fact["status"] == "inProgress" else fact["status"],
-        native_status=fact["status"],
-    )
+    target.update(state=state, native_status=fact["status"])
     target["seen"][phase] = fact["receipt_digest"]
     if item_id is None and fact["status"] in {"interrupted", "failed"}:
         # The native turn itself reported interruption. This is a derived item

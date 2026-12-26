@@ -5,15 +5,17 @@
 verify_release_core() (
   cd "$1" || exit 1
   "$2" -BES - <<'PYCORE'
+from json import loads
 from xcagi_core import (
     ITEM_ENDS, TASK_TERMINAL, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
     child_budget, delta_channel, detect_tool_loop, dispatch_window, employee_flag,
     memory_options, native_error_kind, notice_scope, observation_status, perception_options,
     remaining_scope_budget, task_backoff, task_transition, EventSequence,
-    input_schemas, output_schemas, contract_samples,
+    input_schemas, output_schemas, contract_samples, mcp_schemas, plan_order,
+    frozen_context_fields, request_context_capacity, receipt_transition,
     time_seconds, interval_union, active_time_totals, type_matches, allows_empty_value,
 )
-TurnItems.readback_indices, MemoryQuery.rank
+TurnItems.readback_indices, MemoryQuery.rank, loads(input_schemas())['reports'], loads(mcp_schemas())['assess_task']
 PYCORE
 )
 

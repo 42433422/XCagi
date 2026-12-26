@@ -21,8 +21,6 @@ from app.domain.shared_services.tools_workflow_business_db import (
 )
 from app.domain.task_lifecycle.subtask_contract import EmployeeAssignment
 
-from .report_input_schemas import REPORT_INPUT_SCHEMAS
-
 
 def _object_schema(required: list[str], properties: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "required": required, "properties": properties}
@@ -45,7 +43,7 @@ _shared, _groups = _native_groups()
 _BUSINESS_ENTITIES = list(_groups["business"][("business_db", "write")]["properties"]["entity"]["enum"])
 _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
     **BROWSER_INPUT_SCHEMAS,
-    **REPORT_INPUT_SCHEMAS,
+    **_groups["reports"],
     **KELLAI_INPUT_SCHEMAS,
     **_groups["history"],
     ("business_db", "read"): {
