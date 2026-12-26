@@ -311,8 +311,9 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
       }
       final response =
           await _readJsonResponse(request, expectedStatus: expectedStatus,
-              // Circle reads include a throttled upstream department sync.
-              waitForSync: method == 'GET' && path == XcagiMobileEndpoints.circlePosts);
+              // Both reads wait on upstream sync. The market proxy allows 15s for its read.
+              waitForSync: method == 'GET' && (path == XcagiMobileEndpoints.circlePosts ||
+                  path == XcagiMobileEndpoints.marketCatalog));
       final responseBase =
           expectedConnectionBase == null ? null : await resolveSessionBaseUrl();
       if (generation != _authGeneration ||

@@ -256,7 +256,7 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     var offset = 0;
     final generation = _client.authGeneration;
     while (true) {
-      final response = await _client.getJson('api/mod-store/market-catalog', query: {
+      final response = await _client.getJson(XcagiMobileEndpoints.marketCatalog, query: {
         'material_category': employees ? 'ai_employee' : 'mod_asset',
         'limit': '200', 'offset': '$offset',
       });
