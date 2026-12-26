@@ -42,8 +42,16 @@ def peek_manifest_from_zip(package_path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", json.loads(raw))
 
 
-def peek_artifact(package_path: str) -> str:
+def peek_artifact(package_path: str, expected: tuple[str, str] | None = None) -> str:
     data = peek_manifest_from_zip(package_path)
+    if expected:
+        mid, version = expected
+        if (
+            not isinstance(data, dict)
+            or data.get("id") != mid
+            or (version and data.get("version") != version)
+        ):
+            raise ValueError("下载包与所选市场条目的标识或版本不一致，请刷新市场")
     return normalize_artifact(data)
 
 

@@ -257,6 +257,11 @@ _app_singleton: FastAPI | None = None
 _app_singleton_lock = threading.Lock()
 
 
+def current_fastapi_app() -> FastAPI | None:
+    """Return only an already initialized host. Offline installers must not boot a server."""
+    return _app_singleton
+
+
 def get_fastapi_app() -> FastAPI:
     """进程内单例 FastAPI 实例（线程安全，双重检查锁）。"""
     global _app_singleton

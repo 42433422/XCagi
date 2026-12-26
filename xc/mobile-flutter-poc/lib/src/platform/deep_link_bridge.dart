@@ -14,6 +14,7 @@ enum MobileDeepLinkTarget {
   adminCsConsole,
   fixedPartnerProfile,
   market,
+  paymentComplete,
   mods,
   modWeb,
   desktopWebView,
@@ -88,6 +89,8 @@ class MobileDeepLinkDestination {
           MobileDeepLinkTarget.fixedPartnerProfile,
           partnerKind: partnerKind,
         );
+
+  const MobileDeepLinkDestination.paymentComplete() : this._(MobileDeepLinkTarget.paymentComplete);
 
   const MobileDeepLinkDestination.market()
       : this._(MobileDeepLinkTarget.market);
@@ -283,8 +286,8 @@ MobileDeepLinkDestination resolveMobileDeepLinkDestination(String route) {
       .toList(growable: false);
   final first = segments.isEmpty ? '' : segments.first;
 
-  if (routePath.startsWith('payment/complete')) {
-    return const MobileDeepLinkDestination.market();
+  if (routePath == 'payment/complete') {
+    return const MobileDeepLinkDestination.paymentComplete();
   }
   if (first == 'web_view') {
     final query = uri?.queryParameters ?? const <String, String>{};
@@ -428,7 +431,7 @@ MobileDeepLinkDestination resolveMobileDeepLinkDestination(String route) {
   if (first == 'brain') {
     return const MobileDeepLinkDestination.brain();
   }
-  if (first == 'mod_store') {
+  if (first == 'mod_store' || first == 'mod-store') {
     return const MobileDeepLinkDestination.modStore();
   }
   if (first == 'chat' ||

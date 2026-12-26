@@ -117,6 +117,14 @@ def scoped_registry(
     }
 
 
+def _embedded_input(schema, tool_id, action):
+    # Keep local JSON pointers scoped to their action inside the compound employee schema.
+    embedded = deepcopy(schema)
+    if "$defs" in embedded:
+        embedded.setdefault("$id", f"urn:xcagi:tool:{tool_id}:{action}")
+    return embedded
+
+
 def build_registered_capability_tool_definition(
     runtime_context: dict[str, Any] | None = None,
     *,
@@ -169,7 +177,7 @@ def build_registered_capability_tool_definition(
                         "properties": {
                             "tool_id": {"type": "string", "enum": [tool_id]},
                             "action": {"type": "string", "enum": [action]},
-                            "params": deepcopy(spec["input_schema"]),
+                            "params": _embedded_input(spec["input_schema"], tool_id, action),
                         },
                         "required": ["tool_id", "action", "params"],
                     }

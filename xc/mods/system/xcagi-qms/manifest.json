@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-qms": {"parameters": "fastapi", "permission": "qms.view", "actions": {"query_inspections": {"method": "GET", "path": "inspections", "risk": "low", "read_only": true}, "create_inspection": {"method": "POST", "path": "inspections", "risk": "high", "read_only": false, "description": "新增质检记录", "permissions": ["qms.edit"], "readback": "inspections/{inspection_id}"}, "update_inspection": {"method": "POST", "path": "inspections/{inspection_id}/actions", "risk": "high", "read_only": false, "description": "处置质检异常", "permissions": ["qms.edit"], "readback": "inspections/{inspection_id}"}}}},
   "id": "xcagi-qms",
   "name": "QMS 质量管理",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "成都修茈科技有限公司",
   "description": "按批次登记来料、过程和成品检验，依据抽样结果判定合格或转入不合格处理，跟踪遏制、根因、纠正措施及效果验证。",
   "scope": "global",

@@ -6,6 +6,7 @@ import importlib
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,6 +15,20 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 from .artifact_constants import ARTIFACT_MOD, normalize_artifact
 
 logger = logging.getLogger(__name__)
+
+
+_RELEASE = re.compile(r"[vV]?(\d+(?:\.\d+){1,3})\Z")
+
+
+def release_version(value: Any) -> tuple[int, ...] | None:
+    match = _RELEASE.fullmatch(str(value or "").strip())
+    if not match:
+        return None
+    try:
+        parts = tuple(int(part) for part in match[1].split("."))
+    except ValueError:
+        return None
+    return parts + (0,) * (4 - len(parts))
 
 
 def _normalize_dependencies(raw: Any) -> dict[str, str]:
@@ -36,6 +51,15 @@ def _normalize_dependencies(raw: Any) -> dict[str, str]:
             type(raw).__name__,
         )
     return {}
+
+
+def signed_install_required(data):
+    frontend = data.get("frontend")
+    return normalize_artifact(data) == ARTIFACT_MOD and bool(
+        data.get("public_listing")
+        or data.get("ai_tools")
+        or (isinstance(frontend, dict) and frontend.get("runtime"))
+    )
 
 
 @dataclass
@@ -73,6 +97,7 @@ class ModMetadata:
     scope: str = "global"
     frontend_runtime: dict[str, Any] = field(default_factory=dict)
     ai_tools: dict[str, Any] | None = None
+    signed_install_required: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], mod_path: str = "") -> "ModMetadata":
@@ -130,6 +155,7 @@ class ModMetadata:
             "ai_tools", capabilities.get("ai_tools") if isinstance(capabilities, dict) else None
         )
         return cls(
+            signed_install_required=signed_install_required(data),
             ai_tools=tools if isinstance(tools, dict) or tools is None else {},
             id=data.get("id", ""),
             name=data.get("name", ""),
@@ -277,8 +303,6 @@ def host_xcagi_version() -> str:
 
 
 def _check_xcagi_version(version_spec: str) -> bool:
-    import re
-
     match = re.match(r">=([\d.]+)", version_spec)
     if match:
         required = match.group(1)

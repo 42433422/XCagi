@@ -103,7 +103,9 @@ def _resolve_user_message(runtime_context: dict, params: dict) -> str:
     return ""
 
 
-def execute_registered_workflow_tool(tool_id: str, action: str, params: dict | None = None) -> dict:
+def execute_registered_workflow_tool(
+    tool_id: str, action: str, params: dict | None = None, *, managed_mod_write: bool = False
+) -> dict:
     """Authorize and execute registered tools at the application composition boundary."""
     from app.application.workflow.tool_profile import resolve_tool_execution_profile
     from app.domain.shared_services.tools_workflow_common import (
@@ -121,10 +123,12 @@ def execute_registered_workflow_tool(tool_id: str, action: str, params: dict | N
 
         return review_local_file(runtime_context, params)
     if tool_id.startswith("mod__"):
-        from app.application.tools.mod_tool_registry import execute_mod_query
+        from app.application.tools.mod_tool_registry import execute_mod_action
         from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable
 
-        return _run_awaitable(execute_mod_query(tool_id, action, params, runtime_context))
+        return _run_awaitable(
+            execute_mod_action(tool_id, action, params, runtime_context, managed=managed_mod_write)
+        )
     if tool_id in {"market", "delivery"}:
         from app.application.tools.platform_read import execute_platform_read
         from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from ..artifact_constants import ARTIFACT_BUNDLE, ARTIFACT_EMPLOYEE_PACK, normalize_artifact
-from ..manifest import ModMetadata
+from ..manifest import ModMetadata, is_host_dependency, validate_dependencies
 from ..package import ModPackageError, ModSignatureError
 from ..registry import ModRegistry
 from .paths import is_package_directory_name, trusted_child_path, trusted_relative_file
@@ -100,6 +100,20 @@ class ModPackages:
 
                 if activate and not is_mod_visible_for_enterprise(mod_id):
                     return (False, "当前账号未开通该模块，未安装", None)
+                if activate and manifest.get("ai_tools"):
+                    meta = self._ports.parse(extract_path)
+                    loaded = self._ports.registry().list_mod_ids()
+                    if not meta:
+                        return False, "无法读取模块清单", None
+                    missing = [
+                        d
+                        for d in meta.dependencies
+                        if d not in loaded and not is_host_dependency(d)
+                    ]
+                    if missing:
+                        return False, "请先安装并启用依赖模块 " + "、".join(missing), None
+                    if not validate_dependencies(meta, loaded):
+                        return False, "宿主与模块版本不兼容", None
                 was_loaded = bool(
                     self._ports.registry().get_mod_metadata(mod_id)
                     or mod_id in self._state._loaded_mods
@@ -122,6 +136,13 @@ class ModPackages:
                 if activate:
                     if self._ports.load(mod_id):
                         metadata = self._ports.parse(target_path)
+                        if verify_signature and normalize_artifact(manifest) != ARTIFACT_BUNDLE:
+                            from app.application.tools.mod_tool_registry import (
+                                mount_installed_tools,
+                            )
+
+                            if not mount_installed_tools(metadata):
+                                return False, "模块已安装，但声明的工具未完整挂载", metadata
                         return (True, f"MOD {mod_id} 安装成功", metadata)
                     else:
                         return (False, f"MOD {mod_id} 安装成功但加载失败", None)
@@ -181,6 +202,20 @@ class ModPackages:
                     ok, msg = er.uninstall_pack(mod_id, remove_files=remove_files)
                     return (ok, msg)
                 return (False, f"MOD {mod_id} 未加载或不存在")
+            from .. import install_receipts as receipts
+            from ..uninstall_state import retire_signed_install
+
+            root = self._state.mods_root
+            if remove_files and not receipts.no_installation_state(root, mod_id):
+                state = receipts._state_dir(receipts._root(root), mod_id)
+                with receipts._LOCK, receipts.state_lock(state):
+                    receipts.recover_mod_state(state)
+                    current = receipts.read_verified_active_install(mod_id, mods_root=root)
+                    if not current:
+                        return False, "无法核验运行版本，拒绝卸载"
+                    return retire_signed_install(
+                        state, state.parent.parent / mod_id, self._ports.unload
+                    )
             self._ports.logger.info("Uninstalling MOD: %s", mod_id)
             if mod_id in self._state._loaded_mods:
                 self._ports.unload(mod_id)

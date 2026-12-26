@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from app.infrastructure.mods.artifact_constants import ARTIFACT_EMPLOYEE_PACK
+from app.infrastructure.mods.install_receipts import visible_install_version
 from app.mod_sdk.aux_employee_store import (
     STORE_COLLECTION_WORKFLOW_EMPLOYEE,
     is_aux_employee_pack_mod_id,
@@ -68,6 +69,10 @@ def item_to_mod_info(
     author = str(d.get("author") or "—").strip() or "—"
     desc = str(d.get("description") or "").strip()
     installed = is_extension(d)
+    if installed and d.get("signed_install_required"):
+        version = visible_install_version(mid)
+        installed = bool(version)
+        ver = version or ver
     row = {
         "id": mid,
         "name": name,
@@ -100,8 +105,6 @@ def remote_to_mod_info(
     raw_commerce = d.get("commerce")
     commerce: dict[str, Any] = dict(raw_commerce) if isinstance(raw_commerce, dict) else {}
     download_url = str(d.get("download_url") or "").strip()
-    from app.enterprise.mod_entitlements import is_mod_visible_for_enterprise
-    from app.infrastructure.mods.install_receipts import verified_global_install
     from app.mod_sdk.host_foundation import catalog_store_collection
 
     row_out = {
@@ -116,12 +119,9 @@ def remote_to_mod_info(
         "description": str(d.get("description") or "").strip(),
         "package_file": f"{mid}:{version}",
         "download_url": download_url,
-        "is_installed": mid in installed_ids
-        or (
-            d.get("public_listing") is True
-            and is_mod_visible_for_enterprise(mid)
-            and verified_global_install(mid)
-        ),
+        "is_installed": bool(visible_install_version(mid))
+        if d.get("public_listing") is True and d.get("artifact", "mod") == "mod"
+        else mid in installed_ids,
         "download_count": int(d.get("download_count") or d.get("total_downloads") or 0),
         "total_downloads": int(d.get("total_downloads") or d.get("download_count") or 0),
         "avg_rating": float(d.get("avg_rating") or 0.0),

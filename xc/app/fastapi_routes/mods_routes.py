@@ -128,8 +128,9 @@ def _register_mods_endpoints(router) -> None:
             mm._refresh_mods_root_if_needed()
 
             scanned = mm.scan_mods()
-            installed_on_disk = [m.id for m in scanned if m.id]
-            discovered_mod_ids = list(installed_on_disk)
+            from app.infrastructure.mods import installed_inventory
+            installed_on_disk = installed_inventory(scanned)
+            discovered_mod_ids = [m.id for m in scanned if m.id]
             try:
                 from app.enterprise.mod_entitlements import filter_mod_id_list_for_enterprise
 

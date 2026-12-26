@@ -59,8 +59,15 @@ class CatalogViews:
 
     def all_rows(self) -> list[dict[str, Any]]:
         try:
-            items = self._ports.items()
-            return [self._ports.local_row(x.model_dump()) for x in items]
+            return [
+                self._ports.local_row(
+                    dict(
+                        x.model_dump(),
+                        signed_install_required=getattr(x, "signed_install_required", False),
+                    )
+                )
+                for x in self._ports.items()
+            ]
         except RECOVERABLE_ERRORS as e:
             self._logger.warning("mod-store catalog: list_mod_items failed: %s", e)
             return []

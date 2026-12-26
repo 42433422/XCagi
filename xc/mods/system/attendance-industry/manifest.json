@@ -1,9 +1,10 @@
 {
+  "ai_tools": {"mod__attendance-industry": {"parameters": "fastapi", "permission": "session", "actions": {"query_departments": {"method": "GET", "path": "departments", "risk": "low", "read_only": true}, "query_schedules": {"method": "GET", "path": "schedules", "risk": "low", "read_only": true}, "query_employees": {"method": "GET", "path": "employees", "risk": "low", "read_only": true}, "query_records": {"method": "GET", "path": "records", "risk": "low", "read_only": true}, "create_department": {"method": "POST", "path": "departments", "risk": "high", "read_only": false, "description": "新增考勤部门", "permissions": [], "body": {"type": "object", "required": ["department"], "additionalProperties": false, "properties": {"department": {"type": "string", "maxLength": 128}, "main_department": {"type": "string", "maxLength": 128}, "attendance_group": {"type": "string", "maxLength": 128}}}, "readback": "departments/{department_id}"}, "update_department": {"method": "PUT", "path": "departments/{department_id}", "risk": "high", "read_only": false, "description": "修改考勤部门", "permissions": [], "body": {"type": "object", "required": ["department"], "additionalProperties": false, "properties": {"department": {"type": "string", "maxLength": 128}, "main_department": {"type": "string", "maxLength": 128}, "attendance_group": {"type": "string", "maxLength": 128}}}, "readback": "departments/{department_id}"}, "delete_department": {"method": "DELETE", "path": "departments/{department_id}", "risk": "high", "read_only": false, "description": "删除考勤部门", "permissions": [], "readback": "departments/{department_id}"}}}},
   "id": "attendance-industry",
   "scope": "global",
   "name": "通用考勤模块",
   "mod_category": "system",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "elt_target_contract": 2,
   "public_listing": true,
   "author": "XCAGI",

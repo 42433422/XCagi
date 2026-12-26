@@ -53,10 +53,26 @@ def _verified_file(install: dict[str, Any], relative_path: str) -> bytes:
     return content
 
 
-def authorized_install(request: Request, mod_id: str) -> tuple[dict[str, Any], dict[str, Any], str]:
+def authorized_install(
+    request: Request, mod_id: str, *, inventory: bool = False, active: bool = False
+) -> tuple[dict[str, Any], dict[str, Any], str]:
     owner = authenticated_owner(request)
-    install = _verified_install(mod_id)
-    if install.get("requires_restart"):
+    from app.infrastructure.mods.install_receipts import (
+        query_revision,
+        read_verified_active_install,
+    )
+
+    if active or query_revision.get():
+        from app.infrastructure.mods.mod_manager import get_mod_manager
+
+        install = read_verified_active_install(
+            validate_mod_id(mod_id), mods_root=get_mod_manager().mods_root
+        )
+        if not install:
+            raise HTTPException(409, "无有效的已激活扩展")
+    else:
+        install = _verified_install(mod_id)
+    if not inventory and install.get("requires_restart"):
         raise HTTPException(409, "扩展已安装，请重启客户端后使用新版本")
     try:
         manifest = json.loads(_verified_file(install, "manifest.json"))

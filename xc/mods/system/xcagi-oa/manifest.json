@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-oa": {"parameters": "fastapi", "permission": "session", "actions": {"query_flows": {"method": "GET", "path": "flows", "risk": "low", "read_only": true}, "query_requests": {"method": "GET", "path": "requests", "risk": "low", "read_only": true}, "create_request": {"method": "POST", "path": "requests", "risk": "high", "read_only": false, "description": "提交办公审批申请", "permissions": [], "readback": "requests/{request_id:int}"}, "approve_request": {"method": "POST", "path": "requests/{request_id:int}/approve", "risk": "high", "read_only": false, "description": "同意指定的办公申请", "permissions": [], "readback": "requests/{request_id:int}"}, "reject_request": {"method": "POST", "path": "requests/{request_id:int}/reject", "risk": "high", "read_only": false, "description": "驳回指定的办公申请", "permissions": [], "readback": "requests/{request_id:int}"}}}},
   "id": "xcagi-oa",
   "name": "OA 办公自动化",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "artifact": "mod",
   "author": "成都修茈科技有限公司",
   "description": "办理请假、出差、费用报销和用印申请，配置审批人，查看本人申请、审批待办和办理记录。",

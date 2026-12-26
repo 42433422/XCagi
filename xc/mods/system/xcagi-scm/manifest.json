@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-scm": {"parameters": "fastapi", "permission": "scm.plan.view", "actions": {"query_plan": {"method": "GET", "path": "plan", "risk": "low", "read_only": true}, "query_warehouses": {"method": "GET", "path": "warehouses", "risk": "low", "read_only": true, "permissions": ["tool.purchase.create_order", "tool.purchase.query_orders"]}, "query_suppliers": {"method": "GET", "path": "suppliers", "risk": "low", "read_only": true, "permissions": ["tool.purchase.create_order", "tool.purchase.query_orders"]}}}},
   "id": "xcagi-scm",
   "name": "SCM 供应链管理",
   "mod_category": "system",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "成都修茈科技有限公司",
   "description": "按企业库存和采购订单计算净补货量，核对逾期与单位差异，经确认向 ERP 提交采购草稿。",
   "scope": "global",

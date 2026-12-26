@@ -15,6 +15,7 @@ class ModItem(BaseModel):
     id: str
     name: str
     type: str = "mod"
+    signed_install_required: bool = Field(default=False, exclude=True)
     color: str | None = None
     description: str | None = None
     #: 可选：PostgreSQL 种子 SQL 单文件路径（manifest 中常为相对 mod 目录；扫描后多为绝对路径）

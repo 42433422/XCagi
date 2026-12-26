@@ -61,7 +61,7 @@ class PackageInstaller:
         download: CatalogDownload,
         normalize_catalog: Callable[[str], str],
         normalize_upload: Callable[[str], str],
-        artifact: Callable[[str], str],
+        artifact: Callable[..., str],
         mods: Callable[[], ModPackageWriter],
         employees: Callable[[], EmployeePackWriter],
         foundation: FoundationInstall,
@@ -97,9 +97,15 @@ class PackageInstaller:
                     self._logger.warning("无法删除临时 Mod 包: %s", path)
 
     def _install(
-        self, path: str, *, verify_signature: bool, activate: bool, owner_scope: str = ""
+        self, path: str, *, verify_signature: bool, activate: bool, owner_scope: str = "",
+        expected: tuple[str, str] | None = None,
     ) -> ModStoreInstallResult:
-        artifact = self._artifact(path)
+        try:
+            artifact = self._artifact(path, expected) if expected else self._artifact(path)
+        except ValueError as exc:
+            if not expected:
+                raise
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if artifact == ARTIFACT_EMPLOYEE_PACK:
             ok, message = self._employees().install_from_package(
                 path, verify_signature=verify_signature, reuse_identical=True
@@ -118,13 +124,6 @@ class PackageInstaller:
         ok, message, metadata = self._mods().install_mod_package(
             path, verify_signature=verify_signature, activate=activate, owner_scope=owner_scope
         )
-        if ok and activate and verify_signature and metadata and artifact != ARTIFACT_BUNDLE:
-            from app.application.tools.mod_tool_registry import mount_installed_queries
-
-            if not mount_installed_queries(metadata):
-                return ModStoreInstallResult(
-                    success=False, message="模块已安装，但查询接口未能挂载。"
-                )
         if ok and artifact == ARTIFACT_BUNDLE:
             message = f"{message}。本次只安装组合包清单，未展开成员。"
         data = (
@@ -226,7 +225,9 @@ class PackageInstaller:
                     )
             files.normalized = self._normalize_catalog(files.source)
             # 市场包（含员工包）一律验签，不再接受安装请求关闭签名校验。
-            return self._install(files.normalized, verify_signature=True, activate=activate)
+            return self._install(
+                files.normalized, verify_signature=True, activate=activate, expected=(pkg_id, version)
+            )
 
     def _market_download_error(
         self, market_error: HTTPException, legacy_error: HTTPException
