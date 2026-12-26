@@ -1701,3 +1701,44 @@ def test_admin_account_and_taxonomy_filters_match_displayed_identity(client):
             params={"search": marker, "account_id": admin.id},
         )
         assert [row["id"] for row in response.json()["items"]] == [account_id]
+
+
+def test_employee_submit_and_lookup_are_owner_scoped(client, monkeypatch):
+    from modstore_server.models_cs import CustomerServiceTicket
+
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "0")
+    owner = _make_user("cs_turn_owner")
+    stranger = _make_user("cs_turn_other")
+
+    def ask(text, **kwargs):
+        response = client.post("/api/customer-service/chat", json={"message": text, **kwargs})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    with _as_user(owner):
+        created = ask("这个问题处理不了，请提交工单")
+        ticket = created["ticket"]
+        sid = created["session"]["id"]
+        number = ticket["ticket_no"]
+        assert number in created["message"]["content"]
+        review = AsyncMock(side_effect=AssertionError("lookup must not review or file a ticket"))
+        monkeypatch.setattr(customer_service_api, "review_report_async", review)
+        for response in (
+            ask("查询工单 " + number.lower()),
+            ask("我的工单处理得怎么样了？", session_id=sid),
+            ask("查一下我之前提交工单的进度", session_id=sid),
+            ask("工单进度", session_id=sid, context={"ticket_id": ticket["id"]}),
+        ):
+            assert response["ticket"] is None
+            assert number in response["message"]["content"]
+            assert ticket["lifecycle_label"] in response["message"]["content"]
+        ambiguous = ask(f"查工单 {number} 和 CS{'b' * 32}", session_id=sid)
+        assert "一个完整工单编号" in ambiguous["message"]["content"]
+    with _as_user(stranger):
+        other = ask("查工单 " + number, context={"user_id": owner.id})
+        assert "未查到" in other["message"]["content"]
+        assert number not in other["message"]["content"]
+    with get_session_factory()() as db:
+        assert db.query(CustomerServiceTicket).filter_by(user_id=owner.id).count() == 1
+        assert db.query(CustomerServiceTicket).filter_by(user_id=stranger.id).count() == 0
+    review.assert_not_awaited()

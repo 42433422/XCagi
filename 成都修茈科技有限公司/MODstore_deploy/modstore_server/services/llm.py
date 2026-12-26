@@ -319,6 +319,7 @@ async def chat_dispatch_via_platform_only(
     *,
     max_tokens: Optional[int] = None,
     allow_fallback: bool = True,
+    require_json: bool = False,
 ) -> dict[str, Any]:
     """Call ``chat_dispatch`` using the server-side platform API key only.
 
@@ -396,6 +397,12 @@ async def chat_dispatch_via_platform_only(
     )
 
     format_kwargs: dict[str, Any] = {}
+    if require_json:
+        format_kwargs = {
+            "response_format": {"type": "json_object"},
+            "forbid_reasoning_fallback": True,
+        }
+        fallback_kwargs = {}
     model = normalize_model(provider, model, base_url)
     reservation = prepare_platform_call(provider, model, messages, max_tokens)
     if reservation is not None:

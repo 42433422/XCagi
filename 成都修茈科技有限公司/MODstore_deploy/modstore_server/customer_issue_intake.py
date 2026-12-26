@@ -130,6 +130,10 @@ def enqueue_issue(
         payload.update(intake_source="private_mod_prerequisite", scope="fhd")
         payload["resolution"] = {**payload["resolution"], "route": "shared_core"}
         payload["summary"] = str(evidence["shared_core_prerequisite"])[:1500]
+    if not private_factory and not payload.get("github_workspace"):
+        from modstore_server.customer_ticket_xiaox import enqueue
+
+        enqueue(db, ticket)
     db_outbox.enqueue(db, INTAKE_EVENT, key, payload, producer="customer-issue-intake")
     return f"{INTAKE_EVENT}:{key}"
 

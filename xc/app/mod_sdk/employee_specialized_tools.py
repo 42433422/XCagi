@@ -24,6 +24,7 @@ from .employee_tools import (
     codex_usage,
     configuration,
     cursor_usage,
+    customer_service,
     dispatch,
     employees,
     providers,
@@ -251,6 +252,7 @@ tool_query_cursor_usage = dispatch.bind_tool(cursor_usage.query_cursor_usage, _c
 tool_query_codex_usage = dispatch.bind_tool(codex_usage.query_codex_usage, lambda: Path.home())
 tool_query_trae_usage = dispatch.bind_tool(trae_usage.query_trae_usage, _trae_usage)
 TOOL_REGISTRY: dict[str, Tool] = {
+    **customer_service.SUPPORT_TOOLS,
     "run_pytest": tool_run_pytest,
     "run_ruff_check": tool_run_ruff_check,
     "run_ruff_format": tool_run_ruff_format,
