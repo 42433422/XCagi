@@ -37,6 +37,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
   let api: ReturnType<typeof useChatOrchestration>
   let sessionId: ReturnType<typeof ref<string>>
   let taskStatus: string
+  let historyPage: unknown
   let readReceipt: () => Promise<unknown>
   let receiptHttpStatus: number
   let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
@@ -54,6 +55,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
     setActivePinia(pinia)
     sessionId = ref('original')
     taskStatus = 'running'
+    historyPage = undefined
     resumed = []
     otherStreams = []
     runStreams = []
@@ -66,7 +68,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
       const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin)
       if (url.pathname === '/api/conversations/sessions') return json({ success: true, sessions: [{ session_id: 'original', message_count: 2 }] })
       if (url.pathname.startsWith('/api/conversations/')) {
-        return url.searchParams.has('turn_id') ? json(await readReceipt(), receiptHttpStatus) : json(conversation(url.pathname.split('/').at(-1)))
+        return url.searchParams.has('turn_id') ? json(await readReceipt(), receiptHttpStatus) : json(historyPage ?? conversation(url.pathname.split('/').at(-1)))
       }
       if (url.pathname === '/api/ai/chat/stream/resume') {
         const stream = { ...eventStream(), signal: init?.signal }
@@ -74,6 +76,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
         return stream.response
       }
       if (url.pathname === '/api/agent/tasks') {
+        if (taskStatus === 'stalled') return new Promise<Response>(() => {})
         return json({ success: true, data: [{
           task_id: 'original-task', active_run_id: 'original-run', status: taskStatus,
           conversation_id: 'original', title: '核对已提交的附件',
@@ -300,12 +303,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
   it.each(['queued', 'stalled'])('recovers a saved answer when the run stream is silent and the task list is %s', async state => {
     const { turnId, reply } = await beginQueuedTurn('stream')
     if (state === 'stalled') {
-      const originalFetch = fetchMock.getMockImplementation()!
-      fetchMock.mockImplementation(async (input, init) => {
-        if (new URL(String(input), window.location.origin).pathname === '/api/agent/tasks')
-          return new Promise<Response>(() => {})
-        return originalFetch(input, init)
-      })
+      taskStatus = 'stalled'
       void api.refreshTasks()
     }
     readReceipt = async () => terminalHistory('completed', 'fresh', turnId)
@@ -368,12 +366,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
 
   it.each(['processing', 'not_saved', 'queued_copy'])('rechecks a terminal event while history is %s and the task feed stalls', async pending => {
     const { turnId, reply } = await beginQueuedTurn('stream')
-    const originalFetch = fetchMock.getMockImplementation()!
-    fetchMock.mockImplementation(async (input, init) => {
-      if (new URL(String(input), window.location.origin).pathname === '/api/agent/tasks')
-        return new Promise<Response>(() => {})
-      return originalFetch(input, init)
-    })
+    taskStatus = 'stalled'
     const bind = { turn_id: turnId, run_id: 'original-run', status: 'completed', message_id: 74 }
     const reads = () => fetchMock.mock.calls.filter(([url]) => String(url).includes(`/conversations/fresh?turn_id=${turnId}`))
     readReceipt = async () => ({ success: true, id: 'fresh', durable: true, revision: 1, messages: [],
@@ -837,47 +830,25 @@ describe('persisted chat turn observation through the real SDK and task workspac
     },
   )
 
-  it.each([
+  for (const source of ['tasks', 'history']) it.each([
     ['waiting_auth', 'waiting_auth', '等待授权'],
     ['waiting_input', 'waiting_input', '等待补充信息'],
     ['waiting_user', 'waiting_approval', '等待确认'],
     ['waiting_approval', 'waiting_approval', '等待确认'],
     ['paused', 'paused', '暂停'],
-  ])('recovers a silent waiting task after %s without submitting a decision', async (status, action, hint) => {
-    taskStatus = status
+  ])(`recovers a silent waiting task after %s via ${source} without another submission`, async (status, action, hint) => {
     const reply = originalReply()
-    await api.refreshTasks()
-    await flushPromises()
-    expect(reply.workflowAction).toBe(action)
-    expect(reply.content).toContain(hint)
-    expect(reply.recoveryTaskId).toBe('original-task')
-    await vi.advanceTimersByTimeAsync(5100)
-    expect(reply.workflowAction).toBe(action)
-    expect(reply.content).toContain(hint)
-    readReceipt = async () => terminalHistory()
-    await vi.advanceTimersByTimeAsync(10_000)
-    await flushPromises()
-    expect(reply.workflowAction).toBe('completed')
-    expect(reply.outputArtifacts).toHaveLength(1)
-    expect(resumed[0].signal?.aborted).toBe(true)
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
-  })
-
-  it.each([
-    ['waiting_auth', 'waiting_auth', '等待授权'],
-    ['waiting_input', 'waiting_input', '等待补充信息'],
-    ['waiting_user', 'waiting_approval', '等待确认'],
-    ['paused', 'paused', '暂停'],
-  ])('shows waiting history for %s while task refresh stalls, then recovers the same reply', async (status, action, hint) => {
-    const originalFetch = fetchMock.getMockImplementation()!
-    fetchMock.mockImplementation(async (input, init) => {
-      if (new URL(String(input), window.location.origin).pathname === '/api/agent/tasks')
-        return new Promise<Response>(() => {})
-      return originalFetch(input, init)
-    })
-    void api.refreshTasks()
-    const reply = originalReply()
-    readReceipt = async () => ({ ...conversation(), active_turn: { ...conversation().active_turn, status } })
+    if (source === 'history') {
+      taskStatus = 'stalled'
+      void api.refreshTasks()
+      readReceipt = async () => ({ ...conversation(), active_turn: { ...conversation().active_turn, status } })
+    } else {
+      taskStatus = status
+      await api.refreshTasks()
+      await flushPromises()
+      expect(reply.workflowAction).toBe(action)
+      expect(reply.content).toContain(hint)
+    }
     await vi.advanceTimersByTimeAsync(5100)
     await flushPromises()
     expect(reply.workflowAction).toBe(action)
@@ -889,6 +860,7 @@ describe('persisted chat turn observation through the real SDK and task workspac
     expect(reply.workflowAction).toBe('completed')
     expect(reply.outputArtifacts).toHaveLength(1)
     expect(resumed).toHaveLength(1)
+    expect(resumed[0].signal?.aborted).toBe(true)
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
   })
 
@@ -921,6 +893,22 @@ describe('persisted chat turn observation through the real SDK and task workspac
     await vi.advanceTimersByTimeAsync(20000)
     expect(reply).toMatchObject({ workflowAction: 'completed', content: '原文件交付已恢复' })
     expect(reply.approvalCard).toBeUndefined()
+    expect(api.historySessions.value.find(s => s.session_id === 'original')?.activity).toBe('ready')
+  })
+
+  it('ends the waiting observer when context-bar sync delivers the same reply before the task list', async () => {
+    taskStatus = 'waiting_user'
+    const page = (status: string) => ({ ...conversation(), active_turn: undefined, messages: [
+      ...conversation().messages, { id: 8, role: 'assistant', content: status === 'completed' ? '核对结果' : '等待确认',
+        metadata: { business_harness: { queued_reply: true }, summary: { turn_id: 'original-turn', run_id: 'original-run', status } } },
+    ] })
+    historyPage = page('waiting_approval')
+    await api.syncSessionMessages()
+    expect(originalReply().workflowAction).toBe('waiting_approval')
+    historyPage = page('completed')
+    await api.syncSessionMessages()
+    await flushPromises()
+    expect(originalReply()).toMatchObject({ content: '核对结果', workflowAction: 'completed' })
     expect(api.historySessions.value.find(s => s.session_id === 'original')?.activity).toBe('ready')
   })
 

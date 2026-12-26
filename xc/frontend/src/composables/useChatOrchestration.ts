@@ -363,7 +363,17 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         try { metadata = asRecord(JSON.parse(row.metadata)) } catch { continue }
       }
       const extras = chatMessageExtrasFromServerRow(row)
-      if (extras.workflowAction === 'completed' && statuses.value[body.id] === 'waiting') {
+      if (extras.workflowAction === 'completed') {
+        const current = observedTurn
+        if (current) {
+          if (!current.isCurrent() || current.sessionId !== body.id || body.success !== true) return
+          const { turnId, runId } = current.turn
+          const receipt = droppedRoundFromHistory(body, turnId, { runId, sessionId: body.id })
+          if (receipt.status !== 'completed' || typeof row.id !== 'number' || receipt.savedMessage?.id !== row.id
+            || !asString(row.content).trim() || asRecord(metadata.summary).run_id !== runId
+            || (current.revision !== undefined && current.revision !== revision)) return
+          stopTurnObservation()
+        } else if (statuses.value[body.id] !== 'waiting') return
         chatSessionActivity.forSession(body.id).setStatus('ready')
         return
       }
