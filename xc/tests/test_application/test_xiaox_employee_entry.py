@@ -406,7 +406,8 @@ def test_employee_conversation_uses_the_core_without_granting_tools(
         runtime_context={**context, "turn_id": "original-chat-turn"},
     )
     assert result["success"] is True
-    assert result["result"]["outputs"][0]["handler"] == handler
+    assert result["result"]["reply_mode"] == handler
+    assert result["result"]["outputs"][0]["handler"] == "agent"
     assert result["result"]["outputs"][0]["runtime"] == "xiaox"
     assert len(runtime_boundary) == 1
     submitted = runtime_boundary[0]

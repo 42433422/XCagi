@@ -232,6 +232,9 @@ class EmployeeChatRoutes:
             from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 
             runtime_context = request_runtime_context(request)
+            mode = body.get("chat_approval_mode")
+            if mode in ("auto", "full"):
+                runtime_context["chat_approval_mode"] = mode
             if str(runtime_context.get("user_id")) != str(user_id):
                 raise HTTPException(status_code=403, detail="employee actor mismatch")
             conversation_id = str((body or {}).get("conversation_id") or "").strip()
@@ -303,10 +306,20 @@ class EmployeeChatRoutes:
                             runtime_context=runtime_context,
                         )
                         result = result if isinstance(result, dict) else {}
-                        receipt = _employee_receipt(result)
-                        receipt["response"] = (
-                            ports.extract_employee_reply_text(result) or "（员工未返回内容）"
-                        )
+                        if result.get("runtime") == "xiaox":
+                            from app.application.agent_runtime.chat import runtime_chat_payload
+                            from app.application.agent_runtime.public_result import (
+                                public_runtime_result,
+                            )
+
+                            receipt = runtime_chat_payload(
+                                public_runtime_result(result), conversation_id=conversation_id
+                            )
+                        else:
+                            receipt = _employee_receipt(result)
+                            receipt["response"] = (
+                                ports.extract_employee_reply_text(result) or "（员工未返回内容）"
+                            )
                     except RECOVERABLE_ERRORS:
                         logger.exception("mobile employee execution interrupted")
                         receipt = {

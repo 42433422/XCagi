@@ -19,12 +19,15 @@ import 'intelligence_slider.dart';
 
 import '../../api/mobile_models.dart' show MobileMeData;
 import '../../data/ai_employee_profile.dart';
+import '../../data/duty_roster_ssot.dart' show adminDutyModId;
 import '../../data/mobile_repository.dart';
 import '../../data/mobile_repository_scope.dart';
 import '../../data/offline/mobile_offline_store.dart';
 import '../../models/conversation.dart';
 import '../../policy/mobile_error_policy.dart';
 import '../../policy/avatar_policy.dart';
+import '../../platform/workspace_file_export.dart';
+import '../workspace/native_workspace_session.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/message_avatar_layout.dart';
@@ -312,7 +315,7 @@ class _ChatScreenState extends _ChatStateActions
     bool selectionIsCurrent() => mounted && _chatForeground && !_sending &&
         epoch == _chatEpoch && _chatScopeCurrent &&
         generation == client.authGeneration &&
-        widget.conversation.id == conversationId && _isCoreAssistantChat(widget.conversation);
+        widget.conversation.id == conversationId && _usesTaskChat;
     if (!selectionIsCurrent()) return;
     try {
       final base = await client.resolveSessionBaseUrl();
@@ -537,7 +540,7 @@ class _ChatScreenState extends _ChatStateActions
     final activeGitBranches = _activeGitBranches();
     final activeGitBranch = _currentGitBranch(activeGitBranches);
     final coreAssistant = _assistantLayout;
-    final canConfigure = coreAssistant && _repository != null && _chatScopeCurrent && !_sending;
+    final canConfigure = _usesTaskChat && _repository != null && _chatScopeCurrent && !_sending;
     return Scaffold(
       backgroundColor: coreAssistant ? colors.surface : colors.page,
       body: SafeArea(
@@ -549,7 +552,7 @@ class _ChatScreenState extends _ChatStateActions
               actions: [
                 for (final (icon, label, handler) in [
                   if (coreAssistant && _repository != null) (Icons.history_rounded, '历史对话', _history),
-                  if (coreAssistant && _repository != null) (AppIcons.tasks, '任务工作区', _openTaskWorkspace),
+                  if (_usesTaskChat && _repository != null) (AppIcons.tasks, '任务工作区', _openTaskWorkspace),
                   (AppIcons.video, '通话', _openCallOptions),
                   (AppIcons.more, '更多', _openProfileOrTools),
                 ])
@@ -622,10 +625,10 @@ class _ChatScreenState extends _ChatStateActions
               else
               _Composer(
               key: _composerKey,
-              coreAssistant: coreAssistant,
-              onApproval: canConfigure && _isCoreAssistantChat(widget.conversation) ? _chooseApprovalMode : null,
+              coreAssistant: _usesTaskChat,
+              onApproval: canConfigure ? _chooseApprovalMode : null,
               approvalLabel: _nextApproval?.mode == 'full' ? '全自动' : _nextApproval?.mode == 'auto' ? '自动' : '审批',
-              onIntelligence: canConfigure ? _openIntelligence : null,
+              onIntelligence: canConfigure && coreAssistant ? _openIntelligence : null,
               controller: _controller,
               focusNode: _draftFocus,
               onSend:
