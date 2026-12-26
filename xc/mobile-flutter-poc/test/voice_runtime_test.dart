@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:waveform_flutter/waveform_flutter.dart';
 import 'package:xcagi_flutter_poc/src/data/mobile_repository.dart';
 import 'package:xcagi_flutter_poc/src/features/call/voice_call_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/voice/voice_input_sheet.dart';
@@ -159,6 +161,74 @@ void main() {
     await tester.pump();
     return finger;
   }
+
+  final meter = find.byKey(const ValueKey('voice-input-level'));
+  final bars = find.descendant(of: meter, matching: find.byType(WaveFormBar));
+
+  testWidgets('hold meter follows native levels, settles and clears on release',
+      (tester) async {
+    final sent = <String>[];
+    final finger = await hold(tester, sent);
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    final button = find.text('松开发送 · 上滑取消');
+    final position = tester.getCenter(button);
+    expect(tester.getBottomLeft(meter).dy, lessThan(position.dy));
+    double centerHeight() => tester.getSize(bars.at(12)).height;
+    final silent = centerHeight();
+    await channels.emit('notifyStatus', 'listening');
+    await channels.emit('soundLevelChange', ios ? -65.0 : -2.0);
+    await tester.pump();
+    expect(centerHeight(), silent);
+    await channels.emit('soundLevelChange', ios ? -37.0 : 4.0);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 76));
+    final medium = centerHeight();
+    expect(medium, greaterThan(silent));
+    await channels.emit('soundLevelChange', ios ? -15.0 : 11.0);
+    await tester.pump(const Duration(milliseconds: 4));
+    await tester.pump(const Duration(milliseconds: 76));
+    expect(centerHeight(), greaterThan(medium));
+    expect(tester.getSize(bars.at(11)).height, greaterThan(silent));
+    expect(tester.getCenter(button), position);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(bars.evaluate().every((e) => e.size!.height == silent), isTrue);
+    await channels.words('订单', partial: true);
+    await tester.pump();
+    expect(find.text('订单'), findsOneWidget);
+    await finger.up();
+    await tester.pump();
+    expect(meter, findsNothing);
+    await channels.emit('soundLevelChange', 8.0);
+    await channels.words('订单');
+    await tester.pumpAndSettle();
+    expect(meter, findsNothing);
+    expect(sent, ['订单']);
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('dragging to cancel or leaving the app clears voice levels',
+      (tester) async {
+    final sent = <String>[];
+    final finger = await hold(tester, sent);
+    await channels.emit('notifyStatus', 'listening');
+    await channels.emit('soundLevelChange', 9.0);
+    await tester.pump();
+    await finger.moveBy(const Offset(0, -90));
+    await tester.pump();
+    expect(meter, findsNothing);
+    await finger.moveBy(const Offset(0, 90));
+    await tester.pump();
+    expect(tester.getSize(bars.at(12)).height, 4);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(meter, findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await finger.up();
+    await tester.pumpAndSettle();
+    expect(sent, isEmpty);
+  });
 
   testWidgets('partial transcription stays a draft without a native final',
       (tester) async {

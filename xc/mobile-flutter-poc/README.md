@@ -27,7 +27,7 @@ flutter run
 
 鸿蒙 Runner 复用 CPF-Flutter `3.44.9+ohos-1.0.0-beta` 的 Stage 模板，锁定提交 `744cbb4f08e577787774c04033cc19a9d318d0d2`。SDK 与引擎使用 BSD-3-Clause，模板许可随 `ohos/` 保留。需要 DevEco Command Line Tools `26.0.0.851`、HarmonyOS SDK 26.0.0、JDK 21 和 SQLite 源码生成依赖 Tcl、make。最低运行版本为 HarmonyOS `5.0.5(17)`。[CPF-Flutter](https://gitcode.com/CPF-Flutter/flutter_flutter/tree/3.44.9%2Bohos-1.0.0-beta) · [DevEco 命令行工具](https://developer.huawei.com/consumer/cn/download/command-line-tools-for-hmos)
 
-移动端普通话听写和通话复用 [speech_to_text 7.4.0](https://github.com/csdcorp/speech_to_text)（BSD-3-Clause）与 [flutter_tts 4.2.5](https://github.com/dlutton/flutter_tts)（MIT），只将系统最终转写交给对话。
+移动端普通话听写和通话复用 [speech_to_text 7.4.0](https://github.com/csdcorp/speech_to_text)（BSD-3-Clause）与 [flutter_tts 4.2.5](https://github.com/dlutton/flutter_tts)（MIT），只将系统最终转写交给对话。按住说话复用 [waveform_flutter 1.2.0](https://github.com/agenthesh/waveform)（MIT）的 WaveFormBar 显示同一识别器的音量，不额外录音。
 
 鸿蒙端复用 `path_provider_ohos 2.2.1`、`shared_preferences_ohos 2.2.0`（BSD-3-Clause），`file_selector_ohos 0.5.0+2`、`url_launcher_ohos 6.3.0`（Apache-2.0），以及 `webview_flutter_harmonyos 4.14.1`、`image_picker_harmonyos 1.2.4`、`package_info_plus_harmonyos 0.0.1`（BSD-3-Clause）和 `flutter_tts_ohos 4.2.5`（MIT）。扫码、文件分享和凭证分别使用系统 Scan Kit、[Share Kit](https://developer.huawei.com/consumer/en/doc/harmonyos-references/share-system-share) 和 HUKS；支付回跳由 Stage Ability 转发给现有 Flutter 导航。离线聊天继续使用 Drift 和 SQLite，鸿蒙构建用 NDK 生成目标架构的 SQLite 库。[CPF 插件](https://gitcode.com/CPF-Flutter/flutter_packages) · [Harmony Flutter Packages](https://github.com/Wayaer/harmony_flutter_packages)
 
