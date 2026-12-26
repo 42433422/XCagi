@@ -8,6 +8,19 @@ from dataclasses import dataclass, field
 from .employee_tool_ports import Payload, Tool
 from .results import _err, _ok
 
+try:
+    from xcagi_common import customer_service as support_policy
+except ImportError:
+    # Source checkouts can run without installing the local shared wheel.
+    from packages.xcagi_common.xcagi_common import customer_service as support_policy
+
+def registered_employee_path() -> str:
+    from app.infrastructure.mods.registry import get_mod_registry
+
+    meta = get_mod_registry().get_mod_metadata(support_policy.EMPLOYEE_ID)
+    return getattr(meta, "mod_path", "") if meta else ""
+
+
 Operation = Callable[[], Awaitable[Payload | None]]
 
 

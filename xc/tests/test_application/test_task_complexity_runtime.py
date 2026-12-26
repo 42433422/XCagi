@@ -12,7 +12,9 @@ import pytest
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_events import RunEvent
 from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.run_sql_repository import (
+    SQLAlchemyAgentRunRepository,
+)
 from app.application.agent_runtime.task_complexity import (
     CONFIG_KEY,
     EVENT,
@@ -24,12 +26,16 @@ from app.application.agent_runtime.task_complexity import (
     recognition_active,
     recognition_instructions,
 )
-from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+from app.application.workflow.workflow_types import (
+    PlanGraph,
+    WorkflowNode,
+    plan_to_dict,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-from app.domain.task_lifecycle.task_complexity import DIMENSIONS
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import complexity_report as _report
 from tests.fixtures.xiaox_goal_review import (
     freeze_inventory,
     official_inventory_requirements,
@@ -40,26 +46,6 @@ from tests.fixtures.xiaox_goal_review import goal as fixture_goal
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.fixtures.xiaox_runtime import Store, Transport, completed
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
-
-
-def _report(message="执行企业任务", *, tools=()):
-    return {
-        "intent": "execution",
-        "explicit_goals": [
-            {"goal_id": "g1", "source_id": "request", "source_excerpt": message, "text": message}
-        ],
-        "implicit_prerequisites": [],
-        "constraints": [],
-        "conflicts": [],
-        "dimensions": {
-            name: {"score": 0, "confidence": 0.9, "evidence": [message]} for name in DIMENSIONS
-        },
-        "required_tools": list(tools),
-        "dependency_edges": [],
-        "collaboration": {"needed": False, "benefit": 0.0, "cost": 0.0, "reason": "无需委派"},
-        "persistent_goal": {"requested": False, "evidence": []},
-        "confidence": 0.9,
-    }
 
 
 @pytest.fixture

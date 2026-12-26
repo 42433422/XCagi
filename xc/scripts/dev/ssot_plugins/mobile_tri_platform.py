@@ -44,8 +44,8 @@ REQUIRED_DOC_SNIPPETS = (
 )
 
 EXPECTED_COLOR_VALUES = {
-    ("colors", "brand", "primary_light"): "#818CF8",
-    ("colors", "brand", "primary_dark"): "#4F46E5",
+    ("colors", "brand", "primary_light"): "#72B6FF",
+    ("colors", "brand", "primary_dark"): "#103E78",
     ("colors", "status", "success"): "#10B981",
     ("colors", "status", "warning"): "#F59E0B",
     ("colors", "status", "danger"): "#EF4444",
