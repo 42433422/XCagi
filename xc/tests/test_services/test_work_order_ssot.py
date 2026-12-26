@@ -1,15 +1,4 @@
-"""work_order_ssot 单元测试。
-
-覆盖：
-- wo_id 幂等派生（同 source+dedup_key 同 ID）
-- upsert_candidate 幂等（重复升级不重复建单）
-- 状态机合法/非法迁移（含 reopened 不另起新单）
-- link_issue 与 find_by_issue 反查
-- record_acceptance_verdict：accepted→closed / rejected→reopened
-- 事件流折叠视图与 list_work_orders 过滤
-- 统一 Router：classify_track 四类去向规则、routed 迁移强制携带轨道、
-  缺省自动分类、非法轨道拒绝
-"""
+"""工单事件持久化、幂等合并与状态流转。"""
 
 from __future__ import annotations
 
@@ -27,6 +16,26 @@ def isolated_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(wo, "_STORE_DIR", tmp_path)
     monkeypatch.setattr(wo, "_EVENTS_FILE", tmp_path / "work_orders.jsonl")
     return wo._EVENTS_FILE
+
+
+def test_desktop_reports_outside_bundle(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "user"))
+    for key in ("WORK_ORDER_SSOT_DIR", "CAPABILITY_PROPOSAL_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    subprocess.run([sys.executable, "-c", """
+from app.domain.shared_services import ssot as w, capability_proposal_recorder as c
+with w._exclusive_file_lock():
+    w._append_event({"event":"test"})
+assert c._REPORT_DIR == w._STORE_DIR
+"""], check=True)
+    assert (tmp_path / "user/test_reports/work_orders.jsonl").is_file()
+    assert not (tmp_path / "test_reports").exists()
 
 
 class TestDeriveWoId:
