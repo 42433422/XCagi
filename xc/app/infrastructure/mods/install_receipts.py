@@ -123,6 +123,71 @@ def _files_match(directory: Path, files: dict[str, str]) -> bool:
     return True
 
 
+class DependencyConflict(ValueError):
+    """An install or removal would leave a signed tool without its dependency."""
+
+
+def check_tool_dependencies(state: Path, candidate=None, owner=""):
+    from packaging.specifiers import SpecifierSet
+
+    from app.mod_sdk.erp_domain_compat import ERP_DOMAIN_BRIDGE_MOD_ID
+
+    from .manifest import _normalize_dependencies, is_host_dependency
+
+    def needs(manifest):
+        return (
+            _normalize_dependencies(manifest.get("dependencies"))
+            if manifest.get("ai_tools")
+            else {}
+        )
+
+    def matches(version, spec):
+        return spec in ("", "*") or version in SpecifierSet(spec)
+
+    if candidate:
+        for dep, spec in needs(candidate).items():
+            if is_host_dependency(dep) or dep == ERP_DOMAIN_BRIDGE_MOD_ID:
+                continue
+            if dep == state.name or not _ID.fullmatch(dep):
+                raise DependencyConflict("模块依赖标识无效")
+            active = read_verified_active_install(dep, mods_root=str(state.parent.parent))
+            latest = read_verified_install(dep, mods_root=str(state.parent.parent))
+            if any(
+                not row
+                or row.get("owner_scope") not in ("", owner)
+                or not matches(row["package_version"], spec)
+                for row in (active, latest)
+            ):
+                raise DependencyConflict(f"请先安装或更新依赖模块 {dep} {spec}")
+    if candidate and not (state / "receipt.json").exists():
+        return
+    blocked = set()
+    for other in state.parent.iterdir():
+        if (
+            other == state
+            or other.is_symlink()
+            or not other.is_dir()
+            or not _ID.fullmatch(other.name)
+        ):
+            continue
+        current = _read(other / "receipt.json")
+        if not current:
+            continue
+        for row in (
+            current,
+            _previous_active(current) if current.get("requires_restart") else None,
+        ):
+            signed = _verified_archive(other, other.name, row)
+            if not signed:
+                continue
+            manifest = signed[0]
+            spec = needs(manifest).get(state.name)
+            if spec is not None and (not candidate or not matches(candidate["version"], spec)):
+                blocked.add(other.name if manifest.get("public_listing") else "私有扩展")
+    if blocked:
+        raise DependencyConflict("请先卸载依赖当前模块的扩展 " + "、".join(sorted(blocked)))
+
+
 def install_extracted(
     *,
     mods_root: str,
@@ -141,7 +206,7 @@ def install_extracted(
     root = _root(mods_root)
     mid = str(manifest.get("id") or "")
     state = _state_dir(root, mid)
-    with _LOCK, state_lock(state):
+    with _LOCK, state_lock(state), state_lock(state.parent):
         recover_mod_state(state)
         target = root / mid
         if target.is_symlink():
@@ -160,6 +225,8 @@ def install_extracted(
             manifest.get("scope") == "account" or manifest.get("entitlement_mod_id")
         ) and not owner_scope:
             raise ValueError("Account Mod installation requires an owner")
+        if signed and (current or manifest.get("ai_tools")):
+            check_tool_dependencies(state, manifest, owner_scope)
         identical = bool(current and current.get("package_sha256") == digest)
         if (
             identical

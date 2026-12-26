@@ -156,11 +156,17 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
             assert {row["pkg_id"] for row in rows} == set(ids)
             return rows
 
+        def request_install(item):
+            data = {k: item[k] for k in ("pkg_id", "version", "package_file", "download_url")}
+            return client.post("/api/mod-store/install", json=dict(data, activate=True))
+
+        child = next(i for i in market() if i["pkg_id"] == "xcagi-crm-after-sales")
+        blocked = request_install(child)
+        assert "xcagi-crm" in blocked.text and child["pkg_id"] not in _installed_by_id()
         for item in market():
             mid = item["pkg_id"]
             assert not item["is_installed"]
-            data = {k: item[k] for k in ("pkg_id", "version", "package_file", "download_url")}
-            result = client.post("/api/mod-store/install", json=dict(data, activate=True))
+            result = request_install(item)
             assert result.is_success and result.json()["success"], result.text
             assert Path(manager.resolve_mod_directory(mid)) == signed_runtime_mod.root / mid
         assert all(item["is_installed"] for item in market())
@@ -192,6 +198,12 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
         with mod_accounts.sessions.begin() as db:
             db.get(User, 1).role = "admin"
             db.get(User, 1).tier = "admin"
+        denied = client.post("/api/mod-store/uninstall", json={"mod_id": "xcagi-crm"})
+        assert not denied.json()["success"] and child["pkg_id"] in denied.json()["message"]
+        ctx["_actor_authorization"] = bind_agent_actor_scope(
+            session_id="mod-session-1", user_id="1"
+        )
+        assert sum(tid in tools for tid, _ in authorized_tool_specs(ctx)) == len(contracts)
         for mid in reversed(ids):
             removed = client.post("/api/mod-store/uninstall", json={"mod_id": mid})
             assert removed.is_success and removed.json()["success"], removed.text
@@ -221,6 +233,29 @@ async def test_catalog_identity(host, signed_runtime_mod):
             )
         assert error.value.status_code == 409
     assert not list(signed_runtime_mod.root.glob(".install-receipts/*/receipt.json"))
+
+
+def test_dependency_version_and_owner_before_publication(host, signed_runtime_mod):
+    from app.fastapi_routes.mod_store_routes import _packages
+
+    def stage(mid, owner, **overrides):
+        _, source, manifest = signed_runtime_mod.build_package(mod_id=mid)
+        (source / "manifest.json").write_text(json.dumps(manifest | overrides))
+        package, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
+        return _packages()._install(
+            package, verify_signature=True, activate=False, owner_scope=owner
+        )
+
+    assert stage("base-mod", "tenant:1").success
+    for owner, spec in [("tenant:2", ">=1"), ("tenant:1", ">=2")]:
+        result = stage(
+            "dependent-mod",
+            owner,
+            ai_tools={"mod__dependent-mod": {}},
+            dependencies={"base-mod": spec},
+        )
+        assert not result.success and "base-mod" in result.message
+        assert not (signed_runtime_mod.root / "dependent-mod").exists()
 
 
 def test_new_signed_mod(host, signed_runtime_mod, monkeypatch):

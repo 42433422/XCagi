@@ -39,6 +39,18 @@ def recover_uninstall(state: Path) -> None:
 def retire_signed_install(
     state: Path, active: Path | None, unload: Callable[[str], bool]
 ) -> tuple[bool, str]:
+    from .install_receipts import DependencyConflict, check_tool_dependencies
+    from .state_lock import state_lock
+
+    with state_lock(state.parent):
+        try:
+            check_tool_dependencies(state)
+        except DependencyConflict as exc:
+            return False, str(exc)
+        return _retire(state, active, unload)
+
+
+def _retire(state: Path, active: Path | None, unload: Callable[[str], bool]) -> tuple[bool, str]:
     """The rename to .uninstalled is the commit point. Keep the lock inode in place."""
     retiring, retired = state / ".uninstalling", state / ".uninstalled"
     entries = sorted(p for p in state.iterdir() if p.name != ".state.lock")

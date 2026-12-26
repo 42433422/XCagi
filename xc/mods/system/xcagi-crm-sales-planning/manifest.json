@@ -1,5 +1,5 @@
 {
-  "ai_tools": {"mod__xcagi-crm-sales-planning": {"parameters": "fastapi", "permission": "customer.view", "actions": {"query_opportunities": {"method": "GET", "path": "opportunities", "risk": "low", "read_only": true}, "update_target": {"method": "POST", "path": "months/{month}/target", "risk": "high", "read_only": false, "description": "更新月度销售目标", "permissions": ["customer.edit"], "readback": "months/{month}/history/{oid}", "identity": {"month": "month", "oid": "opportunity_id"}, "collection": "records"}}, "requires_mod": "xcagi-crm"}},
+  "ai_tools": {"mod__xcagi-crm-sales-planning": {"parameters": "fastapi", "permission": "customer.view", "actions": {"query_opportunities": {"method": "GET", "path": "opportunities", "risk": "low", "read_only": true}, "update_target": {"method": "POST", "path": "months/{month}/target", "risk": "high", "read_only": false, "description": "更新月度销售目标", "permissions": ["customer.edit"], "readback": "months/{month}/history/{oid}", "identity": {"month": "month", "oid": "opportunity_id"}, "collection": "records"}}}},
   "id": "xcagi-crm-sales-planning",
   "name": "CRM 销售目标与预测",
   "mod_category": "system",

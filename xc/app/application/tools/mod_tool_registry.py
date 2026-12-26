@@ -236,14 +236,18 @@ def authorize(request, mid):
 
 
 def capture_revision(step, context):
+    mid = step.tool_id[5:]
+    if not any(action == step.action for *_, action in _mounted(mid)):
+        raise PermissionError
+    return _authorized_revisions(mid, _request(context))
+
+
+def _authorized_revisions(mid, request):
     from graphlib import TopologicalSorter
 
     from app.infrastructure.mods.manifest import is_host_dependency
     from app.infrastructure.mods.mod_manager import get_mod_manager
 
-    mid = step.tool_id[5:]
-    if not any(action == step.action for *_, action in _mounted(mid)):
-        raise PermissionError
     graph = {}
     pending = [mid]
     while pending:
@@ -253,7 +257,6 @@ def capture_revision(step, context):
             raise PermissionError
         graph[key] = [dep for dep in meta.dependencies if not is_host_dependency(dep)]
         pending.extend(dep for dep in graph[key] if dep not in graph)
-    request = _request(context)
     return [authorize(request, key) for key in TopologicalSorter(graph).static_order()]
 
 
@@ -301,7 +304,7 @@ def visible_actions(context, ids, actor, permissions):
     visible = set()
     for mid in ids:
         try:
-            authorize(request, mid)
+            _authorized_revisions(mid, request)
             tool_id = "mod__" + mid
             grants = set(permissions or ())
             meta = get_mod_manager().get_mod(mid)
@@ -309,8 +312,6 @@ def visible_actions(context, ids, actor, permissions):
                 continue
             tool = _contract(meta)
             grant = tool.get("permission", "session")
-            if tool.get("requires_mod"):
-                authorize(request, tool["requires_mod"])
             actions = _actions(meta)
             for action in ids[mid]:
                 spec = actions.get(action)

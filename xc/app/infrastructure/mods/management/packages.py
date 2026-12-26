@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from ..artifact_constants import ARTIFACT_BUNDLE, ARTIFACT_EMPLOYEE_PACK, normalize_artifact
-from ..manifest import ModMetadata
+from ..manifest import ModMetadata, is_host_dependency, validate_dependencies
 from ..package import ModPackageError, ModSignatureError
 from ..registry import ModRegistry
 from .paths import is_package_directory_name, trusted_child_path, trusted_relative_file
@@ -100,6 +100,20 @@ class ModPackages:
 
                 if activate and not is_mod_visible_for_enterprise(mod_id):
                     return (False, "当前账号未开通该模块，未安装", None)
+                if activate and manifest.get("ai_tools"):
+                    meta = self._ports.parse(extract_path)
+                    loaded = self._ports.registry().list_mod_ids()
+                    if not meta:
+                        return False, "无法读取模块清单", None
+                    missing = [
+                        d
+                        for d in meta.dependencies
+                        if d not in loaded and not is_host_dependency(d)
+                    ]
+                    if missing:
+                        return False, "请先安装并启用依赖模块 " + "、".join(missing), None
+                    if not validate_dependencies(meta, loaded):
+                        return False, "宿主与模块版本不兼容", None
                 was_loaded = bool(
                     self._ports.registry().get_mod_metadata(mod_id)
                     or mod_id in self._state._loaded_mods
