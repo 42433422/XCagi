@@ -21,6 +21,29 @@ const _conversation = ConversationItem(
   timestampText: '',
 );
 
+class _CallRepository extends MobileRepository {
+  final pending = Completer<String>();
+  final requests = <String>[];
+  @override
+  Future<String> streamMessage({
+    required ConversationItem conversation,
+    required String body,
+    int userId = 0,
+    ({String mode, int generation, String base, String sessionId})? approval,
+    String idempotencyKey = '',
+    bool resumeOnly = false,
+    List<ChatMessage> recentMessages = const [],
+    bool cacheUserMessage = true,
+    void Function(String)? onProgress,
+    void Function(String)? onToken,
+    void Function(RelayTaskProgress)? onStatus,
+    bool Function()? isCancelled,
+  }) {
+    requests.add(body);
+    return pending.future;
+  }
+}
+
 class _VoiceChannels {
   static const speech = MethodChannel('plugin.csdcorp.com/speech_to_text');
   static const tts = MethodChannel('flutter_tts');
@@ -30,12 +53,27 @@ class _VoiceChannels {
   final ttsCalls = <String>[];
   String? failSpeechMethod;
   bool ready = true;
+  final spoken = <String>[];
+  dynamic rate;
+  final locales = <String>[];
+  Completer<int>? speaking;
+  Future<void> words(String text, {bool partial = false}) => emit(
+      'textRecognition',
+      jsonEncode(SpeechRecognitionResult.init(
+              [SpeechRecognitionWords(text, null, 1)],
+              partial ? ResultType.partial : ResultType.finalResult)
+          .toJson()));
   bool failTtsStop = false;
   Completer<bool>? delayedInitialization;
 
   void install() {
     messenger.setMockMethodCallHandler(tts, (call) async {
       ttsCalls.add(call.method);
+      if (call.method == 'setSpeechRate') rate = call.arguments;
+      if (call.method == 'speak') {
+        spoken.add(call.arguments as String);
+        return speaking?.future ?? 1;
+      }
       if (failTtsStop && call.method == 'stop') {
         throw PlatformException(code: 'service_unavailable');
       }
@@ -43,6 +81,9 @@ class _VoiceChannels {
     });
     messenger.setMockMethodCallHandler(speech, (call) async {
       speechCalls.add(call.method);
+      if (call.method == 'listen') {
+        locales.add(call.arguments['localeId'] as String);
+      }
       if (call.method == failSpeechMethod) throw MissingPluginException();
       if (call.method == 'initialize') {
         return delayedInitialization?.future ?? ready;
@@ -75,8 +116,9 @@ void main() {
     channels.dispose();
   });
 
-  Future<void> openCall(WidgetTester tester) async {
-    final repository = MobileRepository();
+  Future<void> openCall(WidgetTester tester,
+      [_CallRepository? supplied]) async {
+    final repository = supplied ?? MobileRepository();
     addTearDown(repository.dispose);
     await tester.pumpWidget(MaterialApp(
       theme: AppTheme.light(),
@@ -101,20 +143,137 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
   }
 
-  Future<TestGesture> hold(WidgetTester tester, List<String> sent) async {
-    await tester.pumpWidget(MaterialApp(home: Scaffold(body: VoiceInputBar(
-      onKeyboard: () {}, onResult: sent.add, speech: SpeechToText.withMethodChannel(),
+  Future<TestGesture> hold(WidgetTester tester, List<String> sent,
+      [List<String>? drafts]) async {
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: VoiceInputBar(
+      onKeyboard: () {},
+      onResult: sent.add,
+      onDraft: drafts?.add,
+      speech: SpeechToText.withMethodChannel(),
     ))));
-    final finger = await tester.startGesture(tester.getCenter(find.text('按住说话')));
+    final finger =
+        await tester.startGesture(tester.getCenter(find.text('按住说话')));
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pump();
     return finger;
   }
 
+  testWidgets('partial transcription stays a draft without a native final',
+      (tester) async {
+    final sent = <String>[], drafts = <String>[];
+    final finger = await hold(tester, sent, drafts);
+    await channels.words('查看订单', partial: true);
+    await tester.pump();
+    expect(find.text('查看订单'), findsOneWidget);
+    await finger.up();
+    await tester.pump(const Duration(seconds: 5));
+    await channels.words('迟到的结果');
+    expect(drafts, ['查看订单']);
+    expect(sent, isEmpty);
+  });
+
+  testWidgets('Android silence and done rearm once, mute cancels pending retry',
+      (tester) async {
+    await openCall(tester);
+    Future<void> silence() async {
+      await channels.emit('notifyError',
+          jsonEncode({'errorMsg': 'error_speech_timeout', 'permanent': true}));
+      await channels.emit('notifyStatus', 'doneNoResult');
+    }
+
+    await silence();
+    await tester.pump(const Duration(seconds: 1));
+    expect(channels.speechCalls.where((c) => c == 'listen'), hasLength(2));
+    await silence();
+    await tester.tap(find.byKey(const ValueKey('call_mute_button')));
+    await tester.pump(const Duration(seconds: 2));
+    expect(channels.speechCalls.where((c) => c == 'listen'), hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('call_hangup_button')));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('late final or reply cannot speak or send after mute',
+      (tester) async {
+    final repo = _CallRepository();
+    await openCall(tester, repo);
+    await channels.words('查询订单');
+    await tester.pump();
+    await tester.tap(find.text('静音'));
+    await channels.words('不能执行');
+    repo.pending.complete('迟到的回复');
+    await tester.pump();
+    expect(repo.requests, ['查询订单']);
+    expect(channels.spoken, isEmpty);
+    expect(find.text('已静音'), findsOneWidget);
+    await tester.tap(find.text('挂断'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('long Mandarin replies speak once per chunk and resume listening',
+      (tester) async {
+    final repo = _CallRepository();
+    await openCall(tester, repo);
+    await channels.words('介绍一下', partial: true);
+    expect(repo.requests, isEmpty);
+    await channels.words('介绍一下产品');
+    await tester.pump();
+    repo.pending.complete('**示例**。' * 105);
+    await tester.pump();
+    expect(channels.rate, 0.5);
+    expect(channels.locales, ['zh_CN', 'zh_CN']);
+    expect(channels.spoken.length, greaterThan(1));
+    expect(channels.spoken.join(), '示例。' * 105);
+    expect(channels.speechCalls.where((c) => c == 'listen'), hasLength(2));
+    expect(repo.requests, ['介绍一下产品']);
+    await tester.tap(find.text('挂断'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('background stops playback and requires explicit unmute',
+      (tester) async {
+    final repo = _CallRepository();
+    channels.speaking = Completer<int>();
+    await openCall(tester, repo);
+    await channels.words('朗读');
+    repo.pending.complete('内容' * 180);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    channels.speaking!.complete(1);
+    await tester.pump();
+    expect(channels.spoken, hasLength(1));
+    expect(find.text('已静音'), findsOneWidget);
+    expect(channels.speechCalls.where((c) => c == 'listen'), hasLength(1));
+    await tester.tap(find.text('挂断'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('100 voice turns submit only final words once and resume',
+      (tester) async {
+    final repo = _CallRepository()..pending.complete('收到');
+    await openCall(tester, repo);
+    for (var n = 1; n <= 100; n++) {
+      await channels.words('测试', partial: true);
+      await channels.words('测试第$n轮');
+      await tester.pump();
+      expect(repo.requests.last, '测试第$n轮');
+      expect(repo.requests, hasLength(n));
+      expect(channels.spoken, hasLength(n));
+      expect(channels.locales, hasLength(n + 1));
+    }
+    await tester.tap(find.text('挂断'));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('voice option starts a call on demand', (tester) async {
     var started = false;
-    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) {
-      return TextButton(onPressed: () => showCallOptionsSheet(context, onVoice: () => started = true),
+    await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: Builder(builder: (context) {
+      return TextButton(
+          onPressed: () =>
+              showCallOptionsSheet(context, onVoice: () => started = true),
           child: const Text('通话'));
     }))));
     await tester.tap(find.text('通话'));
@@ -141,11 +300,9 @@ void main() {
     });
   }
 
-  testWidgets('native call uses the registered recognizer',
-      (tester) async {
+  testWidgets('native call uses the registered recognizer', (tester) async {
     await openCall(tester);
-    expect(
-        channels.speechCalls, containsAllInOrder(['initialize', 'listen']));
+    expect(channels.speechCalls, containsAllInOrder(['initialize', 'listen']));
     expect(find.text('正在聆听…'), findsOneWidget);
     expect(find.text('返回文字聊天'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('call_hangup_button')));
@@ -163,7 +320,8 @@ void main() {
         [const SpeechRecognitionWords('请查看今日订单', null, 1.0)],
         ResultType.finalResult,
       );
-      Future<void> result() => channels.emit('textRecognition', jsonEncode(words.toJson()));
+      Future<void> result() =>
+          channels.emit('textRecognition', jsonEncode(words.toJson()));
       if (mode != 'late') await result();
       expect(sent, isEmpty);
       if (mode == 'cancel') {
@@ -179,7 +337,8 @@ void main() {
       await tester.pump();
       if (mode == 'late') await result();
       await tester.pumpAndSettle();
-      expect(sent, mode == 'cancel' || mode == 'interrupt' ? isEmpty : ['请查看今日订单']);
+      expect(sent,
+          mode == 'cancel' || mode == 'interrupt' ? isEmpty : ['请查看今日订单']);
       expect(find.text('按住说话'), findsOneWidget);
     });
   }

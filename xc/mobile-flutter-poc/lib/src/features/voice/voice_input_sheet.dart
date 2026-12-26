@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
+import '../../theme/app_theme.dart';
 import '../../platform/android_record_audio_permission.dart';
 import '../../platform/speech_recognition_support.dart';
 
@@ -12,12 +13,14 @@ class VoiceInputBar extends StatefulWidget {
       {super.key,
       this.speech,
       this.review = false,
+      this.onDraft,
       required this.onKeyboard,
       required this.onResult});
   final bool review;
   final SpeechToText? speech;
   final VoidCallback onKeyboard;
   final ValueChanged<String> onResult;
+  final ValueChanged<String>? onDraft;
 
   @override
   State<VoiceInputBar> createState() => _VoiceInputBarState();
@@ -29,7 +32,7 @@ class _VoiceInputBarState extends State<VoiceInputBar>
   late final speech = widget.speech ?? SpeechToText();
   Timer? _deadline;
   bool _cancel = false, _released = false, _ready = false;
-  String _words = '';
+  String _words = '', _preview = '';
 
   @override
   void initState() {
@@ -53,11 +56,12 @@ class _VoiceInputBarState extends State<VoiceInputBar>
     _deadline?.cancel();
     _session = null;
     if (_ready) {
+      speech.statusListener = null;
       speech.errorListener = null;
       unawaited(speech.cancel().catchError((_) {}));
     }
     _ready = _released = _cancel = false;
-    _words = '';
+    _words = _preview = '';
   }
 
   void _reset([String? message]) {
@@ -79,30 +83,55 @@ class _VoiceInputBarState extends State<VoiceInputBar>
           await const AndroidRecordAudioPermission().ensureGranted();
       if (_session != token) return;
       if (!granted) return _reset('请允许麦克风权限后再按住说话');
-      final available = await speech.initialize();
+      final available = await prepareSpeech(speech);
       if (_session != token) return;
       if (!available) return _reset(speechRecognitionUnavailableMessage);
-      speech.statusListener = null;
       speech.errorListener = (error) {
-        if (_session == token) {
-          _reset(error.errorMsg.contains('no_match')
-              ? '没听清，请再试一次'
-              : speechRecognitionUnavailableMessage);
+        if (_session == token && _words.isEmpty) {
+          _incomplete(speechFailure(error.errorMsg));
         }
       };
-      setState(() => _ready = true);
-      HapticFeedback.lightImpact();
-      await speech.listen(
-        listenOptions: SpeechListenOptions(listenMode: ListenMode.dictation),
-        onResult: (result) {
-          if (_session != token || !result.finalResult) return;
-          _words = result.recognizedWords.trim();
-          if (_released) _finish();
-        },
-      );
+      speech.statusListener = (status) {
+        if (_session == token &&
+            status == SpeechToText.doneStatus &&
+            _words.isEmpty) {
+          _incomplete('没听清，请再试一次');
+        }
+      };
+      _ready = true;
+      await speech
+          .listen(
+            listenOptions: mandarinDictation(),
+            onResult: (result) {
+              if (_session != token || _words.isNotEmpty) return;
+              final text = result.recognizedWords.trim();
+              if (text.isEmpty) return;
+              setState(() {
+                _preview = text;
+                if (result.finalResult) _words = text;
+              });
+              if (_released && result.finalResult) _finish();
+            },
+          )
+          .timeout(const Duration(seconds: 5));
+      if (_session == token && !_released) {
+        setState(() {});
+        HapticFeedback.lightImpact();
+      }
     } catch (_) {
-      if (_session == token) _reset(speechRecognitionUnavailableMessage);
+      if (_session == token) _incomplete(speechRecognitionUnavailableMessage);
     }
+  }
+
+  void _incomplete(String reason) {
+    final draft = _preview;
+    final keep = _released &&
+        !_cancel &&
+        draft.isNotEmpty &&
+        widget.onDraft != null &&
+        ModalRoute.isCurrentOf(context) == true;
+    _reset(keep ? '识别未完成，已保留草稿，请核对后发送' : reason);
+    if (keep) widget.onDraft!(draft);
   }
 
   void _finish() {
@@ -120,11 +149,12 @@ class _VoiceInputBarState extends State<VoiceInputBar>
     }
     setState(() => _released = true);
     if (_words.isNotEmpty) return _finish();
-    _deadline = Timer(const Duration(seconds: 4), () => _reset('没听清，请再试一次'));
+    _deadline =
+        Timer(const Duration(seconds: 4), () => _incomplete('没听清，请再试一次'));
     try {
       await speech.stop();
     } catch (_) {
-      if (_session == token) _reset(speechRecognitionUnavailableMessage);
+      if (_session == token) _incomplete(speechRecognitionUnavailableMessage);
     }
   }
 
@@ -149,51 +179,59 @@ class _VoiceInputBarState extends State<VoiceInputBar>
         top: false,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(6, 8, 16, 8),
-          child: Row(children: [
-            IconButton(
-                tooltip: '键盘输入',
-                onPressed: active ? null : widget.onKeyboard,
-                icon: const Icon(Icons.keyboard_outlined)),
-            Expanded(
-                child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onLongPressStart: (d) {
-                _origin = d.globalPosition.dy;
-                _start(d);
-              },
-              onLongPressMoveUpdate: (d) {
-                final cancel = d.offsetFromOrigin.dy < -60;
-                if (active && !_released && cancel != _cancel) {
-                  HapticFeedback.selectionClick();
-                  setState(() => _cancel = cancel);
-                }
-              },
-              onLongPressCancel: () {
-                if (_session != null && !_released) _reset();
-              },
-              onLongPressEnd: _end,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 120),
-                height: 48,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(24),
-                    color: _cancel
-                        ? colors.error
-                        : active
-                            ? colors.primary
-                            : colors.surfaceContainerHighest),
-                child: Text(label,
-                    style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: _cancel
-                            ? colors.onError
-                            : active
-                                ? colors.onPrimary
-                                : colors.onSurface)),
-              ),
-            )),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (active && !_cancel && _preview.isNotEmpty)
+              Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  child: Text(_preview,
+                      maxLines: 3, overflow: TextOverflow.ellipsis)),
+            Row(children: [
+              IconButton(
+                  tooltip: '键盘输入',
+                  onPressed: active ? null : widget.onKeyboard,
+                  icon: const Icon(Icons.keyboard_outlined)),
+              Expanded(
+                  child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onLongPressStart: (d) {
+                  _origin = d.globalPosition.dy;
+                  _start(d);
+                },
+                onLongPressMoveUpdate: (d) {
+                  final cancel = d.offsetFromOrigin.dy < -60;
+                  if (active && !_released && cancel != _cancel) {
+                    HapticFeedback.selectionClick();
+                    setState(() => _cancel = cancel);
+                  }
+                },
+                onLongPressCancel: () {
+                  if (_session != null && !_released) _reset();
+                },
+                onLongPressEnd: _end,
+                child: AnimatedContainer(
+                  duration: AppTheme.motionDuration(context),
+                  height: 48,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(24),
+                      color: _cancel
+                          ? colors.error
+                          : active
+                              ? colors.primary
+                              : colors.surfaceContainerHighest),
+                  child: Text(label,
+                      style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: _cancel
+                              ? colors.onError
+                              : active
+                                  ? colors.onPrimary
+                                  : colors.onSurface)),
+                ),
+              )),
+            ]),
           ]),
         ));
   }

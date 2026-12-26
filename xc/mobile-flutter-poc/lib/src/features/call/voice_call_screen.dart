@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
-import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../data/mobile_repository.dart';
@@ -54,8 +53,12 @@ Future<void> showCallOptionsSheet(
               Icons.videocam_off_outlined,
               color: colors.textTertiary.withValues(alpha: 0.6),
             ),
-            title: Text('视频通话', style: textTheme.bodyLarge?.copyWith(color: colors.textTertiary)),
-            trailing: Text('暂未接入', style: textTheme.labelSmall?.copyWith(color: colors.textTertiary)),
+            title: Text('视频通话',
+                style:
+                    textTheme.bodyLarge?.copyWith(color: colors.textTertiary)),
+            trailing: Text('暂未接入',
+                style:
+                    textTheme.labelSmall?.copyWith(color: colors.textTertiary)),
             onTap: null,
           ),
           const SizedBox(height: 8),
@@ -93,63 +96,68 @@ class VoiceCallScreen extends StatefulWidget {
   State<VoiceCallScreen> createState() => _VoiceCallScreenState();
 }
 
-class _VoiceCallScreenState extends State<VoiceCallScreen> {
-  late final SpeechToText _speech = widget.speech ?? SpeechToText();
-  final FlutterTts _tts = FlutterTts();
-  Timer? _ticker;
-
+class _VoiceCallScreenState extends State<VoiceCallScreen>
+    with WidgetsBindingObserver {
+  late final _speech = widget.speech ?? SpeechToText();
+  final _tts = FlutterTts();
+  late final _generation = widget.repository.client.authGeneration;
+  late final StreamSubscription<Object?> _account;
+  Timer? _ticker, _restart, _watchdog;
+  int _seconds = 0, _round = 0, _errors = 0;
+  bool _muted = false,
+      _speakerOn = true,
+      _ready = false,
+      _speakingReady = false;
   _CallStage _stage = _CallStage.connecting;
-  bool _speechReady = false;
-  bool _pluginsStarted = false;
-  bool _muted = false;
-  bool _speakerOn = true;
-  bool _handlingTurn = false;
-  int _seconds = 0;
-  String _heardText = '';
-  String _replyText = '';
-  String _errorText = '';
+  String _heardText = '', _replyText = '', _errorText = '', _progress = '';
+  Completer<void>? _interrupt;
+  Future<void> _stopping = Future.value();
+
+  bool get _active =>
+      mounted &&
+      _stage != _CallStage.ended &&
+      widget.repository.client.authGeneration == _generation;
+  bool _current(int round) => _active && !_muted && _round == round;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final generation = _generation;
+    _account = widget.repository.client.sessionChanges.listen((_) {
+      if (generation != widget.repository.client.authGeneration) {
+        _endWithError('账号已切换，通话已结束');
+      }
+    });
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted || _stage == _CallStage.ended) return;
-      setState(() => _seconds += 1);
+      if (_active) setState(() => _seconds++);
     });
     unawaited(_prepare());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_active || _muted || state == AppLifecycleState.resumed) return;
+    // A system permission dialog may temporarily take focus before initialization.
+    if (_ready || state != AppLifecycleState.inactive) _toggleMute();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _account.cancel();
     _ticker?.cancel();
-    unawaited(_stopAudio());
+    if (_stage != _CallStage.ended) _stopAudio();
     super.dispose();
   }
 
   Future<void> _prepare() async {
-    _pluginsStarted = true;
     try {
-      await _tts.setLanguage('zh-CN');
-      await _tts.setSpeechRate(0.95);
-      await _tts.setVolume(1.0);
-      await _tts.awaitSpeakCompletion(true);
-    } catch (_) {
-      // 系统缺少中文语音时仍保留文字字幕与对话能力。
-    }
-    if (!mounted || _stage == _CallStage.ended) return;
-    try {
-      final ready = await _speech.initialize(
-        onError: _onSpeechError,
-        onStatus: _onSpeechStatus,
-      );
-      if (!mounted || _stage == _CallStage.ended) return;
-      if (!ready) {
-        _endWithError(speechRecognitionUnavailableMessage);
-        return;
+      if (!await prepareSpeech(_speech)) {
+        return _endWithError(speechRecognitionUnavailableMessage);
       }
-      _speech.errorListener = _onSpeechError;
-      _speech.statusListener = _onSpeechStatus;
-      _speechReady = true;
+      if (!_active) return;
+      _ready = true;
       await _startListening();
     } catch (_) {
       _endWithError(speechRecognitionUnavailableMessage);
@@ -160,151 +168,206 @@ class _VoiceCallScreenState extends State<VoiceCallScreen> {
     if (!mounted || _stage == _CallStage.ended) return;
     _ticker?.cancel();
     setState(() {
-      _speechReady = false;
       _errorText = message;
+      _heardText = _replyText = '';
       _stage = _CallStage.ended;
     });
-    unawaited(_stopAudio());
+    _stopAudio();
   }
 
-  Future<void> _stopAudio() async {
-    if (!_pluginsStarted) return;
+  Future<void> _quiet(Future<dynamic> Function() stop) async {
     try {
-      await _speech.cancel();
+      await stop().timeout(const Duration(seconds: 2));
     } catch (_) {
-      // A missing or failed native service must not prevent leaving the call.
+      // Missing system services must not trap the user on the call screen.
     }
-    try {
-      await _tts.stop();
-    } catch (_) {
-      // Cleanup remains best effort after a native initialization failure.
-    }
+  }
+
+  void _stopAudio() {
+    _round++;
+    _watchdog?.cancel();
+    _restart?.cancel();
+    _interrupt?.complete();
+    _interrupt = null;
+    if (!_ready) return;
+    _speech.statusListener = null;
+    _speech.errorListener = null;
+    _stopping =
+        Future.wait([_quiet(_speech.cancel), _quiet(_tts.stop)]).then((_) {});
   }
 
   Future<void> _startListening() async {
-    if (!mounted ||
-        !_speechReady ||
-        _handlingTurn ||
-        _muted ||
-        _stage == _CallStage.ended) {
-      return;
+    if (!_active || _muted || !_ready) return;
+    final round = ++_round;
+    await _stopping;
+    if (!_current(round)) return;
+    _restart?.cancel();
+    _watchdog?.cancel();
+    setState(() => _stage = _CallStage.listening);
+    bool listening() => _current(round) && _stage == _CallStage.listening;
+    void retry([SpeechRecognitionError? error]) {
+      if (!listening()) return;
+      final code = error?.errorMsg ?? 'error_no_speech';
+      final silence = speechSilence.contains(code);
+      if (!silence) {
+        const transient = {
+          'error_busy',
+          'error_network',
+          'error_network_timeout',
+          'error_server_disconnected'
+        };
+        if ((!transient.contains(code) && error!.permanent) || ++_errors > 3) {
+          return _endWithError(speechFailure(code));
+        }
+        setState(() => _errorText = speechFailure(code));
+      }
+      _watchdog?.cancel();
+      _restart?.cancel();
+      _restart = Timer(Duration(milliseconds: silence ? 450 : 500 * _errors),
+          () async {
+        if (!listening()) return;
+        ++_round;
+        await _quiet(_speech.cancel);
+        if (_current(round + 1)) await _startListening();
+      });
     }
+
+    _speech.errorListener = retry;
+    _speech.statusListener = (status) {
+      if (status == SpeechToText.doneStatus && _restart?.isActive != true) {
+        retry();
+      }
+    };
+    try {
+      await _speech
+          .listen(
+            listenOptions: mandarinDictation(),
+            onResult: (result) {
+              if (!listening()) return;
+              final text = result.recognizedWords.trim();
+              if (text.isEmpty) return;
+              _errors = 0;
+              _restart?.cancel();
+              setState(() {
+                _heardText = text;
+                _replyText = _errorText = '';
+              });
+              if (result.finalResult) unawaited(_handleUtterance(text, round));
+            },
+          )
+          .timeout(const Duration(seconds: 5));
+      if (listening()) _watchdog = Timer(const Duration(seconds: 60), retry);
+    } catch (_) {
+      if (listening()) _endWithError(speechRecognitionUnavailableMessage);
+    }
+  }
+
+  Future<void> _handleUtterance(String text, int round) async {
+    _watchdog?.cancel();
     setState(() {
-      _stage = _CallStage.listening;
-      _errorText = '';
+      _stage = _CallStage.thinking;
+      _progress = '正在思考…';
     });
     try {
-      await _speech.listen(
-        onResult: _onSpeechResult,
-        listenOptions: SpeechListenOptions(
-          listenFor: const Duration(seconds: 30),
-          pauseFor: const Duration(seconds: 3),
-          localeId: 'zh_CN',
-          partialResults: true,
-          cancelOnError: true,
-        ),
+      await _speech.stop().timeout(const Duration(seconds: 3));
+      if (!_current(round)) return;
+      final reply = await widget.repository.streamMessage(
+        conversation: widget.conversation,
+        body: text,
+        isCancelled: () => !_current(round),
+        onProgress: (label) {
+          if (_current(round)) setState(() => _progress = label);
+        },
+        onToken: (token) {
+          if (_current(round)) setState(() => _replyText += token);
+        },
       );
+      if (!_current(round)) return;
+      setState(() => _replyText = reply.trim());
+      if (_replyText.isNotEmpty && _speakerOn) await _speak(_replyText, round);
+    } catch (error) {
+      if (_current(round)) {
+        setState(
+            () => _errorText = mobileErrorText(error, fallback: '通话暂时不可用'));
+      }
+    } finally {
+      if (_current(round)) await _startListening();
+    }
+  }
+
+  Future<void> _speak(String text, int round) async {
+    final interrupt = _interrupt = Completer<void>();
+    bool playing() => _current(round) && _speakerOn && !interrupt.isCompleted;
+    try {
+      if (!_speakingReady) {
+        final language =
+            await _tts.setLanguage('zh-CN').timeout(const Duration(seconds: 4));
+        if (language == 0 || language == false) {
+          throw StateError('zh-CN unavailable');
+        }
+        if (!playing()) return;
+        await _tts.setSpeechRate(0.5).timeout(const Duration(seconds: 3));
+        await _tts
+            .awaitSpeakCompletion(true)
+            .timeout(const Duration(seconds: 3));
+        _speakingReady = true;
+      }
+      if (!playing()) return;
+      setState(() => _stage = _CallStage.speaking);
+      // Keep each native utterance bounded and leave full Markdown in the captions.
+      final prose = text
+          .replaceAll(RegExp(r'```[\s\S]*?```'), '代码请查看字幕。')
+          .replaceAllMapped(RegExp(r'!?\[([^\]]+)\]\([^)]+\)'), (m) => m[1]!)
+          .replaceAll('**', '')
+          .trim();
+      var remaining = prose.characters;
+      while (playing() && remaining.isNotEmpty) {
+        var chunk = remaining.take(200).toString();
+        if (chunk.length < remaining.string.length) {
+          final end = chunk.lastIndexOf(RegExp(r'[。！？；\n]'));
+          if (end > 0) chunk = chunk.substring(0, end + 1);
+        }
+        remaining = remaining.skip(chunk.characters.length);
+        final result = await Future.any<dynamic>(
+                [_tts.speak(chunk, focus: true), interrupt.future])
+            .timeout(const Duration(seconds: 90));
+        if (result == 0 || result == false) throw StateError('speech failed');
+      }
     } catch (_) {
-      _endWithError(speechRecognitionUnavailableMessage);
+      if (playing()) {
+        _speakingReady = false;
+        setState(() => _errorText = '系统朗读不可用，请查看字幕并检查中文语音设置');
+        await _quiet(_tts.stop);
+      }
+    } finally {
+      if (identical(_interrupt, interrupt)) _interrupt = null;
     }
   }
 
-  void _onSpeechResult(SpeechRecognitionResult result) {
-    if (!mounted || _stage == _CallStage.ended) return;
-    final text = result.recognizedWords.trim();
-    if (text.isEmpty) return;
-    setState(() => _heardText = text);
-    if (result.finalResult && !_handlingTurn) {
-      unawaited(_handleUtterance(text));
-    }
-  }
-
-  void _onSpeechError(SpeechRecognitionError error) {
-    if (!mounted || _stage == _CallStage.ended) return;
-    if (error.permanent) {
-      _endWithError(speechRecognitionUnavailableMessage);
-      return;
-    }
-    // no-speech 属正常停顿，继续听即可。
-    if (error.errorMsg == 'error_no_speech' ||
-        error.errorMsg == 'error_speech_timeout') {
-      if (!_muted) unawaited(_startListening());
-      return;
-    }
-    setState(() => _errorText = '没有听清，请再说一遍');
-    if (!_muted) unawaited(_startListening());
-  }
-
-  void _onSpeechStatus(String status) {
-    if (!mounted) return;
-    if (status == 'done' && _stage == _CallStage.listening && !_muted) {
+  void _toggleMute() {
+    if (!_active) return;
+    setState(() {
+      _muted = !_muted;
+      _stage = _muted ? _CallStage.muted : _CallStage.connecting;
+    });
+    if (_muted) {
+      _stopAudio();
+    } else {
       unawaited(_startListening());
     }
   }
 
-  Future<void> _handleUtterance(String text) async {
-    _handlingTurn = true;
-    try {
-      await _speech.stop();
-      if (!mounted || _stage == _CallStage.ended) return;
-      setState(() => _stage = _CallStage.thinking);
-      final message = await widget.repository.sendMessage(
-        conversation: widget.conversation,
-        body: text,
-      );
-      final reply = message.body.trim();
-      _replyText = reply.isEmpty ? '我在。' : reply;
-      if (!mounted || _stage == _CallStage.ended) return;
-      setState(() {
-        _stage = _CallStage.speaking;
-        _errorText = '';
-      });
-      await _speak(_replyText);
-    } catch (error) {
-      if (!mounted) return;
-      setState(() => _errorText = mobileErrorText(error, fallback: '通话暂时不可用'));
-    } finally {
-      _handlingTurn = false;
-      if (mounted && _stage != _CallStage.ended && !_muted) {
-        await _startListening();
-      }
-    }
-  }
-
-  Future<void> _speak(String text) async {
-    if (text.isEmpty) return;
-    try {
-      await _tts.setVolume(_speakerOn ? 1.0 : 0.4);
-      await _tts.speak(text);
-    } catch (_) {
-      // 朗读失败不影响字幕与下一轮对话。
-    }
-  }
-
-  Future<void> _toggleMute() async {
-    if (_muted) {
-      setState(() => _muted = false);
-      await _startListening();
-      return;
-    }
-    setState(() {
-      _muted = true;
-      _stage = _CallStage.muted;
-    });
-    await _stopAudio();
-  }
-
-  Future<void> _toggleSpeaker() async {
+  void _toggleSpeaker() {
     setState(() => _speakerOn = !_speakerOn);
-    await _tts.setVolume(_speakerOn ? 1.0 : 0.4).catchError((_) {});
+    if (!_speakerOn && _interrupt != null) {
+      _stopping = _quiet(_tts.stop);
+      _interrupt!.complete();
+      _interrupt = null;
+    }
   }
 
-  Future<void> _hangUp() async {
-    _ticker?.cancel();
-    if (!mounted) return;
-    setState(() => _stage = _CallStage.ended);
-    await _stopAudio();
-    if (!mounted) return;
+  void _hangUp() {
+    _endWithError('');
     Navigator.of(context).maybePop();
   }
 
@@ -315,7 +378,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen> {
       case _CallStage.listening:
         return '正在聆听…';
       case _CallStage.thinking:
-        return '正在思考…';
+        return _progress;
       case _CallStage.speaking:
         return '正在说话…';
       case _CallStage.muted:
@@ -348,7 +411,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen> {
                     onPressed: _hangUp,
                     icon: const Icon(Icons.keyboard_arrow_down, size: 28),
                     color: Colors.white70,
-                    tooltip: '收起',
+                    tooltip: '结束通话',
                   ),
                   const Spacer(),
                   Text(
@@ -478,7 +541,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen> {
                           key: const ValueKey('call_speaker_button'),
                           icon:
                               _speakerOn ? Icons.volume_up : Icons.volume_down,
-                          label: '免提',
+                          label: _speakerOn ? '关闭朗读' : '开启朗读',
                           active: _speakerOn,
                           onTap: _toggleSpeaker,
                         ),
@@ -550,30 +613,21 @@ class _CallControl extends StatelessWidget {
         : active
             ? Colors.white.withValues(alpha: 0.22)
             : Colors.white.withValues(alpha: 0.10);
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Material(
-          color: background,
-          shape: const CircleBorder(),
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: onTap,
-            child: SizedBox.square(
-              dimension: 62,
-              child: Icon(icon, color: Colors.white, size: 26),
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          label,
-          style: Theme.of(context)
-              .textTheme
-              .labelSmall
-              ?.copyWith(color: Colors.white60),
-        ),
-      ],
+    return InkWell(
+      borderRadius: BorderRadius.circular(24),
+      onTap: onTap,
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        CircleAvatar(
+            backgroundColor: background,
+            radius: 31,
+            child: Icon(icon, color: Colors.white, size: 26)),
+        const SizedBox(height: XcagiSpacing.sm),
+        Text(label,
+            style: Theme.of(context)
+                .textTheme
+                .labelSmall
+                ?.copyWith(color: Colors.white70)),
+      ]),
     );
   }
 }

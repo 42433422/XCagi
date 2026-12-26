@@ -616,7 +616,13 @@ class _ChatScreenState extends _ChatStateActions
                 VoiceInputBar(
                   review: _reviewVoice,
                   onKeyboard: () => setState(() => _voiceMode = false),
+                  onDraft: (text) {
+                    if (!_chatScopeCurrent || !_chatForeground) return;
+                    _insertVoiceText(text);
+                    setState(() => _voiceMode = false);
+                  },
                   onResult: (text) {
+                    if (!_chatScopeCurrent || !_chatForeground) return;
                     final review = _reviewVoice;
                     _insertVoiceText(text);
                     if (review) {
