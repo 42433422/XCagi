@@ -28,8 +28,8 @@ def _mobile_item(row: dict[str, Any]) -> dict[str, Any]:
 
 _CORE_NAV_ITEMS = [_mobile_item(row) for row in [*_CATALOG["core"], _CATALOG["settings"]]]
 _ADMIN_NAV_ITEM = _mobile_item(_CATALOG["admin"])
+
 _ROLE_VISIBLE_KEYS = {
-    "admin": {"chat", "im", "ai-ecosystem", "employee-workflow", "settings"},
     "enterprise": {r["key"] for r in _CORE_NAV_ITEMS},
     "personal": set(_CATALOG["personal_core_keys"]),
 }
@@ -75,12 +75,7 @@ def resolve_mobile_navigation(
         if allowed is None or row["key"] in allowed
     }
     if account_kind == "admin" and not tenant_member:
-        items[_ADMIN_NAV_ITEM["key"]] = {
-            **_ADMIN_NAV_ITEM,
-            "source": "core",
-            "path": "/admin/entitlements",
-        }
-        return list(items.values())
+        return [{**_mobile_item(row), "source": "core"} for row in _CATALOG["admin_pages"]]
     mods = _rows(mods)
     installed = {str(mod.get("id") or "").strip() for mod in mods}
     for mod in mods:

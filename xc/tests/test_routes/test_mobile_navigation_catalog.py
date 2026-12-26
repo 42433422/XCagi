@@ -281,14 +281,10 @@ def test_platform_workbench_does_not_inherit_business_menus():
         [_installed("industry/accounting-tax-services-industry"), _installed("system/xcagi-qms")],
         account_kind="admin",
     )
-    assert set(menu) == {
-        "chat",
-        "im",
-        "ai-ecosystem",
-        "employee-workflow",
-        "settings",
-        "admin-entitlements",
-    }
+    catalog = json.loads((ROOT / "config/core_navigation.json").read_text())
+    assert list(menu) == [k for section in catalog["admin_sections"] for k in section["keys"]]
+    assert menu["approval-hub"]["path"] == "/admin/autonomy-approval-hub"
+    assert not {"business-docking", "inventory", "xcagi-qms"} & menu.keys()
     assert all(row["source"] == "core" for row in menu.values())
 
 

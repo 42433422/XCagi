@@ -123,6 +123,48 @@ abstract class _ApiWorkBase extends _ApiPairingBase {
     expectedAuthGeneration: generation, expectedConnectionBase: base,
   );
 
+  Future<Map<String, Object?>> adminWorkspaceRead(
+    String path, {
+    required int expectedGeneration,
+    required String expectedBase,
+    Map<String, String> query = const {},
+  }) async {
+    final session = await loadSession();
+    if (authGeneration != expectedGeneration ||
+        !MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind) ||
+        !RegExp(r'^api/[a-z0-9_-]+(/[a-z0-9_-]+)*$').hasMatch(path)) {
+      throw StateError('需要当前平台管理员会话');
+    }
+    // The public admin console serves /api directly. Never redirect LAN or custom servers.
+    final cloud = expectedBase.replaceFirst(RegExp(r'/$'), '') == XcagiMobileTopology.fhdApiBaseUrl;
+    return _sendJsonRequest(method: 'GET', path: path, query: query,
+        baseUrl: cloud && !path.startsWith('api/mobile/')
+            ? 'https://www.${XcagiMobileTopology.productionHost}' : expectedBase,
+        expectedConnectionBase: expectedBase, expectedAuthGeneration: expectedGeneration);
+  }
+
+  Future<void> decidePlatformOrder(String id, String decision, String note, {
+    required int expectedGeneration, required String expectedBase,
+  }) async {
+    final session = await loadSession();
+    if (authGeneration != expectedGeneration ||
+        !MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind) ||
+        !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id) ||
+        !const {'approved','held','rejected'}.contains(decision)) {
+      throw StateError('当前账号不可操作此工单');
+    }
+    final response = await _sendJsonRequest(method: 'POST',
+      path: 'api/ops/autonomy/work-orders/$id/owner-decision',
+      body: {'decision': decision, 'note': note},
+      baseUrl: expectedBase.replaceFirst(RegExp(r'/$'), '') == XcagiMobileTopology.fhdApiBaseUrl
+          ? 'https://www.${XcagiMobileTopology.productionHost}' : expectedBase,
+      expectedConnectionBase: expectedBase, expectedAuthGeneration: expectedGeneration,
+      allowAuthRefresh: false);
+    if (response['ok'] != true || response['wo_id'] != id || response['decision'] != decision) {
+      throw StateError('未确认审批结果，请刷新工单');
+    }
+  }
+
   Future<Map<String, Object?>> workspaceRequest(
     String path, {
     String method = 'GET',

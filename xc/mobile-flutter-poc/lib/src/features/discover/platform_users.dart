@@ -47,7 +47,7 @@ class _PlatformUsersState extends State<PlatformUsers> {
   @override
   Widget build(BuildContext context) => Scaffold(
       appBar: AppBar(
-          title: const Text('用户目录'),
+          title: const Text('用户管理'),
           actions: [IconButton(onPressed: () => _page(0), icon: const Icon(Icons.refresh), tooltip: '刷新')]),
       body: SafeArea(
           child: FutureBuilder<List>(

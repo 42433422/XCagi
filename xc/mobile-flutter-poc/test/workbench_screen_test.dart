@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +13,7 @@ import 'package:xcagi_flutter_poc/src/data/ai_employee_profile.dart';
 import 'package:xcagi_flutter_poc/src/features/chat/chat_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/circle/ai_circle_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/discover/discover_screen.dart';
+import 'package:xcagi_flutter_poc/src/features/discover/platform_panel.dart';
 import 'package:xcagi_flutter_poc/src/features/market/module_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/approval/native_approval_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/tasks/task_list_screen.dart';
@@ -83,23 +86,90 @@ void main() {
     expect(api.catalogCalls, 0);
   });
 
+  test('admin pages match the desktop navigation catalog in order', () {
+    final catalog = jsonDecode(File('../config/core_navigation.json').readAsStringSync());
+    expect([for (final p in platformPages) [p.key, p.title, p.group, p.path]],
+        [for (final p in catalog['admin_pages']) [p['key'], p['name'], p['mobile_group'], p['path']]]);
+  });
+
   testWidgets('admin workbench and search never list business or industry apps', (tester) async {
     final repo = _Repository()..kind = 'admin'
       ..menu = [_nav('admin-entitlements','用户管理','business'), _nav('industry','行业工作区','business')]
       ..modules = [const MarketCapability(id:'xcagi-qms',title:'质量管理',subtitle:'',payload:{'is_installed':true})];
     await _show(tester, repo);
     await tester.pumpAndSettle();
-    expect(find.text('平台管理'), findsOneWidget);
-    expect(find.text('用户目录'), findsOneWidget);
-    expect(find.text('AI 市场'), findsOneWidget);
+    expect(find.text('经营'), findsOneWidget);
+    expect(find.text('市场总览'), findsOneWidget);
     for (final label in ['已安装模块','行业工作区','质量管理','我的电脑','业务应用']) {
       expect(find.text(label), findsNothing);
     }
     await tester.tap(find.byTooltip('搜索工作台'));
     await tester.pumpAndSettle();
+    for (final label in ['用户管理', 'AI 市场', '专属客服', '自治审批中心', '客户交付中心', '知识库', '服务器后台总览']) {
+      await tester.enterText(find.byType(TextField), label);
+      await tester.pumpAndSettle();
+      expect(find.text(label), findsNWidgets(2));
+    }
     await tester.enterText(find.byType(TextField), '质量');
     await tester.pumpAndSettle();
     expect(find.text('质量管理'), findsNothing);
+  });
+
+  testWidgets('platform management opens native Flutter panels only', (tester) async {
+    final repo = _Repository(api: _NavApi('admin'))..kind = 'admin'
+      ..menu = [_nav('admin-entitlements', '用户管理', 'business')];
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    for (final page in platformPages.where((p) => platformReads.containsKey(p.key))) {
+      final entry = find.byKey(ValueKey('workbench-${page.key}'));
+      await tester.scrollUntilVisible(entry, 310, scrollable: find.byType(Scrollable).first);
+      await tester.ensureVisible(entry);
+      await tester.pumpAndSettle();
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(find.byType(DesktopToolWebViewScreen), findsNothing);
+      expect(tester.widget<PlatformPanel>(find.byType(PlatformPanel)).page, page.key);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('owner decisions require permission and explicit confirmation', (tester) async {
+    final api = _NavApi('admin');
+    final repo = _Repository(api: api)..kind = 'admin'
+      ..menu = [_nav('admin-entitlements', '用户管理', 'business')];
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    final entry = find.byKey(const ValueKey('workbench-approval-hub'));
+    await tester.ensureVisible(entry);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('WO-1'));
+    await tester.pumpAndSettle();
+    expect(find.text('通过'), findsNothing);
+    await tester.tap(find.text('WO-2'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('通过'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(api.decisions, isEmpty);
+    await tester.tap(find.text('通过'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '通过'));
+    await tester.pumpAndSettle();
+    expect(api.decisions, ['WO-2:approved']);
+  });
+
+  test('admin read fails closed on enterprise sessions and invalid payloads', () async {
+    final api = _NavApi('enterprise');
+    addTearDown(api.dispose);
+    await expectLater(api.adminWorkspaceRead('api/xcmax/ops/founder-autonomy',
+        expectedGeneration: api.authGeneration, expectedBase: await api.resolveSessionBaseUrl()),
+        throwsStateError);
+    expect(() => platformRows('market-overview', {'success': false, 'items': []}), throwsStateError);
+    expect(() => platformRows('market-overview', {'data': {}}), throwsStateError);
+    expect(platformRows('market-overview', {'data': {'items': [{'title': '测试'}]}}).single['title'], '测试');
   });
 
   test('business permissions restrict purchase selectors and BI drilldown', () {
@@ -564,6 +634,26 @@ class _Repository extends MobileRepository {
 class _NavApi extends MobileApiClient {
   _NavApi(this.kind, {this.verified = false}) : super(sessionStore: MemoryMobileSessionStore(
       MobileSessionData.empty.copyWith(accountKind: kind, accessToken: 'test')));
+  @override
+  Future<Map<String, Object?>> adminWorkspaceRead(String path, {
+    required int expectedGeneration, required String expectedBase, Map<String, String> query = const {},
+  }) async {
+    if (kind != 'admin') { return super.adminWorkspaceRead(path,
+        expectedGeneration: expectedGeneration, expectedBase: expectedBase); }
+    if (path == 'api/ops/autonomy/work-orders') {
+      return {'items': [{'wo_id':'WO-1','can_decide':false}, {'wo_id':'WO-2','can_decide':true}]};
+    }
+    final spec = platformReads.values.firstWhere((spec) => 'api/${spec.$1}' == path);
+    return {spec.$2: []};
+  }
+  final decisions = <String>[];
+  @override
+  Future<void> decidePlatformOrder(String id, String decision, String note, {
+    required int expectedGeneration, required String expectedBase,
+  }) async {
+    decisions.add('$id:$decision');
+  }
+
   final String kind;
   final bool verified;
   int catalogCalls = 0;

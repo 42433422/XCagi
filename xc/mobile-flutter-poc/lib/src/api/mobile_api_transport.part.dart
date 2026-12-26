@@ -439,6 +439,10 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     request.headers.set('X-XCAGI-SKU', MobileBuildConfig.productSku);
 
     final session = requestSession ?? await loadSession();
+    final adminShell = uri.origin == 'https://www.${XcagiMobileTopology.productionHost}' &&
+        MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind) &&
+        uri.path.startsWith('/api/');
+    if (adminShell) request.headers.set('X-XCMAX-Client-Shell', 'admin');
     final explicitAuthorization = authToken?.trim() ?? '';
     if (explicitAuthorization.isNotEmpty) {
       request.headers.set(
@@ -463,7 +467,7 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     final sessionId = session.sessionId.trim();
     if (sessionId.isNotEmpty) {
       request.headers.set('X-Session-ID', sessionId);
-      request.headers.set(HttpHeaders.cookieHeader, 'session_id=$sessionId');
+      request.headers.set(HttpHeaders.cookieHeader, adminShell ? 'admin_session_id=$sessionId' : 'session_id=$sessionId');
     }
     return request;
   }
@@ -516,7 +520,11 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     int? expectedStatus,
     bool waitForSync = false,
   }) async {
-    final response = await request.close().timeout(waitForSync ? _config.timeout * 2 : _config.timeout);
+    final adminReport = request.method == 'GET' && const {
+      '/api/xcmax/admin/customer-service/tickets', '/api/ops/autonomy/work-orders',
+    }.contains(request.uri.path);
+    final response = await request.close().timeout(
+        adminReport ? const Duration(seconds: 30) : waitForSync ? _config.timeout * 2 : _config.timeout);
     final text = await utf8.decodeStream(response).timeout(_config.timeout);
     final status = response.statusCode;
     Object? decoded;

@@ -25,6 +25,8 @@ import '../circle/ai_circle_screen.dart';
 import '../cs/admin_cs_console_screen.dart';
 import '../settings/settings_screen.dart';
 import 'platform_users.dart';
+import 'platform_panel.dart';
+import '../im/im_messenger_screen.dart';
 import '../../policy/mobile_runtime_policy.dart';
 import '../scan/scan_qr_screen.dart';
 import '../market/market_list_screen.dart';
@@ -340,25 +342,35 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   Widget _platform(MobileNavMenuData? data, bool failed, AsyncSnapshot<List<MobileDesktopDevice>> devices) {
-    final core = {for (final row in data?.items ?? const <MobileNavMenuItem>[])
-      if (row.source == 'core') row.key: row};
-    final entries = [
-      if (core.containsKey('admin-entitlements'))
-        const _WorkbenchItem('admin-users', '用户目录', 'platform', Icons.manage_accounts_outlined),
-      const _WorkbenchItem('admin-cs', '专属客服', 'platform', Icons.support_agent),
-      const _WorkbenchItem('mod-store', 'AI 市场', 'platform', Icons.storefront_outlined, path: '/mod-store'),
-      const _WorkbenchItem('employee-workflow', '员工工作流', 'platform', Icons.account_tree_outlined),
-      const _WorkbenchItem('platform-settings', '系统设置', 'platform', Icons.settings_outlined),
-    ].where((item) => item.title.toLowerCase().contains(_search ?? '')).toList();
+    final groups = <String, List<_WorkbenchItem>>{};
+    void add(_WorkbenchItem item) {
+      if (item.title.toLowerCase().contains(_search ?? '')) {
+        groups.putIfAbsent(item.group, () => []).add(item);
+      }
+    }
+    if (data != null && data.items.any((item) => item.source == 'core' && item.key == 'admin-entitlements')) {
+      for (final item in platformPages) {
+        if (item.key == 'chat') continue;
+        add(item.key == 'ai-ecosystem'
+            ? const _WorkbenchItem('mod-store', 'AI 市场', '工程', Icons.storefront_outlined, path: '/mod-store')
+            : item);
+        if (item.key == 'im') {
+          add(const _WorkbenchItem('admin-cs', '专属客服', '工单', Icons.support_agent));
+        }
+
+      }
+    }
     return RefreshIndicator(onRefresh: _refresh, child: ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       children: [
         if (_search == null) _assistantCard(),
-        _heading(_search == null ? '平台管理' : '搜索结果'),
-        if (failed) _status('管理菜单加载失败', '', _refresh),
-        if (data == null && !failed) const LinearProgressIndicator(),
-        if (entries.isEmpty) _status('没有找到匹配的入口', '', null)
-        else _groupPanel(entries, devices),
+        if (failed) _status('管理菜单加载失败', '', _refresh)
+        else if (data == null) const LinearProgressIndicator()
+        else if (groups.isEmpty) _status(_search == null ? '暂无管理权限' : '没有找到匹配的入口', '', null)
+        else for (final group in groups.entries) ...[
+          _heading(group.key),
+          _groupPanel(group.value, devices),
+        ],
       ],
     ));
   }
@@ -606,6 +618,17 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   );
 
   void _open(_WorkbenchItem item) {
+    if (platformPages.contains(item)) {
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => switch (item.key) {
+        'im' => ImMessengerScreen(repository: _repository),
+        'settings' => SettingsScreen(api: _repository.client),
+        'employee-workflow' => EmployeeWorkspaceScreen(repository: _repository),
+        'ai-ecosystem' => MarketListScreen(repository: _repository),
+        'admin-entitlements' => PlatformUsers(_repository),
+        _ => PlatformPanel(_repository, item.key, item.title, item.icon),
+      }));
+      return;
+    }
     if (item.module != null) {
       openModule(context, _repository, item.module!);
       return;
@@ -674,10 +697,6 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
     final Widget screen;
     switch (item.key) {
-      case 'admin-users':
-        screen = PlatformUsers(_repository);
-      case 'platform-settings':
-        screen = SettingsScreen(api: _repository.client);
       case 'admin-cs':
         screen = AdminCsConsoleScreen(repository: _repository);
       case 'employee-workflow':
@@ -758,3 +777,29 @@ String _lastSeen(String raw) {
   String two(int value) => value.toString().padLeft(2, '0');
   return '${parsed.year}-${two(parsed.month)}-${two(parsed.day)} ${two(parsed.hour)}:${two(parsed.minute)}';
 }
+
+// Offline projection of config/core_navigation.json, checked by workbench_screen_test.
+const platformPages = [
+  _WorkbenchItem('chat', '智能对话', '小X对话', Icons.chat_outlined, path: '/admin/chat'),
+  _WorkbenchItem('market-overview', '市场总览', '经营', Icons.insights_outlined, path: '/admin/market-overview'),
+  _WorkbenchItem('founder-autonomy', '创始人状态', '经营', Icons.explore_outlined, path: '/admin/founder-autonomy'),
+  _WorkbenchItem('server-functions', '每日摘要', '经营', Icons.article_outlined, path: '/admin/server-functions'),
+  _WorkbenchItem('data-sources', '客来来', '经营', Icons.contact_page_outlined, path: '/admin/data-sources'),
+  _WorkbenchItem('live-studio', '小X直播', '经营', Icons.live_tv_outlined, path: '/admin/live-studio'),
+  _WorkbenchItem('customer-service-tickets', '客服工单 · 客户反馈', '工单', Icons.confirmation_number_outlined, path: '/admin/customer-service-tickets'),
+  _WorkbenchItem('im', '信息', '工单', Icons.mail_outline, path: '/admin/im'),
+  _WorkbenchItem('approval-hub', '自治审批中心', '工单', Icons.fact_check_outlined, path: '/admin/autonomy-approval-hub'),
+  _WorkbenchItem('employee-workflow', '编制工作台', '工程', Icons.account_tree_outlined, path: '/admin/employee-workbench'),
+  _WorkbenchItem('employee-autonomy', '员工自治', '工程', Icons.groups_outlined, path: '/admin/employee-autonomy'),
+  _WorkbenchItem('duty-roster-graph', '员工可视化', '工程', Icons.hub_outlined, path: '/admin/duty-roster-graph'),
+  _WorkbenchItem('workflow-visualization', '流程可视化', '工程', Icons.schema_outlined, path: '/admin/workflow-visualization'),
+  _WorkbenchItem('tools', '工具表', '工程', Icons.build_outlined, path: '/admin/tools'),
+  _WorkbenchItem('ai-ecosystem', '智能生态', '工程', Icons.auto_awesome_outlined, path: '/admin/ai-ecosystem'),
+  _WorkbenchItem('persy-knowledge', '知识库', '工程', Icons.menu_book_outlined, path: '/admin/persy/knowledge'),
+  _WorkbenchItem('chat-debug', '对话调试', '工程', Icons.bug_report_outlined, path: '/admin/chat-debug'),
+  _WorkbenchItem('delivery-center', '客户交付中心', '交付', Icons.local_shipping_outlined, path: '/admin/delivery-center'),
+  _WorkbenchItem('xcmax-admin', '服务器后台总览', '系统', Icons.dns_outlined, path: '/admin/xcmax-admin'),
+  _WorkbenchItem('admin-entitlements', '用户管理', '系统', Icons.manage_accounts_outlined, path: '/admin/entitlements'),
+  _WorkbenchItem('desktop-runtime', '桌面运行时', '系统', Icons.desktop_windows_outlined, path: '/admin/desktop-runtime'),
+  _WorkbenchItem('settings', '系统设置', '系统', Icons.settings_outlined, path: '/admin/settings'),
+];
