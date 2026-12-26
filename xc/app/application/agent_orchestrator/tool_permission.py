@@ -351,6 +351,11 @@ def actor_tool_denial(
         str(action),
     ):
         spec = None
+    if tool_id == "internet_search" and not isinstance(ctx.get("_actor_authorization"), dict):
+        return _denial(
+            "tool_identity_required", "联网检索需要当前登录身份", context=ctx,
+            tool_id=tool_id, action=action, reason="search_identity_required",
+        )
     if tool_id in {"market", "delivery"}:
         from app.application.tools.platform_read import platform_read_allowed
 

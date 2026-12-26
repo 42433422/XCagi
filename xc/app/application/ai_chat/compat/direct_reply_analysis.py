@@ -78,6 +78,7 @@ def _capability_summary(context: Context) -> str:
         if desc:
             entry += f":{desc[:24]}"
         items.append(entry)
+    items.sort(key=lambda item: not item.startswith("internet_search("))
     summary = "；".join(items)[:1800]
     return _Inventory(summary, modules)
 

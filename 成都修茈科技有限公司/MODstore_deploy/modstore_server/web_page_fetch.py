@@ -6,7 +6,6 @@ import asyncio
 import ipaddress
 import os
 import re
-from html import unescape
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
@@ -93,13 +92,51 @@ def is_fetchable_http_url(url: str) -> bool:
         return False
 
 
-def html_to_plain_text(html: str, *, max_chars: int) -> str:
-    blob = html or ""
-    blob = re.sub(r"(?is)<(script|style|noscript|iframe)[^>]*>.*?</\1>", " ", blob)
-    blob = re.sub(r"(?is)<!--.*?-->", " ", blob)
-    text = re.sub(r"<[^>]+>", " ", blob)
-    text = unescape(text)
+def html_to_plain_text(
+    html: str,
+    *,
+    max_chars: int,
+    query: str = "",
+    local_links: Optional[List[Dict[str, str]]] = None,
+) -> str:
+    from lxml import etree
+    from lxml.html import HTMLParser, fromstring
+    from trafilatura import extract
+
+    try:
+        root = fromstring(html, parser=HTMLParser(no_network=True))
+    except (ValueError, etree.ParserError):
+        return ""
+    if local_links is not None:
+        for a in root.xpath("//a[@href]")[:400]:
+            href = a.get("href", "")
+            if href.startswith("/") and not href.startswith("//") and "?" not in href:
+                local_links.append({"path": href, "title": a.text_content().strip()[:160]})
+    for noise in root.xpath(
+        "//script|//style|//noscript|//iframe|//nav|//footer|//form|//aside|//svg"
+    ):
+        noise.drop_tree()
+    nodes = root.xpath("//main|//article|//*[@role='main']") or [root]
+    main = nodes[0] if len(nodes) == 1 else root
+    plain = " ".join(main.itertext())
+    text = extract(main, fast=True, include_comments=False, include_tables=True) or plain
     text = re.sub(r"\s+", " ", text).strip()
+    if query and len(text) > min(900, max_chars):
+        from .web_retrieval import terms
+
+        wanted = set(terms(query))
+        # Use overlapping windows so a hit well below the fold survives truncation.
+        width = min(900, max_chars)
+        identifiers = {
+            term.split(".")[-1] for term in re.findall(r"\b\w+(?:\.\w+)+", query.casefold())
+        }
+
+        def score(i: int) -> tuple[int, int]:
+            window = set(terms(text[i : i + width]))
+            return len(identifiers & window), len(wanted & window)
+
+        start = max(range(0, len(text), max(1, width // 2)), key=score)
+        text = text[start:]
     return _truncate(text, max_chars)
 
 
@@ -108,6 +145,8 @@ async def fetch_page_text(
     *,
     max_chars: Optional[int] = None,
     timeout: Optional[float] = None,
+    query: str = "",
+    local_links: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[str, Optional[str]]:
     """只抓取公网网页：逐跳校验并固定 DNS，流式限制响应体。"""
     u = (url or "").strip()
@@ -159,7 +198,9 @@ async def fetch_page_text(
                         if not location:
                             return "", "无效重定向"
                         next_url = urljoin(u, location)
-                        if not is_fetchable_http_url(next_url):
+                        if not is_fetchable_http_url(next_url) or (
+                            query and urlparse(next_url).hostname != urlparse(url).hostname
+                        ):
                             return "", "重定向目标不可抓取"
                         u = next_url
                         continue
@@ -183,9 +224,20 @@ async def fetch_page_text(
                         return "", "空响应"
                     ctype = (response.headers.get("content-type") or "").lower()
                     if "html" in ctype or "<html" in body[:800].lower():
-                        return html_to_plain_text(body, max_chars=cap), None
+                        return (
+                            await asyncio.to_thread(
+                                html_to_plain_text,
+                                body,
+                                max_chars=cap,
+                                query=query,
+                                local_links=local_links,
+                            ),
+                            None,
+                        )
                     if "json" in ctype:
                         return _truncate(body.replace("\n", " "), cap), None
+                    if (ctype and not ctype.startswith("text/")) or "\x00" in body:
+                        return "", "非文本响应"
                     return _truncate(body, cap), None
         return "", "跳转次数过多"
     except RECOVERABLE_ERRORS:
@@ -196,6 +248,7 @@ async def enrich_web_results_with_pages(
     results: List[Dict[str, Any]],
     *,
     max_pages: Optional[int] = None,
+    query: str = "",
     max_chars_per_page: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """对前 N 条带 URL 的结果抓取正文，写入 page_content。"""
@@ -211,7 +264,12 @@ async def enrich_web_results_with_pages(
         if not url or not is_fetchable_http_url(url):
             return row
         async with sem:
-            text, err = await fetch_page_text(url, max_chars=cap)
+            if query:
+                text, err = await fetch_page_text(
+                    url, max_chars=cap, query=query, timeout=min(3.5, web_fetch_timeout_sec())
+                )
+            else:
+                text, err = await fetch_page_text(url, max_chars=cap)
         if text:
             row["page_content"] = text
             row["page_fetched"] = True

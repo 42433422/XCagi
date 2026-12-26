@@ -321,6 +321,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
             case 'tool_call':
               final phase = eventType == 'tool_progress' ? json['phase'] : eventType;
               final label = switch (phase) {
+                'running' when json['label'] == '正在联网搜索' => '正在联网搜索',
                 'running' when json['label'] == '正在读取附件画面' => '正在读取附件画面',
                 'running' when json['label'] == '正在分析画面' => '正在分析画面',
                 'accepted' || 'queued' || 'started' || 'running' => '正在处理',

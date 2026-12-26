@@ -264,6 +264,10 @@ def valid_observation(tool: str, action: str, params: dict, output: dict) -> boo
         )
     if not isinstance(data, dict):
         return False
+    if (tool, action) == ("internet_search", "query"):
+        from app.application.tools.internet_search import valid_search
+
+        return valid_search(params, data)
     try:
         if (tool, action) == ("market", "overview"):
             _counts(data.get("counts"), _MARKET_KEYS)
