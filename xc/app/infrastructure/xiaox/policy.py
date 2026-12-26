@@ -764,6 +764,7 @@ def resume_ready_xiaox_runs(
     stopped: Any = lambda: False,
     limit: int = 50,
     cursor: dict[str, str] | None = None,
+    settled_child: Any = None,
 ) -> int:
     """Queue original threads after approval/readback, independently of HTTP GETs."""
     import copy
@@ -794,6 +795,11 @@ def resume_ready_xiaox_runs(
             AgentRunRecord.intent == "xiaox.runtime",
             AgentRunRecord.status.in_(("waiting_user", "running", "unknown", "blocked")),
         )
+        if settled_child is not None:
+            context = settled_child.metadata.get("runtime_context") or {}
+            if not context.get("parent_run_id"):
+                return 0
+            query = query.filter(AgentRunRecord.run_id == context["parent_run_id"])
         if cursor:
             query = query.filter(
                 or_(
@@ -826,6 +832,19 @@ def resume_ready_xiaox_runs(
         if candidate is None:
             continue
         try:
+            if settled_child is not None:
+                from app.application.agent_orchestrator.task_models import (
+                    mod_id_of_run,
+                    tenant_id_of_run,
+                )
+
+                if (candidate.user_id != settled_child.user_id
+                    or tenant_id_of_run(candidate) != tenant_id_of_run(settled_child)
+                    or mod_id_of_run(candidate) != mod_id_of_run(settled_child)):
+                    continue
+                calls = (candidate.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+                if not any(row.get("child_run_id") == settled_child.run_id for row in calls.values()):
+                    continue
             current = refresh_xiaox_receipts(candidate, repository=repository)
             binding = store.get(current.run_id)
             metadata = binding.metadata

@@ -48,7 +48,7 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
     """Display child receipts while retaining their original verification owner."""
-    known = {call.call_id for call in run.tool_calls}
+    known = {call.call_id: i for i, call in enumerate(run.tool_calls)}
     # Historical display records stay immutable; only exact child provenance maps a rename.
     legacy = {
         (call.call_id, call.metadata.get("child_run_id"), call.metadata.get("child_call_id"))
@@ -65,8 +65,20 @@ def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
                 continue
             suffix = hashlib.sha256(f"{child_id}:{raw['call_id']}".encode()).hexdigest()[:40]
             projection_id = "xiaox_" + suffix
-            if projection_id in known or ("codex_" + suffix, child_id, raw["call_id"]) in legacy:
+            if ("codex_" + suffix, child_id, raw["call_id"]) in legacy:
                 continue
+            index = known.get(projection_id)
+            if index is not None:
+                prior = run.tool_calls[index]
+                if (
+                    prior.status not in {"pending", "running", "waiting_user"}
+                    or raw.get("status") not in {"completed", "failed", "cancelled", "blocked", "unknown"}
+                    or prior.metadata.get("source") != "xiaox_child_receipt"
+                    or prior.metadata.get("child_run_id") != child_id
+                    or prior.metadata.get("child_call_id") != raw["call_id"]
+                    or any(getattr(prior, key) != raw.get(key) for key in ("tool_id", "action", "step_id", "node_id"))
+                ):
+                    continue
             payload = copy.deepcopy(raw)
             payload["call_id"] = projection_id
             child_metadata = payload.get("metadata") or {}
@@ -90,8 +102,11 @@ def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
                     ),
                 },
             }
-            run.tool_calls.append(tool_call_from_dict(payload))
-            known.add(projection_id)
+            if index is None:
+                known[projection_id] = len(run.tool_calls)
+                run.tool_calls.append(tool_call_from_dict(payload))
+            else:
+                run.tool_calls[index] = tool_call_from_dict(payload)
 
 
 def resume_error(

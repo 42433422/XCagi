@@ -646,39 +646,22 @@ def test_running_child_display_projection_persists_completed_via_cas(tmp_path):
             status="running",
             metadata={"runtime_type": "xiaox", "runtime_context": {"tenant_id": "7"}},
         )
-        previous = repo.save(run)
-        running_rows = [
-            {
-                "child_run_id": "child-run-1",
-                "receipt": {
-                    "tool_calls": [
-                        {
-                            "call_id": "call-child-1",
-                            "step_id": "s",
-                            "node_id": "n",
-                            "tool_id": "employee",
-                            "action": "execute",
-                            "params": {},
-                            "status": "running",
-                            "output": {},
-                            "error": "",
-                            "metadata": {},
-                        }
-                    ]
-                },
-            }
-        ]
+        raw = ToolCall("s", "n", "employee", "execute", call_id="call-child-1").to_dict()
+        running_rows = [{"child_run_id": "child-run-1", "receipt": {"tool_calls": [raw]}}]
         project_child_calls(run, running_rows)
         assert run.tool_calls[0].status == "running"
+        previous = repo.save(run)
         completed_rows = copy.deepcopy(running_rows)
         completed_rows[0]["receipt"]["tool_calls"][0]["status"] = "completed"
         completed_rows[0]["receipt"]["tool_calls"][0]["output"] = {"success": True}
-        project_child_calls(run, completed_rows)
-        # Display projection is immutable once recorded; its owner is the child run.
-        assert run.tool_calls[0].status == "running"
+        completed_rows[0]["receipt"]["tool_calls"][0]["duration_ms"] = 59010
+        project_child_calls(run, completed_rows + running_rows + completed_rows)
 
         run.status = "completed"
         assert repo.save_if_unchanged(run, previous) is True
-        assert repo.get(run.run_id).status == "completed"
+        saved = repo.get(run.run_id)
+        assert saved.status == "completed"
+        call, = saved.tool_calls
+        assert (call.status, call.output, call.duration_ms) == ("completed", {"success": True}, 59010)
     finally:
         engine.dispose()

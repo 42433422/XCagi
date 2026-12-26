@@ -288,6 +288,59 @@ def bind_office_links(output, files):
     return re.sub(r"(?<=\])\(sandbox:/mnt/data/([^/()\r\n]+)\)", target, output)
 
 
+def verified_employee_reply(run, rows) -> str:
+    """Relay a single verified text answer only on its exact host continuation."""
+    meta = run.metadata
+    key = meta.get("runtime_current_request_key")
+    request = (meta.get("runtime_requests") or {}).get(key) or {}
+    goal = meta.get("runtime_goal_contract") or {}
+    original = goal.get("request") or {}
+    scope = goal.get("scope") or {}
+    if (
+        request.get("source") != "verified_child_receipts" or len(rows) != 1
+        or scope.get("completion_basis") != "receipts" or scope.get("completion_mode") != "auto"
+        or original.get("text") != run.message or goal_answers(run)
+        or any(original.get(k) for k in ("attachments", "history", "context_evidence", "input_data"))
+        or request.get("digest") != canonical_digest(rows)
+        or key != "receipt_" + canonical_digest({"goal": meta.get("runtime_goal_digest"), "receipts": rows})
+        or not receipt_verified(rows[0]) or "runtime_hierarchy" in meta or goal.get("obligations")
+        or scope.get("plan_delivery_version") or meta.get("subtask_contract")
+    ):
+        return ""
+    instruction, _, body = run.message.partition("。")
+    if not re.fullmatch(
+        r"(?:请)?(?:实际)?(?:调用|委派|让)[^。！？\n]{1,100}[，,](?:返回员工完整答案[，,]不代答|原样转交员工(?:答复|回复|答案))",
+        instruction,
+    ):
+        return ""
+    row = rows[0]
+    receipt = row["receipt"]
+    if (row["tool_id"], row["action"]) != ("employee", "execute") or receipt.get("artifacts"):
+        return ""
+    match receipt.get("tool_calls"):
+        case [{"tool_id": "employee", "action": "execute", "status": "completed",
+               "params": params, "output": {"success": True, "data": data}}] if params == row["params"]:
+            pass
+        case _:
+            return ""
+    match data:
+        case {"success": True, "employee_id": str(employee),
+              "result": {"task": str(task), "outputs": [answer]}} if (
+            employee and params == {"employee_id": employee, "task": task}
+            and body.strip() and body.strip() in task
+        ):
+            pass
+        case _:
+            return ""
+    match answer:
+        case {"handler": "agent", "runtime": "xiaox", "ok": True, "runtime_completed": True,
+              "reply_completed": True, "business_completed": False, "execution_state": "completed",
+              "exit_status": "reply_completed", "goal_coverage": {"completed": True},
+              "tool_calls": [], "business_receipts": [], "artifacts": [], "output": str(text)} if text.strip():
+            return text
+    return ""
+
+
 def render_ordered_reply(facts, rows, output):
     contract = facts.get("goal_contract") or {}
     if facts.get("goal_answers") or (contract.get("scope") or {}).get("completion_basis") != "receipts":
