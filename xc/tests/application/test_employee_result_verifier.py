@@ -3,6 +3,16 @@ from __future__ import annotations
 import pytest
 
 from app.application.employee_runtime.result_verifier import verify_employee_run_result
+from app.domain.task_lifecycle.results import (
+    execution_result_awaits_approval,
+    execution_result_envelopes,
+    execution_result_error,
+    execution_result_facts,
+    execution_result_pending_state,
+    execution_result_requires_reconciliation,
+    execution_result_wait_reason,
+    normalize_execution_result,
+)
 
 
 def test_accepts_employee_agent_result_envelope() -> None:
@@ -127,11 +137,6 @@ def test_unknown_identity_variants_are_not_verified_and_require_reconciliation()
 )
 @pytest.mark.parametrize("key", ["result", "output", "data", "payload", "business_result"])
 def test_success_envelopes_preserve_waits_and_unfinished_execution(child, approval, reconcile, key):
-    from app.domain.task_lifecycle.results import (
-        execution_result_awaits_approval,
-        execution_result_requires_reconciliation,
-    )
-
     result = {
         "success": True,
         "summary": "delivered",
@@ -154,10 +159,6 @@ def test_cancel_order_contract_preserves_business_status_and_original_receipt(st
 
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.agent_orchestrator.trace_payloads import _attach_run_id
-    from app.domain.task_lifecycle.results import (
-        execution_result_requires_reconciliation,
-        normalize_execution_result,
-    )
 
     spec = get_tool_action_spec("purchase", "cancel_order")
     result = deepcopy(spec.contract_samples[0]["output"])
@@ -173,8 +174,6 @@ def test_cancel_order_contract_preserves_business_status_and_original_receipt(st
 
 @pytest.mark.parametrize("identity", ["task_id", "execution_id", "run_id", "agent_run_id"])
 def test_independent_child_execution_keeps_pending_state(identity):
-    from app.domain.task_lifecycle.results import normalize_execution_result
-
     result = {
         "success": True,
         "run_id": "parent-run",
@@ -187,7 +186,6 @@ def test_independent_child_execution_keeps_pending_state(identity):
 
 def test_employee_execution_contract_does_not_claim_accepted_run_completed():
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.domain.task_lifecycle.results import normalize_execution_result
 
     result = get_tool_action_spec("employee", "execute").contract_samples[0]["output"]
     normalized = normalize_execution_result(result)
@@ -197,8 +195,6 @@ def test_employee_execution_contract_does_not_claim_accepted_run_completed():
 
 @pytest.mark.parametrize("key", ["outputs", "node_outputs"])
 def test_mapping_of_execution_outputs_preserves_unknown_child(key):
-    from app.domain.task_lifecycle.results import execution_result_requires_reconciliation
-
     result = {
         "success": True,
         "summary": "done",
@@ -221,19 +217,36 @@ def test_mapping_of_execution_outputs_preserves_unknown_child(key):
     ],
 )
 def test_wait_reason_preserves_authorization_approval_input_and_pause(body, reason):
-    from app.domain.task_lifecycle.results import execution_result_wait_reason
-
     result = {"success": True, "data": {"payload": body}}
     assert execution_result_wait_reason(result) == reason
     assert verify_employee_run_result("employee", result, require_non_empty=False)[0] is False
 
 
-def test_result_envelopes_are_cycle_safe_and_bound_unknown_depth():
-    from app.domain.task_lifecycle.results import (
-        execution_result_envelopes,
-        execution_result_requires_reconciliation,
-    )
+def test_wait_and_pending_project_distinct_evidence_from_nested_receipts():
+    result = {"status": " done ", "accepted": True, "data": {"status": "partial_failure"}}
+    assert execution_result_facts(result) == ("", "", False, False)
+    result["output"] = {"accepted": True, "execution": {"status": "partial_failure"}}
+    assert execution_result_facts(result) == ("", "queued", False, True)
+    result.update(pending_approval=True, requires_token=True, state="waiting")
+    assert execution_result_facts(result) == ("authorization", "waiting_auth", False, False)
+    assert execution_result_facts(result, include_execution=True) == ("authorization", "unknown", True, True)
 
+
+def test_first_effect_pending_independent_verification_does_not_override_unknowns_or_waits():
+    report = {"protocol": "xcagi.result-verification.v1", "accepted": False}
+    child = {"execution_state": "queued", "verification": report}
+    result = {"status": "blocked", "outputs": [child, dict(child, execution_state="running")]}
+    assert execution_result_pending_state(result) == "queued"
+    child["execution_state"] = {}
+    with pytest.raises(TypeError):
+        execution_result_pending_state(result)
+    result["requires_token"] = True
+    assert execution_result_pending_state(result) == "waiting_auth"
+    result["outcome_unknown"] = True
+    assert execution_result_pending_state(result) == "unknown"
+
+
+def test_result_envelopes_are_cycle_safe_and_bound_unknown_depth():
     result = {"success": True}
     result["output"] = result
     assert list(execution_result_envelopes(result)) == [result]
@@ -262,8 +275,6 @@ def test_result_envelopes_are_cycle_safe_and_bound_unknown_depth():
     ],
 )
 def test_success_wrapper_preserves_explicit_verification_and_business_failures(marker):
-    from app.domain.task_lifecycle.results import execution_result_error
-
     result = {"success": True, "result": {"summary": "done", "outputs": [{"output": marker}]}}
     assert execution_result_error(result)
     assert verify_employee_run_result("employee", result)[0] is False
@@ -308,8 +319,6 @@ def test_matching_employee_identity_preserves_legacy_and_delegated_result_compat
 @pytest.mark.parametrize("outputs", ["done", 1, True, False, 0, ["done"], {"child": "done"}])
 @pytest.mark.parametrize("nested", [False, True])
 def test_malformed_outputs_cannot_be_accepted_as_employee_result(outputs, nested):
-    from app.domain.task_lifecycle.results import execution_result_error
-
     payload = {"summary": "done", "outputs": outputs}
     result = {"success": True, "result": payload} if nested else {"success": True, **payload}
     assert execution_result_error(result) == "任务结果无效"

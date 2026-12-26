@@ -8,15 +8,10 @@ import random
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from weakref import WeakSet
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
-from app.application.agent_orchestrator.task_models import tenant_id_of_run
-from app.utils.operational_errors import RECOVERABLE_ERRORS
-
-logger = logging.getLogger(__name__)
-
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
@@ -26,7 +21,12 @@ from app.application.agent_orchestrator.task_execution_models import (
     _deadline,
     approval_deadline_elapsed,
     approval_request_time,
+    can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    enqueue_fields,
+    execution_update,
+    owns_lease,
+    released_fields,
     require_execution_identity,
     resumed_execution_state,
     same_execution_run,
@@ -34,18 +34,30 @@ from app.application.agent_orchestrator.task_execution_models import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
+from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
     LegacyTransitionError,
+    canonical_execution_state,
     execution_requeue_allowed,
+    execution_transition_allowed,
 )
-from app.domain.task_lifecycle.machine import TERMINAL
+from app.domain.task_lifecycle.control import (
+    MemoryBook,
+    TaskLifecycleError,
+    approval_actor_allowed,
+    claim_target,
+    record_queue_event,
+    remember,
+)
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_repository import AgentRunRepository
 
 
+logger = logging.getLogger(__name__)
 _LOCAL_EXECUTION_QUEUES: WeakSet[InMemoryTaskExecutionRepository] = WeakSet()
 _LOCAL_EXECUTION_QUEUES_LOCK = threading.Lock()
 
@@ -65,8 +77,6 @@ class InMemoryTaskExecutionRepository:
         self._approval_timeout_seconds = approval_timeout_seconds
         self._rng = rng or random.Random()
         self._run_repository = run_repository
-        from app.domain.task_lifecycle.control import MemoryBook
-
         self._book = MemoryBook()
         with _LOCAL_EXECUTION_QUEUES_LOCK:
             _LOCAL_EXECUTION_QUEUES.add(self)
@@ -117,29 +127,12 @@ class InMemoryTaskExecutionRepository:
                 row.state, retryable=retryable
             ):
                 return copy.deepcopy(row)
-            row.state = "queued"
-            row.lease_owner = ""
-            row.lease_expires_at = ""
-            row.heartbeat_at = ""
-            row.finished_at = ""
-            row.priority = int(priority)
-            row.available_at = now
-            row.requested_by = str(requested_by or "")
-            row.last_error_code = ""
-            row.updated_at = now
+            for field, value in enqueue_fields(now, priority, requested_by).items():
+                setattr(row, field, "" if value is None else value)
             if previous != row.state:
-                from app.domain.task_lifecycle.control import remember
-
-                body = self._book.get("agent", row.tenant_id, row.run_id)
-                remember(
-                    body,
-                    at=now,
-                    source=previous,
-                    target=row.state,
-                    code="task_enqueued",
-                    actor=str(requested_by or ""),
+                record_queue_event(
+                    self._book, row, now, previous, row.state, "task_enqueued", row.requested_by
                 )
-                self._book.put("agent", row.tenant_id, row.run_id, body)
             self._rows[row.run_id] = copy.deepcopy(row)
             return copy.deepcopy(row)
 
@@ -156,10 +149,6 @@ class InMemoryTaskExecutionRepository:
             if initial and (row is not None or (previous is not None and any(previous.values()))):
                 raise ValueError("原任务已存在执行记录，不能再次首次入队")
             if run.status == "paused":
-                from app.application.agent_orchestrator.task_execution_models import (
-                    can_park_unclaimed_execution,
-                )
-
                 if not can_park_unclaimed_execution(row):
                     # The current worker settles a claimed execution. Terminal receipts stay final.
                     yield
@@ -172,8 +161,10 @@ class InMemoryTaskExecutionRepository:
                 if current_worker_execution_repository() is not None:
                     yield
                     return
-            if run.status != "cancelled" and row is not None and (
-                row.state in LEASED_STATES or row.lease_owner or row.lease_expires_at
+            if (
+                run.status != "cancelled"
+                and row is not None
+                and (row.state in LEASED_STATES or row.lease_owner or row.lease_expires_at)
             ):
                 raise LegacyTransitionError("任务执行器仍持有执行权，请等待结果核对")
             try:
@@ -246,8 +237,6 @@ class InMemoryTaskExecutionRepository:
         current = str(now or utc_now_iso())
         wanted = str(run_id or "")
         with self._lock:
-            from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
-
             self._expire_approvals_locked(current)
             eligible = [
                 row
@@ -273,33 +262,24 @@ class InMemoryTaskExecutionRepository:
                 recovered = row.state in LEASED_STATES
                 previous = row.state
                 body = self._book.get("agent", row.tenant_id, row.run_id)
-                if recovered and body.get("effects"):
-                    self._stop_locked(row, current, "unknown", "needs_verification", owner_id)
-                    continue
-                if recovered and row.execution_count + 1 > DEFAULT_MAX_ATTEMPTS:
-                    self._stop_locked(row, current, "failed", "retries_exhausted", owner_id)
-                    continue
-                row.state = "running"
-                row.lease_owner = str(owner_id or "")
-                row.lease_expires_at = _deadline(current, lease_seconds)
-                row.heartbeat_at = current
-                row.execution_count += 1
-                row.recovery_count += int(recovered)
-                row.updated_at = current
-                from app.domain.task_lifecycle.control import remember
-
-                remember(
-                    body,
-                    at=current,
-                    source=previous,
-                    target="running",
-                    code="worker_reclaimed" if recovered else "worker_claimed",
-                    actor=owner_id,
+                target, code = claim_target(
+                    recovered, bool(body.get("effects")), row.execution_count
                 )
-                body["history"][-1]["execution_count"] = row.execution_count
-                self._book.put("agent", row.tenant_id, row.run_id, body)
+                if target == "running":
+                    row.state = "running"
+                    row.lease_owner = str(owner_id or "")
+                    row.lease_expires_at = _deadline(current, lease_seconds)
+                    row.heartbeat_at = row.updated_at = current
+                    row.execution_count += 1
+                    row.recovery_count += int(recovered)
+                else:
+                    for field, value in released_fields(target, code, current).items():
+                        setattr(row, field, value or "")
+                    row.finished_at = "" if target == "unknown" else current
+                record_queue_event(self._book, row, current, previous, target, code, owner_id)
                 self._rows[row.run_id] = copy.deepcopy(row)
-                return copy.deepcopy(row)
+                if target == "running":
+                    return copy.deepcopy(row)
             return None
 
     def heartbeat(
@@ -314,17 +294,7 @@ class InMemoryTaskExecutionRepository:
         current = str(now or utc_now_iso())
         with self._lock:
             row = self._rows.get(str(run_id or ""))
-            if (
-                row is None
-                or row.state not in LEASED_STATES
-                or not owner_id
-                or row.lease_owner != owner_id
-                or type(execution_count) is not int
-                or execution_count < 1
-                or row.execution_count != execution_count
-                or not row.lease_expires_at
-                or row.lease_expires_at <= current
-            ):
+            if row is None or not owns_lease(row, owner_id, execution_count, current):
                 return False
             row.heartbeat_at = current
             row.lease_expires_at = _deadline(current, lease_seconds)
@@ -342,17 +312,7 @@ class InMemoryTaskExecutionRepository:
     ) -> AgentTaskExecution | None:
         with self._lock:
             row = self._rows.get(str(run_id or ""))
-            if (
-                row is None
-                or row.state not in LEASED_STATES
-                or not owner_id
-                or row.lease_owner != owner_id
-                or type(execution_count) is not int
-                or execution_count < 1
-                or row.execution_count != execution_count
-                or not row.lease_expires_at
-                or row.lease_expires_at <= utc_now_iso()
-            ):
+            if row is None or not owns_lease(row, owner_id, execution_count, utc_now_iso()):
                 return None
             return self._transition_locked(row, state, error_code=error_code)
 
@@ -385,74 +345,24 @@ class InMemoryTaskExecutionRepository:
         *,
         error_code: str,
     ) -> AgentTaskExecution | None:
-        from app.domain.task_lifecycle.adapters import (
-            canonical_execution_state,
-            execution_transition_allowed,
-        )
-        from app.domain.task_lifecycle.control import jittered_delay, remember, settle_target
-
         requested = canonical_execution_state(state)
         if not execution_transition_allowed(row.state, requested):
             return None
         if canonical_execution_state(row.state) == requested:
             return copy.deepcopy(row)
         body = self._book.get("agent", row.tenant_id, row.run_id)
-        visible, error_code = settle_target(
-            state,
-            error_code,
-            row.execution_count,
-            open_effects=bool(body.get("effects")),
-        )
-        now = utc_now_iso()
-        if visible == "queued" and requested == "failed":
-            delay = jittered_delay(
-                row.execution_count, jitter_ratio=self._jitter_ratio, rng=self._rng
-            )
-            previous = row.state
-            row.state = "queued"
-            row.available_at = _deadline(now, delay)
-            row.lease_owner = ""
-            row.lease_expires_at = ""
-            row.heartbeat_at = ""
-            row.finished_at = ""
-            row.last_error_code = str(error_code or "")[:64]
-            row.updated_at = now
-            body["effects"] = []
-            body["available_at"] = row.available_at
-            remember(
-                body,
-                at=now,
-                source=previous,
-                target="queued",
-                code=str(error_code or ""),
-                actor="",
-            )
-            self._book.put("agent", row.tenant_id, row.run_id, body)
-            self._rows[row.run_id] = copy.deepcopy(row)
-            return copy.deepcopy(row)
-        previous = row.state
-        row.state = cast(ExecutionState, visible)
-        row.lease_owner = ""
-        row.lease_expires_at = ""
-        row.heartbeat_at = ""
-        row.last_error_code = str(error_code or "")[:64]
-        row.updated_at = now
-        if visible in TERMINAL:
-            row.finished_at = now
-        if error_code != "needs_verification":
-            body["effects"] = []
-        if visible in APPROVAL_STATES:
-            body["approver"] = body.get("approver") or row.user_id
-            if previous != "paused" or "approval_requested_at" not in body:
-                body["approval_requested_at"] = now
-        remember(
+        values = execution_update(
+            row,
             body,
-            at=now,
-            source=previous,
-            target=visible,
-            code=str(error_code or ""),
-            actor="",
+            requested,
+            error_code,
+            utc_now_iso(),
+            jitter_ratio=self._jitter_ratio,
+            rng=self._rng,
+            preserve_paused_deadline=True,
         )
+        for field, value in values.items():
+            setattr(row, field, value or "")
         self._book.put("agent", row.tenant_id, row.run_id, body)
         self._rows[row.run_id] = copy.deepcopy(row)
         return copy.deepcopy(row)
@@ -462,7 +372,7 @@ class InMemoryTaskExecutionRepository:
     ) -> bool:
         with self._lock:
             row = self._rows.get(str(run_id or ""))
-            if row is None or row.state not in LEASED_STATES:
+            if row is None or not owns_lease(row, owner_id, execution_count, utc_now_iso()):
                 return False
             if (
                 not owner_id
@@ -483,8 +393,6 @@ class InMemoryTaskExecutionRepository:
             return True
 
     def request_approval(self, run_id: str, approver: str) -> AgentTaskExecution | None:
-        from app.domain.task_lifecycle.adapters import execution_transition_allowed
-
         with self._lock:
             row = self._rows.get(str(run_id or ""))
             if row is None or not execution_transition_allowed(row.state, "waiting_approval"):
@@ -497,8 +405,6 @@ class InMemoryTaskExecutionRepository:
             return self._transition_locked(row, "waiting_approval", error_code="approval_requested")
 
     def resolve_approval(self, run_id: str, decision: str, actor: str) -> AgentTaskExecution | None:
-        from app.domain.task_lifecycle.control import TaskLifecycleError, approval_actor_allowed
-
         with self._lock:
             row = self._rows.get(str(run_id or ""))
             if row is None or row.state not in APPROVAL_STATES:
@@ -512,8 +418,6 @@ class InMemoryTaskExecutionRepository:
             if self.expire_approval_if_due(run_id):
                 return None
             if target == "queued":
-                from app.domain.task_lifecycle.adapters import execution_transition_allowed
-
                 if not execution_transition_allowed(row.state, "queued"):
                     return None
                 previous = row.state
@@ -525,8 +429,6 @@ class InMemoryTaskExecutionRepository:
                 row.finished_at = ""
                 row.last_error_code = ""
                 row.updated_at = now
-                from app.domain.task_lifecycle.control import remember
-
                 remember(
                     body, at=now, source=previous, target="queued", code="approved", actor=actor
                 )
@@ -541,28 +443,7 @@ class InMemoryTaskExecutionRepository:
             tenant = row.tenant_id if row is not None else ""
             return copy.deepcopy(self._book.get("agent", tenant, str(run_id or "")))
 
-    def _stop_locked(
-        self, row: AgentTaskExecution, current: str, state: str, code: str, owner_id: str
-    ) -> None:
-        from app.domain.task_lifecycle.control import remember
-
-        previous = row.state
-        row.state = cast(ExecutionState, state)
-        row.lease_owner = ""
-        row.lease_expires_at = ""
-        row.heartbeat_at = ""
-        row.last_error_code = code
-        row.finished_at = "" if state == "unknown" else current
-        row.updated_at = current
-        body = self._book.get("agent", row.tenant_id, row.run_id)
-        remember(body, at=current, source=previous, target=state, code=code, actor=owner_id)
-        body["history"][-1]["execution_count"] = row.execution_count
-        self._book.put("agent", row.tenant_id, row.run_id, body)
-        self._rows[row.run_id] = copy.deepcopy(row)
-
     def _expire_approvals_locked(self, current: str, *, run_id: str | None = None) -> bool:
-        from app.domain.task_lifecycle.control import remember
-
         elapsed = False
         rows = list(self._rows.values()) if run_id is None else [self._rows[run_id]]
         for row in rows:

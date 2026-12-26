@@ -7,10 +7,13 @@ verify_release_core() (
   "$2" -BES - <<'PYCORE'
 from json import loads
 from xcagi_core import (
-    ITEM_ENDS, TASK_TERMINAL, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
+    ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
     child_budget, delta_channel, detect_tool_loop, dispatch_window, employee_flag,
     memory_options, native_error_kind, notice_scope, observation_status, perception_options,
     remaining_scope_budget, task_backoff, task_transition, EventSequence,
+    task_state, adapted_task_transition, execution_result_states, execution_outcome,
+    UNFINISHED_STATES, dispatched_state, xiaox_outcome, cross_module_outcome,
+    RETRYABLE_CODES, queue_claim, queue_settle,
     input_schemas, output_schemas, contract_samples, mcp_schemas, plan_order,
     frozen_context_fields, request_context_capacity, receipt_transition,
     ModelToolContract, response_usage, prepare_request_input, portable_fallback_body,
@@ -18,6 +21,8 @@ from xcagi_core import (
     time_seconds, interval_union, active_time_totals, type_matches, allows_empty_value,
 )
 TurnItems.readback_indices, MemoryQuery.rank, EventSequence.stage, EventSequence.forward, EventSequence.verify_tools
+if execution_outcome([{"status": "interrupted"}], check_pending=True, stop_on_unknown=True)[1] != "unknown":
+    raise RuntimeError("xcagi_core failed the interrupted receipt check")
 schemas = loads(input_schemas())
 schemas['reports'], schemas['host'], schemas['kellai'], loads(mcp_schemas())['assess_task']
 PYCORE

@@ -8,6 +8,7 @@ pub mod admission;
 #[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
+pub mod dispatch;
 pub mod employee;
 pub mod input_schemas;
 pub mod lifecycle;
@@ -15,8 +16,10 @@ pub mod mcp;
 pub mod memory;
 #[cfg(feature = "python")]
 mod model_tools;
+pub mod outcomes;
 pub mod output_schemas;
 pub mod plan;
+pub mod queue;
 pub mod recovery;
 #[cfg(feature = "python")]
 mod request;
@@ -192,8 +195,21 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(schema::type_matches, m)?)?;
     m.add_function(wrap_pyfunction!(schema::allows_empty_value, m)?)?;
     m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
+    m.add("TASK_WAITING", PyFrozenSet::new(m.py(), task::WAITING)?)?;
     m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
+    m.add_function(wrap_pyfunction!(task::task_state, m)?)?;
+    m.add_function(wrap_pyfunction!(task::adapted_task_transition, m)?)?;
+    m.add_function(wrap_pyfunction!(dispatch::dispatched_state, m)?)?;
+    m.add_function(wrap_pyfunction!(dispatch::xiaox_outcome, m)?)?;
+    m.add_function(wrap_pyfunction!(dispatch::cross_module_outcome, m)?)?;
+    outcomes::register(m)?;
+    m.add(
+        "RETRYABLE_CODES",
+        PyFrozenSet::new(m.py(), queue::RETRYABLE)?,
+    )?;
+    m.add_function(wrap_pyfunction!(queue::queue_claim, m)?)?;
+    m.add_function(wrap_pyfunction!(queue::queue_settle, m)?)?;
     m.add_class::<memory::MemoryQuery>()?;
     m.add_function(wrap_pyfunction!(memory::table_batches, m)?)?;
     m.add_class::<TurnItems>()?;

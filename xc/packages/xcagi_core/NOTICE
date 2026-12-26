@@ -5,8 +5,8 @@ XCAGI adapted codex-rs/core/src/stream_events_utils.rs, sdk/python/src/openai_co
 the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,
 v2/shared.rs (CodexErrorInfo), core/src/tools/parallel.rs, codex-client/src/retry.rs,
 tools/src/json_schema/types.rs, core/src/tools/router.rs, protocol/src/models.rs and codex-api/src/sse/responses.rs
-for progress, answer selection, dispatch, schema types and receipt validation in Rust.
-XCAGI compares lifecycle handling against app-server-protocol/src/protocol/thread_history.rs,
+for progress, answer selection, dispatch, schema types, retry eligibility and receipt validation in Rust.
+XCAGI compares waits against v2 ThreadActiveFlag and lifecycle handling against app-server-protocol/src/protocol/thread_history.rs,
 request usage against protocol/src/protocol.rs and MCP input envelopes against tools/src/mcp_tool.rs.
 
 Tool-loop detection adapted from openhands-sdk 1.64.1 (stuck_detector.py).
