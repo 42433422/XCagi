@@ -72,8 +72,8 @@ def test_signed_private_reports_require_full_fresh_and_public_safe_data(tmp_path
     }
     reports = dict.fromkeys(REQUIRED_SCANNERS, report)
 
-    def signed():
-        raw = json.dumps({"repository": "xcagi/XCagi", "reports": reports}).encode()
+    def signed(repository="42433422/XCagi"):
+        raw = json.dumps({"repository": repository, "reports": reports}).encode()
         signature = issuer.sign(raw, padding.PKCS1v15(), hashes.SHA256())
         return json.dumps(
             {
@@ -82,6 +82,8 @@ def test_signed_private_reports_require_full_fresh_and_public_safe_data(tmp_path
             }
         )
 
+    with pytest.raises(ValueError, match="release identity mismatch"):
+        unpack(signed("xcagi/XCagi"), pem, sha, tmp_path / "old-owner")
     output = tmp_path / "public"
     unpack(signed(), pem, sha, output)
     assert len(list(output.iterdir())) == len(REQUIRED_SCANNERS)
