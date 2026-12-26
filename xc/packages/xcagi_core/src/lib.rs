@@ -1,15 +1,21 @@
-//! XCAGI native turn reduction. See NOTICE for Codex 0.171.0 provenance.
+#![recursion_limit = "512"]
+//! XCAGI native agent runtime rules. See NOTICE for Codex 0.171.0 provenance.
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 pub mod admission;
+pub mod contract_samples;
 pub mod employee;
+pub mod input_schemas;
 pub mod memory;
+pub mod output_schemas;
 pub mod recovery;
+mod schema;
 mod stream;
 pub mod stuck;
 pub mod task;
+pub mod time_budget;
 pub use stream::delta_channel;
 
 // Codex app-server-protocol v2/{turn,item}.rs. Only statusless variants
@@ -160,7 +166,13 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TURN_ENDS", PyFrozenSet::new(m.py(), TURN_ENDS)?)?;
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
-    m.add_function(wrap_pyfunction!(delta_channel, m)?)?;
+    stream::register(m)?;
+    m.add_function(wrap_pyfunction!(input_schemas::input_schemas, m)?)?;
+    m.add_function(wrap_pyfunction!(contract_samples::contract_samples, m)?)?;
+    m.add_function(wrap_pyfunction!(output_schemas::output_schemas, m)?)?;
+    time_budget::register(m)?;
+    m.add_function(wrap_pyfunction!(schema::type_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(schema::allows_empty_value, m)?)?;
     m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
     m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;

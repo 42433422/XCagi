@@ -10,6 +10,8 @@ from enum import Enum
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal, cast
 
+from app.domain.task_lifecycle.tool_schema_values import type_matches
+
 RiskLevel = Literal["low", "medium", "high"]
 
 MergeSemantics = Literal["set", "append", "merge_dict"]
@@ -55,21 +57,14 @@ class StateSchema:
         return self.fields.get(key)
 
 
+_JSON_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string", list: "array", dict: "object"}
+
+
 def _type_matches(value: Any, expected: Any) -> bool:
     if expected is None:
         return True
-    if expected is bool:
-        return isinstance(value, bool)
-    if expected is int:
-        return isinstance(value, int) and not isinstance(value, bool)
-    if expected is float:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if expected is str:
-        return isinstance(value, str)
-    if expected is list:
-        return isinstance(value, list)
-    if expected is dict:
-        return isinstance(value, dict)
+    if type(expected) is type and expected in _JSON_TYPES:
+        return type_matches(value, _JSON_TYPES[expected])
     if isinstance(expected, type):
         return isinstance(value, expected)
     if callable(expected):

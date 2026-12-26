@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
-from xcagi_core import delta_channel
+from xcagi_core import EventSequence, delta_channel
 
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.application.agent_runtime.verification_budget import (
@@ -1699,9 +1699,7 @@ async def forward_responses(request: Request):
             hold_tools = False
             stream_phase = "first_event"
             stream_frame = 0
-            sequenced: bool | None = None
-            last_sequence: int | None = None
-            last_digest = ""
+            sequence = EventSequence(route.upstream_vendor)
             delta_buffer = {"reasoning": "", "reply": ""}
             delta_last = 0.0
 
@@ -1768,34 +1766,8 @@ async def forward_responses(request: Request):
                         payload = strict_json_loads(event.data)
                         if not isinstance(payload, dict):
                             raise ValueError("Invalid model event")
-                        if sequenced is None:
-                            sequenced = "sequence_number" in payload
-                        if sequenced or "sequence_number" in payload:
-                            sequence = payload.get("sequence_number")
-                            if route.upstream_vendor == "xiaomi":
-                                # MiMo 的 Responses 流在工具调用或收尾事件上可能省略或重置
-                                # sequence_number；网关按已转发顺序补齐，保证下游连续。
-                                expected = 0 if last_sequence is None else last_sequence + 1
-                                if type(sequence) is not int or sequence != expected:
-                                    sequence = expected
-                                    payload["sequence_number"] = sequence
-                                sequenced = True
-                                last_sequence, last_digest = sequence, canonical_digest(payload)
-                            else:
-                                digest = canonical_digest(payload)
-                                if not sequenced or type(sequence) is not int or sequence < 0:
-                                    raise ModelGatewayContractError(
-                                        "model_event_sequence_invalid",
-                                        "Model event sequence is missing or invalid",
-                                    )
-                                if sequence == last_sequence and digest == last_digest:
-                                    continue
-                                if last_sequence is not None and sequence != last_sequence + 1:
-                                    raise ModelGatewayContractError(
-                                        "model_event_sequence_conflict",
-                                        "Model event is conflicting, missing or out of order",
-                                    )
-                                last_sequence, last_digest = sequence, digest
+                        if not sequence.accept(payload, canonical_digest, ModelGatewayContractError):
+                            continue
                         stream_phase = "event_identity"
                         kind = payload.get("type", event.event)
                         if "response" in payload:

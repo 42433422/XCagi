@@ -89,8 +89,6 @@ def test_desktop_enterprise_installer_builds_full_frontend() -> None:
     assert "admin-console" not in ps_backend or "不构建 admin-console" in ps_backend
     assert 'Push-Location (Join-Path $Root "admin-console")' not in ps_backend
     assert "templates/admin-vue-dist" not in spec
-    assert "app/application/agent_orchestrator/tool_spec_data/input_schemas.json" in spec
-    assert "app/application/agent_orchestrator/tool_spec_data/output_schemas.json" in spec
     assert '"app.legacy.routes"' in spec
     assert "admin-console" not in ps_sync
     assert "does not include admin-vue-dist" in ps_sync
@@ -102,6 +100,16 @@ def test_desktop_enterprise_installer_builds_full_frontend() -> None:
     assert "assertBundledVueDist" in after_pack
     sync_sh = (scripts / "sync-desktop-frontend.sh").read_text(encoding="utf-8")
     assert "templates/vue-dist" in sync_sh
+
+
+def test_frozen_planner_can_read_and_validate_its_native_contracts():
+    from XCAGI.run_fastapi import _verify_frozen_tool_catalog
+
+    spec = (REPO_ROOT / "scripts/package/xcagi_backend.spec").read_text(encoding="utf-8")
+    assert 'collect_submodules("xcagi_core", on_error="raise")' in spec
+    assert "tool_spec_data/input_schemas.json" not in spec
+    assert "tool_spec_data/output_schemas.json" not in spec
+    _verify_frozen_tool_catalog()
 
 
 def test_desktop_windows_runtime_matches_mac_shell_policy() -> None:

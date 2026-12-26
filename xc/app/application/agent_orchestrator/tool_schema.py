@@ -8,12 +8,9 @@ from copy import deepcopy
 from functools import cache, lru_cache
 from typing import Any
 
-from app.domain.task_lifecycle.tool_schema_values import (
-    allows_empty_value,
-)
-from app.domain.task_lifecycle.tool_schema_values import (
-    type_matches as _type_matches,
-)
+from app.application.agent_orchestrator.param_references import validate_plan_references
+from app.domain.task_lifecycle.tool_schema_values import allows_empty_value
+from app.domain.task_lifecycle.tool_schema_values import type_matches as _type_matches
 
 
 def _is_empty(value: Any) -> bool:
@@ -23,7 +20,7 @@ def _is_empty(value: Any) -> bool:
 
 
 def _numeric_bound_error(key: str, value: Any, prop: dict[str, Any]) -> str:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not _type_matches(value, "number"):
         return ""
     if "minimum" in prop and value < prop["minimum"]:
         return f"字段 {key} 低于最小值 {prop['minimum']}"
@@ -73,6 +70,21 @@ def _validate_schema_payload(
     allow_missing_fields: set[str] | frozenset[str] | None = None,
     path_prefix: str = "",
 ) -> tuple[bool, str]:
+    def nested(contract, data, suffix=None):
+        path = path_prefix
+        if suffix is not None:
+            path = f"{path}.{suffix}" if path else suffix
+        return _validate_schema_payload(
+            contract, data, subject=subject if suffix is None else f"{subject}.{suffix}",
+            allow_references_from=allow_references_from, allow_missing_fields=allow_missing_fields,
+            path_prefix=path,
+        )
+
+    def deferred(value):
+        return allow_references_from is not None and isinstance(value, str) and (
+            "{{" in value or "}}" in value
+        )
+
     expected_root_type = str(schema.get("type") or "object").strip()
     if expected_root_type == "object" and not isinstance(payload, dict):
         return False, f"{subject} 必须是 object"
@@ -119,15 +131,7 @@ def _validate_schema_payload(
         if not isinstance(prop, dict):
             continue
         value = payload.get(key)
-        if (
-            allow_references_from is not None
-            and isinstance(value, str)
-            and ("{{" in value or "}}" in value)
-        ):
-            from app.application.agent_orchestrator.param_references import (
-                validate_plan_references,
-            )
-
+        if deferred(value):
             reference_error = validate_plan_references(value, allow_references_from)
             if reference_error:
                 return False, f"{subject} 字段 {key}：{reference_error}"
@@ -144,12 +148,7 @@ def _validate_schema_payload(
                 part.strip() for part in re.split(r"[,;，；\s]+", value) if part.strip()
             ]
             value = payload[key]
-        if (
-            expected_type == "string"
-            and key == "reference_id"
-            and isinstance(value, int)
-            and not isinstance(value, bool)
-        ):
+        if expected_type == "string" and key == "reference_id" and _type_matches(value, "integer"):
             # Order tools often resolve a numeric id. Keep the reference as text.
             payload[key] = str(value)
             value = payload[key]
@@ -162,16 +161,9 @@ def _validate_schema_payload(
         if bound:
             return False, f"{subject} {bound}"
         if expected_type == "object" and isinstance(value, dict) and prop.get("properties"):
-            nested_ok, nested_message = _validate_schema_payload(
-                prop,
-                value,
-                subject=f"{subject}.{key}",
-                allow_references_from=allow_references_from,
-                allow_missing_fields=allow_missing_fields,
-                path_prefix=f"{path_prefix}.{key}" if path_prefix else str(key),
-            )
-            if not nested_ok:
-                return False, nested_message
+            ok, message = nested(prop, value, str(key))
+            if not ok:
+                return False, message
         if expected_type == "array" and isinstance(value, list):
             if "minItems" in prop and len(value) < int(prop["minItems"]):
                 return False, f"{subject} 字段 {key} 数量不足"
@@ -181,15 +173,7 @@ def _validate_schema_payload(
             item_schema = raw_items if isinstance(raw_items, dict) else {}
             item_type = str(item_schema.get("type") or "")
             for index, item in enumerate(value):
-                if (
-                    allow_references_from is not None
-                    and isinstance(item, str)
-                    and ("{{" in item or "}}" in item)
-                ):
-                    from app.application.agent_orchestrator.param_references import (
-                        validate_plan_references,
-                    )
-
+                if deferred(item):
                     reference_error = validate_plan_references(item, allow_references_from)
                     if reference_error:
                         return False, f"{subject} 字段 {key}[{index}]：{reference_error}"
@@ -197,51 +181,24 @@ def _validate_schema_payload(
                 if item_type and not _type_matches(item, item_type):
                     return False, f"{subject} 字段 {key}[{index}] 类型错误，应为 {item_type}"
                 if item_type == "object" and isinstance(item, dict):
-                    nested_ok, nested_message = _validate_schema_payload(
-                        item_schema,
-                        item,
-                        subject=f"{subject}.{key}[{index}]",
-                        allow_references_from=allow_references_from,
-                        allow_missing_fields=allow_missing_fields,
-                        path_prefix=(
-                            f"{path_prefix}.{key}[{index}]" if path_prefix else f"{key}[{index}]"
-                        ),
-                    )
-                    if not nested_ok:
-                        return False, nested_message
+                    ok, message = nested(item_schema, item, f"{key}[{index}]")
+                    if not ok:
+                        return False, message
     options = schema.get("anyOf")
     if isinstance(options, list) and options:
         last = ""
-        matched = False
         for option in options:
-            if not isinstance(option, dict):
-                continue
-            ok, last = _validate_schema_payload(
-                option,
-                payload,
-                subject=subject,
-                allow_references_from=allow_references_from,
-                allow_missing_fields=allow_missing_fields,
-                path_prefix=path_prefix,
-            )
-            if ok:
-                matched = True
-                break
-        if not matched:
+            if isinstance(option, dict):
+                ok, last = nested(option, payload)
+                if ok:
+                    break
+        else:
             return False, last or f"{subject} 未满足任一必填组合"
     exclusive_options = schema.get("oneOf")
     if isinstance(exclusive_options, list) and exclusive_options:
         matches = sum(
-            _validate_schema_payload(
-                option,
-                deepcopy(payload),
-                subject=subject,
-                allow_references_from=allow_references_from,
-                allow_missing_fields=allow_missing_fields,
-                path_prefix=path_prefix,
-            )[0]
-            for option in exclusive_options
-            if isinstance(option, dict)
+            nested(option, deepcopy(payload))[0]
+            for option in exclusive_options if isinstance(option, dict)
         )
         if matches != 1:
             return False, f"{subject} 必须且只能满足一个字段组合"
@@ -370,8 +327,6 @@ def _validate_input_payload(
 ) -> tuple[bool, str]:
     from jsonschema import FormatChecker, SchemaError
     from referencing.exceptions import Unresolvable
-
-    from app.application.agent_orchestrator.param_references import validate_plan_references
 
     if not isinstance(payload, dict):
         return False, "参数必须是 object"

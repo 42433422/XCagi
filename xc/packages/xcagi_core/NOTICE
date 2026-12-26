@@ -3,9 +3,9 @@ Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
 XCAGI adapted codex-rs/core/src/stream_events_utils.rs, sdk/python/src/openai_codex/_run.py,
 the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,
-v2/shared.rs (CodexErrorInfo), core/src/tools/parallel.rs, codex-client/src/retry.rs
-and codex-api/src/sse/responses.rs
-for progress, answer selection, dispatch and receipt validation in Rust.
+v2/shared.rs (CodexErrorInfo), core/src/tools/parallel.rs, codex-client/src/retry.rs,
+tools/src/json_schema/types.rs and codex-api/src/sse/responses.rs
+for progress, answer selection, dispatch, schema types and receipt validation in Rust.
 
 Tool-loop detection adapted from openhands-sdk 1.64.1 (stuck_detector.py).
 The MIT License (MIT)

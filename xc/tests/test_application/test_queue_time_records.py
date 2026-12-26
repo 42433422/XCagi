@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from http import HTTPStatus
 from types import SimpleNamespace
 
 import pytest
@@ -9,9 +10,19 @@ import pytest
 from app.domain.task_lifecycle.queue_time_records import (
     InvalidQueueTimeRecord,
     active_time_totals,
+    interval_union,
     queue_activity,
     time_seconds,
 )
+
+
+def _persist(payload):
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE records (payload TEXT)")
+        db.execute("INSERT INTO records VALUES (?)", (payload,))
+        saved = db.execute("SELECT payload FROM records").fetchone()[0]
+    assert saved == payload
+    return saved
 
 
 def _read_observation(value, *, finished=False):
@@ -24,11 +35,7 @@ def _read_observation(value, *, finished=False):
     if finished:
         segment["finished_at"] = 200.0
     payload = json.dumps({"execution": {"active_time": {"segments": [segment]}}})
-    with sqlite3.connect(":memory:") as db:
-        db.execute("CREATE TABLE records (payload TEXT)")
-        db.execute("INSERT INTO records VALUES (?)", (payload,))
-        saved = db.execute("SELECT payload FROM records").fetchone()[0]
-    assert saved == payload
+    saved = _persist(payload)
     return SimpleNamespace(metadata=json.loads(saved)), saved
 
 
@@ -53,7 +60,7 @@ def test_finished_historical_observation_is_not_rewritten():
     assert json.dumps(run.metadata) == original
 
 
-@pytest.mark.parametrize("value", [10**400, float("inf"), float("nan"), -1, True, "1"])
+@pytest.mark.parametrize("value", [10**400, float("inf"), float("nan"), -1, True, "1", HTTPStatus.OK])
 def test_invalid_budget_seconds_are_rejected(value):
     with pytest.raises(ValueError, match="original active time budget is invalid"):
         time_seconds(value)
@@ -72,11 +79,7 @@ def test_invalid_budget_seconds_are_rejected(value):
 def test_invalid_persisted_time_totals_are_rejected(overrides):
     state = {"initial_seconds": 0, "measured": [], "unconfirmed": {}, **overrides}
     payload = json.dumps(state, allow_nan=False)
-    with sqlite3.connect(":memory:") as db:
-        db.execute("CREATE TABLE records (payload TEXT)")
-        db.execute("INSERT INTO records VALUES (?)", (payload,))
-        saved = db.execute("SELECT payload FROM records").fetchone()[0]
-    state = json.loads(saved)
+    state = json.loads(_persist(payload))
     with pytest.raises(ValueError, match="original active time budget is invalid"):
         active_time_totals(state)
     assert json.dumps(state, allow_nan=False) == payload
@@ -92,3 +95,15 @@ def test_overlapping_time_totals_keep_original_accounting():
     original = json.dumps(state)
     assert active_time_totals(state) == ([[1, 7]], 9, 4)
     assert json.dumps(state) == original
+
+
+def test_time_union_retains_original_sum_precision_and_iterable_inputs():
+    spans = [[0.2, 2.4], [2.7, 4.6], [4.8, 5.6]]
+    expected = sum(stop - start for start, stop in spans)
+    state = {"measured": spans[1:], "initial_seconds": 0, "unconfirmed": {}}
+    assert active_time_totals(state, iter(spans[:1])) == (spans, expected, 0.0)
+    pending = {str(i): {"start": a, "end": b} for i, (a, b) in enumerate(spans)}
+    assert active_time_totals(dict(state, measured=[], unconfirmed=pending)) == ([], 0.0, expected)
+    assert interval_union(map(iter, [(3, 4), (2, 3), (5, 5)])) == [[2, 4]]
+    with pytest.raises(ValueError, match="active time interval ends before it starts"):
+        interval_union([(1, 0)])
