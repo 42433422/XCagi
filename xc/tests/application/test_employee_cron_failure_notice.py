@@ -13,6 +13,7 @@ from app.application.employee_runtime import scheduler
 from app.application.employee_runtime.scheduler_failure_notice import reconcile_cron_failure_notices
 from app.db.models import NeuroEventLog
 from app.db.models.agent import AgentRunRecord
+from app.db.models.im import ImMessage
 from app.db.models.mobile_notification import MobileNotificationOutbox
 from app.db.models.user import Session as UserSession
 from app.domain.task_lifecycle.control import SessionBook
@@ -206,9 +207,11 @@ def test_original_failure_notice_requires_same_current_enrollment(
             original.final_output = {}
             case.repository.save_in_session(db, original)
         with case.repository.transaction() as db:
-            terminal = {"cancelled": "cancelled", "success": "completed", "dependency": "blocked"}.get(
-                scenario, "failed"
-            )
+            terminal = {
+                "cancelled": "cancelled",
+                "success": "completed",
+                "dependency": "blocked",
+            }.get(scenario, "failed")
             queue_state = "succeeded" if terminal == "completed" else terminal
             original = case.repository._record_to_run(db.get(AgentRunRecord, run_id))
             original.status = terminal
@@ -276,7 +279,7 @@ def test_original_failure_notice_requires_same_current_enrollment(
         finally:
             event.remove(NeuroEventLog, "before_insert", reject)
         with actor.factory() as db:
-            assert db.query(MobileNotificationOutbox).count() == 0
+            assert db.query(MobileNotificationOutbox).count() == db.query(ImMessage).count() == 0
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         counts = list(workers.map(lambda _: scan(), range(2)))
@@ -285,13 +288,16 @@ def test_original_failure_notice_requires_same_current_enrollment(
     ):
         assert sum(counts) == 0
         with actor.factory() as db:
-            assert db.query(MobileNotificationOutbox).count() == 0
+            assert db.query(MobileNotificationOutbox).count() == db.query(ImMessage).count() == 0
         return
     assert sum(counts) == 1
     listed = next(
-        item for item in scheduler.get_employee_cron_jobs(runtime_context=actor.context)
+        item
+        for item in scheduler.get_employee_cron_jobs(runtime_context=actor.context)
         if item["job_id"] == job.job_id
     )
+    with actor.factory() as db:
+        assert "定时任务执行失败" in db.query(ImMessage).one().body
     assert listed["last_status"] == "failed" and listed["result"]["run_id"] == run_id
     assert scan() == 0
     app = FastAPI()

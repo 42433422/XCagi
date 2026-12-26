@@ -41,14 +41,13 @@ export function useImRealtime(deps: ImRealtimeDeps) {
 
   function applyIncomingMessage(msg: ImMessage, cid: number): void {
     // 上游行为守卫（企业客服会话由 enterprise CS bridge 专管，不走通用实时路径）
-    if (isCustomerEnterpriseCs(cid)) return
+    if (isCustomerEnterpriseCs(cid) || msg.conversation_id !== cid) return
     if (cid === activeConversationId.value) {
-      if (!messages.value.some((m) => m.id === msg.id)) {
-        const restoreScroll = captureMessageScroll(scrollEl)
-        messages.value.push(msg)
-        void nextTick().then(() => { if (cid === activeConversationId.value) restoreScroll() })
-        void markImRead(cid, msg.id)
-      }
+      if (messages.value.some(m => m.id === msg.id)) return
+      const restoreScroll = captureMessageScroll(scrollEl)
+      messages.value.push(msg)
+      void nextTick().then(() => { if (cid === activeConversationId.value) restoreScroll() })
+      void markImRead(cid, msg.id)
     }
     if (msg.sender_user_id !== localUserId.value) {
       void playIncoming(msg.body)

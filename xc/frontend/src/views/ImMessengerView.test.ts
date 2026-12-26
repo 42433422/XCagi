@@ -12,6 +12,7 @@ vi.mock('@/composables/messenger/useOpenIMGroup', () => ({
   useOpenIMGroup: () => ({ start: vi.fn().mockResolvedValue(true), history: vi.fn(), active: ref(true),
     connected: ref(true), interrupted: ref(false), retire: vi.fn(), error: ref(''), hasOlder: ref(false) }),
 }))
+vi.mock('@/utils/platformShellApi', () => ({ fetchEmployeeSsot: vi.fn().mockResolvedValue({}) }))
 import ImMessengerView from './ImMessengerView.vue'
 import SharedIssueAcceptancePanel from '@/components/SharedIssueAcceptancePanel.vue'
 
@@ -167,6 +168,41 @@ describe('ImMessengerView.vue', () => {
     ;(window as unknown as { xcagiDesktop?: unknown }).xcagiDesktop = undefined
     vi.unstubAllGlobals()
     vi.unstubAllEnvs()
+  })
+
+  it('keeps proactive IM history and both socket envelopes in one duty employee thread', async () => {
+    const { authApi } = await import('@/api/auth')
+    const im = await import('@/api/im')
+    const { fetchEmployeeSsot } = await import('@/utils/platformShellApi')
+    vi.stubEnv('VITE_XCMAX_ADMIN_CONSOLE', '1')
+    vi.mocked(authApi.getCurrentUser).mockResolvedValueOnce({ data: { user: { id: 1 }, account_kind: 'admin', market_is_admin: true } } as Awaited<ReturnType<typeof authApi.getCurrentUser>>)
+    vi.mocked(fetchEmployeeSsot).mockResolvedValueOnce({ contacts: [{ employee_id: 'reporter', display_name: '汇报员', installed: true }] } as Awaited<ReturnType<typeof fetchEmployeeSsot>>)
+    const thread = { id: 65, title: '独立私聊', duty_employee_id: 'reporter', is_direct: true, unread_count: 1, last_message_at: null, last_message_preview: '日报' }
+    const history = { id: 12, conversation_id: 65, sender_user_id: 107, body: '日报', created_at: '2026-12-25T08:00:00Z' }
+    const original = vi.mocked(im.fetchImConversations).getMockImplementation()!
+    vi.mocked(im.fetchImConversations).mockResolvedValue([thread])
+    vi.mocked(im.fetchImMessages).mockResolvedValueOnce([history])
+    const wrapper = mount(ImMessengerView, { global: { stubs: { RouterLink: true } } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('独立私聊')
+    const item = wrapper.findAll('.im-conv-item--pinned').find(row => row.text().includes('汇报员'))!
+    expect(item.text()).toContain('日报')
+    await item.trigger('click')
+    await flushPromises()
+    expect(im.markImRead).toHaveBeenCalledWith(65, 12)
+    for (const type of ['message', 'im.message']) MockWebSocket.instances[0].onmessage?.({
+      data: JSON.stringify({ type, conversation_id: 65, message: { ...history, id: 13, body: '任务失败' } }),
+    })
+    await flushPromises()
+    expect(wrapper.findAll('.chat-message').map(row => row.text())).toEqual(['日报', '任务失败'])
+    await item.trigger('click')
+    await flushPromises()
+    expect(im.fetchImMessages).toHaveBeenCalledTimes(2)
+    productReadAccountEpoch.value++
+    await flushPromises()
+    expect(wrapper.findAll('.chat-message')).toHaveLength(0)
+    vi.mocked(im.fetchImConversations).mockImplementation(original)
+    wrapper.unmount()
   })
 
   async function openDedicatedCs() {

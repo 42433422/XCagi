@@ -29,7 +29,7 @@
   </main>
 </template>
 <script setup lang="ts">
-import { computed, nextTick, type Ref } from 'vue'
+import { computed, nextTick } from 'vue'
 import MatureChat from '@/components/im/MatureChat.vue'
 import { type ImConversationSummary, type ImMessage } from '@/api/im'
 
@@ -41,8 +41,6 @@ const props = defineProps<{
   messages: ImMessage[]
   draft: string
   isMyMessage: (m: ImMessage) => boolean
-  formatTime: (iso: string | null) => string
-  scrollEl: Ref<HTMLElement | null>
   csAutomation?: ImConversationSummary
   csCustomerState?: ImConversationSummary
   csAutomationBusy?: boolean

@@ -24,8 +24,9 @@ type Job = {
   timezone?: string
   next_run_at?: string | null
   notify_on_result_ready?: boolean
+  notify_on_execution_failure?: boolean
 }
-type Form = { job: Job; start: string; end: string; notifyReady: boolean }
+type Form = { job: Job; start: string; end: string; notifyReady: boolean; notifyFailure: boolean }
 const forms = ref<Form[]>([])
 const busy = ref(false)
 const needsRead = ref(false)
@@ -71,6 +72,7 @@ async function refresh(afterSave = false) {
         start: utcInput(job.effective_start),
         end: utcInput(job.effective_end),
         notifyReady: job.notify_on_result_ready === true,
+        notifyFailure: job.notify_on_execution_failure === true,
       }))
     needsRead.value = false
     error.value = ''
@@ -91,6 +93,7 @@ async function save(form: Form, enabled: boolean) {
     const window = enabled
       ? {
           notify_on_result_ready: form.notifyReady,
+          notify_on_execution_failure: form.notifyFailure,
           ...(form.job.monthly_rule ? { monthly_rule: form.job.monthly_rule } : {}),
           ...(form.job.schedule_rule ? { schedule_rule: form.job.schedule_rule } : {}),
           effective_start:
@@ -172,7 +175,8 @@ onBeforeUnmount(() => {
         <label>结束时间（UTC）<input type="datetime-local" step="1" v-model="form.end" /></label>
         <small>留空表示该方向不限时间，结束时停止准入新轮次。</small>
         <label class="result-notice"><input type="checkbox" v-model="form.notifyReady" />结果核验通过后提醒我</label>
-        <small>仅提醒登记后新轮次的已核验结果。提醒不代表已读或签收，可随时取消。</small>
+        <label class="result-notice"><input type="checkbox" v-model="form.notifyFailure" />执行失败后提醒我</label>
+        <small>员工会在私聊中汇报登记后的新轮次。提醒不代表已读或签收，可随时取消。</small>
         <button type="submit">
           {{ form.job.registration_enabled ? '保存登记' : form.job.monthdays?.length ? '确认月度计划并启用' : '启用登记' }}
         </button>

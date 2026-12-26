@@ -35,6 +35,22 @@ class ImEmployeeMixin:
         cs = self._ensure_enterprise_dedicated_cs_user()
         return int(cs.id) if cs is not None else None
 
+    def _employee_peer(self, eid: str) -> User | None:
+        canonical = AI_EMPLOYEE_USERNAME_PREFIX + eid
+        return (
+            self._db.execute(
+                select(User)
+                .where(
+                    (User.username == canonical)
+                    | ((User.username == "emp:" + eid) & (User.role == "employee"))
+                )
+                .order_by((User.username == canonical).desc())
+                .limit(1)
+            )
+            .scalars()
+            .first()
+        )
+
     def ensure_employee_user(
         self,
         employee_id: str,
@@ -43,17 +59,14 @@ class ImEmployeeMixin:
         display_name: str = "",
         avatar_url: str = "",
         owner_user_id: int = 0,
+        commit: bool = True,
     ) -> int:
         """Create or refresh the virtual IM user for an AI employee."""
         eid = str(employee_id or "").strip()
         if not eid:
             raise ValueError("employee_id 必填")
         username = f"{AI_EMPLOYEE_USERNAME_PREFIX}{eid}"
-        row = (
-            self._db.execute(select(User).where(User.username == username).limit(1))
-            .scalars()
-            .first()
-        )
+        row = self._employee_peer(eid)
         name = display_name.strip() or eid
         avatar = (avatar_url or "").strip()
         if row is None:
@@ -101,8 +114,11 @@ class ImEmployeeMixin:
             profile.avatar_url = avatar or profile.avatar_url
             if int(owner_user_id or 0) > 0:
                 profile.owner_user_id = int(owner_user_id)
-        self._db.commit()
-        self._db.refresh(row)
+        if commit:
+            self._db.commit()
+            self._db.refresh(row)
+        else:
+            self._db.flush()
         return int(row.id)
 
     def get_employee_owner(self, employee_id: str) -> int:

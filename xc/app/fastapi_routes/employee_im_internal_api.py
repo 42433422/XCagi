@@ -121,32 +121,13 @@ async def employee_im_send(request: Request, payload: EmployeeImSendRequest = Bo
             avatar_url=payload.avatar_url,
             owner_user_id=int(payload.owner_user_id or 0),
         )
-        # WS 实时推送：复用 im_routes.py:im_send_message 的推送范式，
-        # 让在线的老板（以及其他成员）即时收到员工主动消息。
         try:
             from app.fastapi_routes.im_routes import im_ws_hub
+            from app.infrastructure.im.message_fanout import push_im_message_to_members
 
-            conv_id = int(result.get("conversation_id") or 0)
-            sender_uid = int(result.get("employee_user_id") or 0)
-            message = result.get("message") or {}
-            updated_at_ms = result.get("updated_at_ms")
-            member_ids = [int(m) for m in (result.get("member_user_ids") or [])]
-            legacy_payload = {
-                "type": "message",
-                "conversation_id": conv_id,
-                "message": message,
-            }
-            sync_payload = {
-                "type": "im.message",
-                "conversation_id": conv_id,
-                "message": message,
-                "updated_at_ms": updated_at_ms,
-            }
-            for member_id in member_ids:
-                if member_id == sender_uid:
-                    continue
-                await im_ws_hub.send_to_user(member_id, legacy_payload)
-                await im_ws_hub.send_to_user(member_id, sync_payload)
+            await push_im_message_to_members(
+                result["employee_user_id"], result["conversation_id"], result, hub=im_ws_hub
+            )
         except RECOVERABLE_ERRORS:
             logger.debug("employee_im_send ws push skipped", exc_info=True)
 

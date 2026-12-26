@@ -13,6 +13,7 @@ from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_execution_models import same_execution_run
 from app.application.employee_runtime import scheduler
 from app.application.employee_runtime import scheduler_canonical as cron
+from app.application.im_app_service import ImApplicationService
 from app.application.workflow.workflow_types import plan_from_dict
 from app.db.models import NeuroEventLog
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
@@ -252,7 +253,9 @@ def _project(repository, snapshot, *, result_ready=False):
             data_json=json.dumps(display),
         )
         db.add(notice)
-        db.flush()
+        report = ImApplicationService(db).stage_employee_notice(
+            owner.id, job.employee_id, f"{notice.title}（{job.job_id}）\n{notice.body}"
+        )
         db.add(
             NeuroEventLog(
                 created_at=utc_now_naive(),
@@ -268,6 +271,7 @@ def _project(repository, snapshot, *, result_ready=False):
                     {
                         **display,
                         "notification_id": notice.id,
+                        "im_message_id": report["message"]["id"],
                         "execution_count": queue.execution_count,
                     }
                 ),
@@ -275,6 +279,12 @@ def _project(repository, snapshot, *, result_ready=False):
         )
         if result_ready:
             queue.result_notice_pending = False
+    from app.infrastructure.im.message_fanout import publish_employee_notice
+
+    report["updated_at_ms"] = ImApplicationService._record_im_message_change(
+        report["message"], actor=str(report["message"]["sender_user_id"])
+    )
+    publish_employee_notice(report)
     return True
 
 

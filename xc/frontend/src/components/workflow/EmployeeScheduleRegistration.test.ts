@@ -37,7 +37,7 @@ describe('employee schedule window', () => {
       await wrapper.get('form').trigger('submit')
       await flushPromises()
       expect(market.localSetEmployeeCronRegistration).toHaveBeenCalledWith('tokyo', true, {
-        notify_on_result_ready: false,
+        notify_on_result_ready: false, notify_on_execution_failure: false,
         schedule_rule: 'current-plan',
         effective_start: null,
         effective_end: null,
@@ -69,7 +69,7 @@ describe('employee schedule window', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(market.localSetEmployeeCronRegistration).toHaveBeenCalledWith('daily', true, {
-      notify_on_result_ready: false,
+      notify_on_result_ready: false, notify_on_execution_failure: false,
       effective_start: '2027-01-02T08:30:00.000Z',
       effective_end: '2027-01-10T00:00:00Z',
     })
@@ -101,7 +101,7 @@ describe('employee schedule window', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(market.localSetEmployeeCronRegistration).toHaveBeenCalledWith('twice', true, {
-      notify_on_result_ready: false,
+      notify_on_result_ready: false, notify_on_execution_failure: false,
       monthly_rule: 'frozen',
       effective_start: null,
       effective_end: null,
@@ -166,10 +166,11 @@ it('requires an explicit result opt-in and reads back the authoritative preferen
     await flushPromises()
     expect((wrapper.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
     await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.findAll('input[type="checkbox"]')[1].setValue(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(market.localSetEmployeeCronRegistration).toHaveBeenLastCalledWith('daily', true, {
-      notify_on_result_ready: true,
+      notify_on_result_ready: true, notify_on_execution_failure: true,
       effective_start: null,
       effective_end: null,
     })

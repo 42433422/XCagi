@@ -12,6 +12,7 @@ from app.application.employee_runtime import scheduler
 from app.application.employee_runtime.scheduler_failure_notice import reconcile_cron_failure_notices
 from app.db.models import NeuroEventLog
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+from app.db.models.im import ImMessage
 from app.db.models.mobile_notification import MobileNotificationOutbox
 from app.db.models.user import Session as UserSession
 from app.domain.task_lifecycle.control import SessionBook
@@ -433,6 +434,7 @@ assert count == int(os.environ["EXPECTED_NOTICE_COUNT"]), count
     assert sum(counts) + restarted == int(ready)
     assert scan() == 0
     with actor.factory() as db:
+        assert db.query(ImMessage).count() == int(ready)
         assert db.query(MobileNotificationOutbox).filter_by(
             title="定时任务结果已就绪"
         ).count() == int(ready)

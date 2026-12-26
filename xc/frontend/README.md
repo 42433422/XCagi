@@ -1,6 +1,6 @@
 # XCAGI 前端
 
-Vue、Vite 与 TypeScript 的宿主前端。依赖版本、Node 版本和脚本以 [package.json](package.json) 与锁文件为准；Node 要求至少 22.13.0。
+Vue、Vite 与 TypeScript 的宿主前端。依赖版本、Node 版本和脚本以 [package.json](package.json) 与锁文件为准；Node 要求至少 22.13.0。管理端员工会话和 IM 共用 [vue-advanced-chat 2.1.2](https://github.com/advanced-chat/vue-advanced-chat)（MIT）显示历史与实时消息。
 
 ```bash
 cd xc/frontend
