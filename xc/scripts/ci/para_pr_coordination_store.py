@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
-REPOSITORY = "xcagi/XCagi"
+REPOSITORY = "42433422/XCagi"
 REPOSITORY_ID = 1484367460
 STATE_BRANCH = "automation/engineering-state"
 STATE_PATH = "engineering-state.json"
@@ -77,7 +77,7 @@ def _authorize(authorize: Callable[[], None] | None) -> None:
 class _GitStateStore:
     """A fixed Git ref, with immutable parent commits as a compare-and-swap fence.
 
-    ``api(path, method='GET', body=None)`` is relative to repos/xcagi/XCagi.
+    ``api(path, method='GET', body=None)`` is relative to repos/42433422/XCagi.
     Non-fast-forward sibling updates lose atomically at GitHub. No mutation is
     retried automatically. API errors and uncertain writes require a fresh read.
     """

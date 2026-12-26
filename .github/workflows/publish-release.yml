@@ -31,7 +31,7 @@ permissions:
 jobs:
   resolve-website:
     if: >-
-      github.repository == 'xcagi/XCagi' &&
+      github.repository == '42433422/XCagi' && github.repository_id == '1484367460' &&
       github.ref == 'refs/heads/main' && (
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'push' ||

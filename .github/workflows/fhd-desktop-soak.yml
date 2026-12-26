@@ -23,7 +23,7 @@ defaults:
 
 jobs:
   native:
-    if: github.repository == 'xcagi/XCagi' && github.ref == 'refs/heads/main'
+    if: github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && github.ref == 'refs/heads/main'
     name: Desktop soak (${{ matrix.platform }})
     # xcagi-physical is assigned only to enrolled acceptance devices. The label
     # routes work; independent original job metadata is verified at closeout.
@@ -125,7 +125,7 @@ jobs:
           if-no-files-found: error
 
   aggregate:
-    if: always() && github.repository == 'xcagi/XCagi' && github.ref == 'refs/heads/main'
+    if: always() && github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && github.ref == 'refs/heads/main'
     needs: native
     runs-on: ubuntu-latest
     timeout-minutes: 15

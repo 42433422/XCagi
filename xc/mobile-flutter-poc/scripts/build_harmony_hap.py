@@ -50,7 +50,7 @@ def candidate_identity() -> dict[str, str | int]:
             and isinstance(row.get("platforms"), list)
             and "HarmonyOS" in row["platforms"]
             and isinstance(origin, dict)
-            and origin.get("repository") == "xcagi/XCagi"
+            and origin.get("repository") in {"xcagi/XCagi", "42433422/XCagi"}
             and re.fullmatch(r"[0-9a-f]{40}", str(origin.get("integrated_main", "")))
         ):
             raise ValueError("daily candidate has no registered HarmonyOS source")

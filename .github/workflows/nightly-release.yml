@@ -37,7 +37,7 @@ concurrency:
 jobs:
   release:
     if: >-
-      github.repository == 'xcagi/XCagi' && (
+      github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && (
         (github.event_name == 'pull_request' &&
          github.event.pull_request.base.ref == 'main' &&
          github.event.pull_request.head.repo.full_name == github.repository &&

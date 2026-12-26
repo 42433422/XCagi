@@ -17,7 +17,7 @@ from scripts.ci.para_pr_coordination import GitHubAPIError, snapshot_digest, val
 
 NOW = datetime.now(UTC)
 MAIN, HEAD, NEW, OLD = (char * 40 for char in "abcd")
-REPOSITORY = "xcagi/XCagi"
+REPOSITORY = "42433422/XCagi"
 REPOSITORY_ID = 1484367460
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -465,7 +465,7 @@ def test_workflow_reduces_write_permissions_and_preserves_readback_artifact():
     assert hygiene_job["needs"] == "refresh-engineering-state"
     for name, job in workflow["jobs"].items():
         assert job["if"] == (
-            "github.repository == 'xcagi/XCagi' && "
+            "github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && "
             "(github.event_name == 'pull_request_target' || github.ref == 'refs/heads/main')"
         )
         assert "continue-on-error" not in job and not job["if"].startswith("always()")

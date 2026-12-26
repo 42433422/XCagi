@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REPO = "xcagi/XCagi"
+REPO = "42433422/XCagi"
 REPO_ID = 1484367460
 ORIGINAL_RUN = 48640462586
 ORIGINAL_JOB = 149492818911
