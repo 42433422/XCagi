@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from xcagi_core import TURN_ENDS, TurnMessages, duplicate_ids
+from xcagi_core import TURN_ENDS, TurnItems, TurnMessages, notice_scope
 
 from app.infrastructure.xiaox.launcher import (
     WindowsRuntimeJob,
@@ -148,25 +148,10 @@ def _notice(notice: Any, thread_id: str, turn_id: str, *, exclude_unset: bool = 
         raw.model_dump(by_alias=True, mode="json", exclude_unset=exclude_unset)
         if hasattr(raw, "model_dump") else dict(raw.params)
     )
-    if payload.get("threadId") != thread_id:
-        raise XiaoxTransportError("xiaox_scope_mismatch", "Wrong event thread", outcome_unknown=True)
-    for kind in ("turn", "item"):
-        key = kind + "Id"
-        ids = [payload[key]] if key in payload else []
-        if kind in payload:
-            nested = payload[kind]
-            ids.append(nested.get("id") if isinstance(nested, dict) else None)
-        if not ids and kind == "item":
-            continue
-        if not ids or any(not isinstance(i, str) or not i.strip() for i in ids):
-            raise XiaoxTransportError("xiaox_invalid_event", f"Invalid {kind} ID", outcome_unknown=True)
-        if kind == "turn":
-            turn_id = turn_id or ids[0]
-            if any(i != turn_id for i in ids):
-                raise XiaoxTransportError("xiaox_scope_mismatch", "Wrong event turn", outcome_unknown=True)
-        elif len(set(ids)) != 1:
-            raise XiaoxTransportError("xiaox_invalid_event", "Conflicting item IDs", outcome_unknown=True)
-    return payload, turn_id
+    try:
+        return payload, notice_scope(thread_id, turn_id, payload)
+    except ValueError as exc:
+        raise XiaoxTransportError(str(exc), "Invalid notification identity", outcome_unknown=True) from exc
 
 
 def _close_sdk_client(client: Any, job: WindowsRuntimeJob | None = None) -> None:
@@ -577,30 +562,11 @@ class XiaoxTransport:
             return None
         return None
 
-    def _readback_items(self, turn: dict[str, Any], open_items: dict[str, str]):
+    def _readback_items(self, turn: dict[str, Any], observations: TurnItems):
         """Recover observed items only from the full original native terminal turn."""
-        from app.infrastructure.xiaox.lifecycle import native_snapshot_item_terminal
-
-        if (
-            turn.get("id") != self.turn_id
-            or turn.get("status") != "completed"
-            or turn.get("itemsView") != "full"
-        ):
-            return
-        items = turn.get("items") or []
-        # Keep native order, not lexical item ID order. Duplicate identities,
-        # changed types and unfinished bodies are not completion evidence.
-        duplicates = duplicate_ids([row["id"] for row in items if isinstance(row.get("id"), str)])
-        for item in items:
-            identity = item.get("id")
-            if identity not in open_items or item.get("type") != open_items[identity]:
-                continue
-            if identity in duplicates:
-                continue
-            if not native_snapshot_item_terminal(item):
-                continue
-            if item["type"] == "agentMessage" and not isinstance(item.get("text"), str):
-                continue
+        for index in observations.readback_indices(self.turn_id, turn):
+            item = turn["items"][index]
+            identity = item["id"]
             yield {
                 "method": "item/completed",
                 "thread_id": self.thread_id,
@@ -609,10 +575,10 @@ class XiaoxTransport:
                 "observation_source": "native_snapshot",
                 "payload": {"threadId": self.thread_id, "turnId": self.turn_id, "item": item},
             }
-            del open_items[identity]
+            observations.finish(identity)
 
     def _terminal_readback_events(
-        self, terminal: dict[str, Any], open_items: dict[str, str]
+        self, terminal: dict[str, Any], observations: TurnItems
     ) -> Iterator[dict[str, Any]]:
         """Project the original native terminal and only its observed items."""
         yield {
@@ -621,9 +587,9 @@ class XiaoxTransport:
             "turn_id": self.turn_id,
             "observation_source": "native_snapshot",
             "payload": {"threadId": self.thread_id, "turn": terminal},
-            "terminal_readback_pending": bool(terminal["status"] == "completed" and open_items),
+            "terminal_readback_pending": terminal["status"] == "completed" and observations.unsettled(),
         }
-        yield from self._readback_items(terminal, open_items)
+        yield from self._readback_items(terminal, observations)
 
     async def stream_turn(
         self,
@@ -641,8 +607,7 @@ class XiaoxTransport:
         self._streaming = True
         completed = False
         client = self._client
-        open_items: dict[str, str] = {}
-        completed_items: set[str] = set()
+        observations = TurnItems()
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 from openai_codex.generated.v2_all import (
@@ -695,7 +660,7 @@ class XiaoxTransport:
                         if terminal is None:
                             raise
                         completed = True
-                        for recovered in self._terminal_readback_events(terminal, open_items):
+                        for recovered in self._terminal_readback_events(terminal, observations):
                             yield recovered
                         break
                     payload, _ = _notice(notice, self.thread_id, self.turn_id)
@@ -707,19 +672,15 @@ class XiaoxTransport:
                         "turn_id": self.turn_id,
                         "payload": payload,
                     }
-                    if isinstance(payload.get("item"), dict):
-                        event["item_id"] = payload["item"].get("id")
-                    elif "itemId" in payload:
-                        event["item_id"] = payload["itemId"]
-                    identity = event.get("item_id")
-                    if notice.method == "item/completed" and identity:
-                        completed_items.add(identity)
-                        open_items.pop(identity, None)
-                    elif identity and identity not in completed_items:
-                        if notice.method == "item/started":
-                            open_items.setdefault(identity, payload["item"]["type"])
+                    item = payload.get("item", {})
+                    if identity := item.get("id") or payload.get("itemId"):
+                        event["item_id"] = identity
+                        if notice.method == "item/completed":
+                            observations.finish(identity)
+                        elif notice.method == "item/started":
+                            observations.start(identity, item["type"])
                         elif notice.method == "item/agentMessage/delta":
-                            open_items.setdefault(identity, "agentMessage")
+                            observations.start(identity, "agentMessage")
                     if notice.method == "turn/completed":
                         turn = payload.get("turn", {})
                         if turn.get("id") != self.turn_id or turn.get("status") not in TURN_ENDS:
@@ -731,17 +692,17 @@ class XiaoxTransport:
                         # Persist the authenticated terminal before any optional
                         # readback can block, fail, or be cancelled by the host.
                         completed = True
-                        event["terminal_readback_pending"] = bool(
-                            turn["status"] == "completed" and open_items
+                        event["terminal_readback_pending"] = (
+                            turn["status"] == "completed" and observations.unsettled()
                         )
                         yield event
                         if event["terminal_readback_pending"]:
-                            for recovered in self._readback_items(turn, open_items):
+                            for recovered in self._readback_items(turn, observations):
                                 yield recovered
-                            if open_items:
+                            if observations.unsettled():
                                 terminal = await self._read_terminal_turn(self.turn_id)
                                 if terminal and terminal["status"] == turn["status"]:
-                                    for recovered in self._readback_items(terminal, open_items):
+                                    for recovered in self._readback_items(terminal, observations):
                                         yield recovered
                         break
                     yield event
@@ -759,7 +720,7 @@ class XiaoxTransport:
                 terminal = await self._read_terminal_turn(self.turn_id)
                 if terminal is not None:
                     completed = True
-                    for recovered in self._terminal_readback_events(terminal, open_items):
+                    for recovered in self._terminal_readback_events(terminal, observations):
                         yield recovered
                     return
             raise XiaoxTransportError(
@@ -862,7 +823,7 @@ def verify_packaged_runtime() -> None:
     messages = TurnMessages()
     messages.complete("final", "XCAGI", "final_answer", True)
     messages.complete("late", "draft", "partial_answer", True)
-    if messages.response() != "XCAGI" or duplicate_ids(["a", "a"]) != {"a"}:
+    if messages.response() != "XCAGI" or notice_scope("t", "", {"threadId": "t", "turnId": "a"}) != "a":
         raise RuntimeError("XCAGI native turn probe failed")
     with tempfile.TemporaryDirectory(prefix="xcagi-xiaox-probe-") as temporary:
         config = XiaoxTransportConfig(

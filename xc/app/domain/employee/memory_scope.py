@@ -12,7 +12,10 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-_DISABLED_MEMORY_TYPES = frozenset({"none", "stateless", "off", ""})
+from xcagi_core import memory_options
+
+from app.domain.employee.events import employee_enabled, option_name
+
 _EMPLOYEE_MEMORY_PREFIX = "emp:v2:"
 _RUN_SOURCE_KEYS = ("run_id", "agent_run_id", "employee_run_id")
 
@@ -68,27 +71,15 @@ class MemoryScope:
         *,
         tenant_id: int | str | None = None,
     ) -> MemoryScope:
-        mem = {}
-        if isinstance(config, dict) and isinstance(config.get("memory"), dict):
-            mem = config["memory"]
-        mem_type = str(mem.get("type") or "session").strip().lower()
-        if mem_type in _DISABLED_MEMORY_TYPES:
-            return cls(
-                employee_id=employee_id,
-                short_term_enabled=False,
-                long_term_enabled=False,
-                tenant_id=tenant_id,
-            )
+        raw = config.get("memory") if isinstance(config, dict) else None
+        mem = raw if isinstance(raw, dict) else {}
         long_term = mem.get("long_term")
-        long_enabled = True if long_term is None else _truthy(long_term)
-        scope = str(mem.get("scope") or "").strip().lower()
-        return cls(
-            employee_id=employee_id,
-            short_term_enabled=True,
-            long_term_enabled=long_enabled,
-            user_scoped=scope not in ("tenant", "enterprise", "tenant_shared"),
-            tenant_id=tenant_id,
+        flags = memory_options(
+            option_name(str(mem.get("type") or "session")),
+            option_name(str(mem.get("scope") or "")),
+            long_term is None or employee_enabled(long_term),
         )
+        return cls(employee_id, *flags, tenant_id=tenant_id)
 
 
 def _positive_id(value: Any) -> str:
@@ -99,14 +90,6 @@ def _positive_id(value: Any) -> str:
         return ""
     number = int(text)
     return str(number) if number > 0 else ""
-
-
-def _truthy(value: Any) -> bool:
-    if value is True:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-    return False
 
 
 __all__ = ["MemoryScope"]

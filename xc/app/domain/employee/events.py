@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from xcagi_core import employee_flag
+
 EMPLOYEE_EVENT_PREFIX = "employee"
 
 EVENT_TASK_FAILED = "employee.task.failed"
@@ -30,23 +32,22 @@ ALL_EMPLOYEE_EVENT_TYPES = (
 )
 
 
-def _truthy(value: Any) -> bool:
-    if value is True:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-    return False
+def option_name(value: str) -> str:
+    """Manifest keywords are ASCII. Preserve Python whitespace and reject malformed surrogates."""
+    name = value.strip().lower()
+    return name if name.isascii() else "unknown"
+
+
+def employee_enabled(value: Any) -> bool:
+    """Manifest flags accept True and named strings. Numeric 1 does not grant access."""
+    return value is True or (isinstance(value, str) and employee_flag(option_name(value)))
 
 
 def event_types_for_triggers(triggers: dict[str, Any] | None) -> list[str]:
     """根据 manifest.triggers 的布尔开关返回应订阅的事件类型列表。"""
     if not isinstance(triggers, dict):
         return []
-    out: list[str] = []
-    for key, event_type in TRIGGER_KEY_EVENT_MAP.items():
-        if _truthy(triggers.get(key)):
-            out.append(event_type)
-    return out
+    return [event for key, event in TRIGGER_KEY_EVENT_MAP.items() if employee_enabled(triggers.get(key))]
 
 
 __all__ = [

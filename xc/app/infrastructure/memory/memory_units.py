@@ -18,8 +18,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-_WORD = re.compile(r"[A-Za-z0-9_]+")
-_CJK = re.compile(r"[\u4e00-\u9fff]")
+from xcagi_core import MemoryQuery
 
 
 def utc_now() -> datetime:
@@ -64,23 +63,9 @@ def is_active(metadata: dict[str, Any] | None, *, now: datetime | None = None) -
     return True
 
 
-def _tokens(text: str) -> set[str]:
-    raw = str(text or "")
-    tokens = {word.lower() for word in _WORD.findall(raw)}
-    cjk = _CJK.findall(raw)
-    tokens.update(a + b for a, b in zip(cjk, cjk[1:]))
-    return tokens
-
-
 def lexical_overlap(query: str, content: str) -> float:
-    """轻量词法重合度，替代需要下载模型的 BM25 稀疏检索。"""
-    query_tokens = _tokens(query)
-    if not query_tokens:
-        return 0.0
-    content_tokens = _tokens(content)
-    if not content_tokens:
-        return 0.0
-    return len(query_tokens & content_tokens) / len(query_tokens)
+    """Compute the same sparse overlap as the batch memory ranker."""
+    return MemoryQuery(str(query or "")).overlap(str(content or ""))
 
 
 def _recency_weight(
@@ -111,6 +96,7 @@ def rank_hits(
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """过滤失效记忆后，按向量 + 词法 + 类型 + 时效重排。"""
+    tokens = MemoryQuery(str(query or ""))
     ranked: list[dict[str, Any]] = []
     for hit in hits:
         if not isinstance(hit, dict):
@@ -121,7 +107,7 @@ def rank_hits(
             continue
         content = str(hit.get("content") or "")
         vector = float(hit.get("score") or 0.0)
-        lexical = lexical_overlap(query, content)
+        lexical = tokens.overlap(content)
         memory_type = str(meta.get("memory_type") or "utterance")
         type_boost = 0.05 if memory_type == "fact" else 0.0
         recency = _recency_weight(meta, memory_type=memory_type, now=now)

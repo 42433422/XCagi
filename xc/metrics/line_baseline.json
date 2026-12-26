@@ -1,5 +1,5 @@
 {
-  "lines": 3123511,
+  "lines": 3123462,
   "updated": "2026-12-27",
-  "note": "Refs #3555 小C 轮次、答复和回读状态迁入 XCAGI Rust 内核，删除重复 Python 规则与传输处理"
+  "note": "Refs #3555: consolidate task, admission, recovery and memory rules in xcagi_core"
 }

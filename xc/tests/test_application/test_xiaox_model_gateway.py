@@ -34,6 +34,57 @@ from tests.fixtures.xiaox_model_gateway import gateway as gateway
 from tests.fixtures.xiaox_model_gateway import post as post
 
 
+def _tool_call(call_id, name="mcp__xcmax__execute_action", **extra):
+    return {"type": "function_call", "name": name, "call_id": call_id, "arguments": "{}", **extra}
+
+
+def _sse(frames, headers=()):
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in frames)
+    return httpx.Response(200, headers=[*headers, ("content-type", "text/event-stream")], content=body)
+
+
+def test_progress_excludes_tool_input_and_unknown_deltas(gateway):
+    client, store, _, response, app = gateway
+    frames = [
+        {"type": "response.created", "response": {**response, "status": "in_progress"}},
+        {"type": "response.unknown.delta", "delta": "其他内容"},
+        {"type": "response.reasoning_text.delta", "delta": "原始数据"},
+        {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": "摘要"},
+        {"type": "response.output_text.delta", "delta": "答复"},
+        {"type": "response.completed", "response": response},
+    ]
+    use_model_transport(app, lambda _: _sse(frames))
+    assert '"type": "response.completed"' in post(client, stream=True).text
+    progress = [e.data for e in store.run.events if e.event_type == "runtime.model.delta"]
+    assert "".join(d.get("reply", "") for d in progress) == "答复"
+    assert "".join(d.get("reasoning", "") for d in progress) == "摘要"
+
+
+@pytest.mark.parametrize("case", ["custom", "mismatch", "conflict", "wrong_id", "valid"])
+def test_held_progress_shares_the_tool_release_boundary(gateway, case):
+    client, store, _, response, app = gateway
+    tool = _tool_call("c", "update_plan", id="fc")
+    response["output"] = [tool, {"type": "message", "id": "msg"}]
+    if case == "mismatch":
+        response["model"] = "fallback"
+    frames = [
+        {"type": "response.created", "response": {"id": response["id"], "model": "local-agent"}},
+        {"type": "response.output_item.added", "output_index": 0, "item": tool},
+        {"type": "response.output_text.delta", "output_index": int(case != "conflict"), "delta": "held-text"},
+        {"type": "response.completed", "response": response},
+    ]
+    if case == "custom":
+        frames[1] = {"type": "response.custom_tool_call_input.delta", "delta": "unsupported-input"}
+    if case == "wrong_id":
+        frames[2]["item_id"] = "fc"
+    use_model_transport(app, lambda _: _sse(frames))
+    output = post(client, stream=True).text
+    assert "unsupported-input" not in output
+    assert ("held-text" in output) == (case == "valid")
+    replies = [e.data.get("reply") for e in store.run.events if e.event_type == "runtime.model.delta"]
+    assert replies == (["held-text"] if case == "valid" else [])
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_wallet_reserved_before_io_and_actual_usage_settles_once(gateway, stream):
     client, store, calls, _, _ = gateway
@@ -420,14 +471,7 @@ def test_final_authority_and_deadline_fence_output_after_real_usage_settlement(
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
     client, store, calls, response, _app = gateway
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__execute_action",
-            "call_id": "stopped-before-release",
-            "arguments": "{}",
-        }
-    ]
+    response["output"] = [_tool_call("stopped-before-release")]
     authenticate = store.authenticate
     settled = False
 
@@ -564,14 +608,7 @@ def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
 def test_wrong_or_missing_response_model_cannot_drive_tools(gateway, model, stream):
     client, store, calls, response, _app = gateway
     response["model"] = model
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__execute_action",
-            "call_id": "never-visible",
-            "arguments": "{}",
-        }
-    ]
+    response["output"] = [_tool_call("never-visible")]
     received = post(client, stream=stream)
     assert received.status_code == (200 if stream else 502)
     assert "never-visible" not in received.text
@@ -651,14 +688,7 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
     route = replace(app.state.xiaox_model_route, gateway_kind="litellm")
     app.state.xiaox_model_route = route
     store.binding.metadata["runtime_config"] = route.runtime_identity()
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__request_input",
-            "call_id": "qualified-only",
-            "arguments": "{}",
-        }
-    ]
+    response["output"] = [_tool_call("qualified-only", "mcp__xcmax__request_input")]
 
     def handler(request):
         calls.append(request)
@@ -676,13 +706,7 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
         if proof == "duplicate":
             headers.append(("x-litellm-attempted-fallbacks", "0"))
         if stream:
-            return httpx.Response(
-                200,
-                headers=[*headers, ("content-type", "text/event-stream")],
-                content="data: "
-                + json.dumps({"type": "response.completed", "response": response})
-                + "\n\n",
-            )
+            return _sse([{"type": "response.completed", "response": response}], headers)
         return httpx.Response(200, headers=headers, json=response)
 
     use_model_transport(app, handler)
@@ -704,12 +728,7 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
 @pytest.mark.parametrize("first_identity", [None, "local-agent"])
 def test_stream_tool_frames_wait_for_final_model_and_usage_proof(gateway, first_identity):
     client, store, calls, response, app = gateway
-    item = {
-        "type": "function_call",
-        "name": "mcp__xcmax__execute_action",
-        "call_id": "must-not-escape",
-        "arguments": "{}",
-    }
+    item = _tool_call("must-not-escape")
     frames = []
     if first_identity is not None:
         frames.append(
@@ -737,11 +756,7 @@ def test_stream_tool_frames_wait_for_final_model_and_usage_proof(gateway, first_
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
-        )
+        return _sse(frames)
 
     use_model_transport(app, handler)
     received = post(client, stream=True)
@@ -760,12 +775,7 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
     gateway, stream, terminal, has_usage, terminal_has_tool
 ):
     client, store, calls, response, app = gateway
-    item = {
-        "type": "function_call",
-        "name": "mcp__xcmax__execute_action",
-        "call_id": "failed-turn-proposal",
-        "arguments": "{}",
-    }
+    item = _tool_call("failed-turn-proposal")
     known_usage = dict(response["usage"])
     response.update(status=terminal, output=[item] if terminal_has_tool else [])
     if terminal == "incomplete":
@@ -799,11 +809,7 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
                 ]
             )
         frames.append({"type": f"response.{response['status']}", "response": response})
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
-        )
+        return _sse(frames)
 
     use_model_transport(app, handler)
     received = post(client, stream=stream)
@@ -899,8 +905,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
 
     def broken_stream(request):
         calls.append(request)
-        content = "".join(f"data: {json.dumps(event)}\n\n" for event in (created, bad_event))
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+        return _sse([created, bad_event])
 
     use_model_transport(app, broken_stream)
     received = post(client, stream=True)

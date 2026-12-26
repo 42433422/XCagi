@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, NoReturn, get_args
 
 from fastapi import HTTPException
+from xcagi_core import delta_channel
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
@@ -143,6 +144,7 @@ def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> lis
         for index, item in enumerate(output)
         if item.get("type") == "function_call"
     }
+    tool_ids = {output[i].get("id") for i in final_arguments} - {None}
     retained: list[bytes] = []
     seen: dict[tuple[str, int], str] = {}
     fragments: dict[int, list[str]] = {}
@@ -165,10 +167,15 @@ def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> lis
             "response.function_call_arguments.delta",
             "response.function_call_arguments.done",
         }
+        index, item_id = event.get("output_index"), event.get("item_id")
         if not (item_event or argument_event):
+            if delta_channel(str(kind)) and (
+                index is not None and (type(index) is not int or index in final_arguments)
+                or item_id is not None and (not isinstance(item_id, str) or item_id in tool_ids)
+            ):
+                conflict()
             retained.append(frame)
             continue
-        index = event.get("output_index")
         if type(index) is not int or not 0 <= index < len(output):
             conflict()
         final = output[index]
@@ -185,7 +192,7 @@ def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> lis
         else:
             if (
                 not final.get("id")
-                or event.get("item_id") != final["id"]
+                or item_id != final["id"]
                 or ("name" in event and event["name"] != final["name"])
             ):
                 conflict()

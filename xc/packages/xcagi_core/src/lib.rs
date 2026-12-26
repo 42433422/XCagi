@@ -1,7 +1,16 @@
 //! XCAGI native turn reduction. See NOTICE for Codex 0.171.0 provenance.
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+pub mod admission;
+pub mod employee;
+pub mod memory;
+pub mod recovery;
+mod stream;
+pub mod stuck;
+pub mod task;
+pub use stream::delta_channel;
 
 // Codex app-server-protocol v2/{turn,item}.rs. Only statusless variants
 // may derive their status from the authenticated notification.
@@ -42,12 +51,59 @@ fn assistant_message_is_final(phase: Option<&str>, text: &str) -> bool {
     }
 }
 
-/// One instance per admitted turn. Only the host can attest a durable completion.
+/// Identity-only observations. Transport notifications and committed receipts
+/// use separate instances so a network event cannot authorize a public reply.
+#[derive(Default)]
+#[cfg_attr(feature = "python", pyclass(module = "xcagi_core"))]
+pub struct TurnItems {
+    pending: HashMap<String, String>,
+    completed: HashSet<String>,
+}
+
+#[cfg_attr(feature = "python", pymethods)]
+impl TurnItems {
+    #[cfg(feature = "python")]
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start(&mut self, id: &str, kind: &str) {
+        if !self.completed.contains(id) && !self.pending.contains_key(id) {
+            self.pending.insert(id.to_owned(), kind.to_owned());
+        }
+    }
+
+    pub fn finish(&mut self, id: &str) -> bool {
+        let key = self
+            .pending
+            .remove_entry(id)
+            .map_or_else(|| id.to_owned(), |(key, _)| key);
+        self.completed.insert(key)
+    }
+
+    #[cfg(feature = "python")]
+    fn readback_indices(
+        &self,
+        expected: &str,
+        turn: &Bound<'_, pyo3::types::PyDict>,
+    ) -> PyResult<Vec<usize>> {
+        recovery::python::indices(self, expected, turn)
+    }
+
+    pub fn pending_kind(&self, id: &str) -> Option<&str> {
+        self.pending.get(id).map(String::as_str)
+    }
+
+    pub fn unsettled(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(feature = "python", pyclass(module = "xcagi_core"))]
 pub struct TurnMessages {
-    pending: HashSet<String>,
-    completed: HashSet<String>,
+    items: TurnItems,
     explicit: bool,
     answer: String,
 }
@@ -61,24 +117,21 @@ impl TurnMessages {
     }
 
     pub fn delta(&mut self, id: &str) {
-        if !self.completed.contains(id) && !self.pending.contains(id) {
-            self.pending.insert(id.to_owned());
-        }
+        self.items.start(id, "agentMessage");
     }
 
     pub fn pending(&self, id: &str) -> bool {
-        self.pending.contains(id)
+        self.items.pending_kind(id).is_some()
     }
 
     pub fn unsettled(&self) -> bool {
-        !self.pending.is_empty()
+        self.items.unsettled()
     }
 
     // Online form of sdk/python/_run.py::_final_assistant_response_from_items:
     // last explicit final wins, otherwise keep the last visible unphased message.
     pub fn complete(&mut self, id: &str, text: &str, phase: Option<&str>, settled: bool) {
-        self.pending.remove(id);
-        if !self.completed.insert(id.to_owned()) {
+        if !self.items.finish(id) {
             return;
         }
         if !settled {
@@ -100,21 +153,6 @@ impl TurnMessages {
     }
 }
 
-/// Reject *all* occurrences of an ambiguous identity, including its first appearance.
-#[cfg_attr(feature = "python", pyfunction)]
-pub fn duplicate_ids(ids: Vec<String>) -> HashSet<String> {
-    let mut seen = HashSet::with_capacity(ids.len());
-    let mut duplicates = HashSet::new();
-    for id in ids {
-        if seen.contains(&id) {
-            duplicates.insert(id);
-        } else {
-            seen.insert(id);
-        }
-    }
-    duplicates
-}
-
 #[cfg(feature = "python")]
 #[pymodule]
 fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -122,8 +160,17 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TURN_ENDS", PyFrozenSet::new(m.py(), TURN_ENDS)?)?;
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
+    m.add_function(wrap_pyfunction!(delta_channel, m)?)?;
+    m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
+    m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
+    m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
+    m.add_class::<memory::MemoryQuery>()?;
+    m.add_class::<TurnItems>()?;
     m.add_class::<TurnMessages>()?;
-    m.add_function(wrap_pyfunction!(duplicate_ids, m)?)
+    m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
+    admission::register(m)?;
+    employee::register(m)?;
+    m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)
 }
 
 #[test]

@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
+from xcagi_core import delta_channel
 
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.application.agent_runtime.verification_budget import (
@@ -1039,15 +1040,15 @@ async def forward_responses(request: Request):
     request_phase = "admission"
     observed_requests: set[str] = set()
 
-    def finish_usage(*args: Any, **kwargs: Any) -> None:
+    def finish_usage(usage: dict[str, int] | None, state: str = "completed", **evidence: Any) -> None:
         _finish(
-            *args,
-            **kwargs,
+            store, binding.run_id, request_id, usage=usage, usage_key=usage_key, state=state,
+            **evidence,
             market_route=route if route.gateway_kind == "market" else None,
             platform_receipt=platform_receipt,
             observation=observe("snapshot"),
         )
-        observe("settle", usage=kwargs.get("usage"), state=kwargs.get("state", "completed"))
+        observe("settle", usage=usage, state=state)
 
     def close_slot(error: BaseException | None = None) -> None:
         stack.__exit__(
@@ -1058,7 +1059,7 @@ async def forward_responses(request: Request):
 
     def mark_unknown() -> None:
         if claimed:
-            finish_usage(store, binding.run_id, request_id, usage=None, usage_key=usage_key)
+            finish_usage(None)
 
     async def close_transport(resource: Any, cleanup_deadline: float | None = None) -> None:
         if cleanup_deadline is None:
@@ -1323,16 +1324,7 @@ async def forward_responses(request: Request):
                 # output, and retain the observed identity in the same ledger.
                 usage = response_usage(response)
                 if response.get("status") in _TERMINAL_STATES and usage is not None:
-                    await anyio.to_thread.run_sync(
-                        lambda: finish_usage(
-                            store,
-                            binding.run_id,
-                            request_id,
-                            usage=usage,
-                            usage_key=usage_key,
-                            state="failed",
-                        )
-                    )
+                    await anyio.to_thread.run_sync(finish_usage, usage, "failed")
                 raise ModelGatewayContractError(
                     "model_identity_mismatch",
                     "Gateway returned a missing or unqualified model identity",
@@ -1505,16 +1497,7 @@ async def forward_responses(request: Request):
                 await record_failure(exc)
                 if not is_safe_transport_retry(exc):
                     raise
-                await anyio.to_thread.run_sync(
-                    lambda: finish_usage(
-                        store,
-                        binding.run_id,
-                        request_id,
-                        usage=_ZERO_USAGE,
-                        usage_key=usage_key,
-                        state="failed",
-                    )
-                )
+                await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE, "failed")
                 finished = True
                 if attempt == 3:
                     raise
@@ -1612,16 +1595,7 @@ async def forward_responses(request: Request):
                 and upstream.status_code != 408
                 and not (route.gateway_kind == "market" and upstream.status_code == 409)
             )
-            await anyio.to_thread.run_sync(
-                lambda: finish_usage(
-                    store,
-                    binding.run_id,
-                    request_id,
-                    usage=_ZERO_USAGE if definite else None,
-                    usage_key=usage_key,
-                    state="failed",
-                )
-            )
+            await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE if definite else None, "failed")
             finished = True
             retry_after = (
                 _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
@@ -1664,6 +1638,37 @@ async def forward_responses(request: Request):
             )
         assert upstream is not None and client is not None
         slot_failure = None
+
+        async def settle_response(response, envelope=None):
+            # A streaming provider can put usage on the event envelope.
+            receipt = response if envelope is None or response.get("usage") is not None else envelope
+            usage = response_usage(receipt)
+            await anyio.to_thread.run_sync(
+                lambda: finish_usage(
+                    usage, "completed" if response["status"] == "completed" else "failed",
+                    verification_response=response if verification_job else None,
+                    inventory_response=response if inventory_job and envelope is None else None,
+                )
+            )
+            return usage
+
+        async def check_access():
+            current = await anyio.to_thread.run_sync(lambda: store.authenticate(token, audience="model"))
+            _remaining(current)
+
+        async def check_completion(response, output_started=False):
+            status, reason = response["status"], termination_reason(response)
+            if status == "completed" and reason in {"completed", "tool_calls"}:
+                return True
+            error = ModelGatewayContractError(
+                f"model_response_{status if status != 'completed' else reason}",
+                f"Gateway response ended as {reason}",
+            )
+            await record_failure(error, output_started=output_started)
+            if any(item.get("type") == "function_call" for item in response.get("output", [])):
+                raise error
+            return False
+
         if not body.get("stream"):
             with anyio.fail_after(request_remaining(inference_deadline)), model_body_read():
                 response = strict_json_loads(await upstream.aread())
@@ -1674,35 +1679,12 @@ async def forward_responses(request: Request):
                 raise ModelGatewayContractError(
                     "model_terminal_state_invalid", "Gateway response has no valid terminal state"
                 )
-            usage = response_usage(response)
-            await anyio.to_thread.run_sync(
-                lambda: finish_usage(
-                    store,
-                    binding.run_id,
-                    request_id,
-                    usage=usage,
-                    usage_key=usage_key,
-                    state="completed" if status == "completed" else "failed",
-                    verification_response=response if verification_job else None,
-                    inventory_response=response if inventory_job else None,
-                )
-            )
+            usage = await settle_response(response)
             finished = True
             if usage is None:
                 raise HTTPException(502, "Gateway response omitted verified usage")
-            current = await anyio.to_thread.run_sync(
-                lambda: store.authenticate(token, audience="model")
-            )
-            _remaining(current)
-            reason = termination_reason(response)
-            if status != "completed" or reason not in {"completed", "tool_calls"}:
-                error = ModelGatewayContractError(
-                    f"model_response_{status if status != 'completed' else reason}",
-                    f"Gateway response ended as {reason}",
-                )
-                await record_failure(error)
-                if any(item.get("type") == "function_call" for item in response.get("output", [])):
-                    raise error
+            await check_access()
+            await check_completion(response)
             return JSONResponse(response)
 
         async def events() -> AsyncGenerator[bytes, None]:
@@ -1712,6 +1694,7 @@ async def forward_responses(request: Request):
             identity_verified = False
             output_visible = False
             held: list[bytes] = []
+            held_deltas: list[tuple[str, str]] = []
             held_bytes = 0
             hold_tools = False
             stream_phase = "first_event"
@@ -1747,6 +1730,11 @@ async def forward_responses(request: Request):
                     )
                 except BOUNDARY_ERRORS:
                     pass
+
+            async def publish(channel: str, piece: str) -> None:
+                delta_buffer[channel] = (delta_buffer[channel] + piece)[-4000:]
+                if sum(map(len, delta_buffer.values())) >= 120 or time.monotonic() - delta_last >= 0.8:
+                    await flush_deltas()
 
             try:
                 # The parent owns the execution lease. A live stream uses its existing
@@ -1823,29 +1811,16 @@ async def forward_responses(request: Request):
                             _validate_output_item(payload.get("item"))
                             if (payload.get("item") or {}).get("type") == "function_call":
                                 hold_tools = True
+                        if str(kind).startswith("response.custom_tool_call_input."):
+                            raise _ModelOutputItemError("item_type_not_allowed", item_type="custom_tool_call")
                         if str(kind).startswith("response.function_call_arguments."):
                             hold_tools = True
-                        delta_channel = ""
-                        if (
-                            str(kind).endswith(".delta")
-                            and not str(kind).startswith("response.function_call_arguments.")
-                        ):
-                            delta_channel = (
-                                "reasoning"
-                                if "reasoning" in str(kind) or "summary" in str(kind)
-                                else "reply"
-                            )
-                        if delta_channel:
-                            piece = payload.get("delta")
-                            if isinstance(piece, str) and piece:
-                                delta_buffer[delta_channel] = (
-                                    delta_buffer[delta_channel] + piece
-                                )[-4000:]
-                                if (
-                                    len(delta_buffer["reasoning"]) + len(delta_buffer["reply"]) >= 120
-                                    or time.monotonic() - delta_last >= 0.8
-                                ):
-                                    await flush_deltas()
+                        channel, piece = delta_channel(str(kind)), payload.get("delta")
+                        if channel and isinstance(piece, str) and piece:
+                            if hold_tools:
+                                held_deltas.append((channel, piece))
+                            else:
+                                await publish(channel, piece)
                         if kind in {f"response.{status}" for status in _TERMINAL_STATES}:
                             await flush_deltas()
                             stream_phase = "terminal_output"
@@ -1860,45 +1835,14 @@ async def forward_responses(request: Request):
                             if status == "completed" and hold_tools:
                                 held = _validated_tool_frames(held, response)
                             stream_phase = "settlement"
-                            usage = response_usage(
-                                response if response.get("usage") is not None else payload
-                            )
-                            await anyio.to_thread.run_sync(
-                                lambda: finish_usage(
-                                    store,
-                                    binding.run_id,
-                                    request_id,
-                                    usage=usage,
-                                    usage_key=usage_key,
-                                    state="completed" if status == "completed" else "failed",
-                                    verification_response=response if verification_job else None,
-                                )
-                            )
+                            usage = await settle_response(response, payload)
                             if usage is None:
                                 raise ModelReservationError("Gateway stream omitted verified usage")
                             terminal = True
-                            reason = termination_reason(response)
-                            completed = status == "completed" and reason in {
-                                "completed",
-                                "tool_calls",
-                            }
-                            if not completed:
-                                error = ModelGatewayContractError(
-                                    f"model_response_{status if status != 'completed' else reason}",
-                                    f"Gateway response ended as {reason}",
-                                )
-                                await record_failure(error, output_started=output_visible)
-                                if any(
-                                    item.get("type") == "function_call"
-                                    for item in response.get("output", [])
-                                ):
-                                    raise error
+                            completed = await check_completion(response, output_visible)
                         # Re-check token/session revocation before tool proposals become visible.
                         if kind == "response.output_item.done" or terminal:
-                            current = await anyio.to_thread.run_sync(
-                                lambda: store.authenticate(token, audience="model")
-                            )
-                            _remaining(current)
+                            await check_access()
                         frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
                         if terminal and not completed:
                             # Preserve the provider's known failure for bounded
@@ -1918,6 +1862,10 @@ async def forward_responses(request: Request):
                                 )
                             held.append(frame)
                             if completed:
+                                # Desktop progress and SDK frames share one release decision.
+                                for channel, piece in held_deltas:
+                                    await publish(channel, piece)
+                                await flush_deltas()
                                 output_visible = True
                                 for item_frame in held:
                                     yield item_frame
@@ -2036,14 +1984,7 @@ async def forward_responses(request: Request):
             settle = None
             if claimed and not finished:
                 if reserved and not network_started:
-                    settle = lambda: finish_usage(
-                        store,
-                        binding.run_id,
-                        request_id,
-                        usage=_ZERO_USAGE,
-                        usage_key=usage_key,
-                        state="failed",
-                    )
+                    settle = lambda: finish_usage(_ZERO_USAGE, "failed")
                 else:
                     # A reservation failure can itself be an uncertain remote wallet operation.
                     settle = mark_unknown

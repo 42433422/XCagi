@@ -111,7 +111,7 @@ mkdir -p "$BACKUP_ROOT"
 BACKUP="$BACKUP_ROOT/pre-$TS"
 mkdir -p "$BACKUP"
 
-for item in .build-identity.json app XCAGI alembic alembic.ini config mods mods_admin xcagi_common resources packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+for item in .build-identity.json app XCAGI alembic alembic.ini config mods mods_admin xcagi_common xcagi_core resources packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
   if [[ -e "$DEPLOY_ROOT/$item" ]]; then
     rsync -a "$DEPLOY_ROOT/$item" "$BACKUP/"
   fi
@@ -148,9 +148,11 @@ rollback_from_backup() {
   autonomy_evaluate_action "rollback_release" "rollback:${TARBALL_SHA256:0:16}" || return $?
   fhd_stop_service_for_release "$SERVICE" "restart:rollback:${TARBALL_SHA256:0:16}" || return $?
   log "执行回滚: $BACKUP"
-  for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+  for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common xcagi_core packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
     if [[ -e "$BACKUP/$item" ]]; then
       rsync -a --delete "$BACKUP/$item" "$DEPLOY_ROOT/" || return $?
+    elif [[ "$item" == xcagi_core && -d "$DEPLOY_ROOT/$item" ]]; then
+      mv "$DEPLOY_ROOT/$item" "$TMP/uncommitted-core" || return $?
     fi
   done
   if [[ "$ADMIN_MODS_APPLIED" == 1 && ! -e "$BACKUP/mods_admin" ]]; then
@@ -283,9 +285,7 @@ MODS_GUARD="$TMP/scripts/deploy/lib/mod_tree_guard.py"
   exit 1
 }
 
-# Prove the candidate ABI loads before stopping the current service. Ignore installed packages.
-(cd "$TMP/packages/xcagi_core" && env -u PYTHONPATH "${FHD_SERVICE_PYTHON:-/usr/bin/python3}" -BS -c \
-  'from xcagi_core import TurnMessages, duplicate_ids, observation_status, TURN_ENDS, ITEM_ENDS')
+verify_release_core "$TMP" "${FHD_SERVICE_PYTHON:-/usr/bin/python3}"
 fhd_stop_service_for_release "$SERVICE" "restart:release:${TARBALL_SHA256:0:16}"
 MUTATION_STARTED=1
 python3 "$MODS_GUARD" apply \
@@ -294,7 +294,7 @@ python3 "$MODS_GUARD" apply \
   --state "$MODS_UPDATE_STATE" \
   --previous-archive "$DEPLOY_ROOT/.deploy-last.tar.gz" \
   --deploy-root "$DEPLOY_ROOT"
-for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
+for item in .build-identity.json app XCAGI alembic alembic.ini config mods_admin xcagi_common xcagi_core packages requirements-langgraph-runtime.txt requirements-memory-runtime.txt requirements-base.txt requirements.txt pyproject.toml; do
   if [[ -e "$TMP/$item" ]]; then
     if [[ "$item" == mods_admin ]]; then ADMIN_MODS_APPLIED=1; fi
     rsync -a --delete "$TMP/$item" "$DEPLOY_ROOT/"
@@ -370,7 +370,7 @@ bootstrap_vendored_langgraph() {
   "$service_python" "$DEPLOY_ROOT/scripts/dev/provision_memory_model.py" --verify-only \
     --output "$DEPLOY_ROOT/resources/models/fastembed"
 
-  package_dirs+=("$DEPLOY_ROOT/packages/retort_engine" "$DEPLOY_ROOT/packages/xcagi_core")
+  package_dirs+=("$DEPLOY_ROOT/packages/retort_engine")
   local purelib
   purelib="$($service_python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
   [[ -d "$purelib" ]] || {

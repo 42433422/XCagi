@@ -189,8 +189,10 @@ else
 fi
 # Build the native extension on the release worker, including for skip-pip updates.
 "$MEMORY_PYTHON" -m pip wheel --no-deps --wheel-dir "$STAGING/.memory-build-venv" "$FHD_ROOT/packages/xcagi_core"
-"$MEMORY_PYTHON" -m pip install --no-deps --no-index --no-compile --target "$STAGING/packages/xcagi_core" \
+"$MEMORY_PYTHON" -m pip install --no-deps --no-index --no-compile --target "$STAGING/packages" \
   --find-links "$STAGING/.memory-build-venv" xcagi-core
+# Keep the module beside xcagi_common even with an older or absent LangGraph .pth.
+mv "$STAGING/packages/xcagi_core" "$STAGING/"
 "$MEMORY_PYTHON" "$STAGING/scripts/dev/provision_memory_model.py" \
   --output "$STAGING/resources/models/fastembed"
 rm -rf "$STAGING/.memory-build-venv"

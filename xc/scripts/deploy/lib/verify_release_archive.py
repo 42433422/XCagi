@@ -28,6 +28,8 @@ FORBIDDEN_SUFFIXES = (".pyc", ".pyo")
 REQUIRED_RUNTIME_MEMBERS = {
     ".build-identity.json",
     "requirements-langgraph-runtime.txt",
+    "xcagi_core/__init__.py",
+    "xcagi_core/xcagi_core.abi3.so",
     "templates/admin-vue-dist/index.html",
     "packages/xcagi_langgraph_core/langgraph/graph/state.py",
     "packages/xcagi_langgraph_checkpoint/langgraph/checkpoint/base/__init__.py",

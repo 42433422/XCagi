@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 
+# Check the extracted module before stopping either service, isolated from installed wheels.
+verify_release_core() (
+  cd "$1" || exit 1
+  "$2" -BES - <<'PYCORE'
+from xcagi_core import (
+    ITEM_ENDS, TASK_TERMINAL, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
+    child_budget, delta_channel, detect_tool_loop, dispatch_window, employee_flag,
+    memory_options, native_error_kind, notice_scope, observation_status, perception_options,
+    remaining_scope_budget, task_backoff, task_transition,
+)
+TurnItems.readback_indices
+PYCORE
+)
+
 verify_release_identity_payload() {
   local payload="$1"
   local expected_git_sha="$2"
