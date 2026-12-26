@@ -1,0 +1,157 @@
+//! Merge the original measured intervals before charging uncovered pending time.
+#[cfg(feature = "python")]
+use pyo3::{
+    exceptions::{PyTypeError, PyValueError},
+    prelude::*,
+    types::{PyFloat, PyInt},
+};
+
+type Intervals = Vec<[f64; 2]>;
+
+const INVALID: &str = "original active time budget is invalid";
+
+/// Keep stable ties including signed zero.
+pub fn merge(intervals: &mut Intervals) -> Result<(), &'static str> {
+    if intervals
+        .iter()
+        .flatten()
+        .any(|t| !t.is_finite() || *t < 0.0)
+    {
+        return Err(INVALID);
+    }
+    if intervals.iter().any(|[start, end]| end < start) {
+        return Err("active time interval ends before it starts");
+    }
+    intervals.retain(|[start, end]| end > start);
+    intervals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    intervals.dedup_by(|[start, end], prior| {
+        if *start > prior[1] {
+            return false;
+        }
+        prior[1] = prior[1].max(*end);
+        true
+    });
+    Ok(())
+}
+
+/// Python 3.12+ sum uses Neumaier compensation. Persisted totals are compared exactly.
+pub fn duration(intervals: &[[f64; 2]], compensated: bool) -> f64 {
+    let (mut sum, mut correction) = (0.0_f64, 0.0);
+    for [start, end] in intervals {
+        let delta = end - start;
+        let next = sum + delta;
+        if compensated {
+            correction += (sum.max(delta) - next) + sum.min(delta);
+        }
+        sum = next;
+    }
+    if correction.is_finite() {
+        sum += correction;
+    }
+    sum
+}
+
+#[cfg(feature = "python")]
+fn valid(value: Option<f64>) -> PyResult<f64> {
+    value
+        .filter(|&n| n.is_finite() && n >= 0.0)
+        .ok_or_else(|| PyValueError::new_err(INVALID))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn time_seconds(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyInt>() {
+        valid(value.extract().ok())
+    } else {
+        valid(None)
+    }
+}
+
+#[cfg(feature = "python")]
+fn extend(intervals: &mut Intervals, rows: &Bound<'_, PyAny>) -> PyResult<()> {
+    for item in rows.try_iter()? {
+        let row = item?;
+        let mut pair = match row.try_iter() {
+            Err(err) if err.is_instance_of::<PyTypeError>(row.py()) => {
+                return Err(PyTypeError::new_err(format!(
+                    "cannot unpack non-iterable {} object",
+                    row.get_type().name()?
+                )));
+            }
+            result => result?,
+        };
+        let mut take = |n| {
+            pair.next().transpose()?.ok_or_else(|| {
+                PyValueError::new_err(format!("not enough values to unpack (expected 2, got {n})"))
+            })
+        };
+        let (start, end) = (take(0)?, take(1)?);
+        if pair.next().transpose()?.is_some() {
+            return Err(PyValueError::new_err(
+                "too many values to unpack (expected 2)",
+            ));
+        }
+        intervals.push([time_seconds(&start)?, time_seconds(&end)?]);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn interval_union(intervals: &Bound<'_, PyAny>) -> PyResult<Intervals> {
+    let mut merged = Vec::new();
+    extend(&mut merged, intervals)?;
+    merge(&mut merged).map_err(PyValueError::new_err)?;
+    Ok(merged)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn active_time_totals(
+    state: &Bound<'_, PyAny>,
+    extra: &Bound<'_, PyAny>,
+) -> PyResult<(Intervals, f64, f64)> {
+    let mut measured = Vec::new();
+    extend(&mut measured, &state.get_item("measured")?)?;
+    extend(&mut measured, extra)?;
+    merge(&mut measured).map_err(PyValueError::new_err)?;
+    let compensated = state.py().version_info().minor >= 12;
+    let elapsed = duration(&measured, compensated);
+    let mut pending = Vec::new();
+    let unconfirmed = state.get_item("unconfirmed")?.call_method0("values")?;
+    for row in unconfirmed.try_iter()? {
+        let row = row?;
+        pending.push([
+            time_seconds(&row.get_item("start")?)?,
+            time_seconds(&row.get_item("end")?)?,
+        ]);
+    }
+    let mut reserved = 0.0;
+    if !pending.is_empty() {
+        pending.extend_from_slice(&measured);
+        merge(&mut pending).map_err(PyValueError::new_err)?;
+        reserved = (duration(&pending, compensated) - elapsed).max(0.0);
+    }
+    let total = valid(Some(
+        time_seconds(&state.get_item("initial_seconds")?)? + elapsed,
+    ))?;
+    let legacy = time_seconds(&state.call_method1("get", ("legacy_reserved_seconds", 0))?)?;
+    Ok((measured, total, valid(Some(reserved + legacy))?))
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(time_seconds, m)?)?;
+    m.add_function(wrap_pyfunction!(interval_union, m)?)?;
+    m.add_function(wrap_pyfunction!(active_time_totals, m)?)
+}
+
+#[test]
+fn overlapped_work_is_charged_once() {
+    let mut work = vec![[4., 6.], [1., 4.], [2., 3.], [7., 7.]];
+    merge(&mut work).unwrap();
+    assert_eq!(work, [[1., 6.]]);
+    assert_eq!(duration(&work, true), 5.);
+    assert_eq!(merge(&mut vec![[f64::NAN, 2.]]), Err(INVALID));
+}

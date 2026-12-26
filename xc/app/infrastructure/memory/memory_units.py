@@ -1,16 +1,4 @@
-"""记忆单元：有效期判断与召回重排。
-
-成熟长期记忆的共性是「记忆是带时间与来源的结构化单元」，而不是整段对话。
-本模块只做纯函数，方便离线单测；mem0 适配留在 ``mem0_backend``。
-
-事实元数据约定：
-
-- ``memory_type``：``fact`` / ``utterance``
-- ``source_memory_id`` / ``source_revision``：已确认 MemoryV2 记录及版本
-- ``valid_from`` / ``valid_to``：有效区间，空字符串表示未失效
-- ``superseded_by``：替代它的新记忆 id
-- 模型抽取由 Mem0 提示与 LangChain 解析器生成待确认候选，不在本模块写事实。
-"""
+"""MemoryV2 召回重排。保留来源 ID 和版本，不在此处确认事实。"""
 
 from __future__ import annotations
 
@@ -41,8 +29,7 @@ def expiration_iso(days: int, *, now: datetime | None = None) -> str:
 def normalize_value(value: Any) -> str:
     """归一化值用于 NOOP 判定：去空白、去标点、数字统一。"""
     text = str(value or "").strip().lower()
-    text = re.sub(r"[\s，。；、,;:：\"'“”‘’]", "", text)
-    return text
+    return re.sub(r"[\s，。；、,;:：\"'“”‘’]", "", text)
 
 
 def is_active(metadata: dict[str, Any] | None, *, now: datetime | None = None) -> bool:
@@ -57,10 +44,7 @@ def is_active(metadata: dict[str, Any] | None, *, now: datetime | None = None) -
     expiration = str(meta.get("expiration_date") or "").strip()
     if expiration and expiration[:10] < today:
         return False
-    valid_from = str(meta.get("valid_from") or "").strip()
-    if valid_from and valid_from[:10] > today:
-        return False
-    return True
+    return str(meta.get("valid_from") or "").strip()[:10] <= today
 
 
 def lexical_overlap(query: str, content: str) -> float:
@@ -68,24 +52,17 @@ def lexical_overlap(query: str, content: str) -> float:
     return MemoryQuery(str(query or "")).overlap(str(content or ""))
 
 
-def _recency_weight(
-    metadata: dict[str, Any], *, memory_type: str, now: datetime | None = None
-) -> float:
-    """事实长期稳定；原始轮次随时间缓慢降权，避免旧闲聊挤占预算。"""
-    if memory_type == "fact":
-        return 1.0
-    raw = str(metadata.get("valid_from") or metadata.get("created_at") or "").strip()
+def _age_seconds(meta: dict[str, Any], now: datetime | None) -> float:
+    raw = str(meta.get("valid_from") or meta.get("created_at") or "").strip()
     if not raw:
-        return 1.0
+        return 0.0
     try:
         created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
-        return 1.0
-    base = now or utc_now()
+        return 0.0
     if created.tzinfo is None:
         created = created.replace(tzinfo=UTC)
-    age_days = max(0.0, (base - created).total_seconds() / 86400)
-    return max(0.6, 1.0 - age_days / 365 * 0.4)
+    return ((now or utc_now()) - created).total_seconds()
 
 
 def rank_hits(
@@ -97,43 +74,30 @@ def rank_hits(
 ) -> list[dict[str, Any]]:
     """过滤失效记忆后，按向量 + 词法 + 类型 + 时效重排。"""
     tokens = MemoryQuery(str(query or ""))
-    ranked: list[dict[str, Any]] = []
+    rows = []
     for hit in hits:
         if not isinstance(hit, dict):
             continue
         metadata = hit.get("metadata")
-        meta: dict[str, Any] = metadata if isinstance(metadata, dict) else {}
+        meta = metadata if isinstance(metadata, dict) else {}
         if not is_active(meta, now=now):
             continue
-        content = str(hit.get("content") or "")
-        vector = float(hit.get("score") or 0.0)
-        lexical = tokens.overlap(content)
-        memory_type = str(meta.get("memory_type") or "utterance")
-        type_boost = 0.05 if memory_type == "fact" else 0.0
-        recency = _recency_weight(meta, memory_type=memory_type, now=now)
-        score = (vector + 0.35 * lexical + type_boost) * recency
-        ranked.append(
-            {
-                **hit,
-                "score": round(min(1.0, score), 6),
-                "retrieval": {
-                    "vector": round(vector, 6),
-                    "lexical": round(lexical, 6),
-                    "recency": round(recency, 6),
-                },
-            }
-        )
-    ranked.sort(key=lambda item: (-item["score"], str(item.get("chunk_id") or "")))
-    return ranked[: max(1, int(limit))]
+        content, vector = str(hit.get("content") or ""), float(hit.get("score") or 0.0)
+        fact = str(meta.get("memory_type") or "utterance") == "fact"
+        age = 0.0 if fact else _age_seconds(meta, now)
+        # UTF-8 byte order matches Python code points, including unpaired surrogates.
+        key = str(hit.get("chunk_id") or "").encode("utf-8", "surrogatepass")
+        rows.append((hit, content, vector, fact, age, key))
+    take = min(len(rows), max(1, int(limit)))
+    return [
+        {**hit, "score": score, "retrieval": {
+            "vector": round(vector, 6), "lexical": round(lexical, 6), "recency": round(recency, 6),
+        }}
+        for hit, score, vector, lexical, recency in tokens.rank(rows, take)
+    ]
 
 
 __all__ = [
-    "expiration_iso",
-    "is_active",
-    "iso_at",
-    "lexical_overlap",
-    "normalize_value",
-    "rank_hits",
-    "today_iso",
-    "utc_now",
+    "expiration_iso", "is_active", "iso_at", "lexical_overlap",
+    "normalize_value", "rank_hits", "today_iso", "utc_now",
 ]

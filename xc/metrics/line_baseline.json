@@ -1,5 +1,5 @@
 {
-  "lines": 3123462,
+  "lines": 3123099,
   "updated": "2026-12-27",
-  "note": "Refs #3555: consolidate task, admission, recovery and memory rules in xcagi_core"
+  "note": "Consolidate tool contracts, time accounting, stream order and memory rank in Rust"
 }

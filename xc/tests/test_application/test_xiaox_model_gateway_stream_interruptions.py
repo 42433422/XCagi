@@ -96,20 +96,48 @@ def test_interrupted_stream_preserves_one_original_request(
     assert not store.run.llm_calls and ledger.get_model_wallet("71")["balance_units"] == 68
 
 
-def test_sse_heartbeat_after_event_id_preserves_terminal_receipt(gateway):
+@pytest.mark.parametrize(
+    "vendor,numbers,expected",
+    [
+        ("local", [None, None], [None, None]),
+        ("local", [2**80, 2**80 + 1], [2**80, 2**80 + 1]),
+        ("local", [None, 1], None),
+        ("local", [0, True], None),
+        ("xiaomi", [None, 37, None, 0], [None, 0, 1, 2]),
+        ("xiaomi", [8, 8, 8, None], [0, 1, 2, 3]),
+    ],
+)
+def test_sse_heartbeat_after_event_id_preserves_terminal_receipt(
+    gateway, vendor, numbers, expected
+):
     client, store, calls, response, app = gateway
     created = {"type": "response.created", "response": {**response, "status": "in_progress"}}
     completed = {"type": "response.completed", "response": response}
+    route = replace(app.state.xiaox_model_route, upstream_vendor=vendor)
+    app.state.xiaox_model_route = route
+    store.binding.metadata["runtime_config"] = route.runtime_identity()
+    delta = {"type": "response.output_text.delta", "delta": "a"}
+    events = [created, *[delta.copy() for _ in numbers[2:]], completed]
+    for event, number in zip(events, numbers, strict=True):
+        if number is not None:
+            event["sequence_number"] = number
 
     def handler(request):
         calls.append(request)
-        content = b"id: upstream-1\n" + frame(created) + b": heartbeat\n\n" + frame(completed)
+        content = b"id: upstream-1\n" + b": heartbeat\n\n".join(map(frame, events))
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
 
     use_model_transport(app, handler)
     result = post(client, stream=True)
-    assert '"type": "response.completed"' in result.text and '"type": "error"' not in result.text
     (row,) = store.binding.metadata["model_requests"].values()
+    frames = [json.loads(line[6:]) for line in result.text.splitlines() if line]
+    if expected is None:
+        assert frames[-1]["error"]["code"] == "model_event_sequence_invalid"
+        assert row["state"] == "unknown" and not store.run.llm_calls
+        assert post(client, stream=True).status_code == 409 and len(calls) == 1
+        return
+    assert [e["type"] for e in frames] == [e["type"] for e in events]
+    assert [e.get("sequence_number") for e in frames] == expected
     assert row["state"] == "completed"
     assert len(calls) == len(store.run.llm_calls) == 1
     assert ledger.get_model_wallet("71")["balance_units"] == 98

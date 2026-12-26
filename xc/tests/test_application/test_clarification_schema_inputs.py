@@ -175,7 +175,7 @@ def test_units_are_scoped_to_each_operation_and_item():
     assert [(item["node_id"], item["reason"]) for item in items] == [("b", "multi_unit")]
 
 
-def test_nested_answer_is_atomic_preserves_plan_and_requires_approval(monkeypatch):
+def test_nested_answer_is_atomic_preserves_plan_and_requires_approval(monkeypatch, request):
     from app.application.agent_orchestrator import tool_spec
     from app.application.workflow_registry_app import get_workflow_tool_registry
 
@@ -191,7 +191,8 @@ def test_nested_answer_is_atomic_preserves_plan_and_requires_approval(monkeypatc
         },
     }
     monkeypatch.setitem(tool_spec._SPECIAL_INPUT_SCHEMAS, ("customers", "create"), schema)
-    monkeypatch.setattr(tool_spec, "_SPEC_CACHE", {})
+    tool_spec.invalidate_tool_specs_cache()
+    request.addfinalizer(tool_spec.invalidate_tool_specs_cache)
     target = WorkflowNode(
         "create", "customers", "create", {"unit_name": "客户甲", "contacts": [{}]}
     )
@@ -230,7 +231,7 @@ def test_nested_answer_is_atomic_preserves_plan_and_requires_approval(monkeypatc
     assert continued.metadata["plan"]["plan_id"] == plan_to_dict(plan)["plan_id"]
 
 
-def test_ambiguous_target_and_other_missing_input_are_resolved_separately(monkeypatch):
+def test_ambiguous_target_and_other_missing_input_are_resolved_separately(monkeypatch, request):
     from app.application.agent_orchestrator import tool_spec
     from app.application.workflow_registry_app import get_workflow_tool_registry
 
@@ -240,7 +241,8 @@ def test_ambiguous_target_and_other_missing_input_are_resolved_separately(monkey
     schema["required"] = ["id", "contact_phone"]
     schema["properties"]["contact_phone"] = {"type": "string", "title": "联系电话"}
     monkeypatch.setitem(tool_spec._SPECIAL_INPUT_SCHEMAS, ("customers", "update"), schema)
-    monkeypatch.setattr(tool_spec, "_SPEC_CACHE", {})
+    tool_spec.invalidate_tool_specs_cache()
+    request.addfinalizer(tool_spec.invalidate_tool_specs_cache)
     target = WorkflowNode(
         "update",
         "customers",
