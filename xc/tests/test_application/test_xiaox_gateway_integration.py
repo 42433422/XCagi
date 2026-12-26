@@ -195,6 +195,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         stream_count += 1
         index = stream_count
         if index == 1:
+            assert any(tool.get("name") == "update_plan" for tool in body["tools"])
             item = {
                 "type": "function_call",
                 "id": "fc-fixture-1",

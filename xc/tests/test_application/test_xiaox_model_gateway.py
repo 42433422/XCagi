@@ -552,11 +552,10 @@ def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
             {"type": "function", "name": "request_input", "parameters": {"type": "object"}},
         ],
     }
-    assert (
-        post(client, tools=[{"type": "function", "name": "request_user_input"}, bridge]).status_code
-        == 200
-    )
-    assert json.loads(calls[0].content)["tools"] == [bridge]
+    plan = {"type": "function", "name": "update_plan", "parameters": {"type": "object"}}
+    helper = {"type": "function", "name": "request_user_input"}
+    assert post(client, tools=[helper, bridge, plan]).status_code == 200
+    assert json.loads(calls[0].content)["tools"] == [bridge, plan]
 
 
 @pytest.mark.parametrize("model", [None, "unexpected-fallback-model"])
@@ -924,6 +923,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
 @pytest.mark.parametrize(
     "name,namespace",
     [
+        ("update_plan", None),
         ("request_input", "mcp__xcmax"),
         ("mcp__xcmax__request_input", None),
     ],

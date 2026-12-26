@@ -8,10 +8,10 @@ from fastapi import HTTPException
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
+from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
-# 0.171 registers these local helper functions even when no business permission
-# was granted to them. Keep the model's catalog limited to the bound MCP bridge.
-# Unknown functions still fail admission; this list is tied to the pinned CLI.
+# Native plans only report progress. Business effects still require the bound MCP bridge.
+_FLAT_TOOLS = {"update_plan", *(f"mcp__xcmax__{name}" for name in XIAOX_TOOL_NAMES)}
 _LOCAL_HELPERS = frozenset(
     {
         "list_mcp_resources",
@@ -39,8 +39,6 @@ class _ModelOutputItemError(ValueError):
 
 
 def _validate_tools(tools: Any) -> None:
-    from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
-
     if not isinstance(tools, list):
         raise HTTPException(400, "Invalid model tool list")
     for tool in tools:
@@ -57,10 +55,8 @@ def _validate_tools(tools: Any) -> None:
             _validate_tools(
                 [{**item, "name": f"mcp__xcmax__{item.get('name', '')}"} for item in children]
             )
-        elif tool.get("type") != "function" or name not in {
-            f"mcp__xcmax__{item}" for item in XIAOX_TOOL_NAMES
-        }:
-            raise HTTPException(403, "Only the controlled XCMAX MCP tools are allowed")
+        elif tool.get("type") != "function" or name not in _FLAT_TOOLS:
+            raise HTTPException(403, "Only approved runtime tools are allowed")
 
 
 def _controlled_tools(tools: Any) -> list[dict[str, Any]]:
@@ -80,8 +76,6 @@ def _controlled_tools(tools: Any) -> list[dict[str, Any]]:
 
 
 def _validate_output_item(item: Any) -> None:
-    from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
-
     if not isinstance(item, dict):
         raise _ModelOutputItemError("item_not_object")
     kind = item.get("type")
@@ -101,10 +95,9 @@ def _validate_output_item(item: Any) -> None:
             "item_type_not_allowed", item_type=kind if known_type else "unrecognized"
         )
     name, namespace = item.get("name"), item.get("namespace")
-    flat_names = {f"mcp__xcmax__{tool}" for tool in XIAOX_TOOL_NAMES}
     if isinstance(name, str) and (
         (namespace == "mcp__xcmax" and name in XIAOX_TOOL_NAMES)
-        or (namespace in (None, "") and name in flat_names)
+        or (namespace in (None, "") and name in _FLAT_TOOLS)
     ):
         return
     raise _ModelOutputItemError(
@@ -112,7 +105,7 @@ def _validate_output_item(item: Any) -> None:
         item_type=kind,
         namespace=namespace if namespace in (None, "", "mcp__xcmax") else "unrecognized",
         name=name
-        if isinstance(name, str) and name in flat_names.union(XIAOX_TOOL_NAMES, _LOCAL_HELPERS)
+        if isinstance(name, str) and name in _FLAT_TOOLS.union(XIAOX_TOOL_NAMES, _LOCAL_HELPERS)
         else "unrecognized",
     )
 

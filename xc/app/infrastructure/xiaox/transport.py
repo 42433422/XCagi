@@ -281,7 +281,7 @@ class XiaoxTransport:
             'otel.exporter = "none"',
             "agents.enabled = false",
             "tools.experimental_request_user_input.enabled = false",
-            "tools.update_plan.enabled = false",
+            "tools.update_plan.enabled = true",
             "features.api_key_model_discovery = false",
             "features.api_key_cyber_access_programs = false",
             "features.shell_tool = false",
