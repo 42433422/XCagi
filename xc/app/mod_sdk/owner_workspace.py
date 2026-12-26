@@ -33,6 +33,7 @@ def validate_mod_id(mod_id: str) -> str:
 
 
 _OWNER_READ = {
+    "xcagi-pms": "project.view",
     "xcagi-mes": "mes.view",
     "xcagi-scm": "scm.plan.view",
     "xcagi-qms": "qms.view",
@@ -45,18 +46,33 @@ def module_read_permissions(request: Request, user, codes: set[str], mod_id: str
     permission = _OWNER_READ.get(mod_id)
     if not permission or permission in codes or getattr(request, "method", "") != "GET":
         return codes
-    if getattr(user, "role", "") != "user" or getattr(user, "tier", "") != "enterprise":
-        return codes
     if not request.url.path.startswith(f"/api/mod/{mod_id}/"):
         return codes
     from app.application.tenant_rbac_policy import owner_permission_for_user
     from app.enterprise.private_delivery_binding import load_session_private_delivery_binding
     from app.infrastructure.auth.dependencies import session_id_from_request
 
-    binding = load_session_private_delivery_binding(session_id_from_request(request))
+    sid = session_id_from_request(request)
+    binding = load_session_private_delivery_binding(sid)
+    if mod_id not in binding.get("mod_ids", ()):
+        return codes
+    if getattr(user, "role", "") == "admin":
+        from app.infrastructure.auth.agent_mod_scope import (
+            AgentModAuthorizationError, bind_agent_actor_scope, primary_admin,
+        )
+
+        try:
+            actor = bind_agent_actor_scope(session_id=sid, user_id=str(user.id))
+        except AgentModAuthorizationError:
+            return codes
+        if primary_admin({"_actor_authorization": actor, "user_id": str(user.id),
+                          "tenant_id": str(user.tenant_id)}):
+            return codes | {permission}
+        return codes
+    if getattr(user, "role", "") != "user" or getattr(user, "tier", "") != "enterprise":
+        return codes
     if (
         binding.get("market_user_id") == user.market_user_id
-        and mod_id in binding.get("mod_ids", ())
         and owner_permission_for_user(user)
     ):
         return codes | {permission}

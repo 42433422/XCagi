@@ -96,7 +96,7 @@ def _preferred(root, mid, path):
     if os.path.islink(flat) or not os.path.isfile(os.path.join(flat, "manifest.json")):
         return path
     if no_installation_state(root, mid):
-        for layer in ("system", "tools"):
+        for layer in ("system", "tools", "bridge"):
             parent = os.path.join(root, layer)
             candidate = os.path.join(parent, mid)
             if (

@@ -1,5 +1,5 @@
 {
-  "lines": 3117032,
+  "lines": 3117167,
   "updated": "2026-12-27",
-  "note": "Refs #3412: 按用户要求同步父子任务与工具终态、减少重复推理和等待。复用队列与回执，增加身份核对、原文转交和交付前复核，含并发唤醒与 SQL 回归，计量净增 182 行。"
+  "note": "Bind module workers to signed routes and expose authenticated read receipts; include duplicate-router and long-catalog regressions"
 }

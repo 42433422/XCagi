@@ -97,6 +97,12 @@ def workspace_access(
         raise HTTPException(403, "扩展上下文不匹配")
     user = get_logged_in_user(request)
     scope = enterprise_intelligence_scope(user)
+    if scope is None and permissions and mod_id == "xcagi-pms":
+        from app.mod_sdk.owner_workspace import module_read_permissions
+
+        if permissions[0] in module_read_permissions(request, user, set(), mod_id):
+            _, _, owner = authorized_install(request, mod_id)
+            return owner_workspace(mod_id, owner_id=owner).file_path("business.db"), False
     if scope is None:
         raise HTTPException(403, "需要有效企业账号")
     owner, is_owner = scope

@@ -175,6 +175,18 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
         specs = authorized_tool_specs(ctx)
         tools = discover_mod_tool_declarations()
         assert {tid[5:] for tid in tools} == set(ids)
+        from app.application.tools.mod_tool_registry import _worker_app
+
+        bindings = manager._mounted_mod_routes[ids[0]]
+        other = object()
+        bindings[other] = []
+        assert not discover_mod_tool_declarations(ids[0])
+        token = _worker_app.set(app)
+        try:
+            assert set(discover_mod_tool_declarations()) == set(tools)
+        finally:
+            _worker_app.reset(token)
+            del bindings[other]
         contracts = [s for t in tools.values() for s in t["actions"].values()]
         assert sum(s["read_only"] for s in contracts) == 33
         assert sum(not s["read_only"] and s["risk"] == "high" for s in contracts) == 17
