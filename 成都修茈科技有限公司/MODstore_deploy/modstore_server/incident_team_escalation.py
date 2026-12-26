@@ -19,6 +19,7 @@ from modstore_server.incident_team_escalation_contract import (
     safe_text,
     task_receipt,
 )
+from modstore_server.incident_routing import reconciliation_page
 from modstore_server.models import IncidentEvent, get_session_factory
 from modstore_server.node_coordinator import (
     IncidentClaimLost,
@@ -263,22 +264,13 @@ def reconcile_incident_escalations(*, event_id=None, limit=20, fetcher=None) -> 
     base = _api_base()
     with get_session_factory()() as db:
         query = db.query(IncidentEvent).filter(IncidentEvent.payload_json.contains('"escalations"'))
-        if event_id is not None:
-            query = query.filter(IncidentEvent.id == event_id)
-        after = _CURSOR if event_id is None else 0
-        events = (
-            query.filter(IncidentEvent.id > after).order_by(IncidentEvent.id).limit(limit).all()
-        )
-        if not events and event_id is None:
-            events = query.order_by(IncidentEvent.id).limit(limit).all()
-        items = [(int(ev.id), list(_receipts(object_json(ev.payload_json)))) for ev in events]
-        if event_id is None:
-            _CURSOR = int(events[-1].id) if events else 0
+        diagnostics = {}
+        _CURSOR, items = reconciliation_page(query, event_id, _CURSOR, limit, diagnostics)
     changed = 0
-    for eid, keys in items:
-        for key in keys:
+    for eid, _, data in items:
+        for key in _receipts(data):
             try:
                 changed += _reconcile_one(eid, key, base=base, fetcher=fetcher)
             except RECOVERABLE_ERRORS:
                 continue  # Another owner or unavailable storage; next existing-job tick retries.
-    return {"checked": len(items), "changed": changed}
+    return {"checked": len(items), "changed": changed, **diagnostics}
