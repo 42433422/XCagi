@@ -24,6 +24,12 @@ def is_desktop_mode() -> bool:
     return get_desktop_mode() in {"1", "true", "yes", "on"}
 
 
+def proposal_report_dir() -> Path:
+    if override := os.environ.get("CAPABILITY_PROPOSAL_DIR"):
+        return Path(override)
+    return get_desktop_data_dir() / "test_reports" if is_desktop_mode() else Path("test_reports")
+
+
 def _default_user_data_dir() -> Path:
     system = platform.system().lower()
     if system == "windows":
