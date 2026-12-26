@@ -72,7 +72,7 @@ def install(package, owner="tenant:1"):
     assert result.success, result.message
 
 
-def test_business_modules(host, mod_accounts, signed_runtime_mod):
+def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
     manager, app, _ = host
     root = Path(__file__).resolve().parents[2] / "mods"
     sources = sorted((root / "system").glob("*/manifest.json")) + [
@@ -96,13 +96,18 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod):
             market_user_id=101, market_username="SUNBIRD", entitled_client_mod_ids=set(ids)
         )
         assert manager.load_mod("xcagi-erp-domain-bridge")
+        from fastapi.testclient import TestClient
+
+        from app.fastapi_routes import mod_store_routes as store
         from app.fastapi_routes.mod_store_routes import _installed_by_id
         from app.infrastructure.mods import installed_mod_ids
 
         for file, mid in zip(sources, ids):
             layer = signed_runtime_mod.root / file.parent.parent.name / mid
             layer.mkdir(parents=True)
-            (layer / "manifest.json").write_bytes(file.read_bytes())
+            shipped = json.loads(file.read_text())
+            shipped.pop("ai_tools")
+            (layer / "manifest.json").write_text(json.dumps(shipped))
             if mid not in {"xcagi-bi", "xcagi-long-recorder"}:
                 legacy = signed_runtime_mod.root / mid
                 legacy.mkdir()
@@ -112,12 +117,53 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod):
             assert Path(manager.resolve_mod_directory(mid)) == layer
         assert not set(ids).intersection(_installed_by_id())
         assert not set(ids).intersection(installed_mod_ids())
-        for file, mid in zip(sources, ids):
-            package, _, _ = signed_runtime_mod.build_package(
+        packages = {}
+        items = []
+        for index, file in enumerate(sources, 1):
+            mid = file.parent.name
+            package, _, manifest = signed_runtime_mod.build_package(
                 mod_id=mid, source=file.parent.resolve()
             )
-            install(package, owner="")
+            items.append(
+                {
+                    "id": index,
+                    "pkg_id": mid,
+                    "version": manifest["version"],
+                    "artifact": "mod",
+                    "material_category": "mod_asset",
+                    "product_type": "module",
+                }
+            )
+            packages[f"/api/market/catalog/{index}/download"] = Path(package)
+
+        async def page(**kwargs):
+            return {"items": items, "total": len(items)}
+
+        async def download(path, dest, **kwargs):
+            dest.write_bytes(packages[path].read_bytes())
+
+        monkeypatch.setattr(store, "fetch_market_catalog_page", page)
+        monkeypatch.setattr(store, "catalog_download_to", download)
+        app.include_router(store.router, prefix="/api/mod-store")
+        client = TestClient(app, headers={"X-Session-ID": "mod-session-1"})
+
+        def market():
+            response = client.get(
+                "/api/mod-store/market-catalog?material_category=mod_asset&limit=200&offset=0"
+            )
+            assert response.is_success, response.text
+            rows = response.json()["data"]["items"]
+            assert {row["pkg_id"] for row in rows} == set(ids)
+            return rows
+
+        for item in market():
+            mid = item["pkg_id"]
+            assert not item["is_installed"]
+            data = {k: item[k] for k in ("pkg_id", "version", "package_file", "download_url")}
+            result = client.post("/api/mod-store/install", json=dict(data, activate=True))
+            assert result.is_success and result.json()["success"], result.text
             assert Path(manager.resolve_mod_directory(mid)) == signed_runtime_mod.root / mid
+        assert all(item["is_installed"] for item in market())
         assert set(ids) <= set(_installed_by_id())
         assert set(ids) <= set(installed_mod_ids())
         specs = authorized_tool_specs(ctx)
@@ -140,6 +186,41 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod):
                 )
                 run(ctx, tid, action, params)
             assert receipt.read_bytes() == before
+        denied = client.post("/api/mod-store/uninstall", json={"mod_id": ids[-1]})
+        assert denied.status_code == 403
+        assert ids[-1] in installed_mod_ids()
+        with mod_accounts.sessions.begin() as db:
+            db.get(User, 1).role = "admin"
+            db.get(User, 1).tier = "admin"
+        for mid in reversed(ids):
+            removed = client.post("/api/mod-store/uninstall", json={"mod_id": mid})
+            assert removed.is_success and removed.json()["success"], removed.text
+            assert mid not in installed_mod_ids()
+            assert not discover_mod_tool_declarations(mid)
+        assert not any(item["is_installed"] for item in market())
+        client.close()
+
+
+@pytest.mark.asyncio
+async def test_catalog_identity(host, signed_runtime_mod):
+    from fastapi import HTTPException
+
+    from app.fastapi_routes.mod_store_routes import _packages
+
+    installer = _packages()
+    package, _, _ = signed_runtime_mod.build_package()
+
+    async def download(path, dest, **kwargs):
+        dest.write_bytes(Path(package).read_bytes())
+
+    installer._download = download
+    for selected, version in [("different-mod", "1.0.0"), ("unknown-ui-fixture", "2.0.0")]:
+        with pytest.raises(HTTPException, match="标识或版本") as error:
+            await installer.from_catalog(
+                selected, version, download_path="/api/market/catalog/1/download"
+            )
+        assert error.value.status_code == 409
+    assert not list(signed_runtime_mod.root.glob(".install-receipts/*/receipt.json"))
 
 
 def test_new_signed_mod(host, signed_runtime_mod, monkeypatch):
@@ -164,6 +245,7 @@ def test_new_signed_mod(host, signed_runtime_mod, monkeypatch):
         "query_again": dict(query, path="dup"),
     }
     manifest.update(
+        public_listing=True,
         backend={"entry": "blueprints", "init": "mod_init"},
         ai_tools={tid: {"actions": actions}, "products": {"actions": actions}},
     )
@@ -185,7 +267,17 @@ def register_fastapi_routes(app,mod_id):
     assert set(discover_mod_tool_declarations()[tid]["actions"]) == {"query_items"}
     assert mod_capability_cards(mid, ctx)["tools"][0]["actions"][0]["action"] == "query_items"
     assert not mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
-    assert run(ctx, tid, "query_items", {"limit": 7})["data"] == {"count": 7}
+    from app.application.employee_runtime.tool_scope import (
+        employee_tool_names,
+        resolve_employee_chat_tools,
+    )
+
+    employee = {"tools": [tid]}
+    assert employee_tool_names("operator", employee, {}, ctx) == [tid + ".query_items"]
+    assert resolve_employee_chat_tools("operator", employee, {}, ctx)
+    assert run(
+        dict(ctx, employee_tool_allowlist=[tid + ".query_items"]), tid, "query_items", {"limit": 7}
+    )["data"] == {"count": 7}
     monkeypatch.setenv("XCAGI_DISABLE_MODS", "1")
     assert not get_tool_action_spec(tid, "query_items")
     monkeypatch.delenv("XCAGI_DISABLE_MODS")
@@ -204,8 +296,13 @@ def register_fastapi_routes(app,mod_id):
     monkeypatch.setattr(install_receipts, "PROCESS_ID", "restarted")
     assert mod_manager.ensure_mod_api_ready(mid)
     assert not get_tool_action_spec(tid, "query_items")
+    assert employee_tool_names("operator", employee, {}, ctx) == [tid + ".query_inventory"]
     assert run(ctx, tid, "query_inventory", {"limit": 9})["data"] == {"count": 9}
+    ok, reason, _ = manager.install_mod_package(package, owner_scope="tenant:1")
+    assert not ok and "降级" in reason
+    assert get_tool_action_spec(tid, "query_inventory")
     assert manager.uninstall_mod(mid)[0]
+    assert not employee_tool_names("operator", employee, {}, ctx)
     assert not (signed_runtime_mod.root / ".install-receipts" / mid / "receipt.json").exists()
     assert not mod_capability_cards(mid, ctx)["tools"]
 
@@ -269,9 +366,37 @@ def test_business_write(host, mod_accounts, signed_runtime_mod, area):
     assert not mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
 
     def approved(act, params):
+        from jsonschema import Draft202012Validator
+
+        from app.application.agent_orchestrator.run_models import AgentRun
+        from app.application.employee_runtime.tool_scope import (
+            resolve_employee_chat_tools,
+            resolve_employee_tools,
+        )
+        from app.infrastructure.xiaox.binding import XiaoxBinding
+        from app.infrastructure.xiaox.tools import XiaoxToolBridge
+
+        allowed = [f"{tid}.{act}"]
+        binding = XiaoxBinding(
+            AgentRun(
+                user_id=ctx["user_id"],
+                message=act,
+                metadata={
+                    "runtime_context": ctx,
+                    "xiaox_runtime": {"allowed_actions": allowed},
+                },
+            )
+        )
+        [spec] = XiaoxToolBridge.visible_actions(binding, [])
+        assert (spec.tool_id, spec.action) == (tid, act)
+        manifest = {"tools": allowed}
+        assert not resolve_employee_chat_tools("operator", manifest, {}, ctx)
+        [definition] = resolve_employee_tools("operator", manifest, {}, ctx)
+        payload = {"tool_id": tid, "action": act, "params": params}
+        Draft202012Validator(definition["function"]["parameters"]).validate(payload)
         result = json.loads(
             execute_registered_capability(
-                {"tool_id": tid, "action": act, "params": params},
+                payload,
                 runtime_context=dict(ctx, turn_id=act),
             )
         )

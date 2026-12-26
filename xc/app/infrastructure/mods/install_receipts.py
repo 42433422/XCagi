@@ -168,12 +168,16 @@ def install_extracted(
             and (not signed or _files_match(Path(current["installed_root"]), signed[1]))
         ):
             return bool(current.get("requires_restart"))
-        if (
-            not identical
-            and current
-            and current.get("package_version") == str(manifest.get("version") or "")
-        ):
-            raise ValueError("Mod version already exists with different package bytes")
+        if not identical and current:
+            if current.get("package_version") == str(manifest.get("version") or ""):
+                raise ValueError("Mod version already exists with different package bytes")
+            if signed and current.get("signature_verified") and manifest.get("public_listing"):
+                from .manifest import release_version
+
+                new = release_version(manifest.get("version"))
+                old = release_version(current["package_version"])
+                if not new or not old or new <= old:
+                    raise ValueError("市场安装不能降级或覆盖同版本，请使用版本回滚")
         destination = state / ("pending-" + digest) if was_loaded else target
         archive = state / (digest + ".zip")
         if not archive.exists() or hashlib.sha256(archive.read_bytes()).hexdigest() != digest:

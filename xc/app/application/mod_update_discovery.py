@@ -5,18 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_RELEASE = re.compile(r"[vV]?(\d+(?:\.\d+){1,3})\Z")
-
-
-def release_version(value: Any) -> tuple[int, ...] | None:
-    match = _RELEASE.fullmatch(str(value or "").strip())
-    if not match:
-        return None
-    try:
-        parts = tuple(int(part) for part in match[1].split("."))
-    except ValueError:
-        return None
-    return parts + (0,) * (4 - len(parts))
+from app.infrastructure.mods.manifest import release_version
 
 
 def private_release_digest(row: dict[str, Any]) -> str:

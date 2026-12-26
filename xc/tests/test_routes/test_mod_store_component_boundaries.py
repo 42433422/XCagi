@@ -46,9 +46,6 @@ def package_adapters(
     registry.install_from_package.return_value = (True, "installed employee")
     monkeypatch.setattr(api, "_mod_manager", lambda: manager)
     monkeypatch.setattr(api, "_employee_registry", lambda: registry)
-    monkeypatch.setattr(
-        "app.infrastructure.mods.artifact_package.peek_artifact", lambda _path: "mod"
-    )
     monkeypatch.setattr(api, "normalize_package_zip_path", normalize_package_zip_path)
     monkeypatch.setattr(api, "_normalize_package_zip", normalize_package_zip_path)
     return manager, registry

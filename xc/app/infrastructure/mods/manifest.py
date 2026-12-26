@@ -6,6 +6,7 @@ import importlib
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,6 +15,20 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 from .artifact_constants import ARTIFACT_MOD, normalize_artifact
 
 logger = logging.getLogger(__name__)
+
+
+_RELEASE = re.compile(r"[vV]?(\d+(?:\.\d+){1,3})\Z")
+
+
+def release_version(value: Any) -> tuple[int, ...] | None:
+    match = _RELEASE.fullmatch(str(value or "").strip())
+    if not match:
+        return None
+    try:
+        parts = tuple(int(part) for part in match[1].split("."))
+    except ValueError:
+        return None
+    return parts + (0,) * (4 - len(parts))
 
 
 def _normalize_dependencies(raw: Any) -> dict[str, str]:
@@ -288,8 +303,6 @@ def host_xcagi_version() -> str:
 
 
 def _check_xcagi_version(version_spec: str) -> bool:
-    import re
-
     match = re.match(r">=([\d.]+)", version_spec)
     if match:
         required = match.group(1)

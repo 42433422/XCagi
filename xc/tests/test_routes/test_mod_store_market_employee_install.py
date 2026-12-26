@@ -189,7 +189,8 @@ def test_package_installer_sanitizes_download_path_and_keeps_mandatory_signature
 
     install_calls: list[dict] = []
 
-    def fake_install(path: str, *, verify_signature: bool, activate: bool):
+    def fake_install(path: str, *, verify_signature: bool, activate: bool, expected):
+        assert expected == ("emp-market","1.0.0")
         install_calls.append({"path": path, "verify_signature": verify_signature, "activate": activate})
         return MagicMock(success=True, message="ok", data={})
 

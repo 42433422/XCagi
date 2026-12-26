@@ -134,19 +134,15 @@ def _employee_registry() -> EmployeePackWriter:
     return get_employee_registry()
 
 
-def _artifact(path: str) -> str:
+def _packages() -> PackageInstaller:
     from app.infrastructure.mods.artifact_package import peek_artifact
 
-    return peek_artifact(path)
-
-
-def _packages() -> PackageInstaller:
     return PackageInstaller(
         get_json=catalog_get_json,
         download=catalog_download_to,
         normalize_catalog=_normalize_package_zip,
         normalize_upload=normalize_package_zip_path,
-        artifact=_artifact,
+        artifact=peek_artifact,
         mods=_mod_manager,
         employees=_employee_registry,
         foundation=_install_host_foundation_internal,
