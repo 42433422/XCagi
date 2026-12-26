@@ -134,6 +134,60 @@ void main() {
     }
   });
 
+  testWidgets('product review validates the note and confirms before a single write', (tester) async {
+    final api = _NavApi('admin');
+    final repo = _Repository(api: api)..kind = 'admin'
+      ..menu = [_nav('admin-entitlements','用户管理','business')];
+    await _show(tester,repo);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('市场总览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('商品甲'));
+    await tester.pumpAndSettle();
+    for (final note in ['', '测试下架原因']) {
+      await tester.tap(find.text('下架'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)), note);
+      await tester.tap(find.widgetWithText(FilledButton,'下架'));
+      await tester.pumpAndSettle();
+      if (note.isEmpty) expect(api.decisions,isEmpty);
+    }
+    expect(api.decisions, ['7:delist:测试下架原因']);
+    expect(productActions({'compliance_status':'under_review'}).keys, ['approve','delist']);
+    expect(productActions({'compliance_status':'delisted'}).keys, ['restore']);
+    expect(productActions({'compliance_status':'restricted','is_public':true})['approve'], '解除限制');
+  });
+
+  testWidgets('grant edits read the selected user back and support cancel', (tester) async {
+    final api = _NavApi('admin');
+    final repo = _Repository(api: api)..kind = 'admin'
+      ..menu = [_nav('admin-entitlements','用户管理','business')];
+    await _show(tester,repo);
+    await tester.pumpAndSettle();
+    final entry = find.byKey(const ValueKey('workbench-admin-entitlements'));
+    await tester.scrollUntilVisible(entry, 310, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测试用户'));
+    await tester.pumpAndSettle();
+    for (final confirm in ['取消','确认','确认']) {
+      await tester.tap(find.text('测试模块'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(confirm));
+      await tester.pumpAndSettle();
+      if (confirm == '取消') expect(api.decisions,isEmpty);
+    }
+    expect(api.decisions, ['9:mods:test-mod:true','9:mods:test-mod:false']);
+    expect(api.grantReads,3);
+    await tester.tap(find.text('平台管理员'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认'));
+    await tester.pumpAndSettle();
+    expect(api.decisions.last, '9:admin:null:true');
+  });
+
   testWidgets('owner decisions require permission and explicit confirmation', (tester) async {
     final api = _NavApi('admin');
     final repo = _Repository(api: api)..kind = 'admin'
@@ -640,11 +694,29 @@ class _NavApi extends MobileApiClient {
   }) async {
     if (kind != 'admin') { return super.adminWorkspaceRead(path,
         expectedGeneration: expectedGeneration, expectedBase: expectedBase); }
+    if (path.endsWith('/market/users')) return {'users':[{'id':9,'username':'测试用户','is_admin':false}]};
+    if (path.endsWith('/users/9/mods')) {
+      grantReads++;
+      return {'mod_ids':[if (granted) 'test-mod'], 'user_id':9,'is_enterprise':true};
+    }
+    if (path.endsWith('/assignable-mods')) return {'mods':[{'id':'test-mod','name':'测试模块'}]};
+    if (path.endsWith('/admin/catalog')) return {'items':[{'id':7,'name':'商品甲','is_public':true}]};
     if (path == 'api/ops/autonomy/work-orders') {
       return {'items': [{'wo_id':'WO-1','can_decide':false}, {'wo_id':'WO-2','can_decide':true}]};
     }
     final spec = platformReads.values.firstWhere((spec) => 'api/${spec.$1}' == path);
     return {spec.$2: []};
+  }
+  int grantReads = 0;
+  bool granted = false;
+  @override
+  Future<void> setPlatformPermission(int id,String field,bool enable,int generation,String base,{String? module}) async {
+    decisions.add('$id:$field:$module:$enable');
+    if (module != null) granted = enable;
+  }
+  @override
+  Future<void> reviewProduct(int id,String action,String note,int generation,String base) async {
+    decisions.add('$id:$action:$note');
   }
   final decisions = <String>[];
   @override

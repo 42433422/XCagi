@@ -42,6 +42,14 @@ List<PlatformRecord> platformRows(String page, PlatformRecord response) {
   }).toList();
 }
 
+Map<String,String> productActions(PlatformRecord row) {
+  final state = row['compliance_status'];
+  if (state == 'reviewing' || state == 'under_review') return const {'approve':'通过并上架','delist':'下架'};
+  if (state == 'delisted' || row['is_public'] != true) return const {'restore':'恢复上架'};
+  if (state == 'restricted') return const {'approve':'解除限制','delist':'下架'};
+  return const {'restrict':'限制','delist':'下架'};
+}
+
 class PlatformPanel extends StatefulWidget {
   const PlatformPanel(this.repository, this.page, this.title, this.icon, {super.key});
   final MobileRepository repository;
@@ -55,6 +63,7 @@ class _PlatformPanelState extends State<PlatformPanel> {
   late final session = NativeWorkspaceSession(widget.repository.client)..addListener(_invalidate);
   late Future<List<PlatformRecord>> result = _load();
   String filter = '';
+  Map<String,String> metrics = {};
   int offset = 0;
   bool get paged => const {'market-overview', 'customer-service-tickets'}.contains(widget.page);
 
@@ -82,7 +91,9 @@ class _PlatformPanelState extends State<PlatformPanel> {
     if (page == 'workflow-visualization' || page == 'chat-debug') {
       return [for (final task in await widget.repository.loadTasks(limit: 100))
         {'title': task.title, 'status': task.status, 'task_id': task.taskId, 'updated_at': task.updatedAt,
-         'progress': task.progressPercent, 'description': task.executionTarget}];
+         'progress': task.progressPercent, 'description': task.executionTarget,
+         'assignments':task.employeeAssignments,'execution_status':task.executionStatus,
+         'approval_status':task.approvalStatus,'delivery_status':task.deliveryStatus}];
     }
     final api = platformReads[page]!.$1;
     final response = await session.api.adminWorkspaceRead('api/$api',
@@ -93,6 +104,15 @@ class _PlatformPanelState extends State<PlatformPanel> {
           if (page == 'server-functions') 'limit': '30',
         });
     if (!session.active) throw StateError('账号已切换');
+    final payload = response['data'] ?? response;
+    if (payload is Map) {
+      const names = {'employee_count':'平台员工','market_profile_count':'市场档案','feature_count':'服务功能',
+        'market_connected':'市场连接','total':'记录总数','overall_progress':'总体进度','dataset_count':'知识库',
+        'document_count':'文档总数','chunk_count':'分段总数','count':'记录总数'};
+      metrics = {for (final entry in names.entries) if (payload[entry.key] != null)
+        entry.value: payload[entry.key] is bool ? (payload[entry.key] ? '已连接':'未连接') :
+          '${payload[entry.key]}${entry.key == "overall_progress" ? "%" : ""}'};
+    }
     return platformRows(page, response);
   }
 
@@ -114,28 +134,38 @@ class _PlatformPanelState extends State<PlatformPanel> {
   bool busy = false;
   static const actions = {'approved':'通过', 'held':'暂缓', 'rejected':'拒绝'};
 
-  Future<void> _decide(String id, String decision) async {
+  Future<void> _decide(String id, String decision, {PlatformRecord? product}) async {
+    final label = product == null ? actions[decision]! : productActions(product)[decision]!;
+    final subject = product == null ? '工单' : '商品';
     if (busy || !session.active) return;
     setState(() => busy = true);
     String note = '';
     try {
       final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-        title: Text('确认${actions[decision]}工单？'),
+        title: Text('确认$label$subject？'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(id),
-          if (decision != 'approved')
-            TextField(onChanged: (v) => note = v.trim(), decoration: const InputDecoration(labelText: '说明（选填）')),
+          Text(product == null ? id : '${product['name']} · #$id'),
+          if (const {'rejected','held','restrict','delist'}.contains(decision))
+            TextField(onChanged: (v) => note = v.trim(), decoration: InputDecoration(labelText: decision == 'delist' ? '下架原因（至少 4 个字）' : '说明（选填）')),
         ]),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(actions[decision]!)),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(label)),
         ],
       ));
       if (!mounted || !session.active || confirmed != true) return;
-      await session.api.decidePlatformOrder(id, decision, note,
-          expectedBase: session.base, expectedGeneration: session.generation);
+      if (product == null) {
+        await session.api.decidePlatformOrder(id, decision, note,
+            expectedBase: session.base, expectedGeneration: session.generation);
+      } else {
+        if (decision == 'delist' && note.runes.length < 4) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('下架原因至少 4 个字')));
+          return;
+        }
+        await session.api.reviewProduct(int.parse(id), decision, note, session.generation, session.base);
+      }
       if (mounted && session.active) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('工单 $id 已${actions[decision]}')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$subject $id 已$label')));
         reload();
       }
     } catch (e) {
@@ -159,6 +189,7 @@ class _PlatformPanelState extends State<PlatformPanel> {
     final summary = [for (final key in ['status_label','compliance_status','status','progress','category','version','day','updated_at','description','document_count'])
       if (values.containsKey(key)) key == 'progress' ? '${values[key]}%' : key == 'document_count' ? '${values[key]} 份文档' : values[key]].take(2).join(' · ');
     final task = row['task_id'];
+    final assignments = row['assignments'];
     final progress = row['progress'];
     return Card(elevation: 0, margin: const EdgeInsets.only(bottom: 9), clipBehavior: Clip.antiAlias, child: ExpansionTile(
       leading: Icon(widget.icon, color: Theme.of(context).colorScheme.primary),
@@ -166,6 +197,15 @@ class _PlatformPanelState extends State<PlatformPanel> {
       subtitle: summary.isEmpty ? null : Text(summary, maxLines: 2, overflow: TextOverflow.ellipsis),
       children: [
         if (progress is num) LinearProgressIndicator(value: (progress / 100).clamp(0.0, 1.0)),
+        if (task is String && widget.page == 'workflow-visualization') ...[
+          for (final stage in const {'approval_status':'审批','execution_status':'执行','delivery_status':'交付'}.entries)
+            ListTile(leading: const Icon(Icons.arrow_downward), title: Text(stage.value),
+                trailing: Text(labels[row[stage.key]] ?? row[stage.key]?.toString() ?? '—')),
+          if (assignments is Map)
+            for (final entry in assignments.entries)
+              ListTile(leading: const Icon(Icons.person_outline), title: Text(entry.key.toString()),
+                  subtitle: Text((entry.value as List).join(' → '))),
+        ],
         if (task is String && task.isNotEmpty)
           ListTile(title: const Text('查看执行时间线'), trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) =>
@@ -173,6 +213,10 @@ class _PlatformPanelState extends State<PlatformPanel> {
         if (widget.page == 'approval-hub' && row['can_decide'] == true && row['wo_id'] is String)
           Wrap(children: [for (final action in actions.entries)
             TextButton(onPressed: busy ? null : () => _decide(row['wo_id'] as String, action.key),
+              child: Text(action.value))]),
+        if (widget.page == 'market-overview' && row['id'] is int)
+          Wrap(children: [for (final action in productActions(row).entries)
+            TextButton(onPressed: busy ? null : () => _decide('${row['id']}', action.key, product: row),
               child: Text(action.value))]),
         for (final entry in values.entries)
           ListTile(title: Text(fields[entry.key]!), subtitle: SelectableText(entry.value)),
@@ -195,6 +239,10 @@ class _PlatformPanelState extends State<PlatformPanel> {
       return ListView(padding: const EdgeInsets.all(14), children: [
         if (widget.page == 'data-sources') const ListTile(title: Text('客来来接待绑定'), subtitle: Text('仅限在已绑定的电脑上查看和管理接待账号。以下为已连接设备。')),
         if (widget.page == 'live-studio') const ListTile(title: Text('直播设备'), subtitle: Text('开播和导播需要在电脑端操作')),
+        if (metrics.isNotEmpty) Wrap(spacing: 8, children: [
+          for (final m in metrics.entries) Chip(label: Text('${m.key}  ${m.value}')),
+        ]),
+        if (widget.page == 'chat-debug') const _DebugComparison(),
         if (widget.page == 'xcmax-admin') const ListTile(title: Text('平台员工')),
         if (widget.page == 'chat-debug' || widget.page == 'workflow-visualization')
           const ListTile(title: Text('最近执行记录'), subtitle: Text('展开任务查看执行时间线')),
@@ -202,7 +250,12 @@ class _PlatformPanelState extends State<PlatformPanel> {
             onChanged: (v) => setState(() => filter = v.trim().toLowerCase())),
         const SizedBox(height: 12),
         if (rows.isEmpty) const ListTile(title: Text('暂无匹配记录')),
-        for (int i = 0; i < rows.length; i++) _card(rows[i], i),
+        if (widget.page == 'duty-roster-graph')
+          for (final area in rows.map((r) => r['yuangon_area']).toSet())
+            ExpansionTile(initiallyExpanded: true, title: Text(area?.toString() ?? '未分组'),
+              leading: const Icon(Icons.account_tree_outlined),
+              children: [for (final row in rows.where((r) => r['yuangon_area'] == area)) _card(row, rows.indexOf(row))])
+        else for (int i = 0; i < rows.length; i++) _card(rows[i], i),
         if (paged && (offset > 0 || all.length == 50))
           Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
             TextButton(onPressed: offset == 0 ? null : () => reload(-50), child: const Text('上一页')),
@@ -211,4 +264,34 @@ class _PlatformPanelState extends State<PlatformPanel> {
       ]);
     })),
   );
+}
+
+// Desktop chat-debug/chatDebugSim.js is an offline comparison, never an executor.
+class _DebugComparison extends StatefulWidget {
+  const _DebugComparison();
+  @override
+  State<_DebugComparison> createState() => _DebugComparisonState();
+}
+
+class _DebugComparisonState extends State<_DebugComparison> {
+  String input = '';
+  @override
+  Widget build(BuildContext context) {
+    final printJob = RegExp('打印|打标签').hasMatch(input);
+    final shipment = RegExp('生成|开单|发货单').hasMatch(input);
+    final intent = shipment ? (printJob ? '开单并打印':'开单') : printJob ? '打印'
+        : RegExp('查|价格|型号').hasMatch(input) ? '产品查询' : input.contains('客户') ? '客户查询' : '通用问答';
+    return Card(child: Padding(padding: const EdgeInsets.all(16),child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('对话模拟 · 不执行操作',style: Theme.of(context).textTheme.titleMedium),
+        TextField(onChanged: (v) => setState(() => input = v.trim()),
+          decoration: const InputDecoration(hintText:'输入测试消息，例如开单并打印')),
+        if (input.isNotEmpty) ...[
+          Chip(label: Text(intent)),
+          ListTile(title: const Text('普通模式'), subtitle: Text(shipment && printJob ? '单步响应 → 建议分步执行' : '单步响应 → 可选自动动作')),
+          ListTile(title: const Text('专业模式'), subtitle: Text(['意图识别', '任务规划', if (shipment) '生成发货单',
+              if (printJob) ...['检查打印上下文','分发打印任务'], '汇总结果'].join(' → '))),
+        ],
+      ])));
+  }
 }
