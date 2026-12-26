@@ -114,6 +114,33 @@ def _schema(route, spec):
     return schema
 
 
+def restore_session_tools(context):
+    """A still-valid session may outlive the HTTP routers of the previous host."""
+    if not context or not context.get("_actor_authorization") or _worker_app.get() is not None:
+        return
+    from app.enterprise.mod_entitlements import enterprise_mod_filter_active
+    from app.fastapi_app.factory import current_fastapi_app
+    from app.infrastructure.mods.install_receipts import query_revision
+    from app.infrastructure.mods.mod_manager import get_mod_manager, mount_entitled_client_mod_api_routes
+
+    app = current_fastapi_app()
+    if app is None or query_revision.get() or not enterprise_mod_filter_active():
+        return
+    manager = get_mod_manager()
+    state = Path(manager.mods_root) / ".install-receipts"
+    missing = {p.parent.name for p in state.glob("*/receipt.json")} - manager._http_routes_registered
+    if not missing:
+        return
+    from app.enterprise.private_delivery_binding import load_session_private_delivery_binding
+
+    try:
+        sid = _request(context).headers["x-session-id"]
+    except (KeyError, HTTPException, PermissionError):
+        return
+    if missing.intersection(load_session_private_delivery_binding(sid).get("mod_ids", ())):
+        mount_entitled_client_mod_api_routes(app, sid)
+
+
 def mount_installed_tools(meta):
     """Use the same activation path for mobile, desktop and manager installs."""
     from app.fastapi_app.factory import current_fastapi_app
