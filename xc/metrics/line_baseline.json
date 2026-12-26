@@ -1,5 +1,5 @@
 {
-  "lines": 3123094,
+  "lines": 3123091,
   "updated": "2026-12-27",
-  "note": "Unify workflow order, receipt transitions, request context and MCP/report/workbook contracts in Rust"
+  "note": "Unify Responses model controls, tool definitions, usage accounting and exact spreadsheet chunk evidence in XCAGI Rust"
 }

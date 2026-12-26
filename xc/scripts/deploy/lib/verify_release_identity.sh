@@ -13,9 +13,13 @@ from xcagi_core import (
     remaining_scope_budget, task_backoff, task_transition, EventSequence,
     input_schemas, output_schemas, contract_samples, mcp_schemas, plan_order,
     frozen_context_fields, request_context_capacity, receipt_transition,
+    ModelToolContract, response_usage, prepare_request_input, portable_fallback_body,
+    intake_schemas, attachment_tools, workbook_schemas, workbook_tools, table_batches,
     time_seconds, interval_union, active_time_totals, type_matches, allows_empty_value,
 )
-TurnItems.readback_indices, MemoryQuery.rank, loads(input_schemas())['reports'], loads(mcp_schemas())['assess_task']
+TurnItems.readback_indices, MemoryQuery.rank, EventSequence.stage, EventSequence.forward, EventSequence.verify_tools
+schemas = loads(input_schemas())
+schemas['reports'], schemas['host'], schemas['kellai'], loads(mcp_schemas())['assess_task']
 PYCORE
 )
 

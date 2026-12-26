@@ -13,14 +13,19 @@ pub mod input_schemas;
 pub mod lifecycle;
 pub mod mcp;
 pub mod memory;
+#[cfg(feature = "python")]
+mod model_tools;
 pub mod output_schemas;
 pub mod plan;
 pub mod recovery;
+#[cfg(feature = "python")]
+mod request;
 mod schema;
 mod stream;
 pub mod stuck;
 pub mod task;
 pub mod time_budget;
+pub mod workbook;
 pub use stream::delta_channel;
 
 // Codex app-server-protocol v2/{turn,item}.rs. Only statusless variants
@@ -173,6 +178,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
     context::register(m)?;
+    request::register(m)?;
+    model_tools::register(m)?;
+    workbook::register(m)?;
+    input_schemas::register(m)?;
     mcp::register(m)?;
     plan::register(m)?;
     stream::register(m)?;
@@ -186,6 +195,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
     m.add_class::<memory::MemoryQuery>()?;
+    m.add_function(wrap_pyfunction!(memory::table_batches, m)?)?;
     m.add_class::<TurnItems>()?;
     m.add_class::<TurnMessages>()?;
     m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;

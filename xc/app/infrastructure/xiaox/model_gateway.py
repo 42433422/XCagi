@@ -26,7 +26,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
-from xcagi_core import EventSequence, delta_channel
+from xcagi_core import EventSequence, prepare_request_input, response_usage
+from xcagi_core import portable_fallback_body as _portable_fallback_body
 
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.application.agent_runtime.verification_budget import (
@@ -138,25 +139,7 @@ async def _wait_for_model_retry(request: Request, delay: float) -> bool:
 
 
 _TERMINAL_STATES = frozenset({"completed", "incomplete", "failed"})
-
-
-def response_usage(response: dict[str, Any]) -> dict[str, int] | None:
-    usage = response.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    prompt = usage.get("input_tokens")
-    if prompt is None:
-        prompt = usage.get("prompt_tokens")
-    output = usage.get("output_tokens")
-    if output is None:
-        output = usage.get("completion_tokens")
-    if type(prompt) is not int or type(output) is not int or prompt < 0 or output < 0:
-        return None
-    raw_total = usage.get("total_tokens")
-    total = prompt + output if raw_total is None else raw_total
-    if type(total) is not int or total < prompt + output:
-        return None
-    return {"prompt_tokens": prompt, "completion_tokens": output, "total_tokens": total}
+_TERMINAL_EVENTS = frozenset(f"response.{state}" for state in _TERMINAL_STATES)
 
 
 def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
@@ -181,9 +164,9 @@ def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
     body["model"] = route.model
     text = body.get("text")
     output_format = text.get("format") if isinstance(text, dict) else None
+    xiaomi = route.upstream_vendor.strip().casefold() == "xiaomi"
     if (
-        route.upstream_vendor.strip().casefold() == "xiaomi"
-        and route.model.startswith("mimo-")
+        xiaomi and route.model.startswith("mimo-")
         and isinstance(output_format, dict)
         and output_format.get("type") == "json_schema"
     ):
@@ -217,42 +200,8 @@ def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
         ),
     }
 
-    def text_input(value: Any) -> Any:
-        if isinstance(value, list):
-            return [text_input(item) for item in value]
-        if not isinstance(value, dict):
-            return value
-        kind = value.get("type")
-        opaque_fields = {
-            "input_image": "image_url",
-            "input_file": "file_data",
-            "reasoning": "encrypted_content",
-            "compaction": "encrypted_content",
-        }
-        opaque = opaque_fields.get(kind) if isinstance(kind, str) else None
-        return {key: text_input(item) for key, item in value.items() if key != opaque}
-
-    if route.upstream_vendor.strip().casefold() == "xiaomi":
-        # 小米 MiMo 的 Responses 接口不接受 Codex 的加密推理/压缩占位条目；
-        # 压缩重启后保留这些空壳会导致续跑请求只返回空完成事件。
-        items = prepared.get("input")
-        if isinstance(items, list):
-            prepared["input"] = [
-                item for item in items
-                if not (isinstance(item, dict) and item.get("type") in {"reasoning", "compaction"})
-            ]
-
-    # Bound known text using the existing conservative estimate and route limits.
-    # Native opaque state/media are not text tokens; retain their original bytes
-    # for the SDK/provider rather than defeating compaction with ciphertext size.
-    text = json.dumps(
-        {
-            key: text_input(prepared[key]) if key in {"input", "prompt"} else prepared[key]
-            for key in ("input", "instructions", "tools", "text", "prompt")
-            if key in prepared
-        },
-        ensure_ascii=False,
-    )
+    # The provider keeps media bytes. Only text counts against this estimate.
+    text = json.dumps(prepare_request_input(prepared, xiaomi), ensure_ascii=False)
     estimated = max(estimate_tokens(text), (len(text.encode("utf-8")) + 3) // 4)
     limits = ModelLimits(
         model=route.model,
@@ -262,68 +211,6 @@ def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
     if estimated > limits.input_budget(output_tokens=maximum):
         raise HTTPException(400, "Model request text exceeds the qualified context capacity")
     return prepared
-
-
-def _portable_fallback_body(body: dict[str, Any]) -> bool:
-    """Only self-contained Responses history may cross a qualified model route.
-
-    Provider-side IDs and encrypted reasoning cannot be translated or dropped.
-    Tool result strings stay unchanged; their business data is not a route grant.
-    """
-    if any(body.get(key) for key in ("prompt", "conversation", "previous_response_id")):
-        return False
-    history = body.get("input", [])
-    if isinstance(history, list):
-        calls = {
-            item.get("call_id")
-            for item in history
-            if isinstance(item, dict)
-            and item.get("type") == "function_call"
-            and isinstance(item.get("call_id"), str)
-        }
-        if any(
-            isinstance(item, dict)
-            and item.get("type") == "function_call_output"
-            and (not isinstance(item.get("call_id"), str) or item["call_id"] not in calls)
-            for item in history
-        ):
-            return False
-
-    def portable(value: Any) -> bool:
-        if isinstance(value, list):
-            return all(portable(item) for item in value)
-        if not isinstance(value, dict):
-            return isinstance(value, (str, int, float, bool)) or value is None
-        if any(
-            value.get(key)
-            for key in (
-                "encrypted_content",
-                "encrypted_function_args",
-                "file_id",
-                "container_id",
-                "approval_request_id",
-            )
-        ):
-            return False
-        kind = value.get("type")
-        if kind not in {
-            None,
-            "message",
-            "input_text",
-            "output_text",
-            "function_call",
-            "function_call_output",
-            "refusal",
-        }:
-            return False
-        if kind is None and (
-            value.get("role") not in {"system", "developer", "user", "assistant"}
-            or "content" not in value
-        ):
-            return False  # Includes the SDK's type-optional remote item reference.
-        return all(portable(child) for child in value.values())
-
-    return portable(history)
 
 
 def _bound_remediation_request(body: dict[str, Any], route: ModelRoute, available: int) -> int:
@@ -1266,13 +1153,14 @@ async def forward_responses(request: Request):
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
 
-        async def observe_identity(response: Any) -> None:
+        async def observe_identity(response: Any) -> dict[str, int] | None:
             nonlocal platform_receipt
             if not isinstance(response, dict):
                 raise ModelGatewayContractError(
                     "model_identity_missing", "Gateway response identity is missing"
                 )
-            if route.gateway_kind == "market" and response.get("status") in _TERMINAL_STATES:
+            final = response.get("status") in _TERMINAL_STATES
+            if route.gateway_kind == "market" and final:
                 platform_receipt = response.get("xcagi")
                 if not isinstance(platform_receipt, dict):
                     raise ModelReservationError("Platform terminal settlement receipt is missing")
@@ -1281,10 +1169,11 @@ async def forward_responses(request: Request):
                 raw if isinstance(raw, str) and 0 < len(raw) <= 256 and raw.isprintable() else None
             )
             matches = observed == route.response_model
+            measured = response_usage(response) if final else None
 
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]
-                if response.get("status") in _TERMINAL_STATES:
+                if final:
                     call["provider_response_digest"] = canonical_digest(response)
                 response_id = response.get("id")
                 if call.get("provider_response_id") and response_id != call["provider_response_id"]:
@@ -1299,9 +1188,8 @@ async def forward_responses(request: Request):
                     and response_id.isprintable()
                 ):
                     call["provider_response_id"] = response_id
-                if response.get("status") in _TERMINAL_STATES:
+                if final:
                     call["termination_reason"] = termination_reason(response)
-                    measured = response_usage(response)
                     if matches and measured is not None:
                         call.setdefault(
                             "_context_input_receipt",
@@ -1322,13 +1210,13 @@ async def forward_responses(request: Request):
                 # A complete final response can have known usage despite a
                 # wrong model. Account for that actual attempt, reject all its
                 # output, and retain the observed identity in the same ledger.
-                usage = response_usage(response)
-                if response.get("status") in _TERMINAL_STATES and usage is not None:
-                    await anyio.to_thread.run_sync(finish_usage, usage, "failed")
+                if measured is not None:
+                    await anyio.to_thread.run_sync(finish_usage, measured, "failed")
                 raise ModelGatewayContractError(
                     "model_identity_mismatch",
                     "Gateway returned a missing or unqualified model identity",
                 )
+            return measured
 
         admission_retries_left = 2  # Shared by all physical attempts in this request group.
         for attempt in range(1, 4):
@@ -1639,10 +1527,10 @@ async def forward_responses(request: Request):
         assert upstream is not None and client is not None
         slot_failure = None
 
-        async def settle_response(response, envelope=None):
+        async def settle_response(response, usage, envelope=None):
             # A streaming provider can put usage on the event envelope.
-            receipt = response if envelope is None or response.get("usage") is not None else envelope
-            usage = response_usage(receipt)
+            if envelope is not None and response.get("usage") is None:
+                usage = response_usage(envelope)
             await anyio.to_thread.run_sync(
                 lambda: finish_usage(
                     usage, "completed" if response["status"] == "completed" else "failed",
@@ -1672,14 +1560,14 @@ async def forward_responses(request: Request):
         if not body.get("stream"):
             with anyio.fail_after(request_remaining(inference_deadline)), model_body_read():
                 response = strict_json_loads(await upstream.aread())
-            await observe_identity(response)
+            measured = await observe_identity(response)
             _validate_model_output(response)
             status = response.get("status")
             if status not in _TERMINAL_STATES:
                 raise ModelGatewayContractError(
                     "model_terminal_state_invalid", "Gateway response has no valid terminal state"
                 )
-            usage = await settle_response(response)
+            usage = await settle_response(response, measured)
             finished = True
             if usage is None:
                 raise HTTPException(502, "Gateway response omitted verified usage")
@@ -1693,10 +1581,6 @@ async def forward_responses(request: Request):
             failure = None
             identity_verified = False
             output_visible = False
-            held: list[bytes] = []
-            held_deltas: list[tuple[str, str]] = []
-            held_bytes = 0
-            hold_tools = False
             stream_phase = "first_event"
             stream_frame = 0
             sequence = EventSequence(route.upstream_vendor)
@@ -1770,30 +1654,27 @@ async def forward_responses(request: Request):
                             continue
                         stream_phase = "event_identity"
                         kind = payload.get("type", event.event)
+                        measured = None
                         if "response" in payload:
-                            await observe_identity(payload["response"])
+                            measured = await observe_identity(payload["response"])
                             identity_verified = True
                         if not identity_verified:
                             raise ModelGatewayContractError(
                                 "model_identity_missing",
                                 "Gateway streamed output before its model identity",
                             )
+                        tool = False
                         if kind in {"response.output_item.added", "response.output_item.done"}:
                             stream_phase = "delta_item"
                             _validate_output_item(payload.get("item"))
-                            if (payload.get("item") or {}).get("type") == "function_call":
-                                hold_tools = True
+                            tool = payload["item"].get("type") == "function_call"
                         if str(kind).startswith("response.custom_tool_call_input."):
                             raise _ModelOutputItemError("item_type_not_allowed", item_type="custom_tool_call")
-                        if str(kind).startswith("response.function_call_arguments."):
-                            hold_tools = True
-                        channel, piece = delta_channel(str(kind)), payload.get("delta")
-                        if channel and isinstance(piece, str) and piece:
-                            if hold_tools:
-                                held_deltas.append((channel, piece))
-                            else:
-                                await publish(channel, piece)
-                        if kind in {f"response.{status}" for status in _TERMINAL_STATES}:
+                        piece = payload.get("delta")
+                        channel = sequence.stage(str(kind), tool, piece)
+                        if channel:
+                            await publish(channel, piece)
+                        if kind in _TERMINAL_EVENTS:
                             await flush_deltas()
                             stream_phase = "terminal_output"
                             response = payload.get("response") or {}
@@ -1804,10 +1685,10 @@ async def forward_responses(request: Request):
                                     "model_terminal_state_invalid",
                                     "Gateway terminal event does not match its response state",
                                 )
-                            if status == "completed" and hold_tools:
-                                held = _validated_tool_frames(held, response)
+                            if status == "completed":
+                                sequence.verify_tools(response, _validated_tool_frames)
                             stream_phase = "settlement"
-                            usage = await settle_response(response, payload)
+                            usage = await settle_response(response, measured, payload)
                             if usage is None:
                                 raise ModelReservationError("Gateway stream omitted verified usage")
                             terminal = True
@@ -1816,35 +1697,17 @@ async def forward_responses(request: Request):
                         if kind == "response.output_item.done" or terminal:
                             await check_access()
                         frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
-                        if terminal and not completed:
-                            # Preserve the provider's known failure for bounded
-                            # recovery, without releasing any earlier proposal.
+                        frames, progress = sequence.forward(
+                            frame, completed if terminal else None, route.max_request_bytes, ModelGatewayContractError
+                        )
+                        for channel, piece in progress:
+                            await publish(channel, piece)
+                        if progress:
+                            await flush_deltas()
+                        for item_frame in frames:
                             output_visible = True
-                            yield frame
-                            break
-                        if hold_tools:
-                            # Keep order from the first tool proposal onward.
-                            # A final identity/usage drift must not arrive after
-                            # the runtime has already been given executable work.
-                            held_bytes += len(frame)
-                            if held_bytes > route.max_request_bytes:
-                                raise ModelGatewayContractError(
-                                    "model_tool_stream_too_large",
-                                    "Model tool stream exceeded its bounded buffer",
-                                )
-                            held.append(frame)
-                            if completed:
-                                # Desktop progress and SDK frames share one release decision.
-                                for channel, piece in held_deltas:
-                                    await publish(channel, piece)
-                                await flush_deltas()
-                                output_visible = True
-                                for item_frame in held:
-                                    yield item_frame
-                        else:
-                            output_visible = True
-                            yield frame
-                        if completed:
+                            yield item_frame
+                        if terminal:
                             break
                         # Only an accepted Responses event advances the idle
                         # deadline. Heartbeats and duplicate frames do not.

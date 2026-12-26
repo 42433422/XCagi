@@ -3,7 +3,7 @@
 //! XCAGI's legacy output checks and workflow state declarations.
 use serde_json::{json, Value};
 
-pub(crate) fn object(required: &[&str], mut fields: Value) -> Value {
+pub(crate) fn properties(mut fields: Value) -> Value {
     if let Value::Object(properties) = &mut fields {
         for field in properties.values_mut() {
             if field.is_string() {
@@ -11,7 +11,11 @@ pub(crate) fn object(required: &[&str], mut fields: Value) -> Value {
             }
         }
     }
-    json!({"type":"object", "required":required, "properties": fields})
+    fields
+}
+
+pub(crate) fn object(required: &[&str], fields: Value) -> Value {
+    json!({"type":"object", "required":required, "properties": properties(fields)})
 }
 
 #[cfg(feature = "python")]

@@ -13,14 +13,25 @@ pub fn delta_channel(kind: &str) -> Option<&'static str> {
 use pyo3::{
     intern,
     prelude::*,
-    types::{PyDict, PyInt, PyType},
+    types::{PyBytes, PyDict, PyInt, PyString, PyType},
 };
+
+#[cfg(feature = "python")]
+type Progress = (&'static str, Py<PyString>);
+#[cfg(feature = "python")]
+type Batch = (Vec<Py<PyBytes>>, Vec<Progress>);
 
 /// The first frame selects strict ordering or an unnumbered stream. MiMo can
 /// start numbering late and omit or reset numbers on tool and terminal frames.
 #[cfg(feature = "python")]
+#[derive(Default)]
 #[pyclass(module = "xcagi_core")]
 struct EventSequence {
+    holding: bool,
+    verified: bool,
+    held_bytes: usize,
+    frames: Vec<Py<PyBytes>>,
+    progress: Vec<Progress>,
     mimo: bool,
     unnumbered: bool,
     last: Option<(Py<PyAny>, Py<PyAny>)>,
@@ -33,9 +44,75 @@ impl EventSequence {
     fn new(vendor: &str) -> Self {
         Self {
             mimo: vendor == "xiaomi",
-            unnumbered: false,
-            last: None,
+            ..Self::default()
         }
+    }
+
+    // Reuse the original byte frames and Unicode pieces. No re-encoding at release.
+    fn stage(&mut self, kind: &str, tool: bool, delta: &Bound<'_, PyAny>) -> Option<&'static str> {
+        self.verified = false;
+        self.holding |= tool || kind.starts_with("response.function_call_arguments.");
+        let channel = delta_channel(kind)?;
+        let text = delta.cast::<PyString>().ok()?;
+        if text.len().ok()? == 0 {
+            return None;
+        }
+        if !self.holding {
+            return Some(channel);
+        }
+        self.progress.push((channel, text.clone().unbind()));
+        None
+    }
+
+    fn verify_tools(
+        &mut self,
+        response: &Bound<'_, PyDict>,
+        validate: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        if self.holding {
+            self.frames = validate
+                .call1((std::mem::take(&mut self.frames), response))?
+                .extract()?;
+            self.verified = true;
+        }
+        Ok(())
+    }
+
+    fn forward(
+        &mut self,
+        frame: Bound<'_, PyBytes>,
+        settled: Option<bool>,
+        limit: usize,
+        error: &Bound<'_, PyType>,
+    ) -> PyResult<Batch> {
+        // Only the original terminal failure can escape a rejected proposal.
+        if !self.holding || settled == Some(false) {
+            self.frames.clear();
+            self.progress.clear();
+            return Ok((vec![frame.unbind()], Vec::new()));
+        }
+        let size = frame.as_bytes().len();
+        if size > limit.saturating_sub(self.held_bytes) {
+            return Err(PyErr::from_value(error.call1((
+                "model_tool_stream_too_large",
+                "Model tool stream exceeded its bounded buffer",
+            ))?));
+        }
+        self.held_bytes += size;
+        self.frames.push(frame.unbind());
+        if settled.is_none() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if !self.verified {
+            return Err(PyErr::from_value(error.call1((
+                "model_tool_stream_conflict",
+                "Streamed tool facts were not verified",
+            ))?));
+        }
+        Ok((
+            std::mem::take(&mut self.frames),
+            std::mem::take(&mut self.progress),
+        ))
     }
 
     /// Use the same digest as persisted receipts. Retain just one digest and

@@ -163,6 +163,25 @@ def test_native_paging_fields_are_discoverable_on_original_read_contract():
     assert {"expected_sha256", "cell_range", "offset", "max_rows"} <= properties.keys()
 
 
+def test_public_workbook_actions_share_their_contract_but_not_mutable_inputs(monkeypatch):
+    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
+        workbook_input_schemas,
+    )
+    from app.domain.excel import EXCEL_HEADER_ROW
+
+    monkeypatch.setitem(EXCEL_HEADER_ROW, "minimum", 4)
+    public = excel_tool_specs()[0]["function"]["parameters"]
+    schemas = workbook_input_schemas()
+    read = schemas["excel_analysis", "read"]
+    assert list(read) == ["type", "properties", "required", "anyOf"]
+    assert read["properties"] == {k: v for k, v in public["properties"].items() if k != "action"}
+    read["properties"]["header_row"]["minimum"] = 9
+    assert schemas["excel_analysis", "structure"]["properties"]["header_row"]["minimum"] == 4
+    assert public["properties"]["header_row"] is EXCEL_HEADER_ROW
+    assert schemas["excel_join_compare", "join"]["properties"]["file_paths"]["maxItems"] == 2
+    assert "maxItems" not in schemas["excel_join_compare", "diff"]["properties"]["file_paths"]
+
+
 def test_batch_read_opens_each_file_once_and_merges_previews(owned_workbooks):
     opened, context = owned_workbooks
     result = _registered_router_excel_analysis(

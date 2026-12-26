@@ -177,7 +177,44 @@ fn request_context_capacity<'py>(
     Ok(out)
 }
 
+// Adapt Codex ResponseCompletedUsage to XCAGI's alternate field names.
+// Keep integer precision and distinguish an absent measurement from a real zero.
+#[pyfunction]
+fn response_usage<'py>(response: &Obj<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let py = response.py();
+    let usage = field!(response, "usage");
+    macro_rules! tokens {
+        ($name:literal, $alias:literal) => {{
+            let mut value = field!(usage, $name);
+            if value.is_none() {
+                value = field!(usage, $alias);
+            }
+            count(value, 0)?
+        }};
+    }
+    let prompt = tokens!("input_tokens", "prompt_tokens");
+    let output = tokens!("output_tokens", "completion_tokens");
+    if prompt.is_none() || output.is_none() {
+        return Ok(None);
+    }
+    let sum = prompt.add(&output)?;
+    let total = field!(usage, "total_tokens");
+    let total = if total.is_none() {
+        sum
+    } else if total.is_exact_instance_of::<PyInt>() && total.ge(sum)? {
+        total
+    } else {
+        return Ok(None);
+    };
+    let out = PyDict::new(py);
+    out.set_item(intern!(py, "prompt_tokens"), prompt)?;
+    out.set_item(intern!(py, "completion_tokens"), output)?;
+    out.set_item(intern!(py, "total_tokens"), total)?;
+    Ok(Some(out))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(response_usage, m)?)?;
     m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
     m.add_function(wrap_pyfunction!(request_context_capacity, m)?)
 }
