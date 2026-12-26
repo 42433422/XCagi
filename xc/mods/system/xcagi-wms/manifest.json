@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-wms": {"parameters": "fastapi", "permission": "shipment.view", "actions": {"query_sources": {"method": "GET", "path": "sources", "risk": "low", "read_only": true}, "query_tasks": {"method": "GET", "path": "tasks", "risk": "low", "read_only": true}, "query_warehouses": {"method": "GET", "path": "warehouses", "risk": "low", "read_only": true}, "query_stock": {"method": "GET", "path": "stock", "risk": "low", "read_only": true}, "create_task": {"method": "POST", "path": "tasks", "risk": "high", "read_only": false, "description": "创建仓储任务", "permissions": ["shipment.edit"], "readback": "tasks/{task_id}"}}}},
   "id": "xcagi-wms",
   "name": "WMS 仓储管理",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "成都修茈科技有限公司",
   "description": "跨行业仓储工作台，按仓库和库位办理仓储作业，复用企业 ERP 库存台账。",
   "artifact": "mod",

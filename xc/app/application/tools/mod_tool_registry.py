@@ -1,4 +1,4 @@
-"""Project mounted Mod GET contracts through the existing workflow tool registry."""
+"""Project signed, mounted Mod contracts through the existing workflow tool registry."""
 
 from __future__ import annotations
 
@@ -12,102 +12,121 @@ from pydantic import TypeAdapter
 
 from app.http.route_inventory import iter_effective_routes
 
-# Existing releases predate ai_tools. These are audited JSON reads, never
-# guessed from verbs or copied from a caller-provided URL.
-_READS = {
-    "attendance-industry": "departments schedules employees records",
-    "xcagi-bi": "report orders",
-    "xcagi-crm": "summary",
-    "xcagi-crm-after-sales": "customers tickets",
-    "xcagi-crm-sales-planning": "opportunities",
-    "xcagi-fms": "dashboard receivables payables transactions",
-    "xcagi-hrm": "summary departments employees",
-    "xcagi-mes": "orders boms warehouses",
-    "xcagi-oa": "flows requests",
-    "xcagi-pms": "workspace",
-    "xcagi-qms": "inspections",
-    "xcagi-scm": "plan warehouses suppliers",
-    "xcagi-tms": "waybills",
-    "xcagi-wms": "sources tasks warehouses stock",
-    "xcagi-long-recorder": "status",
-}
+
+def _contract(meta):
+    tool = (meta.ai_tools or {}).get("mod__" + meta.id)
+    return tool if isinstance(tool, dict) else {}
 
 
-_GRANTS = {
-    "xcagi-bi": "tool.reports.sales_summary",
-    "xcagi-crm": "customer.view",
-    "xcagi-crm-after-sales": "customer.view",
-    "xcagi-crm-sales-planning": "customer.view",
-    "xcagi-tms": "shipment.view",
-    "xcagi-wms": "shipment.view",
-    "xcagi-fms": "tool.finance.ledger_query",
-    "xcagi-mes": "mes.view",
-    "xcagi-qms": "qms.view",
-    "xcagi-scm": "scm.plan.view",
-    "xcagi-pms": "project.view",
-}
+def _actions(meta):
+    from collections import Counter
+
+    tool = _contract(meta)
+    actions = tool.get("actions")
+    if not isinstance(actions, dict):
+        return {}
+    valid = {}
+    for name, spec in actions.items():
+        if not isinstance(spec, dict) or not isinstance(name, str):
+            continue
+        method, path = spec.get("method"), spec.get("path")
+        if not isinstance(spec.get("identity", {}), dict) or not isinstance(
+            spec.get("collection", ""), str
+        ):
+            continue
+        if not isinstance(path, str) or not re.fullmatch(
+            r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{[a-z_]+(?::int)?\}))*", path
+        ):
+            continue
+        if method == "GET":
+            if (
+                spec.get("risk") != "low"
+                or spec.get("read_only") is not True
+                or not re.fullmatch(r"query_[a-z0-9_]+", name)
+            ):
+                continue
+        elif (
+            method not in ("POST", "PUT", "PATCH", "DELETE")
+            or spec.get("risk") != "high"
+            or spec.get("read_only") is not False
+            or not re.fullmatch(r"(create|update|delete|approve|reject)_[a-z0-9_]+", name)
+            or not isinstance(tool.get("permission"), str)
+            or not tool.get("permission")
+            or not isinstance(spec.get("description"), str)
+            or not spec.get("description")
+            or not isinstance(spec.get("readback"), str)
+            or not re.fullmatch(
+                r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{[a-z_]+(?::int)?\}))+", spec["readback"]
+            )
+            or "{" not in spec["readback"]
+            or not isinstance(spec.get("permissions"), list)
+        ):
+            continue
+        permissions = spec.get("permissions", [])
+        if isinstance(permissions, list) and all(isinstance(g, str) and g for g in permissions):
+            valid[name] = spec
+    counts = Counter((v["method"], v["path"]) for v in valid.values())
+    return {k: v for k, v in valid.items() if counts[v["method"], v["path"]] == 1}
 
 
-def _schema(route):
+def _schema(route, spec):
     properties, required = {}, []
-    if route.dependant.body_params:
-        return None
     for field in get_flat_params(route.dependant):
-        if field.field_info.in_.value != "query" or field.alias in {
+        if field.field_info.in_.value not in ("path", "query") or field.alias in {
             "tenant_id",
             "user_id",
             "session_id",
             "owner_id",
             "mod_id",
+            "body",
+            "_runtime_context",
         }:
             return None
         properties[field.alias] = TypeAdapter(field.field_info.rebuild_annotation()).json_schema()
         if field.field_info.is_required():
             required.append(field.alias)
-    return {
+    schema = {
         "type": "object",
         "properties": properties,
         "required": required,
         "additionalProperties": False,
     }
+    if route.dependant.body_params:
+        if spec["read_only"] or len(route.dependant.body_params) != 1:
+            return None
+        body = TypeAdapter(
+            route.dependant.body_params[0].field_info.rebuild_annotation()
+        ).json_schema()
+        if body.get("type") != "object" and not body.get("$defs"):
+            return None
+        if not body.get("properties") and not body.get("$defs"):
+            body = spec.get("body")
+            if not isinstance(body, dict) or body.get("additionalProperties") is not False:
+                return None
+        if "$defs" in body:
+            schema["$defs"] = body.pop("$defs")
+        properties["body"] = body
+        required.append("body")
+    return schema
 
 
-def _reads(meta):
-    mid = meta.id
-    if meta.ai_tools is None:
-        return {"query_" + name: name for name in _READS.get(mid, "").split()}
-    tool = meta.ai_tools.get("mod__" + mid)
-    actions = tool.get("actions") if isinstance(tool, dict) else None
-    if not isinstance(actions, dict):
-        return {}
-    paths = {}
-    for name, spec in actions.items():
-        if not isinstance(spec, dict):
-            continue
-        path = spec.get("path")
-        if (
-            spec.get("read_only") is True
-            and spec.get("risk") == "low"
-            and spec.get("method") == "GET"
-            and re.fullmatch(r"query_[a-z0-9_]+", name)
-            and isinstance(path, str)
-            and re.fullmatch(r"[a-z0-9_-]+(?:/[a-z0-9_-]+)*", path)
-        ):
-            paths.setdefault(name, path)
-    return {k: v for k, v in paths.items() if list(paths.values()).count(v) == 1}
-
-
-def mount_installed_queries(meta):
-    """Mount on activation, before any page visit, leaving staged upgrades untouched."""
-    from app.infrastructure.mods.manifest import ModMetadata
+def mount_installed_tools(meta):
+    """Use the same activation path for mobile, desktop and manager installs."""
+    from app.fastapi_app.factory import current_fastapi_app
     from app.infrastructure.mods.mod_manager import ensure_mod_api_ready
 
-    if not isinstance(meta, ModMetadata) or not _reads(meta):
+    if not meta or not meta.ai_tools or current_fastapi_app() is None:
         return True
-    from app.infrastructure.mods.install_receipts import read_verified_install
-
-    installed = read_verified_install(meta.id)
-    return bool(installed and (installed["requires_restart"] or ensure_mod_api_ready(meta.id)))
+    actions = _actions(meta)
+    if not actions or not ensure_mod_api_ready(meta.id):
+        return False
+    return (
+        actions.keys()
+        == discover_mod_tool_declarations(meta.id)
+        .get("mod__" + meta.id, {})
+        .get("actions", {})
+        .keys()
+    )
 
 
 def _mounted(only=None):
@@ -118,32 +137,46 @@ def _mounted(only=None):
         return
     manager = get_mod_manager()
     for mid, bindings in tuple(manager._mounted_mod_routes.items()):
-        if only and only != mid:
+        if only and mid != only:
             continue
         meta = manager.get_mod(mid)
         if not meta or mid not in manager._http_routes_registered or len(bindings) != 1:
             continue
-        app, routes = next(iter(bindings.items()))
-        paths = _reads(meta)
-        if not paths:
+        actions = _actions(meta)
+        if not actions:
             continue
+        app, routes = next(iter(bindings.items()))
         live = {id(r) for r in app.router.routes}
-        active = [r for r in routes if id(r) in live]
-        reads = [r for r in iter_effective_routes(active) if "GET" in (r.methods or ())]
-        for action, path in paths.items():
-            matches = [r for r in reads if r.path == f"/api/mod/{mid}/{path}"]
+        active = list(iter_effective_routes([r for r in routes if id(r) in live]))
+        for name, spec in actions.items():
+            if (
+                not spec["read_only"]
+                and sum(
+                    "GET" in (r.methods or ()) and r.path == f"/api/mod/{mid}/" + spec["readback"]
+                    for r in active
+                )
+                != 1
+            ):
+                continue
+            matches = [
+                r
+                for r in active
+                if spec["method"] in (r.methods or ())
+                and r.path == f"/api/mod/{mid}/" + spec["path"]
+            ]
             if (
                 len(matches) == 1
                 and matches[0].include_in_schema
                 and hasattr(matches[0].original_route, "dependant")
             ):
-                yield mid, meta, app, matches[0], action
+                yield mid, meta, app, matches[0], name
 
 
 def discover_mod_tool_declarations(only=None):
     result = {}
     for mid, meta, _, route, action in _mounted(only):
-        schema = _schema(route.original_route)
+        spec = _contract(meta)["actions"][action]
+        schema = _schema(route.original_route, spec)
         if schema is None:
             continue
         tool = result.setdefault(
@@ -151,11 +184,11 @@ def discover_mod_tool_declarations(only=None):
             {"mod_id": mid, "owner_mod_id": mid, "description": meta.name, "actions": {}},
         )
         tool["actions"][action] = {
-            "risk": "low",
-            "read_only": True,
-            "idempotent": True,
+            "risk": spec["risk"],
+            "read_only": spec["read_only"],
+            "idempotent": spec["read_only"],
             "input_schema": schema,
-            "description": f"{meta.name} 查询 {action[6:]}",
+            "description": meta.name + " " + (spec.get("description") or "查询 " + action[6:]),
             "version": meta.version,
         }
     return result
@@ -191,13 +224,7 @@ def authorize(request, mid):
     shipped = Path(__file__).resolve().parents[3] / "mods"
     if mid == "xcagi-erp-domain-bridge" and root == shipped / "bridge" / mid:
         return (mid, "bridge", "")
-    if mid == "attendance-industry":
-        from app.mod_sdk.industry_seed import open_industry_seed_mod_ids
-
-        seed = shipped / "system" / mid
-        if mid in open_industry_seed_mod_ids() and root == seed:
-            return (mid, "seed", "")
-    install, _, _ = authorized_install(request, mid)
+    install, _, _ = authorized_install(request, mid, active=True)
     revision = (mid, install["package_sha256"], install["runtime_process_id"])
     if (
         install["runtime_status"] != "running"
@@ -262,6 +289,7 @@ def restore_revision(snapshot, context):
 
 def visible_actions(context, ids, actor, permissions):
     from app.application.tenant_rbac_policy import owner_permission_for_user
+    from app.infrastructure.mods.mod_manager import get_mod_manager
     from app.mod_sdk.owner_workspace import module_read_permissions
 
     if not ids:
@@ -276,39 +304,113 @@ def visible_actions(context, ids, actor, permissions):
             authorize(request, mid)
             tool_id = "mod__" + mid
             grants = set(permissions or ())
-            grant = _GRANTS.get(mid)
-            if grant and permissions is not None and grant not in grants:
-                scope = dict(request.scope, path=f"/api/mod/{mid}/")
-                if grant not in module_read_permissions(
-                    Request(scope), actor, grants, mid
-                ) and not (mid == "xcagi-pms" and owner_permission_for_user(actor)):
-                    continue
-            if mid.startswith("xcagi-crm-"):
-                authorize(request, "xcagi-crm")
+            meta = get_mod_manager().get_mod(mid)
+            if not meta:
+                continue
+            tool = _contract(meta)
+            grant = tool.get("permission", "session")
+            if tool.get("requires_mod"):
+                authorize(request, tool["requires_mod"])
+            actions = _actions(meta)
             for action in ids[mid]:
+                spec = actions.get(action)
+                if not spec:
+                    continue
+                if spec.get("owner_only") and not owner_permission_for_user(actor):
+                    continue
                 if permissions is not None:
-                    if (
-                        mid == "xcagi-bi"
-                        and action == "query_orders"
-                        and "tool.sales.query" not in grants
-                    ):
+                    if not set(spec.get("permissions", [])) <= grants:
                         continue
-                    if (
-                        mid == "xcagi-scm"
-                        and action in {"query_warehouses", "query_suppliers"}
-                        and not {"tool.purchase.create_order", "tool.purchase.query_orders"}
-                        <= grants
-                    ):
-                        continue
+                    if grant != "session" and grant not in grants:
+                        scope = dict(request.scope, path=f"/api/mod/{mid}/")
+                        if not spec["read_only"] or (
+                            grant not in module_read_permissions(Request(scope), actor, grants, mid)
+                            and not (
+                                tool.get("owner_read") is True and owner_permission_for_user(actor)
+                            )
+                        ):
+                            continue
                 visible.add((tool_id, action))
         except (HTTPException, PermissionError, ValueError):
             continue
     return visible
 
 
-async def execute_mod_query(tool_id, action, params, context):
+async def _invoke(app, request, method, path, query=None, body=None):
     import httpx
 
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost", trust_env=False
+    ) as client:
+        response = await client.request(
+            method, path, params=query, json=body, headers=request.headers
+        )
+    if response.is_success and response.headers.get("content-type", "").startswith(
+        "application/json"
+    ):
+        data = response.json()
+        return (
+            data
+            if isinstance(data, dict) and "success" in data
+            else {"success": True, "data": data}
+        )
+    return {
+        "success": False,
+        "error_code": "mod_query_failed",
+        "status": response.status_code,
+    }
+
+
+def verify_mod_effect(step, output, context):
+    from app.application.capability_catalog import authorized_tool_specs
+    from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable
+    from app.domain.task_lifecycle.verification_receipt_shape import _report
+
+    mid = step.tool_id[5:]
+    data = output.get("data")
+    if isinstance(data, dict) and (step.tool_id, step.action) in authorized_tool_specs(context):
+        for _, meta, app, _, name in _mounted(mid):
+            if name != step.action:
+                continue
+            spec = _actions(meta)[name]
+            path = spec["readback"]
+            for field in re.findall(r"\{([a-z_]+)(?::int)?\}", path):
+                value = data.get(spec.get("identity", {}).get(field, "id"))
+                if (
+                    type(value) not in (str, int)
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]+", str(value))
+                    or str(step.params.get(field, value)) != str(value)
+                ):
+                    return _report("failed", "mod_identity_mismatch", mid)
+                path = re.sub(r"\{" + field + r"(?::int)?\}", str(value), path)
+            request = _request(context)
+            authorize(request, mid)
+            result = _run_awaitable(_invoke(app, request, "GET", f"/api/mod/{mid}/" + path))
+            if not result.get("success") or "data" not in result:
+                break
+            row = result["data"]
+            if spec.get("collection"):
+                rows = row.get(spec["collection"]) if isinstance(row, dict) else None
+                if not isinstance(rows, list):
+                    break
+                row = rows[0] if rows else None
+            if spec["method"] == "DELETE":
+                matched = row is None and not spec.get("collection")
+            else:
+                matched = (
+                    isinstance(row, dict)
+                    and len(data) > 1
+                    and all(k in row and row[k] == v for k, v in data.items())
+                )
+            if matched:
+                return _report(
+                    "verified", "mod_result_verified", mid, action=name, version=meta.version
+                )
+            return _report("failed", "mod_result_mismatch", mid)
+    return _report("inconclusive", "mod_readback_unavailable", mid)
+
+
+async def execute_mod_action(tool_id, action, params, context, *, managed=False):
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.agent_orchestrator.tool_spec import validate_tool_call
 
@@ -318,7 +420,13 @@ async def execute_mod_query(tool_id, action, params, context):
     denied = actor_tool_denial(tool_id, action, context, params)
     if denied:
         return denied
-    for mid, _, app, route, name in _mounted(tool_id[5:]):
+    from app.application.capability_catalog import authorized_tool_specs
+
+    if (tool_id, action) not in authorized_tool_specs(
+        context, specs={(tool_id, action): checked.spec}
+    ):
+        return {"success": False, "error_code": "mod_permission_denied"}
+    for mid, meta, app, route, name in _mounted(tool_id[5:]):
         if tool_id != "mod__" + mid or name != action:
             continue
         if (context.get("_mod_authorization") or {}).get("mod_id", mid) != mid:
@@ -326,24 +434,18 @@ async def execute_mod_query(tool_id, action, params, context):
         try:
             request = _request(context)
             authorize(request, mid)
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://localhost", trust_env=False
-            ) as client:
-                response = await client.get(route.path, params=params, headers=request.headers)
-            if response.status_code == 200 and response.headers.get("content-type", "").startswith(
-                "application/json"
-            ):
-                data = response.json()
-                return (
-                    data
-                    if isinstance(data, dict) and "success" in data
-                    else {"success": True, "data": data}
-                )
-            return {
-                "success": False,
-                "error_code": "mod_query_failed",
-                "status": response.status_code,
-            }
+            spec = _actions(meta)[action]
+            if not spec["read_only"] and not managed:
+                return {"success": False, "error_code": "approval_scope_required"}
+            query = dict(params)
+            body = query.pop("body", None)
+            path = route.path
+            for field in route.original_route.dependant.path_params:
+                value = str(query.pop(field.alias, ""))
+                if not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
+                    return {"success": False, "error_code": "invalid_path_parameter"}
+                path = re.sub(r"\{" + re.escape(field.alias) + r"(?::int)?\}", value, path)
+            return await _invoke(app, request, spec["method"], path, query, body)
         except (PermissionError, HTTPException, ValueError):
             break
     return {

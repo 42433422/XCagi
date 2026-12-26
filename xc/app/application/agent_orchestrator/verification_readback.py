@@ -602,8 +602,10 @@ def verify_independent_result(
         "correct",
         "delete",
     }
+    mod_write = step.tool_id.startswith("mod__") and not step.action.startswith("query_")
     if not (
-        action in {("customers", "create"), ("products", "create")}
+        mod_write
+        or action in {("customers", "create"), ("products", "create")}
         or catalog_action
         or file_action
         or attachment_read
@@ -654,6 +656,10 @@ def verify_independent_result(
             actor = _bound_actor(context)
         except AgentModAuthorizationError:
             return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
+        if mod_write:
+            from app.application.tools.mod_tool_registry import verify_mod_effect
+
+            return verify_mod_effect(step, output, context)
         from app.application.admin_control.solution_reception import (
             checked_output,
             reception_action,

@@ -73,6 +73,16 @@ def _check_employee_duplicate(conn, fields, owner, employee_id=0):
         raise sqlite3.IntegrityError("duplicate personnel")
 
 
+def _department(conn, owner, department_id):
+    return conn.execute(
+        "SELECT d.id, d.department, d.main_department, d.attendance_group, "
+        "(SELECT COUNT(*) FROM attendance_employees e WHERE e.department = d.department "
+        "AND e.owner_user_id = d.owner_user_id AND e.hrm_departed_at IS NULL) AS employee_count "
+        "FROM attendance_departments d WHERE d.id = ? AND d.owner_user_id = ?",
+        (department_id, owner),
+    ).fetchone()
+
+
 def _check_department_duplicate(conn, department, owner, department_id=0):
     if conn.execute(
         "SELECT 1 FROM attendance_departments "
@@ -336,6 +346,16 @@ def register(router, *, logger, get_database_path) -> None:
         finally:
             conn.close()
 
+    @router.get("/departments/{department_id}", response_model=None)
+    async def get_department(request: Request, department_id: int):
+        owner = owner_from_request(request)
+        if not owner:
+            return _unauthorized()
+        with closing(sqlite3.connect(f"file:{get_database_path()}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = _department(conn, owner, department_id)
+            return {"success": True, "data": dict(row) if row else None}
+
     @router.post("/departments", response_model=None)
     async def create_department(request: Request, body: dict):
         owner = owner_from_request(request)
@@ -360,13 +380,8 @@ def register(router, *, logger, get_database_path) -> None:
                 ("manual", *fields.values(), owner),
             )
             conn.commit()
-            row = conn.execute(
-                "SELECT id, department, main_department, attendance_group FROM attendance_departments WHERE id = ?",
-                (cur.lastrowid,),
-            ).fetchone()
-            data = dict(row) if row else {"id": cur.lastrowid, **fields}
-            data["employee_count"] = 0
-            return {"success": True, "data": data}
+            row = _department(conn, owner, cur.lastrowid)
+            return {"success": True, "data": dict(row) if row else None}
         except sqlite3.IntegrityError:
             conn.rollback()
             return _error("该部门已存在，请勿重复添加", 409)
@@ -414,12 +429,7 @@ def register(router, *, logger, get_database_path) -> None:
                     "WHERE department = ? AND owner_user_id = ? AND hrm_departed_at IS NULL",
                     (department, old_department, main_department, old_department, owner),
                 )
-            row = conn.execute(
-                "SELECT d.id, d.department, d.main_department, d.attendance_group, "
-                "(SELECT COUNT(*) FROM attendance_employees e WHERE e.department = d.department AND e.owner_user_id = d.owner_user_id AND e.hrm_departed_at IS NULL) AS employee_count "
-                "FROM attendance_departments d WHERE d.id = ?",
-                (department_id,),
-            ).fetchone()
+            row = _department(conn, owner, department_id)
             conn.commit()
             return {"success": True, "data": dict(row) if row else None}
         except sqlite3.IntegrityError:

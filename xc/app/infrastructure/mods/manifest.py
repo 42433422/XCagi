@@ -38,6 +38,15 @@ def _normalize_dependencies(raw: Any) -> dict[str, str]:
     return {}
 
 
+def signed_install_required(data):
+    frontend = data.get("frontend")
+    return normalize_artifact(data) == ARTIFACT_MOD and bool(
+        data.get("public_listing")
+        or data.get("ai_tools")
+        or (isinstance(frontend, dict) and frontend.get("runtime"))
+    )
+
+
 @dataclass
 class ModMetadata:
     id: str
@@ -73,6 +82,7 @@ class ModMetadata:
     scope: str = "global"
     frontend_runtime: dict[str, Any] = field(default_factory=dict)
     ai_tools: dict[str, Any] | None = None
+    signed_install_required: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], mod_path: str = "") -> "ModMetadata":
@@ -130,6 +140,7 @@ class ModMetadata:
             "ai_tools", capabilities.get("ai_tools") if isinstance(capabilities, dict) else None
         )
         return cls(
+            signed_install_required=signed_install_required(data),
             ai_tools=tools if isinstance(tools, dict) or tools is None else {},
             id=data.get("id", ""),
             name=data.get("name", ""),

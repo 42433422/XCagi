@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-bi": {"parameters": "fastapi", "permission": "tool.reports.sales_summary", "actions": {"query_report": {"method": "GET", "path": "report", "risk": "low", "read_only": true}, "query_orders": {"method": "GET", "path": "orders", "risk": "low", "read_only": true, "permissions": ["tool.sales.query"]}}}},
   "id": "xcagi-bi",
   "name": "BI 商业智能分析",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "artifact": "mod",
   "scope": "global",
   "primary": false,

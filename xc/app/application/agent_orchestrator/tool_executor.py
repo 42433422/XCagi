@@ -905,11 +905,14 @@ class AgentToolExecutor:
                                 # An idempotent contract does not prove a different
                                 # worker can see this node's local tool receipt.
                                 note_open_effect(str(context.get("run_id") or ""), step.step_id)
-                            result = (
-                                _dispatch_reviewed_query(step.tool_id, action, params)
-                                if reviewed_query
-                                else execute_registered_workflow_tool(step.tool_id, action, params)
-                            )
+                            if reviewed_query:
+                                result = _dispatch_reviewed_query(step.tool_id, action, params)
+                            elif step.tool_id.startswith("mod__") and not call_read_only:
+                                result = execute_registered_workflow_tool(
+                                    step.tool_id, action, params, managed_mod_write=True
+                                )
+                            else:
+                                result = execute_registered_workflow_tool(step.tool_id, action, params)
                 except (WorkerLeaseLost, EltCheckpointWorkerExited, TimeoutError):
                     raise
                 except RECOVERABLE_ERRORS as exc:

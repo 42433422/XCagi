@@ -122,6 +122,13 @@ class ModPackages:
                 if activate:
                     if self._ports.load(mod_id):
                         metadata = self._ports.parse(target_path)
+                        if verify_signature and normalize_artifact(manifest) != ARTIFACT_BUNDLE:
+                            from app.application.tools.mod_tool_registry import (
+                                mount_installed_tools,
+                            )
+
+                            if not mount_installed_tools(metadata):
+                                return False, "模块已安装，但声明的工具未完整挂载", metadata
                         return (True, f"MOD {mod_id} 安装成功", metadata)
                     else:
                         return (False, f"MOD {mod_id} 安装成功但加载失败", None)
@@ -181,6 +188,20 @@ class ModPackages:
                     ok, msg = er.uninstall_pack(mod_id, remove_files=remove_files)
                     return (ok, msg)
                 return (False, f"MOD {mod_id} 未加载或不存在")
+            from .. import install_receipts as receipts
+            from ..uninstall_state import retire_signed_install
+
+            root = self._state.mods_root
+            if remove_files and not receipts.no_installation_state(root, mod_id):
+                state = receipts._state_dir(receipts._root(root), mod_id)
+                with receipts._LOCK, receipts.state_lock(state):
+                    receipts.recover_mod_state(state)
+                    current = receipts.read_verified_active_install(mod_id, mods_root=root)
+                    if not current:
+                        return False, "无法核验运行版本，拒绝卸载"
+                    return retire_signed_install(
+                        state, state.parent.parent / mod_id, self._ports.unload
+                    )
             self._ports.logger.info("Uninstalling MOD: %s", mod_id)
             if mod_id in self._state._loaded_mods:
                 self._ports.unload(mod_id)

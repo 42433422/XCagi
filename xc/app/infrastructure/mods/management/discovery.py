@@ -77,6 +77,7 @@ def _mod_dir_candidates(root: str) -> list[tuple[str, str]]:
             sub
             for sub in subs
             if not sub.startswith(("_", "."))
+            and not os.path.islink(os.path.join(mod_path, sub))
             and os.path.isdir(os.path.join(mod_path, sub))
             and os.path.isfile(os.path.join(mod_path, sub, "manifest.json"))
         ]
@@ -85,7 +86,26 @@ def _mod_dir_candidates(root: str) -> list[tuple[str, str]]:
         else:
             # 既非 Mod 也非分层容器：保留原路径，交由解析环节记录告警
             out.append((entry, mod_path))
-    return out
+    return [(mid, path) for mid, path in out if _preferred(root, mid, path) == path]
+
+
+def _preferred(root, mid, path):
+    from ..install_receipts import no_installation_state
+
+    flat = os.path.join(root, mid)
+    if os.path.islink(flat) or not os.path.isfile(os.path.join(flat, "manifest.json")):
+        return path
+    if no_installation_state(root, mid):
+        for layer in ("system", "tools"):
+            parent = os.path.join(root, layer)
+            candidate = os.path.join(parent, mid)
+            if (
+                not os.path.islink(parent)
+                and not os.path.islink(candidate)
+                and os.path.isfile(os.path.join(candidate, "manifest.json"))
+            ):
+                return candidate
+    return flat
 
 
 class ModDiscovery:
@@ -127,7 +147,7 @@ class ModDiscovery:
             for root in self._ports.roots():
                 mod_path = self._ports.child(root, cid, directory=True)
                 if mod_path and self._ports.child(mod_path, "manifest.json", directory=False):
-                    return mod_path
+                    return _preferred(root, cid, mod_path)
                 # Resolve only this identity, rather than inspecting every
                 # package manifest for each runtime capability/trace lookup.
                 if cid.startswith(("_", ".")):
@@ -198,10 +218,9 @@ class ModDiscovery:
                     continue
                 direct_parent = os.path.dirname(absolute)
                 trusted: str | None = None
-                if os.path.normcase(direct_parent) in allowed_roots:
-                    trusted = self._ports.child(
-                        allowed_roots[os.path.normcase(direct_parent)], entry, directory=True
-                    )
+                layer_root = allowed_roots.get(os.path.normcase(direct_parent))
+                if layer_root is not None:
+                    trusted = self._ports.child(layer_root, entry, directory=True)
                 else:
                     # 分层：<root>/<layer>/<id>
                     layer_name = os.path.basename(direct_parent)
@@ -214,6 +233,8 @@ class ModDiscovery:
                     trusted, "manifest.json", directory=False
                 ):
                     continue
+                if not layer_root or _preferred(layer_root, entry, trusted) != trusted:
+                    return None
                 mod_path = trusted
                 metadata = self._ports.parse(mod_path)
                 if metadata:

@@ -224,7 +224,14 @@ def activate_pending_install(mod_id: str, *, mods_root: str) -> bool:
         row = _read(state / "receipt.json")
         if not row or not row.get("requires_restart"):
             return True
-        if query_revision.get() or row.get("install_process_id") == PROCESS_ID:
+        if query_revision.get():
+            active = read_verified_active_install(mod_id, mods_root=mods_root)
+            return bool(
+                active
+                and (mod_id, active["package_sha256"], active["runtime_process_id"])
+                in query_revision.get()
+            )
+        if row.get("install_process_id") == PROCESS_ID:
             return False
         pending = state / ("pending-" + str(row.get("package_sha256") or ""))
         if str(pending) != row.get("installed_root") or not pending.is_dir():
@@ -240,16 +247,31 @@ def activate_pending_install(mod_id: str, *, mods_root: str) -> bool:
         return True
 
 
-def verified_global_install(mod_id: str) -> bool:
-    """Market lookup without creating state for remote entries."""
-    if not _ID.fullmatch(mod_id):
-        return False
+def visible_install_version(mod_id: str) -> str:
+    """Project the signed package for this account without creating market lookup state."""
+    from fastapi import HTTPException
+
+    from app.domain.context.current_request import get_current_request
+    from app.enterprise.mod_entitlements import is_mod_visible_for_enterprise
+    from app.mod_sdk.runtime_frontend import authorized_install
+
+    if not _ID.fullmatch(mod_id) or not is_mod_visible_for_enterprise(mod_id):
+        return ""
     root = _root(None)
     state = root / ".install-receipts" / mod_id
-    if state.parent.is_symlink() or state.is_symlink() or not state.is_dir():
-        return False
-    row = _read(state / "receipt.json")
-    return bool(row and not row.get("owner_scope") and _verified_tree(root, mod_id, state, row))
+    if state.parent.is_symlink() or state.is_symlink() or not (state / "receipt.json").is_file():
+        return ""
+    request = get_current_request()
+    if request is not None:
+        try:
+            row, _, _ = authorized_install(request, mod_id, inventory=True)
+        except HTTPException:
+            return ""
+    else:
+        row = read_verified_install(mod_id)
+        if not row or row.get("owner_scope"):
+            return ""
+    return row["package_version"]
 
 
 def read_verified_install(mod_id: str, *, mods_root: str | None = None) -> dict[str, Any] | None:

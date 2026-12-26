@@ -37,7 +37,7 @@ def host(mod_accounts, signed_runtime_mod, tmp_path, monkeypatch):
     monkeypatch.setattr(mod_manager, "get_mod_manager", lambda: manager)
     monkeypatch.setattr(ModRegistry, "_instance", ModRegistry())
     app = FastAPI()
-    monkeypatch.setattr("app.fastapi_app.get_fastapi_app", lambda: app)
+    monkeypatch.setattr("app.fastapi_app.factory._app_singleton", app)
     from app.infrastructure.mods.mod_auth import ModContextMiddleware
 
     app.add_middleware(ModContextMiddleware)
@@ -96,19 +96,42 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod):
             market_user_id=101, market_username="SUNBIRD", entitled_client_mod_ids=set(ids)
         )
         assert manager.load_mod("xcagi-erp-domain-bridge")
+        from app.fastapi_routes.mod_store_routes import _installed_by_id
+        from app.infrastructure.mods import installed_mod_ids
+
+        for file, mid in zip(sources, ids):
+            layer = signed_runtime_mod.root / file.parent.parent.name / mid
+            layer.mkdir(parents=True)
+            (layer / "manifest.json").write_bytes(file.read_bytes())
+            if mid not in {"xcagi-bi", "xcagi-long-recorder"}:
+                legacy = signed_runtime_mod.root / mid
+                legacy.mkdir()
+                (legacy / "manifest.json").write_text(
+                    json.dumps({"id": mid, "name": mid, "version": "0.1.0"})
+                )
+            assert Path(manager.resolve_mod_directory(mid)) == layer
+        assert not set(ids).intersection(_installed_by_id())
+        assert not set(ids).intersection(installed_mod_ids())
         for file, mid in zip(sources, ids):
             package, _, _ = signed_runtime_mod.build_package(
                 mod_id=mid, source=file.parent.resolve()
             )
             install(package, owner="")
+            assert Path(manager.resolve_mod_directory(mid)) == signed_runtime_mod.root / mid
+        assert set(ids) <= set(_installed_by_id())
+        assert set(ids) <= set(installed_mod_ids())
         specs = authorized_tool_specs(ctx)
         tools = discover_mod_tool_declarations()
         assert {tid[5:] for tid in tools} == set(ids)
-        assert sum(len(tool["actions"]) for tool in tools.values()) >= 33
+        contracts = [s for t in tools.values() for s in t["actions"].values()]
+        assert sum(s["read_only"] for s in contracts) == 33
+        assert sum(not s["read_only"] and s["risk"] == "high" for s in contracts) == 17
         for tid, tool in tools.items():
             receipt = signed_runtime_mod.root / ".install-receipts" / tid[5:] / "receipt.json"
             before = receipt.read_bytes()
             for action in tool["actions"]:
+                if not tool["actions"][action]["read_only"]:
+                    continue
                 assert specs[tid, action].read_only
                 params = (
                     {"start_date": "2026-01-01", "end_date": "2026-01-31"}
@@ -166,14 +189,333 @@ def register_fastapi_routes(app,mod_id):
     monkeypatch.setenv("XCAGI_DISABLE_MODS", "1")
     assert not get_tool_action_spec(tid, "query_items")
     monkeypatch.delenv("XCAGI_DISABLE_MODS")
-    assert manager.unload_mod(mid)
-    assert not get_tool_action_spec(tid, "query_items")
+
     manifest["version"] = "1.1.0"
     manifest["ai_tools"][tid]["actions"] = {"query_inventory": query}
     (source / "manifest.json").write_text(json.dumps(manifest))
     updated, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
     install(updated)
+    assert not get_tool_action_spec(tid, "query_inventory")
+    assert run(ctx, tid, "query_items", {"limit": 8})["data"] == {"count": 8}
+    assert manager.unload_mod(mid)
+    assert not get_tool_action_spec(tid, "query_items")
+    from app.infrastructure.mods import install_receipts
+
+    monkeypatch.setattr(install_receipts, "PROCESS_ID", "restarted")
+    assert mod_manager.ensure_mod_api_ready(mid)
     assert not get_tool_action_spec(tid, "query_items")
     assert run(ctx, tid, "query_inventory", {"limit": 9})["data"] == {"count": 9}
     assert manager.uninstall_mod(mid)[0]
+    assert not (signed_runtime_mod.root / ".install-receipts" / mid / "receipt.json").exists()
     assert not mod_capability_cards(mid, ctx)["tools"]
+
+
+@pytest.mark.parametrize("area", ["operations", "hrm", "crm", "mes", "wms", "approve", "reject"])
+def test_business_write(host, mod_accounts, signed_runtime_mod, area):
+    from app.application.tools.mod_tool_registry import mod_capability_cards
+    from app.application.tools.workflow_tools.dispatch import execute_registered_workflow_tool
+
+    manager, app, ctx = host
+    mid = "attendance-industry"
+    from uuid import uuid4
+
+    ids = [mid] + {
+        "operations": ["xcagi-tms", "xcagi-qms"],
+        "hrm": ["xcagi-hrm"],
+        "crm": ["xcagi-crm", "xcagi-crm-after-sales", "xcagi-crm-sales-planning"],
+    }.get(area, ["xcagi-oa" if area in ("approve", "reject") else "xcagi-" + area])
+    with mod_accounts.sessions.begin() as db:
+        db.get(Tenant, 1).owner_user_id = 1
+        db.query(Session).filter_by(user_id=1).one().entitled_mod_ids_json = json.dumps(ids)
+        db.add(
+            Role(
+                name="operator",
+                permissions=[
+                    Permission(name=c, code=c)
+                    for c in [
+                        "qms.view",
+                        "qms.edit",
+                        "shipment.view",
+                        "shipment.create",
+                        "shipment.edit",
+                        "customer.view",
+                        "customer.edit",
+                        "mes.view",
+                        "mes.create_order",
+                    ]
+                ],
+            )
+        )
+        db.get(User, 1).role = "operator"
+    ctx["_actor_authorization"] = bind_agent_actor_scope(session_id="mod-session-1", user_id="1")
+    set_session_entitlements(
+        market_user_id=101, market_username="SUNBIRD", entitled_client_mod_ids=set(ids)
+    )
+    source = Path(__file__).resolve().parents[2] / "mods/system" / mid
+    package, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
+    install(package, owner="")
+    assert manager.load_mod("xcagi-erp-domain-bridge")
+    for module in ids[1:]:
+        package, _, _ = signed_runtime_mod.build_package(
+            mod_id=module, source=source.parent / module
+        )
+        install(package, owner="")
+    tid = "mod__" + mid
+    params = {"body": {"department": "隔离测试部门"}}
+    act = "create_department"
+    assert not execute_registered_workflow_tool(tid, act, {**params, "_runtime_context": ctx})[
+        "success"
+    ]
+    assert not mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
+
+    def approved(act, params):
+        result = json.loads(
+            execute_registered_capability(
+                {"tool_id": tid, "action": act, "params": params},
+                runtime_context=dict(ctx, turn_id=act),
+            )
+        )
+        assert result.get("execution_state") == "waiting_approval" and result.get(
+            "approval_request_id"
+        ), result
+        from app.application.agent_orchestrator.approval_grant import issue_approval_grant
+        from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
+        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+        from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
+        from app.application.agent_orchestrator.task_execution_repository import (
+            get_task_execution_repository,
+        )
+
+        runs = get_agent_run_repository()
+        queue = get_task_execution_repository()
+        rid = result["run_id"]
+        grant = issue_approval_grant(runs.get(rid), principal_id=ctx["user_id"], ttl_seconds=60)
+        approve_and_enqueue(
+            runs,
+            queue,
+            run_id=rid,
+            token=grant["grant"],
+            principal_id=ctx["user_id"],
+            runtime_context={"source": "chat_approval"},
+            authenticated_actor_binding=ctx["_actor_authorization"],
+        )
+        worker = AgentTaskDispatcher(run_repository=runs, execution_repository=queue)
+        claim = queue.claim(worker.instance_id, run_id=rid, lease_seconds=120)
+        assert claim
+        worker._execute_claim(claim, worker.instance_id)
+        actual = runs.get(rid)
+        assert actual.status == "completed", (act, actual.steps[-1].output, actual.steps[-1].error)
+        return actual.steps[-1].output["data"]
+
+    tid = "mod__" + ids[-1]
+    if area == "hrm":
+
+        def facts(dept):
+            return {
+                "request_id": str(uuid4()),
+                "reason": "岗位安排",
+                "confirmed": True,
+                "department": dept,
+                "position": "专员",
+            }
+
+        employee = approved(
+            "create_employee",
+            {"body": dict(facts("业务部"), employee_name="测试员工", employee_no="01")},
+        )
+        moved = approved(
+            "update_transfer",
+            {
+                "employee_id": employee["id"],
+                "body": dict(facts("市场部"), revision=employee["revision"]),
+            },
+        )
+        assert moved["department"] == "市场部"
+        return
+    if area == "crm":
+        from app.db.models.purchase_unit import PurchaseUnit
+        from tests.test_deep_mods.test_crm_after_sales import draft
+
+        with mod_accounts.sessions.begin() as db:
+            db.add(PurchaseUnit(id=1, unit_name="业务客户", tenant_id=1))
+        target = approved(
+            "update_target",
+            {"month": "2026-12", "body": {"base_version": 0, "amount": "123.00", "note": "计划"}},
+        )
+        assert target["amount"] == "123.00"
+        tid = "mod__xcagi-crm-after-sales"
+        ticket = approved("create_ticket", {"body": draft()})
+        updated = approved(
+            "update_ticket",
+            {
+                "ticket_id": ticket["id"],
+                "body": {"expected_version": 1, "status": "processing", "note": "处理中"},
+            },
+        )
+        assert updated["status"] == "processing"
+        return
+    if area in ("mes", "wms"):
+        from tests.test_db.test_mes_mod_installation import seed_factory
+
+        bom, warehouse, _, finished = seed_factory(mod_accounts.sessions, 1, "TEST")
+        if area == "mes":
+            order = approved(
+                "create_order",
+                {
+                    "body": {
+                        "order_no": "TEST",
+                        "bom_id": bom,
+                        "warehouse_id": warehouse,
+                        "quantity": 1,
+                    }
+                },
+            )
+            assert order["order_no"] == "TEST"
+        else:
+            from app.domain.shared_services.inventory_service import InventoryService
+            from app.infrastructure.tenant_scope import owned_tenant_scope
+
+            with owned_tenant_scope(1):
+                assert InventoryService().inventory_in(
+                    product_id=finished, warehouse_id=warehouse, quantity=5
+                )["success"]
+            task = approved(
+                "create_task",
+                {
+                    "body": {
+                        "request_id": str(uuid4()),
+                        "source_id": 1,
+                        "wave": "01",
+                        "assignee": "员工",
+                    }
+                },
+            )
+            assert task["wave"] == "01"
+        return
+    if area in ("approve", "reject"):
+        from tests.test_deep_mods.test_oa_workspace import (
+            ApprovalFlow,
+            ApprovalFlowNode,
+            application,
+            ensure_ai_action_audit_table,
+        )
+
+        ensure_ai_action_audit_table(mod_accounts.engine)
+        with mod_accounts.sessions.begin() as db:
+            from datetime import timedelta
+
+            from app.utils.time import utc_now_naive
+
+            db.add(
+                User(
+                    id=5,
+                    username="reviewer",
+                    password="fixture",
+                    tenant_id=1,
+                    market_user_id=105,
+                    tier="enterprise",
+                    role="operator",
+                )
+            )
+            db.add(
+                Session(
+                    session_id="mod-session-5",
+                    user_id=5,
+                    tenant_id=1,
+                    market_user_id=105,
+                    account_kind="enterprise",
+                    market_is_enterprise=True,
+                    expires_at=utc_now_naive() + timedelta(hours=1),
+                    entitled_mod_ids_json=json.dumps(ids),
+                )
+            )
+            db.flush()
+            flow = ApprovalFlow(
+                flow_key="oa:1:review-oa_leave",
+                flow_name="请假",
+                business_type="oa_leave",
+                created_by=1,
+                allow_transfer=False,
+                allow_delegate=False,
+                allow_withdraw=True,
+            )
+            flow.nodes = [
+                ApprovalFlowNode(
+                    node_name="审批", node_order=1, approver_type="user", approver_ids="[5]"
+                )
+            ]
+            db.add(flow)
+        submitted = approved("create_request", {"body": application()})
+        ctx = dict(
+            ctx,
+            user_id="5",
+            _actor_authorization=bind_agent_actor_scope(session_id="mod-session-5", user_id="5"),
+        )
+        set_session_entitlements(
+            market_user_id=105, market_username="reviewer", entitled_client_mod_ids=set(ids)
+        )
+        decision = approved(
+            area + "_request",
+            {
+                "request_id": submitted["id"],
+                "body": {"reason": "需要补充"} if area == "reject" else {"opinion": "同意"},
+            },
+        )
+        assert decision["status"] == ("approved" if area == "approve" else "rejected")
+        return
+    tid = "mod__attendance-industry"
+    dept = approved(act, params)
+    key = {"department_id": dept["id"]}
+    changed = approved("update_department", dict(key, body={"department": "更新后的部门"}))
+    assert changed["department"] == "更新后的部门"
+    assert approved("delete_department", key) == {"id": dept["id"]}
+    assert run(ctx, tid, "query_departments", {})["data"]["total"] == 0
+
+    tid = "mod__xcagi-tms"
+    waybill = approved(
+        "create_waybill",
+        {"body": {"waybill_no": "TEST1", "origin": "成都", "destination": "重庆", "cargo": "样品"}},
+    )
+    dispatched = approved(
+        "update_waybill",
+        {
+            "waybill_id": waybill["id"],
+            "body": {
+                "expected_version": 1,
+                "action": "dispatch",
+                "carrier": "物流部",
+                "vehicle": "1",
+            },
+        },
+    )
+    assert dispatched["status"] == "dispatched"
+    tid = "mod__xcagi-qms"
+    inspection = approved(
+        "create_inspection",
+        {
+            "body": {
+                "request_id": str(uuid4()),
+                "stage": "final",
+                "batch_no": "A1",
+                "product": "样品",
+                "standard": "出厂",
+                "lot_size": 10,
+                "sample_size": 2,
+                "accept_limit": 0,
+            }
+        },
+    )
+    checked = approved(
+        "update_inspection",
+        {
+            "inspection_id": inspection["id"],
+            "body": {
+                "request_id": str(uuid4()),
+                "expected_version": 1,
+                "action": "inspect",
+                "defective_qty": 0,
+                "note": "无缺陷",
+            },
+        },
+    )
+    assert checked["status"] == "accepted"

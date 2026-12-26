@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-hrm": {"parameters": "fastapi", "permission": "session", "actions": {"query_summary": {"method": "GET", "path": "summary", "risk": "low", "read_only": true}, "query_departments": {"method": "GET", "path": "departments", "risk": "low", "read_only": true}, "query_employees": {"method": "GET", "path": "employees", "risk": "low", "read_only": true}, "create_employee": {"method": "POST", "path": "employees", "risk": "high", "read_only": false, "description": "办理入职", "permissions": [], "readback": "employees/{employee_id:int}/history", "collection": "items", "owner_only": true}, "update_transfer": {"method": "POST", "path": "employees/{employee_id:int}/transfer", "risk": "high", "read_only": false, "description": "办理员工调动", "permissions": [], "readback": "employees/{employee_id:int}/history", "collection": "items", "owner_only": true}}}},
   "id": "xcagi-hrm",
   "name": "HRM 人力资源管理",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "成都修茈科技有限公司",
   "description": "查询企业员工花名册、部门和岗位，按权限登记人工确认的入职、调岗和离职记录，查阅员工异动历史。",
   "artifact": "mod",

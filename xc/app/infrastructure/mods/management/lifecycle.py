@@ -151,10 +151,10 @@ class ModLifecycle:
             return True
         # An independently installed UI and its backend share one install receipt.
         # After uninstall, a checkout may still contain the same package in a fallback root.
-        if metadata.frontend_runtime and metadata.backend_entry:
-            from app.infrastructure.mods.install_receipts import read_verified_install
+        if (metadata.frontend_runtime or metadata.ai_tools) and metadata.backend_entry:
+            from app.infrastructure.mods.install_receipts import read_verified_active_install
 
-            install = read_verified_install(mod_id, mods_root=self._state.mods_root)
+            install = read_verified_active_install(mod_id, mods_root=self._state.mods_root)
             if not install or Path(install["installed_root"]).resolve() != Path(mod_path).resolve():
                 self._ports.record(mod_id, "not_installed", "此扩展需要从已验证的安装包加载")
                 return False

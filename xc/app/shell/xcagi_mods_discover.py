@@ -126,24 +126,14 @@ def read_manifest_dicts() -> list[dict[str, Any]]:
     if not d:
         return []
     out: list[dict[str, Any]] = []
-    candidates: list[Path] = []
-    for child in sorted(d.iterdir()):
-        if not child.is_dir() or child.name.startswith(("_", ".")):
-            continue
-        if (child / "manifest.json").is_file():
-            candidates.append(child)
-        else:
-            # 分层容器（industry/ bridge/ employees/ tools/）
-            candidates.extend(
-                sub
-                for sub in sorted(child.iterdir())
-                if sub.is_dir()
-                and not sub.name.startswith(("_", "."))
-                and (sub / "manifest.json").is_file()
-            )
-    for child in candidates:
-        folder_id = child.name
+    from app.infrastructure.mods.management.discovery import _mod_dir_candidates
+    from app.infrastructure.mods.manifest import signed_install_required
+
+    for folder_id, path in _mod_dir_candidates(str(d)):
+        child = Path(path)
         mf = child / "manifest.json"
+        if not mf.is_file() or mf.is_symlink():
+            continue
         try:
             raw = json.loads(mf.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
@@ -159,6 +149,7 @@ def read_manifest_dicts() -> list[dict[str, Any]]:
         item: dict[str, Any] = {
             "id": mid,
             "name": name,
+            "signed_install_required": signed_install_required(raw),
             "type": str(raw.get("type") or "mod").strip() or "mod",
             "color": raw.get("color") if isinstance(raw.get("color"), str) else None,
             "description": (

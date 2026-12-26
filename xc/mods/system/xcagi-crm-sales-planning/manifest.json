@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-crm-sales-planning": {"parameters": "fastapi", "permission": "customer.view", "actions": {"query_opportunities": {"method": "GET", "path": "opportunities", "risk": "low", "read_only": true}, "update_target": {"method": "POST", "path": "months/{month}/target", "risk": "high", "read_only": false, "description": "更新月度销售目标", "permissions": ["customer.edit"], "readback": "months/{month}/history/{oid}", "identity": {"month": "month", "oid": "opportunity_id"}, "collection": "records"}}, "requires_mod": "xcagi-crm"}},
   "id": "xcagi-crm-sales-planning",
   "name": "CRM 销售目标与预测",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "artifact": "mod",
   "author": "成都修茈科技有限公司",
   "description": "按月设置人民币销售目标，按商机填报、修订预测，查看预测差额及历史版本。需兼容 CRM 工作台的宿主及两个模块的授权。",

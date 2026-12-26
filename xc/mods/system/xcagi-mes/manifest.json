@@ -1,8 +1,9 @@
 {
+  "ai_tools": {"mod__xcagi-mes": {"parameters": "fastapi", "permission": "mes.view", "actions": {"query_orders": {"method": "GET", "path": "orders", "risk": "low", "read_only": true}, "query_boms": {"method": "GET", "path": "boms", "risk": "low", "read_only": true}, "query_warehouses": {"method": "GET", "path": "warehouses", "risk": "low", "read_only": true}, "create_order": {"method": "POST", "path": "orders", "risk": "high", "read_only": false, "description": "新增生产订单", "permissions": ["mes.create_order"], "readback": "orders/{order_id}"}}}},
   "id": "xcagi-mes",
   "name": "MES 生产执行管理",
   "mod_category": "system",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "artifact": "mod",
   "author": "成都修茈科技有限公司",
   "description": "从启用的 BOM 创建生产工单，预估缺料，下达工单、分批领料、按工序和班次报工、完工入库，并按工单核对库存流水。",
