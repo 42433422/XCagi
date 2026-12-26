@@ -784,11 +784,11 @@ class EmployeeAgent:
                     on_event=on_event,
                     completion_mode="reply",
                 )
-                handler = "collaboration_context" if context_reply else "interactive_chat"
                 result = {
                     "task": task,
                     "handlers": handler_list,
-                    "outputs": [{**receipt, "handler": handler}],
+                    "outputs": [receipt],
+                    "reply_mode": "collaboration_context" if context_reply else "interactive_chat",
                     "summary": "collaboration context"
                     if context_reply
                     else "interactive chat reply",
