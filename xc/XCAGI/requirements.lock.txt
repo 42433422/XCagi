@@ -4,6 +4,7 @@
 #
 #    pip-compile --output-file=requirements.lock.txt requirements.txt
 #
+-e ../packages/xcagi_core
 -e ../packages/xcagi_langgraph_core
     # via -r requirements.txt
 -e ../packages/xcagi_langgraph_checkpoint

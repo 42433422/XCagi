@@ -1,0 +1,6 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted codex-rs/core/src/stream_events_utils.rs and sdk/python/src/openai_codex/_run.py
+and the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions
+for online answer selection, item tracking and receipt validation in Rust.

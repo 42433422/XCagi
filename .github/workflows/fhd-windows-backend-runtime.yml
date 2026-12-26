@@ -10,6 +10,7 @@ on:
   pull_request:
     paths: &windows_candidate_paths
       - "xc/pyproject.toml"
+      - "xc/packages/xcagi_core/**"
       - "xc/requirements-server-api.txt"
       - "xc/ops/deploy/requirements-server-api.lock.txt"
       - "xc/uv.lock"

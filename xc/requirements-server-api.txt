@@ -4,6 +4,7 @@
 # 重型 ML：requirements.txt / optional-dependencies.ml（torch、transformers）
 
 # 固定执行器：官方 SDK 与各平台 CLI wheel 同步锁定。
+-e ./packages/xcagi_core
 openai-codex==0.171.0
 openai-codex-cli-bin==0.171.0
 

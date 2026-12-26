@@ -283,6 +283,9 @@ MODS_GUARD="$TMP/scripts/deploy/lib/mod_tree_guard.py"
   exit 1
 }
 
+# Prove the candidate ABI loads before stopping the current service. Ignore installed packages.
+(cd "$TMP/packages/xcagi_core" && env -u PYTHONPATH "${FHD_SERVICE_PYTHON:-/usr/bin/python3}" -BS -c \
+  'from xcagi_core import TurnMessages, duplicate_ids, observation_status, TURN_ENDS, ITEM_ENDS')
 fhd_stop_service_for_release "$SERVICE" "restart:release:${TARBALL_SHA256:0:16}"
 MUTATION_STARTED=1
 python3 "$MODS_GUARD" apply \
@@ -367,7 +370,7 @@ bootstrap_vendored_langgraph() {
   "$service_python" "$DEPLOY_ROOT/scripts/dev/provision_memory_model.py" --verify-only \
     --output "$DEPLOY_ROOT/resources/models/fastembed"
 
-  package_dirs+=("$DEPLOY_ROOT/packages/retort_engine")
+  package_dirs+=("$DEPLOY_ROOT/packages/retort_engine" "$DEPLOY_ROOT/packages/xcagi_core")
   local purelib
   purelib="$($service_python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
   [[ -d "$purelib" ]] || {

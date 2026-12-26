@@ -7,6 +7,8 @@ import json
 import os
 from typing import TYPE_CHECKING, Any, NoReturn
 
+from xcagi_core import ITEM_ENDS, TURN_ENDS, observation_status
+
 from app.application.agent_runtime.verification_budget import (
     fold_runtime_time as fold_runtime_time,
 )
@@ -17,7 +19,6 @@ if TYPE_CHECKING:
 
 PROTOCOL = "xiaox.lifecycle.v1"
 METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
-_TERMINAL = frozenset({"completed", "failed", "interrupted", "declined"})
 _MAX_EXECUTED_CALLS = 256
 MAX_PARALLEL_READ_CEILING = 32
 
@@ -44,24 +45,6 @@ _MAX_CALL_RECEIPT_IDENTITIES = 1024
 _ATTEMPT_ADMITTED = "runtime.xiaox.attempt.admitted"
 _HOST_EXIT = "runtime.xiaox.attempt.interrupted"
 _RECOVERY_COMPACT = "runtime.xiaox.recovery_compaction.completed"
-# Status-less SDK ThreadItem variants cannot invent tool-style successful completion.
-_STATUSLESS_ITEMS = frozenset(
-    {
-        "agentMessage",
-        "contextCompaction",
-        "enteredReviewMode",
-        "exitedReviewMode",
-        "functionCallOutput",
-        "hookPrompt",
-        "imageView",
-        "plan",
-        "reasoning",
-        "sleep",
-        "subAgentActivity",
-        "userMessage",
-        "webSearch",
-    }
-)
 
 
 def active_child_calls(metadata: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -108,12 +91,16 @@ def parallel_read_capacity(metadata: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _native_status(kind: str, native: dict[str, Any], started: bool = False) -> str | None:
+    status = native.get("status")
+    if "status" in native and not isinstance(status, str):
+        return None  # An explicit null is not an absent field.
+    return observation_status(kind, started, status)
+
+
 def native_snapshot_item_terminal(item: dict[str, Any]) -> bool:
-    """Use the same status contract for readback and live native observations."""
-    if "status" not in item:
-        return item.get("type") in _STATUSLESS_ITEMS
-    status = item["status"]
-    return isinstance(status, str) and status in _TERMINAL
+    kind = item.get("type")
+    return isinstance(kind, str) and _native_status(kind, item) is not None
 
 
 class RuntimeEventUnchanged(Exception):
@@ -228,18 +215,9 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     if native.get("id", item_id if item_event else turn) != (item_id if item_event else turn):
         _conflict("运行事件的原生记录身份不一致")
     kind = _identity(native.get("type")) if item_event else "turn"
-    native_status = native.get("status")
-    if "status" not in native and kind in _STATUSLESS_ITEMS:
-        native_status = "inProgress" if method.endswith("/started") else "completed"
-    if (
-        not isinstance(native_status, str)
-        or native_status not in {"inProgress", *_TERMINAL}
-        or (method.endswith("/started") and native_status != "inProgress")
-        or (method.endswith("/completed") and native_status not in _TERMINAL)
-    ):
+    native_status = _native_status(kind, native, method.endswith("/started"))
+    if native_status is None:
         _conflict("运行事件状态与生命周期不一致")
-    if not item_event and native_status == "declined":
-        _conflict("原生轮次状态无效")
     # Hash the complete original body; a second completion with changed text,
     # arguments or output conflicts even if status is unchanged. Private bodies stay unstored.
     native.update(id=item_id if item_event else turn, status=native_status)
@@ -265,33 +243,30 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return fact, native
 
 
-def native_terminal_observed(metadata: dict[str, Any]) -> bool:
+def _current_turn(metadata: dict[str, Any]) -> dict[str, Any]:
     prior = metadata.get("runtime_attempt") or {}
     turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id")) or {}
-    return bool(prior) and turn.get("native_status") in _TERMINAL and all(
-        turn.get(key) == prior.get(key) for key in ("generation", "host_attempt")
-    )
+    if prior and all(turn.get(key) == prior.get(key) for key in ("generation", "host_attempt")):
+        return turn
+    return {}
+
+
+def native_terminal_observed(metadata: dict[str, Any]) -> bool:
+    return _current_turn(metadata).get("native_status") in TURN_ENDS
 
 
 def native_attempt_unsettled(metadata: dict[str, Any]) -> bool:
     """Host termination is not proof of native completion or safe replay."""
-    if not metadata.get("runtime_attempt"):
-        return False
-    return not native_terminal_observed(metadata) or native_item_completion_missing(metadata)
+    return bool(metadata.get("runtime_attempt")) and (
+        not native_terminal_observed(metadata) or native_item_completion_missing(metadata)
+    )
 
 
 def native_item_completion_missing(metadata: dict[str, Any]) -> bool:
     """Identify unfinished items on the authenticated completed native turn."""
-    prior = metadata.get("runtime_attempt") or {}
-    if not prior:
-        return False
-    turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(
-        prior.get("turn_id")
-    ) or {}
-    return (
-        turn.get("native_status") == "completed"
-        and all(turn.get(key) == prior.get(key) for key in ("generation", "host_attempt"))
-        and any(item.get("native_status") not in _TERMINAL for item in (turn.get("items") or {}).values())
+    turn = _current_turn(metadata)
+    return turn.get("native_status") == "completed" and any(
+        item.get("native_status") not in ITEM_ENDS for item in (turn.get("items") or {}).values()
     )
 
 
@@ -309,10 +284,10 @@ def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:
     prior["host_exit"] = fact["reason"]
     turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id"))
     if turn:
-        if turn["state"] not in _TERMINAL:
+        if turn["state"] not in TURN_ENDS:
             turn["state"] = "interrupted"
         for item in turn["items"].values():
-            if item["state"] not in _TERMINAL:
+            if item["state"] not in ITEM_ENDS:
                 item["state"] = "interrupted"
 
 
@@ -450,7 +425,7 @@ def _advance_lifecycle(
                 raise RuntimeEventUnchanged
             _conflict("相同运行事件身份出现不同的原始回执")
         raise RuntimeEventUnchanged
-    if phase == "started" and (target["state"] in _TERMINAL or turn["state"] in _TERMINAL):
+    if phase == "started" and (target["state"] in ITEM_ENDS or turn["state"] in TURN_ENDS):
         raise RuntimeEventUnchanged
     if attempt:
         attempt["turn_id"] = turn_id

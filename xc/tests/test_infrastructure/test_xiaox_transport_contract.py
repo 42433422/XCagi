@@ -214,101 +214,56 @@ def test_pinned_sdk_stream_resume_and_denied_approval(config, fake_runtime, monk
     )
 
 
-def test_goal_feedback_is_sdk_tool_output_not_user_input(config, fake_runtime):
-    binary, log = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            _ = [event async for event in runtime.stream_turn("Revise the email")]
-            _ = [event async for event in runtime.stream_turn(None, goal_feedback="Keep English")]
-
-    asyncio.run(scenario())
-    turns = [
-        m["params"]
-        for line in log.read_text().splitlines()
-        if (m := json.loads(line)).get("method") == "turn/start"
-    ]
-    first, retry = turns
-    assert first["threadId"] == retry["threadId"]
-    assert first["input"][0]["text"] == "Revise the email"
-    assert "toolOutput" not in first
-    assert retry["input"] == []
-    assert retry["toolOutput"]["name"] == "verify_runtime_goal"
-    assert retry["toolOutput"]["output"] == "Keep English"
-    assert retry["toolOutput"]["retain"] is False
-
-
-def test_first_turn_and_feedback_carry_host_output_schema(config, fake_runtime):
+@pytest.mark.parametrize("structured", [False, True])
+async def test_goal_feedback_is_sdk_tool_output_not_user_input(config, fake_runtime, structured):
     binary, log = fake_runtime
     schema = {
-        "type": "object",
-        "required": ["tool_id", "action", "params"],
+        "type": "object", "required": ["tool_id", "action", "params"],
         "properties": {"tool_id": {"type": "string"}},
-    }
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            _ = [
-                event
-                async for event in runtime.stream_turn("Plan the inventory", output_schema=schema)
-            ]
-            _ = [
-                event
-                async for event in runtime.stream_turn(
-                    None, goal_feedback="Submit one action", output_schema=schema
-                )
-            ]
-
-    asyncio.run(scenario())
-    turns = [
-        m["params"]
-        for line in log.read_text().splitlines()
-        if (m := json.loads(line)).get("method") == "turn/start"
+    } if structured else None
+    task, feedback = ("Plan the inventory", "Submit one action") if structured else ("Revise the email", "Keep English")
+    async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
+        await runtime.start_thread()
+        _ = [e async for e in runtime.stream_turn(task, output_schema=schema)]
+        _ = [e async for e in runtime.stream_turn(None, goal_feedback=feedback, output_schema=schema)]
+    first, retry = [
+        m["params"] for m in map(json.loads, log.read_text().splitlines())
+        if m.get("method") == "turn/start"
     ]
-    first, retry = turns
-    assert first["input"][0]["text"] == "Plan the inventory"
-    assert first["outputSchema"] == schema
-    assert retry["outputSchema"] == schema
-    assert retry["toolOutput"]["name"] == "verify_runtime_goal"
+    assert first["threadId"] == retry["threadId"]
+    assert first["input"][0]["text"] == task and "toolOutput" not in first
+    assert first.get("outputSchema") == retry.get("outputSchema") == schema
+    assert retry["input"] == []
+    assert retry["toolOutput"] == {"name": "verify_runtime_goal", "output": feedback, "retain": False}
 
 
-def test_interruption_is_a_terminal_event_not_business_success(config, fake_runtime):
+async def test_interruption_is_a_terminal_event_not_business_success(config, fake_runtime):
     binary, _ = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            events = []
-            async for event in runtime.stream_turn("wait"):
-                events.append(event)
-                if event["method"] == "turn/started":
-                    await runtime.interrupt()
-            assert events[-1]["payload"]["turn"]["status"] == "interrupted"
-
-    asyncio.run(scenario())
+    async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
+        await runtime.start_thread()
+        events = []
+        async for event in runtime.stream_turn("wait"):
+            events.append(event)
+            if event["method"] == "turn/started":
+                await runtime.interrupt()
+        assert events[-1]["payload"]["turn"]["status"] == "interrupted"
 
 
-def test_disconnect_never_replays_turn(config, fake_runtime):
+async def test_disconnect_never_replays_turn(config, fake_runtime):
     binary, log = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            with pytest.raises(XiaoxTransportError) as caught:
-                _ = [event async for event in runtime.stream_turn("disconnect")]
-            assert caught.value.code == "xiaox_connection_lost"
-            assert caught.value.outcome_unknown is True
-
-    asyncio.run(scenario())
+    async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
+        await runtime.start_thread()
+        with pytest.raises(XiaoxTransportError) as caught:
+            _ = [event async for event in runtime.stream_turn("disconnect")]
+        assert caught.value.code == "xiaox_connection_lost"
+        assert caught.value.outcome_unknown is True
     messages = [json.loads(line) for line in log.read_text().splitlines()]
     assert len([m for m in messages if m.get("method") == "turn/start"]) == 1
 
 
 @pytest.mark.parametrize("ending", ["stop_iteration", "eof_error", "none"])
 @pytest.mark.parametrize("readback", [False, True])
-def test_notification_eof_exits_without_replaying_turn(
+async def test_notification_eof_exits_without_replaying_turn(
     config, fake_runtime, monkeypatch, ending, readback
 ):
     binary, log = fake_runtime
@@ -319,106 +274,64 @@ def test_notification_eof_exits_without_replaying_turn(
         if ending == "eof_error":
             raise EOFError
         return None
+    async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
+        await runtime.start_thread()
+        monkeypatch.setattr(type(runtime._client), "next_turn_notification", exhausted)
+        if not readback:
+            async def unavailable(_turn_id):
+                return None
 
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            monkeypatch.setattr(type(runtime._client), "next_turn_notification", exhausted)
-            if not readback:
-                async def unavailable(_turn_id):
-                    return None
+            monkeypatch.setattr(runtime, "_read_terminal_turn", unavailable)
 
-                monkeypatch.setattr(runtime, "_read_terminal_turn", unavailable)
+        async def collect():
+            return [event async for event in runtime.stream_turn("wait")]
 
-            async def collect():
-                return [event async for event in runtime.stream_turn("wait")]
-
-            if readback:
-                events = await asyncio.wait_for(collect(), timeout=5)
-                assert [event["method"] for event in events] == ["turn/started", "turn/completed"]
-                assert events[-1]["observation_source"] == "native_snapshot"
-            else:
-                with pytest.raises(XiaoxTransportError) as caught:
-                    await asyncio.wait_for(collect(), timeout=5)
-                assert caught.value.code == "xiaox_connection_lost"
-                assert caught.value.outcome_unknown is True
-                assert runtime._client is None
-            assert not runtime._streaming and runtime.turn_id == ""
-
-    asyncio.run(scenario())
+        if readback:
+            events = await asyncio.wait_for(collect(), timeout=5)
+            assert [event["method"] for event in events] == ["turn/started", "turn/completed"]
+            assert events[-1]["observation_source"] == "native_snapshot"
+        else:
+            with pytest.raises(XiaoxTransportError) as caught:
+                await asyncio.wait_for(collect(), timeout=5)
+            assert caught.value.code == "xiaox_connection_lost"
+            assert caught.value.outcome_unknown is True
+            assert runtime._client is None
+        assert not runtime._streaming and runtime.turn_id == ""
     messages = [json.loads(line) for line in log.read_text().splitlines()]
     assert len([m for m in messages if m.get("method") == "turn/start"]) == 1
 
 
 @pytest.mark.parametrize("settles", [True, False])
-def test_notification_loss_while_original_turn_receipt_is_pending(
-    config, fake_runtime, monkeypatch, settles
+@pytest.mark.parametrize("failure", ["xiaox_connection_lost", "xiaox_timeout"])
+async def test_notification_loss_while_original_turn_receipt_is_pending(
+    config, fake_runtime, monkeypatch, settles, failure
 ):
     binary, log = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            mode = "late-terminal-receipt" if settles else "still-running-receipt"
-            stream = runtime.stream_turn(mode)
-            async with aclosing(stream):
-                assert (await anext(stream))["method"] == "turn/started"
-                assert (await anext(stream))["method"] == "item/agentMessage/delta"
-                monkeypatch.setattr(
-                    type(runtime._client), "next_turn_notification", lambda *_: None
-                )
-                if settles:
-                    terminal, message = [event async for event in stream]
-                    assert terminal["payload"]["turn"]["status"] == "completed"
-                    assert message["payload"]["item"]["text"] == "readback reply"
-                    assert (
-                        terminal["observation_source"]
-                        == message["observation_source"]
-                        == "native_snapshot"
-                    )
-                else:
-                    with pytest.raises(XiaoxTransportError) as caught:
-                        await anext(stream)
-                    assert caught.value.code == "xiaox_connection_lost"
-                    assert caught.value.outcome_unknown
-
-    asyncio.run(scenario())
-    calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert sum(row.get("method") == "turn/start" for row in calls) == 1
-    reads = [row["params"] for row in calls if row.get("method") == "thread/read"]
-    assert reads == [{"threadId": "thread-1", "includeTurns": True}] * (2 if settles else 3)
-
-
-@pytest.mark.parametrize("settles", [True, False])
-def test_timeout_reads_original_turn_without_starting_another_turn(config, fake_runtime, settles):
-    binary, log = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(
-            replace(config, codex_bin=str(binary), turn_timeout_seconds=0.3)
-        ) as runtime:
-            await runtime.start_thread()
-            mode = "late-terminal-receipt" if settles else "still-running-receipt"
+    timeout = 0.3 if failure == "xiaox_timeout" else config.turn_timeout_seconds
+    config = replace(config, codex_bin=str(binary), turn_timeout_seconds=timeout)
+    async with XiaoxTransport(config) as runtime:
+        await runtime.start_thread()
+        mode = "late-terminal-receipt" if settles else "still-running-receipt"
+        async with aclosing(runtime.stream_turn(mode)) as stream:
+            assert (await anext(stream))["method"] == "turn/started"
+            assert (await anext(stream))["method"] == "item/agentMessage/delta"
+            if failure == "xiaox_connection_lost":
+                monkeypatch.setattr(type(runtime._client), "next_turn_notification", lambda *_: None)
             if settles:
-                events = [event async for event in runtime.stream_turn(mode)]
-                assert [event["method"] for event in events] == [
-                    "turn/started", "item/agentMessage/delta", "turn/completed", "item/completed",
-                ]
-                assert events[-2]["payload"]["turn"]["status"] == "completed"
-                assert events[-1]["payload"]["item"]["text"] == "readback reply"
-                assert all(event["observation_source"] == "native_snapshot" for event in events[-2:])
+                terminal, message = [event async for event in stream]
+                assert (terminal["method"], message["method"]) == ("turn/completed", "item/completed")
+                assert terminal["payload"]["turn"]["status"] == "completed"
+                assert message["payload"]["item"]["text"] == "readback reply"
+                assert terminal["observation_source"] == message["observation_source"] == "native_snapshot"
             else:
                 with pytest.raises(XiaoxTransportError) as caught:
-                    _ = [event async for event in runtime.stream_turn(mode)]
-                assert caught.value.code == "xiaox_timeout"
-                assert caught.value.outcome_unknown is True
+                    await anext(stream)
+                assert caught.value.code == failure and caught.value.outcome_unknown
                 assert runtime._client is None
             assert not runtime._streaming and runtime.turn_id == ""
-
-    asyncio.run(scenario())
-    messages = [json.loads(line) for line in log.read_text().splitlines()]
-    assert len([m for m in messages if m.get("method") == "turn/start"]) == 1
-    reads = [row["params"] for row in messages if row.get("method") == "thread/read"]
+    calls = list(map(json.loads, log.read_text().splitlines()))
+    assert sum(row.get("method") == "turn/start" for row in calls) == 1
+    reads = [row["params"] for row in calls if row.get("method") == "thread/read"]
     assert reads == [{"threadId": "thread-1", "includeTurns": True}] * (2 if settles else 3)
 
 
@@ -623,37 +536,29 @@ def test_compaction_completion_cannot_swallow_cancellation(
     assert not any(m.get("method") == "turn/start" for m in messages)
 
 
-def test_unpinned_runtime_is_rejected_before_creating_thread(config, fake_runtime):
+async def test_unpinned_runtime_is_rejected_before_creating_thread(config, fake_runtime):
     binary, log = fake_runtime
     binary.write_text(binary.read_text().replace("0.171.0", "0.172.0-alpha.2"))
-
-    async def scenario():
-        with pytest.raises(XiaoxTransportError) as caught:
-            async with XiaoxTransport(replace(config, codex_bin=str(binary))):
-                pytest.fail("wrong runtime entered")
-        assert caught.value.code == "xiaox_runtime_version_mismatch"
-
-    asyncio.run(scenario())
+    with pytest.raises(XiaoxTransportError) as caught:
+        async with XiaoxTransport(replace(config, codex_bin=str(binary))):
+            pytest.fail("wrong runtime entered")
+    assert caught.value.code == "xiaox_runtime_version_mismatch"
     assert not any(
         json.loads(line).get("method") == "thread/start" for line in log.read_text().splitlines()
     )
 
 
-def test_inherited_instruction_sources_are_rejected(config, fake_runtime):
+async def test_inherited_instruction_sources_are_rejected(config, fake_runtime):
     binary, log = fake_runtime
     binary.write_text(
         binary.read_text().replace(
             '"instructionSources":[]', '"instructionSources":["/host/AGENTS.md"]'
         )
     )
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            with pytest.raises(XiaoxTransportError) as caught:
-                await runtime.start_thread()
-            assert caught.value.code == "xiaox_policy_mismatch"
-
-    asyncio.run(scenario())
+    async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
+        with pytest.raises(XiaoxTransportError) as caught:
+            await runtime.start_thread()
+        assert caught.value.code == "xiaox_policy_mismatch"
     assert not any(
         json.loads(line).get("method") == "turn/start" for line in log.read_text().splitlines()
     )
@@ -730,21 +635,17 @@ def test_windowed_launcher_uses_only_sdk_win32_pipes_and_owned_job(
 @pytest.mark.parametrize(
     "mode,first_item", [("late-message", "item/started"), ("delta-only", "item/agentMessage/delta")]
 )
-def test_native_terminal_readback_recovers_missing_message(config, fake_runtime, mode, first_item):
+async def test_native_terminal_readback_recovers_missing_message(config, fake_runtime, mode, first_item):
     binary, log = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            events = [event async for event in runtime.stream_turn(mode)]
-            assert [row["method"] for row in events] == [
-                "turn/started", first_item, "turn/completed", "item/completed",
-            ]
-            assert events[2]["terminal_readback_pending"] is True
-            assert events[3]["observation_source"] == "native_snapshot"
-            assert events[3]["payload"]["item"]["text"] == "readback reply"
-
-    asyncio.run(scenario())
+    async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
+        await runtime.start_thread()
+        events = [event async for event in runtime.stream_turn(mode)]
+        assert [row["method"] for row in events] == [
+            "turn/started", first_item, "turn/completed", "item/completed",
+        ]
+        assert events[2]["terminal_readback_pending"] is True
+        assert events[3]["observation_source"] == "native_snapshot"
+        assert events[3]["payload"]["item"]["text"] == "readback reply"
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert len([row for row in calls if row.get("method") == "turn/start"]) == 1
     assert len([row for row in calls if row.get("method") == "thread/read"]) == 1
@@ -786,38 +687,7 @@ def test_readback_recovers_original_items_in_snapshot_order_without_inventing_st
     assert list(runtime._readback_items(turn, open_items)) == []
 
 
-def test_native_terminal_is_yielded_before_failed_readback(config, fake_runtime, monkeypatch):
-    binary, _ = fake_runtime
-
-    async def scenario():
-        async with XiaoxTransport(replace(config, codex_bin=str(binary))) as runtime:
-            await runtime.start_thread()
-            reads = []
-
-            async def unavailable(turn_id):
-                reads.append(turn_id)
-                return None
-
-            monkeypatch.setattr(runtime, "_read_terminal_turn", unavailable)
-            stream = runtime.stream_turn("late-message")
-            try:
-                assert (await anext(stream))["method"] == "turn/started"
-                assert (await anext(stream))["method"] == "item/started"
-                terminal = await anext(stream)
-                assert terminal["method"] == "turn/completed"
-                assert terminal["payload"]["turn"]["status"] == "completed"
-                assert terminal["terminal_readback_pending"] is True
-                assert reads == []
-                with pytest.raises(StopAsyncIteration):
-                    await anext(stream)
-                assert reads == ["turn-1"]
-            finally:
-                await stream.aclose()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("cancellation", ["deadline", "caller"])
+@pytest.mark.parametrize("cancellation", ["deadline", "caller", "unavailable"])
 def test_native_terminal_survives_optional_readback_deadline(
     config, fake_runtime, monkeypatch, cancellation
 ):
@@ -836,8 +706,12 @@ def test_native_terminal_survives_optional_readback_deadline(
                     deadlines.append(deadline)
                 return deadline
 
+            reads = []
+
             async def interrupted_readback(turn_id):
-                assert turn_id == "turn-1"
+                reads.append(turn_id)
+                if cancellation == "unavailable":
+                    return None
                 if cancellation == "deadline":
                     deadlines[0].reschedule(asyncio.get_running_loop().time())
                 else:
@@ -855,13 +729,11 @@ def test_native_terminal_survives_optional_readback_deadline(
                 assert terminal["method"] == "turn/completed"
                 assert terminal["payload"]["turn"]["status"] == "completed"
                 assert terminal["terminal_readback_pending"] is True
-                if cancellation == "deadline":
-                    with pytest.raises(StopAsyncIteration):
-                        await anext(stream)
-                    assert deadlines[0].expired()
-                else:
-                    with pytest.raises(asyncio.CancelledError):
-                        await anext(stream)
+                assert not reads
+                with pytest.raises(asyncio.CancelledError if cancellation == "caller" else StopAsyncIteration):
+                    await anext(stream)
+                assert reads == ["turn-1"]
+                assert deadlines[0].expired() == (cancellation == "deadline")
                 assert runtime._streaming is False
                 assert runtime.turn_id == ""
             finally:
