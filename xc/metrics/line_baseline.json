@@ -1,5 +1,5 @@
 {
-  "lines": 3117279,
+  "lines": 3117323,
   "updated": "2026-12-27",
-  "note": "Use scoped action ordinals and render verified empty result pages with regression tests"
+  "note": "Restore signed routes before projection on cold host with negative and positive actor regressions"
 }
