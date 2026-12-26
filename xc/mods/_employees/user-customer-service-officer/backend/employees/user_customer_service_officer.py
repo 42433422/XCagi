@@ -1,4 +1,4 @@
-"""Deterministic, read-only customer-support employee."""
+"""Read-only assessments and a separate host-bound customer-support shift."""
 
 from __future__ import annotations
 
@@ -67,6 +67,13 @@ def _normalize_ticket(payload: dict) -> Optional[Dict[str, Any]]:
         "knowledge_sources": sources,
         "severity": severity or "normal",
     }
+
+
+async def serve_turn(invoke):
+    """Handle one live turn through channel-owned tools, without receiving credentials."""
+    from app.domain.shared_services.user_cs_employee_runner import support_policy
+
+    await support_policy.serve_turn(invoke)
 
 
 def run(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:

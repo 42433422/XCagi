@@ -167,8 +167,33 @@ async def customer_service_chat(
         type(target_ticket_id) is not int or target_ticket_id <= 0 or not body.session_id
     ):
         raise HTTPException(status_code=422, detail="原工单和会话编号无效")
+    from modstore_server.customer_service_employee import serve_website_turn
+
+    async def process(status_number: str | None = None):
+        return await _process_customer_turn(
+            body, db, user, message, ctx, target_ticket_id, status_number
+        )
+
+    return await serve_website_turn(
+        message,
+        answer=process,
+        submit=process,
+        lookup=process,
+        intake_required=bool(image or body.intake_confirmation),
+    )
+
+
+async def _process_customer_turn(
+    body: CustomerServiceChatBody,
+    db: Session,
+    user: User,
+    message: str,
+    ctx: dict,
+    target_ticket_id: int | None,
+    status_number: str | None,
+):
     report = review = None
-    if body.intake_confirmation is None:
+    if body.intake_confirmation is None and status_number is None:
         report, review = intake_report_for_message(
             db,
             user=user,
@@ -189,6 +214,7 @@ async def customer_service_chat(
             intake_review=review,
             target_ticket_id=target_ticket_id,
             intake_confirmation=body.intake_confirmation,
+            status_number=status_number,
         )
     except InactiveTicketConversation as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -375,7 +401,7 @@ async def list_tickets(
         .all()
     )
     view = ticket_payload if user.is_admin else customer_view.customer_ticket_row
-    payload = {
+    payload: dict[str, Any] = {
         "items": [
             reader_ticket(db, r) if isinstance(user, TicketReader) else view(r) for r in rows
         ],
@@ -384,6 +410,13 @@ async def list_tickets(
     }
     if isinstance(user, TicketReader):
         payload.update(scope=user.scope(), limit=limit, has_more=offset + len(rows) < total)
+    elif not user.is_admin and rows:
+        from modstore_server.customer_ticket_xiaox import customer_progress
+
+        progress = customer_progress(db, rows)
+        for item in payload["items"]:
+            if item.get("id") in progress:
+                item["technical_progress"] = progress[item["id"]]
     return payload
 
 

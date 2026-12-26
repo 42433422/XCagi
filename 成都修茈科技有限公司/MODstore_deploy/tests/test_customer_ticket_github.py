@@ -972,3 +972,398 @@ def test_disabling_platform_pool_clears_waiting_allocation_before_dispatch(
         db.refresh(row)
         assert row.status == "requested"
         assert json_loads(row.result_json, {}) == {"existing": "preserved"}
+
+
+@pytest.fixture
+def xiaox_turn(ticket, monkeypatch):
+    import json
+
+    from modstore_server import customer_ticket_xiaox as x
+    from modstore_server.customer_issue_intake import enqueue_issue
+    from modstore_server.services import llm
+
+    monkeypatch.setenv("MODSTORE_XIAOX_AUTO_ISSUE", "1")
+    monkeypatch.setattr(llm, "resolve_platform_bench_llm", lambda: ("platform", "test"))
+    reviews = []
+    requests = []
+
+    async def review(provider, model, messages, **kwargs):
+        reviews.append(messages)
+        digest = json.loads(messages[-1]["content"])["digest"]
+        return {"ok": True, "content": json.dumps({"approve": True, "digest": digest})}
+
+    def github(method, path, body=None):
+        requests.append((method, path, body))
+        return {"number": 876, "state": "closed"}
+
+    monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", review)
+    monkeypatch.setattr(bridge, "github", github)
+    with get_session_factory()() as db:
+        row = db.get(CustomerServiceTicket, ticket)
+        row.summary = "员工市场无法卸载，13800000000 demo@example.invalid，甲乙公司内部资料"
+        row.evidence_json = json.dumps(
+            {
+                "issue_domain": "platform",
+                "intake_review": {
+                    "disposition": "actionable",
+                    "intent": "product_issue",
+                },
+                "support_bundle_base64": "PRIVATE LOGS",
+                "git_sha": uuid.uuid4().hex + "a" * 8,
+                "product_version": "1.2.3",
+            }
+        )
+        enqueue_issue(db, row)
+        digest = x._snapshot(row)
+        db.commit()
+    (record,) = db_outbox.fetch_pending(aggregate_prefix=digest)
+    return x, record, reviews, requests
+
+
+def test_xiaox_outbox_review_publish_and_follow_up(ticket, xiaox_turn, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from modstore_server.models_cs import (
+        CustomerServiceAuditLog,
+        CustomerServiceMessage,
+    )
+
+    x, record, reviews, requests = xiaox_turn
+    monkeypatch.setattr(db_outbox, "fetch_pending", lambda **kw: [record])
+    stats = db_outbox.drain(dispatcher=lambda *_: pytest.fail("external webhook"))
+    assert stats["sent"] == 1
+    assert x.dispatch(record)["ok"]
+    assert len(reviews) == len(requests) == 1
+    assert requests[0][0] == "POST" and "员工市场" in requests[0][2]["title"]
+    for private in ("PRIVATE", "13800000000", "example.invalid", "甲乙公司"):
+        assert private not in str(reviews) + str(requests) + str(record.payload)
+    with get_session_factory()() as db:
+        row = bridge._actions(db, ticket).one()
+        assert bridge._receipt(row)["number"] == 876
+        assert (
+            db.query(CustomerServiceAuditLog)
+            .filter_by(ticket_id=ticket, actor_type="xiaox")
+            .count()
+            >= 2
+        )
+        row.updated_at = datetime.now(UTC) - timedelta(hours=1)
+        db.commit()
+    x.sync_progress()
+    x.sync_progress()
+    with get_session_factory()() as db:
+        messages = (
+            db.query(CustomerServiceMessage)
+            .filter_by(ticket_id=ticket)
+            .order_by(CustomerServiceMessage.id)
+            .all()
+        )
+        assert len(messages) == 2 and "仍需核对" in messages[-1].content
+        assert db.get(CustomerServiceTicket, ticket).status == "open"
+    assert [r[0] for r in requests] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize(
+    "change", ["custom", "revoked", "unreviewed", "no_scope", "private", "closed"]
+)
+def test_xiaox_holds_unsafe_tickets(ticket, xiaox_turn, change):
+    import json
+
+    x, record, reviews, requests = xiaox_turn
+    with get_session_factory()() as db:
+        row = db.get(CustomerServiceTicket, ticket)
+        data = json.loads(row.evidence_json)
+        if change == "custom":
+            data["issue_domain"] = "custom"
+        if change == "revoked":
+            data["dispatch_revocation"] = True
+        if change == "unreviewed":
+            data.pop("intake_review")
+        if change == "no_scope":
+            data.pop("issue_domain")
+        if change == "private":
+            row.summary += "私有定制"
+        if change == "closed":
+            row.status = "closed"
+        row.evidence_json = json.dumps(data)
+        assert x.public_draft(row) is None
+        db.commit()
+    assert x.dispatch(record)["skipped"]
+    assert not requests and not reviews
+
+
+@pytest.mark.parametrize("mode", ["deny", "tamper", "changed"])
+def test_xiaox_does_not_publish_without_current_approval(ticket, xiaox_turn, monkeypatch, mode):
+    import json
+
+    from modstore_server.services import llm
+
+    x, record, _, requests = xiaox_turn
+
+    async def review(provider, model, messages, **kwargs):
+        digest = json.loads(messages[-1]["content"])["digest"]
+        if mode == "changed":
+            with get_session_factory()() as db:
+                db.get(CustomerServiceTicket, ticket).summary = "其他信息"
+                db.commit()
+        return {
+            "ok": True,
+            "content": json.dumps(
+                {
+                    "digest": "bad" if mode == "tamper" else digest,
+                    "approve": mode != "deny",
+                }
+            ),
+        }
+
+    monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", review)
+    x.dispatch(record)
+    assert not requests
+
+
+def test_xiaox_unknown_publish_only_recovers(ticket, xiaox_turn, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    x, record, _, requests = xiaox_turn
+
+    def lost(method, path, body=None):
+        requests.append(method)
+        if method == "POST":
+            raise HTTPException(502, "timeout")
+        with get_session_factory()() as db:
+            marker = bridge._marker(db.get(CustomerServiceTicket, ticket))
+        return [{"number": 778, "body": marker}]
+
+    monkeypatch.setattr(bridge, "github", lost)
+    x.dispatch(record)
+    x.dispatch(record)
+    with get_session_factory()() as db:
+        row = bridge._actions(db, ticket).one()
+        assert row.status == "unknown"
+        row.updated_at = datetime.now(UTC) - timedelta(hours=1)
+        db.commit()
+    x.sync_progress()
+    assert requests == ["POST", "GET"]
+    with get_session_factory()() as db:
+        assert bridge._receipt(bridge._actions(db, ticket).one())["number"] == 778
+
+
+def test_xiaox_reuses_identical_build_and_problem(ticket, xiaox_turn):
+    x, record, reviews, requests = xiaox_turn
+    assert x.dispatch(record)["ok"]
+    with get_session_factory()() as db:
+        first = db.get(CustomerServiceTicket, ticket)
+        second = CustomerServiceTicket(
+            ticket_no=uuid.uuid4().hex,
+            session_id=first.session_id,
+            user_id=first.user_id,
+            intent=first.intent,
+            title=first.title,
+            summary=first.summary,
+            evidence_json=first.evidence_json,
+        )
+        db.add(second)
+        db.flush()
+        second_id = second.id
+        x.enqueue(db, second)
+        digest = x._snapshot(second)
+        db.commit()
+    (other,) = db_outbox.fetch_pending(aggregate_prefix=digest)
+    assert x.dispatch(other)["ok"]
+    assert len(requests) == 1
+    with get_session_factory()() as db:
+        assert bridge._receipt(bridge._actions(db, second_id).one())["number"] == 876
+
+
+def test_public_draft_rejects_contact_details(client, ticket, monkeypatch):
+    monkeypatch.setattr(bridge, "github", lambda *_: pytest.fail("must not publish"))
+    for extra in (" 13800000000", " demo@example.invalid", " /Users/example/private"):
+        response = client.post(
+            f"/api/customer-service/tickets/{ticket}/github",
+            json={**DRAFT, "body": DRAFT["body"] + extra},
+        )
+        assert response.status_code == 422
+
+
+@pytest.mark.parametrize("channel", ["website", "desktop"])
+def test_customer_routes_queue_xiaox_after_ticket_commit(client, ticket, monkeypatch, channel):
+    from unittest.mock import AsyncMock
+
+    from modstore_server import (
+        customer_issue_api,
+        customer_service_api,
+    )
+    from modstore_server import customer_ticket_xiaox as x
+    from modstore_server.customer_ticket_intake_review import IntakeReview
+    from tests.test_customer_service_api import _as_user, _make_user
+
+    monkeypatch.setenv("MODSTORE_XIAOX_AUTO_ISSUE", "1")
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "0")
+    monkeypatch.setattr(customer_service_api, "_schedule_customer_ticket_incident", lambda *_: None)
+    text = "浅色模式/自选模型文字看不见"
+    review = IntakeReview(
+        disposition="actionable",
+        intent="product_issue",
+        reason="界面问题",
+        evidence_excerpt=text,
+    )
+    for api in (customer_issue_api, customer_service_api):
+        monkeypatch.setattr(api, "review_report_async", AsyncMock(return_value=review))
+    owner = _make_user("support_auto")
+    with _as_user(owner):
+        if channel == "website":
+            url = "/api/customer-service/chat"
+            first = client.post(url, json={"message": text}).json()
+            result = client.post(
+                url, json={"message": "提交工单", "session_id": first["session"]["id"]}
+            ).json()
+            ident = result["ticket"]["id"]
+        else:
+            app.dependency_overrides[customer_issue_api.get_current_user] = lambda: (owner)
+            result = client.post(
+                "/api/customer-service/issues/intake",
+                json={
+                    "source": "customer_feedback",
+                    "source_ref": uuid.uuid4().hex,
+                    "description": text,
+                    "title": "平台功能问题",
+                    "issue_domain": "platform",
+                },
+            )
+            assert result.status_code == 200, result.text
+            ident = result.json()["ticket_id"]
+    with get_session_factory()() as db:
+        original = db.get(CustomerServiceTicket, ident)
+        assert x.public_draft(original) is not None, original.evidence_json
+        digest = x._snapshot(original)
+    (record,) = db_outbox.fetch_pending(aggregate_prefix=digest)
+    monkeypatch.setattr(x, "_review", AsyncMock(return_value=True))
+    monkeypatch.setattr(bridge, "github", lambda *args: {"number": 912})
+    assert x.dispatch(record)["ok"]
+    with get_session_factory()() as db:
+        assert bridge._receipt(bridge._actions(db, ident).one())["number"] == 912
+        number = db.get(CustomerServiceTicket, ident).ticket_no
+    with _as_user(owner):
+        result = client.get("/api/customer-service/tickets", params={"search": number}).json()
+        assert result["items"][0]["technical_progress"] == "open"
+        reply = client.post(
+            "/api/customer-service/chat", json={"message": "查工单 " + number}
+        ).json()
+        assert "技术问题已登记" in reply["message"]["content"]
+
+
+def test_xiaox_worker_drains_only_review_events(xiaox_turn, monkeypatch):
+    from threading import Event
+
+    x, record, reviews, requests = xiaox_turn
+    fetch = db_outbox.fetch_pending
+    assert not fetch(aggregate_prefix=record.aggregate_id, issue_reviews=False)
+    assert fetch(aggregate_prefix=record.aggregate_id, issue_reviews=True) == [record]
+    done = Event()
+
+    def selected(**kwargs):
+        if not kwargs.get("issue_reviews"):
+            return []
+        return fetch(aggregate_prefix=record.aggregate_id, **kwargs)
+
+    monkeypatch.setattr(db_outbox, "fetch_pending", selected)
+    monkeypatch.setattr(x, "sync_progress", lambda: done.set())
+    monkeypatch.setattr(
+        "modstore_server.customer_issue_intake.recover_pending_incidents",
+        lambda **kw: None,
+    )
+    worker = db_outbox.OutboxDispatcherWorker(interval_seconds=5)
+    try:
+        worker.start()
+        worker.start()
+        assert done.wait(4)
+    finally:
+        worker.stop()
+    assert len(reviews) == len(requests) == 1
+    assert not fetch(aggregate_prefix=record.aggregate_id)
+
+
+def test_xiaox_disabled_or_missing_repository_holds_publication(xiaox_turn, monkeypatch):
+    x, record, reviews, requests = xiaox_turn
+    monkeypatch.delenv("MODSTORE_GITHUB_REPOSITORY")
+    assert not x.dispatch(record)["ok"]
+    monkeypatch.delenv("MODSTORE_XIAOX_AUTO_ISSUE")
+    assert not x.dispatch(record)["ok"]
+    assert not reviews and not requests
+
+
+def test_transferred_issue_repository_is_resolved_by_read_before_only_post(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("MODSTORE_GITHUB_TOKEN", "fixture")
+    calls = []
+    body = {"title": "test", "body": "public"}
+    suffix = "/issues?state=all&page=2"
+
+    def request(method, url, **kwargs):
+        assert kwargs["follow_redirects"] is False
+        path = url.removeprefix("https://api.github.com")
+        calls.append((method, path))
+        req = httpx.Request(method, url)
+        if path == "/repos/old/project" or path == "/repos/old/project" + suffix:
+            target = "/repositories/321" + (suffix if "?" in path else "")
+            return httpx.Response(
+                301,
+                request=req,
+                headers={"location": "https://api.github.com" + target},
+            )
+        if path == "/repositories/321":
+            return httpx.Response(200, request=req, json={"id": 321, "full_name": "new/project"})
+        assert path == "/repos/new/project" + (suffix if method == "GET" else "/issues")
+        if method == "POST":
+            assert kwargs["json"] == body
+            return httpx.Response(201, request=req, json={"number": 81})
+        return httpx.Response(200, request=req, json=[{"number": 81}])
+
+    monkeypatch.setattr(bridge.httpx, "request", request)
+    assert bridge.github("POST", "/repos/old/project/issues", body) == {"number": 81}
+    assert bridge.github("GET", "/repos/old/project" + suffix) == [{"number": 81}]
+    assert [path for method, path in calls if method == "POST"] == ["/repos/new/project/issues"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://example.invalid/repositories/321",
+        "https://api.github.com/repositories/321",
+    ],
+)
+def test_unverified_repository_transfer_stops_before_post(monkeypatch, target):
+    import httpx
+
+    monkeypatch.setenv("MODSTORE_GITHUB_TOKEN", "fixture")
+
+    def request(method, url, **kwargs):
+        assert method == "GET" and url.startswith("https://api.github.com/")
+        req = httpx.Request(method, url)
+        if url.endswith("/321"):
+            return httpx.Response(200, request=req, json={"id": 322, "full_name": "other/project"})
+        return httpx.Response(301, request=req, headers={"location": target})
+
+    monkeypatch.setattr(bridge.httpx, "request", request)
+    with pytest.raises(HTTPException) as exc:
+        bridge.github("POST", "/repos/old/project/issues", {"title": "example"})
+    assert exc.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_xiaox_asks_for_structured_approval_without_reasoning_fallback(monkeypatch):
+    from modstore_server import customer_ticket_xiaox, llm_chat_proxy, llm_key_resolver
+    from modstore_server.services import llm
+
+    monkeypatch.setattr(llm, "resolve_platform_bench_llm", lambda: ("litellm", "test"))
+    monkeypatch.setattr(llm_key_resolver, "platform_api_key", lambda *_: "fixture")
+    monkeypatch.setattr(llm_key_resolver, "platform_base_url", lambda *_: "https://example.invalid")
+
+    async def dispatch(provider, **kwargs):
+        assert kwargs["response_format"] == {"type": "json_object"}
+        assert kwargs["forbid_reasoning_fallback"] is True
+        assert not kwargs.get("fallback_provider")
+        return {"ok": True, "content": '{"approve": true, "digest": "test"}'}
+
+    monkeypatch.setattr(llm_chat_proxy, "chat_dispatch", dispatch)
+    assert await customer_ticket_xiaox._review({"title": "公开摘要"}, "test") is True

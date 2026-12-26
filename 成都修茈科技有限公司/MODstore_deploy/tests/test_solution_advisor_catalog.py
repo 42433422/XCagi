@@ -871,3 +871,33 @@ def test_budget_fallback_uses_business_facts_and_catalog_prices(separator, amoun
     assert content.index("初步配置") < content.index("当前官方收费")
     assert "saas-trial-30" in content and "saas-permanent-standard" in content
     assert "manifest_draft" not in result
+
+
+@pytest.mark.parametrize("page", ["home", "customer-service"])
+@pytest.mark.parametrize(
+    "question",
+    ["提交工单：登录后白屏", "提交工单：查询库存报错500", "查工单 CS" + "b" * 32],
+)
+def test_public_support_employee_does_not_use_account_operations(
+    public_client, monkeypatch, page, question
+):
+    import modstore_server.agent_butler_api as facade
+
+    monkeypatch.setattr(facade, "_corp_chat_rate_allow", lambda *_: None)
+    monkeypatch.setattr(facade, "_public_contact_client_key", lambda *_: "test")
+    monkeypatch.setattr(
+        facade, "_resolve_corp_credentials", lambda *_: pytest.fail("unexpected LLM")
+    )
+    response = public_client.post(
+        "/api/agent/butler/corp-chat/stream",
+        json={"page_id": page, "messages": [{"role": "user", "content": question}]},
+    )
+    events = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    (result,) = [event["result"] for event in events if event["type"] == "result"]
+    assert "/market/customer-service" in result["content"]
+    assert "登录" in result["content"]
+    assert question not in response.text
+    assert ("尚未创建工单" in result["content"]) == question.startswith("提交")
+    assert "已受理" not in response.text

@@ -1062,6 +1062,19 @@ async def _run_public_corp_chat_impl(
     _facade()._corp_chat_rate_allow(_facade()._public_contact_client_key(request))
     _validate_public_corp_messages(body)
     progress("received")
+
+    async def answer():
+        return await _answer_corp_chat(body, db, authorization, progress, on_delta, on_reset)
+
+    if body.page_id == "solutions":
+        return await answer()
+    from modstore_server.customer_service_employee import serve_website_turn
+    from modstore_server.xiaoc_cs_ssot import last_user_text
+
+    return await serve_website_turn(last_user_text(body.messages), answer=answer)
+
+
+async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_reset):
     from modstore_server.solution_advisor_catalog import (
         CatalogLookupUnavailable,
         advisor_catalog_items,

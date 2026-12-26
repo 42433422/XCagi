@@ -200,3 +200,27 @@ def test_backup_start_failure_still_attempts_outbox(runtime, monkeypatch, fast_s
             calls["start_sync_outbox_scheduler"].assert_called_once_with()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "company,passive,enabled", [(True, False, True), (True, True, False), (False, False, False)]
+)
+def test_enterprise_cs_only_resumes_on_active_company_host(
+    runtime, monkeypatch, company, passive, enabled
+):
+    lifespan, calls = runtime
+    monkeypatch.setenv("XCAGI_PASSIVE_NODE", str(int(passive)))
+    monkeypatch.setattr(
+        importlib.import_module("app.fastapi_app.lifespan"),
+        "company_platform_host",
+        lambda: company,
+    )
+    monkeypatch.setattr("app.mod_sdk.product_plane.is_enterprise_client_plane", lambda: True)
+    start = calls["start_enterprise_cs_scheduler"]
+
+    async def run():
+        async with lifespan(SimpleNamespace(state=SimpleNamespace())):
+            assert start.call_count == int(enabled)
+
+    asyncio.run(run())
+    assert start.return_value.shutdown.call_count == int(enabled)
