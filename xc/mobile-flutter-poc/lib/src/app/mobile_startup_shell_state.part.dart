@@ -111,14 +111,11 @@ abstract class _MobileStartupStateBase extends State<MobileStartupApp> {
           ),
         );
         return true;
-      case MobileDeepLinkTarget.market:
+      case MobileDeepLinkTarget.paymentComplete:
         unawaited(_refreshWalletForMobilePaymentReturn());
         _showMobileSnack('已返回应用，正在刷新支付状态');
-        _pushMobileDeepLinkPage(
-          navigator,
-          MarketListScreen(repository: widget.repository),
-        );
         return true;
+      case MobileDeepLinkTarget.market:
       case MobileDeepLinkTarget.modStore:
       case MobileDeepLinkTarget.mods:
         _pushMobileDeepLinkPage(

@@ -212,6 +212,7 @@ void main() {
     expect(find.text('数据对接中心'), findsOneWidget);
     expect(find.text('系统设置'), findsOneWidget);
     expect(find.text('授权管理'), findsNothing);
+    expect(find.text('AI 市场'), findsOneWidget);
     await tester.tap(find.text('AI生态'));
     await tester.pumpAndSettle();
     final web = tester.widget<DesktopToolWebViewScreen>(

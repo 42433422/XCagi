@@ -11,6 +11,13 @@ import '../../api/mobile_session_store.dart';
 import '../../platform/external_url_launcher.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/we_ui.dart';
+import '../market/market_list_screen.dart';
+
+bool isNativeMarketPath(String path) {
+  final uri = Uri.tryParse(path);
+  return uri != null && !uri.hasScheme && !uri.hasAuthority &&
+      const {'/mod-store', '/mod/xcagi-planner-bridge/mod-store', '/market'}.contains(uri.path.replaceFirst(RegExp(r'/$'), ''));
+}
 
 String mobileEcosystemPanelPath(
   List<MobileNavMenuItem> menu, {
@@ -96,7 +103,7 @@ class _DesktopToolWebViewScreenState extends State<DesktopToolWebViewScreen> {
         });
       }
     });
-    unawaited(_load());
+    if (!isNativeMarketPath(widget.path)) unawaited(_load());
   }
 
   @override
@@ -197,6 +204,12 @@ class _DesktopToolWebViewScreenState extends State<DesktopToolWebViewScreen> {
           if (next != null &&
               allowed(next) &&
               generation == _api.authGeneration) {
+            if (request.isMainFrame && fhd && isNativeMarketPath(next.path)) {
+              if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MarketListScreen()));
+              }
+              return NavigationDecision.prevent;
+            }
             return NavigationDecision.navigate;
           }
           if (next != null &&
@@ -242,6 +255,20 @@ class _DesktopToolWebViewScreenState extends State<DesktopToolWebViewScreen> {
           try {
             await _injectMobileWebTokens(
                 controller, current, config, _api, generation);
+            // Vue uses client-side routing. Hand only its market card to Flutter.
+            if (fhd && current.path.endsWith('/ai-ecosystem')) {
+              await controller.runJavaScript('''
+                if (!window.xcMarketBound) {
+                  window.xcMarketBound = true;
+                  document.addEventListener('click', event => {
+                    if (!event.target.closest?.('[data-tour="ecosystem-launcher-modstore"]')) return;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    location.assign('/mod-store');
+                  }, true);
+                }
+              ''');
+            }
           } catch (_) {
             if (mounted && loadId == _loadId) {
               setState(() => _error = '登录状态同步失败，请重试');
@@ -288,6 +315,7 @@ class _DesktopToolWebViewScreenState extends State<DesktopToolWebViewScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (isNativeMarketPath(widget.path)) return const MarketListScreen();
     final colors = AppTheme.colors(context);
     return Scaffold(
       backgroundColor: colors.page,

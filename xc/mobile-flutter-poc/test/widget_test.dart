@@ -2928,97 +2928,40 @@ void main() {
     expect(stepTitle.style?.color, colors.brand);
   });
 
-  testWidgets('market page matches Flutter MODstore sections', (
-    WidgetTester tester,
-  ) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(430, 1800);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: AppTheme.light(),
-        home: const MarketListScreen(
-          initialIndustries: [
-            OnboardingIndustry(id: '通用', title: '通用', subtitle: '装齐行业基础能力'),
-          ],
-          initialPlans: [
-            PaymentPlan(id: 'pro', title: 'Pro 套餐', subtitle: '市场统一收银台'),
-          ],
-          initialCapabilities: [
-            MarketCapability(
-              id: 'chart-dashboard-employee',
-              title: '综合看板可视化员',
-              subtitle: '从企业端同步的能力包',
-            ),
-          ],
-        ),
-      ),
-    );
+  testWidgets('market uses native categories and verifies mutations in dark mode', (tester) async {
+    final api = _MarketClient();
+    await tester.pumpWidget(MaterialApp(theme: AppTheme.dark(),
+      home: MarketListScreen(repository: MobileRepository(client: api))));
     await tester.pumpAndSettle();
-
-    expect(find.text('MODstore'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('we_top_bar_divider_MODstore')),
-      findsOneWidget,
-    );
-    expect(find.text('行业初始化'), findsOneWidget);
-    expect(find.text('模型服务'), findsOneWidget);
-    expect(find.text('手机充值渠道'), findsOneWidget);
-    expect(find.text('钱包充值'), findsOneWidget);
-    expect(find.text('可用能力'), findsOneWidget);
-    expect(find.text('综合看板可视化员'), findsOneWidget);
-    expect(find.text('装齐'), findsOneWidget);
-    expect(find.text('购买'), findsOneWidget);
-    expect(find.text('使用'), findsOneWidget);
+    expect(find.text('AI 市场'), findsOneWidget);
+    expect(find.text('钱包充值'), findsNothing);
+    expect(find.text('业务看板'), findsOneWidget);
+    expect(tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
+        AppTheme.colors(tester.element(find.byType(MarketListScreen))).page);
+    await tester.tap(find.text('AI 员工'));
+    await tester.pumpAndSettle();
+    expect(find.text('业务看板'), findsNothing);
+    expect(find.text('销售助理'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '财务');
+    await tester.pump();
+    expect(find.text('没有匹配的结果'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pumpAndSettle();
+    for (final action in ['安装', '卸载']) {
+      await tester.tap(find.text(action == '安装' ? '安装' : '管理'));
+      await tester.pumpAndSettle();
+      expect(api.installed, action == '卸载');
+      await tester.tap(find.text('确认$action'));
+      await tester.pumpAndSettle();
+      expect(find.text('已$action'), findsOneWidget);
+      expect(api.installed, action == '安装');
+    }
   });
 
-  testWidgets('market page follows Flutter dark theme tokens', (
-    WidgetTester tester,
-  ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: AppTheme.light(),
-        darkTheme: AppTheme.dark(),
-        themeMode: ThemeMode.dark,
-        home: const MarketListScreen(
-          initialIndustries: [
-            OnboardingIndustry(id: '通用', title: '通用', subtitle: '装齐行业基础能力'),
-          ],
-          initialPlans: [
-            PaymentPlan(id: 'pro', title: 'Pro 套餐', subtitle: '市场统一收银台'),
-          ],
-          initialCapabilities: [
-            MarketCapability(
-              id: 'chart-dashboard-employee',
-              title: '综合看板可视化员',
-              subtitle: '从企业端同步的能力包',
-            ),
-          ],
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final colors = AppTheme.colors(
-      tester.element(find.byType(MarketListScreen)),
-    );
-    final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
-    final topBar = tester.widget<Container>(
-      find.byKey(const ValueKey('we_top_bar_surface_MODstore')),
-    );
-    final refresh = tester.widget<IconButton>(
-      find.widgetWithIcon(IconButton, Icons.refresh),
-    );
-    final industryIcon = tester.widget<Icon>(
-      find.byKey(const ValueKey('we_cell_icon_通用')),
-    );
-
-    expect(scaffold.backgroundColor, colors.page);
-    expect(topBar.color, colors.surface);
-    expect(refresh.color, colors.textPrimary);
-    expect(industryIcon.color, colors.brand);
+  test('market route stays separate from account and other sites', () {
+    expect(isNativeMarketPath('/mod-store?mobile=1'), isTrue);
+    expect(isNativeMarketPath('/market/workbench/home'), isFalse);
+    expect(isNativeMarketPath('https://example.org/mod-store'), isFalse);
   });
 
   testWidgets('approval list and detail match Flutter approval flow shell', (
@@ -6711,4 +6654,27 @@ class _UnavailableAuthTestCredentialCipher extends PlatformCredentialCipher {
 
   @override
   Future<String> encrypt(String plain) async => throw StateError('unavailable');
+}
+
+class _MarketClient extends MobileApiClient {
+  bool installed = false;
+
+  @override
+  Future<Map<String, Object?>> getJson(String path, {Map<String, String> query = const {}}) async {
+    expect(path, 'api/mod-store/market-catalog');
+    final employee = query['material_category'] == 'ai_employee';
+    return {'success': true, 'data': {'items': [
+      {'id': 'host', 'pkg_id': 'package', 'is_installed': installed,
+       'name': employee ? '销售助理' : '业务看板'}
+    ], 'total': 1}};
+  }
+
+  @override
+  Future<Map<String, Object?>> postJson(String path, Map<String, Object?> body,
+      {Map<String, String> query = const {}, String? baseUrl}) async {
+    expect(path, installed ? 'api/mod-store/uninstall' : 'api/mod-store/install');
+    expect(body, installed ? {'mod_id': 'host'} : {'pkg_id': 'package', 'activate': true});
+    installed = !installed;
+    return {'success': true};
+  }
 }

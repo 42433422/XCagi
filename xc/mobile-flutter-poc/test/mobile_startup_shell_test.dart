@@ -233,7 +233,7 @@ void main() {
 
     expect(
       resolveMobileDeepLinkDestination('payment/complete').target,
-      MobileDeepLinkTarget.market,
+      MobileDeepLinkTarget.paymentComplete,
     );
     expect(
       resolveMobileDeepLinkDestination('work').target,

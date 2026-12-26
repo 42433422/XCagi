@@ -251,23 +251,48 @@ abstract class _RepoServicesBase extends _RepoChatBase {
     return (await loadDesktopPresence()).items;
   }
 
-  Future<List<MarketCapability>> loadMarketCapabilities() async {
-    final response = await _client.mobileMods();
-    if (!response.success) {
-      throw MobileRepositoryException(response.message.ifEmpty('市场能力加载失败'));
+  Future<List<MarketCapability>> loadMarketCapabilities({required bool employees}) async {
+    final result = <String, MarketCapability>{};
+    var offset = 0;
+    final generation = _client.authGeneration;
+    while (true) {
+      final response = await _client.getJson('api/mod-store/market-catalog', query: {
+        'material_category': employees ? 'ai_employee' : 'mod_asset',
+        'limit': '200', 'offset': '$offset',
+      });
+      if (generation != _client.authGeneration) throw const MobileRepositoryException('账号已切换');
+      final data = response['data'];
+      if (response['success'] != true || data is! Map || data['items'] is! List) {
+        throw MobileRepositoryException((response['message'] ?? response['error'] ?? '市场目录读取失败').toString());
+      }
+      final rows = data['items'] as List;
+      final previous = result.length;
+      for (final row in rows) {
+        final item = MarketCapability.fromJson(row as Map<String, Object?>);
+        if (item.id.isNotEmpty) result[item.id] = item;
+      }
+      offset += rows.length;
+      if (offset >= (data['total'] as int? ?? offset)) return result.values.toList();
+      if (result.length == previous) throw const MobileRepositoryException('市场目录不完整，请重试');
     }
-    final data = _nestedDataMap(response.data ?? const <String, Object?>{});
-    final rows = _firstObjectList([
-      data['items'],
-      data['mods'],
-      data['installed'],
-      data['results'],
-      data['data'],
-    ]);
-    return rows
-        .map(MarketCapability.fromJson)
-        .where((item) => item.id.trim().isNotEmpty)
-        .toList(growable: false);
+  }
+
+  Future<void> changeMarketInstallation(MarketCapability item) async {
+    final data = item.payload;
+    final remove = data['is_installed'] == true;
+    final foundation = (data['pkg_id'] ?? item.id) == 'xcagi-host-foundation-employee';
+    final response = !remove && foundation
+        ? await _client.postJson('api/mod-store/install-host-foundation', {}, query: {'edition': 'generic'})
+        : await _client.postJson(remove ? 'api/mod-store/uninstall' : 'api/mod-store/install',
+      remove ? {'mod_id': item.id} : {
+        'pkg_id': _firstNonBlank([_stringField(data, 'pkg_id'), item.id]),
+        'activate': true,
+        for (final key in ['version','package_file']) if (data[key] != null) key: data[key],
+        if (_stringField(data,'download_url').startsWith('/')) 'download_url': data['download_url'],
+      });
+    if (response['success'] != true) {
+      throw MobileRepositoryException((response['detail'] ?? response['error'] ?? response['message'] ?? '操作失败').toString());
+    }
   }
 
   Future<List<PaymentPlan>> loadPaymentPlans() async {
@@ -327,22 +352,6 @@ abstract class _RepoServicesBase extends _RepoChatBase {
       throw MobileRepositoryException(response.message.ifEmpty('充值下单失败'));
     }
     return _checkoutResultText(response.data ?? response.raw);
-  }
-
-  Future<void> installMarketMod(
-    String modId, {
-    String industryId = '通用',
-  }) async {
-    if (modId.trim().isEmpty) {
-      throw const MobileRepositoryException('缺少 Mod ID');
-    }
-    final response = await _client.installMod(
-      modId: modId,
-      industryId: industryId,
-    );
-    if (!response.success) {
-      throw MobileRepositoryException(response.message.ifEmpty('$modId 安装失败'));
-    }
   }
 
   Future<List<ApprovalRequest>> loadApprovals() async {

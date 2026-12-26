@@ -2,367 +2,288 @@ import 'package:flutter/material.dart';
 
 import '../../data/mobile_repository.dart';
 import '../../data/mobile_repository_scope.dart';
-import '../../theme/app_theme.dart';
-import '../../widgets/we_ui.dart';
 import '../../policy/mobile_error_policy.dart';
+import '../../theme/app_theme.dart';
+import '../../widgets/app_avatar.dart';
+import '../../policy/avatar_policy.dart';
+import '../../widgets/we_ui.dart';
 
 class MarketListScreen extends StatefulWidget {
-  const MarketListScreen({
-    super.key,
-    this.repository,
-    this.initialIndustries,
-    this.initialCapabilities,
-    this.initialPlans,
-  });
-
+  const MarketListScreen({super.key, this.repository});
   final MobileRepository? repository;
-  final List<OnboardingIndustry>? initialIndustries;
-  final List<MarketCapability>? initialCapabilities;
-  final List<PaymentPlan>? initialPlans;
 
   @override
   State<MarketListScreen> createState() => _MarketListScreenState();
 }
 
 class _MarketListScreenState extends State<MarketListScreen> {
-  late final MobileRepository _repository;
-  late Future<_MarketViewData> _future;
-  var _paymentChannel = 'mobile_h5';
-  var _status = '';
-  var _workingId = '';
-
-  static const _paymentChannels = [
-    ('mobile_h5', '手机网页'),
-    ('alipay', '支付宝'),
-    ('wechat_h5', '微信支付'),
-  ];
+  late final MobileRepository repo;
+  late final int generation;
+  final search = TextEditingController();
+  bool employees = false, installedOnly = false, loading = true;
+  String error = '', working = '';
+  List<MarketCapability> items = [];
+  int request = 0;
 
   @override
   void initState() {
     super.initState();
-    _repository = MobileRepositoryScope.resolve(
-      context,
-      explicit: widget.repository,
-    );
-    _future = _load();
+    repo = MobileRepositoryScope.resolve(context, explicit: widget.repository);
+    generation = repo.client.authGeneration;
+    _load();
   }
 
   @override
-  Widget build(BuildContext context) {
-    final colors = AppTheme.colors(context);
-    return Scaffold(
-      backgroundColor: colors.page,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            WeTopBar(
-              title: 'MODstore',
-              actions: [
-                IconButton(
-                  onPressed: _refresh,
-                  icon: const Icon(Icons.refresh),
-                  tooltip: '刷新',
-                  color: colors.textPrimary,
-                ),
-              ],
-            ),
-            Expanded(
-              child: FutureBuilder<_MarketViewData>(
-                future: _future,
-                builder: (context, snapshot) {
-                  final data = snapshot.data ?? _MarketViewData.empty();
-                  final status = _status.ifEmpty(data.status);
-                  final industryStatus = status;
-                  final paymentStatus = status;
-                  final industries = data.industries.take(6).toList();
-                  final plans = data.plans.take(4).toList();
-                  return RefreshIndicator(
-                    color: colors.brand,
-                    onRefresh: _refresh,
-                    child: ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: const EdgeInsets.only(top: 12, bottom: 96),
-                      children: [
-                        const WeSectionCaption('行业初始化'),
-                        WeCellGroup(
-                          children: [
-                            if (industries.isEmpty)
-                              WeCell(
-                                title: '行业目录',
-                                subtitle: industryStatus,
-                                icon: Icons.extension,
-                                showArrow: false,
-                              )
-                            else
-                              for (var i = 0; i < industries.length; i++)
-                                WeCell(
-                                  title: industries[i].title,
-                                  subtitle: industries[i].subtitle,
-                                  icon: Icons.extension,
-                                  showArrow: false,
-                                  showDivider: i < industries.length - 1,
-                                  trailing: _MarketActionButton(
-                                    text: _workingId == industries[i].id
-                                        ? '处理中'
-                                        : '装齐',
-                                    onPressed: _workingId.isEmpty
-                                        ? () => _bootstrap(industries[i])
-                                        : null,
-                                  ),
-                                ),
-                          ],
-                        ),
-                        const WeSectionCaption('模型服务'),
-                        WeCellGroup(
-                          children: [
-                            WeCell(
-                              title: '手机充值渠道',
-                              subtitle: '当前：${_channelTitle(_paymentChannel)}',
-                              icon: Icons.extension,
-                              showArrow: false,
-                            ),
-                            for (final channel in _paymentChannels)
-                              WeCell(
-                                title: channel.$2,
-                                icon: Icons.extension,
-                                showArrow: false,
-                                trailing: _MarketActionButton(
-                                  text: _paymentChannel == channel.$1
-                                      ? '当前'
-                                      : '选择',
-                                  onPressed: () {
-                                    setState(() {
-                                      _paymentChannel = channel.$1;
-                                    });
-                                  },
-                                ),
-                              ),
-                            WeCell(
-                              title: '钱包充值',
-                              subtitle: paymentStatus,
-                              icon: Icons.extension,
-                              showArrow: false,
-                              trailing: _MarketActionButton(
-                                text: '充50',
-                                onPressed:
-                                    _workingId.isEmpty ? _rechargeWallet : null,
-                              ),
-                            ),
-                            if (plans.isEmpty)
-                              WeCell(
-                                title: '套餐与钱包',
-                                subtitle: paymentStatus,
-                                icon: Icons.extension,
-                                showArrow: false,
-                              )
-                            else
-                              for (var i = 0; i < plans.length; i++)
-                                WeCell(
-                                  title: plans[i].title,
-                                  subtitle: plans[i].subtitle,
-                                  icon: Icons.extension,
-                                  showArrow: false,
-                                  showDivider: i < plans.length - 1,
-                                  trailing: _MarketActionButton(
-                                    text: '购买',
-                                    onPressed: _workingId.isEmpty
-                                        ? () => _checkout(plans[i])
-                                        : null,
-                                  ),
-                                ),
-                          ],
-                        ),
-                        const WeSectionCaption('可用能力'),
-                        WeCellGroup(
-                          children: [
-                            if (data.capabilities.isEmpty)
-                              const WeCell(
-                                title: '暂无可用能力',
-                                icon: Icons.extension,
-                                showArrow: false,
-                              )
-                            else
-                              for (var i = 0; i < data.capabilities.length; i++)
-                                WeCell(
-                                  title: data.capabilities[i].title,
-                                  subtitle: data.capabilities[i].subtitle,
-                                  icon: Icons.extension,
-                                  showArrow: false,
-                                  showDivider: i < data.capabilities.length - 1,
-                                  trailing: _MarketActionButton(
-                                    text: '使用',
-                                    onPressed: _workingId.isEmpty
-                                        ? () => _useCapability(
-                                              data.capabilities[i],
-                                            )
-                                        : null,
-                                  ),
-                                ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+  void dispose() {
+    search.dispose();
+    super.dispose();
   }
 
-  Future<_MarketViewData> _load() async {
-    final errors = <String>[];
-    final List<OnboardingIndustry> industries = widget.initialIndustries ??
-        await _readOr(
-          _repository.loadOnboardingIndustries,
-          const <OnboardingIndustry>[],
-          errors,
-        );
-    final List<PaymentPlan> plans = widget.initialPlans ??
-        await _readOr(
-          _repository.loadPaymentPlans,
-          const <PaymentPlan>[],
-          errors,
-        );
-    final List<MarketCapability> capabilities = widget.initialCapabilities ??
-        await _readOr(
-          _repository.loadMarketCapabilities,
-          const <MarketCapability>[],
-          errors,
-        );
-    return _MarketViewData(
-      industries: industries,
-      capabilities: capabilities,
-      plans: plans,
-      status: errors.join('\n'),
-    );
-  }
-
-  Future<void> _refresh() async {
-    final future = _load();
+  Future<void> _load({MarketCapability? changed}) async {
+    final id = ++request;
     setState(() {
-      _future = future;
-      _status = '';
+      loading = true;
+      error = '';
     });
-    await future;
-  }
-
-  Future<T> _readOr<T>(
-    Future<T> Function() loader,
-    T fallback,
-    List<String> errors,
-  ) async {
     try {
-      return await loader();
-    } catch (error) {
-      errors.add(mobileErrorText(error));
-      return fallback;
-    }
-  }
-
-  Future<void> _bootstrap(OnboardingIndustry industry) async {
-    await _runAction(
-      industry.id,
-      () => _repository.bootstrapIndustry(industry.id),
-    );
-  }
-
-  Future<void> _checkout(PaymentPlan plan) async {
-    await _runAction(
-      plan.id,
-      () => _repository.checkoutPaymentPlan(
-        planId: plan.id,
-        channel: _paymentChannel,
-      ),
-    );
-  }
-
-  Future<void> _rechargeWallet() async {
-    await _runAction(
-      'wallet',
-      () => _repository.checkoutWalletRecharge(channel: _paymentChannel),
-    );
-  }
-
-  Future<void> _useCapability(MarketCapability item) async {
-    await _runAction(item.id, () async {
-      await _repository.installMarketMod(item.id);
-      return '${item.title} 已安装';
-    });
-  }
-
-  Future<void> _runAction(String id, Future<String> Function() action) async {
-    setState(() => _workingId = id);
-    try {
-      final message = await action();
-      if (!mounted) return;
-      setState(() => _status = message);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
-    } catch (error) {
-      if (!mounted) return;
-      setState(() => _status = mobileErrorText(error));
+      if (generation != repo.client.authGeneration) {
+        throw const MobileRepositoryException('账号已切换，请重新打开市场');
+      }
+      final rows = await repo.loadMarketCapabilities(employees: employees);
+      if (!mounted || request != id) return;
+      items = rows;
+      if (changed != null) {
+        final found = rows.where((e) => e.id == changed.id).firstOrNull;
+        final verified = found != null && _installed(found) != _installed(changed);
+        _message(verified ? (_installed(changed) ? '已卸载' : '已安装') : '目录尚未确认变更，请刷新查看');
+      }
+    } catch (e) {
+      if (mounted && request == id) error = mobileErrorText(e);
     } finally {
-      if (mounted) setState(() => _workingId = '');
+      if (mounted && request == id) setState(() => loading = false);
     }
   }
 
-  String _channelTitle(String id) {
-    for (final channel in _paymentChannels) {
-      if (channel.$1 == id) return channel.$2;
+  bool _installed(MarketCapability item) => item.payload['is_installed'] == true;
+  void _message(String text) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> _detail(MarketCapability item) async {
+    final remove = _installed(item);
+    final action = remove ? '卸载' : '安装';
+    final accepted = await showModalBottomSheet<bool>(
+        context: context,
+        showDragHandle: true,
+        useSafeArea: true,
+        isScrollControlled: true,
+        builder: (context) => SafeArea(
+            child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(22, 0, 22, 24),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(item.title, style: Theme.of(context).textTheme.titleLarge),
+                  const SizedBox(height: 8),
+                  Text([employees ? 'AI 员工' : '业务模块', item.payload['author'], item.payload['version']]
+                      .whereType<String>()
+                      .where((s) => s.isNotEmpty)
+                      .join(' · ')),
+                  const SizedBox(height: 18),
+                  Text(item.subtitle, style: const TextStyle(height: 1.6)),
+                  if (remove)
+                    const Padding(padding: EdgeInsets.only(top: 18), child: Text('卸载后，当前企业将无法继续使用此能力。')),
+                  const SizedBox(height: 24),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      style: remove
+                          ? FilledButton.styleFrom(backgroundColor: AppTheme.colors(context).danger)
+                          : null,
+                      child: Text('确认$action')),
+                ]))));
+    if (!mounted || accepted != true || working.isNotEmpty) return;
+    if (generation != repo.client.authGeneration) {
+      _message('账号已切换，请重新打开市场');
+      return;
     }
-    return '手机网页';
+    setState(() => working = item.id);
+    try {
+      await repo.changeMarketInstallation(item);
+      if (mounted) await _load(changed: item);
+    } catch (e) {
+      if (mounted) _message(mobileErrorText(e));
+    } finally {
+      if (mounted) setState(() => working = '');
+    }
   }
-}
-
-class _MarketViewData {
-  const _MarketViewData({
-    required this.industries,
-    required this.capabilities,
-    required this.plans,
-    required this.status,
-  });
-
-  final List<OnboardingIndustry> industries;
-  final List<MarketCapability> capabilities;
-  final List<PaymentPlan> plans;
-  final String status;
-
-  factory _MarketViewData.empty() {
-    return const _MarketViewData(
-      industries: [],
-      capabilities: [],
-      plans: [],
-      status: '',
-    );
-  }
-}
-
-class _MarketActionButton extends StatelessWidget {
-  const _MarketActionButton({required this.text, required this.onPressed});
-
-  final String text;
-  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final colors = AppTheme.colors(context);
-    return TextButton(
-      onPressed: onPressed,
-      child: Text(
-        text,
-        style: TextStyle(
-          color: onPressed == null ? colors.textTertiary : colors.brand,
-        ),
-      ),
-    );
+    final c = AppTheme.colors(context);
+    final query = search.text.trim().toLowerCase();
+    final rows = items
+        .where((i) =>
+            (!installedOnly || _installed(i)) &&
+            [i.title, i.subtitle, i.id, i.payload['mod_category_label'], i.payload['author']]
+                .whereType<String>()
+                .any((v) => v.toLowerCase().contains(query)))
+        .toList();
+    final busy = working.isNotEmpty;
+    return Scaffold(
+        backgroundColor: c.page,
+        body: SafeArea(
+            child: Column(children: [
+          WeTopBar(title: 'AI 市场', showBack: Navigator.canPop(context), actions: [
+            IconButton(
+                onPressed: busy || loading ? null : _load,
+                icon: const Icon(Icons.refresh_rounded),
+                tooltip: '刷新')
+          ]),
+          Container(
+              color: c.surface,
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                SegmentedButton<bool>(
+                    style: SegmentedButton.styleFrom(
+                        selectedBackgroundColor: const Color(0xff204fa8),
+                        selectedForegroundColor: Colors.white),
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(value: false, icon: Icon(Icons.widgets_outlined), label: Text('业务模块')),
+                      ButtonSegment(
+                          value: true, icon: Icon(Icons.people_outline_rounded), label: Text('AI 员工')),
+                    ],
+                    selected: {employees},
+                    onSelectionChanged: busy
+                        ? null
+                        : (value) {
+                            if (value.single == employees) return;
+                            employees = value.single;
+                            search.clear();
+                            items = [];
+                            installedOnly = false;
+                            _load();
+                          }),
+                const SizedBox(height: 12),
+                TextField(
+                    controller: search,
+                    onChanged: (_) => setState(() {}),
+                    textInputAction: TextInputAction.search,
+                    decoration: InputDecoration(
+                        filled: true,
+                        fillColor: c.page,
+                        hintText: employees ? '搜索员工、岗位或能力' : '搜索模块、行业或能力',
+                        prefixIcon: const Icon(Icons.search_rounded),
+                        suffixIcon: query.isEmpty
+                            ? null
+                            : IconButton(
+                                icon: const Icon(Icons.cancel_outlined),
+                                onPressed: () => setState(search.clear)),
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none)))
+              ])),
+          if (loading) const LinearProgressIndicator(minHeight: 2),
+          if (error.isNotEmpty)
+            Expanded(
+                child: Center(
+                    child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          Text(error),
+                          TextButton(onPressed: _load, child: const Text('重新加载'))
+                        ]))))
+          else if (!loading || items.isNotEmpty) ...[
+            Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+                child: Row(children: [
+                  Text('${rows.length} 个结果', style: TextStyle(color: c.textSecondary)),
+                  const Spacer(),
+                  FilterChip(
+                      selected: installedOnly,
+                      label: const Text('仅看已安装'),
+                      onSelected: (v) => setState(() => installedOnly = v))
+                ])),
+            Expanded(
+                child: RefreshIndicator(
+                    onRefresh: busy ? () async {} : _load,
+                    child: ListView.separated(
+                        key: ValueKey((employees, installedOnly, query)),
+                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                        itemCount: rows.isEmpty ? 1 : rows.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (context, index) {
+                          if (rows.isEmpty) {
+                            return Padding(
+                                padding: const EdgeInsets.only(top: 48),
+                                child: Center(
+                                    child: Text(query.isNotEmpty
+                                        ? '没有匹配的结果'
+                                        : installedOnly
+                                            ? '暂无已安装项目'
+                                            : '暂无可用项目')));
+                          }
+                          final item = rows[index];
+                          final installed = _installed(item);
+                          final open = busy || loading ? null : () => _detail(item);
+                          return Material(
+                              color: c.surface,
+                              borderRadius: BorderRadius.circular(18),
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                  onTap: open,
+                                  child: Padding(
+                                      padding: const EdgeInsets.all(16),
+                                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                        Row(children: [
+                                          if (employees)
+                                            AppAvatar(
+                                                imageSource: employeeAvatarPool[
+                                                    items.indexOf(item) % employeeAvatarPool.length],
+                                                fallback: employeeAvatarFallback(
+                                                    employeeId: item.id, name: item.title),
+                                                size: 42,
+                                                borderRadius: BorderRadius.circular(13))
+                                          else
+                                            Container(
+                                                width: 42,
+                                                height: 42,
+                                                decoration: BoxDecoration(
+                                                    borderRadius: BorderRadius.circular(13),
+                                                    color: c.brand.withValues(alpha: .12)),
+                                                child: Icon(Icons.view_in_ar_outlined, color: c.brand)),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                              child: Text(item.title,
+                                                  maxLines: 2,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                      color: c.textPrimary,
+                                                      fontWeight: FontWeight.w600,
+                                                      fontSize: 16))),
+                                          const SizedBox(width: 6),
+                                          if (working == item.id)
+                                            const SizedBox.square(
+                                                dimension: 22,
+                                                child: CircularProgressIndicator(strokeWidth: 2))
+                                          else if (installed)
+                                            OutlinedButton(onPressed: open, child: const Text('管理'))
+                                          else
+                                            FilledButton(
+                                                style: FilledButton.styleFrom(
+                                                    backgroundColor: const Color(0xff204fa8),
+                                                    foregroundColor: Colors.white),
+                                                onPressed: open,
+                                                child: const Text('安装'))
+                                        ]),
+                                        const SizedBox(height: 10),
+                                        Text(item.subtitle,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style:
+                                                TextStyle(height: 1.5, color: c.textSecondary, fontSize: 14)),
+                                      ]))));
+                        })))
+          ]
+        ])));
   }
-}
-
-extension on String {
-  String ifEmpty(String fallback) => trim().isEmpty ? fallback : trim();
 }

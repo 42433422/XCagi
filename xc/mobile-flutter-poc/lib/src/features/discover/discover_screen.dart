@@ -23,6 +23,7 @@ import '../business/native_materials_screen.dart';
 import '../chat/chat_screen.dart';
 import '../circle/ai_circle_screen.dart';
 import '../scan/scan_qr_screen.dart';
+import '../market/market_list_screen.dart';
 import '../tasks/task_list_screen.dart';
 import '../webview/desktop_tool_webview_screen.dart';
 import '../workspace/employee_workspace_screen.dart';
@@ -227,6 +228,11 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 item.mobileGroup == 'computer'
             ? item.mobileGroup
             : 'business';
+        if (item.key == 'ai-ecosystem' && !item.requiresDesktop &&
+            !nav.data!.any((e) => e.key == 'mod-store' || isNativeMarketPath(e.path))) {
+          items['mod-store'] = const _WorkbenchItem('mod-store', 'AI 市场', 'business',
+              Icons.storefront_outlined, path: '/mod-store');
+        }
         final existing = items[item.key];
         items[item.key] = _WorkbenchItem(
           item.key,
@@ -554,6 +560,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   );
 
   void _open(_WorkbenchItem item) {
+    if (item.key == 'mod-store' || isNativeMarketPath(item.path)) {
+      Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => MarketListScreen(repository: _repository)))
+          .then((_) { if (mounted) unawaited(_refresh()); });
+      return;
+    }
     final inventory = nativeInventoryModForPath(item.path);
     if (inventory != null) {
       Navigator.of(context).push(MaterialPageRoute(

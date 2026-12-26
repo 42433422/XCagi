@@ -1,5 +1,7 @@
 # XCAGI 移动客户端（Flutter 主线）
 
+AI 市场复用 [Flutter 3.44.7](https://github.com/flutter/flutter/tree/3.44.7) 的 Material 分段选择、列表和底部详情面板（BSD-3-Clause），沿用宿主目录和权限。
+
 > **2026-07-18**：本目录是唯一移动端实现与交付主线。独立 Kotlin、SwiftUI、HarmonyOS 产品工程已删除。
 >
 > 文档：[`docs/guides/MOBILE_FLUTTER.md`](../docs/guides/MOBILE_FLUTTER.md) · SSOT：[`docs/mobile_tri_platform_ssot.md`](../docs/mobile_tri_platform_ssot.md)
