@@ -1,5 +1,5 @@
 {
-  "lines": 3123094,
+  "lines": 3123216,
   "updated": "2026-12-27",
-  "note": "Unify workflow order, receipt transitions, request context and MCP/report/workbook contracts in Rust"
+  "note": "Refs #3412 用户指定登录标语自动轮换三个短语，含停动、无障碍及布局回归测试，本次净增 122 行。"
 }

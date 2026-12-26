@@ -157,14 +157,7 @@ class _AuthScreenState extends State<AuthScreen> {
                       padding: EdgeInsets.only(
                           top: compact ? 32 : constraints.maxHeight * .12,
                           bottom: compact ? 90 : 145),
-                      child: Text('让 AI 成为你的工作搭档',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontSize: compact ? 22 : 26,
-                              height: 1.35,
-                              fontWeight: FontWeight.w700,
-                              shadows: const [Shadow(blurRadius: 12)])),
+                      child: _LoginTagline(compact: compact),
                     ),
                 ]),
                 if (_passwordPage) _form(colors),

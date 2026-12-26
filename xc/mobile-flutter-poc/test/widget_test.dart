@@ -2574,6 +2574,53 @@ void main() {
     expect(find.text('稍后'), findsNothing);
   });
 
+  testWidgets('login rotates only the last phrase and stops on password entry',
+      (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: AuthScreen()));
+    await tester.pumpAndSettle();
+    final prefix = find.text('让 AI 成为你的');
+    final login = find.text('密码登录');
+    final origin = tester.getRect(prefix);
+    final button = tester.getRect(login);
+    expect(find.text('工作搭档'), findsOneWidget);
+    for (final role in ['会议助手', '创作伙伴', '工作搭档']) {
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.getRect(prefix), origin);
+      expect(tester.getRect(login), button);
+      await tester.pumpAndSettle();
+      expect(find.text(role), findsOneWidget);
+    }
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 8));
+    expect(prefix, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('login respects reduced motion with large text on a small screen',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(const MaterialApp(
+      home: MediaQuery(
+        data: MediaQueryData(
+          disableAnimations: true,
+          textScaler: TextScaler.linear(1.5),
+        ),
+        child: AuthScreen(),
+      ),
+    ));
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('工作搭档'), findsOneWidget);
+    expect(find.text('会议助手'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('login shows a single white wordmark in either host theme', (tester) async {
     for (final dark in [false, true]) {
       await tester.pumpWidget(MaterialApp(
