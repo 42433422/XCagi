@@ -675,8 +675,8 @@ jobs:
           switch ($env:SIGNING_MODE) {
             'unsigned' { $required = '0' }
             'signed' {
-              if ($env:GITHUB_REPOSITORY -ne 'xcagi/XCagi' -or $env:GITHUB_REF -ne 'refs/heads/main') {
-                throw 'Signed all-platform candidates require the main branch of xcagi/XCagi.'
+              if ($env:GITHUB_REPOSITORY -ne '42433422/XCagi' -or $env:GITHUB_REPOSITORY_ID -ne '1484367460' -or $env:GITHUB_REF -ne 'refs/heads/main') {
+                throw 'Signed all-platform candidates require the main branch of 42433422/XCagi (repository ID 1484367460).'
               }
               $required = '1'
             }

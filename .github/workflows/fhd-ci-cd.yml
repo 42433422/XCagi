@@ -11,7 +11,7 @@ jobs:
   source:
     runs-on: ubuntu-latest
     steps:
-      - run: test "$GITHUB_REPOSITORY" = xcagi/XCagi && test "$GITHUB_REF" = refs/heads/main
+      - run: test "$GITHUB_REPOSITORY" = 42433422/XCagi && test "$GITHUB_REPOSITORY_ID" = 1484367460 && test "$GITHUB_REF" = refs/heads/main
   engineering:
     needs: source
     uses: ./.github/workflows/engineering-checks.yml

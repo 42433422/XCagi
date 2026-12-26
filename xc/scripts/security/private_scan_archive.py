@@ -34,7 +34,7 @@ def file_sha256(path: Path) -> str:
 
 
 def identity(env: dict[str, str]) -> dict:
-    if env.get("GITHUB_REPOSITORY") != "xcagi/XCagi" or env.get("GITHUB_REF") != "refs/heads/main":
+    if env.get("GITHUB_REPOSITORY") != "42433422/XCagi" or env.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("archive requires the original main repository")
     if env.get("GITHUB_EVENT_NAME") not in {"schedule", "workflow_dispatch"}:
         raise ValueError("archive requires the original scanner event")
@@ -45,7 +45,7 @@ def identity(env: dict[str, str]) -> dict:
     if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in values):
         raise ValueError("invalid run identity")
     return {
-        "repository": "xcagi/XCagi",
+        "repository": "42433422/XCagi",
         "source_sha": sha,
         "run_id": values[0],
         "run_attempt": values[1],

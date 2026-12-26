@@ -41,7 +41,7 @@ def _unchanged_since_daily_candidate(root: Path, catalog: dict, current: str, ma
     row = records[0]
     provenance = row.get("provenance") or {}
     source = provenance.get("integrated_main")
-    if (provenance.get("repository") != "xcagi/XCagi" or not isinstance(source, str)
+    if (provenance.get("repository") not in {"xcagi/XCagi", "42433422/XCagi"} or not isinstance(source, str)
             or not re.fullmatch(r"[0-9a-f]{40}", source)):
         raise ValueError("previous daily candidate has no verifiable main source")
     subprocess.run(["git", "merge-base", "--is-ancestor", source, main_sha], cwd=root, check=True)
@@ -131,7 +131,7 @@ def _write_candidate(project: Path, current: str, day: str, main_sha: str) -> st
                 "iOS",
                 "HarmonyOS",
             ],
-            "provenance": {"repository": "xcagi/XCagi", "integrated_main": main_sha},
+            "provenance": {"repository": "42433422/XCagi", "integrated_main": main_sha},
         },
     )
     catalog_file.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

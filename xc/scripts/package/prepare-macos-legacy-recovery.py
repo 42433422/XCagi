@@ -108,7 +108,7 @@ def main() -> None:
         prepare_archive(
             archive,
             digest,
-            f"https://github.com/xcagi/XCagi/releases/download/archive-macos-recovery-5514e649/{name}",
+            f"https://github.com/42433422/XCagi/releases/download/archive-macos-recovery-5514e649/{name}",
         )
         entries.append(
             {

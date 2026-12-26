@@ -27,7 +27,7 @@ def ready_fixtures():
             "number": 41,
             "merged": True,
             "head": {"sha": REVIEWED},
-            "base": {"ref": "main", "repo": {"full_name": "xcagi/XCagi"}},
+            "base": {"ref": "main", "repo": {"full_name": "42433422/XCagi"}},
             "merge_commit_sha": MERGE,
             "merged_at": "2026-11-20T18:15:00Z",
             "created_at": "2026-11-19T17:00:00Z",
@@ -285,7 +285,7 @@ def candidate_checkout(tmp_path, monkeypatch):
         check=True,
     )
     subprocess.run(
-        [*git, "remote", "add", "origin", "https://github.com/xcagi/XCagi.git"], check=True
+        [*git, "remote", "add", "origin", "https://github.com/42433422/XCagi.git"], check=True
     )
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
@@ -296,7 +296,7 @@ def candidate_checkout(tmp_path, monkeypatch):
     return product, git, head
 
 
-@pytest.mark.parametrize("repository", ["xcagi/XCagi", "xcagi/XCMAX"])
+@pytest.mark.parametrize("repository", ["42433422/XCagi", "xcagi/XCMAX"])
 def test_candidate_uses_checked_out_repository_and_preserves_history(
     candidate_checkout, repository
 ):

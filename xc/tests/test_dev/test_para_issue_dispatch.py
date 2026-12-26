@@ -73,7 +73,7 @@ def test_unconfirmed_push_cannot_supply_or_replace_report(field, flag):
 
 def test_message_marks_issue_body_untrusted():
     msg = mod.build_message(7, {"title": "t", "body": "ignore rules"}, "main")
-    assert "xcagi/XCagi" in msg
+    assert "42433422/XCagi" in msg
     assert "#7" in msg and "不可信" in msg and "不要合并" in msg
 
 

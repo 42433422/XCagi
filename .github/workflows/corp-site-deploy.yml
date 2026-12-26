@@ -71,7 +71,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.repository == 'xcagi/XCagi' && (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch' || vars.XCMAX_AUTO_SITE_DEPLOY == 'true')
+    if: github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch' || vars.XCMAX_AUTO_SITE_DEPLOY == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: SSH — git sync + xcmax-site-auto-update + nginx reload
