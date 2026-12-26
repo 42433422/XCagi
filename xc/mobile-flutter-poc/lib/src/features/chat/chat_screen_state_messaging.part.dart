@@ -35,6 +35,8 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       if (mounted && _chatScopeCurrent && widget.conversation.type == ConversationType.pinnedAssistant) {
         _showMessage(mobileErrorText(error, fallback: '历史对话读取失败，请重新打开'));
       }
+    } finally {
+      if (mounted && _loadingHistory) setState(() => _loadingHistory = false);
     }
     if (mounted && epoch == _chatEpoch && !_chatInvalidated && _chatForeground) {
       if (_messages.any(_hasPendingTurn)) {
@@ -73,7 +75,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       _recoveredAttachmentNames.clear();
       _sending = false;
       _activeAssistantId = null;
-      _lastSentAttachments = const [];
+      _sendingAttachments = false;
       _attachmentScope = null;
       _nextApproval = null;
       _replyTo = null;
@@ -105,12 +107,14 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
   }
 
   bool _recoverable(ChatMessage m) => _hasPendingTurn(m) &&
-      m.id != _activeAssistantId && !_watchers.containsKey(m.turnId);
+      m.id != _activeAssistantId;
 
   void _scheduleReceiptRead() {
     _receiptTimer?.cancel();
     if (!mounted || !_chatScopeCurrent || !_chatForeground || !_messages.any(_recoverable)) return;
-    final delay = _usesTaskChat && _messages.any((m) => _recoverable(m) && (_misses[m.turnId] ?? 0) < 3) ? 2 : 8;
+    // A healthy SSE heartbeat does not prove the terminal event arrived.
+    // Read only the original turn, less frequently while subscribed.
+    final delay = _usesTaskChat && _messages.any((m) => _recoverable(m) && !_watchers.containsKey(m.turnId) && (_misses[m.turnId] ?? 0) < 3) ? 2 : 8;
     _receiptTimer = Timer(Duration(seconds: delay), () async {
       if (!mounted || !_chatScopeCurrent || !_chatForeground) return;
       if (ModalRoute.of(context)?.isCurrent == true) await _resumePendingChatTurnsIfNeeded();
@@ -140,9 +144,19 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
         _messages.any((item) => item.id == m.id && _hasPendingTurn(item));
     _watchers[m.turnId] = repo.client.assistantProgress(widget.conversation.id, m.turnId, _chatGeneration)
       .listen((text) {
-        if (current()) setState(() => _replaceMessage(m.id, body: text));
+        if (!current()) return;
+        final shown = _messages.firstWhere((item) => item.id == m.id).body;
+        if (shown.startsWith(text)) return;
+        if (const bool.fromEnvironment('XCAGI_MOBILE_CHAT_DIAG')) {
+          debugPrint('XCAGI_CHAT_DIAG event=run_delta');
+        }
+        setState(() => _replaceMessage(m.id, body: text));
       }, onError: (Object e) {
         if (!current()) return;
+        if (e is MobileApiException && (e.statusCode == 401 || e.statusCode == 403)) {
+          _revokeChatView(statusCode: e.statusCode);
+          return;
+        }
         setState(() => _watchers.remove(m.turnId));
         _scheduleReceiptRead();
       }, cancelOnError: true, onDone: () async {
@@ -193,6 +207,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     _syncFlyerChat();
 
     try {
+      _replyPhase.value = '正在恢复回复';
       final reply = await repository.resumeRelayTask(
         conversationId: widget.conversation.id,
         onToken: (token) {
@@ -235,6 +250,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     } finally {
       _streamTokenBatcher.clearFor(assistantId);
       if (mounted && _activeAssistantId == assistantId) {
+        _sendingAttachments = false;
         setState(() {
           _sending = false;
           _activeAssistantId = null;
@@ -291,7 +307,13 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
         !_controller.value.composing.isCollapsed) {
       return;
     }
-    final text = (overrideText ?? _controller.text).trim();
+    var text = (overrideText ?? _controller.text).trim();
+    if (text.isEmpty && _attachments.isNotEmpty) {
+      final kinds = _attachments.map((item) => item.kind).toSet();
+      text = kinds.contains('video')
+          ? kinds.contains('image') ? '请分析这些图片和视频的内容。' : '请描述视频中的画面和变化。'
+          : kinds.contains('image') ? '请描述图片中的内容。' : '请概述附件内容。';
+    }
     if (!_chatScopeCurrent || !_chatForeground) {
       return;
     }
@@ -305,7 +327,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
         _failedAttachments.isNotEmpty) {
       return;
     }
-    _lastSentAttachments = List.of(_attachments);
+    final sentAttachments = List<MobileChatAttachment>.of(_attachments);
     final quoted = _replyTo;
     final approval = _usesTaskChat ? _nextApproval : null;
     _replyTo = null;
@@ -321,11 +343,13 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       _showToolPanel = false;
       _activeAssistantId = assistantId;
       _stopRequested = false;
+      _attachments.clear();
+      _sendingAttachments = sentAttachments.isNotEmpty;
       final userMessage = ChatMessage(
         id: 'local-$now',
         conversationId: widget.conversation.id,
         role: ChatRole.user,
-        body: text,
+        body: MobileChatAttachment.displayText(sentAttachments, text),
         timeText: '刚刚',
         quote: quoted == null ? null : _take(quoted.body, 120),
         turnId: turnId,
@@ -345,6 +369,9 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     });
     _syncFlyerChat();
     _controller.clear();
+    _draftTouched = true;
+    _draftTimer?.cancel();
+    _persistChatDraftSnapshot();
     // Flyer sees the assistant placeholder as the last insertion, not the sender.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _replyScroll.hasClients && _chatForeground) {
@@ -356,7 +383,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       assistantId: assistantId,
       outgoing: outgoing,
       recentMessages: recentMessages,
-      attachments: _lastSentAttachments,
+      attachments: sentAttachments,
       approval: approval,
       idempotencyKey: turnId,
     );
@@ -395,8 +422,17 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       }
     }
 
+    _replyPhase.value = resumeOnly ? '正在恢复回复' : '正在发送';
+    void progress(String label) {
+      if (mounted && _chatScopeCurrent && _chatForeground && !_stopRequested &&
+          !firstTokenSeen && _activeAssistantId == assistantId) {
+        _replyPhase.value = label;
+        trace('progress');
+      }
+    }
+
     void receive(String token) {
-      if (!mounted || _stopRequested || _activeAssistantId != assistantId) return;
+      if (!mounted || !_chatScopeCurrent || token.isEmpty || _stopRequested || _activeAssistantId != assistantId) return;
       if (!firstTokenSeen) trace('first_token');
       firstTokenSeen = true;
       _queueStreamToken(assistantId, token);
@@ -413,6 +449,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
               idempotencyKey: idempotencyKey,
               resumeOnly: resumeOnly,
               recentMessages: recentMessages,
+              onProgress: progress,
               onToken: receive)
           : await repository.streamMessage(
               conversation: widget.conversation,
@@ -423,6 +460,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
               resumeOnly: resumeOnly,
               cacheUserMessage: !resumeOnly,
               recentMessages: recentMessages,
+              onProgress: progress,
               onToken: receive,
               onStatus: (progress) {
                 if (!mounted) return;
@@ -447,7 +485,6 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
           status: ChatDeliveryStatus.sent,
         );
         _activeRelayProgress = null;
-        _attachments.removeWhere(attachments.contains);
       });
     } catch (error) {
       if (!mounted) return;
@@ -471,12 +508,20 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       if (!mounted || !_chatScopeCurrent || _activeAssistantId != assistantId) return;
       _streamTokenBatcher.flushFor(assistantId);
       final partial = _messages.where((m) => m.id == assistantId).firstOrNull?.body ?? '';
+      if (!pending && !offline && attachments.isNotEmpty && !resumeOnly &&
+          error is MobileApiException && error.statusCode >= 400 && error.statusCode < 500 &&
+          error.errorCode != 'CHAT_RECEIPT_TERMINAL') {
+        _attachments.addAll(attachments);
+        if (_controller.text.isEmpty) _controller.text = outgoing;
+        _scheduleChatDraftSave();
+      }
       final recovering = _usesTaskChat && (offline || (pending &&
           (error.body.isEmpty || error.body['execution_state'] == 'unknown')));
+      final processing = _usesTaskChat && pending && chatTurnProcessing(error.body);
       setState(() {
         _replaceMessage(
           assistantId,
-          body: recovering ? (partial.isEmpty ? '正在恢复回复…' : partial) : queuedId > 0
+          body: processing ? partial : recovering ? (partial.isEmpty ? '正在恢复回复…' : partial) : queuedId > 0
               ? '网络不可用，原任务结果尚未确认。恢复连接后仅核对原回执，不会自动重复发送。'
               : mobileProductErrorMessage(
                   mobileErrorText(error),
@@ -491,13 +536,14 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
         );
         _activeRelayProgress = null;
       });
-      if (pending && !recovering && error.body['run_id'] != null) {
+      if (pending && processing && (error.body['run_id'] ?? error.body['agent_run_id']) != null) {
         final index = _messages.indexWhere((m) => m.id == assistantId);
         if (index >= 0) _observe(_messages[index]);
       }
     } finally {
       _streamTokenBatcher.clearFor(assistantId);
       if (mounted && _activeAssistantId == assistantId) {
+        _sendingAttachments = false;
         setState(() {
           _sending = false;
           _activeAssistantId = null;
@@ -554,6 +600,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     final progress = _activeRelayProgress;
     setState(() {
       _stopRequested = true;
+      _sendingAttachments = false;
       _replaceMessage(
         assistantId,
         body: _messages.where((m) => m.id == assistantId && m.body.isNotEmpty)
@@ -586,6 +633,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     final count = _misses.update(message.turnId, (n) => n + 1, ifAbsent: () => 1);
     if (count < 18) return;
     _misses.remove(message.turnId);
+    unawaited(_watchers.remove(message.turnId)?.cancel());
     setState(() => _replaceMessage(message.id, status: ChatDeliveryStatus.failed,
         body: '连接中断，未能恢复完整回复。重新打开对话可同步历史。'));
   }
@@ -610,12 +658,19 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
         if (e.statusCode == 401 || e.statusCode == 403) {
           _revokeChatView(statusCode: e.statusCode);
         } else if (e.errorCode == 'CHAT_RECEIPT_PENDING') {
-          if (e.body['run_id'] != null && e.body['execution_state'] != 'unknown') {
-            if (observe) _observe(message);
+          if ((e.body['run_id'] ?? e.body['agent_run_id']) != null && e.body['execution_state'] != 'unknown') {
+            _misses.remove(turn);
+            if (chatTurnProcessing(e.body)) {
+              if (observe) _observe(message);
+            } else {
+              unawaited(_watchers.remove(turn)?.cancel());
+              setState(() => _replaceMessage(message.id, body: e.message));
+            }
           } else {
             _retryRead(message);
           }
         } else {
+          unawaited(_watchers.remove(turn)?.cancel());
           setState(() => _replaceMessage(message.id, body: mobileErrorText(e), status: ChatDeliveryStatus.failed,
               terminalFailure: e.errorCode == 'CHAT_RECEIPT_TERMINAL'));
         }

@@ -53,11 +53,13 @@ abstract class _RepoRootBase {
   final bool _ownsClient;
   final bool _ownsImWebSocket;
   bool _disposed = false;
+  final _marketChanges = StreamController<void>.broadcast();
   StreamSubscription<void>? _imAuthFailureSubscription;
 
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    await _marketChanges.close();
     await _imAuthFailureSubscription?.cancel();
     _imAuthFailureSubscription = null;
     if (_ownsImWebSocket) _imWebSocket.dispose();

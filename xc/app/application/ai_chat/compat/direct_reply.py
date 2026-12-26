@@ -342,7 +342,7 @@ def _json_objects(text: str):
 
 def _decision_from(parsed: dict[str, Any]) -> dict[str, Any] | None:
     action = parsed.get("action")
-    if action in ("enterprise", "read", "douyin_follow", "module_read"):
+    if action in ("enterprise", "read", "douyin_follow", "module_read", "internet_search"):
         return parsed
     if action not in (None, "reply"):
         return None
@@ -431,7 +431,8 @@ async def _module_read(decision, context, message, client, on_read):
 
     tool, action = decision.get("tool_id"), decision.get("operation")
     params = decision.get("params", {})
-    if not (isinstance(tool, str) and tool.startswith("mod__") and isinstance(action, str)
+    web = (tool, action) == ("internet_search", "query") and decision.get("action") == "internet_search"
+    if not (isinstance(tool, str) and (web or tool.startswith("mod__")) and isinstance(action, str)
             and isinstance(params, dict)):
         return None
     specs = await asyncio.to_thread(authorized_tool_specs, context, include_aiopen=True)
@@ -439,7 +440,7 @@ async def _module_read(decision, context, message, client, on_read):
     if not spec or not spec.read_only or spec.risk != "low":
         return None
     if on_read:
-        on_read("正在查询" + spec.description)
+        on_read("正在联网搜索" if web else "正在查询" + spec.description)
     receipt = json.loads(await asyncio.to_thread(
         execute_registered_capability, {"tool_id": tool, "action": action, "params": params},
         runtime_context=context,
@@ -448,6 +449,10 @@ async def _module_read(decision, context, message, client, on_read):
         payload = _failure(receipt.get("message") or "模块查询未完成。",
                            receipt.get("error_code") or "module_read_failed")
     else:
+        if web:
+            from app.application.tools.internet_search import answer_with_sources
+
+            return await answer_with_sources(receipt,message,client)
         if _empty_page(receipt["result"]):
             answer = "本次查询共 0 条记录。"
         else:
@@ -652,14 +657,16 @@ async def direct_reply(
             payload["data"]["model_called"] = False
             return await trace(payload)
         binding = context.get("_actor_authorization")
-        platform = isinstance(binding, dict) and await asyncio.to_thread(platform_read_allowed, context)
-        capabilities = ""
-        if (
-            isinstance(binding, dict)
-            and not visual
-            and body.source not in ("douyin_comment", "douyin_guest")
-        ):
-            capabilities = await asyncio.to_thread(_capability_summary, context)
+        platform, capabilities, reference = False, "", ""
+        if isinstance(binding, dict):
+            # Independent owner-scoped reads share the turn, never a cross-turn cache.
+            query = str(context.get("memory_recall_query") or body.message)
+            inventory = not visual and body.source not in ("douyin_comment", "douyin_guest")
+            platform, capabilities, reference = await asyncio.gather(
+                asyncio.to_thread(platform_read_allowed, dict(context)),
+                asyncio.to_thread(_capability_summary, dict(context)) if inventory else asyncio.sleep(0, result=""),
+                asyncio.to_thread(_personal_recall, dict(context), query),
+            )
         if bound:
             from app.application.ai_chat.dialogue_memory import recent_conversation_messages
 
@@ -677,6 +684,15 @@ async def direct_reply(
         messages = _messages(
             body, context, platform and not visual, history=history, capabilities=capabilities
         )
+        web = (not attachments and body.source in ("normal","pro") and
+               "internet_search(query)" in capabilities)
+        if web:
+            messages[0]["content"] += (
+                '用户要求查公开网页、核实来源、最新版本、实时信息或新闻时，优先返回'
+                '{"action":"internet_search","query":"精炼公开检索词"}，保留指定站点 site:域名。'
+                "不得直接猜测或生成链接。只提取本轮公开检索主题，不外发内部资料、身份、密钥或历史。"
+                "用户禁止联网时不得搜索。仅咨询是否支持联网时直接说明支持。"
+            )
         module_query = bound and not attachments and "mod__" in capabilities
         if module_query:
             messages[0]["content"] += (
@@ -685,9 +701,6 @@ async def direct_reply(
                 "精确复制索引中的工具和动作，不用平台汇总替代，不编造必填参数。"
                 "写入、多步、需审批或标记为enterprise的动作仍返回enterprise。"
             )
-        reference = await asyncio.to_thread(
-            _personal_recall, context, str(context.get("memory_recall_query") or body.message)
-        ) if isinstance(binding, dict) else ""
         if reference or (bound and len(messages) > 2):
             messages[0]["content"] += (
                 "仅处理本轮请求。若输入包含 request，只回答 request。history 只在当前追问需要时用于理解指代。"
@@ -823,6 +836,14 @@ async def direct_reply(
             return None
         if not decision or decision["action"] == "enterprise":
             return None
+        if decision["action"] == "internet_search":
+            if not web:
+                return _failure("当前账号未授权联网检索。", "search_unauthorized")
+            payload = await _module_read({
+                "action": "internet_search", "tool_id": "internet_search", "operation": "query",
+                "params":{"query":decision.get("query")},
+            },context,body.message,client,on_read)
+            return await trace(payload) if payload else _failure("无法使用联网检索。","search_unavailable")
         if decision["action"] == "module_read":
             if not module_query:
                 return None

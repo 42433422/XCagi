@@ -28,7 +28,6 @@ class _AuthScreenState extends State<AuthScreen> {
   final _passwordController = TextEditingController();
   var _passwordPage = false;
   var _passwordVisible = false;
-  late bool _agreed = widget.legalConsentAlreadyRecorded;
   var _adminMode = false;
   var _rememberPass = false;
   var _autoLogin = false;
@@ -174,10 +173,12 @@ class _AuthScreenState extends State<AuthScreen> {
                     children: [
                       if (!_passwordPage) ..._actions(colors),
                       const SizedBox(height: 10),
-                      _AgreementRow(
-                          agreed: _agreed,
-                          onToggle: () => setState(() => _agreed = !_agreed),
-                          openExternalUrl: _openExternalUrl),
+                      _AgreementRow(openExternalUrl: (url) async {
+                        final reader = widget.openLegalDocument;
+                        if (reader == null) return _openExternalUrl(url);
+                        await reader(context, '用户协议与隐私政策', url);
+                        return true;
+                      }),
                       GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onTap: _handleVersionTap,
@@ -208,6 +209,14 @@ class _AuthScreenState extends State<AuthScreen> {
 
   List<Widget> _actions(XcagiThemeColors colors) {
     final primary = _buttonStyle(colors);
+    if (widget.resumePending) {
+      return [
+        Text(_error ?? '请查看更新的服务协议和隐私政策', textAlign: TextAlign.center),
+        const SizedBox(height: 12),
+        FilledButton(style: primary, onPressed: _loggingIn ? null : () => _proceed(),
+            child: const Text('同意并继续')),
+      ];
+    }
     return [
       if (_error != null)
         Padding(
@@ -220,10 +229,10 @@ class _AuthScreenState extends State<AuthScreen> {
           label: const Text('密码登录')),
       const SizedBox(height: 9),
       FilledButton.icon(
-          onPressed: _openScan,
+          onPressed: _loggingIn ? null : () => _proceed(scan: true),
           style: primary,
           icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
-          label: const Text('扫码绑定/登录')),
+          label: Text(widget.onFirstUse == null ? '扫码绑定/登录' : '同意并扫码登录')),
       const SizedBox(height: 9),
       OutlinedButton(
         key: const ValueKey('android-register-link'),
@@ -314,6 +323,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   // 连点系统版本号 5 下在企业工作台与服务器后台之间切换。
   void _handleVersionTap() {
+    if (widget.resumePending || _loggingIn) return;
     final now = DateTime.now();
     if (now.difference(_lastModeTapAt) > const Duration(seconds: 2)) {
       _modeTapCount = 0;
@@ -329,13 +339,13 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   bool get _canLogin =>
-      _agreed &&
       !_loggingIn &&
       _usernameController.text.trim().isNotEmpty &&
       _passwordController.text.isNotEmpty;
 
   String get _loginButtonText {
     if (_loggingIn) return '登录中…';
+    if (widget.onFirstUse != null) return _adminMode ? '同意并登录管理端' : '同意并登录';
     return _adminMode ? '进入服务器后台' : '进入企业工作台';
   }
 
@@ -346,6 +356,12 @@ class _AuthScreenState extends State<AuthScreen> {
       _error = null;
     });
     try {
+      final accept = widget.onFirstUse;
+      if (accept != null && !await accept()) {
+        if (mounted) _showPassword(false);
+        return;
+      }
+      if (!mounted) return;
       await _repository.login(
         username: _usernameController.text,
         password: _passwordController.text,
@@ -400,7 +416,19 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
-  void _openScan() {
+  Future<void> _proceed({bool scan = false}) async {
+    if (_loggingIn) return;
+    setState(() => _loggingIn = true);
+    try {
+      final accept = widget.onFirstUse;
+      if (accept != null && !await accept()) return;
+    } catch (_) {
+      if (mounted) setState(() => _error = '未能保存选择，请重试');
+      return;
+    } finally {
+      if (mounted) setState(() => _loggingIn = false);
+    }
+    if (!scan || !mounted) return;
     Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => ScanQrScreen(repository: _repository)),
     );

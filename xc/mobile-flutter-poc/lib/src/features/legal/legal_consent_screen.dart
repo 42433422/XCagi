@@ -3,9 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-import '../../theme/app_assets.dart';
-import '../../theme/app_theme.dart';
-
 const mobileTermsUrl = 'https://xiu-ci.com/privacy.html';
 const mobilePrivacyUrl = mobileTermsUrl;
 
@@ -14,113 +11,6 @@ typedef MobileLegalReader = Future<bool> Function(
   String title,
   Uri url,
 );
-
-class LegalConsentScreen extends StatefulWidget {
-  const LegalConsentScreen({
-    super.key,
-    required this.onAccepted,
-    this.openDocument = openMobileLegalDocument,
-  });
-
-  final Future<void> Function() onAccepted;
-  final MobileLegalReader openDocument;
-
-  @override
-  State<LegalConsentScreen> createState() => _LegalConsentScreenState();
-}
-
-class _LegalConsentScreenState extends State<LegalConsentScreen> {
-  bool _opened = false;
-  bool _busy = false, _declined = false;
-
-  Future<void> _read(String title, String url) async {
-    setState(() => _busy = true);
-    final opened = await widget
-        .openDocument(context, title, Uri.parse(url))
-        .catchError((_) => false);
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      if (opened) _opened = true;
-    });
-  }
-
-  Future<void> _accept() async {
-    setState(() => _busy = true);
-    try {
-      await widget.onAccepted();
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('未能保存同意记录，请重试。')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = AppTheme.colors(context);
-    final foreground = colors.chatUserBubbleText;
-    return Scaffold(
-      backgroundColor: AppTheme.brand,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(32),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Image.asset(appLauncherIconAsset, width: 64, height: 64),
-                Text('XCAGI',
-                    style: TextStyle(color: foreground, fontSize: 34)),
-                Text('AI 工作平台', style: TextStyle(color: foreground)),
-                const SizedBox(height: 24),
-                Text(
-                  _declined ? '你已拒绝。应用不会启动登录及后台服务。' : '请先阅读用户协议和隐私政策，再选择是否同意。',
-                  style: TextStyle(color: foreground),
-                  textAlign: TextAlign.center,
-                ),
-                if (_declined)
-                  FilledButton(
-                    onPressed: () => setState(() => _declined = false),
-                    child: const Text('返回查看协议'),
-                  )
-                else ...[
-                  TextButton(
-                    style: TextButton.styleFrom(foregroundColor: foreground),
-                    onPressed: _busy
-                        ? null
-                        : () => _read('《用户协议与隐私政策》', mobileTermsUrl),
-                    child: const Text('《用户协议与隐私政策》'),
-                  ),
-                  if (!_opened)
-                    Text('文件可阅读后才能同意。', style: TextStyle(color: foreground)),
-                  FilledButton(
-                    onPressed: _busy || !_opened ? null : _accept,
-                    child: const Text('同意并继续'),
-                  ),
-                  TextButton(
-                    style: TextButton.styleFrom(foregroundColor: foreground),
-                    onPressed: _busy
-                        ? null
-                        : () => setState(() {
-                              _opened = false;
-                              _declined = true;
-                            }),
-                    child: const Text('不同意'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
 
 // User-initiated and isolated from the app's authenticated API session.
 Future<bool> openMobileLegalDocument(
@@ -217,7 +107,7 @@ class _LegalDocumentState extends State<_LegalDocument> {
             onPressed: _readable && !_failed
                 ? () => Navigator.of(context).pop(true)
                 : null,
-            child: const Text('返回选择'),
+            child: const Text('返回'),
           ),
         ),
       );

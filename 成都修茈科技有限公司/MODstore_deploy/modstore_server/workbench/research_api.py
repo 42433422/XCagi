@@ -31,7 +31,7 @@ async def workbench_web_search(
     *,
     ports: ResearchPorts,
 ):
-    """与 Agent `internet_search` 同源：Bing 爬虫 → Tavily → DDG/SearXNG，并抓取结果页正文。"""
+    """与 Agent `internet_search` 同源：复用授权搜索源、排序与正文摘录。"""
     out = await ports.web_search(
         query=body.query,
         user_id=int(cast(int, user.id)),

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'package:mime/mime.dart' show lookupMimeType;
 
 import 'package:cryptography/cryptography.dart' show Hmac, SecretKey;
 import 'package:flutter/foundation.dart';

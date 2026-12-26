@@ -50,6 +50,12 @@ String _chatResultText(Object? result) {
   return '';
 }
 
+bool chatTurnProcessing(Map row) =>
+    const {'queued','accepted','running','planning','retrying','processing'}.contains(
+        row['execution_state'] ?? row['status']) &&
+    !const ['pending_approval','requires_token','needs_user_input','requires_confirmation']
+        .any((key) => row[key] == true);
+
 String chatReceiptText(Object? result, String turnId, String fallback) {
   final receipt = _asObjectMap(result);
   Iterable<Map<String, Object?>> envelopes(Object? value, [int depth = 0]) sync* {
@@ -95,10 +101,14 @@ String chatReceiptText(Object? result, String turnId, String fallback) {
       receipt['requires_confirmation'] != true &&
       receipt['needs_user_input'] != true;
   if (!terminalFailure && state.isNotEmpty && !const ['completed', 'failed', 'cancelled', 'interrupted', 'rejected'].contains(state)) {
+    final flags = {for (final key in const ['pending_approval','requires_token','needs_user_input','requires_confirmation'])
+        if (rows.any((row) => row[key] == true)) key: true};
+    final progress = flags.isEmpty && chatTurnProcessing({'execution_state': state});
     throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
         message: state == 'unknown' ? '正在恢复回复…'
-            : _chatResultText(result).ifEmpty('任务仍在处理，可在任务工作区查看进度。'),
+            : progress ? '正在处理…' : _chatResultText(result).ifEmpty('任务仍在处理，可在任务工作区查看进度。'),
         body: {...receipt, 'turn_id': turnId, 'execution_state': state,
+          ...flags,
           'requires_reconciliation': state == 'unknown'});
   }
   if (receipt['success'] == false || const ['failed', 'cancelled', 'interrupted', 'rejected'].contains(state)) {

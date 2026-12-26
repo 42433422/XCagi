@@ -17,6 +17,8 @@ abstract class _ChatStateHelpers extends State<ChatScreen> {
   var _sending = false;
   ({String mode, int generation, String base, String sessionId})? _nextApproval;
   var _uploading = false;
+  bool _loadingHistory = false;
+  final _replyPhase = ValueNotifier('正在发送');
   String? _attachmentScope;
   StreamSubscription<MobileSessionData>? _attachmentSessionSubscription;
   final _attachments = <MobileChatAttachment>[];
@@ -31,7 +33,7 @@ abstract class _ChatStateHelpers extends State<ChatScreen> {
   bool _resumingPendingChat = false;
   int _chatEpoch = 0;
   int _chatGeneration = 0;
-  List<MobileChatAttachment> _lastSentAttachments = const [];
+  bool _sendingAttachments = false;
   var _runningGitOp = false;
   String? _selectedGitBranch;
   ChatMessage? _replyTo;
@@ -134,9 +136,9 @@ abstract class _ChatStateHelpers extends State<ChatScreen> {
   }
 
   void _showMessage(String message) {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   // ── Flyer Chat 适配层 ──────────────────────────────────────
@@ -241,18 +243,7 @@ abstract class _ChatStateHelpers extends State<ChatScreen> {
   }
 
   List<Map<String, Object?>> _collectRecentToolCalls() {
-    final repository = _repository;
-    if (repository == null) return const <Map<String, Object?>>[];
-    for (final message in _messages.reversed) {
-      if (message.role != ChatRole.assistant) continue;
-      if (!message.body.contains('闭环结果')) continue;
-      final calls = repository.parseToolCallsFromBody(
-        message.body,
-        toolLabel: _resolvedTitle,
-      );
-      if (calls.isNotEmpty) return calls;
-    }
-    return const <Map<String, Object?>>[];
+    return _messages.reversed.map(_toolCallsFor).where((calls) => calls.isNotEmpty).firstOrNull ?? const [];
   }
 
   /// 计算某条 assistant 消息的 dev-loop 工具调用记录，供气泡内嵌 mini timeline 使用。

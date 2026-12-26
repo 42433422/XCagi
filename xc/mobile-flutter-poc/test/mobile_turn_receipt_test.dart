@@ -47,6 +47,9 @@ void main() {
         }
         request.response.headers.contentType =
             ContentType('text', 'event-stream', charset: 'utf-8');
+        request.response.write('data: {"type":"tool_progress","phase":"accepted","turn_id":"other"}\n\n'
+            'data: {"type":"tool_progress","phase":"accepted","label":"private"}\n\n'
+            'data: {"type":"model_activity"}\n\n');
         if (replay) request.response.write('id: 7\n');
         request.response.write('data: {"type":"token","text":"partial"}\n\n');
         if (event != null) request.response.write('data: ${jsonEncode(event)}\n\n');
@@ -69,6 +72,7 @@ void main() {
         expect(request.uri.queryParameters['turn_id'], 'original-turn');
         request.response.headers.contentType = ContentType.json;
         request.response.write(jsonEncode({'success': true, 'turn_receipt': receipt,
+          'active_turn': {'turn_id': 'other', 'run_id': 'unrelated'},
           'id': request.uri.queryParameters['conversation_id'] ?? request.uri.pathSegments.last,
           'mod_id': '', 'durable': true,
           if (cachedText != null) 'messages': [{'role': 'assistant', 'turn_id': 'original-turn', 'content': cachedText}]}));
@@ -86,7 +90,11 @@ void main() {
     final result = {'success': true, 'run_id': 'trace', 'response': '你好',
       'data': {'action': 'chat_reply', 'lane': 'direct', 'agent_run_id': 'trace'}};
     event = {'type': 'done', 'turn_id': 'original-turn', 'result': result};
-    expect(await api.streamChat('hi', sessionId: 'session-1', idempotencyKey: 'original-turn'), '你好');
+    final phases = <String>[], tokens = <String>[];
+    expect(await api.streamChat('hi', sessionId: 'session-1', idempotencyKey: 'original-turn',
+        onProgress: phases.add, onToken: tokens.add), '你好');
+    expect(phases, ['正在处理', '正在生成回复']);
+    expect(tokens, ['partial']);
     expect(methods, ['POST']);
     expect(() => chatReceiptText({...result, 'pending_approval': true}, 'original-turn', ''),
         throwsA(isA<MobileApiException>()));
@@ -104,6 +112,14 @@ void main() {
     replay = true;
     expect(await api.streamChat('hi', sessionId: 'session-1', idempotencyKey: 'original-turn'), 'finished');
     expect(methods, ['POST', 'GET']);
+  });
+
+  test('queue is progress only, explicit approval remains actionable', () {
+    final result = {'execution_state':'queued', 'agent_run_id':'run', 'response':'任务已受理，正在等待后台执行。'};
+    expect(() => chatReceiptText(result, 't', ''),
+        throwsA(isA<MobileApiException>().having((e) => e.message, 'progress', '正在处理…')));
+    expect(() => chatReceiptText({...result, 'requires_token': true, 'response':'请授权'}, 't', ''),
+        throwsA(isA<MobileApiException>().having((e) => e.message, 'approval', '请授权')));
   });
 
   test('run observation ignores other turns and repeated events', () async {

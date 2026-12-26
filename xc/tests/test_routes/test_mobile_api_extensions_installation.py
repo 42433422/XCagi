@@ -567,6 +567,14 @@ class TestMobileModItems:
         mgr.list_all_mods.return_value = mods
         return mgr
 
+    def test_seed_inventory_never_crowds_out_installed_apps(self, mobile_api, monkeypatch):
+        mods = [{"id": f"seed-{i}", "artifact": "mod"} for i in range(110)]
+        mods.append({"id": "installed", "artifact": "mod"})
+        monkeypatch.setattr("app.infrastructure.mods.install_receipts.visible_install_version",
+                            lambda mid: "1" if mid == "installed" else "")
+        with catalog_with_manifest(self._mgr(mods), return_none=True):
+            assert [row["id"] for row in mobile_api._mobile_mod_items()] == ["installed"]
+
     def test_dict_mod_branch(self, mobile_api):
         """branch [372,374] not taken: dict mod processed."""
         mod = {

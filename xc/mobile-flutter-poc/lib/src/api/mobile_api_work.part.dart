@@ -123,6 +123,80 @@ abstract class _ApiWorkBase extends _ApiPairingBase {
     expectedAuthGeneration: generation, expectedConnectionBase: base,
   );
 
+  Future<Map<String, Object?>> adminWorkspaceRead(
+    String path, {
+    required int expectedGeneration,
+    required String expectedBase,
+    Map<String, String> query = const {},
+  }) async {
+    return _adminCall('GET', path, expectedGeneration, expectedBase, query: query);
+  }
+
+  Future<Map<String, Object?>> _adminCall(String method, String path, int generation, String base,
+      {Map<String, String> query = const {}, Map<String, Object?>? body}) async {
+    final session = await loadSession();
+    if (authGeneration != generation ||
+        !MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind) ||
+        !RegExp(r'^api/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$').hasMatch(path)) {
+      throw StateError('需要当前平台管理员会话');
+    }
+    final cloud = base.replaceFirst(RegExp(r'/$'), '') == XcagiMobileTopology.fhdApiBaseUrl;
+    final response = await _sendJsonRequest(method: method, path: path, query: query, body: body,
+        baseUrl: cloud && !path.startsWith('api/mobile/')
+            ? 'https://www.${XcagiMobileTopology.productionHost}' : base,
+        expectedConnectionBase: base, expectedAuthGeneration: generation,
+        allowAuthRefresh: method == 'GET');
+    if (response['success'] == false || response['ok'] == false) {
+      throw StateError(response['message']?.toString() ?? '请求未完成');
+    }
+    return response;
+  }
+
+  Future<void> reviewProduct(int id, String action, String note, int generation, String base) async {
+    final target = const {'approve':'approved','restore':'approved','restrict':'restricted','delist':'delisted'}[action];
+    if (id < 1 || target == null || (action == 'delist' && note.trim().runes.length < 4)) {
+      throw ArgumentError('请检查商品和下架原因');
+    }
+    final result = await _adminCall('POST','api/xcmax/market-proxy/admin/catalog/$id/review',
+        generation, base, body: {'action': action, 'note':note.trim()});
+    final data = result['data'] is Map ? result['data'] as Map : result;
+    if (data['ok'] != true || data['id'] != id || data['compliance_status'] != target ||
+        (action != 'restrict' && data['is_public'] != (action != 'delist'))) {
+      throw StateError('未确认商品状态，请刷新后查看');
+    }
+  }
+
+  Future<void> setPlatformPermission(int id, String field, bool enable, int generation,
+      String base, {String? module}) async {
+    if (id < 1 || (module == null ? !const {'admin','enterprise'}.contains(field)
+        : field != 'mods' || !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(module))) {
+      throw ArgumentError('无效授权对象');
+    }
+    final path = 'api/xcmax/admin/market/users/$id/$field';
+    final result = await _adminCall(module == null ? 'PUT' : enable ? 'POST' : 'DELETE',
+        module == null ? path : '$path/$module', generation, base,
+        query: module == null ? {'is_$field': '$enable'} : const {});
+    final data = result['data'] is Map ? result['data'] as Map : result;
+    if (data['ok'] != true || data['user_id'] != id ||
+        (module == null ? data['is_$field'] != enable : data['mod_id'] != module)) {
+      throw StateError('未确认授权结果，请刷新后查看');
+    }
+  }
+
+  Future<void> decidePlatformOrder(String id, String decision, String note, {
+    required int expectedGeneration, required String expectedBase,
+  }) async {
+    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id) ||
+        !const {'approved','held','rejected'}.contains(decision)) {
+      throw StateError('当前账号不可操作此工单');
+    }
+    final response = await _adminCall('POST','api/ops/autonomy/work-orders/$id/owner-decision',
+        expectedGeneration, expectedBase, body: {'decision': decision, 'note': note});
+    if (response['ok'] != true || response['wo_id'] != id || response['decision'] != decision) {
+      throw StateError('未确认审批结果，请刷新工单');
+    }
+  }
+
   Future<Map<String, Object?>> workspaceRequest(
     String path, {
     String method = 'GET',

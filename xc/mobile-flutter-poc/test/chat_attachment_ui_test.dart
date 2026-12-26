@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -17,6 +18,9 @@ class _Api extends MobileApiClient {
       : super(
             sessionStore: MemoryMobileSessionStore(
                 const MobileSessionData(accessToken: 'user')));
+  final updates = StreamController<String>();
+  @override
+  Stream<String> assistantProgress(String room, String turn, int generation) => updates.stream;
   int attempts = 0;
   bool failResolve = false;
   @override
@@ -64,6 +68,7 @@ class _Repository extends MobileRepository {
   final turnKeys = <String>[];
   final sentBodies = <String>[];
   final plainBodies = <String>[];
+  bool watchRun = false;
   int? initialReadStatus;
   @override
   Future<String> streamMessage({
@@ -75,7 +80,7 @@ class _Repository extends MobileRepository {
     int userId = 0,
     List<ChatMessage> recentMessages = const [],
     bool cacheUserMessage = true,
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
     void Function(RelayTaskProgress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -101,10 +106,15 @@ class _Repository extends MobileRepository {
     required List<MobileChatAttachment> attachments,
     required String idempotencyKey,
     List<ChatMessage> recentMessages = const [],
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
   }) async {
     turnKeys.add(idempotencyKey);
     sentBodies.add(body);
+    if (watchRun && turnKeys.length == 1) {
+      onToken?.call('已读取图片');
+      throw const MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
+          message: '任务已受理，正在等待后台执行。', body: {'agent_run_id': 'run', 'execution_state': 'queued'});
+    }
     if (turnKeys.length == 1) {
       throw const MobileApiException(
           statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING', message: '结果待核对', body: {});
@@ -291,11 +301,12 @@ void main() {
     });
   });
 
+  for (final observe in [false, true]) {
   testWidgets(
-      'automatic attachment recovery reads only its turn and a new send uses a fresh key',
+      'attachment recovery reads only its turn and a new send uses a fresh key (watching $observe)',
       (tester) async {
     final api = _Api()..attempts = 1;
-    final repo = _Repository(api);
+    final repo = _Repository(api)..watchRun = observe;
     await tester.pumpWidget(MaterialApp(
         theme: AppTheme.light(),
         home: ChatScreen(
@@ -318,7 +329,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('添加文件'));
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), '处理这份文件');
+      if (repo.turnKeys.isNotEmpty) await tester.enterText(find.byType(TextField), '处理这份文件');
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('发送'));
       await tester.pumpAndSettle();
@@ -327,15 +338,30 @@ void main() {
     await attachAndSend();
     expect(repo.turnKeys, hasLength(1));
     expect(repo.turnKeys.single, isNotEmpty);
+    expect(repo.sentBodies, ['请概述附件内容。']);
+    expect(find.byTooltip('移除 report.csv'), findsNothing);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, isEmpty);
     final failed = tester
         .widgetList<MessageBubble>(find.byType(MessageBubble))
         .singleWhere(
             (bubble) => bubble.message.status == ChatDeliveryStatus.pending);
     expect(failed.onResend, isNull);
     expect(find.textContaining('核对'), findsNothing);
-    await tester.pump(const Duration(seconds: 2));
-    await tester.pump(const Duration(seconds: 2));
+    if (observe) {
+      expect(failed.message.body, '已读取图片');
+      expect(api.updates.hasListener, isTrue);
+      api.updates.add('已读取图片与视频');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('等待后台执行'), findsNothing);
+      expect(tester.widgetList<MessageBubble>(find.byType(MessageBubble))
+          .singleWhere((b) => b.message.status == ChatDeliveryStatus.pending).message.body, '已读取图片与视频');
+    }
+    // Leave the stream open without its final event.
+    final interval = Duration(seconds: observe ? 8 : 2);
+    await tester.pump(interval);
+    await tester.pump(interval);
     await tester.pumpAndSettle();
+    expect(api.updates.hasListener, isFalse);
     expect(repo.turnKeys, hasLength(3));
     expect(repo.turnKeys.toSet(), hasLength(1));
     expect(repo.sentBodies, hasLength(1));
@@ -349,6 +375,8 @@ void main() {
       api.dispose();
     });
   });
+
+  }
 
   testWidgets('failed upload can retry, then remove the ready attachment',
       (tester) async {

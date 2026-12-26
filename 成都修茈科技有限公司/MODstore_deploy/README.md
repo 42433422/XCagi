@@ -4,6 +4,10 @@
 
 ## 关键模块
 
+工作台、小X和员工共享联网检索。复用 [BM25S 0.3.16](https://github.com/xhluca/bm25s)（MIT）排序，[lxml 6.2.1](https://github.com/lxml/lxml)（BSD-3-Clause）解析页面，[Trafilatura 2.3.1](https://github.com/adbar/trafilatura)（Apache-2.0）提取正文并配套 [PySocks 1.7.1](https://github.com/Anorov/PySocks)（BSD-3-Clause），[async-lru 2.0.5](https://github.com/aio-libs/async-lru)（MIT）合并同账号请求，成功结果保留 45 秒。每次调用独立鉴权和计额，搜索词仅用于公开资料。
+
+独立运行 [SearXNG 2026.12.26-34c191342](https://github.com/searxng/searxng/tree/34c191342)（AGPL-3.0）时，通过部署环境注入独立随机 SEARXNG_SECRET，启动 docker compose --profile search up -d searxng。宿主机服务设置 MODSTORE_SEARXNG_URL=http://127.0.0.1:8888，同网络容器用 http://searxng:8080。只向该实例并行提交变体，未配置时沿用原搜索提供方。
+
 知识混合检索复用 [BM25S](https://github.com/xhluca/bm25s) `0.3.16`（MIT，`knowledge` extra 固定版本），替换 rank-bm25 与向量候选内的二次关键词筛选。关键词从当前授权语料独立召回，再与向量结果做 RRF 融合；产品侧仅保留实体权限、分页读取与结果适配。
 
 市场端 AI 员工制作页复用 [Element Plus X](https://github.com/HeJiaYue520/Element-Plus-X)（`vue-element-plus-x` 2.0.3，MIT）的气泡对话、AI 输入框、附件卡片和空态引导组件，并复用 [Element Plus](https://github.com/element-plus/element-plus) 2.14.8（MIT）的步骤条与标签；产品侧只保留主题变量适配、需求解析和记忆写入逻辑。

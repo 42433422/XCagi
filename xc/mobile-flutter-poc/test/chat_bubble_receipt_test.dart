@@ -45,6 +45,22 @@ Widget _bubble(
     );
 
 void main() {
+  testWidgets('a single burst survives done, preserves emoji and never replays history', (tester) async {
+    const start = '一二三四五👩🏽‍💻';
+    final text = start + '后续文字' * 40;
+    await tester.pumpWidget(_bubble(ChatDeliveryStatus.sending, () {}, body: ''));
+    await tester.pumpWidget(_bubble(ChatDeliveryStatus.sent, () {}, body: text));
+    expect(find.text(start), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(find.textContaining('后续文字'), findsOneWidget);
+    expect(find.text(text), findsNothing);
+    await tester.pumpAndSettle();
+    expect(find.text(text, findRichText: true), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_bubble(ChatDeliveryStatus.sent, () {}, body: text));
+    expect(find.text(text, findRichText: true), findsWidgets);
+  });
+
   testWidgets('assistant prose formats headings and bold without running HTML', (tester) async {
     await tester.pumpWidget(_bubble(ChatDeliveryStatus.sent, () {},
         body: '# 工作结果\n**已检查**\n- <script>literal</script>'));

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -37,11 +38,44 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
-def _has_personal_plan(user: MobilePrincipal) -> bool:
+def _installed_workspaces(request: Request) -> list[dict[str, Any]]:
+    """Only an active, verified install for this session can supply workbench entries."""
+    from app.enterprise.mod_entitlements import is_mod_visible_for_enterprise
+    from app.infrastructure.mods.mod_manager import get_mod_manager
+    from app.mod_sdk.runtime_frontend import authorized_install
+
+    receipts = Path(get_mod_manager().mods_root) / ".install-receipts"
+    modules = []
+    for path in sorted(receipts.glob("*/receipt.json")):
+        mid = path.parent.name
+        if not is_mod_visible_for_enterprise(mid):
+            continue
+        try:
+            _, manifest, _ = authorized_install(request, mid, active=True)
+        except HTTPException:
+            continue
+        if manifest.get("artifact", "mod") != "mod":
+            continue
+        frontend = manifest.get("frontend") or {}
+        if not isinstance(frontend, dict):
+            continue
+        modules.append(
+            {
+                **manifest,
+                "frontend_menu": frontend.get("menu", []),
+                "menu_overrides": frontend.get("menu_overrides", []),
+            }
+        )
+    return modules
+
+
+def _has_personal_plan(user: MobilePrincipal, *, session_tier: str = "") -> bool:
     from app.enterprise.mod_entitlements import _user_has_personal_plan
     from app.mod_sdk.product_skus import resolve_product_sku
 
-    return resolve_product_sku() == "personal" or _user_has_personal_plan(user)
+    return resolve_product_sku() == "personal" or _user_has_personal_plan(
+        user, session_tier=session_tier
+    )
 
 
 def _personal_mod_denied() -> JSONResponse:
@@ -273,9 +307,7 @@ class WorkspaceRoutes:
 
             if error := industry_choice_error(industry_id, user):
                 return JSONResponse(
-                    format_mobile_response(
-                        None, error, success=False, code=422
-                    ),
+                    format_mobile_response(None, error, success=False, code=422),
                     status_code=422,
                 )
             try:
@@ -499,7 +531,9 @@ class WorkspaceRoutes:
             user_role = str(getattr(user, "role", "") or "").strip().lower()
             tier = str(getattr(user, "tier", "") or "").strip().lower()
             account_kind = tier if tier in {"personal", "enterprise", "admin"} else "enterprise"
-            if user_role in {"admin", "super_admin", "owner"}:
+            if user_role in {"admin", "super_admin"} or (
+                user_role == "owner" and not getattr(user, "tenant_id", None)
+            ):
                 account_kind = "admin"
             elif user_role == "personal":
                 account_kind = "personal"
@@ -525,6 +559,7 @@ class WorkspaceRoutes:
 
                 clear_session_entitlements()
                 sid = ports.mobile_session_id_from_request(request)
+                session_kind = ""
                 if sid:
                     await sync_entitlements_for_session(sid)
                     from app.application.session_account_meta import load_session_account_meta
@@ -533,10 +568,20 @@ class WorkspaceRoutes:
                     session_kind = (load_session_account_meta(sid) or {}).get("account_kind")
                     if is_admin_account_session():
                         account_kind = "admin"
-                    elif account_kind != "admin" and session_kind in {"personal", "enterprise"}:
+                    elif (
+                        user_role != "personal"
+                        and account_kind != "admin"
+                        and session_kind in {"personal", "enterprise"}
+                    ):
                         account_kind = session_kind
-                if not _has_personal_plan(user):
-                    mod_items = ports.mobile_mod_items()
+                if (
+                    sid
+                    and account_kind == "enterprise"
+                    and not _has_personal_plan(
+                        user, session_tier="enterprise" if session_kind == "enterprise" else ""
+                    )
+                ):
+                    mod_items = await run_in_threadpool(_installed_workspaces, request)
             except RECOVERABLE_ERRORS as exc:
                 logger.warning("nav-menu mod items failed: %s", exc)
             items = resolve_mobile_navigation(
@@ -546,6 +591,16 @@ class WorkspaceRoutes:
                 tenant_member=tenant_member,
                 permissions=permissions,
             )
-            return format_mobile_response(data={"items": items, "account_kind": account_kind})
+            return format_mobile_response(
+                data={
+                    "items": items,
+                    "account_kind": account_kind,
+                    "native_modules": [
+                        {"id": mod["id"], "name": mod.get("name") or mod["id"]}
+                        for mod in mod_items
+                        if "mod__" + mod["id"] in (mod.get("ai_tools") or {})
+                    ],
+                }
+            )
 
         self.mobile_nav_menu = mobile_nav_menu

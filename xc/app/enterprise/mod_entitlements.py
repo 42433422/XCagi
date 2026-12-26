@@ -128,12 +128,12 @@ def session_has_personal_plan(session_id: str) -> bool:
     return mobile_token_has_personal_plan(session_id)
 
 
-def _user_has_personal_plan(user: Any) -> bool:
+def _user_has_personal_plan(user: Any, *, session_tier: str = "") -> bool:
     from app.infrastructure.billing.saas_plans import PERSONAL_PLAN_ID
 
     return (
         getattr(user, "account_tier", None) == "personal"
-        or getattr(user, "tier", None) == "personal"
+        or (session_tier or getattr(user, "tier", None)) == "personal"
         or getattr(user, "account_license_plan_id", None) == PERSONAL_PLAN_ID
     )
 

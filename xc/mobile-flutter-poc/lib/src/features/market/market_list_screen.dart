@@ -1,8 +1,10 @@
+import 'module_workspace.dart';
 import 'package:flutter/material.dart';
 
 import '../../data/mobile_repository.dart';
 import '../../data/mobile_repository_scope.dart';
 import '../../policy/mobile_error_policy.dart';
+import '../../policy/mobile_runtime_policy.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/app_avatar.dart';
 import '../../policy/avatar_policy.dart';
@@ -276,7 +278,10 @@ class _MarketListScreenState extends State<MarketListScreen> {
   Widget _card(MarketCapability item, XcagiThemeColors c) {
     final busy = working.isNotEmpty;
     final installed = _installed(item);
-    final open = busy || loading ? null : () => _detail(item);
+    final manage = busy || loading ? null : () => _detail(item);
+    final native = !employees && installedModule(item) &&
+        !MobileConversationRuntimePolicy.isAdminAccountKind(repo.client.authenticatedAccountKind);
+    final open = native && manage != null ? () => openModule(context, repo, item) : manage;
     return Material(
         color: c.surface,
         borderRadius: BorderRadius.circular(18),
@@ -310,7 +315,9 @@ class _MarketListScreenState extends State<MarketListScreen> {
                     if (working == item.id)
                       const SizedBox.square(dimension: 22, child: CircularProgressIndicator(strokeWidth: 2))
                     else if (installed)
-                      OutlinedButton(onPressed: open, child: const Text('管理'))
+                      ...[
+                        if (native) TextButton(onPressed: open, child: const Text('打开')),
+                        OutlinedButton(onPressed: manage, child: const Text('管理'))]
                     else
                       FilledButton(
                           style: FilledButton.styleFrom(

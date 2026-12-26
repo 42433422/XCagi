@@ -2,62 +2,30 @@
  * 平台管理员 · XCAGI 服务器后台（与太阳鸟企业 ERP 壳分离）
  */
 
+import catalog from '../../../config/core_navigation.json'
 import type { CoreMenuCatalogItem } from '@/constants/coreMenuCatalog'
 
+function menuItem(key: string): CoreMenuCatalogItem {
+  const { name, iconClass } = catalog.admin_pages.find(row => row.key === key)!
+  return { key, name, iconClass }
+}
+
 /** 运维顶栏（侧栏置顶，与 6/4 会话一致） */
-export const ADMIN_OPERATOR_MENU_ITEMS: CoreMenuCatalogItem[] = [
-  { key: 'xcmax-admin', name: '服务器后台总览', iconClass: 'fa-dashboard' },
-  { key: 'customer-service-tickets', name: '客服工单 · 客户反馈', iconClass: 'fa-comments' },
-  { key: 'delivery-center', name: '客户交付中心', iconClass: 'fa-truck' },
-  { key: 'market-overview', name: '市场总览', iconClass: 'fa-line-chart' },
-  { key: 'founder-autonomy', name: '创始人状态', iconClass: 'fa-compass' },
-  { key: 'server-functions', name: '每日摘要', iconClass: 'fa-file-text-o' },
-  { key: 'approval-hub', name: '自治审批中心', iconClass: 'fa-check-square-o' },
-  { key: 'employee-autonomy', name: '员工自治', iconClass: 'fa-users' },
-]
+export const ADMIN_OPERATOR_MENU_ITEMS: CoreMenuCatalogItem[] =
+  ['xcmax-admin', 'customer-service-tickets', 'delivery-center', 'market-overview', 'founder-autonomy', 'server-functions', 'approval-hub', 'employee-autonomy'].map(menuItem)
 
 /** 管理端侧栏顶置顺序：智能对话首位 + 运维顶栏三项 */
 export const ADMIN_SIDEBAR_PINNED_TOP_KEYS = ['chat', ...ADMIN_OPERATOR_MENU_ITEMS.map((m) => m.key)]
 
 /** 管理端只分组现有可见条目，导航继续使用条目自身的路由。 */
-export const ADMIN_SIDEBAR_SECTIONS = [
-  {
-    id: 'chat', label: '小X对话', iconClass: 'fa-comments-o',
-    keys: ['chat'],
-  },
-  {
-    id: 'business', label: '经营', iconClass: 'fa-line-chart',
-    keys: ['market-overview', 'founder-autonomy', 'server-functions', 'data-sources', 'live-studio'],
-  },
-  {
-    id: 'tickets', label: '工单', iconClass: 'fa-ticket',
-    keys: ['customer-service-tickets', 'im', 'approval-hub'],
-  },
-  {
-    id: 'engineering', label: '工程', iconClass: 'fa-code',
-    keys: ['employee-workflow', 'employee-autonomy', 'duty-roster-graph', 'workflow-visualization', 'tools', 'ai-ecosystem', 'persy-knowledge', 'chat-debug'],
-  },
-  {
-    id: 'delivery', label: '交付', iconClass: 'fa-truck',
-    keys: ['delivery-center'],
-  },
-  {
-    id: 'system', label: '系统', iconClass: 'fa-cog',
-    keys: ['xcmax-admin', 'admin-entitlements', 'desktop-runtime', 'settings'],
-  },
-]
+export const ADMIN_SIDEBAR_SECTIONS = catalog.admin_sections
 
 /**
  * 管理端专用宿主菜单（不进企业端 CORE_MENU_ITEMS_TRAILING）。
  * 管理端 modsForUi=[]，Mod 侧栏不注入，须在此显式列出运维常用入口。
  */
-export const ADMIN_OPERATOR_AUX_MENU_ITEMS: CoreMenuCatalogItem[] = [
-  { key: 'im', name: '信息', iconClass: 'fa-envelope-o' },
-  { key: 'persy-knowledge', name: '知识库', iconClass: 'fa-book' },
-  { key: 'data-sources', name: '客来来', iconClass: 'fa-comments' },
-  { key: 'tools', name: '工具表', iconClass: 'fa-wrench' },
-  { key: 'live-studio', name: '小X直播', iconClass: 'fa-video' },
-]
+export const ADMIN_OPERATOR_AUX_MENU_ITEMS: CoreMenuCatalogItem[] =
+  ['im', 'persy-knowledge', 'data-sources', 'tools', 'live-studio'].map(menuItem)
 
 /** 管理员宿主 core/aux 可见 key（不含运维顶栏三项） */
 export const ADMIN_OPERATOR_VISIBLE_CORE_KEYS = new Set([

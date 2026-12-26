@@ -2,6 +2,7 @@ part of 'chat_screen.dart';
 
 abstract class _ChatAttachmentActions extends _ChatStateMessaging {
   final _attachmentSizes = Expando<int>();
+  final _uploadErrors = Expando<String>();
   bool _cancelAttachmentUploadRequested = false;
 
   Future<String> _currentAttachmentScope() async {
@@ -26,8 +27,8 @@ abstract class _ChatAttachmentActions extends _ChatStateMessaging {
       _attachments.clear();
       _failedAttachments.clear();
       _recoveredAttachmentNames.clear();
-      if (_lastSentAttachments.isNotEmpty) _stopRequested = true;
-      _lastSentAttachments = const [];
+      if (_sendingAttachments) _stopRequested = true;
+      _sendingAttachments = false;
       _attachmentScope = null;
     });
     _showMessage('账号或连接已切换，请重新选择附件');
@@ -63,7 +64,7 @@ abstract class _ChatAttachmentActions extends _ChatStateMessaging {
     }
   }
 
-  Future<void> _pickAttachments() async {
+  Future<void> _pickAttachments([String source = 'file']) async {
     if (_sending || _uploading) return;
     if (widget.conversation.type != ConversationType.pinnedAssistant) {
       await Navigator.of(context).push(MaterialPageRoute<void>(
@@ -83,31 +84,34 @@ abstract class _ChatAttachmentActions extends _ChatStateMessaging {
     try {
       final selectionScope = await _currentAttachmentScope();
       if (!mounted || _chatInvalidated) return;
-      final files = await (widget.attachmentPicker ?? openFiles)();
-      if (mounted && selectionScope == await _currentAttachmentScope() &&
-          mounted && !_chatInvalidated) {
-        await _uploadAttachments(files, selectionScope: selectionScope);
+      if (_attachments.length >= 4) return _showMessage('每轮最多 4 个附件');
+      final picker = ImagePicker();
+      final List<XFile> files;
+      if (source == 'file') {
+        files = await (widget.attachmentPicker ?? openFiles)();
+      } else if (source == 'gallery') {
+        final remaining = 4 - _attachments.length;
+        if (remaining == 1) {
+          final media = await picker.pickMedia(maxWidth: 2560, maxHeight: 2560, requestFullMetadata: false);
+          files = [if (media != null) media];
+        } else {
+          files = await picker.pickMultipleMedia(limit: remaining, maxWidth: 2560, maxHeight: 2560, requestFullMetadata: false);
+        }
+      } else {
+        if (!await const AndroidCameraPermission().ensureGranted()) {
+          if (mounted) _showMessage('请允许相机权限后再拍摄');
+          return;
+        }
+        if (!mounted || !_chatScopeCurrent) return;
+        final shot = source == 'video'
+            ? await picker.pickVideo(source: ImageSource.camera)
+            : await picker.pickImage(source: ImageSource.camera, maxWidth: 2560, maxHeight: 2560, requestFullMetadata: false);
+        files = [if (shot != null) shot];
       }
+      if (!mounted || !_chatScopeCurrent || files.isEmpty) return;
+      await _uploadAttachments(files, selectionScope: selectionScope);
     } catch (error) {
-      if (mounted) _showMessage('选择文件失败：${mobileErrorText(error)}');
-    }
-  }
-
-  Future<void> _takeAttachmentPhoto() async {
-    if (_sending || _uploading) return;
-    if (_repository == null || _chatInvalidated) return;
-    try {
-      final selectionScope = await _currentAttachmentScope();
-      if (!mounted || _chatInvalidated) return;
-      final photo = await ImagePicker().pickImage(source: ImageSource.camera);
-      if (mounted &&
-          photo != null &&
-          selectionScope == await _currentAttachmentScope() &&
-          mounted && !_chatInvalidated) {
-        await _uploadAttachments([photo], selectionScope: selectionScope);
-      }
-    } catch (error) {
-      if (mounted) _showMessage('拍照失败：${mobileErrorText(error)}');
+      if (mounted) _showMessage('选取附件失败：${mobileErrorText(error)}');
     }
   }
 
@@ -159,8 +163,8 @@ abstract class _ChatAttachmentActions extends _ChatStateMessaging {
           final size = await file.length();
           if (!await current()) break;
           _attachmentSizes[file] = size;
-          if (size > 16 * 1024 * 1024) {
-            throw Exception('单个附件不能超过 16MB');
+          if (size <= 0 || size > 16 * 1024 * 1024) {
+            throw const MobileApiException(statusCode: 413, message: '请选择非空文件，办公文件上限 16 MB，图片视频 12 MB', body: {});
           }
           final bytes = await file.readAsBytes();
           if (!await current()) break;
@@ -173,6 +177,10 @@ abstract class _ChatAttachmentActions extends _ChatStateMessaging {
           // A cancellation, session switch or disposed screen makes the
           // in-flight reply ineligible for inclusion in a subsequent send.
           if (!await current()) break;
+          if (_attachments.any((item) => (item.kind == null) != (attachment.kind == null))) {
+            _showMessage('请将图片视频和办公文件分开发送');
+            continue;
+          }
           setState(() {
             _attachmentSizes[attachment] = size;
             _attachments.add(attachment);
@@ -183,9 +191,11 @@ abstract class _ChatAttachmentActions extends _ChatStateMessaging {
         } catch (error) {
           if (!await current()) break;
           setState(() {
+            _uploadErrors[file] = error is MobileApiException && {413, 415}.contains(error.statusCode)
+                ? error.message : mobileErrorText(error);
             if (!_failedAttachments.contains(file)) _failedAttachments.add(file);
           });
-          _showMessage('${file.name}：${mobileErrorText(error)}');
+          _showMessage('${file.name}：${_uploadErrors[file]}');
         }
       }
     } catch (error) {

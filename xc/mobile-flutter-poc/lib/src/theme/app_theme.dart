@@ -38,57 +38,64 @@ class AppTheme {
         : XcagiThemeColors.light;
   }
 
-  static ThemeData light() {
+  static ThemeData light() => _theme(Brightness.light);
+  static ThemeData dark() => _theme(Brightness.dark);
+
+  static ThemeData _theme(Brightness brightness) {
+    final night = brightness == Brightness.dark;
+    final palette = night ? XcagiThemeColors.dark : XcagiThemeColors.light;
+    final overlay = night ? const Color(0xFF2B2E35) : const Color(0xFF1F2329);
+    final overlayText = night ? palette.textPrimary : Colors.white;
     final scheme = ColorScheme.fromSeed(
-      seedColor: brand,
-      brightness: Brightness.light,
+      seedColor: palette.brand,
+      brightness: brightness,
     ).copyWith(
-      primary: brand,
-      onPrimary: surface,
-      primaryContainer: brandContainer,
-      onPrimaryContainer: DesignTokens.mobileColorsLightOnBrandContainer,
+      primary: palette.brand,
+      onPrimary: night ? DesignTokens.colorsNeutralLightN900 : palette.surface,
+      primaryContainer: palette.brandContainer,
+      onPrimaryContainer: night ? DesignTokens.mobileColorsDarkOnBrandContainer : DesignTokens.mobileColorsLightOnBrandContainer,
       secondary: success,
       onSecondary: DesignTokens.colorsNeutralLightN900,
-      secondaryContainer: DesignTokens.colorsStatusSuccessContainer,
-      onSecondaryContainer: DesignTokens.mobileColorsLightOnSuccessContainer,
-      tertiary: brand,
-      surfaceTint: brand,
-      surface: surface,
-      onSurface: textPrimary,
-      surfaceContainerHighest: surfaceHigh,
-      onSurfaceVariant: textSecondary,
-      outline: textSecondary,
-      outlineVariant: divider,
+      secondaryContainer: night ? DesignTokens.mobileColorsDarkSuccessContainer : DesignTokens.colorsStatusSuccessContainer,
+      onSecondaryContainer: night ? DesignTokens.colorsStatusSuccessLight : DesignTokens.mobileColorsLightOnSuccessContainer,
+      tertiary: palette.brand,
+      surfaceTint: palette.brand,
+      surface: palette.surface,
+      onSurface: palette.textPrimary,
+      surfaceContainerHighest: palette.surfaceHigh,
+      onSurfaceVariant: palette.textSecondary,
+      outline: night ? palette.divider : palette.textSecondary,
+      outlineVariant: night ? palette.surfaceHigh : palette.divider,
       error: danger,
       onError: DesignTokens.colorsNeutralLightN900,
-      errorContainer: DesignTokens.mobileColorsLightErrorContainer,
-      onErrorContainer: DesignTokens.mobileColorsLightOnErrorContainer,
+      errorContainer: night ? DesignTokens.mobileColorsDarkErrorContainer : DesignTokens.mobileColorsLightErrorContainer,
+      onErrorContainer: night ? DesignTokens.mobileColorsDarkOnErrorContainer : DesignTokens.mobileColorsLightOnErrorContainer,
     );
 
     return ThemeData(
       useMaterial3: true,
-      brightness: Brightness.light,
+      brightness: brightness,
       colorScheme: scheme,
-      focusColor: brand.withValues(alpha: DesignTokens.focusRingAlpha),
-      extensions: const [XcagiThemeColors.light],
-      scaffoldBackgroundColor: page,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: surface,
-        foregroundColor: textPrimary,
+      focusColor: palette.brand.withValues(alpha: DesignTokens.focusRingAlpha),
+      extensions: [palette],
+      scaffoldBackgroundColor: palette.page,
+      appBarTheme: AppBarTheme(
+        backgroundColor: palette.surface,
+        foregroundColor: palette.textPrimary,
         surfaceTintColor: Colors.transparent,
         scrolledUnderElevation: DesignTokens.elevationNone,
         elevation: DesignTokens.elevationNone,
         centerTitle: false,
       ),
       navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: surface,
-        indicatorColor: brandContainer,
+        backgroundColor: palette.surface,
+        indicatorColor: night ? palette.surfaceHigh : palette.brandContainer,
         height: DesignTokens.mobileGeometryNavigationHeight,
         iconTheme: WidgetStateProperty.resolveWith(
           (states) => IconThemeData(
             size: DesignTokens.mobileGeometryNavigationIcon,
             color:
-                states.contains(WidgetState.selected) ? brand : textSecondary,
+                states.contains(WidgetState.selected) ? palette.brand : palette.textSecondary,
           ),
         ),
         labelTextStyle: WidgetStateProperty.resolveWith(
@@ -98,135 +105,36 @@ class AppTheme {
                 ? DesignTokens.typographyDisplayLargeWeight
                 : DesignTokens.typographyLabelLargeWeight,
             color:
-                states.contains(WidgetState.selected) ? brand : textSecondary,
+                states.contains(WidgetState.selected) ? palette.brand : palette.textSecondary,
           ),
         ),
       ),
-      dividerTheme: const DividerThemeData(
-        color: divider,
+      dividerTheme: DividerThemeData(
+        color: palette.divider,
         thickness: DesignTokens.mobileGeometryDividerThickness,
         space: 0,
       ),
-      cardTheme: _cardTheme(surface, divider),
-      dialogTheme: _dialogTheme(surface),
-      bottomSheetTheme: _bottomSheetTheme(surface, divider),
-      popupMenuTheme: _popupMenuTheme(surface),
-      sliderTheme: _sliderTheme(brand, divider),
+      cardTheme: _cardTheme(palette.surface, palette.divider),
+      dialogTheme: _dialogTheme(palette.surface),
+      bottomSheetTheme: _bottomSheetTheme(palette.surface, palette.divider),
+      popupMenuTheme: _popupMenuTheme(palette.surface),
+      sliderTheme: _sliderTheme(palette.brand, palette.divider),
       filledButtonTheme: _filledButtonTheme(),
+      outlinedButtonTheme: _outlinedButtons,
+      progressIndicatorTheme: const ProgressIndicatorThemeData(strokeWidth: 2.5),
       inputDecorationTheme: _inputDecorationTheme,
       snackBarTheme: _snackBarTheme(
-        background: const Color(0xFF1F2329),
-        foreground: Colors.white,
+        background: overlay,
+        foreground: overlayText,
         actionColor: DesignTokens.colorsBrandPrimaryLight,
       ),
-      textSelectionTheme: _textSelectionTheme(brand),
+      textSelectionTheme: _textSelectionTheme(palette.brand),
       tooltipTheme: _tooltipTheme(
-        background: const Color(0xFF1F2329),
-        foreground: Colors.white,
+        background: overlay,
+        foreground: overlayText,
       ),
       pageTransitionsTheme: _pageTransitionsTheme,
-      textTheme: _typography(textPrimary),
-    );
-  }
-
-  static ThemeData dark() {
-    const darkBg = DesignTokens.mobileColorsDarkPage;
-    const darkSurface = DesignTokens.mobileColorsDarkSurface;
-    const darkSurfaceVariant = DesignTokens.mobileColorsDarkSurfaceHigh;
-    const darkBorder = DesignTokens.mobileColorsDarkDivider;
-    const darkTextPrimary = DesignTokens.mobileColorsDarkTextPrimary;
-    const darkTextSecondary = DesignTokens.mobileColorsDarkTextSecondary;
-    const darkBrand = DesignTokens.colorsBrandPrimaryLight;
-
-    final scheme = ColorScheme.fromSeed(
-      seedColor: darkBrand,
-      brightness: Brightness.dark,
-    ).copyWith(
-      primary: darkBrand,
-      onPrimary: DesignTokens.colorsNeutralLightN900,
-      primaryContainer: DesignTokens.mobileColorsDarkBrandContainer,
-      onPrimaryContainer: DesignTokens.mobileColorsDarkOnBrandContainer,
-      secondary: success,
-      onSecondary: DesignTokens.colorsNeutralLightN900,
-      secondaryContainer: DesignTokens.mobileColorsDarkSuccessContainer,
-      onSecondaryContainer: DesignTokens.colorsStatusSuccessLight,
-      tertiary: darkBrand,
-      surfaceTint: darkBrand,
-      surface: darkSurface,
-      onSurface: darkTextPrimary,
-      surfaceContainerHighest: darkSurfaceVariant,
-      onSurfaceVariant: darkTextSecondary,
-      outline: darkBorder,
-      outlineVariant: darkSurfaceVariant,
-      error: danger,
-      onError: DesignTokens.colorsNeutralLightN900,
-      errorContainer: DesignTokens.mobileColorsDarkErrorContainer,
-      onErrorContainer: DesignTokens.mobileColorsDarkOnErrorContainer,
-    );
-
-    return ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.dark,
-      colorScheme: scheme,
-      focusColor: darkBrand.withValues(alpha: DesignTokens.focusRingAlpha),
-      extensions: const [XcagiThemeColors.dark],
-      scaffoldBackgroundColor: darkBg,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: darkSurface,
-        foregroundColor: darkTextPrimary,
-        surfaceTintColor: Colors.transparent,
-        scrolledUnderElevation: DesignTokens.elevationNone,
-        elevation: DesignTokens.elevationNone,
-        centerTitle: false,
-      ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: darkSurface,
-        indicatorColor: darkSurfaceVariant,
-        height: DesignTokens.mobileGeometryNavigationHeight,
-        iconTheme: WidgetStateProperty.resolveWith(
-          (states) => IconThemeData(
-            size: DesignTokens.mobileGeometryNavigationIcon,
-            color: states.contains(WidgetState.selected)
-                ? darkBrand
-                : darkTextSecondary,
-          ),
-        ),
-        labelTextStyle: WidgetStateProperty.resolveWith(
-          (states) => TextStyle(
-            fontSize: DesignTokens.mobileGeometryNavigationLabel,
-            fontWeight: states.contains(WidgetState.selected)
-                ? DesignTokens.typographyDisplayLargeWeight
-                : DesignTokens.typographyLabelLargeWeight,
-            color: states.contains(WidgetState.selected)
-                ? darkBrand
-                : darkTextSecondary,
-          ),
-        ),
-      ),
-      dividerTheme: const DividerThemeData(
-        color: darkBorder,
-        thickness: DesignTokens.mobileGeometryDividerThickness,
-        space: 0,
-      ),
-      cardTheme: _cardTheme(darkSurface, darkBorder),
-      dialogTheme: _dialogTheme(darkSurface),
-      bottomSheetTheme: _bottomSheetTheme(darkSurface, darkBorder),
-      popupMenuTheme: _popupMenuTheme(darkSurface),
-      sliderTheme: _sliderTheme(darkBrand, darkBorder),
-      filledButtonTheme: _filledButtonTheme(),
-      inputDecorationTheme: _inputDecorationTheme,
-      snackBarTheme: _snackBarTheme(
-        background: const Color(0xFF2B2E35),
-        foreground: darkTextPrimary,
-        actionColor: darkBrand,
-      ),
-      textSelectionTheme: _textSelectionTheme(darkBrand),
-      tooltipTheme: _tooltipTheme(
-        background: const Color(0xFF2B2E35),
-        foreground: darkTextPrimary,
-      ),
-      pageTransitionsTheme: _pageTransitionsTheme,
-      textTheme: _typography(darkTextPrimary),
+      textTheme: _typography(palette.textPrimary),
     );
   }
 
@@ -287,15 +195,21 @@ class AppTheme {
         ),
       );
 
+  static final _buttonShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(DesignTokens.mobileGeometryButtonRadius),
+  );
+  static const _buttonSize = Size(0, DesignTokens.mobileGeometryButtonMinHeight);
+  static final _outlinedButtons = OutlinedButtonThemeData(style: OutlinedButton.styleFrom(
+    minimumSize: _buttonSize, shape: _buttonShape,
+  ));
+
   static FilledButtonThemeData _filledButtonTheme() => FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: brand,
           foregroundColor: surface,
-          minimumSize: const Size(0, DesignTokens.mobileGeometryButtonMinHeight),
+          minimumSize: _buttonSize,
           elevation: DesignTokens.elevationNone,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(DesignTokens.mobileGeometryButtonRadius),
-          ),
+          shape: _buttonShape,
           textStyle: const TextStyle(
             fontSize: DesignTokens.componentsButtonLabelSize,
             fontWeight: DesignTokens.componentsButtonWeight,

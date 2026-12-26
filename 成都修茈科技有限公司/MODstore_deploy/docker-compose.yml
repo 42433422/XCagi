@@ -1,4 +1,16 @@
 services:
+  searxng:
+    profiles: ["search"]
+    image: searxng/searxng:2026.12.26-34c191342@sha256:65fbc80818551d6709ec3e231a4c33fa10fa51102be750fae1cffa0f5d29103b
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./searxng-settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_SECRET
+    mem_limit: 512m
+    cpus: 1.0
   postgres:
     image: postgres:16-alpine
     environment:
@@ -117,6 +129,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-modstore}:${POSTGRES_PASSWORD:-modstore}@postgres:5432/${POSTGRES_DB:-modstore}
       REDIS_URL: redis://:${REDIS_PASSWORD:-modstore-redis}@redis:6379
+      MODSTORE_SEARXNG_URL: ${MODSTORE_SEARXNG_URL:-}
       MODSTORE_RABBITMQ_URL: amqp://${RABBITMQ_USER:-modstore}:${RABBITMQ_PASSWORD:-modstore-rabbit}@rabbitmq:5672/
       PAYMENT_BACKEND: ${PAYMENT_BACKEND:-python}
       JAVA_PAYMENT_SERVICE_URL: http://payment-service:8080
@@ -219,6 +232,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-modstore}:${POSTGRES_PASSWORD:-modstore}@postgres:5432/${POSTGRES_DB:-modstore}
       REDIS_URL: redis://:${REDIS_PASSWORD:-modstore-redis}@redis:6379
+      MODSTORE_SEARXNG_URL: ${MODSTORE_SEARXNG_URL:-}
       MODSTORE_RABBITMQ_URL: amqp://${RABBITMQ_USER:-modstore}:${RABBITMQ_PASSWORD:-modstore-rabbit}@rabbitmq:5672/
       MODSTORE_BUS: rabbitmq
       MODSTORE_RUN_BACKGROUND_JOBS: "1"

@@ -50,7 +50,8 @@ void main() {
     expect(mainDart, contains('MobileStartupApp'));
     expect(startupShell, contains("title: 'XCAGI'"));
     expect(startupShell, contains('resolveMobileStartupRoute'));
-    expect(startupShell, contains('LegalConsentScreen'));
+    expect(startupShell, isNot(contains('LegalConsentScreen')));
+    expect(startupShell, contains('onFirstUse:'));
     expect(startupShell, contains('resolveMobileDeepLinkDestination'));
     expect(mainActivity, contains('xcagi/deep_link'));
     expect(mainActivity, contains('parseDeepLinkRoute'));

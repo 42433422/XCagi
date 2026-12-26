@@ -2379,7 +2379,7 @@ class _PlainChatCacheApi extends MobileApiClient {
     String? sessionId,
     int userId = 0,
     List<Map<String, String>> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
     onToken?.call('普通');
     onToken?.call('回复');
@@ -2407,7 +2407,7 @@ class _EmployeeChatRoutingApi extends MobileApiClient {
     String? sessionId,
     int userId = 0,
     List<Map<String, String>> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
     genericChatCalled = true;
     return '不应走通用聊天';
@@ -2423,7 +2423,7 @@ class _EmployeeChatRoutingApi extends MobileApiClient {
     required String modId,
     required String conversationId,
     int userId = 0,
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
     capturedMessage = message;
     capturedEmployeeId = employeeId;
@@ -2662,7 +2662,7 @@ class _OutboxReceiptApi extends MobileApiClient {
   Future<String> streamChat(String message, {
     ({String mode, int generation, String base, String sessionId})? approval,String? sessionId, int userId = 0,
       String idempotencyKey = '', bool resumeOnly = false,
-      List<Map<String, String>> recentMessages = const [], void Function(String)? onToken}) async {
+      List<Map<String, String>> recentMessages = const [], void Function(String)? onProgress, void Function(String)? onToken}) async {
     turnKeys.add(idempotencyKey);
     resumeFlags.add(resumeOnly);
     if (turnKeys.length == 1) {

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +13,8 @@ import 'package:xcagi_flutter_poc/src/data/ai_employee_profile.dart';
 import 'package:xcagi_flutter_poc/src/features/chat/chat_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/circle/ai_circle_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/discover/discover_screen.dart';
+import 'package:xcagi_flutter_poc/src/features/discover/platform_panel.dart';
+import 'package:xcagi_flutter_poc/src/features/market/module_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/approval/native_approval_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/tasks/task_list_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/webview/desktop_tool_webview_screen.dart';
@@ -61,6 +65,199 @@ Future<void> _show(
 }
 
 void main() {
+  for (final kind in ['admin', 'admin_portal', 'enterprise', 'personal']) {
+    test('legacy nav with industry seeds is filtered for $kind', () async {
+      final api = _NavApi(kind);
+      final repo = MobileRepository(client: api);
+      addTearDown(repo.dispose);
+      addTearDown(api.dispose);
+      final result = await repo.loadWorkbench();
+      expect(result.items.map((m) => m.key), ['settings']);
+      expect(result.nativeModules!.map((m) => m['id']), kind == 'enterprise' ? ['signed'] : isEmpty);
+      expect(api.catalogCalls, kind == 'enterprise' ? 1 : 0);
+    });
+  }
+  test('verified empty list remains authoritative after uninstall', () async {
+    final api = _NavApi('enterprise', verified: true);
+    final repo = MobileRepository(client: api);
+    addTearDown(repo.dispose);
+    addTearDown(api.dispose);
+    expect((await repo.loadWorkbench()).nativeModules, isEmpty);
+    expect(api.catalogCalls, 0);
+  });
+
+  test('admin pages match the desktop navigation catalog in order', () {
+    final catalog = jsonDecode(File('../config/core_navigation.json').readAsStringSync());
+    expect([for (final p in platformPages) [p.key, p.title, p.group, p.path]],
+        [for (final p in catalog['admin_pages']) [p['key'], p['name'], p['mobile_group'], p['path']]]);
+  });
+
+  testWidgets('admin workbench and search never list business or industry apps', (tester) async {
+    final repo = _Repository()..kind = 'admin'
+      ..menu = [_nav('admin-entitlements','用户管理','business'), _nav('industry','行业工作区','business')]
+      ..modules = [const MarketCapability(id:'xcagi-qms',title:'质量管理',subtitle:'',payload:{'is_installed':true})];
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    expect(find.text('经营'), findsOneWidget);
+    expect(find.text('市场总览'), findsOneWidget);
+    for (final label in ['已安装模块','行业工作区','质量管理','我的电脑','业务应用']) {
+      expect(find.text(label), findsNothing);
+    }
+    await tester.tap(find.byTooltip('搜索工作台'));
+    await tester.pumpAndSettle();
+    for (final label in ['用户管理', 'AI 市场', '专属客服', '自治审批中心', '客户交付中心', '知识库', '服务器后台总览']) {
+      await tester.enterText(find.byType(TextField), label);
+      await tester.pumpAndSettle();
+      expect(find.text(label), findsNWidgets(2));
+    }
+    await tester.enterText(find.byType(TextField), '质量');
+    await tester.pumpAndSettle();
+    expect(find.text('质量管理'), findsNothing);
+  });
+
+  testWidgets('platform management opens native Flutter panels only', (tester) async {
+    final repo = _Repository(api: _NavApi('admin'))..kind = 'admin'
+      ..menu = [_nav('admin-entitlements', '用户管理', 'business')];
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    for (final page in platformPages.where((p) => platformReads.containsKey(p.key))) {
+      final entry = find.byKey(ValueKey('workbench-${page.key}'));
+      await tester.scrollUntilVisible(entry, 310, scrollable: find.byType(Scrollable).first);
+      await tester.ensureVisible(entry);
+      await tester.pumpAndSettle();
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(find.byType(DesktopToolWebViewScreen), findsNothing);
+      expect(tester.widget<PlatformPanel>(find.byType(PlatformPanel)).page, page.key);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('product review validates the note and confirms before a single write', (tester) async {
+    final api = _NavApi('admin');
+    final repo = _Repository(api: api)..kind = 'admin'
+      ..menu = [_nav('admin-entitlements','用户管理','business')];
+    await _show(tester,repo);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('市场总览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('商品甲'));
+    await tester.pumpAndSettle();
+    for (final note in ['', '测试下架原因']) {
+      await tester.tap(find.text('下架'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)), note);
+      await tester.tap(find.widgetWithText(FilledButton,'下架'));
+      await tester.pumpAndSettle();
+      if (note.isEmpty) expect(api.decisions,isEmpty);
+    }
+    expect(api.decisions, ['7:delist:测试下架原因']);
+    expect(productActions({'compliance_status':'under_review'}).keys, ['approve','delist']);
+    expect(productActions({'compliance_status':'delisted'}).keys, ['restore']);
+    expect(productActions({'compliance_status':'restricted','is_public':true})['approve'], '解除限制');
+  });
+
+  testWidgets('grant edits read the selected user back and support cancel', (tester) async {
+    final api = _NavApi('admin');
+    final repo = _Repository(api: api)..kind = 'admin'
+      ..menu = [_nav('admin-entitlements','用户管理','business')];
+    await _show(tester,repo);
+    await tester.pumpAndSettle();
+    final entry = find.byKey(const ValueKey('workbench-admin-entitlements'));
+    await tester.scrollUntilVisible(entry, 310, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测试用户'));
+    await tester.pumpAndSettle();
+    for (final confirm in ['取消','确认','确认']) {
+      await tester.tap(find.text('测试模块'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(confirm));
+      await tester.pumpAndSettle();
+      if (confirm == '取消') expect(api.decisions,isEmpty);
+    }
+    expect(api.decisions, ['9:mods:test-mod:true','9:mods:test-mod:false']);
+    expect(api.grantReads,3);
+    await tester.tap(find.text('平台管理员'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认'));
+    await tester.pumpAndSettle();
+    expect(api.decisions.last, '9:admin:null:true');
+  });
+
+  testWidgets('owner decisions require permission and explicit confirmation', (tester) async {
+    final api = _NavApi('admin');
+    final repo = _Repository(api: api)..kind = 'admin'
+      ..menu = [_nav('admin-entitlements', '用户管理', 'business')];
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    final entry = find.byKey(const ValueKey('workbench-approval-hub'));
+    await tester.ensureVisible(entry);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('WO-1'));
+    await tester.pumpAndSettle();
+    expect(find.text('通过'), findsNothing);
+    await tester.tap(find.text('WO-2'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('通过'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(api.decisions, isEmpty);
+    await tester.tap(find.text('通过'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '通过'));
+    await tester.pumpAndSettle();
+    expect(api.decisions, ['WO-2:approved']);
+  });
+
+  test('admin read fails closed on enterprise sessions and invalid payloads', () async {
+    final api = _NavApi('enterprise');
+    addTearDown(api.dispose);
+    await expectLater(api.adminWorkspaceRead('api/xcmax/ops/founder-autonomy',
+        expectedGeneration: api.authGeneration, expectedBase: await api.resolveSessionBaseUrl()),
+        throwsStateError);
+    expect(() => platformRows('market-overview', {'success': false, 'items': []}), throwsStateError);
+    expect(() => platformRows('market-overview', {'data': {}}), throwsStateError);
+    expect(platformRows('market-overview', {'data': {'items': [{'title': '测试'}]}}).single['title'], '测试');
+  });
+
+  test('business permissions restrict purchase selectors and BI drilldown', () {
+    for (final key in ['suppliers', 'warehouses']) {
+      expect(moduleTabVisible('xcagi-scm', key, {}), isFalse);
+      expect(moduleTabVisible('xcagi-scm', key, {'can_create': true}), isTrue);
+    }
+    expect(moduleTabVisible('xcagi-wms', 'warehouses', {}), isTrue);
+    expect(moduleTabVisible('xcagi-bi', 'orders', {'can_drilldown': false}), isFalse);
+  });
+  test('only expose registered read actions for the installed module', () {
+    expect(moduleQueries({'ai_tools': [
+      {'tool_id': 'mod__other', 'actions': [{'action': 'query_other', 'read_only': true}]},
+      {'tool_id': 'mod__fresh', 'actions': [
+        for (final name in ['query_orders', 'query_orders', 'query_../invalid', 'write'])
+          {'action': name, 'read_only': true},
+        {'action': 'query_wrong', 'read_only': false},
+      ]},
+    ]}, 'fresh'), ['orders']);
+  });
+
+  testWidgets('a new installation appears and disappears on refresh without a nav row', (tester) async {
+    final repo = _Repository();
+    await _show(tester, repo);
+    await tester.pumpAndSettle();
+    for (final installed in [true, false]) {
+      repo.modules = [MarketCapability(id: 'new-mod', title: '新装模块', subtitle: '',
+          payload: {'is_installed': installed})];
+      await tester.tap(find.byTooltip('刷新工作台'));
+      await tester.pumpAndSettle();
+      expect(find.text('新装模块'), installed ? findsOneWidget : findsNothing);
+    }
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets('workbench keeps distinct shortcuts and themed list icons in $brightness',
         (tester) async {
@@ -447,6 +644,10 @@ class _Repository extends MobileRepository {
       : super(
             client: api ??
                 MobileApiClient(sessionStore: MemoryMobileSessionStore()));
+  String kind = 'enterprise';
+  List<MarketCapability> modules = [];
+  @override
+  Future<List<MarketCapability>> loadMarketCapabilities({required bool employees}) async => modules;
   List<MobileNavMenuItem> menu = [];
   List<MobileDesktopDevice> devices = [];
   Completer<List<MobileNavMenuItem>>? pendingNav;
@@ -455,9 +656,12 @@ class _Repository extends MobileRepository {
   bool navError = false;
   int deviceCalls = 0;
   @override
-  Future<List<MobileNavMenuItem>> loadNavMenu() async {
+  Future<MobileNavMenuData> loadWorkbench() async {
     if (navError) throw StateError('offline');
-    return pendingNav == null ? menu : await pendingNav!.future;
+    return MobileNavMenuData(items: pendingNav == null ? menu : await pendingNav!.future,
+      accountKind: kind, nativeModules: [
+        for (final m in modules) if (m.payload['is_installed'] == true) {'id':m.id,'name':m.title}
+      ]);
   }
 
   @override
@@ -479,4 +683,68 @@ class _Repository extends MobileRepository {
   Future<List<AiEmployeeProfile>> loadAiEmployees() async => [];
   @override
   Future<List<AiCirclePost>> loadAiCirclePosts() async => [];
+}
+
+class _NavApi extends MobileApiClient {
+  _NavApi(this.kind, {this.verified = false}) : super(sessionStore: MemoryMobileSessionStore(
+      MobileSessionData.empty.copyWith(accountKind: kind, accessToken: 'test')));
+  @override
+  Future<Map<String, Object?>> adminWorkspaceRead(String path, {
+    required int expectedGeneration, required String expectedBase, Map<String, String> query = const {},
+  }) async {
+    if (kind != 'admin') { return super.adminWorkspaceRead(path,
+        expectedGeneration: expectedGeneration, expectedBase: expectedBase); }
+    if (path.endsWith('/market/users')) return {'users':[{'id':9,'username':'测试用户','is_admin':false}]};
+    if (path.endsWith('/users/9/mods')) {
+      grantReads++;
+      return {'mod_ids':[if (granted) 'test-mod'], 'user_id':9,'is_enterprise':true};
+    }
+    if (path.endsWith('/assignable-mods')) return {'mods':[{'id':'test-mod','name':'测试模块'}]};
+    if (path.endsWith('/admin/catalog')) return {'items':[{'id':7,'name':'商品甲','is_public':true}]};
+    if (path == 'api/ops/autonomy/work-orders') {
+      return {'items': [{'wo_id':'WO-1','can_decide':false}, {'wo_id':'WO-2','can_decide':true}]};
+    }
+    final spec = platformReads.values.firstWhere((spec) => 'api/${spec.$1}' == path);
+    return {spec.$2: []};
+  }
+  int grantReads = 0;
+  bool granted = false;
+  @override
+  Future<void> setPlatformPermission(int id,String field,bool enable,int generation,String base,{String? module}) async {
+    decisions.add('$id:$field:$module:$enable');
+    if (module != null) granted = enable;
+  }
+  @override
+  Future<void> reviewProduct(int id,String action,String note,int generation,String base) async {
+    decisions.add('$id:$action:$note');
+  }
+  final decisions = <String>[];
+  @override
+  Future<void> decidePlatformOrder(String id, String decision, String note, {
+    required int expectedGeneration, required String expectedBase,
+  }) async {
+    decisions.add('$id:$decision');
+  }
+
+  final String kind;
+  final bool verified;
+  int catalogCalls = 0;
+
+  @override
+  Future<Map<String, Object?>> getJson(String path, {Map<String,String> query = const {}}) async {
+    if (path == XcagiMobileEndpoints.navMenu) {
+      return {'success': true, 'data': {'account_kind': 'enterprise',
+        if (verified) 'native_modules': [],
+        'items': [
+          {'source': 'core', 'key': 'settings'},
+          if (!verified) for (var i=0;i<62;i++) {'source':'mod','key':'seed-$i','mod_id':'seed-$i'}
+        ]}};
+    }
+    expect(path, XcagiMobileEndpoints.marketCatalog);
+    catalogCalls++;
+    return {'success': true, 'data': {'items': [
+      {'id':'signed','is_installed':true},
+      {'id':'seed','is_installed':false}
+    ]}};
+  }
 }
