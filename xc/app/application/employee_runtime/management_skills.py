@@ -235,6 +235,16 @@ def management_dispatch_input(
             raise ValueError("管理岗位需要当前公司主机的平台管理员授权")
     if pack_entry:
         raise ValueError("管理端员工由小X选择合同执行入口")
+    # A top-level IM turn only reaches the read-only chat handler. Delegations,
+    # scripts and skill calls still require the original persisted work order.
+    if (
+        not payload and not context.get("run_id") and not context.get("parent_run_id")
+        and context.get("invoke_mode") == "interactive_chat"
+        and context.get("source") == context.get("client_surface") == "mobile_app"
+        and context.get("conversation_id") and context.get("turn_id")
+        and employee_admin(context, _bound_actor(context))
+    ):
+        return {}
     business_input = verify_management_call(employee_id, task, payload, context)
     business_input.pop("management_skill_id", None)
     return business_input
