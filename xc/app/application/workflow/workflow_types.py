@@ -7,8 +7,9 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal, cast
+
+from xcagi_core import plan_order
 
 from app.domain.task_lifecycle.tool_schema_values import type_matches
 
@@ -300,80 +301,25 @@ def database_restore_error(plan: PlanGraph) -> str | None:
     return None
 
 
-def validate_plan_graph(plan: PlanGraph) -> str | None:
+def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
     for field_name in ("plan_id", "intent", "nodes"):
         if not getattr(plan, field_name):
-            return f"{field_name} 不能为空"
-
+            return [], f"{field_name} 不能为空"
     if error := database_restore_error(plan):
-        return error
+        return [], error
+    return plan_order(plan.nodes)
 
-    node_ids = {node.node_id for node in plan.nodes}
-    if len(node_ids) != len(plan.nodes):
-        return "node_id 不能重复"
 
-    for node in plan.nodes:
-        if not node.node_id:
-            return "存在空 node_id"
-        if not node.tool_id:
-            return f"节点 {node.node_id} 缺少 tool_id"
-        if not node.action:
-            return f"节点 {node.node_id} 缺少 action"
-        for dep in node.depends_on:
-            if dep not in node_ids:
-                return f"节点 {node.node_id} 依赖不存在: {dep}"
-            if dep == node.node_id:
-                return f"节点 {node.node_id} 不能依赖自身"
-
-    # 条件边校验：next / branches[].target 必须存在、不能指向自身、不能成环。
-    for node in plan.nodes:
-        if node.next is not None:
-            if node.next not in node_ids:
-                return f"节点 {node.node_id} 的 next 目标不存在: {node.next}"
-            if node.next == node.node_id:
-                return f"节点 {node.node_id} 的 next 不能指向自身"
-        for branch in node.branches:
-            if not branch.target:
-                return f"节点 {node.node_id} 的 branch 缺少 target"
-            if branch.target not in node_ids:
-                return f"节点 {node.node_id} 的 branch 目标不存在: {branch.target}"
-            if branch.target == node.node_id:
-                return f"节点 {node.node_id} 的 branch 不能指向自身"
-
-    try:
-        _plan_sorter(plan.nodes).prepare()
-    except CycleError as exc:
-        return f"计划依赖或条件边形成环: {' -> '.join(exc.args[1])}"
-    return None
+def validate_plan_graph(plan: PlanGraph) -> str | None:
+    return _plan_order(plan)[1]
 
 
 def step_plan_nodes(plan: PlanGraph) -> tuple[list[WorkflowNode], str | None]:
-    """Validate and topologically order data dependencies and conditional routing."""
-    error = validate_plan_graph(plan) if plan.nodes else None
-    if error:
-        return [], error
-    sorter = _plan_sorter(plan.nodes)
-    sorter.prepare()
-    positions = {node.node_id: index for index, node in enumerate(plan.nodes)}
-    ordered: list[WorkflowNode] = []
-    while sorter.is_active():
-        ready = sorter.get_ready()
-        # Keep the existing per-layer declaration order for independent nodes.
-        ordered.extend(
-            plan.nodes[positions[node_id]] for node_id in sorted(ready, key=positions.__getitem__)
-        )
-        sorter.done(*ready)
-    return ordered, None
-
-
-def _plan_sorter(nodes: list[WorkflowNode]) -> TopologicalSorter[str]:
-    """Use the standard graph implementation for both data and control edges."""
-    predecessors = {node.node_id: set(node.depends_on) for node in nodes}
-    for node in nodes:
-        for target in [node.next, *(branch.target for branch in node.branches)]:
-            if target is not None:
-                predecessors[target].add(node.node_id)
-    return TopologicalSorter(predecessors)
+    """Validate once and return the original nodes in dependency-layer order."""
+    if not plan.nodes:
+        return [], None
+    order, error = _plan_order(plan)
+    return [plan.nodes[i] for i in order], error
 
 
 def plan_to_dict(plan: PlanGraph) -> dict[str, Any]:

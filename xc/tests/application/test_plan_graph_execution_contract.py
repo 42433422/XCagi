@@ -142,9 +142,21 @@ def test_deep_mixed_dependency_graph_is_checked_without_recursion(cycle):
         assert [item.node_id for item in ordered] == [item.node_id for item in nodes]
 
 
+def test_graph_reports_the_original_cycle_path_and_data_error_first():
+    # The first node introduces a before b, even though b is declared earlier.
+    leaf, b, a = node("leaf", ["a"]), node("b"), node("a")
+    a.next = "b"
+    b.branches = [Branch("a")]
+    plan = PlanGraph("cycle", "read", nodes=[leaf, b, a])
+    assert step_plan_nodes(plan) == ([], "计划依赖或条件边形成环: a -> b -> a")
+    leaf.next = "unknown"
+    a.depends_on = ["missing"]
+    assert validate_plan_graph(plan) == "节点 a 依赖不存在: missing"
+
+
 def test_topological_layers_keep_declared_order_and_all_prerequisites():
     first, second, child, final = [node(name) for name in ("first", "second", "child", "final")]
-    child.depends_on = ["first"]
+    child.depends_on = ["first", "first"]
     final.depends_on = ["child", "second"]
     first.next = "child"
     plan = PlanGraph(plan_id="layers", intent="read", nodes=[final, second, child, first])
