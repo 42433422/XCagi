@@ -202,6 +202,9 @@ def workflow_registry(
     tool_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Revalidate providers before narrowing the plan."""
+    from app.application.tools.mod_tool_registry import restore_session_tools
+
+    restore_session_tools(runtime_context)
     specs = build_tool_specs_v2()
     if tool_ids is not None:
         specs = {key: spec for key, spec in specs.items() if key[0] in tool_ids}
@@ -225,7 +228,11 @@ def authorized_tool_specs(
     """Project live actor restrictions into each digest and recheck on dispatch."""
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
-    specs = build_tool_specs_v2() if specs is None else specs
+    from app.application.tools.mod_tool_registry import restore_session_tools
+
+    if specs is None:
+        restore_session_tools(context)
+        specs = build_tool_specs_v2()
     try:
         registry, actor = _authorized_registry(
             _project_registry(include_aiopen=include_aiopen, specs=specs), context, specs=specs
