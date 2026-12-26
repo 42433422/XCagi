@@ -172,7 +172,16 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
         assert all(item["is_installed"] for item in market())
         assert set(ids) <= set(_installed_by_id())
         assert set(ids) <= set(installed_mod_ids())
-        specs = authorized_tool_specs(ctx)
+        from app.infrastructure.mods.management.http_routes import unload_mod_routes
+
+        unload_mod_routes(manager, "xcagi-qms")
+        assert not discover_mod_tool_declarations("xcagi-qms")
+        with monkeypatch.context() as cold:
+            cold.setattr("app.enterprise.mod_entitlements.enterprise_mod_filter_active", lambda: True)
+            assert not authorized_tool_specs(dict(ctx, _actor_authorization={}))
+            assert not discover_mod_tool_declarations("xcagi-qms")
+            specs = authorized_tool_specs(ctx)
+            assert ("mod__xcagi-qms", "query_inspections") in specs
         tools = discover_mod_tool_declarations()
         assert {tid[5:] for tid in tools} == set(ids)
         from app.application.tools.mod_tool_registry import _worker_app
