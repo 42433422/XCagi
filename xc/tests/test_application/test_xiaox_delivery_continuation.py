@@ -335,7 +335,7 @@ def test_same_text_repair_requires_current_complete_public_result(changed):
 
 
 @pytest.mark.parametrize("delivery_state", ["pending", "failed", "delivered"])
-def test_verified_child_receipt_continuation_repairs_original_turn(delivery_state):
+def test_verified_child_receipt_continuation_repairs_original_turn(delivery_state, monkeypatch):
     from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.ai_chat.queued_chat_delivery import (
         queued_delivery_result,
@@ -405,6 +405,23 @@ def test_verified_child_receipt_continuation_repairs_original_turn(delivery_stat
             },
         },
     )
+    from unittest.mock import Mock
+
+    from app.application.task_conversation_store import _refresh_queued_turn
+
+    pending = copy.deepcopy(run)
+    pending.metadata["_xiaox_queued_request"]["state"] = "queued"
+    pending.metadata["runtime_requests"][continuation_key] = {"source": "verified_child_receipts", "state": "queued"}
+    monkeypatch.setattr("app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+                        Mock(return_value=Mock(get=Mock(return_value=pending))))
+    context = {**scope, "_conversation_revision": 1, "local_user_id": run.user_id}
+    view = {"turn_id": "original", "run_id": run.run_id, "status": "waiting_approval"}
+    pending.status = {"pending": "queued", "failed": "running", "delivered": "completed"}[delivery_state]
+    progress = _refresh_queued_turn(context, view.copy(), {})
+    assert progress["status"] == ("queued" if pending.status == "queued" else "running")
+    pending.metadata["_xiaox_queued_request"]["task"] = "另一项任务"
+    assert _refresh_queued_turn(context, view.copy(), {}) == view
+
     before = copy.deepcopy(run.to_dict())
     for _ in range(2):
         assert queued_delivery_status(run) == delivery_state

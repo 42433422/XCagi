@@ -2,6 +2,7 @@
 # Regenerate: pip install -r requirements-server-api.txt && python3 scripts/dev/regenerate_requirements_lock.py
 langchain-core==1.5.3
 langchain==1.3.14
+markdown-it-py==4.2.0
 filelock==4.7.0
 fastapi==0.141.1
 uvicorn==0.52.4

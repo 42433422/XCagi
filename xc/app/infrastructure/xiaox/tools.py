@@ -1129,8 +1129,14 @@ class XiaoxToolBridge:
         params = coerce_schema_scalars(spec.input_schema, params)
         if (spec.tool_id, spec.action) == ("employee", "execute") and isinstance(params.get("employee_id"), str):
             from app.application.employee_runtime.loader import resolve_employee_identifier
+            from app.domain.task_lifecycle.runtime_receipts import employee_relay_request
 
-            params = {**params, "employee_id": resolve_employee_identifier(params["employee_id"])}
+            employee = resolve_employee_identifier(params["employee_id"])
+            params = {**params, "employee_id": employee}
+            if set(params) == {"employee_id", "task"} and isinstance(params["task"], str):
+                relay = employee_relay_request(binding.run)
+                if relay and employee and resolve_employee_identifier(relay[0]) == employee:
+                    params["task"] = relay[1]
         if (spec.tool_id, spec.action) == ("products", "create") and "unit_price" in params and "price" not in params:
             params = {**{key: value for key, value in params.items() if key != "unit_price"}, "price": params["unit_price"]}
         if (

@@ -98,6 +98,8 @@ def _bind_goal(run, *, kind="write", requirements=None):
     run.metadata["runtime_type"] = "xiaox"
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    if run.metadata.get("runtime_completion_basis") == "receipts":
+        return
     if requirements is None:
         requirements = official_inventory_requirements(run, kind=kind)
     freeze_inventory(run, requirements)
@@ -114,6 +116,7 @@ def _make_bridge(
     requirements=None,
     history=None,
     extra_permissions=(),
+    direct=False,
 ):
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
@@ -127,6 +130,8 @@ def _make_bridge(
     run.metadata["runtime_context"] = actor.context
     if history:
         run.metadata["_xiaox_history"] = history
+    if direct:
+        run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto")
     _bind_goal(run, kind=kind, requirements=requirements)
     repository.save(run)
     store = XiaoxBindingStore(repository)
@@ -297,16 +302,21 @@ def test_write_uses_original_approval_and_stable_task_for_repeated_model_calls(b
 
 
 @pytest.mark.parametrize("employee", ["XC智能会计", "xc-smart-accountant"])
-def test_employee_execute_describe_then_execute_dispatches_real_child(trusted_actor, monkeypatch, tmp_path, employee):
+@pytest.mark.parametrize("direct", [False, True])
+def test_employee_execute_describe_then_execute_dispatches_real_child(trusted_actor, monkeypatch, tmp_path, employee, direct):
     monkeypatch.setattr("app.application.employee_runtime.loader._iter_installed_manifests",
                         lambda: [("acct", "xc-smart-accountant", {"name": "XC智能会计"})])
+    body = "只用题中数据，不写账。还款记录：\n100 20\n50 30\n结果保留两位。"
+    request = "请实际调用XC智能会计本人一次完成长任务 R1，完整转交以下模拟核对，返回员工完整答案，不代答。"
     setup = _make_bridge(
         trusted_actor, monkeypatch, tmp_path, kind="write", customer_names=(), extra_permissions=("employee.execute",),
+        message=request + body if direct else "执行企业任务", direct=direct,
     )
     monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", Mock())
+    task = "1月 100 20，2月 50 30，结果保留两位小数。" if direct else "小规模纳税人增值税征收率一般是多少？"
     raw_args = _action_args(
         "employee", "execute",
-        {"employee_id": employee, "task": "小规模纳税人增值税征收率一般是多少？"},
+        {"employee_id": employee, "task": task},
         call_id="emp-call-1",
     )
     missing = setup.bridge.invoke(setup.grant.mcp_token, "execute_action", dict(raw_args))
@@ -325,7 +335,14 @@ def test_employee_execute_describe_then_execute_dispatches_real_child(trusted_ac
     assert calls, receipt
     call = next(iter(calls.values()))
     child = setup.store.repository.get(call["child_run_id"])
-    assert child.metadata["plan"]["nodes"][0]["params"]["employee_id"] == "xc-smart-accountant"
+    frozen = child.metadata["plan"]["nodes"][0]["params"]
+    expected = "一次完成长任务 R1。模拟核对。" + body if direct else task
+    assert frozen == call["params"] == {"employee_id": "xc-smart-accountant", "task": expected}
+    if not direct:
+        return
+    raw_args["params"]["task"] = "改写后的另一种转述"
+    repeated = setup.bridge.invoke(setup.grant.mcp_token, "execute_action", raw_args)
+    assert repeated["call_id"] == receipt["call_id"]
 
 
 def test_host_owned_generic_write_contract_preserves_approval_and_deduplication(bridge_setup):

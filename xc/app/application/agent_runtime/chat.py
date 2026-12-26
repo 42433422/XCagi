@@ -535,5 +535,5 @@ EMPLOYEE_DELEGATION_RULE = (
 
 def with_delegation_rule(text: str, surface: str) -> str:
     if surface == "employee":
-        return text + "\n\n你已是被调用的员工。调用你本人的要求已满足，直接处理业务问题，禁止再次委派给自己。严格遵循用户指定的计算口径，复核中间结果与总数。"
+        return text + "\n\n你已是被调用的员工。调用你本人的要求已满足，直接处理业务问题，禁止再次委派给自己。严格遵循用户指定的计算口径，复核中间结果与总数。汇总表的期末余额直接取对应期间最后一行的同口径余额，逐项核对。用未舍入数值验算，禁止用舍入后的百分比反推原值。"
     return text + "\n\n" + EMPLOYEE_DELEGATION_RULE

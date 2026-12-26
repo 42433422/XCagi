@@ -908,3 +908,40 @@ def test_verified_employee_relay_finishes_without_another_native_turn(setup_runt
     ))
     assert result["ok"] and result["output"] == answer["output"], result
     assert store.run.status == store.run.tool_calls[0].status == "completed"
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime, corrected):
+    from app.domain.task_lifecycle.runtime_receipts import employee_numeric_conflicts
+
+    _, config = setup_runtime
+    monthly = "|月份|应有期末|\n|---|---|\n" + "".join(f"|{n}月|{n * 100}|\n" for n in range(1, 13))
+    bad = monthly + "\n|季度|应有期末|\n|---|---|\n|一季度|300|\n|二季度（4–6月）|500|\n\n1,000.00 × 25% ≈ 251.00"
+    good = bad.replace("月）|500", "月）|600").replace("251.00", "250.00")
+    assert len(employee_numeric_conflicts(bad)) == 2
+    assert employee_numeric_conflicts(good) == []
+
+    class Answers(Transport):
+        async def stream_turn(self, text, **kwargs):
+            self.events = completed(good if corrected and self.inputs else bad)
+            async for part in super().stream_turn(text, **kwargs):
+                yield part
+
+    store = Store(goal_kind="reply")
+    run = store.run
+    run.metadata.update(runtime_context={"employee_id": "accountant"}, runtime_completion_basis="receipts",
+                        runtime_completion_mode="auto")
+    goal = build_goal_contract(run)
+    run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
+    transport = Answers(store)
+    result = asyncio.run(runtime.run_xiaox_agent(
+        run_id=run.run_id, task=run.message, system_prompt="复核报表", config=config,
+        binding_store=store, transport_factory=transport.factory, completion_mode="auto",
+        runtime_config={"provider_id": "qualified-provider", "route_identity": "route-v1", "completion_basis": "receipts"},
+    ))
+    assert len(transport.inputs) == 2 and "numeric_conflict" in transport.inputs[1]
+    assert result["ok"] is corrected and bad not in result["output"]
+    if corrected:
+        assert result["output"] == good
+    else:
+        assert result["error_code"] == "numeric_conflict"

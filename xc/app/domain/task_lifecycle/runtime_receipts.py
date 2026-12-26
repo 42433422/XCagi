@@ -288,29 +288,97 @@ def bind_office_links(output, files):
     return re.sub(r"(?<=\])\(sandbox:/mnt/data/([^/()\r\n]+)\)", target, output)
 
 
+def employee_numeric_conflicts(output: str) -> list[str]:
+    """Check explicit cent precision products and like-for-like closing balances."""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    issues = []
+    number = r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,4})?"
+    product = rf"(?<![\d.,+−×÷*/-])({number})\s*×\s*({number})[%％]\s*[≈=＝]\s*([0-9,]{{1,16}}\.[0-9]{{2}})(?![\d.%％])"
+    for amount, rate, claimed in re.findall(product, output):
+        if not re.fullmatch(number, claimed):
+            continue
+        x, y, z = (Decimal(v.replace(",", "")) for v in (amount, rate, claimed))
+        if (x * y / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) != z:
+            issues.append(f"请复核 {amount} × {rate}% 的乘积，不用舍入后的比率反推原值。")
+            break
+    if "季度" not in output or "月" not in output or "|" not in output:
+        return issues
+    from markdown_it import MarkdownIt
+
+    months, quarters, table = [], [], None
+    for token in MarkdownIt("commonmark").enable("table").parse(output):
+        if token.type == "table_open" and token.level == 0:
+            table = []
+        elif table is None:
+            continue
+        elif token.type == "tr_open":
+            table.append([])
+        elif token.type == "inline" and table:
+            table[-1].append(token.content.strip("* "))
+        elif token.type == "table_close" and table and table[0]:
+            if table[0][0] in {"月", "月份"}:
+                months.append(table)
+            elif table[0][0] == "季度":
+                quarters.append(table)
+            table = None
+    if len(months) != 1 or len(quarters) != 1:
+        return issues
+    monthly, quarterly = months[0], quarters[0]
+    if [r[0] for r in monthly[1:13]] != [f"{i}月" for i in range(1, 13)]:
+        return issues
+    for index, quarter in enumerate(quarterly[1:5], 1):
+        if not re.match(rf"(?:{index}|{'一二三四'[index-1]})季度(?:[（(]|$)", quarter[0]):
+            continue
+        for label in ("应有期末", "期末余额", "应有期末余额"):
+            if monthly[0].count(label) != 1 or quarterly[0].count(label) != 1:
+                continue
+            end = monthly[index * 3][monthly[0].index(label)]
+            total = quarter[quarterly[0].index(label)]
+            if not all(re.fullmatch(number, v) for v in (end, total)):
+                continue
+            if Decimal(end.replace(",", "")) != Decimal(total.replace(",", "")):
+                issues.append(f"第{index}季度{label} {total} 与 {index * 3} 月{label} {end} 不一致，请按原数据复算。")
+    return issues
+
+
+def employee_relay_request(run) -> tuple[str, str] | None:
+    """Use the frozen user brief, never a model paraphrase, for explicit delegation."""
+    meta = run.metadata
+    goal = meta.get("runtime_goal_contract") or {}
+    original = goal.get("request") or {}
+    scope = goal.get("scope") or {}
+    if (
+        scope.get("completion_basis") != "receipts" or scope.get("completion_mode") != "auto"
+        or original.get("text") != run.message or goal_answers(run)
+        or any(original.get(k) for k in ("attachments", "history", "context_evidence", "input_data"))
+        or "runtime_hierarchy" in meta or goal.get("obligations")
+        or scope.get("plan_delivery_version") or meta.get("subtask_contract")
+    ):
+        return None
+    instruction, _, body = run.message.partition("。")
+    match = re.fullmatch(
+        r"(?:请)?(?:实际)?(?:调用|委派|让)\s*([^，,。！？\n]{1,100}?)(?:本人)?"
+        r"((?:一次)?完成[^，,。！？\n]+)?(?:[，,]完整转交以下([^，,。！？\n]+))?"
+        r"[，,](?:返回员工完整答案[，,]不代答|原样转交员工(?:答复|回复|答案))",
+        instruction,
+    )
+    if not match or not body.strip():
+        return None
+    brief = "。".join(part.strip() for part in (*match.groups()[1:], body) if part)
+    return match[1].strip(), brief
+
+
 def verified_employee_reply(run, rows) -> str:
     """Relay a single verified text answer only on its exact host continuation."""
     meta = run.metadata
     key = meta.get("runtime_current_request_key")
     request = (meta.get("runtime_requests") or {}).get(key) or {}
-    goal = meta.get("runtime_goal_contract") or {}
-    original = goal.get("request") or {}
-    scope = goal.get("scope") or {}
     if (
         request.get("source") != "verified_child_receipts" or len(rows) != 1
-        or scope.get("completion_basis") != "receipts" or scope.get("completion_mode") != "auto"
-        or original.get("text") != run.message or goal_answers(run)
-        or any(original.get(k) for k in ("attachments", "history", "context_evidence", "input_data"))
         or request.get("digest") != canonical_digest(rows)
         or key != "receipt_" + canonical_digest({"goal": meta.get("runtime_goal_digest"), "receipts": rows})
-        or not receipt_verified(rows[0]) or "runtime_hierarchy" in meta or goal.get("obligations")
-        or scope.get("plan_delivery_version") or meta.get("subtask_contract")
-    ):
-        return ""
-    instruction, _, body = run.message.partition("。")
-    if not re.fullmatch(
-        r"(?:请)?(?:实际)?(?:调用|委派|让)[^。！？\n]{1,100}[，,](?:返回员工完整答案[，,]不代答|原样转交员工(?:答复|回复|答案))",
-        instruction,
+        or not receipt_verified(rows[0]) or not (relay := employee_relay_request(run))
     ):
         return ""
     row = rows[0]
@@ -327,7 +395,7 @@ def verified_employee_reply(run, rows) -> str:
         case {"success": True, "employee_id": str(employee),
               "result": {"task": str(task), "outputs": [answer]}} if (
             employee and params == {"employee_id": employee, "task": task}
-            and body.strip() and body.strip() in task
+            and task == relay[1]
         ):
             pass
         case _:

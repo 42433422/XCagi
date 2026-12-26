@@ -377,6 +377,23 @@ def _current_delivery_request_key(run: AgentRun) -> str:
     return key if _delivery_outcome_matches(run, result) else ""
 
 
+def child_continuation(run: AgentRun) -> bool:
+    """A receipt worker continues the original chat turn without a new user message."""
+    meta = run.metadata
+    pending = _mapping(meta.get("_xiaox_queued_request"))
+    key = pending.get("request_key")
+    if not isinstance(key, str) or not key.startswith("receipt_") or meta.get("runtime_current_request_key", key) != key:
+        return False
+    latest = _mapping(_mapping(meta.get("runtime_requests")).get(key))
+    task = pending.get("task")
+    return (
+        latest.get("source") == "verified_child_receipts" and not latest.get("turn_id")
+        and isinstance(task, str) and (task == run.message or task.startswith(run.message + "\n\n【子任务最新回执】\n"))
+        and pending.get("input_data") == meta.get("_xiaox_input_data")
+        and pending.get("answer_to_waiting_input") is False
+    )
+
+
 def queued_delivery_result(run: AgentRun, turn_id: str) -> tuple[dict[str, Any] | None, bool]:
     """Read the original returned result or its proven same-input repair."""
 
@@ -399,12 +416,7 @@ def queued_delivery_result(run: AgentRun, turn_id: str) -> tuple[dict[str, Any] 
     latest = _mapping(requests.get(str(pending.get("request_key") or "")))
     latest_result = _mapping(latest.get("result"))
     pending_task = pending.get("task")
-    continuation = latest.get("source") == "verified_child_receipts" and isinstance(
-        pending_task, str
-    ) and (
-        pending_task == run.message
-        or pending_task.startswith(run.message + "\n\n【子任务最新回执】\n")
-    )
+    continuation = child_continuation(run)
     same_turn = (
         isinstance(latest.get("turn_id"), str)
         and pending.get("request_key")
