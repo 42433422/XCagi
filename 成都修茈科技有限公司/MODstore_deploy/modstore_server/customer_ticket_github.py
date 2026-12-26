@@ -62,11 +62,12 @@ def github(method, path, body=None):
     token = os.environ.get("MODSTORE_GITHUB_TOKEN", "").strip()
     if not token:
         raise HTTPException(503, "尚未配置服务端 GitHub 连接")
-    try:
-        response = httpx.request(
-            method,
-            "https://api.github.com" + path,
-            json=body,
+
+    def request(verb, endpoint, payload=None):
+        return httpx.request(
+            verb,
+            "https://api.github.com" + endpoint,
+            json=payload,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
@@ -75,6 +76,40 @@ def github(method, path, body=None):
             timeout=25,
             follow_redirects=False,
         )
+
+    try:
+        # Resolve transferred repositories on a read. Never replay an Issue POST.
+        issues = re.fullmatch(
+            r"(/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(/issues(?:/.*|[?].*)?)", path
+        )
+        if issues and method in ("GET", "POST"):
+            base, suffix = issues.groups()
+            response = request("GET", base if method == "POST" else path)
+            if response.status_code == 301:
+                expected = "" if method == "POST" else suffix.split("?", 1)[0]
+                moved = re.fullmatch(
+                    r"https://api[.]github[.]com/repositories/([1-9][0-9]*)" + re.escape(expected),
+                    response.headers.get("location", "").split("?", 1)[0],
+                )
+                if not moved:
+                    raise HTTPException(502, "GitHub 仓库迁移地址无法核实")
+                metadata = request("GET", "/repositories/" + moved.group(1))
+                metadata.raise_for_status()
+                repo = metadata.json()
+                name = repo.get("full_name", "") if isinstance(repo, dict) else ""
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) or str(
+                    repo.get("id")
+                ) != moved.group(1):
+                    raise HTTPException(502, "GitHub 仓库迁移身份不一致")
+                path = "/repos/" + name + suffix
+                if method == "GET":
+                    response = request("GET", path)
+            else:
+                response.raise_for_status()
+            if method == "POST":
+                response = request(method, path, body)
+        else:
+            response = request(method, path, body)
         response.raise_for_status()
         return response.json() if response.content else {}
     except (httpx.HTTPError, ValueError) as exc:
@@ -143,8 +178,7 @@ def _claim(db, ticket, kind, target, request, owner_row=None):
             target_id=target,
             request=request,
         )
-        if owner_row is None:
-            db.commit()
+        # Flush and claim in one transaction. Never strand a pending POST on restart.
     except IntegrityError:
         db.rollback()
         row = _actions(db, ticket.id, kind).filter_by(target_id=target).one()
@@ -168,7 +202,7 @@ def _record(db, row, user, result, status="completed", error=""):
         event_type=row.action_type,
         detail={"status": status, **result},
         actor=user,
-        actor_type="admin",
+        actor_type="xiaox" if user is None else "admin",
         ticket_id=row.ticket_id,
     )
     db.commit()
@@ -201,6 +235,10 @@ def _link(db, ticket, row, user, issue):
                 ref=json_dumps({"issue_number": number, "issue_url": result["url"]}),
             )
         )
+    if json_loads(row.request_json, {}).get("operator") == "xiaox":
+        from modstore_server.customer_ticket_xiaox import notify
+
+        notify(db, ticket, number, "open")
     return _record(db, row, user, result)
 
 
@@ -248,6 +286,7 @@ def workspace(db: Session = Depends(get_db), user: User = Depends(require_admin)
     return {
         **config,
         "publisher_capability": publisher_capability(),
+        "xiaox_auto_issue_enabled": os.getenv("MODSTORE_XIAOX_AUTO_ISSUE") == "1",
         "items": [
             {
                 "ticket_id": t.id,
@@ -268,6 +307,10 @@ def publish(
     user: User = Depends(require_admin),
 ):
     ticket = _ticket(db, ticket_id, mutable=True)
+    from modstore_server.customer_ticket_xiaox import _CONTACT
+
+    if _CONTACT.search(body.title + "\n" + body.body):
+        raise HTTPException(422, "请先移除联系方式、凭据、链接和本地路径")
     if not body.confirm_public:
         raise HTTPException(422, "请确认公开技术摘要，不包含客户身份、凭据或附件")
     config = configuration()
@@ -285,12 +328,22 @@ def publish(
     row, claimed = _claim(db, ticket, ISSUE_ACTION, "issue", request)
     if not claimed:
         return _receipt(row)
+    return _send_issue(db, ticket, row, user, request)
+
+
+def _send_issue(db, ticket, row, user, request):
     try:
         issue = github(
             "POST",
-            f"/repos/{config['repository']}/issues",
+            f"/repos/{request['repository']}/issues",
             {"title": request["title"], "body": request["body"]},
         )
+        if (
+            not isinstance(issue, dict)
+            or type(issue.get("number")) is not int
+            or issue["number"] <= 0
+        ):
+            raise HTTPException(502, "GitHub 未返回有效编号")
         return _link(db, ticket, row, user, issue)
     except HTTPException:
         _record(db, row, user, {}, "unknown", "提交结果未确认，请查询回执；不会自动重复创建")
@@ -303,6 +356,11 @@ def reconcile(ticket_id: int, db: Session = Depends(get_db), user: User = Depend
     row = _actions(db, ticket.id).first()
     if not row:
         raise HTTPException(409, "尚无提交回执")
+    _recover_issue(db, ticket, row, user)
+    return detail(ticket_id, db, user)
+
+
+def _recover_issue(db, ticket, row, user):
     request = json_loads(row.request_json, {})
     repo = request["repository"]
     if row.status != "completed":
@@ -321,7 +379,6 @@ def reconcile(ticket_id: int, db: Session = Depends(get_db), user: User = Depend
         if len(found) != 1:
             raise HTTPException(409, "未找到唯一 Issue 回执，保留原记录等待核对")
         _link(db, ticket, row, user, found[0])
-    return detail(ticket_id, db, user)
 
 
 def _inbox(db, run):
@@ -462,6 +519,8 @@ def start(
     issue = _actions(db, ticket.id).first()
     if not issue or issue.status != "completed":
         raise HTTPException(409, "请先确认 Issue 已创建")
+    if json_loads(issue.request_json, {}).get("reuse_number"):
+        raise HTTPException(409, "已关联相同问题，请在原任务跟进修复")
     previous = _actions(db, ticket.id, RUN_ACTION).first()
     if previous:
         return _receipt(previous)

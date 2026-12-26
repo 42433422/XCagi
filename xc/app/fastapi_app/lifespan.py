@@ -32,7 +32,7 @@ from app.fastapi_app.asset_install_lifecycle import (
     stop_paid_asset_installs,
 )
 from app.fastapi_app.event_loop_noise import install_proactor_reset_filter
-from app.node_role import passive_node_enabled
+from app.node_role import company_platform_host, passive_node_enabled
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 from .sqlite_paths import is_sqlite_url, resolve_effective_database_url, sqlite_db_file_from_url
@@ -260,7 +260,9 @@ async def _application_lifespan(app: FastAPI):
     from app.mod_sdk.product_plane import is_enterprise_client_plane
 
     cs_scheduler = None
-    if not passive_node_enabled() and not is_enterprise_client_plane():
+    # The company API also serves the enterprise SKU. Only its active node
+    # may resume support turns. Private enterprise installations stay excluded.
+    if not passive_node_enabled() and (not is_enterprise_client_plane() or company_platform_host()):
         from app.fastapi_app.enterprise_cs_scheduler import start_enterprise_cs_scheduler
 
         cs_scheduler = start_enterprise_cs_scheduler()

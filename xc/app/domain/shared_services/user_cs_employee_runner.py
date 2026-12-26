@@ -6,13 +6,22 @@ import asyncio
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
+if TYPE_CHECKING:
+    from app.mod_sdk.employee_tools.customer_service import SupportTurn
+
 logger = logging.getLogger(__name__)
 
-EMPLOYEE_MOD_ID = "user-customer-service-officer"
+try:
+    from xcagi_common import customer_service as support_policy
+except ImportError:
+    # Source checkouts can run without installing the local shared wheel.
+    from packages.xcagi_common.xcagi_common import customer_service as support_policy
+
+EMPLOYEE_MOD_ID = support_policy.EMPLOYEE_ID
 EMPLOYEE_STEM = "user_customer_service_officer"
 
 
@@ -39,29 +48,45 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+def _load_employee():
+    from app.mod_sdk.mods_bus import import_mod_backend_py
+
+    mod_path = _resolve_employee_mod_path()
+    if not mod_path:
+        return None
+    return import_mod_backend_py(mod_path, EMPLOYEE_MOD_ID, f"employees/{EMPLOYEE_STEM}")
+
+
+async def serve_customer_turn(turn: SupportTurn) -> dict[str, Any]:
+    """Expose only current-message operations to the dedicated employee."""
+    from app.mod_sdk.employee_specialized_tools import handle_specialized
+    from app.mod_sdk.employee_tools.customer_service import SUPPORT_TOOLS
+
+    async def invoke(tool: str) -> bool:
+        if tool not in SUPPORT_TOOLS:
+            raise ValueError("非客服工具")
+        receipt = await handle_specialized(
+            EMPLOYEE_MOD_ID, {"tool": tool}, {"_support_turn": turn}
+        )
+        if receipt.get("ok") is not True:
+            raise ValueError("客服工具执行失败")
+        return receipt["terminal"]
+
+    employee = _load_employee()
+    serve = getattr(employee, "serve_turn", None)
+    if not callable(serve):
+        raise ValueError("用户客服员工未安装或版本不支持实时接待")
+    await serve(invoke)
+    if turn.result is None:
+        raise ValueError("用户客服员工没有返回处理结果")
+    return turn.result
+
+
 async def run_user_cs_employee(payload: dict[str, Any]) -> dict[str, Any]:
     """Run the same employee pack used by the enterprise customer-service bridge."""
 
     try:
-        from app.mod_sdk.mods_bus import import_mod_backend_py
-
-        mod_path = _resolve_employee_mod_path()
-        if not mod_path:
-            return {
-                "success": False,
-                "error": "user-customer-service-officer 未安装",
-                "data": {
-                    "ok": False,
-                    "error": "请确认 mods/_employees/user-customer-service-officer 已安装并在岗",
-                },
-            }
-
-        # The bridge consumes the pack's deterministic read-only ticket classification.
-        employee = import_mod_backend_py(
-            mod_path,
-            EMPLOYEE_MOD_ID,
-            f"employees/{EMPLOYEE_STEM}",
-        )
+        employee = _load_employee()
         run = getattr(employee, "run", None) if employee else None
         if callable(run):
             out = await _maybe_await(run(payload or {}, {}))

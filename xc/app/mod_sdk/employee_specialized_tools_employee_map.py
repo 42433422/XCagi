@@ -10,6 +10,9 @@ EMPLOYEE_TOOLS: dict[str, list[str]] = {
     "market-frontend-dev": ["frontend_lint", "frontend_typecheck", "frontend_test", "git_diff"],
     "workbench-ux-stylist": ["frontend_lint", "frontend_test", "read_file", "list_docs"],
     "user-customer-service-officer": [
+        "cs_intake",
+        "cs_status",
+        "cs_answer",
         "list_employees",
         "employee_status",
         "list_action_items",

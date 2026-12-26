@@ -1020,3 +1020,242 @@ async def test_company_reply_and_receipt_followup(cs_db, monkeypatch):
     assert "完整工单编号" in await ask("我的工单处理得怎么样了？")
     assert lookup.await_count == 2
     ai.assert_awaited_once()
+
+
+@pytest.fixture()
+def company_cs(monkeypatch):
+    from app.application import customer_service_agent, enterprise_cs_automation
+
+    records = []
+    monkeypatch.setattr(enterprise_cs_automation, "company_platform_host", lambda: True)
+    monkeypatch.setattr(customer_service_agent, "company_platform_host", lambda: True)
+    monkeypatch.setattr(enterprise_cs_automation, "_audit", lambda **entry: records.append(entry))
+    return records
+
+
+async def test_live_employee_routes_turns_and_keeps_customer_scope(cs_db, monkeypatch, company_cs):
+    from unittest.mock import AsyncMock
+
+    from app.application import client_product_issue_intake as intake
+    from app.application import market_account
+
+    svc, cs_id, cid = _conversation(cs_db)
+    monkeypatch.setenv("XCAGI_MARKET_INTERNAL_API_KEY", "test-bridge")
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    provider = AsyncMock(
+        return_value={
+            "content": json.dumps(
+                {
+                    "action": "reply",
+                    "risk_level": "low",
+                    "confidence": 0.96,
+                    "reply": "请在官方下载页选择安装包。[1]",
+                }
+            )
+        }
+    )
+    monkeypatch.setattr(market_account, "_proxy_json", provider)
+    num = "CI" + "ac" * 24
+    post = AsyncMock(return_value={"state": "RECEIVED", "owner_ticket_no": num})
+    monkeypatch.setattr(intake, "receive_pending_report", post)
+    lookup = AsyncMock(
+        return_value={"items": [{"ticket_no": num, "user_id": 501, "lifecycle_label": "处理中"}]}
+    )
+    monkeypatch.setattr(intake, "custom_delivery_remote_json", lookup)
+
+    def send(text):
+        return svc.send_message(cid, 7, text, origin="customer")["message"]
+
+    async def ask(msg):
+        return await _handle_customer_turn(cs_db, cid, msg, market_token="fixture-owner-7")
+
+    first = send("如何下载安装 XCAGI？")
+    later = send("请提交故障工单：Windows500卡死")
+    answer = await ask(first)
+    assert (
+        answer["action"] == "reply" and "https://xiu-ci.com/download" in answer["message"]["body"]
+    )
+    assert "Windows500" not in str(provider.await_args)
+    assert "fixture-owner-7" not in str(provider.await_args)
+    assert (await ask(first))["reason"] == "duplicate"
+    assert (await ask(later))["action"] == "issue_intake"
+    assert "处理中" in (await ask(send("我的工单处理得怎么样了？")))["message"]["body"]
+    assert post.await_count == lookup.await_count == provider.await_count == 1
+    assert post.await_args.args[0] == "fixture-owner-7"
+    assert [
+        e["payload"]["tool"] for e in company_cs if e["action"] == "enterprise_cs.employee_turn"
+    ] == ["cs_answer", "cs_intake", "cs_status"]
+    assert any(e["payload"].get("reviewed_sources") == 1 for e in company_cs)
+    assert "fixture-owner-7" not in str(company_cs)
+    assert len(svc.list_messages(cid, cs_id)) == 6
+
+
+async def test_support_tools_require_bound_message(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.mod_sdk.employee_specialized_tools import handle_specialized
+    from app.mod_sdk.employee_tools.customer_service import SUPPORT_TOOLS, SupportTurn
+
+    op = AsyncMock(return_value={"handled": True})
+    turn = SupportTurn(op, op, op)
+    for name in SUPPORT_TOOLS:
+        for actor, params, ctx in [
+            ("intake-dispatcher", {}, {"_support_turn": turn}),
+            ("user-customer-service-officer", {}, {"_support_turn": {"customer_id": 1}}),
+            ("user-customer-service-officer", {"market_user_id": 9}, {"_support_turn": turn}),
+        ]:
+            assert not (await handle_specialized(actor, {"tool": name, "params": params}, ctx))[
+                "ok"
+            ]
+    op.assert_not_awaited()
+    for name in ("cs_answer", "cs_intake"):
+        result = await handle_specialized(
+            "user-customer-service-officer", {"tool": name}, {"_support_turn": turn}
+        )
+        assert result["ok"] == (name == "cs_answer")
+    op.assert_awaited_once()
+
+
+async def test_company_employee_does_not_override_human(cs_db, monkeypatch, company_cs):
+    from unittest.mock import AsyncMock
+
+    provider = AsyncMock()
+    monkeypatch.setattr("app.infrastructure.llm.invoke.chat_completion_openai_format", provider)
+    svc, cs_id, cid = _conversation(cs_db)
+    EnterpriseCsAutomationService(cs_db).set_mode(cid, "human", operator_user_id=99)
+    msg = svc.send_message(cid, 7, "怎么下载？", origin="customer")["message"]
+    assert (await _handle_customer_turn(cs_db, cid, msg))["reason"] == "human_mode"
+    provider.assert_not_awaited()
+    assert len(svc.list_messages(cid, cs_id)) == 1
+
+
+async def test_employee_does_not_resubmit_interrupted_intake(cs_db, monkeypatch, company_cs):
+    from app.application import client_product_issue_intake as intake
+
+    svc, cs_id, cid = _conversation(cs_db)
+    msg = svc.send_message(cid, 7, "请提交故障工单：Windows500卡死", origin="customer")["message"]
+    calls = []
+
+    async def receive(*args, **kwargs):
+        calls.append(kwargs["readback_only"])
+        if len(calls) == 1:
+            raise ConnectionError("lost response")
+        return {"state": "RECEIVED", "owner_ticket_no": "010087"}
+
+    monkeypatch.setattr(intake, "receive_pending_report", receive)
+    first = await _handle_customer_turn(cs_db, cid, msg, market_token="fixture")
+    assert first["reason"] == "intake_readback_pending"
+    assert cs_db.get(ImCustomerServiceAutomationState, cid).status == "ai_intake_pending"
+    recovered = await _handle_customer_turn(cs_db, cid, msg, market_token="fixture")
+    assert calls == [False, True]
+    assert "010087" in recovered["message"]["body"]
+    assert len(svc.list_messages(cid, cs_id)) == 2
+
+
+async def test_employee_rejects_unrelated_grounding_receipt(cs_db, monkeypatch, company_cs):
+    from unittest.mock import AsyncMock
+
+    from app.application import customer_service_agent, market_account
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setenv("XCAGI_MARKET_INTERNAL_API_KEY", "test-bridge")
+    monkeypatch.setattr(
+        market_account,
+        "_proxy_json",
+        AsyncMock(
+            return_value={
+                "content": json.dumps(
+                    {
+                        "action": "reply",
+                        "risk_level": "low",
+                        "confidence": 0.96,
+                        "reply": "下载产品 [1]",
+                    }
+                )
+            }
+        ),
+    )
+    review = AsyncMock(
+        return_value={
+            "success": True,
+            "data": {
+                "ok": True,
+                "ticket_id": "im:other:1",
+                "read_only": True,
+                "side_effects": [],
+                "grounded_source_count": 1,
+                "ready_for_response_draft": True,
+                "status": "approved",
+            },
+        }
+    )
+    monkeypatch.setattr(customer_service_agent, "run_user_cs_employee", review)
+    svc, cs_id, cid = _conversation(cs_db)
+    msg = svc.send_message(cid, 7, "如何下载安装 XCAGI？", origin="customer")["message"]
+    assert (await _handle_customer_turn(cs_db, cid, msg))["action"] == "retry"
+    review.assert_awaited_once()
+    assert len(svc.list_messages(cid, cs_id)) == 1
+    assert any(e["payload"].get("reason") == "employee_review_failed" for e in company_cs)
+
+
+async def test_company_scheduler_recovers_once_before_live_callback(cs_db, monkeypatch, company_cs):
+    import asyncio
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED
+
+    from app.application import enterprise_cs_automation as automation
+    from app.application import market_account
+    from app.fastapi_app import enterprise_cs_scheduler as recovery
+    from app.utils.time import utc_now_naive
+
+    svc, cs_id, cid = _conversation(cs_db)
+    first = svc.send_message(cid, 7, "怎么安装？", origin="customer")["message"]
+    mid = first["id"]
+    cs_db.get(ImMessage, mid).created_at = utc_now_naive() - timedelta(minutes=1)
+    cs_db.commit()
+    engine = cs_db.get_bind()
+    monkeypatch.setattr(automation, "get_host_engine", lambda: engine)
+    for module in (automation, recovery):
+        monkeypatch.setattr(module, "HostSessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setenv("XCAGI_MARKET_INTERNAL_API_KEY", "test-bridge")
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    provider = AsyncMock(
+        return_value={
+            "content": json.dumps(
+                {
+                    "action": "clarify",
+                    "risk_level": "low",
+                    "confidence": 0.95,
+                    "reply": "您使用的是哪个操作系统？",
+                }
+            )
+        }
+    )
+    monkeypatch.setattr(market_account, "_proxy_json", provider)
+    completed = asyncio.get_running_loop().create_future()
+    scheduler = recovery.start_enterprise_cs_scheduler()
+    try:
+        scheduler.add_listener(completed.set_result, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
+        event = await asyncio.wait_for(completed, 5)
+        assert event.exception is None
+    finally:
+        scheduler.shutdown(wait=False)
+        await asyncio.sleep(0)
+    await recovery.recover_enterprise_cs_messages()
+    late = await automation.process_enterprise_cs_customer_message(cid, 7, mid, "")
+    assert late["reason"] == "duplicate"
+    provider.assert_awaited_once()
+    assert len(svc.list_messages(cid, cs_id)) == 2
+    assert [
+        e["payload"]["tool"] for e in company_cs if e["action"] == "enterprise_cs.employee_turn"
+    ] == ["cs_answer"]
+
+
+async def test_company_employee_ignores_non_customer_origin(cs_db, company_cs):
+    svc, _, cid = _conversation(cs_db)
+    msg = svc.send_message(cid, 7, "请提交工单：页面空白", origin="user")["message"]
+    result = await _handle_customer_turn(cs_db, cid, msg)
+    assert result == {"handled": False, "reason": "invalid_customer_message"}
+    assert not company_cs
