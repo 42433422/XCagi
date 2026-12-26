@@ -1,5 +1,5 @@
 {
-  "lines": 3117209,
+  "lines": 3117250,
   "updated": "2026-12-27",
-  "note": "Separate module selection prompt and query answer persistence after mobile readback regression"
+  "note": "Validate registered module choice and reject ungrounded read replies after WMS mobile regression"
 }
