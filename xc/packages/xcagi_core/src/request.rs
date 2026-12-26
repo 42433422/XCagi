@@ -1,0 +1,238 @@
+//! Codex protocol/src/models.rs ResponseItem and ContentItem boundaries.
+//! Portability inspects the original history. A text budget uses a separate view.
+use pyo3::{
+    intern,
+    prelude::*,
+    types::{PyDict, PyFloat, PyInt, PyList, PySet, PyString},
+};
+
+fn tag(item: &Bound<'_, PyDict>, strict: bool) -> PyResult<Option<String>> {
+    let Some(value) = item.get_item(intern!(item.py(), "type"))? else {
+        return Ok(None);
+    };
+    if strict && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyDict>()) {
+        value.hash()?; // Match the original rejection of unhashable discriminators.
+    }
+    Ok((!value.is_none()).then(|| value.extract().unwrap_or_default()))
+}
+
+/// Only original, self-contained tool exchanges can move to another route.
+/// Arguments and output strings are business data, never parsed as provider IDs.
+#[pyfunction]
+fn portable_fallback_body(body: &Bound<'_, PyDict>) -> PyResult<bool> {
+    let py = body.py();
+    for key in ["prompt", "conversation", "previous_response_id"] {
+        if let Some(value) = body.get_item(key)? {
+            if value.is_truthy()? {
+                return Ok(false);
+            }
+        }
+    }
+    let Some(history) = body.get_item(intern!(py, "input"))? else {
+        return Ok(true);
+    };
+    // Pair top-level outputs before checking the nested wire shape. Function
+    // declarations may arrive in any order. Never reinterpret JSON strings.
+    if let Ok(items) = history.cast::<PyList>() {
+        let calls = PySet::empty(py)?;
+        let mut outputs = Vec::new();
+        for item in items.iter() {
+            let Ok(item) = item.cast::<PyDict>() else {
+                continue;
+            };
+            let kind = item.get_item(intern!(py, "type"))?;
+            let kind = kind.as_ref().and_then(|x| x.extract::<&str>().ok());
+            if let Some(name @ ("function_call" | "function_call_output")) = kind {
+                let id = item
+                    .get_item(intern!(py, "call_id"))?
+                    .filter(|v| v.is_instance_of::<PyString>());
+                if name == "function_call" {
+                    if let Some(id) = id {
+                        calls.add(id)?;
+                    }
+                } else if let Some(id) = id {
+                    outputs.push(id);
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        for id in outputs {
+            if !calls.contains(id)? {
+                return Ok(false);
+            }
+        }
+    }
+    let mut todo = vec![(history, 0)];
+    let mut path = Vec::new();
+    while let Some((value, depth)) = todo.pop() {
+        if let Ok(items) = value.cast::<PyList>() {
+            enter(&mut path, depth, value.as_ptr() as usize)?;
+            todo.extend(items.iter().rev().map(|item| (item, depth + 1)));
+            continue;
+        }
+        let Ok(item) = value.cast::<PyDict>() else {
+            if value.is_none()
+                || value.is_instance_of::<PyString>()
+                || value.is_instance_of::<PyInt>()
+                || value.is_instance_of::<PyFloat>()
+            {
+                continue;
+            }
+            return Ok(false);
+        };
+        enter(&mut path, depth, value.as_ptr() as usize)?;
+        let start = todo.len();
+        for (key, child) in item.iter() {
+            let key = key.extract::<&str>().unwrap_or_default();
+            let private = matches!(
+                key,
+                "encrypted_content"
+                    | "encrypted_function_args"
+                    | "file_id"
+                    | "container_id"
+                    | "approval_request_id"
+            );
+            if private && child.is_truthy()? {
+                return Ok(false);
+            }
+            todo.push((child, depth + 1));
+        }
+        todo[start..].reverse();
+        let kind = tag(item, true)?;
+        match kind.as_deref() {
+            None => {
+                let role = item.get_item(intern!(py, "role"))?;
+                if let Some(value) = &role {
+                    value.hash()?;
+                }
+                let role = role.as_ref().and_then(|r| r.extract::<&str>().ok());
+                if !matches!(role, Some("system" | "developer" | "user" | "assistant"))
+                    || !item.contains(intern!(py, "content"))?
+                {
+                    return Ok(false);
+                }
+            }
+            Some(
+                "message"
+                | "input_text"
+                | "output_text"
+                | "function_call"
+                | "function_call_output"
+                | "refusal",
+            ) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// Iterative traversal accepts repeated containers but not a cyclic input.
+fn enter(path: &mut Vec<usize>, depth: usize, id: usize) -> PyResult<()> {
+    path.truncate(depth);
+    if path.contains(&id) {
+        return Err(pyo3::exceptions::PyRecursionError::new_err(
+            "Cyclic model input",
+        ));
+    }
+    path.push(id);
+    Ok(())
+}
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+/// Copy containers, never media or ciphertext. Walk iteratively so a nested
+/// content array does not consume the Rust stack.
+fn budget_view<'py>(value: &Obj<'py>) -> PyResult<Obj<'py>> {
+    fn copy<'py>(
+        value: &Obj<'py>,
+        todo: &mut Vec<(Obj<'py>, usize, usize)>,
+        depth: usize,
+    ) -> PyResult<Option<Obj<'py>>> {
+        let result = if let Ok(item) = value.cast::<PyDict>() {
+            item.copy()?.into_any()
+        } else if let Ok(items) = value.cast::<PyList>() {
+            items.get_slice(0, items.len()).into_any()
+        } else {
+            return Ok(None);
+        };
+        todo.push((result.clone(), depth, value.as_ptr() as usize));
+        Ok(Some(result))
+    }
+    let mut todo = Vec::new();
+    let root = copy(value, &mut todo, 0)?.unwrap_or_else(|| value.clone());
+    let mut path = Vec::new();
+    while let Some((node, depth, id)) = todo.pop() {
+        enter(&mut path, depth, id)?;
+        if let Ok(items) = node.cast::<PyList>() {
+            for (index, item) in items.iter().enumerate() {
+                if let Some(child) = copy(&item, &mut todo, depth + 1)? {
+                    items.set_item(index, child)?;
+                }
+            }
+        } else if let Ok(item) = node.cast::<PyDict>() {
+            let opaque = match tag(item, false)?.as_deref() {
+                Some("input_image") => Some("image_url"),
+                Some("input_file") => Some("file_data"),
+                Some("reasoning" | "compaction") => Some("encrypted_content"),
+                _ => None,
+            };
+            if let Some(key) = opaque {
+                if item.contains(key)? {
+                    item.del_item(key)?;
+                }
+            }
+            for (key, entry) in item.iter() {
+                if let Some(child) = copy(&entry, &mut todo, depth + 1)? {
+                    item.set_item(key, child)?;
+                }
+            }
+        }
+    }
+    Ok(root)
+}
+
+/// MiMo omits unsupported top-level history items on its own wire copy only.
+#[pyfunction]
+fn prepare_request_input<'py>(
+    prepared: &Bound<'py, PyDict>,
+    xiaomi: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let py = prepared.py();
+    if xiaomi {
+        if let Some(input) = prepared.get_item("input")? {
+            if let Ok(items) = input.cast::<PyList>() {
+                let filtered = PyList::empty(py);
+                for item in items.iter() {
+                    if let Ok(dict) = item.cast::<PyDict>() {
+                        if matches!(
+                            tag(dict, true)?.as_deref(),
+                            Some("reasoning" | "compaction")
+                        ) {
+                            continue;
+                        }
+                    }
+                    filtered.append(item)?;
+                }
+                prepared.set_item("input", filtered)?;
+            }
+        }
+    }
+    let fields = PyDict::new(py);
+    for key in ["input", "instructions", "tools", "text", "prompt"] {
+        if let Some(value) = prepared.get_item(key)? {
+            let text = if matches!(key, "input" | "prompt") {
+                budget_view(&value)?
+            } else {
+                value
+            };
+            fields.set_item(key, text)?;
+        }
+    }
+    Ok(fields)
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(portable_fallback_body, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare_request_input, m)?)
+}

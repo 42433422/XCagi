@@ -5,26 +5,13 @@ from __future__ import annotations
 from typing import Any, NoReturn, get_args
 
 from fastapi import HTTPException
-from xcagi_core import delta_channel
+from xcagi_core import ModelToolContract, delta_channel
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
 from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
-# Native plans only report progress. Business effects still require the bound MCP bridge.
-_FLAT_TOOLS = {"update_plan", *(f"mcp__xcmax__{name}" for name in XIAOX_TOOL_NAMES)}
-_LOCAL_HELPERS = frozenset(
-    {
-        "list_mcp_resources",
-        "list_mcp_resource_templates",
-        "read_mcp_resource",
-        "request_user_input",
-        "view_image",
-        "get_goal",
-        "create_goal",
-        "update_goal",
-    }
-)
+_TOOLS = ModelToolContract(XIAOX_TOOL_NAMES)
 
 
 class ModelGatewayContractError(ValueError):
@@ -40,39 +27,11 @@ class _ModelOutputItemError(ValueError):
 
 
 def _controlled_tools(tools: Any) -> list[dict[str, Any]]:
-    if not isinstance(tools, list):
-        raise HTTPException(400, "Invalid model tool list")
-    controlled = []
-    for tool in tools:
-        if not isinstance(tool, dict) or not isinstance(tool.get("name", ""), str):
-            raise HTTPException(400, "Invalid model tool")
-        name, kind = tool.get("name"), tool.get("type")
-        if kind == "function" and name in _LOCAL_HELPERS:
-            continue
-        if kind == "namespace" and name == "mcp__xcmax":
-            children = tool.get("tools")
-            if not isinstance(children, list) or any(not isinstance(c, dict) for c in children):
-                raise HTTPException(400, "Invalid model tool namespace")
-            if any(
-                c.get("type") != "function" or c.get("name") not in XIAOX_TOOL_NAMES
-                for c in children
-            ):
-                raise HTTPException(403, "Only bound MCP functions are allowed")
-        elif kind != "function" or name not in _FLAT_TOOLS:
-            raise HTTPException(403, "Only approved runtime tools are allowed")
-        controlled.append(tool)
-    return controlled
+    return _TOOLS.select(tools, HTTPException)
 
 
-def _validate_output_item(item: Any) -> None:
-    if not isinstance(item, dict):
-        raise _ModelOutputItemError("item_not_object")
-    kind = item.get("type")
-    if not isinstance(kind, str):
-        raise _ModelOutputItemError("item_type_not_string")
-    if kind in {"message", "reasoning", "compaction"}:
-        return
-    if kind != "function_call":
+def _item_error(reason, kind=None, namespace=None, name=None):
+    if reason == "item_type_not_allowed":
         from openai.types.responses import ResponseOutputItem
 
         # Report only the SDK's public discriminator values, never arbitrary provider text.
@@ -80,49 +39,18 @@ def _validate_output_item(item: Any) -> None:
         known_type = any(
             kind in get_args(model.model_fields["type"].annotation) for model in item_models
         )
-        raise _ModelOutputItemError(
-            "item_type_not_allowed", item_type=kind if known_type else "unrecognized"
-        )
-    name, namespace = item.get("name"), item.get("namespace")
-    if isinstance(name, str) and (
-        (namespace == "mcp__xcmax" and name in XIAOX_TOOL_NAMES)
-        or (namespace in (None, "") and name in _FLAT_TOOLS)
-    ):
-        return
-    raise _ModelOutputItemError(
-        "function_identity_not_allowed",
-        item_type=kind,
-        namespace=namespace if namespace in (None, "", "mcp__xcmax") else "unrecognized",
-        name=name
-        if isinstance(name, str) and name in _FLAT_TOOLS.union(XIAOX_TOOL_NAMES, _LOCAL_HELPERS)
-        else "unrecognized",
-    )
+        return _ModelOutputItemError(reason, item_type=kind if known_type else "unrecognized")
+    if kind is not None:
+        return _ModelOutputItemError(reason, item_type=kind, namespace=namespace, name=name)
+    return _ModelOutputItemError(reason)
+
+
+def _validate_output_item(item: Any) -> None:
+    _TOOLS.validate_item(item, _item_error)
 
 
 def _validate_model_output(response: Any) -> None:
-    if not isinstance(response, dict) or not isinstance(response.get("output", []), list):
-        raise ValueError("Invalid model response")
-    call_ids: set[str] = set()
-    item_ids: set[str] = set()
-    for item in response.get("output", []):
-        _validate_output_item(item)
-        if item.get("type") == "function_call" and response.get("status") == "completed":
-            _function_arguments(item.get("arguments"))
-            call_id, item_id = item.get("call_id"), item.get("id")
-            if (
-                not isinstance(call_id, str)
-                or not call_id.strip()
-                or len(call_id) > 256
-                or call_id in call_ids
-                or item_id is not None
-                and (not isinstance(item_id, str) or not item_id.strip() or item_id in item_ids)
-            ):
-                raise ModelGatewayContractError(
-                    "model_tool_identity_invalid", "Tool output identity is missing or duplicated"
-                )
-            call_ids.add(call_id)
-            if item_id is not None:
-                item_ids.add(item_id)
+    _TOOLS.validate_response(response, _item_error, _function_arguments, ModelGatewayContractError)
 
 
 def _function_arguments(raw: Any) -> str:

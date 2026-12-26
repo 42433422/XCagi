@@ -43,6 +43,24 @@ def _sse(frames, headers=()):
     return httpx.Response(200, headers=[*headers, ("content-type", "text/event-stream")], content=body)
 
 
+def test_stream_byte_limit_counts_original_proposals_and_terminal_together():
+    from xcagi_core import EventSequence
+
+    from app.infrastructure.xiaox.model_tool_contract import ModelGatewayContractError
+
+    for limit in (5, 6):
+        stream = EventSequence("openai")
+        assert stream.stage("response.function_call_arguments.delta", False, "{}") is None
+        assert stream.forward(b"abc", None, limit, ModelGatewayContractError) == ([], [])
+        stream.verify_tools({}, lambda frames, response: frames)
+        if limit == 5:
+            with pytest.raises(ModelGatewayContractError) as error:
+                stream.forward(b"end", True, limit, ModelGatewayContractError)
+            assert error.value.code == "model_tool_stream_too_large"
+        else:
+            assert stream.forward(b"end", True, limit, ModelGatewayContractError) == ([b"abc", b"end"], [])
+
+
 def test_progress_excludes_tool_input_and_unknown_deltas(gateway):
     client, store, _, response, app = gateway
     frames = [
@@ -725,33 +743,28 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
         assert post(client).status_code == 409 and len(calls) == 1
 
 
+def _proposal_frames(response, model, item, arguments="{}"):
+    frames = []
+    if model is not None:
+        frames.append({
+            "type": "response.created",
+            "response": {"id": response["id"], "model": model, "status": "in_progress", "output": []},
+        })
+    if item:
+        frames.extend([
+            {"type": "response.output_item.added", "item": item},
+            {"type": "response.function_call_arguments.done", "arguments": arguments},
+            {"type": "response.output_item.done", "item": item},
+        ])
+    return [*frames, {"type": f"response.{response['status']}", "response": response}]
+
+
 @pytest.mark.parametrize("first_identity", [None, "local-agent"])
 def test_stream_tool_frames_wait_for_final_model_and_usage_proof(gateway, first_identity):
     client, store, calls, response, app = gateway
     item = _tool_call("must-not-escape")
-    frames = []
-    if first_identity is not None:
-        frames.append(
-            {
-                "type": "response.created",
-                "response": {
-                    "id": response["id"],
-                    "model": first_identity,
-                    "status": "in_progress",
-                    "output": [],
-                },
-            }
-        )
-    frames.extend(
-        [
-            {"type": "response.output_item.added", "item": item},
-            {"type": "response.function_call_arguments.done", "arguments": "must-not-escape"},
-            {"type": "response.output_item.done", "item": item},
-            {
-                "type": "response.completed",
-                "response": {**response, "model": "fallback", "output": [item]},
-            },
-        ]
+    frames = _proposal_frames(
+        {**response, "model": "fallback", "output": [item]}, first_identity, item, "must-not-escape"
     )
 
     def handler(request):
@@ -789,27 +802,8 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
         calls.append(request)
         if not stream:
             return httpx.Response(200, json=response)
-        frames = [
-            {
-                "type": "response.created",
-                "response": {
-                    "id": response["id"],
-                    "model": response["model"],
-                    "status": "in_progress",
-                    "output": [],
-                },
-            }
-        ]
-        if response["status"] != "completed":
-            frames.extend(
-                [
-                    {"type": "response.output_item.added", "item": item},
-                    {"type": "response.function_call_arguments.done", "arguments": "{}"},
-                    {"type": "response.output_item.done", "item": item},
-                ]
-            )
-        frames.append({"type": f"response.{response['status']}", "response": response})
-        return _sse(frames)
+        proposal = item if response["status"] != "completed" else None
+        return _sse(_proposal_frames(response, response["model"], proposal))
 
     use_model_transport(app, handler)
     received = post(client, stream=stream)
