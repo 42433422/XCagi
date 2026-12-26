@@ -8,6 +8,8 @@ from collections.abc import Iterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from xcagi_core import UNFINISHED_STATES as _UNFINISHED_STATES
+from xcagi_core import execution_outcome, execution_result_states
 
 STATE_DIMENSION_PROTOCOL = "xcmax.task-state-dimensions.v1"
 STATE_DIMENSION_FIELDS = (
@@ -479,75 +481,6 @@ def goal_receipt_evidence(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str
     return operation, receipt, isinstance(raw, dict)
 
 
-_STATE_ALIASES = {
-    "success": "completed",
-    "succeeded": "completed",
-    "done": "completed",
-    "ok": "completed",
-    "failure": "failed",
-    "fail": "failed",
-    "error": "failed",
-    "denied": "rejected",
-    "aborted": "cancelled",
-    "outcome_unknown": "unknown",
-    "in_progress": "running",
-    "inflight": "running",
-    "approval_required": "waiting_approval",
-    "authorization_required": "waiting_auth",
-    "needs_user_input": "waiting_user",
-    "waiting": "waiting_user",
-    "partial_failure": "partial",
-}
-
-_APPROVAL_STATES = {
-    "waiting_approval",
-    "awaiting_approval",
-    "pending_approval",
-}
-_UNKNOWN_STATES = {
-    "unknown",
-    "interrupted",
-    "partial",
-    "partial_success",
-    "timeout",
-    "timed_out",
-}
-_ACTIVE_STATES = _UNKNOWN_STATES | {
-    "blocked",
-    "pending",
-    "accepted",
-    "queued",
-    "planning",
-    "running",
-    "processing",
-    "retrying",
-}
-_UNFINISHED_STATES = (
-    _APPROVAL_STATES
-    | _ACTIVE_STATES
-    | {
-        "waiting_user",
-        "waiting_input",
-        "awaiting_input",
-        "waiting_auth",
-        "waiting_authorization",
-        "awaiting_auth",
-        "requires_token",
-        "paused",
-        "failed",
-        "blocked",
-        "cancelled",
-        "canceled",
-        "rejected",
-        "expired",
-        "timeout",
-        "timed_out",
-        "interrupted",
-        "partial",
-        "partial_success",
-    }
-)
-
 _EXECUTION_ENVELOPE_KEYS = frozenset(
     {
         "success",
@@ -692,59 +625,20 @@ def execution_result_envelopes(
             yield {"requires_reconciliation": True}
 
 
-def execution_result_states(data: dict[str, Any]) -> set[str]:
-    """Normalize transport aliases once for the existing run, batch and verifier adapters."""
-    return {
-        _STATE_ALIASES.get(state, state)
-        for key in (
-            "state",
-            "status",
-            "outcome",
-            "execution_state",
-            "execution_status",
-            "agent_status",
-            "run_status",
-            "execution_outcome",
-            "exit_status",
-        )
-        if (state := str(data.get(key) or "").strip().lower())
-    }
+def execution_result_facts(
+    data: dict[str, Any], *, include_execution: bool = False
+) -> tuple[str, str, bool, bool]:
+    """Return wait reason, pending state, unknown outcome and reconciliation in one pass."""
+    return execution_outcome(execution_result_envelopes(data, include_execution=include_execution))
 
 
 def execution_result_wait_reason(data: dict[str, Any]) -> str:
-    """Describe a known wait without merging user input into business approval."""
-    reasons: set[str] = set()
-    for result in execution_result_envelopes(data):
-        states = execution_result_states(result)
-        if result.get("requires_token") or states & {
-            "waiting_auth",
-            "waiting_authorization",
-            "awaiting_auth",
-            "requires_token",
-        }:
-            reasons.add("authorization")
-        if result.get("pending_approval") or states & _APPROVAL_STATES:
-            reasons.add("approval")
-        if result.get("needs_user_input") or states & {
-            "waiting_user",
-            "waiting_input",
-            "awaiting_input",
-        }:
-            reasons.add("input")
-        if "paused" in states:
-            reasons.add("paused")
-    return next(
-        (
-            reason
-            for reason in ("authorization", "approval", "input", "paused")
-            if reason in reasons
-        ),
-        "",
-    )
+    return execution_result_facts(data)[0]
 
 
 def execution_result_error(data: dict[str, Any]) -> str:
     """Inspect canonical result envelopes, never infer success from HTTP delivery."""
+    failure = None
     for result in execution_result_envelopes(data):
         if result.get("error"):
             return str(result["error"])
@@ -754,9 +648,7 @@ def execution_result_error(data: dict[str, Any]) -> str:
                 return "任务结果未通过核验"
             if not isinstance(report, dict):
                 continue
-            states = execution_result_states(report)
-            verdict = str(report.get("verdict") or "").strip().lower()
-            states.add(_STATE_ALIASES.get(verdict, verdict))
+            states = execution_result_states(report, include_verdict=True)
             # This only rejects explicit negative receipts. A claimed pass is
             # not independent evidence; its collection belongs to the verifier.
             if (
@@ -773,8 +665,9 @@ def execution_result_error(data: dict[str, Any]) -> str:
                     or report.get("message")
                     or "任务结果未通过核验"
                 )
+        states = execution_result_states(result)
         if (
-            execution_result_states(result) & _UNFINISHED_STATES
+            states & _UNFINISHED_STATES
             or result.get("reconciliation_required")
             or result.get("requires_reconciliation")
             or result.get("outcome_unknown") is True
@@ -783,7 +676,7 @@ def execution_result_error(data: dict[str, Any]) -> str:
             or result.get("needs_user_input")
             or (
                 (result.get("execution_accepted") is True or result.get("accepted") is True)
-                and "completed" not in execution_result_states(result)
+                and "completed" not in states
             )
         ):
             return str(result.get("message") or "任务尚未完成")
@@ -793,9 +686,10 @@ def execution_result_error(data: dict[str, Any]) -> str:
                 outputs = list(outputs.values())
             if not isinstance(outputs, list) or any(not isinstance(item, dict) for item in outputs):
                 return "任务结果无效"
-    for result in execution_result_envelopes(data):
-        if result.get("success") is False or result.get("ok") is False:
-            return str(result.get("message") or result.get("summary") or "任务执行失败")
+        if failure is None and (result.get("success") is False or result.get("ok") is False):
+            failure = result
+    if failure is not None:
+        return str(failure.get("message") or failure.get("summary") or "任务执行失败")
     return ""
 
 
@@ -803,13 +697,8 @@ def execution_result_outcome_unknown(
     data: dict[str, Any], *, include_execution: bool = False
 ) -> bool:
     """Distinguish uncertain effects from ordinary pending or approval states."""
-    return any(
-        execution_result_states(result) & _UNKNOWN_STATES
-        or result.get("reconciliation_required")
-        or result.get("requires_reconciliation")
-        or result.get("outcome_unknown") is True
-        for result in execution_result_envelopes(data, include_execution=include_execution)
-    )
+    rows = execution_result_envelopes(data, include_execution=include_execution)
+    return execution_outcome(rows, stop_on_unknown=True)[2]
 
 
 def execution_result_proven_not_executed(data: dict[str, Any]) -> bool:
@@ -856,77 +745,12 @@ def execution_result_proven_not_executed(data: dict[str, Any]) -> bool:
 
 
 def execution_result_pending_state(data: dict[str, Any]) -> str:
-    """Project an unfinished receipt without treating acceptance as completion."""
-    if execution_result_outcome_unknown(data):
-        return "unknown"
-    waiting = execution_result_wait_reason(data)
-    if waiting:
-        return {
-            "authorization": "waiting_auth",
-            "approval": "waiting_approval",
-            "input": "waiting_input",
-            "paused": "paused",
-        }[waiting]
-    states = set().union(
-        *(execution_result_states(row) for row in execution_result_envelopes(data))
-    )
-    # The orchestration may be blocked precisely because an acknowledged effect
-    # is still pending independent readback. Keep that known effect state rather
-    # than presenting the stopped graph as a failed request or a new unknown.
-    for row in execution_result_envelopes(data):
-        report = row.get("verification")
-        if (
-            isinstance(report, dict)
-            and report.get("protocol") == "xcagi.result-verification.v1"
-            and report.get("accepted") is False
-            and row.get("execution_state")
-            in {"pending", "accepted", "queued", "running", "processing"}
-        ):
-            return str(row["execution_state"])
-    pending = next(
-        (
-            state
-            for state in (
-                "blocked",
-                "retrying",
-                "running",
-                "processing",
-                "planning",
-                "queued",
-                "pending",
-                "accepted",
-            )
-            if state in states
-        ),
-        "",
-    )
-    if not pending and any(
-        (row.get("execution_accepted") is True or row.get("accepted") is True)
-        and "completed" not in execution_result_states(row)
-        for row in execution_result_envelopes(data)
-    ):
-        return "queued"
-    return pending
+    rows = execution_result_envelopes(data)
+    return execution_outcome(rows, check_pending=True, stop_on_unknown=True)[1]
 
 
 def execution_result_requires_reconciliation(data: dict[str, Any]) -> bool:
-    """Preserve unresolved execution through the same envelopes used by verification.
-
-    Known accepted waits stay unfinished and do not invent an unknown effect.
-    """
-    known_wait = bool(execution_result_wait_reason(data))
-    return any(
-        execution_result_states(result) & (_UNKNOWN_STATES if known_wait else _ACTIVE_STATES)
-        or result.get("reconciliation_required")
-        or result.get("requires_reconciliation")
-        or result.get("outcome_unknown") is True
-        or (
-            not known_wait
-            and (result.get("execution_accepted") is True or result.get("accepted") is True)
-            and "completed" not in execution_result_states(result)
-        )
-        for result in execution_result_envelopes(data)
-    )
+    return execution_result_facts(data)[3]
 
 
 def normalize_execution_result(data: dict[str, Any]) -> dict[str, Any]:
@@ -944,15 +768,8 @@ def normalize_execution_result(data: dict[str, Any]) -> dict[str, Any]:
     if error:
         result.update(success=False, message=error)
     if requires_reconciliation:
-        result.update(success=False, retryable=False)
-        # A confirmed wait is still unfinished; independent uncertain evidence
-        # continues to override it and retain the original readback fence.
-        if execution_result_outcome_unknown(data) or execution_result_wait_reason(data) not in {
-            "authorization",
-            "approval",
-            "input",
-        }:
-            result.update(outcome="unknown", reconciliation_required=True)
+        # Known waits require reconciliation only with independent uncertain evidence.
+        result.update(success=False, retryable=False, outcome="unknown", reconciliation_required=True)
     return result
 
 

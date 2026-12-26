@@ -1,5 +1,5 @@
 {
-  "lines": 3123091,
+  "lines": 3123076,
   "updated": "2026-12-27",
-  "note": "Unify Responses model controls, tool definitions, usage accounting and exact spreadsheet chunk evidence in XCAGI Rust"
+  "note": "Unify task receipt, recovery, and retry decisions in xcagi_core"
 }

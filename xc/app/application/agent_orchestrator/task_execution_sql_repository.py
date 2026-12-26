@@ -21,13 +21,23 @@ from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
+    ExecutionControlConflict,
     _approval_timeout_run,
     _deadline,
     approval_deadline_elapsed,
     approval_request_time,
+    can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    dispatched_run_state,
+    enqueue_fields,
+    ensure_execution_schema,
+    execution_update,
+    owns_lease,
+    record_to_execution,
+    released_fields,
     require_execution_identity,
     same_execution_run,
+    valid_claim,
 )
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.adapters import (
@@ -35,8 +45,17 @@ from app.domain.task_lifecycle.adapters import (
     LEASED_STATES,
     WAITING_STATES,
     canonical_execution_state,
+    execution_requeue_allowed,
+    execution_transition_allowed,
 )
-from app.domain.task_lifecycle.machine import TERMINAL
+from app.domain.task_lifecycle.control import (
+    SessionBook,
+    TaskLifecycleError,
+    approval_actor_allowed,
+    claim_target,
+    record_queue_event,
+    remember,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -143,7 +162,6 @@ def _elapsed_approval_rows(
 ) -> list[AgentTaskExecutionRecord]:
     from app.db.models.agent import AgentTaskExecutionRecord as Queue
     from app.db.models.task_lifecycle import TaskLifecycleRecord as Lifecycle
-    from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError
 
     # Read each original request time with its queue identity in one snapshot.
     # Missing legacy rows still use updated_at, invalid times remain pending.
@@ -249,7 +267,6 @@ def expire_sql_approvals(
         SQLAlchemyAgentRunRepository,
     )
     from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.control import TaskLifecycleError, remember
 
     elapsed = False
     if candidate is None:
@@ -408,8 +425,6 @@ class SQLAlchemyTaskExecutionRepository:
         prior = ""
         with self._session_scope() as db:
             if idempotency_key:
-                from app.domain.task_lifecycle.control import SessionBook
-
                 prior = SessionBook(db).claim_key(
                     "agent",
                     tenant_id_of_run(run),
@@ -440,8 +455,6 @@ class SQLAlchemyTaskExecutionRepository:
             _lock_first_queue_insertion(db, run.run_id)
             record = db.get(AgentTaskExecutionRecord, run.run_id)
         if require_new and record is not None:
-            from app.domain.task_lifecycle.control import TaskLifecycleError
-
             raise TaskLifecycleError("原任务已存在执行队列，不能作为首次入队")
         require_execution_identity(run, record)
         previous = str(record.state) if record is not None else "created"
@@ -451,20 +464,12 @@ class SQLAlchemyTaskExecutionRepository:
                 task_id=task_id_of_run(run),
                 user_id=run.user_id,
                 tenant_id=tenant_id_of_run(run),
-                state="queued",
-                priority=int(priority),
-                available_at=now,
-                requested_by=str(requested_by or "") or None,
                 created_at=now,
-                updated_at=now,
+                **enqueue_fields(now, priority, requested_by),
             )
             db.add(record)
         else:
-            from app.domain.task_lifecycle.adapters import execution_requeue_allowed
-
             if record.last_error_code == "input_expired":
-                from app.domain.task_lifecycle.control import TaskLifecycleError
-
                 raise TaskLifecycleError("原补答已到期，请重新发起或核对原任务")
             if record.state in LEASED_STATES or not execution_requeue_allowed(
                 str(record.state), retryable=retryable
@@ -473,8 +478,6 @@ class SQLAlchemyTaskExecutionRepository:
             # The caller may already have staged an authorized restart. Flush it
             # before fencing the enqueue against a concurrent worker claim.
             db.flush()
-            from app.domain.task_lifecycle.control import TaskLifecycleError
-
             changed = (
                 db.query(AgentTaskExecutionRecord)
                 .filter_by(
@@ -488,40 +491,21 @@ class SQLAlchemyTaskExecutionRepository:
                     lease_owner=record.lease_owner,
                     lease_expires_at=record.lease_expires_at,
                 )
-                .update(
-                    {
-                        "state": "queued",
-                        "lease_owner": None,
-                        "lease_expires_at": None,
-                        "heartbeat_at": None,
-                        "finished_at": None,
-                        "priority": int(priority),
-                        "available_at": now,
-                        "requested_by": str(requested_by or "") or None,
-                        "last_error_code": None,
-                        "updated_at": now,
-                    },
-                    synchronize_session=False,
-                )
+                .update(enqueue_fields(now, priority, requested_by), synchronize_session=False)
             )
             if changed != 1:
                 raise TaskLifecycleError("执行队列已变化，不能覆盖当前认领")
             db.refresh(record)
         if previous != record.state:
-            from app.domain.task_lifecycle.control import SessionBook, remember
-
-            book = SessionBook(db)
-            tenant = str(record.tenant_id or "")
-            body = book.get("agent", tenant, run.run_id)
-            remember(
-                body,
-                at=now,
-                source=previous,
-                target=str(record.state),
-                code="task_enqueued",
-                actor=str(requested_by or ""),
+            record_queue_event(
+                SessionBook(db),
+                record,
+                now,
+                previous,
+                str(record.state),
+                "task_enqueued",
+                str(requested_by or ""),
             )
-            book.put("agent", tenant, run.run_id, body)
         if require_new:
             # Arbitrate the absent row before the caller locks the parent run.
             # A concurrent insert must fail this transaction, never become a requeue.
@@ -613,8 +597,6 @@ class SQLAlchemyTaskExecutionRepository:
         )
         db.flush()
         from app.db.models.agent import AgentTaskExecutionRecord
-        from app.domain.task_lifecycle.adapters import execution_transition_allowed
-        from app.domain.task_lifecycle.control import SessionBook, remember
 
         record = db.get(AgentTaskExecutionRecord, run.run_id)
         if record is not None and str(record.state) == "queued":
@@ -665,7 +647,6 @@ class SQLAlchemyTaskExecutionRepository:
 
             from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
             from app.db.models.task_lifecycle import TaskLifecycleRecord as Lifecycle
-            from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError, remember
 
             has_runs = inspect(db.connection()).has_table(AgentRunRecord.__tablename__)
 
@@ -748,8 +729,6 @@ class SQLAlchemyTaskExecutionRepository:
                     continue
                 recovered = candidate.state in LEASED_STATES
                 previous = str(candidate.state)
-                from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
-
                 effects: list[Any] = []
                 ownership_mismatch = False
                 if recovered:
@@ -821,39 +800,23 @@ class SQLAlchemyTaskExecutionRepository:
                                 # Let only the exact native router reconcile. The
                                 # stored effect remains open until a final receipt.
                                 effects = []
-                needs_verification = bool(effects) or ownership_mismatch
-                exhausted = int(candidate.execution_count or 0) + 1 > DEFAULT_MAX_ATTEMPTS
-                if recovered and (needs_verification or exhausted):
-                    target = "unknown" if needs_verification else "failed"
-                    code = "needs_verification" if needs_verification else "retries_exhausted"
+                target, code = claim_target(
+                    recovered, bool(effects) or ownership_mismatch, candidate.execution_count
+                )
+                if target != "running":
                     db.query(AgentTaskExecutionRecord).filter(
                         AgentTaskExecutionRecord.run_id == candidate.run_id,
                         AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
                     ).update(
                         {
-                            AgentTaskExecutionRecord.state: target,
-                            AgentTaskExecutionRecord.lease_owner: None,
-                            AgentTaskExecutionRecord.lease_expires_at: None,
-                            AgentTaskExecutionRecord.heartbeat_at: None,
-                            AgentTaskExecutionRecord.last_error_code: code,
-                            AgentTaskExecutionRecord.finished_at: (
-                                None if needs_verification else current
-                            ),
-                            AgentTaskExecutionRecord.updated_at: current,
+                            **released_fields(target, code, current),
+                            "finished_at": None if target == "unknown" else current,
                         },
                         synchronize_session=False,
                     )
-                    body = book.get("agent", str(candidate.tenant_id or ""), candidate.run_id)
-                    remember(
-                        body,
-                        at=current,
-                        source=previous,
-                        target=target,
-                        code=code,
-                        actor=str(owner_id or ""),
+                    record_queue_event(
+                        book, candidate, current, previous, target, code, str(owner_id or "")
                     )
-                    body["history"][-1]["execution_count"] = int(candidate.execution_count or 0)
-                    book.put("agent", str(candidate.tenant_id or ""), candidate.run_id, body)
                     continue
                 # Eligibility and takeover stay fenced by the original scan
                 # time. A slow preflight, approval sweep or receipt read must
@@ -891,17 +854,9 @@ class SQLAlchemyTaskExecutionRepository:
                 record = db.get(AgentTaskExecutionRecord, candidate.run_id)
                 if record is not None:
                     db.refresh(record)
-                    body = book.get("agent", str(record.tenant_id or ""), record.run_id)
-                    remember(
-                        body,
-                        at=claimed_at,
-                        source=previous,
-                        target="running",
-                        code="worker_reclaimed" if recovered else "worker_claimed",
-                        actor=str(owner_id or ""),
+                    record_queue_event(
+                        book, record, claimed_at, previous, target, code, str(owner_id or "")
                     )
-                    body["history"][-1]["execution_count"] = int(record.execution_count)
-                    book.put("agent", str(record.tenant_id or ""), record.run_id, body)
                     return self._to_model(record)
         return None
 
@@ -914,7 +869,7 @@ class SQLAlchemyTaskExecutionRepository:
         lease_seconds: float,
         now: str | None = None,
     ) -> bool:
-        if not owner_id or type(execution_count) is not int or execution_count < 1:
+        if not valid_claim(owner_id, execution_count):
             return False
         self._ensure_schema()
         with self._session_scope() as db:
@@ -979,9 +934,6 @@ class SQLAlchemyTaskExecutionRepository:
         return reconcile_xiaox_receipts(self, run_repository, previous)
 
     def park_unclaimed_in_session(self, db: Session, run_id: str) -> None:
-        from app.application.agent_orchestrator.task_execution_models import (
-            can_park_unclaimed_execution,
-        )
         from app.db.models.agent import AgentTaskExecutionRecord
 
         if can_park_unclaimed_execution(db.get(AgentTaskExecutionRecord, run_id)):
@@ -1001,15 +953,12 @@ class SQLAlchemyTaskExecutionRepository:
         approver: str | None = None,
         approval_actor: str | None = None,
     ) -> AgentTaskExecution | None:
-        if require_claim and (
-            not owner_id or type(execution_count) is not int or execution_count < 1
-        ):
+        if require_claim and (not valid_claim(owner_id, execution_count)):
             return None
         if session is None:
             self._ensure_schema()
         with nullcontext(session) if session is not None else self._session_scope() as db:
             from app.db.models.agent import AgentTaskExecutionRecord
-            from app.domain.task_lifecycle.adapters import execution_transition_allowed
 
             if require_claim:
                 # SQLite ignores FOR UPDATE. A renewal between the read and CAS
@@ -1023,15 +972,6 @@ class SQLAlchemyTaskExecutionRepository:
             existing = query.one_or_none()
             # Time spent waiting for the writer lock counts against this lease.
             now = utc_now_iso()
-            from app.domain.task_lifecycle.control import (
-                SessionBook,
-                TaskLifecycleError,
-                approval_actor_allowed,
-                jittered_delay,
-                remember,
-                settle_target,
-            )
-
             if expected_run is not None:
                 require_execution_identity(expected_run, existing)
             if existing is None:
@@ -1039,13 +979,7 @@ class SQLAlchemyTaskExecutionRepository:
             scoped_cancel = expected_run is not None and state == "cancelled"
             if scoped_cancel and cancellation_preserves_unknown(existing):
                 return self._to_model(existing)
-            if require_claim and (
-                existing.state not in LEASED_STATES
-                or existing.lease_owner != owner_id
-                or existing.execution_count != execution_count
-                or not existing.lease_expires_at
-                or existing.lease_expires_at <= now
-            ):
+            if require_claim and not owns_lease(existing, owner_id, execution_count, now):
                 return None
             book = SessionBook(db)
             body = book.get(
@@ -1075,9 +1009,6 @@ class SQLAlchemyTaskExecutionRepository:
                 from app.application.agent_orchestrator.run_record_mapping import (
                     _record_to_run,
                 )
-                from app.application.agent_orchestrator.task_execution_models import (
-                    dispatched_run_state,
-                )
                 from app.db.models.agent import AgentRunRecord
 
                 # Keep the existing queue -> run lock order. Standalone queues
@@ -1104,42 +1035,16 @@ class SQLAlchemyTaskExecutionRepository:
                     # Do not acquire delegated child locks or publish this
                     # reduction before the worker's queue CAS wins below.
                     body["effects"] = unresolved_effects(db, persisted, clear_confirmed=False)
-            visible, error_code = settle_target(
-                state,
-                error_code,
-                int(existing.execution_count or 0),
-                open_effects=bool(body.get("effects")),
-            )
-            available_at = None
-            if visible == "queued" and requested == "failed":
-                available_at = _deadline(
-                    now,
-                    jittered_delay(
-                        int(existing.execution_count or 0),
-                        jitter_ratio=self._jitter_ratio,
-                        rng=self._rng,
-                    ),
-                )
-            previous = str(existing.state)
-            remember(
+            values = execution_update(
+                existing,
                 body,
-                at=now,
-                source=previous,
-                target=visible,
-                code=str(error_code or ""),
-                actor="",
+                requested,
+                error_code,
+                now,
+                jitter_ratio=self._jitter_ratio,
+                rng=self._rng,
+                approver=approver,
             )
-            if error_code != "needs_verification":
-                body["effects"] = []
-            if visible in APPROVAL_STATES:
-                body["approver"] = (
-                    approver
-                    if approver is not None
-                    else body.get("approver") or str(existing.user_id or "")
-                )
-                body["approval_requested_at"] = now
-            if available_at:
-                body["available_at"] = available_at
             query = db.query(AgentTaskExecutionRecord).filter(
                 AgentTaskExecutionRecord.run_id == str(run_id or ""),
                 AgentTaskExecutionRecord.state == existing.state,
@@ -1155,19 +1060,6 @@ class SQLAlchemyTaskExecutionRepository:
                     AgentTaskExecutionRecord.execution_count == execution_count,
                     AgentTaskExecutionRecord.lease_expires_at > now,
                 )
-            values: dict[Any, Any] = {
-                AgentTaskExecutionRecord.state: visible,
-                AgentTaskExecutionRecord.lease_owner: None,
-                AgentTaskExecutionRecord.lease_expires_at: None,
-                AgentTaskExecutionRecord.heartbeat_at: None,
-                AgentTaskExecutionRecord.last_error_code: str(error_code or "")[:64] or None,
-                AgentTaskExecutionRecord.updated_at: now,
-            }
-            if available_at:
-                values[AgentTaskExecutionRecord.available_at] = available_at
-                values[AgentTaskExecutionRecord.finished_at] = None
-            elif visible in TERMINAL:
-                values[AgentTaskExecutionRecord.finished_at] = now
             # Ownership must be checked by the UPDATE itself. Reading the owner
             # then flushing an ORM object permits an expired worker to overwrite
             # a claim acquired by another process between those two operations.
@@ -1175,12 +1067,9 @@ class SQLAlchemyTaskExecutionRepository:
                 query = query.filter_by(
                     user_id=existing.user_id, tenant_id=existing.tenant_id, task_id=existing.task_id
                 )
-            if query.update(values, synchronize_session=False) != 1:
+            columns = {getattr(AgentTaskExecutionRecord, k): v for k, v in values.items()}
+            if query.update(columns, synchronize_session=False) != 1:
                 if scoped_cancel:
-                    from app.application.agent_orchestrator.task_execution_models import (
-                        ExecutionControlConflict,
-                    )
-
                     raise ExecutionControlConflict("执行回执已变化，请刷新后核对原任务")
                 return None
             from app.application.agent_runtime.verification_budget import observe_queue_time
@@ -1200,13 +1089,12 @@ class SQLAlchemyTaskExecutionRepository:
     def mark_open_effect(
         self, run_id: str, effect_id: str = "dispatch", *, owner_id: str, execution_count: int
     ) -> bool:
-        if not owner_id or type(execution_count) is not int or execution_count < 1:
+        if not valid_claim(owner_id, execution_count):
             return False
         self._ensure_schema()
         with self._session_scope() as db:
             from app.db.models.agent import AgentTaskExecutionRecord
             from app.db.models.task_lifecycle import TaskLifecycleRecord
-            from app.domain.task_lifecycle.control import SessionBook
 
             # Verify ownership before reading history. Waiting for either row
             # consumes the lease; fence the effect with a fresh clock afterwards.
@@ -1257,8 +1145,6 @@ class SQLAlchemyTaskExecutionRepository:
         )
 
     def resolve_approval(self, run_id: str, decision: str, actor: str) -> AgentTaskExecution | None:
-        from app.domain.task_lifecycle.control import TaskLifecycleError
-
         if decision not in {"approve", "reject"}:
             raise TaskLifecycleError("未知审批决定")
         return self._transition(
@@ -1272,7 +1158,6 @@ class SQLAlchemyTaskExecutionRepository:
         self._ensure_schema()
         with self._session_scope() as db:
             from app.db.models.agent import AgentTaskExecutionRecord
-            from app.domain.task_lifecycle.control import SessionBook
 
             record = db.get(AgentTaskExecutionRecord, str(run_id or ""))
             tenant = str(record.tenant_id or "") if record is not None else ""
@@ -1346,14 +1231,10 @@ class SQLAlchemyTaskExecutionRepository:
             db.close()
 
     def _ensure_schema(self) -> None:
-        from app.application.agent_orchestrator.task_execution_models import ensure_execution_schema
-
         ensure_execution_schema(self)
 
     @staticmethod
     def _to_model(record) -> AgentTaskExecution:
-        from app.application.agent_orchestrator.task_execution_models import record_to_execution
-
         return record_to_execution(record)
 
 
