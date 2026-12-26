@@ -9,12 +9,7 @@ import { fetchCursorSuperEmployeeMessages, sendCursorSuperEmployeeMessage } from
 import { fetchClaudeSuperEmployeeMessages, sendClaudeSuperEmployeeMessage } from './claudeSuperEmployee'
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: new Headers({ 'content-type': 'application/json' }),
-    json: async () => body,
-  } as Response
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
 describe.each([
@@ -58,38 +53,20 @@ describe.each([
       expect(apiFetchMock).toHaveBeenCalledWith(`/api/mobile/v1/admin/${slug}-super-employee/messages`, expect.any(Object))
     })
 
-    it('unwraps data.messages when nested', async () => {
-      apiFetchMock.mockResolvedValue(jsonResponse({ data: { messages: [{ id: 'nested' }] } }))
-      const result = await fetchMessages()
-      expect(result).toEqual([{ id: 'nested' }])
+    it.each([
+      [{ data: { messages: [{ id: 'nested' }] } }, [{ id: 'nested' }]],
+      [{}, []],
+    ] as const)('reads messages from %j', async (payload, expected) => {
+      apiFetchMock.mockResolvedValue(jsonResponse(payload))
+      expect(await fetchMessages()).toEqual(expected)
     })
 
-    it('returns empty array when no messages field', async () => {
-      apiFetchMock.mockResolvedValue(jsonResponse({}))
-      const result = await fetchMessages()
-      expect(result).toEqual([])
-    })
-
-    it('throws on non-JSON response', async () => {
-      apiFetchMock.mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Headers({ 'content-type': 'text/plain' }),
-        json: async () => ({}),
-      } as Response)
-      await expect(fetchMessages()).rejects.toThrow('请求失败（HTTP 200）')
-    })
-
-    it('throws 未登录 on 401 non-JSON', async () => {
-      apiFetchMock.mockResolvedValue({
-        ok: false,
-        status: 401,
-        headers: new Headers({ 'content-type': 'text/plain' }),
-        json: async () => ({}),
-      } as Response)
-      await expect(fetchMessages()).rejects.toThrow('未登录')
-    })
-
+    it.each([[200, '请求失败（HTTP 200）'], [401, '未登录']] as const)(
+      'rejects non-JSON HTTP %i', async (status, error) => {
+        apiFetchMock.mockResolvedValue(new Response('text', { status }))
+        await expect(fetchMessages()).rejects.toThrow(error)
+      },
+    )
   })
 
   describe('sendMessage', () => {

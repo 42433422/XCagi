@@ -45,7 +45,9 @@ def _trial_reply_incomplete(result: dict[str, Any]) -> bool:
     if result.get("ok") and str(result.get("content") or "").strip():
         return False
     finish = str(result.get("finish_reason") or "").lower()
-    return finish in {"length", "max_tokens"} or bool(str(result.get("reasoning_trace") or "").strip())
+    return finish in {"length", "max_tokens"} or bool(
+        str(result.get("reasoning_trace") or "").strip()
+    )
 
 
 class TrialMessage(BaseModel):
@@ -102,7 +104,10 @@ def _trial_system_prompt(manifest: dict[str, Any], name: str, description: str) 
     prompt = str(agent.get("system_prompt") or manifest.get("system_prompt") or "").strip()
     parts = [f"你是「{name}」，现在在 XCAGI 市场官网和一位访客在线聊天。"]
     if prompt:
-        parts.append("岗位能力参考（只用于确定你的专业职责，不要照搬其中的报告式输出格式）：\n" + prompt[:6000])
+        parts.append(
+            "岗位能力参考（只用于确定你的专业职责，不要照搬其中的报告式输出格式）：\n"
+            + prompt[:6000]
+        )
     elif description:
         parts.append(f"你的岗位说明：{description[:2000]}")
     rules = agent.get("behavior_rules")
@@ -160,7 +165,7 @@ async def employee_trial_chat(
     if not isinstance(pack, dict):
         raise HTTPException(404, "未找到可在线体验的 AI 员工")
 
-    manifest = pack.get("manifest") if isinstance(pack.get("manifest"), dict) else {}
+    manifest = pack["manifest"] if isinstance(pack.get("manifest"), dict) else {}
     name = str(row.name or pack.get("name") or pid).strip() or pid
     description = str(row.description or manifest.get("description") or "").strip()
     system_prompt = _trial_system_prompt(manifest, name, description)

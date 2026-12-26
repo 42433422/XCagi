@@ -102,7 +102,9 @@ def test_daily_store_refusal_is_not_an_unknown_remote_execution(original, monkey
 
         order = maintenance_handoff()["original_order"]
         assert order["params"]["input"]["management_source_ref"] == handoff["source_record"]
-        assert handoff_digest(order["params"]["task"]) == handoff["source_record"]["task_brief_sha256"]
+        assert (
+            handoff_digest(order["params"]["task"]) == handoff["source_record"]["task_brief_sha256"]
+        )
         _maintenance_store.ledger_path().with_suffix(".handoff").write_text("{}")
         assert maintenance_handoff()["requires_reconciliation"] is True
         with pytest.raises(RuntimeError) as caught:

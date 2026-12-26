@@ -11,6 +11,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+from modstore_server.incident_routing import reconciliation_page
 from modstore_server.incident_team_escalation_contract import (
     active_context,
     dispatch_receipt,
@@ -19,7 +20,6 @@ from modstore_server.incident_team_escalation_contract import (
     safe_text,
     task_receipt,
 )
-from modstore_server.incident_routing import reconciliation_page
 from modstore_server.models import IncidentEvent, get_session_factory
 from modstore_server.node_coordinator import (
     IncidentClaimLost,
@@ -264,7 +264,7 @@ def reconcile_incident_escalations(*, event_id=None, limit=20, fetcher=None) -> 
     base = _api_base()
     with get_session_factory()() as db:
         query = db.query(IncidentEvent).filter(IncidentEvent.payload_json.contains('"escalations"'))
-        diagnostics = {}
+        diagnostics: dict[str, list[int]] = {}
         _CURSOR, items = reconciliation_page(query, event_id, _CURSOR, limit, diagnostics)
     changed = 0
     for eid, _, data in items:

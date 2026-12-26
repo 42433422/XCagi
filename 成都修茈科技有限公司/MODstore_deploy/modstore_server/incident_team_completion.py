@@ -15,11 +15,11 @@ from modstore_server.customer_issue_delivery_contract import (
     para_task_succeeded,
     team_succeeded,
 )
+from modstore_server.incident_routing import reconciliation_page, reconciliation_rows
 from modstore_server.incident_team_handler_digest import (
     handler_output_digest,
     redact_text,
 )
-from modstore_server.incident_routing import reconciliation_page, reconciliation_rows
 from modstore_server.models import IncidentEvent, get_session_factory
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
@@ -57,7 +57,9 @@ def reconcile_pending_teams(*, event_id=None, limit=20, fetcher=None):
             )
 
         diagnostics = {}
-        _PENDING_CURSOR, snapshots = reconciliation_page(query, event_id, _PENDING_CURSOR, limit, diagnostics)
+        _PENDING_CURSOR, snapshots = reconciliation_page(
+            query, event_id, _PENDING_CURSOR, limit, diagnostics
+        )
     for eid, original, payload in snapshots:
         claim = payload.get("_team_claim")
         if not isinstance(claim, dict):
@@ -217,9 +219,7 @@ def reconcile_pending_teams(*, event_id=None, limit=20, fetcher=None):
         _resume_pending_verify(eid)
     from modstore_server.incident_team_escalation import reconcile_incident_escalations
 
-    escalations = reconcile_incident_escalations(
-        event_id=event_id, limit=limit, fetcher=fetcher
-    )
+    escalations = reconcile_incident_escalations(event_id=event_id, limit=limit, fetcher=fetcher)
     return {"changed": changed, "escalations": escalations, **diagnostics}
 
 
@@ -260,8 +260,12 @@ def reconcile_task_notification(task_id=None, *, fetcher=None):
         return reconcile_pending_teams(fetcher=fetcher)
     with get_session_factory()() as db:
         diagnostics = {}
-        query = db.query(IncidentEvent).filter(IncidentEvent.payload_json.contains(task_id, autoescape=True))
-        candidates = list(reconciliation_rows(query.order_by(IncidentEvent.id).limit(100), diagnostics))
+        query = db.query(IncidentEvent).filter(
+            IncidentEvent.payload_json.contains(task_id, autoescape=True)
+        )
+        candidates = list(
+            reconciliation_rows(query.order_by(IncidentEvent.id).limit(100), diagnostics)
+        )
     matched = []
     for event_id, _, payload in candidates:
         claim = payload.get("_team_claim") or {}

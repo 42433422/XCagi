@@ -124,6 +124,13 @@ def _run_store_step(
             "requires_reconciliation": bool(original),
             "self_maintenance_retry_attempts": 0,
         }
+        source = {
+            "kind": "self_maintenance",
+            "run_id": run_id,
+            "request_id": extra.get("request_id"),
+            "step": step_name,
+            "task_brief_sha256": handoff_digest(task_text),
+        }
         metadata = {
             "task_id": original,
             "management_dispatch": {
@@ -133,13 +140,7 @@ def _run_store_step(
                     if original
                     else "review_source_before_submit"
                 ),
-                "source_record": {
-                    "kind": "self_maintenance",
-                    "run_id": run_id,
-                    "request_id": extra.get("request_id"),
-                    "step": step_name,
-                    "task_brief_sha256": handoff_digest(task_text),
-                },
+                "source_record": source,
             },
         }
         if step_name == "code" and not original:
@@ -150,7 +151,7 @@ def _run_store_step(
             path = store.ledger_path().with_suffix(".handoff")
             path.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
-                f.write(store._dumps_ledger({"source": metadata["management_dispatch"]["source_record"], "task": task_text}))
+                f.write(store._dumps_ledger({"source": source, "task": task_text}))
             os.replace(f.name, path)
         return result, False, reason, metadata, "", 0, 0
     return _run_step_with_inner_retries(
