@@ -141,6 +141,13 @@ List<String> moduleQueries(Map data, String id) => {
               action['action'].toString().substring(6)
     }.toList();
 
+// The module's own business response narrows the general tool catalog.
+bool moduleTabVisible(String id, String tab, Map grants) => switch ((id, tab)) {
+  ('xcagi-scm', 'warehouses' || 'suppliers') => grants['can_create'] == true,
+  ('xcagi-bi', 'orders') => grants['can_drilldown'] == true,
+  _ => true,
+};
+
 class ModuleWorkspace extends StatefulWidget {
   const ModuleWorkspace(this.repo, this.item, {super.key});
   final MobileRepository repo;
@@ -153,6 +160,7 @@ class _ModuleWorkspaceState extends State<ModuleWorkspace> {
   String get id => widget.item.id;
   late final session = NativeWorkspaceSession(widget.repo.client);
   final sections = <String, String>{};
+  final grants = <String, bool>{};
   final cursors = [''];
   int page = 1, firstPageCount = 0;
   String section = '';
@@ -188,6 +196,15 @@ class _ModuleWorkspaceState extends State<ModuleWorkspace> {
     if (!session.active) throw StateError('账号已切换');
     if (result.isEmpty || result['success'] == false || result['error'] != null) {
       throw StateError((result['message'] ?? result['error'] ?? '查询失败').toString());
+    }
+    if (path == 'plan' || path == 'report') {
+      if (mounted && section == path) {
+        setState(() {
+          for (final key in ['can_create', 'can_drilldown']) {
+            grants[key] = result[key] == true;
+          }
+        });
+      }
     }
     return result['data'] is Map ? result['data'] as Map : result;
   }
@@ -259,6 +276,7 @@ class _ModuleWorkspaceState extends State<ModuleWorkspace> {
   @override
   Widget build(BuildContext context) {
     final c = AppTheme.colors(context);
+    final tabs = sections.keys.where((s) => moduleTabVisible(id, s, grants));
     return Scaffold(
         backgroundColor: c.page,
         appBar: AppBar(
@@ -266,12 +284,12 @@ class _ModuleWorkspaceState extends State<ModuleWorkspace> {
             actions: [IconButton(tooltip: '刷新', onPressed: reload, icon: const Icon(Icons.refresh))]),
         body: SafeArea(
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          if (sections.length > 1)
+          if (tabs.length > 1)
             SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(children: [
-                  for (final s in sections.keys)
+                  for (final s in tabs)
                     Padding(
                         padding: const EdgeInsets.only(right: 8),
                         child: ChoiceChip(
@@ -327,6 +345,8 @@ class _ModuleWorkspaceState extends State<ModuleWorkspace> {
                         if (total is int) Text('共 $total 条')
                       ]),
                       const SizedBox(height: 12),
+                      if (id == 'xcagi-scm' && grants['can_create'] == false)
+                        const Text('当前可查看补货计划。选择供应商和仓库需采购单创建及查看权限。'),
                       if (id == 'xcagi-long-recorder') const Text('请在 Windows 或 macOS 客户端开始录屏。'),
                       ...fields(model),
                       if (page > 1 || next)

@@ -62,6 +62,14 @@ Future<void> _show(
 }
 
 void main() {
+  test('business permissions restrict purchase selectors and BI drilldown', () {
+    for (final key in ['suppliers', 'warehouses']) {
+      expect(moduleTabVisible('xcagi-scm', key, {}), isFalse);
+      expect(moduleTabVisible('xcagi-scm', key, {'can_create': true}), isTrue);
+    }
+    expect(moduleTabVisible('xcagi-wms', 'warehouses', {}), isTrue);
+    expect(moduleTabVisible('xcagi-bi', 'orders', {'can_drilldown': false}), isFalse);
+  });
   test('only expose registered read actions for the installed module', () {
     expect(moduleQueries({'ai_tools': [
       {'tool_id': 'mod__other', 'actions': [{'action': 'query_other', 'read_only': true}]},
