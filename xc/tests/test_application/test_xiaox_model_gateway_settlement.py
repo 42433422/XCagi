@@ -624,6 +624,27 @@ def test_live_candidate_list_cannot_expand_the_tasks_bound_authorization(gateway
     assert post(client).status_code == 409 and not calls
 
 
+@pytest.mark.parametrize("vendor", ["xiaomi", "local"])
+def test_text_budget_keeps_original_opaque_request_separate_from_wire(gateway, vendor, mocker):
+    route = replace(gateway[-1].state.xiaox_model_route, upstream_vendor=vendor)
+    estimate = mocker.patch("app.domain.neuro.cognition.token_estimator.estimate_tokens", return_value=1)
+    history = [
+        {"type": "reasoning", "encrypted_content": "provider-record"},
+        {"type": "compaction", "encrypted_content": "provider-summary"},
+        {"role": "user", "content": [{"type": "input_image", "image_url": "image-bytes"}]},
+    ]
+    body = {"input": history, "prompt": {"variables": {"type": "input_file", "file_data": "file-bytes"}}}
+    original = json.dumps(body)
+    prepared = model_gateway._prepare_body(body, route)
+    assert json.dumps(body) == original and prepared["prompt"] == body["prompt"]
+    assert prepared["input"] == (history[2:] if vendor == "xiaomi" else history)
+    estimate_text = json.loads(estimate.call_args.args[0])
+    assert estimate_text["input"][-1]["content"] == [{"type": "input_image"}]
+    assert estimate_text["prompt"]["variables"] == {"type": "input_file"}
+    assert all("encrypted_content" not in item for item in estimate_text["input"])
+    assert not model_gateway._portable_fallback_body({"input": history})
+
+
 def test_plain_business_file_identifiers_do_not_block_a_self_contained_tool_history():
     from app.infrastructure.xiaox.model_gateway import _portable_fallback_body
 
@@ -644,6 +665,12 @@ def test_plain_business_file_identifiers_do_not_block_a_self_contained_tool_hist
         ],
     }
     assert _portable_fallback_body(body)
+    call, result = body["input"]
+    assert _portable_fallback_body({"input": [result, call]})
+    assert not _portable_fallback_body({"input": [{**call, "encrypted_function_args": ["state"]}, result]})
+    assert not _portable_fallback_body({"input": [result, {"type": []}]})
+    with pytest.raises(TypeError):
+        _portable_fallback_body({"input": [{"type": []}]})
     assert not _portable_fallback_body({**body, "prompt": {"id": "provider-template"}})
 
 

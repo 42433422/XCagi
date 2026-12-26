@@ -673,6 +673,7 @@ def _verify_execution_target(
     from app.application.elt.row_verification import _execution_rows_current
     from app.application.elt.service_history import HistoryServiceMixin
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
+    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
     returned = output.get("data")
     if not isinstance(returned, dict) or returned.get("run_id") != params.get("run_id"):
@@ -855,6 +856,8 @@ def _verify_execution_target(
                 scope="current_elt_business_rows",
                 business_effect_verified=True,
             )
+    except (AgentModAuthorizationError, PermissionError):
+        return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
     except (EltError, ValueError):
         return _report("failed", "result_business_state_mismatch", "elt_execution")
     except LookupError:
@@ -862,5 +865,3 @@ def _verify_execution_target(
             "elt execution verification lookup failed", exc_info=True
         )
         return _report("inconclusive", "result_verifier_unavailable", "elt_execution")
-    except PermissionError:
-        return _report("inconclusive", "result_read_permission_unavailable", "task_scope")

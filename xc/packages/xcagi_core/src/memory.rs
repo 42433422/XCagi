@@ -88,3 +88,23 @@ impl MemoryQuery {
         Ok(scored.into_iter().take(limit).map(|(_, hit)| hit).collect())
     }
 }
+
+/// Original row indices, end exclusive. Never split a long row across receipts.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn table_batches(lengths: Vec<usize>, target: usize) -> Vec<(usize, usize)> {
+    let mut batches = Vec::new();
+    let (mut first, mut used) = (0, 0usize);
+    for (i, length) in lengths.iter().enumerate() {
+        let width = length.saturating_add(1);
+        if i > first && (used.saturating_add(width) > target || i - first == 80) {
+            batches.push((first, i));
+            first = i;
+            used = 0;
+        }
+        used = used.saturating_add(width);
+    }
+    if first < lengths.len() {
+        batches.push((first, lengths.len()));
+    }
+    batches
+}

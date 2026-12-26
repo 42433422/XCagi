@@ -48,6 +48,16 @@ def _ingest(
     return result["document"]["document_id"]
 
 
+def test_sheet_chunks_cover_source_without_repeating_the_first_row(tmp_path):
+    text = "# sheet:出货\n" + "\n".join(f"R{i} | 客户 | {i}" for i in range(1, 181))
+    service = _service(tmp_path)
+    _ingest(service, text=text)
+    chunks = service._repository.read_committed_dataset("kb")["chunks"]
+    assert len(chunks) >= 3
+    assert "\n".join(c["text"] for c in chunks) == text
+    assert all(c["text"] == text[c["char_start"]:c["char_end"]] for c in chunks)
+
+
 def test_ingest_receipt_counts_only_target_document_vectors(tmp_path) -> None:
     service = DatasetRagApplicationService(
         storage_path=tmp_path / "datasets.json",
