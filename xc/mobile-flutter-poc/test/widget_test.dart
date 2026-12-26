@@ -2107,7 +2107,7 @@ void main() {
     expect(find.text('连接'), findsOneWidget);
     expect(
       tester.getSize(find.byKey(const ValueKey('we_block_button_连接'))).height,
-      44,
+      48,
     );
     final connectButton = tester.widget<FilledButton>(
       find.descendant(
@@ -2998,7 +2998,7 @@ void main() {
     expect(find.text('驳回'), findsOneWidget);
     expect(find.byType(WeBlockButton), findsOneWidget);
     expect(find.byType(WeBlockOutlinedButton), findsOneWidget);
-    expect(tester.getSize(find.byType(FilledButton).last).height, 44);
+    expect(tester.getSize(find.byType(FilledButton).last).height, 48);
     expect(tester.getSize(find.byType(OutlinedButton).last).height, 48);
 
     await tester.tap(find.text('驳回'));
@@ -5853,7 +5853,7 @@ class _FakeStreamingChatRepository extends _FakeRealtimeRepository {
     bool cacheUserMessage = true,
     int userId = 0,
     List<ChatMessage> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -5897,7 +5897,7 @@ class _FakeFailThenStreamingRepository extends _FakeRealtimeRepository {
     bool cacheUserMessage = true,
     int userId = 0,
     List<ChatMessage> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {

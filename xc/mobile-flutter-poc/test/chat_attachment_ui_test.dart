@@ -75,7 +75,7 @@ class _Repository extends MobileRepository {
     int userId = 0,
     List<ChatMessage> recentMessages = const [],
     bool cacheUserMessage = true,
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
     void Function(RelayTaskProgress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -101,7 +101,7 @@ class _Repository extends MobileRepository {
     required List<MobileChatAttachment> attachments,
     required String idempotencyKey,
     List<ChatMessage> recentMessages = const [],
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
   }) async {
     turnKeys.add(idempotencyKey);
     sentBodies.add(body);

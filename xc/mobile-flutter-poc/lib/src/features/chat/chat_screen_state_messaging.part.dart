@@ -35,6 +35,8 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       if (mounted && _chatScopeCurrent && widget.conversation.type == ConversationType.pinnedAssistant) {
         _showMessage(mobileErrorText(error, fallback: '历史对话读取失败，请重新打开'));
       }
+    } finally {
+      if (mounted && _loadingHistory) setState(() => _loadingHistory = false);
     }
     if (mounted && epoch == _chatEpoch && !_chatInvalidated && _chatForeground) {
       if (_messages.any(_hasPendingTurn)) {
@@ -193,6 +195,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     _syncFlyerChat();
 
     try {
+      _replyPhase.value = '正在恢复回复';
       final reply = await repository.resumeRelayTask(
         conversationId: widget.conversation.id,
         onToken: (token) {
@@ -395,8 +398,17 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       }
     }
 
+    _replyPhase.value = resumeOnly ? '正在恢复回复' : '正在发送';
+    void progress(String label) {
+      if (mounted && _chatScopeCurrent && _chatForeground && !_stopRequested &&
+          !firstTokenSeen && _activeAssistantId == assistantId) {
+        _replyPhase.value = label;
+        trace('progress');
+      }
+    }
+
     void receive(String token) {
-      if (!mounted || _stopRequested || _activeAssistantId != assistantId) return;
+      if (!mounted || !_chatScopeCurrent || token.isEmpty || _stopRequested || _activeAssistantId != assistantId) return;
       if (!firstTokenSeen) trace('first_token');
       firstTokenSeen = true;
       _queueStreamToken(assistantId, token);
@@ -413,6 +425,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
               idempotencyKey: idempotencyKey,
               resumeOnly: resumeOnly,
               recentMessages: recentMessages,
+              onProgress: progress,
               onToken: receive)
           : await repository.streamMessage(
               conversation: widget.conversation,
@@ -423,6 +436,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
               resumeOnly: resumeOnly,
               cacheUserMessage: !resumeOnly,
               recentMessages: recentMessages,
+              onProgress: progress,
               onToken: receive,
               onStatus: (progress) {
                 if (!mounted) return;

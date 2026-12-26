@@ -106,7 +106,7 @@ class _Composer extends StatelessWidget {
               : empty ? const SizedBox.shrink() : FilledButton(
                   key: ValueKey(busy),
                   style: FilledButton.styleFrom(
-                    minimumSize: const Size(64, 44), padding: const EdgeInsets.symmetric(horizontal: 14),
+                    minimumSize: const Size(64, 48), padding: const EdgeInsets.symmetric(horizontal: 14),
                     textStyle: textTheme.labelLarge,
                     backgroundColor: busy ? colorScheme.errorContainer : colors.brand,
                     foregroundColor: busy ? colorScheme.onErrorContainer : colorScheme.onPrimary,
@@ -140,13 +140,13 @@ class _Composer extends StatelessWidget {
             if (topContent != null) topContent!,
             if (coreAssistant)
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                padding: const EdgeInsets.symmetric(horizontal: XcagiSpacing.md, vertical: XcagiSpacing.sm),
                 child: ListenableBuilder(
                   listenable: focusNode,
                   builder: (context, child) => AnimatedContainer(
                     key: const ValueKey('core_assistant_composer'),
                     duration: motion, curve: Curves.easeOutCubic,
-                    padding: const EdgeInsets.fromLTRB(7, 7, 7, 6),
+                    padding: const EdgeInsets.all(XcagiSpacing.sm),
                     decoration: BoxDecoration(
                       color: colors.surface, borderRadius: BorderRadius.circular(28),
                       border: Border.all(color: focusNode.hasFocus ? colors.brand.withValues(alpha: .48) : colors.divider, width: .7),
@@ -208,7 +208,7 @@ class _Composer extends StatelessWidget {
                     Expanded(
                       child: Container(
                         key: const ValueKey('chat_composer_input_surface'),
-                        constraints: const BoxConstraints(minHeight: 44),
+                        constraints: const BoxConstraints(minHeight: 48),
                         decoration: BoxDecoration(
                           color: colors.surfaceHigh,
                           borderRadius: BorderRadius.circular(XcagiShapeTokens.extraLarge),

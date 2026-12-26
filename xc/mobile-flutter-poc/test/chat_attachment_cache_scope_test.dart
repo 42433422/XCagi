@@ -146,7 +146,7 @@ class _ReplyApi extends MobileApiClient {
       String? sessionId,
       int userId = 0,
       List<Map<String, String>> recentMessages = const [],
-      void Function(String)? onToken}) async {
+      void Function(String)? onProgress, void Function(String)? onToken}) async {
     normalCalls++;
     await beforeNormalReply?.call();
     return 'private ordinary reply';
@@ -161,7 +161,7 @@ class _ReplyApi extends MobileApiClient {
           required List<MobileChatAttachment> attachments,
           required String idempotencyKey,
           List<Map<String, String>> recentMessages = const [],
-          void Function(String)? onToken}) async =>
+          void Function(String)? onProgress, void Function(String)? onToken}) async =>
       'private attachment reply';
 }
 

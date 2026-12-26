@@ -341,7 +341,7 @@ class EmployeeChatRoutes:
             async def sse_gen():
                 try:
                     yield ports.sse_line(
-                        {"type": "token", "text": f"已连接员工 {pid}，正在思考..."}
+                        {"type": "tool_progress", "phase": "started", "turn_id": turn_id}
                     )
 
                     turn = asyncio.create_task(asyncio.to_thread(execute_turn))

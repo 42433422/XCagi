@@ -106,29 +106,73 @@ class _ChatRichBody extends StatelessWidget {
   }
 }
 
-// Interpolate only newly received text. Never replay history or delay the final receipt.
-class _LiveReply extends StatelessWidget {
-  const _LiveReply({required this.text, required this.style});
-  final String text;
-  final TextStyle style;
+// Animate only a mounted live row. The receipt, actions and history stay authoritative.
+class _LiveReply extends StatefulWidget {
+  const _LiveReply({required super.key, required this.body, required this.live, this.progress});
+  final _ChatRichBody body;
+  final bool live;
+  final ValueNotifier<String>? progress;
+
+  @override
+  State<_LiveReply> createState() => _LiveReplyState();
+}
+
+class _LiveReplyState extends State<_LiveReply> with SingleTickerProviderStateMixin {
+  AnimationController? _reveal;
+  List<String> _units = const [];
+
+  @override
+  void didUpdateWidget(_LiveReply old) {
+    super.didUpdateWidget(old);
+    final text = widget.body.text;
+    if (old.body.text == text) return;
+    final reveal = _reveal;
+    reveal?.stop();
+    if (!old.live || text.length <= 6 || text.length > 16384 ||
+        !text.startsWith(old.body.text) || AppTheme.motionDuration(context) == Duration.zero) {
+      _units = const [];
+      return;
+    }
+    final shown = _units.isEmpty ? old.body.text.characters.length : reveal!.value.floor();
+    _units = text.characters.toList();
+    final end = _units.length;
+    final start = min(end, max(shown, 6));
+    final controller = _reveal ??= AnimationController.unbounded(vsync: this);
+    controller.value = start.toDouble();
+    if (end > start) {
+      controller.animateTo(end.toDouble(), duration: Duration(milliseconds: min(720, (end - start) * 9)));
+    }
+  }
+
+  @override
+  void dispose() {
+    _reveal?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    if (text.isEmpty) return Text('正在发送…', style: style);
-    final length = text.length;
-    if (length < 12 || length > 16384 || MediaQuery.disableAnimationsOf(context)) {
-      return Text(text, style: style);
+    final body = widget.body;
+    final phase = widget.progress;
+    if (widget.live && body.text.isEmpty && phase != null) {
+      return ValueListenableBuilder<String>(
+        valueListenable: phase,
+        builder: (context, label, _) => Semantics(liveRegion: true, child: AnimatedSwitcher(
+          duration: AppTheme.motionDuration(context),
+          layoutBuilder: (current, _) => current ?? const SizedBox.shrink(),
+          child: Text('$label…', key: ValueKey(label), style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: AppTheme.colors(context).textSecondary)),
+        )),
+      );
     }
-    final units = text.characters;
-    final end = units.length;
-    return TweenAnimationBuilder<int>(
-      tween: IntTween(begin: min(end, 6), end: end),
-      duration: const Duration(milliseconds: 240),
-      builder: (_, value, child) {
-        final count = max(value, end - 120);
-        return Text(count >= end ? text : units.take(count).toString(), style: style);
-      },
-    );
+    if (_units.isEmpty || AppTheme.motionDuration(context) == Duration.zero) {
+      return widget.live ? Text(body.text, style: body.style) : body;
+    }
+    final reveal = _reveal!;
+    return AnimatedBuilder(animation: reveal, builder: (context, _) {
+      if (!widget.live && !reveal.isAnimating) return body;
+      return Text(_units.take(reveal.value.floor()).join(), style: body.style);
+    });
   }
 }
 
@@ -146,6 +190,7 @@ class MessageBubble extends StatelessWidget {
     required this.onDelete,
     this.onResend,
     this.observing = false,
+    this.progress,
     this.feedback,
     this.relayProgress,
     this.cancellingRelay = false,
@@ -156,6 +201,7 @@ class MessageBubble extends StatelessWidget {
 
   final ChatMessage message;
   final bool observing;
+  final ValueNotifier<String>? progress;
   final Widget? feedback;
   final ConversationItem conversation;
   final bool showAvatar;
@@ -215,9 +261,9 @@ class MessageBubble extends StatelessWidget {
             : colors.surface;
     final textColor = isUser && !core ? colors.chatUserBubbleText : colors.textPrimary;
     final bodyStyle = TextStyle(color: textColor, fontSize: core ? 16 : 15, height: 1.6, letterSpacing: 0);
-    final visibleBody = message.status == ChatDeliveryStatus.sending
-        ? '${message.body}\u200B▌'
-        : message.body;
+    final live = !isUser && (observing || message.status == ChatDeliveryStatus.sending);
+    final body = _ChatRichBody(text: message.body, style: bodyStyle,
+        formatProse: openReply && message.body.length <= 32768, codeBackground: colors.surfaceHigh);
     final quote = message.quote?.trim() ?? '';
     final timeText = _formatBubbleTimeText(message.timeText);
     final completed = openReply && message.status == ChatDeliveryStatus.sent && message.body.isNotEmpty;
@@ -313,17 +359,10 @@ class MessageBubble extends StatelessWidget {
                               ),
                               const SizedBox(height: 8),
                             ],
-                            if (openReply && (observing || message.status == ChatDeliveryStatus.sending))
-                              _LiveReply(text: message.body, style: bodyStyle)
-                            else if (message.status == ChatDeliveryStatus.sending && message.body.length > 16384)
-                              Text(visibleBody, style: bodyStyle)
+                            if (live || (!isUser && message.status == ChatDeliveryStatus.sent))
+                              _LiveReply(key: ValueKey(message.id), body: body, live: live, progress: progress)
                             else
-                              _ChatRichBody(
-                                text: visibleBody,
-                                formatProse: openReply && message.status != ChatDeliveryStatus.sending && message.body.length <= 32768,
-                                codeBackground: colors.surfaceHigh,
-                                style: bodyStyle,
-                              ),
+                              body,
                             if (toolCalls.isNotEmpty &&
                                 onShowTimeline != null) ...[
                               const SizedBox(height: 10),

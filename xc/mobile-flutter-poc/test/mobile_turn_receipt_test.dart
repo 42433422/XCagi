@@ -47,6 +47,9 @@ void main() {
         }
         request.response.headers.contentType =
             ContentType('text', 'event-stream', charset: 'utf-8');
+        request.response.write('data: {"type":"tool_progress","phase":"accepted","turn_id":"other"}\n\n'
+            'data: {"type":"tool_progress","phase":"accepted","label":"private"}\n\n'
+            'data: {"type":"model_activity"}\n\n');
         if (replay) request.response.write('id: 7\n');
         request.response.write('data: {"type":"token","text":"partial"}\n\n');
         if (event != null) request.response.write('data: ${jsonEncode(event)}\n\n');
@@ -86,7 +89,11 @@ void main() {
     final result = {'success': true, 'run_id': 'trace', 'response': '你好',
       'data': {'action': 'chat_reply', 'lane': 'direct', 'agent_run_id': 'trace'}};
     event = {'type': 'done', 'turn_id': 'original-turn', 'result': result};
-    expect(await api.streamChat('hi', sessionId: 'session-1', idempotencyKey: 'original-turn'), '你好');
+    final phases = <String>[], tokens = <String>[];
+    expect(await api.streamChat('hi', sessionId: 'session-1', idempotencyKey: 'original-turn',
+        onProgress: phases.add, onToken: tokens.add), '你好');
+    expect(phases, ['已收到，正在准备', '正在生成回复']);
+    expect(tokens, ['partial']);
     expect(methods, ['POST']);
     expect(() => chatReceiptText({...result, 'pending_approval': true}, 'original-turn', ''),
         throwsA(isA<MobileApiException>()));

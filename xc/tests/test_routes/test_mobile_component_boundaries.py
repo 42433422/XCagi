@@ -332,7 +332,8 @@ async def test_independent_employee_component_streams_configured_executor(
             headers=actor.headers,
         )
     assert response.status_code == 200
-    assert [event["type"] for event in _events(response.text)] == ["token", "token", "done"]
+    assert [event["type"] for event in _events(response.text)] == ["tool_progress", "token", "done"]
+    assert _events(response.text)[0] == {"type": "tool_progress", "phase": "started", "turn_id": "mobile-turn"}
     assert _events(response.text)[-1]["result"]["response"] == "configured reply"
     assert execute.call_args.kwargs["user_id"] == 71
     assert execute.call_args.kwargs["workspace_root"] is None
@@ -517,7 +518,7 @@ async def test_employee_stream_close_before_work_does_not_start_thread(monkeypat
     )
     assert isinstance(response, StreamingResponse)
     stream = cast("AsyncGenerator[bytes, None]", response.body_iterator)
-    assert b'"type": "token"' in await anext(stream)
+    assert b'"type": "tool_progress"' in await anext(stream)
     await stream.aclose()
     execute.assert_not_called()
 

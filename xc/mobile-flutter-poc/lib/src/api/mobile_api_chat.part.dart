@@ -106,7 +106,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     required String idempotencyKey,
     bool resumeOnly = false,
     List<Map<String, String>> recentMessages = const [],
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
   }) async {
     final base = await resolveSessionBaseUrl();
     if (resumeOnly) {
@@ -125,7 +125,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     return _streamChat(message,
         sessionId: conversationId,
         recentMessages: recentMessages,
-        onToken: onToken,
+        onProgress: onProgress, onToken: onToken,
         baseUrl: base,
         idempotencyKey: idempotencyKey,
         resumeOnly: resumeOnly,
@@ -160,7 +160,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     bool resumeOnly = false,
     ({String mode, int generation, String base, String sessionId})? approval,
     List<Map<String, String>> recentMessages = const [],
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) =>
       _streamChat(message,
           sessionId: sessionId,
@@ -169,14 +169,14 @@ abstract class _ApiChatBase extends _ApiWorkBase {
           resumeOnly: resumeOnly,
           approval: approval,
           recentMessages: recentMessages,
-          onToken: onToken);
+          onProgress: onProgress, onToken: onToken);
 
   Future<String> _streamChat(
     String message, {
     String? sessionId,
     int userId = 0,
     List<Map<String, String>> recentMessages = const [],
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
     String? baseUrl,
     List<String> attachmentUploadIds = const [],
     ({String mode, int generation, String base, String sessionId})? approval,
@@ -223,7 +223,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       userId: userId,
       emptyReply: '（无回复）',
       streamError: 'stream error',
-      onToken: onToken,
+      onProgress: onProgress, onToken: onToken,
     );
   }
 
@@ -241,7 +241,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     required String emptyReply,
     required String streamError,
     bool allowTypedLegacyFrames = false,
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
     final bytes = utf8.encode(jsonEncode(body));
     final host = path == XcagiMobileEndpoints.aiChatStream;
@@ -284,6 +284,20 @@ abstract class _ApiChatBase extends _ApiWorkBase {
           final eventType = json['type']?.toString() ?? '';
           if (host && json['turn_id'] != null && json['turn_id'] != turnId) continue;
           switch (eventType) {
+            case 'tool_progress':
+            case 'model_activity':
+            case 'tool_call':
+              final phase = eventType == 'tool_progress' ? json['phase'] : eventType;
+              final label = switch (phase) {
+                'accepted' => '已收到，正在准备',
+                'started' || 'running' => '正在处理',
+                'queued' => '正在排队',
+                'model_activity' => '正在生成回复',
+                'tool_call' => '正在使用工具',
+                _ => null,
+              };
+              if (label != null && buffer.isEmpty) onProgress?.call(label);
+              break;
             case 'token':
               final token = json['text']?.toString() ?? '';
               if (token.isNotEmpty) {
@@ -472,7 +486,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     int userId = 0,
     String idempotencyKey = '',
     bool resumeOnly = false,
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
   }) async {
     final generation = _authGeneration;
     final base = await resolveSessionBaseUrl();
@@ -503,7 +517,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       emptyReply: '（员工未回复）',
       streamError: '员工对话流错误',
       allowTypedLegacyFrames: true,
-      onToken: onToken,
+      onProgress: onProgress, onToken: onToken,
     );
   }
 

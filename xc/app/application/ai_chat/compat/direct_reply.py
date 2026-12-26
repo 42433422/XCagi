@@ -652,14 +652,16 @@ async def direct_reply(
             payload["data"]["model_called"] = False
             return await trace(payload)
         binding = context.get("_actor_authorization")
-        platform = isinstance(binding, dict) and await asyncio.to_thread(platform_read_allowed, context)
-        capabilities = ""
-        if (
-            isinstance(binding, dict)
-            and not visual
-            and body.source not in ("douyin_comment", "douyin_guest")
-        ):
-            capabilities = await asyncio.to_thread(_capability_summary, context)
+        platform, capabilities, reference = False, "", ""
+        if isinstance(binding, dict):
+            # Independent owner-scoped reads share the turn, never a cross-turn cache.
+            query = str(context.get("memory_recall_query") or body.message)
+            inventory = not visual and body.source not in ("douyin_comment", "douyin_guest")
+            platform, capabilities, reference = await asyncio.gather(
+                asyncio.to_thread(platform_read_allowed, dict(context)),
+                asyncio.to_thread(_capability_summary, dict(context)) if inventory else asyncio.sleep(0, result=""),
+                asyncio.to_thread(_personal_recall, dict(context), query),
+            )
         if bound:
             from app.application.ai_chat.dialogue_memory import recent_conversation_messages
 
@@ -685,9 +687,6 @@ async def direct_reply(
                 "精确复制索引中的工具和动作，不用平台汇总替代，不编造必填参数。"
                 "写入、多步、需审批或标记为enterprise的动作仍返回enterprise。"
             )
-        reference = await asyncio.to_thread(
-            _personal_recall, context, str(context.get("memory_recall_query") or body.message)
-        ) if isinstance(binding, dict) else ""
         if reference or (bound and len(messages) > 2):
             messages[0]["content"] += (
                 "仅处理本轮请求。若输入包含 request，只回答 request。history 只在当前追问需要时用于理解指代。"

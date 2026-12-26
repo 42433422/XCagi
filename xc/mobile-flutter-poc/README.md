@@ -3,7 +3,7 @@
 已安装模块页复用 [Flutter Material 3](https://github.com/flutter/flutter/tree/3.44.7/packages/flutter/lib/src/material) 的 ChoiceChip、ExpansionTile 和 ListView（3.44.7，BSD-3-Clause），按登录账号读取授权查询，业务数据请求绑定模块。
 
 
-AI 市场复用 [Flutter 3.44.7](https://github.com/flutter/flutter/tree/3.44.7) 的 Material 分段选择、列表和底部详情面板（BSD-3-Clause），沿用宿主目录和权限。
+对话动画、进度反馈、公共按钮和 AI 市场复用 [Flutter 3.44.7](https://github.com/flutter/flutter/tree/3.44.7) 的 Material 分段选择、列表和底部详情面板（BSD-3-Clause），沿用宿主目录和权限。
 
 > **2026-07-18**：本目录是唯一移动端实现与交付主线。独立 Kotlin、SwiftUI、HarmonyOS 产品工程已删除。
 >

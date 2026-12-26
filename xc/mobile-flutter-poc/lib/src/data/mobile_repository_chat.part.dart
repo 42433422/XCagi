@@ -129,7 +129,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
     required String idempotencyKey,
     bool resumeOnly = false,
     List<ChatMessage> recentMessages = const [],
-    void Function(String)? onToken,
+    void Function(String)? onProgress, void Function(String)? onToken,
   }) async {
     if (conversation.type != ConversationType.pinnedAssistant) {
       throw const MobileRepositoryException('请在小C对话中处理附件');
@@ -151,7 +151,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
           idempotencyKey: idempotencyKey,
           resumeOnly: resumeOnly,
           recentMessages: _recentChatContext(recentMessages),
-          onToken: onToken);
+          onProgress: onProgress, onToken: onToken);
     } on MobileApiException catch (error) {
       if (!resumeOnly && error.errorCode == 'CHAT_RECEIPT_PENDING') {
         await cache(ChatRole.assistant, error.message, status: ChatDeliveryStatus.pending);
@@ -289,7 +289,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
     bool resumeOnly = false,
     List<ChatMessage> recentMessages = const [],
     bool cacheUserMessage = true,
-    void Function(String token)? onToken,
+    void Function(String)? onProgress, void Function(String token)? onToken,
     void Function(RelayTaskProgress progress)? onStatus,
     bool Function()? isCancelled,
   }) async {
@@ -328,7 +328,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         if (dispatch.isNotEmpty) {
           final reply = dispatch['channel'] == 'relay'
               ? await _readRelayTurn(conversationId: conversation.id, dispatch: dispatch,
-                  requireScope: requireScope, onToken: onToken, onStatus: onStatus,
+                  requireScope: requireScope, onStatus: onStatus,
                   isCancelled: isCancelled)
               : await _client.readSuperEmployeeTurn(tool: tool, conversationId: conversation.id,
                   idempotencyKey: idempotencyKey, baseUrl: '${dispatch['base_url']}',
@@ -370,7 +370,7 @@ abstract class _RepoChatBase extends _RepoRelayBase {
             },
             onStatus: (status) {
               if (isCancelled != null && isCancelled()) return;
-              onToken?.call('\n$status\n');
+              onProgress?.call(status);
             },
             isCancelled: isCancelled,
           );
@@ -427,7 +427,6 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         conversationId: conversation.id,
         message: text,
         dispatch: relayDispatch,
-        onToken: onToken,
         onStatus: onStatus,
         isCancelled: isCancelled,
         requireScope: requireScope,
@@ -452,12 +451,12 @@ abstract class _RepoChatBase extends _RepoRelayBase {
           ? await _client.streamEmployeeChat(message: text, approval: resumeOnly ? null : approval,
               employeeId: employeeRef.employeeId, modId: employeeRef.modId,
               conversationId: conversation.id, userId: effectiveUserId,
-              idempotencyKey: idempotencyKey, resumeOnly: resumeOnly, onToken: onToken)
+              idempotencyKey: idempotencyKey, resumeOnly: resumeOnly, onProgress: onProgress, onToken: onToken)
           : await _client.streamChat(text, sessionId: conversation.id,
               approval: conversation.type == ConversationType.pinnedAssistant && !resumeOnly ? approval : null,
               userId: effectiveUserId, idempotencyKey: idempotencyKey,
               resumeOnly: resumeOnly, recentMessages: _recentChatContext(recentMessages),
-              onToken: onToken);
+              onProgress: onProgress, onToken: onToken);
     } on MobileApiException catch (error) {
       if (!resumeOnly && error.errorCode == 'CHAT_RECEIPT_PENDING') {
         await cache(ChatRole.assistant, error.message, status: ChatDeliveryStatus.pending);
@@ -497,14 +496,12 @@ abstract class _RepoChatBase extends _RepoRelayBase {
         toolLabel: toolLabel,
       ),
     );
-    onToken?.call('思考中...');
     final reply = await _pollRelayTask(
       taskId: taskId,
       baseUrl: base,
       expectedConnectionBase: base,
       toolLabel: toolLabel,
       conversationId: conversationId,
-      onToken: onToken,
       onStatus: onStatus,
       isCancelled: isCancelled,
       requireScope: requireScope,
