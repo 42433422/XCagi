@@ -383,7 +383,7 @@ def _reconcile_result_notices(*, repository, stopped, cursor):
         rows = list(
             db.scalars(
                 select(AgentTaskExecutionRecord.run_id)
-                .join(AgentRunRecord, AgentRunRecord.run_id == AgentTaskExecutionRecord.run_id)
+                .outerjoin(AgentRunRecord, AgentRunRecord.run_id == AgentTaskExecutionRecord.run_id)
                 .where(
                     AgentTaskExecutionRecord.result_notice_pending.is_(True),
                     (AgentTaskExecutionRecord.state.in_(("completed", "succeeded")))
