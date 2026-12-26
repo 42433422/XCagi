@@ -22,8 +22,8 @@ def contract_root() -> Path:
 
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
-    # Catalog categories, employee trials and signed archives (including model routing through 905ecf72a1).
-    "modstore_server": "a4070875149516c0144733a84b6e7f830cf99129",
+    # Catalog categories, employee trials and signed archives (including customer service through 77108b70bc).
+    "modstore_server": "17740ab4ef2b36f70f21ecbfb540ab2c4a25ebb6",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 
