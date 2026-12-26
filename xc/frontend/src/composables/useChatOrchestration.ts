@@ -344,9 +344,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     observingRun.value = false
     observedTurn?.controller.abort()
     observedTurn?.stream?.close()
-    if (observedTurn?.reconnectTimer !== undefined) window.clearTimeout(observedTurn.reconnectTimer)
-    if (observedTurn?.receiptTimer !== undefined) window.clearTimeout(observedTurn.receiptTimer)
-    if (observedTurn?.idleTimer !== undefined) window.clearTimeout(observedTurn.idleTimer)
+    for (const timer of [observedTurn?.reconnectTimer, observedTurn?.receiptTimer, observedTurn?.idleTimer]) window.clearTimeout(timer)
     observedTurn = undefined
   }
 
@@ -364,7 +362,12 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       if (typeof row.metadata === 'string') {
         try { metadata = asRecord(JSON.parse(row.metadata)) } catch { continue }
       }
-      if (asRecord(metadata.business_harness).queued_reply !== true) continue
+      const extras = chatMessageExtrasFromServerRow(row)
+      if (extras.workflowAction === 'completed' && statuses.value[body.id] === 'waiting') {
+        chatSessionActivity.forSession(body.id).setStatus('ready')
+        return
+      }
+      if (!extras.approvalCard && asRecord(metadata.business_harness).queued_reply !== true) return
       const pending = readActiveChatTurn({ active_turn: metadata.summary })
       if (pending) return observeActiveTurn(pending, { revision, resume: false })
     }
@@ -588,8 +591,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
             const snapshot = (await readRunSnapshot())?.data
             if (!isCurrent() || controller.signal.aborted || snapshot?.run_id !== turn.runId || !Array.isArray(snapshot.events)) return
             if (snapshot.events.some(event => event.run_id !== turn.runId || !event.event_id)) return
-            const baseline = asArray<AgentRunEvent>(snapshot.events).filter(event => event.run_id === turn.runId && event.event_id)
-            restoreEvents(baseline)
+            restoreEvents(snapshot.events)
             checkRunStatus(snapshot.status)
             observation.stageDue = true
             void agentTaskRuntime.refreshTasks().catch(() => undefined)
@@ -669,14 +671,15 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     const index = messages.value.indexOf(message)
     if (observedTurn !== observation || !observation.isCurrent() || index < 0) return
     const execution = payload ? readChatExecution(payload) : undefined
-    const card = payload ? parseApprovalCardFromPayload(payload) : undefined
+    const saved = chatMessageExtrasFromServerRow(savedMessage)
+    const card = payload ? parseApprovalCardFromPayload(payload) : saved.approvalCard
     const runtimeContinuation = payload ? runtimeContinuationFromPayload(payload) : undefined
     const files = payload ? readRuntimeOutputDownloads(payload) : []
-    applyPlainTextToMessageIndex(index, text, { ...(savedMessage ? chatMessageExtrasFromServerRow(savedMessage) : {}),
+    applyPlainTextToMessageIndex(index, text, { ...saved,
       workflowAction: action, ...(execution ? { execution } : {}), ...(card ? { approvalCard: card } : {}),
       ...(runtimeContinuation ? { runtimeContinuation } : {}), ...(files.length ? { outputArtifacts: files } : {}) })
     if (message.approvalCard && !message.approvalCard.status) message.approvalCard.status = 'pending'
-    if (!runtimeContinuation && !chatMessageExtrasFromServerRow(savedMessage).runtimeContinuation) delete message.runtimeContinuation
+    if (!runtimeContinuation && !saved.runtimeContinuation) delete message.runtimeContinuation
     delete message.toolProgressLabel
     delete message.waitingHint
     if (message.liveSteps?.length) message.liveSteps = message.liveSteps.filter(step => step.state !== 'running')
@@ -686,35 +689,12 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       : ['failed', 'rejected'].includes(action) ? 'error'
         : ['cancelled', 'interrupted'].includes(action) ? 'stopped'
           : ['waiting_user', 'waiting_approval', 'waiting_auth', 'waiting_input', 'paused'].includes(action) ? 'waiting' : 'review')
-    if (!card && (action === 'waiting_approval' || action === 'waiting_user')) {
-      const target = message
-      void (async () => {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            if (attempt) await new Promise(resolve => setTimeout(resolve, 600))
-            const snapshot = asRecord(await chatApi.getConversation(observation.sessionId, { turn_id: observation.turn.turnId }))
-            const rows = asArray(snapshot.messages).map(asRecord)
-            const saved = [...rows].reverse().find(row => {
-              if (row.role !== 'assistant' && row.role !== 'ai') return false
-              const extras = chatMessageExtrasFromServerRow(row)
-              return extras.turnId === observation.turn.turnId && !!extras.approvalCard
-            })
-            if (!saved) continue
-            const extras = chatMessageExtrasFromServerRow(saved)
-            const idx = messages.value.indexOf(target)
-            if (idx < 0 || !extras.approvalCard) return
-            applyPlainTextToMessageIndex(idx, asString(saved.content), {
-              ...extras, approvalCard: { ...extras.approvalCard, status: 'pending' }, workflowAction: action,
-            })
-            flushMessagesCache()
-            return
-          } catch {
-            // 下轮再试，历史快照未就绪时保留当前等待文案
-          }
-        }
-      })()
-    }
     stopTurnObservation()
+    if (action === 'waiting_approval' || action === 'waiting_user') {
+      // A child approval ends this response stream, but the parent turn still owns delivery.
+      observeActiveTurn({ ...observation.turn, status: 'waiting_approval', message: text },
+        { revision: observation.revision, resume: false })
+    } else if (!card) delete message.approvalCard
     flushMessagesCache()
   }
 
@@ -756,6 +736,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       && ['queued', 'running'].includes(observation.message.workflowAction || ''))
     if (status && !idleCheck) {
       // List reads can finish after the original run has already started.
+      if (observation.message.workflowAction === 'waiting_approval' && ['running', 'queued'].includes(status) && !stageRead) return
       if (status === 'queued' && observation.runStarted && observation.message.workflowAction === 'running') return
       showObservedStatus(observation, status, task?.stage)
       if (status !== 'blocked' && !stageRead) return
@@ -809,18 +790,18 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         finishObservedTurn(observation, 'unknown', '原对话的回执不一致，请核对原任务，勿重复提交。')
         return
       }
-      if (data.success === true && data.durable === true) {
-        const approvalRow = asArray(data.messages).map(asRecord).reverse().find(message => {
-          if (message.role !== 'assistant' && message.role !== 'ai') return false
-          if (typeof message.id !== 'number' || !asString(message.content).trim()) return false
-          const extras = chatMessageExtrasFromServerRow(message)
-          if (extras.turnId !== observation.turn.turnId || !extras.approvalCard) return false
-          return !['confirmed', 'cancelled'].includes(asString(extras.approvalCard.status))
-        })
-        if (approvalRow) {
-          // 任务进入等待确认时立即用已落库的助手消息结束本轮观测，
-          // 让审批卡片直接出现在当前对话里，不需要刷新或切换会话。
-          finishObservedTurn(observation, 'waiting_approval', asString(approvalRow.content), undefined, approvalRow)
+      if (data.success === true && data.durable === true && !observation.terminalDue && data.id === observation.sessionId
+        && (receipt.activeTurn?.status === 'waiting_approval' || (!receipt.activeTurn && activeChatTurnStatus(bindingStatus) === 'waiting_approval'))) {
+        const saved = asArray(data.messages).map(asRecord).reverse().find(row =>
+          (row.role === 'assistant' || row.role === 'ai') && typeof row.id === 'number'
+          && chatMessageExtrasFromServerRow(row).turnId === observation.turn.turnId)
+        const extras = chatMessageExtrasFromServerRow(saved)
+        if (extras.approvalCard && !['confirmed', 'cancelled'].includes(extras.approvalCard.status || '') && asString(saved?.content).trim()) {
+          extras.approvalCard.status ||= 'pending'
+          showObservedStatus(observation, 'waiting_approval')
+          applyPlainTextToMessageIndex(messages.value.indexOf(observation.message), asString(saved?.content),
+            { ...extras, workflowAction: 'waiting_approval' })
+          flushMessagesCache()
           return
         }
       }
@@ -835,7 +816,8 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         if (interimRead && receipt.activeTurn.status === 'running' && data.durable === true
           && data.id === observation.sessionId && typeof data.revision === 'number'
           && binding.turn_id === observation.turn.turnId && binding.run_id === observation.turn.runId) {
-          if (!observation.terminalDue && observation.message.workflowAction === 'queued') {
+          if (!observation.terminalDue && (observation.message.approvalCard || ['queued', 'waiting_approval'].includes(observation.message.workflowAction || ''))) {
+            delete observation.message.approvalCard
             observation.runStarted = true
             showObservedStatus(observation, 'running')
           }
@@ -1466,7 +1448,9 @@ export function useChatOrchestration(options: UseChatViewOptions) {
               childTrace = applyApprovalReceipt(receipt.data, childPending.stepId, childPending.eventId)
             }
           }
-          if (action === 'confirm' && isCurrent()) {
+          if (action === 'confirm' && isCurrent() && parent?.runId && parent.sessionId === scope.sessionId && approvalMessage?.turnId) {
+            observeActiveTurn({ turnId: approvalMessage.turnId, runId: parent.runId, status: 'running', message: '' }, { resume: false })
+          } else if (action === 'confirm' && isCurrent()) {
             // 审批通过后子任务会继续执行；后端原地更新原回复时消息条数不变，需同时比对内容签名。
             let lastSig = ''
             void (async () => {

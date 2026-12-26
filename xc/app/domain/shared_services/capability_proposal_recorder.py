@@ -19,9 +19,9 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 
+from app.desktop_runtime.desktop_runtime_paths import proposal_report_dir
 from app.utils.operational_errors import BOUNDARY_ERRORS
 from app.utils.process_lock import exclusive_file_lock
 from app.utils.time import utc_now_iso as _utc_now
@@ -29,29 +29,18 @@ from app.utils.time import utc_now_iso as _utc_now
 logger = logging.getLogger(__name__)
 
 # 写入路径：CI artifact 与本地可读
-_REPORT_DIR = Path(os.environ.get("CAPABILITY_PROPOSAL_DIR", "test_reports"))
+_REPORT_DIR = proposal_report_dir()
 _PROPOSAL_FILE = _REPORT_DIR / "capability_proposal.jsonl"
 _PROCESSED_FILE = _REPORT_DIR / "capability_proposal_processed.jsonl"
 _DEDUP_WINDOW_SECONDS = 7 * 24 * 3600  # 7 天去重窗口
 
 _file_lock = threading.Lock()
 
-# 跨进程锁等待上限：超过则失败退出，不静默并发写坏提案队列。
-_LOCK_TIMEOUT_SECONDS = 60.0
-
 
 @contextmanager
 def _exclusive_file_lock():
-    """同进程线程锁 + 跨进程文件锁（Windows 走 msvcrt，POSIX 走 fcntl）。"""
-    with _file_lock:
-        _REPORT_DIR.mkdir(parents=True, exist_ok=True)
-        with exclusive_file_lock(
-            _REPORT_DIR / ".capability_proposal.lock",
-            blocking=True,
-            timeout=_LOCK_TIMEOUT_SECONDS,
-            reject_symlink=True,
-        ):
-            yield
+    with _file_lock, exclusive_file_lock(_REPORT_DIR / ".capability_proposal.lock", blocking=True, timeout=60, reject_symlink=True):
+        yield
 
 
 def _normalize(text: Any) -> str:

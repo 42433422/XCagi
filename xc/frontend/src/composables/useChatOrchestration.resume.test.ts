@@ -902,6 +902,28 @@ describe('persisted chat turn observation through the real SDK and task workspac
     expect(originalReply().outputArtifacts).toBeUndefined()
   })
 
+  it('follows the same turn after an approval row is replaced in place', async () => {
+    const reply = originalReply()
+    const waiting = { ...conversation(), active_turn: { ...conversation().active_turn, status: 'waiting_user' },
+      messages: [{ id: 8, role: 'assistant', content: '请审批', metadata: {
+        summary: { turn_id: 'original-turn', run_id: 'original-run', status: 'waiting_user' },
+        ui: { approvalCard: { run_id: 'child', status: 'pending' } },
+      } }],
+    }
+    readReceipt = async () => waiting
+    await vi.advanceTimersByTimeAsync(5100)
+    expect(reply.approvalCard?.run_id).toBe('child')
+    readReceipt = async () => ({ ...waiting, active_turn: conversation().active_turn })
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(reply.workflowAction).toBe('running')
+    expect(reply.approvalCard).toBeUndefined()
+    readReceipt = async () => terminalHistory()
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(reply).toMatchObject({ workflowAction: 'completed', content: '原文件交付已恢复' })
+    expect(reply.approvalCard).toBeUndefined()
+    expect(api.historySessions.value.find(s => s.session_id === 'original')?.activity).toBe('ready')
+  })
+
   it('reads a saved blocked receipt instead of leaving only the progress note', async () => {
     const reply = originalReply()
     taskStatus = 'waiting_user'

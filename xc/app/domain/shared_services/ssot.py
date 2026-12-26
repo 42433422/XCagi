@@ -12,6 +12,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, cast
 
+from app.desktop_runtime.desktop_runtime_paths import proposal_report_dir
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.process_lock import exclusive_file_lock
 
@@ -36,17 +37,10 @@ class _RemoteNotFound(WorkOrderSourceUnavailable):
     """The shared service returned HTTP 404."""
 
 
-_STORE_DIR = Path(
-    os.environ.get("WORK_ORDER_SSOT_DIR")
-    or os.environ.get("CAPABILITY_PROPOSAL_DIR")
-    or "test_reports"
-)
+_STORE_DIR = Path(os.environ.get("WORK_ORDER_SSOT_DIR") or proposal_report_dir())
 _EVENTS_FILE = _STORE_DIR / "work_orders.jsonl"
 
 _file_lock = threading.Lock()
-
-# 跨进程锁等待上限：超过则失败退出，不静默并发写坏事件流。
-_LOCK_TIMEOUT_SECONDS = 60.0
 
 # 状态机常量/折叠/分类等纯逻辑在 work_order_state（app/ 单文件 ≤500 行门禁）；
 # 此处显式重导出，保持既有调用面（wo.WO_STATES / classify_track / _fold ...）不变。
@@ -144,16 +138,8 @@ def _post_authority(path: str, body: dict[str, Any]) -> dict[str, Any] | None:
 
 @contextmanager
 def _exclusive_file_lock():
-    """同进程线程锁 + 跨进程文件锁（Windows 走 msvcrt，POSIX 走 fcntl）。"""
-    with _file_lock:
-        _STORE_DIR.mkdir(parents=True, exist_ok=True)
-        with exclusive_file_lock(
-            _STORE_DIR / ".work_orders.lock",
-            blocking=True,
-            timeout=_LOCK_TIMEOUT_SECONDS,
-            reject_symlink=True,
-        ):
-            yield
+    with _file_lock, exclusive_file_lock(_STORE_DIR / ".work_orders.lock", blocking=True, timeout=60, reject_symlink=True):
+        yield
 
 
 def _append_event(event: dict[str, Any]) -> None:
