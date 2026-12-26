@@ -1,0 +1,53 @@
+{
+  "id": "xcagi-super-trae",
+  "name": "超级员工 · Trae",
+  "mod_category": "base",
+  "version": "1.0.0",
+  "author": "成都修茈科技有限公司",
+  "description": "调用 Trae 拆解开发任务并协作调试，查看本账号的任务记录。仅供管理端管理员使用，需另行配置并授权对应工具。",
+  "artifact": "mod",
+  "scope": "global",
+  "public_listing": true,
+  "primary": false,
+  "dependencies": {
+    "host:super-employee": "==1"
+  },
+  "backend": {
+    "entry": "blueprints",
+    "init": "mod_init"
+  },
+  "hooks": {},
+  "comms": {
+    "exports": []
+  },
+  "tags": [
+    "开发工具",
+    "Trae",
+    "超级员工"
+  ],
+  "required_entitlement_mod_ids": [
+    "xcagi-super-trae"
+  ],
+  "frontend": {
+    "menu": [
+      {
+        "id": "xcagi-super-trae",
+        "label": "超级员工 · Trae",
+        "path": "/mod/xcagi-super-trae/chat",
+        "icon": "fa-terminal"
+      }
+    ],
+    "runtime": {
+      "sdk_version": 1,
+      "source": "frontend/src/index.js",
+      "entry": "frontend/runtime/index.js",
+      "routes": [
+        {
+          "path": "/mod/xcagi-super-trae/chat",
+          "title": "超级员工 · Trae"
+        }
+      ],
+      "compiler": "vue"
+    }
+  }
+}
