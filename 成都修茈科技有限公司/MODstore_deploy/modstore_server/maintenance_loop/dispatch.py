@@ -142,6 +142,16 @@ def _run_store_step(
                 },
             },
         }
+        if step_name == "code" and not original:
+            # The status projection is public. Keep the last brief private, apart
+            # from the ledger, and expose it only after a matching final refusal.
+            from tempfile import NamedTemporaryFile
+
+            path = store.ledger_path().with_suffix(".handoff")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
+                f.write(store._dumps_ledger({"source": metadata["management_dispatch"]["source_record"], "task": task_text}))
+            os.replace(f.name, path)
         return result, False, reason, metadata, "", 0, 0
     return _run_step_with_inner_retries(
         employee_id=employee_id,

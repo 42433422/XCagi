@@ -97,6 +97,14 @@ def test_daily_store_refusal_is_not_an_unknown_remote_execution(original, monkey
         assert UUID(handoff["source_record"]["request_id"]).version == 4
         assert "pending_execution" not in _maintenance_store._load_loop_memory()
         assert _maintenance_store._has_recorded_outcome(final)
+        from modstore_server.management_handoff_records import maintenance_handoff
+        from modstore_server.services.employee import handoff_digest
+
+        order = maintenance_handoff()["original_order"]
+        assert order["params"]["input"]["management_source_ref"] == handoff["source_record"]
+        assert handoff_digest(order["params"]["task"]) == handoff["source_record"]["task_brief_sha256"]
+        _maintenance_store.ledger_path().with_suffix(".handoff").write_text("{}")
+        assert maintenance_handoff()["requires_reconciliation"] is True
         with pytest.raises(RuntimeError) as caught:
             _maintenance_schedule.raise_if_self_maintenance_scheduler_failed(final)
         assert public_error_code("self_maintenance_loop_daily", repr(caught.value)) == (

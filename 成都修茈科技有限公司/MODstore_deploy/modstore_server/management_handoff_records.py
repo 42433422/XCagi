@@ -85,6 +85,41 @@ def list_handoffs(
         }
 
 
+@router.get("/duty-graph/handoffs/maintenance")
+def maintenance_handoff():
+    from modstore_server.maintenance_loop import store
+
+    rows = store._read_ledger(100)
+    final = next((r for r in reversed(rows) if r.get("phase") in {"start", "complete"}), {})
+    if (final.get("phase") != "complete" or final.get("status") != "failed"
+            or final.get("error") != "management_dispatch_required"
+            or final.get("failed_step") != "code" or final.get("para_task_id")):
+        return {"original_order": None}
+    try:
+        (step,) = final["steps"]
+        para = step["para"]
+        handoff = para["management_dispatch"]
+        source = handoff["source_record"]
+        saved = json.loads(store.ledger_path().with_suffix(".handoff").read_text(encoding="utf-8"))
+        task = saved["task"]
+        if (saved["source"] != source or not isinstance(task, str) or not task.strip() or handoff_digest(task) != source["task_brief_sha256"]
+                or step["ok"] is not False or step["requires_reconciliation"] is not False
+                or para.get("task_id") or source["run_id"] != final["run_id"]
+                or source["kind"] != "self_maintenance" or source["step"] != "code"
+                or handoff["business_input_status"] != "review_source_before_submit"
+                or not source["request_id"] or not final["run_id"]):
+            raise ValueError
+        return {"original_order": {
+            "task_id": f"maintenance-{source['request_id']}", "tool_id": "employee", "action": "execute",
+            "params": {"employee_id": handoff["employee_id"], "task": task, "input": {
+                "management_skill_id": handoff["management_skill_id"], "management_source_ref": source,
+            }},
+            "runtime_context": {"source": "admin_employee_workspace"},
+        }}
+    except (KeyError, TypeError, ValueError, OSError):
+        return {"original_order": None, "requires_reconciliation": True, "run_id": final.get("run_id")}
+
+
 @router.get("/duty-graph/handoffs/{kind}/{record_id}")
 def get_handoff(kind: str, record_id: int):
     with get_session_factory()() as db:

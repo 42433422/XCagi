@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -279,6 +279,10 @@ def _project(repository, snapshot, *, result_ready=False):
         )
         if result_ready:
             queue.result_notice_pending = False
+    return _publish(report)
+
+
+def _publish(report):
     from app.infrastructure.im.message_fanout import publish_employee_notice
 
     report["updated_at_ms"] = ImApplicationService._record_im_message_change(
@@ -286,6 +290,50 @@ def _project(repository, snapshot, *, result_ready=False):
     )
     publish_employee_notice(report)
     return True
+
+
+def _management_notice(repository, snapshot):
+    from app.application.admin_control.cron_authority import designated_operator
+    from app.application.admin_control.duty_dispatch import (
+        _verified_management_employee,
+        management_dispatch_target,
+    )
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.infrastructure.auth.agent_mod_scope import employee_admin
+
+    with repository.transaction() as db:
+        _begin_notice_write(db)
+        queue = db.get(AgentTaskExecutionRecord, snapshot.run_id, with_for_update={"nowait": True})
+        if not queue or not queue.result_notice_pending or queue.state not in {"succeeded", "completed", "failed", "unknown"}:
+            return False
+        row = db.get(AgentRunRecord, snapshot.run_id, with_for_update={"nowait": True})
+        run = repository._record_to_run(row) if row else None
+        if not same_execution_run(run, queue) or run.status != row.status or run.intent != "xiaox.runtime":
+            return False
+        context = run.metadata["runtime_context"]
+        params = run.metadata["_xiaox_input_data"]["employee_call"]
+        employee = params["employee_id"]
+        if (context.get("parent_run_id") or not management_dispatch_target(employee)
+                or canonical_digest(params) != run.metadata.get("management_dispatch_sha256")
+                or (params.get("input") or {}).get("suppress_employee_im")):
+            raise _NoticeRevoked()
+        session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
+        if type(session_id) is not int or not db.get(UserSession, session_id, with_for_update=True):
+            raise _NoticeRevoked()
+        actor = _bound_actor(context, session=db)
+        if str(actor.id) != run.user_id or not (employee_admin(context, actor) or designated_operator(context)):
+            raise _NoticeRevoked()
+        status = "执行结果待核对"
+        if queue.state == "failed" and run.status == "failed":
+            status = "执行失败"
+        elif queue.state in {"succeeded", "completed"} and run.status == "completed":
+            if _verified_management_employee(run, context, db, datetime.now(UTC)) == employee:
+                status = "已完成并核验"
+        report = ImApplicationService(db).stage_employee_notice(
+            actor.id, employee, f"派工{status}，请在任务工作区查看原回执。\n运行编号 {run.run_id}"
+        )
+        queue.result_notice_pending = False
+    return _publish(report)
 
 
 def reconcile_cron_failure_notices(*, repository, stopped, cursor):
@@ -335,9 +383,12 @@ def _reconcile_result_notices(*, repository, stopped, cursor):
         rows = list(
             db.scalars(
                 select(AgentTaskExecutionRecord.run_id)
+                .join(AgentRunRecord, AgentRunRecord.run_id == AgentTaskExecutionRecord.run_id)
                 .where(
                     AgentTaskExecutionRecord.result_notice_pending.is_(True),
-                    AgentTaskExecutionRecord.state.in_(("completed", "succeeded")),
+                    (AgentTaskExecutionRecord.state.in_(("completed", "succeeded")))
+                    | (AgentTaskExecutionRecord.state.in_(("failed", "unknown"))
+                       & (AgentRunRecord.intent == "xiaox.runtime")),
                     AgentTaskExecutionRecord.run_id > cursor.get("result_after", ""),
                 )
                 .order_by(AgentTaskExecutionRecord.run_id)
@@ -356,9 +407,18 @@ def _reconcile_result_notices(*, repository, stopped, cursor):
             continue
         try:
             try:
-                queued += _project(repository, run, result_ready=True)
+                if run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
+                    queued += _management_notice(repository, run)
+                else:
+                    queued += _project(repository, run, result_ready=True)
             except (_NoticeRevoked, AgentModAuthorizationError, cron.UnifiedTaskConflictError):
                 _forget_result_notice(repository, run)
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+                if not run.metadata.get("management_dispatch_sha256"):
+                    raise
+                import logging
+
+                logging.getLogger(__name__).exception("无法核验派工通知 run_id=%s", run_id)
         except OperationalError as error:
             if not is_database_transaction_conflict(error):
                 raise

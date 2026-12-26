@@ -90,7 +90,7 @@ function subscribe(item: Order, latest: number) {
 </script>
 
 <script setup lang="ts">
-const props = defineProps<{ employeeId?: string }>()
+const props = defineProps<{ employeeId?: string; maintenance?: boolean }>()
 const center = useAgentTaskCenterStore()
 const records = ref<number[]>([])
 const selected = ref<number>()
@@ -138,15 +138,23 @@ async function list(append = false) {
 
 async function preview() {
   const id = selected.value
-  if (busy.value || !id) return
+  if (busy.value || (!id && !props.maintenance)) return
+  expanded.value = true
   const start = epoch
   busy.value = true
   order.value = undefined
   ready.value = refused.value = false
   message.value = ''
   try {
-    const detail = await detailFor(id)
+    const detail = props.maintenance
+      ? await api.get<{ original_order?: Order; requires_reconciliation?: boolean; run_id?: string }>(path + '/maintenance', {}, read)
+      : await detailFor(id!)
     if (start !== epoch) return
+    if (props.maintenance && !detail.original_order) {
+      message.value = 'requires_reconciliation' in detail && detail.requires_reconciliation
+        ? `原自维护回执 ${detail.run_id} 缺少可核验的任务原文，请核对来源。` : '暂无可交接的自维护任务。'
+      return
+    }
     const item = detail.original_order
     if (!item?.task_id || (props.employeeId && item.params.employee_id !== props.employeeId)
       || item.params.input.management_source_ref.job_run_id !== id) {
@@ -154,7 +162,7 @@ async function preview() {
       return
     }
     order.value = item
-    if (detail.can_accept !== true) {
+    if (!props.maintenance && (!('can_accept' in detail) || detail.can_accept !== true)) {
       refused.value = true
       message.value = '当前账号只能预览，请使用获准派工的平台管理员账号。'
       return
@@ -203,12 +211,15 @@ async function submit() {
 </script>
 
 <template>
-  <section class="handoffs" aria-label="定时任务交接">
-    <button class="dg-btn dg-btn--outline" :disabled="busy" @click="list()">
+  <section class="handoffs" :aria-label="maintenance ? '自维护交接' : '定时任务交接'">
+    <button v-if="maintenance" class="dg-btn dg-btn--outline" :disabled="busy" @click="preview">核对最近一次自维护交接</button>
+    <button v-else class="dg-btn dg-btn--outline" :disabled="busy" @click="list()">
       {{ expanded ? '刷新定时回执' : '查看定时交接' }}
     </button>
-    <button v-for="job in subscriptions.keys()" :key="job" class="dg-btn dg-btn--outline" @click="stop(job)">停止自动接单 · {{ job }}</button>
-    <span v-for="[job, alert] in alerts" :key="job" role="alert">{{ job }} · {{ alert }}</span>
+    <template v-if="!maintenance">
+      <button v-for="job in subscriptions.keys()" :key="job" class="dg-btn dg-btn--outline" @click="stop(job)">停止自动接单 · {{ job }}</button>
+      <span v-for="[job, alert] in alerts" :key="job" role="alert">{{ job }} · {{ alert }}</span>
+    </template>
     <template v-if="expanded">
       <select v-if="records.length" v-model="selected" aria-label="定时回执" :disabled="busy" @change="preview">
         <option disabled :value="undefined">选择原始回执</option>
@@ -217,10 +228,10 @@ async function submit() {
       <button v-if="more" class="dg-btn dg-btn--ghost" :disabled="busy" @click="list(true)">更早</button>
       <button class="dg-btn dg-btn--ghost" :disabled="busy" @click="reset">收起</button>
       <p v-if="order">
-        {{ order.params.input.management_source_ref.scheduled_for }} · {{ order.params.employee_id }}
+        {{ maintenance ? '自维护 · 请核对原文及授权后派工' : order.params.input.management_source_ref.scheduled_for }} · {{ order.params.employee_id }}
         {{ order.params.input.management_skill_id }} · {{ order.task_id }}<br>{{ order.params.task }}
       </p>
-      <button v-if="order && !busy && !refused && order.params.input.management_source_ref.contract_sha256
+      <button v-if="!maintenance && order && !busy && !refused && order.params.input.management_source_ref.contract_sha256
         && !subscriptions.has(order.params.input.management_source_ref.job_id)" class="dg-btn dg-btn--outline"
         @click="subscribe(order, records[0])">本页签登录期间自动接取此任务后续轮次</button>
       <button v-if="ready" class="dg-btn dg-btn--outline" :disabled="busy" @click="submit">交给小 X</button>

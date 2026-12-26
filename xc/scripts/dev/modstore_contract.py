@@ -23,7 +23,7 @@ def contract_root() -> Path:
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
     # Preserve original incident records while isolating unreadable snapshots during reconciliation.
-    "modstore_server": "9806a88ee6812bc75cf7d140cd13d20a861b67c7",
+    "modstore_server": "2fa4b4990a3919f2d79e5019113f69f7a2da656e",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

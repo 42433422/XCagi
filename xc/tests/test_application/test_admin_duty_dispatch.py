@@ -869,3 +869,39 @@ def test_read_only_rehearsal_is_issued_by_the_host_not_the_tenant(runtime_entry,
     run_id = response.json()["data"]["run_id"]
     assert state.client.post(url, json=body).json()["data"]["run_id"] == run_id
     assert state.queue.get(run_id).state == "queued"
+
+
+def test_maintenance_requires_current_original_and_ordinary_employee_admission(runtime_entry, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.fastapi_routes import xcmax_admin
+
+    state = runtime_entry
+    _company_host(monkeypatch)
+    _platform_account(state)
+    order = _request()
+    order["task_id"] = "maintenance-" + "a" * 32
+    order["params"]["input"]["management_source_ref"] = {
+        "kind": "self_maintenance", "request_id": "a" * 32, "run_id": "maintenance-original"
+    }
+    upstream = AsyncMock(return_value={"original_order": order})
+    monkeypatch.setattr(xcmax_admin, "_market_admin_proxy", upstream)
+    url = "/api/agent/tasks"
+    assert state.client.post(url, json={**order, "allow_write": True}).status_code == 409
+    assert not state.repository.list_recent()
+    response = state.client.post(url, json=order)
+    assert response.status_code == 202, response.text
+    assert state.client.post(url, json=order).json()["deduplicated"] is True
+    assert len(state.repository.list_recent()) == 1
+    from app.application.employee_runtime.scheduler_failure_notice import (
+        reconcile_cron_failure_notices,
+    )
+    from app.db.models.im import ImMessage
+
+    run_id = response.json()["data"]["run_id"]
+    state.drain(run_id)
+    for _ in range(2):
+        reconcile_cron_failure_notices(repository=state.repository, stopped=lambda: False, cursor={})
+    with state.actor.factory() as db:
+        message = db.query(ImMessage).filter(ImMessage.body.contains(run_id)).one()
+        assert "待核对" in message.body and "完成并核验" not in message.body

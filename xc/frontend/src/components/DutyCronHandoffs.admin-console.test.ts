@@ -131,3 +131,19 @@ describe('scheduled handoff', () => {
     }
   })
 })
+
+it('only offers manual admission after previewing a maintenance handoff', async () => {
+  vi.resetAllMocks()
+  const item = { ...order, task_id: 'maintenance-' + 'a'.repeat(32), params: { ...order.params,
+    input: { management_source_ref: { kind: 'self_maintenance', request_id: 'a'.repeat(32) } } } }
+  get.mockResolvedValueOnce({ original_order: item }).mockRejectedValueOnce({ status: 404 })
+  const w = mount(DutyCronHandoffs, { props: { maintenance: true } })
+  await w.get('button').trigger('click')
+  await flushPromises()
+  expect(w.text()).toContain(item.params.task)
+  expect(w.text()).not.toContain('自动接取')
+  expect(post).not.toHaveBeenCalled()
+  await w.findAll('button').find(button => button.text() === '交给小 X')!.trigger('click')
+  expect(post).toHaveBeenCalledWith('/api/agent/tasks', item, expect.objectContaining({ retry: false }))
+  w.unmount()
+})

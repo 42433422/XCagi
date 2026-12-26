@@ -507,6 +507,9 @@ class SQLAlchemyTaskExecutionRepository:
             if changed != 1:
                 raise TaskLifecycleError("执行队列已变化，不能覆盖当前认领")
             db.refresh(record)
+        if (run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256")
+                and not (run.metadata.get("runtime_context") or {}).get("parent_run_id")):
+            record.result_notice_pending = True
         if previous != record.state:
             from app.domain.task_lifecycle.control import SessionBook, remember
 
