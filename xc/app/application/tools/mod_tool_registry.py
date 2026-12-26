@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,9 @@ from fastapi.dependencies.utils import get_flat_params
 from pydantic import TypeAdapter
 
 from app.http.route_inventory import iter_effective_routes
+
+
+_worker_app = ContextVar("mod_worker_app", default=None)
 
 
 def _contract(meta):
@@ -140,6 +144,12 @@ def _mounted(only=None):
         if only and mid != only:
             continue
         meta = manager.get_mod(mid)
+        # An enterprise worker may also bootstrap the host app. Only expose the
+        # private router bound to this worker's verified revision.
+        if (worker := _worker_app.get()) is not None:
+            if worker not in bindings:
+                continue
+            bindings = {worker: bindings[worker]}
         if not meta or mid not in manager._http_routes_registered or len(bindings) != 1:
             continue
         actions = _actions(meta)
@@ -288,6 +298,7 @@ def restore_revision(snapshot, context):
         revision
     ):
         raise PermissionError
+    _worker_app.set(app)
 
 
 def visible_actions(context, ids, actor, permissions):

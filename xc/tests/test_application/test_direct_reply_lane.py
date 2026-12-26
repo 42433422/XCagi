@@ -848,3 +848,26 @@ async def test_mobile_control_and_unbound_requests_never_take_shortcut(monkeypat
     assert [event async for event in stream.run(Mock(), body)] == [b"backend"]
     assert backend.calls == 1
     call.assert_not_awaited()
+
+
+async def test_bound_module_read_uses_registered_receipt_after_long_catalog(monkeypatch):
+    tool = "mod__future"
+    spec = SimpleNamespace(description="新模块", input_schema={}, read_only=True, risk="low")
+    specs = {(f"app{i}", "query"): spec for i in range(200)}
+    specs[tool, "query_list"] = spec
+    monkeypatch.setattr("app.application.capability_catalog.authorized_tool_specs", lambda *a, **kw: specs)
+    monkeypatch.setattr("app.application.ai_chat.dialogue_memory.recent_conversation_messages", lambda _: [])
+    monkeypatch.setattr("app.application.tools.platform_read.platform_read_allowed", lambda ctx: False)
+    call = _patch_answer(monkeypatch, "")
+    decision = {"action": "module_read", "tool_id": tool, "operation": "query_list"}
+    call.side_effect = [{"choices": [{"message": {"content": text}}]} for text in (json.dumps(decision), "共3项")]
+    execute = Mock(return_value=json.dumps({"success": True, "run_status": "completed",
+                                            "run_id": "real", "result": {"count": 3}}))
+    monkeypatch.setattr("app.application.tools.registered_capabilities.execute_registered_capability", execute)
+    body = _bound_turn("pro", "查询新模块列表", _actor_authorization={})
+    payload = await lane.direct_reply(Mock(), body, body.context)
+    assert tool in call.await_args_list[0].args[0][0]["content"]
+    assert payload["message"] == "共3项" and payload["data"]["run_id"] == "real"
+    spec.read_only = False
+    assert await lane._module_read(decision, body.context, "", None, None) is None
+    execute.assert_called_once()

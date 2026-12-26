@@ -40,7 +40,15 @@ def _capability_summary(context: Context) -> str:
     for (tool_id, action), spec in sorted(specs.items()):
         by_tool.setdefault(tool_id, []).append((action, spec))
     items: list[str] = []
+    modules = {}
     for tool_id, actions in by_tool.items():
+        if tool_id.startswith("mod__"):
+            modules[tool_id] = {
+                name: [spec.description, (spec.input_schema or {}).get("required", [])]
+                if spec.read_only and spec.risk == "low" else "enterprise"
+                for name, spec in actions
+            }
+            continue
         desc = next(
             (
                 str(spec.description or "").split("。")[0].split("；")[0].strip()
@@ -69,7 +77,14 @@ def _capability_summary(context: Context) -> str:
         if desc:
             entry += f":{desc[:24]}"
         items.append(entry)
-    return "；".join(items)[:1800]
+    import json
+
+    summary = "；".join(items)[:1800]
+    if modules:
+        summary += "。已授权模块索引（动作说明和必填参数）：" + json.dumps(
+            modules, ensure_ascii=False, separators=(",", ":")
+        )
+    return summary
 
 
 def _requires_read_answer(message: str) -> bool:

@@ -60,7 +60,7 @@ def list_departments(conn, owner):
 
 def summary(conn, owner):
     row = conn.execute(
-        "SELECT COUNT(*) FILTER (WHERE hrm_departed_at IS NULL) AS active, "
+        "SELECT COUNT(*) - COUNT(hrm_departed_at) AS active, "
         "COUNT(hrm_departed_at) AS departed FROM attendance_employees WHERE owner_user_id=?",
         (owner,),
     ).fetchone()
