@@ -859,7 +859,7 @@ async def test_bound_module_read_uses_registered_receipt_after_long_catalog(monk
     monkeypatch.setattr("app.application.ai_chat.dialogue_memory.recent_conversation_messages", lambda _: [])
     monkeypatch.setattr("app.application.tools.platform_read.platform_read_allowed", lambda ctx: False)
     call = _patch_answer(monkeypatch, "")
-    decision = {"action": "module_read", "tool_id": tool, "operation": "query_list"}
+    decision = {"choice": 1}
     call.side_effect = [{"choices": [{"message": {"content": text}}]} for text in ('{"action":"enterprise"}', json.dumps(decision), "共3项")]
     execute = Mock(return_value=json.dumps({"success": True, "run_status": "completed",
                                             "run_id": "real", "result": {"count": 3}}))
@@ -871,7 +871,7 @@ async def test_bound_module_read_uses_registered_receipt_after_long_catalog(monk
     assert payload["message"] == "共3项" and payload["data"]["module_run_id"] == "real"
     assert payload["run_id"] == "direct-run"
     spec.read_only = False
-    assert await lane._module_read(decision, body.context, "", None, None) is None
+    assert await lane._module_read(dict(tool_id=tool, operation="query_list"), body.context, "", None, None) is None
     execute.assert_called_once()
 
 def test_module_selection_rejects_unregistered_calls_and_unsubstantiated_answers():
@@ -881,6 +881,18 @@ def test_module_selection_rejects_unregistered_calls_and_unsubstantiated_answers
              "mod__xcagi-crm-sales": {"query_plan": ["CRM 销售", []], "create": "enterprise"}}
     named = _Inventory("", tools).matching("Query CRM sales via xcagi-crm-sales")
     assert list(named) == ["mod__xcagi-crm-sales"]
-    assert not lane._valid_module_choice({"action": "reply", "reply": "0条"}, named)
-    assert not lane._valid_module_choice(dict(action="module_read", tool_id=next(iter(named)), operation="create"), named)
-    assert lane._valid_module_choice({"action": "enterprise", "reason": "mutation"}, named)
+    def select(value):
+        return lane._module_choice({"choices": [{"message": {"content": json.dumps(value)}}]},
+                                   [("mod__xcagi-crm-sales", "query_plan")])
+
+    for invalid in (True, 0, 2, -1, "create", None):
+        assert select({"choice": invalid}) is None
+    assert select({"choice": "mutation"}) == {"action": "enterprise"}
+    assert select({"choice": 1, "tool_id": "spoof"})["operation"] == "query_plan"
+
+
+def test_empty_page_requires_explicit_total_and_matching_rows():
+    assert lane._empty_page({"data": {"total": 0, "data": []}})
+    assert lane._empty_page({"items": [], "total": 0})
+    for page in ({"total": 1, "data": []}, {"data": []}, {"total": 0, "data": [1]}, {"total": False, "data": []}):
+        assert not lane._empty_page(page)
