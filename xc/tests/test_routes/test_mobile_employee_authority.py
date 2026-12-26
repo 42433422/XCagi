@@ -575,6 +575,15 @@ def test_mobile_primary_dispatch_uses_live_authority(trusted_actor, monkeypatch)
     assert not platform_employee_actor(context)
     assert company_duty_session(employee, context)
     assert not host_employee_denial([employee], {}, context)
+    from app.application.employee_runtime.chat_results import is_interactive_chat_payload
+    from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
+
+    chat = dict(context, invoke_mode="interactive_chat", source="xiaox_runtime", client_surface="mobile_app")
+    assert is_interactive_chat_payload(chat)
+    assert not is_interactive_chat_payload(dict(chat, invoke_mode="collaboration_context"))
+    assert not is_interactive_chat_payload(dict(chat, client_surface="worker"))
+    plan = EmployeeOrchestrator().build_plan(employee, "提问", runtime_context=context)
+    assert plan and any(n.params["employee_id"] == "doc-knowledge-curator" for n in plan.nodes)
     assert send() == queued.return_value
     assert queued.call_args.kwargs["input_data"]["employee_call"] == {
         "employee_id": employee, "task": "提问", "input": {},

@@ -174,7 +174,12 @@ def _resolve_depends_on(manifest: dict[str, Any], config: dict[str, Any]) -> lis
 def build_global_collaboration_graph() -> CollaborationGraph:
     """从已安装员工包构建全局 depends_on 图。"""
     graph = CollaborationGraph()
-    for pack in list_installed_pack_records():
+    _add_packs(graph, list_installed_pack_records())
+    return graph
+
+
+def _add_packs(graph: CollaborationGraph, packs: list[dict[str, Any]]) -> None:
+    for pack in packs:
         manifest = pack.get("manifest") or {}
         pid = str(pack.get("pack_id") or manifest.get("id") or "").strip()
         if not pid:
@@ -191,6 +196,25 @@ def build_global_collaboration_graph() -> CollaborationGraph:
                 continue
             contract = json.loads(path.read_text(encoding="utf-8"))
             graph.add("skill:" + skill, _resolve_depends_on(contract, {}))
+
+
+def _duty_graph(root: str, context: dict[str, Any], owners: dict[str, str]) -> CollaborationGraph:
+    """Resolve only reachable release contracts for this request. Never publish them globally."""
+    from app.application.employee_runtime.loader import company_duty_pack
+
+    graph = CollaborationGraph()
+    pending, loaded, seen = [root], set(), set()
+    while pending:
+        node = pending.pop()
+        owner = owners.get(node.removeprefix("skill:")) if node.startswith("skill:") else node
+        if owner and owner not in loaded:
+            loaded.add(owner)
+            pack = company_duty_pack(owner, context)
+            if pack:
+                _add_packs(graph, [pack])
+        if node in graph.edges and node not in seen:
+            seen.add(node)
+            pending.extend(graph.edges[node])
     return graph
 
 
@@ -225,8 +249,16 @@ class EmployeeOrchestrator:
         owners = load_duty_roster_document().get("management_skill_owners", {})
         skill = (runtime_context or {}).get("_management_skill_id")
         root = "skill:" + skill if isinstance(skill, str) and owners.get(skill) == eid else eid
-        cycle = self.graph.execution_cycle(root)
-        order = self.graph.execution_order(root)
+        from app.mod_sdk.product_plane import company_duty_session
+
+        if runtime_context and company_duty_session(eid, runtime_context):
+            graph = _duty_graph(root, runtime_context, owners)
+            if root not in graph.edges:
+                raise CollaborationPlanError("管理岗原始合同不可用", "employee_dependency_missing")
+        else:
+            graph = self.graph
+        cycle = graph.execution_cycle(root)
+        order = graph.execution_order(root)
         groups = {}
         if cycle:
             from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
@@ -240,14 +272,14 @@ class EmployeeOrchestrator:
                 )
             # These are context reads. Mutually dependent roles each provide
             # their own contract once; no role may sign off another's business work.
-            reachable = {node: set(self.graph.execution_order(node)) for node in order}
+            reachable = {node: set(graph.execution_order(node)) for node in order}
             groups = {
                 node: {other for other in reachable[node] if node in reachable[other]}
                 for node in order
             }
         if len(order) <= 1:
             return None
-        if any(worker not in self.graph.edges for worker in order):
+        if any(worker not in graph.edges for worker in order):
             raise CollaborationPlanError(
                 "员工协作依赖的员工包不存在，未执行任何节点", "employee_dependency_missing"
             )
@@ -272,7 +304,7 @@ class EmployeeOrchestrator:
                 prerequisites = {
                     peer
                     for member in members
-                    for dep in self.graph.edges.get(member, [])
+                    for dep in graph.edges.get(member, [])
                     if dep not in members
                     for peer in groups[dep]
                 }
@@ -280,7 +312,7 @@ class EmployeeOrchestrator:
             else:
                 direct_deps = [
                     dep
-                    for dep in self.graph.edges.get(node_eid, [])
+                    for dep in graph.edges.get(node_eid, [])
                     if dep in exec_order and dep != node_eid
                 ]
             skill_id = node_eid.removeprefix("skill:") if node_eid.startswith("skill:") else None
