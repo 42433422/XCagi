@@ -1,5 +1,5 @@
 {
-  "lines": 3116721,
+  "lines": 3116850,
   "updated": "2026-12-26",
-  "note": "按用户要求统一模块与员工工具。补齐市场版本核对与员工参数引用，新增量 149 行含回归 123 行。相对 21d1412980 共净增 717 行（宿主 232、模块 25、测试 465、文档 2、移动端 -7），加主线原差额 363 行，较主线基线增加 1080 行，提交评审。"
+  "note": "Refs #3412: Android market reproduction exposed orphaned CRM tools. Enforce versioned signed dependencies before publish and detach, share employee revision traversal, and test missing, incompatible and wrong-owner prerequisites (+129 lines)."
 }
