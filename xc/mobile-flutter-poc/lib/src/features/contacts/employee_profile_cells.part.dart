@@ -144,7 +144,7 @@ Color _aiEmployeeAvatarColor(String key) {
   const colors = [
     Color(0xFF3370FF),
     Color(0xFF00B578),
-    Color(0xFF8B5CF6),
+    AppTheme.brand,
     Color(0xFF00ACC1),
     Color(0xFFED7B2F),
     Color(0xFF494E56),

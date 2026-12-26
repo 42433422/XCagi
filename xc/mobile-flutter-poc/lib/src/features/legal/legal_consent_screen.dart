@@ -65,7 +65,7 @@ class _LegalConsentScreenState extends State<LegalConsentScreen> {
     final colors = AppTheme.colors(context);
     final foreground = colors.chatUserBubbleText;
     return Scaffold(
-      backgroundColor: colors.brand,
+      backgroundColor: AppTheme.brand,
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
