@@ -1,5 +1,5 @@
 {
-  "lines": 3120537,
+  "lines": 3120532,
   "updated": "2026-12-27",
-  "note": "Consolidate runtime completion, step evidence and recovery strategy qualification"
+  "note": "Preserve independent review on uncertain read results and share read-count formatting"
 }

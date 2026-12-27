@@ -93,6 +93,7 @@ def read_failure_message(rows: list[dict[str, Any]]) -> str:
                     count("待安装", summary.get("pending_install"))
             count("企业客户", data.get("enterprise_customers"))
     values = [f"{label} {next(iter(nums))}" for label, nums in facts.items() if len(nums) == 1]
+    prefix = "已取得的统计：" + "，".join(values) + "。" if values else ""
     dispatch_reasons = {
         "permission": "查询派发时权限不足，请核对当前账号的查询权限。",
         "transient": "查询派发时服务暂时不可用，请稍后再查。",
@@ -116,7 +117,6 @@ def read_failure_message(rows: list[dict[str, Any]]) -> str:
             and isinstance(kind := receipt.get("failure_kind"), str)
             and kind in dispatch_reasons
         ):
-            prefix = "已取得的统计：" + "，".join(values) + "。" if values else ""
             return prefix + "有一项查询未启动。" + dispatch_reasons[kind]
     for row in reversed(rows):
         receipt = row.get("receipt") or {}
@@ -129,15 +129,10 @@ def read_failure_message(rows: list[dict[str, Any]]) -> str:
             and message != READ_FAILURE_MESSAGE
             and not _read_receipt_conflicts(row, receipt)
         ):
-            prefix = "已取得的统计：" + "，".join(values) + "。" if values else ""
             if row.get("state") in {"cancelled", "rejected"}:
                 message = "操作已取消，未执行。"
             return prefix + message
-    return (
-        "已取得的统计：" + "，".join(values) + "。其余数据未能读取，请重新查询缺失项。"
-        if values
-        else READ_FAILURE_MESSAGE
-    )
+    return prefix + "其余数据未能读取，请重新查询缺失项。" if values else READ_FAILURE_MESSAGE
 
 
 def terminal_read_failure(rows: list[dict[str, Any]]) -> bool:
@@ -160,13 +155,12 @@ def terminal_read_failure(rows: list[dict[str, Any]]) -> bool:
             or receipt.get("task_id") != row.get("child_task_id")
         ):
             return False
-        # Only the matching outer read status is eligible for this exception.
-        # A child reconciliation flag, nested uncertainty or accepted verification
-        # contradicts a definitive failure and must retain the original receipt.
+        # A negative review of an unknown outcome cannot establish a terminal failure.
         report = receipt.get("verification")
         if report is not None and (
             not isinstance(report, dict)
             or report.get("accepted")
+            or (row["state"] == "unknown" and report.get("accepted") is False)
             or verification_supports_business_completion(report)
         ):
             return False
