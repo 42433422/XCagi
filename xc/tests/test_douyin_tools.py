@@ -201,6 +201,7 @@ async def test_dispatch_bridges_poll_gap(env):
 
 def test_douyin_readback_verifier(env):
     from types import SimpleNamespace
+
     from app.application.agent_orchestrator.verification_readback import _verify_douyin_readback
 
     assert _verify_douyin_readback(SimpleNamespace(action="send", params={}), {}, {})["code"] == "result_verifier_unavailable"

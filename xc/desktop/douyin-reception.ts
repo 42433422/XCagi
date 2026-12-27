@@ -467,14 +467,23 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     }
   }
   const setState = (text: string) => { stateText = text; notify() }
-  async function loadAuthFile(): Promise<void> {
+  async function loadAuthFile(excludeSid = ''): Promise<void> {
     try {
       const saved = JSON.parse(await fs.readFile(authFile(), 'utf8'))
-      if (typeof saved.sid === 'string' && saved.sid && saved.sid !== cachedSid) {
+      if (typeof saved.sid === 'string' && saved.sid && saved.sid !== excludeSid) {
         cachedSid = saved.sid
         if (typeof saved.csrf === 'string') cachedCsrf = saved.csrf
       }
     } catch { /* 首次运行无缓存 */ }
+  }
+  async function refreshAuthAfterFailure(): Promise<void> {
+    const failedSid = cachedSid
+    for (const s of senders) if (!s.isDestroyed()) {
+      await captureAuth(s.session)
+      if (cachedSid && cachedSid !== failedSid) return
+    }
+    cachedSid = failedSid
+    await loadAuthFile(failedSid)
   }
   void loadAuthFile()
   async function fetchCsrf(): Promise<string> {
@@ -854,7 +863,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
         }
         const call = await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_wait' }, 35_000)
         if (call.action !== 'douyin_tool') {
-          if (call.error) await loadAuthFile()
+          if (call.error) await refreshAuthAfterFailure()
           await delay(call.action === 'busy' ? 2000 : call.error ? 4000 : 50)
           continue
         }
@@ -866,9 +875,9 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
         try { out = await executeTool(String(cmd.tool || ''), (cmd.params || {}) as Data) }
         catch (e) { out = { success: false, message: e instanceof Error ? e.message : String(e) } }
         const result = JSON.stringify({ id: call.id, ...out })
-        await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_result', id: call.id, result, signature: signTool(result, true) }, 20_000).catch(() => undefined)
+        await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_result', id: call.id, result, signature: signTool(result, true) }, 20_000).catch(async () => { await refreshAuthAfterFailure() })
       } catch {
-        await loadAuthFile()
+        await refreshAuthAfterFailure()
         await delay(3000)
       }
     }
