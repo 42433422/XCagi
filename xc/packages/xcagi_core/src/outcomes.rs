@@ -108,7 +108,7 @@ impl Outcome {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::register;
+pub(crate) use python::{execution_outcome, register};
 
 #[cfg(feature = "python")]
 mod python {
@@ -161,8 +161,12 @@ mod python {
                 }
                 observe(state);
                 completed |= state == "completed";
-            } else if let Some(states) = states {
-                states.add(text)?;
+            } else {
+                // A malformed label cannot serve as affirmative no-effect proof.
+                observe("");
+                if let Some(states) = states {
+                    states.add(text)?;
+                }
             }
         }
         Ok(completed)
@@ -327,7 +331,7 @@ mod python {
     }
 
     #[pyfunction(signature = (rows, *, check_pending=false, stop_on_unknown=false))]
-    fn execution_outcome(
+    pub(crate) fn execution_outcome(
         rows: &Bound<'_, PyAny>,
         check_pending: bool,
         stop_on_unknown: bool,
@@ -380,14 +384,192 @@ mod python {
         Ok(result)
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        let states = WAIT
-            .iter()
+    fn unfinished() -> impl Iterator<Item = &'static str> {
+        WAIT.iter()
             .flat_map(|w| w.1.iter().copied())
             .chain(ACTIVE)
             .chain(UNKNOWN)
-            .chain(["failed", "cancelled", "canceled", "rejected", "expired"]);
-        m.add("UNFINISHED_STATES", PyFrozenSet::new(m.py(), states)?)?;
+            .chain(["failed", "cancelled", "canceled", "rejected", "expired"])
+    }
+
+    fn message(row: &Bound<'_, PyDict>, keys: &[&str], default: &str) -> PyResult<String> {
+        for key in keys {
+            if let Some(value) = row.get_item(key)? {
+                if value.is_truthy()? {
+                    return value.str()?.extract();
+                }
+            }
+        }
+        Ok(default.into())
+    }
+
+    // Preserve first explicit negative check. A bare failure flag is weaker
+    // than an explanation in any subsequent canonical envelope.
+    #[pyfunction]
+    fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
+        const REJECTED: &str = "任务结果未通过核验";
+        let mut failure = None;
+        for item in rows.try_iter()? {
+            let row = item?.cast_into::<PyDict>()?;
+            let err = dict_field!(&row, "error");
+            if err.is_truthy()? {
+                return err.str()?.extract();
+            }
+            for name in ["verification", "artifact_postcondition"] {
+                let Some(report) = row.get_item(name)? else {
+                    continue;
+                };
+                if report.is(PyBool::new(row.py(), false)) {
+                    return Ok(REJECTED.into());
+                }
+                let Ok(report) = report.cast::<PyDict>() else {
+                    continue;
+                };
+                let (mut reject, mut exempt) = (false, false);
+                visit(report, true, None, |s| {
+                    reject |= matches!(s, "unverified" | "not_verified" | "inconclusive")
+                        || unfinished().any(|v| v == s);
+                    exempt |= s == "not_required";
+                })?;
+                if reject
+                    || flag!(report, "error")
+                    || flag!(report, "success", false)
+                    || flag!(report, "ok", false)
+                    || flag!(report, "passed", false)
+                    || flag!(report, "accepted", false)
+                    || (!exempt && flag!(report, "verified", false))
+                {
+                    return message(report, &["error", "reason", "message"], REJECTED);
+                }
+            }
+            let mut pending = false;
+            let complete = visit(&row, false, None, |s| {
+                pending |= unfinished().any(|v| v == s)
+            })?;
+            if pending
+                || flag!(row, "reconciliation_required")
+                || flag!(row, "requires_reconciliation")
+                || flag!(row, "outcome_unknown", true)
+                || flag!(row, "pending_approval")
+                || flag!(row, "requires_token")
+                || flag!(row, "needs_user_input")
+                || (!complete
+                    && (flag!(row, "execution_accepted", true) || flag!(row, "accepted", true)))
+            {
+                return message(&row, &["message"], "任务尚未完成");
+            }
+            let outputs = dict_field!(&row, "outputs");
+            if !outputs.is_none() {
+                let valid = if let Ok(dict) = outputs.cast::<PyDict>() {
+                    dict.iter().all(|(_, v)| v.is_instance_of::<PyDict>())
+                } else {
+                    outputs
+                        .cast::<pyo3::types::PyList>()
+                        .is_ok_and(|items| items.iter().all(|v| v.is_instance_of::<PyDict>()))
+                };
+                if !valid {
+                    return Ok("任务结果无效".into());
+                }
+            }
+            if failure.is_none() && (flag!(row, "success", false) || flag!(row, "ok", false)) {
+                failure = Some(row);
+            }
+        }
+        match failure {
+            Some(row) => message(&row, &["message", "summary"], "任务执行失败"),
+            None => Ok(String::new()),
+        }
+    }
+
+    fn explicit_no_effect(row: &Bound<'_, PyDict>) -> PyResult<bool> {
+        Ok(crate::verification::text(row, "outcome", "not_executed")?
+            && flag!(row, "committed", false))
+    }
+
+    #[pyfunction]
+    fn proven_not_executed(data: &Bound<'_, PyDict>, rows: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Some(execution) = crate::verification::child(data, "execution")? else {
+            return Ok(false);
+        };
+        if !flag!(data, "success", false) || !explicit_no_effect(&execution)? {
+            return Ok(false);
+        }
+        consistent_rejection(rows, false)
+    }
+
+    /// A historical 401/403 remains a visible rejection, never retry authority.
+    /// No nested acknowledgement, wait, commit or conflicting effect may coexist.
+    #[pyfunction]
+    fn legacy_rejection(rows: &Bound<'_, PyAny>) -> PyResult<bool> {
+        consistent_rejection(rows, true)
+    }
+
+    fn consistent_rejection(rows: &Bound<'_, PyAny>, legacy: bool) -> PyResult<bool> {
+        for item in rows.try_iter()? {
+            let row = item?.cast_into::<PyDict>()?;
+            let mut valid = true;
+            visit(&row, false, None, |s| {
+                valid &= matches!(s, "failed" | "rejected" | "not_started" | "not_executed")
+                    || (!legacy && matches!(s, "cancelled" | "expired"));
+            })?;
+            if !valid
+                || flag!(row, "success")
+                || flag!(row, "ok")
+                || flag!(row, "verified")
+                || flag!(row, "execution_accepted")
+                || flag!(row, "accepted")
+                || flag!(row, "pending_approval")
+                || flag!(row, "requires_token")
+                || flag!(row, "needs_user_input")
+                || flag!(row, "requires_user_decision")
+            {
+                return Ok(false);
+            }
+            let effect = dict_field!(&row, "effect");
+            if !effect.is_none() && !effect.eq("none")? {
+                return Ok(false);
+            }
+            if legacy {
+                if row.contains("execution")?
+                    || flag!(row, "committed")
+                    || flag!(row, "in_flight")
+                    || flag!(row, "unknown")
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if flag!(row, "reconciliation_required")
+                || flag!(row, "requires_reconciliation")
+                || flag!(row, "outcome_unknown", true)
+                || (row.contains("committed")? && !flag!(row, "committed", false))
+            {
+                return Ok(false);
+            }
+            if let Some(nested) = row.get_item("execution")? {
+                let Ok(nested) = nested.cast::<PyDict>() else {
+                    return Ok(false);
+                };
+                if !explicit_no_effect(nested)? {
+                    return Ok(false);
+                }
+            }
+            for key in ["in_flight", "unknown"] {
+                if let Some(v) = row.get_item(key)? {
+                    if !v.eq(0)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add("UNFINISHED_STATES", PyFrozenSet::new(m.py(), unfinished())?)?;
+        m.add_function(wrap_pyfunction!(result_error, m)?)?;
+        m.add_function(wrap_pyfunction!(proven_not_executed, m)?)?;
+        m.add_function(wrap_pyfunction!(legacy_rejection, m)?)?;
         m.add_function(wrap_pyfunction!(execution_phase, m)?)?;
         m.add_function(wrap_pyfunction!(step_approval, m)?)?;
         m.add_function(wrap_pyfunction!(trace_status, m)?)?;

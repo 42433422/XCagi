@@ -13,8 +13,11 @@ from typing import Any
 from xcagi_core import (
     browser_observation_verified,
     child_call_projection,
+    child_completion,
+    legacy_rejection,
     receipt_disposition,
     receipt_identity_matches,
+    rejection_history,
 )
 
 from app.application.agent_orchestrator import run_lifecycle
@@ -22,7 +25,6 @@ from app.application.agent_orchestrator.run_model_support import read_result_his
 from app.application.agent_orchestrator.run_models import (
     AgentArtifact,
     AgentRun,
-    active_plan_steps,
     tool_call_from_dict,
 )
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
@@ -39,7 +41,6 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
-    execution_result_states,
     verification_supports_owned_screen_completion,
     verification_supports_surface_completion,
 )
@@ -163,13 +164,18 @@ def _http_failure(output: Any) -> bool:
     )
 
 
-def _verified_step(run: AgentRun, step: Any, record: Any) -> bool:
+def _verified_step(run: AgentRun, step: Any, record: Any, *, latest: bool = False) -> bool:
     """A successful step needs its independently persisted matching tool call."""
-    from app.application.agent_orchestrator.result_verification import verified_step_output
+    from app.application.agent_orchestrator.result_verification import (
+        _verified_output_for_call,
+        latest_step_call,
+    )
 
     if step is None or record is None:
         return False
-    output = verified_step_output(run, step)
+    # A parked attempt may precede the final one. Its verification still belongs to the latest.
+    current = record if latest else latest_step_call(run, step)
+    output = _verified_output_for_call(run, step, current)
     return bool(
         _matching_completion(step, record)
         and output.get("success") is True
@@ -277,24 +283,16 @@ def _legacy_http_rejection(child: AgentRun, step: Any, record: Any) -> bool:
         and record.output.get("success") is False
         and type(record.output.get("status_code")) is int
         and record.output.get("status_code") in {401, 403}
-        and all(
-            not execution_result_states(row) - {"failed", "rejected", "not_started", "not_executed"}
-            and "execution" not in row
-            and row.get("effect") in (None, "none")
-            and not any(
-                row.get(key) for key in (
-                    "success", "ok", "verified", "accepted", "execution_accepted", "committed",
-                    "pending_approval", "requires_token", "needs_user_input", "requires_user_decision",
-                    "in_flight", "unknown",
-                )
-            )
-            for row in execution_result_envelopes(record.output, include_execution=True)
-        )
+        and legacy_rejection(execution_result_envelopes(record.output, include_execution=True))
     )
 
 
 def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
     """A revised failure is effect-free only when every original write proves it."""
+    return _failure_proof(child, {})
+
+
+def _failure_proof(child: AgentRun, settled: dict[str, str]) -> dict[str, Any] | None:
     if len(child.steps) == len(child.tool_calls) == 1:
         return _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
     from app.application.agent_orchestrator.compensation import registered_compensation_steps
@@ -313,33 +311,19 @@ def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
     calls = {record.call_id: record for record in child.tool_calls}
     if len(steps) != len(child.steps) or len(calls) != len(child.tool_calls):
         return None
-    attempted = {record.step_id for record in calls.values()}
-    if any(
-        step.status in {"running", "retrying"}
-        or (step.step_id not in attempted and (step.attempt_count or step.started_at))
-        for step in child.steps
-    ):
-        return None
-    settled = {
-        key: _settled_call(child, steps.get(record.step_id), record)
-        for key, record in calls.items()
-    }
-    if not any(
-        execution_result_proven_not_executed(record.output) for record in calls.values()
-    ) or any(state not in {"read", "not_executed"} for state in settled.values()):
-        return None
-    # A reader may publish checked files; unbound artifacts cannot claim that nothing was written.
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
-    for artifact in child.artifacts:
-        artifact_call_id = (artifact.metadata or {}).get("call_id")
-        record = calls.get(artifact_call_id) if isinstance(artifact_call_id, str) else None
-        if (
-            record is None
-            or settled[record.call_id] != "read"
-            or not _accepted_report_valid(child, steps[record.step_id], record)
-        ):
-            return None
+    def settle(record):
+        # Reuse only within this immutable observation, after checking unique call IDs.
+        settled[record.call_id] = _settled_call(child, steps.get(record.step_id), record)
+        return settled[record.call_id]
+
+    if not rejection_history(
+        steps, calls, child.artifacts, settle,
+        lambda: any(execution_result_proven_not_executed(c.output) for c in calls.values()),
+        lambda record: _accepted_report_valid(child, steps[record.step_id], record),
+    ):
+        return None
     return {"outcome": "not_executed", "committed": False, "effect": "none"}
 
 
@@ -358,18 +342,13 @@ def _failed_step_detail(child: Any) -> str:
                         "platform_read_permission_denied", "task_read_not_authorized", "task_read_unavailable"}:
                 return f"{step.tool_id}.{step.action} [{code}] {output.get('message') or '查询未完成'}"
         payload = output.get("data")
-        if not isinstance(payload, dict):
-            continue
-        result = payload.get("result")
+        result = payload.get("result") if isinstance(payload, dict) else None
         if not isinstance(result, dict):
             continue
         for row in result.get("outputs") or []:
-            if not isinstance(row, dict):
-                continue
-            inner = row.get("output")
-            detail = inner.get("error") if isinstance(inner, dict) else None
-            if detail:
-                return str(detail)
+            inner = row.get("output") if isinstance(row, dict) else None
+            if isinstance(inner, dict) and inner.get("error"):
+                return str(inner["error"])
     return ""
 
 
@@ -451,7 +430,20 @@ def _observe_call(store, binding, call, read_child):
     def unreadable():
         return {**_unknown(call), "error_code": "child_history_unreadable", "failure_stage": "receipt_readback"}
 
-    if read_result_history(child, require_plan=True) is None:
+    history = read_result_history(child, require_plan=True)
+    if history is None:
+        # Duplicate IDs break graph indexing, but two readable nodes already
+        # contradict the frozen single action when no revision was admitted.
+        from app.application.agent_orchestrator.run_model_support import _readable_plan
+
+        plan = child.metadata.get("plan")
+        nodes = plan.get("nodes") if isinstance(plan, dict) else None
+        if (
+            child.metadata.get("plan_revision", {}) == {}
+            and isinstance(nodes, list) and len(nodes) > 1
+            and all(_readable_plan({**plan, "nodes": [node]}, required=True) for node in nodes)
+        ):
+            raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
         return unreadable()
     if child.metadata.get("subtask_contract"):
         from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
@@ -460,30 +452,28 @@ def _observe_call(store, binding, call, read_child):
             validate_subtask_binding(child, binding.run, current_goal=False)
         except ValueError as exc:
             raise XiaoxBindingError("evidence_mismatch", "原子任务合同与回执不一致") from exc
-    outputs = [step.output for step in child.steps] + [record.output for record in child.tool_calls]
     total_cost = _child_cost_units(child)
     if total_cost is None:
         return {**unreadable(), "message": "子任务费用记录无法核对，请查看原任务，不可重复提交"}
     from app.application.agent_orchestrator.result_verification import (
+        _verified_effect_for_call,
         summarize_verification,
         verification_supports_preview_observation,
-        verified_effect_receipt,
     )
     from app.application.agent_orchestrator.trace_payloads import project_call_receipts
 
     verification = summarize_verification(child)
-    execution = failed_execution_receipt(child)
+    settled: dict[str, str] = {}
+    execution = _failure_proof(child, settled)
     steps = {step.step_id: step for step in child.steps}
     pending_calls = {
-        record.call_id
-        for record in child.tool_calls
-        if _pending_step(child, steps.get(record.step_id), record)
-    }
+        c.call_id for c in child.tool_calls if _pending_step(child, steps.get(c.step_id), c)
+    } if child.status == "blocked" else set()
     # The executor commits the raw receipt before QC; the active child still owns verification.
     unverified_effect = child.status not in ACTIVE_STATES and any(
         (record.metadata.get("verification_contract") or {}).get("read_only") is not True
         and record.call_id not in pending_calls
-        and not _settled_call(child, steps.get(record.step_id), record)
+        and not (settled[record.call_id] if settled else _settled_call(child, steps.get(record.step_id), record))
         and not _legacy_http_rejection(child, steps.get(record.step_id), record)
         for record in child.tool_calls
     )
@@ -495,7 +485,10 @@ def _observe_call(store, binding, call, read_child):
     from app.application.agent_orchestrator.compensation import registered_compensation_steps
 
     compensations = registered_compensation_steps(child)
-    planned_steps = active_plan_steps(child)
+    superseded, _ = history
+    undo = {step.step_id for step in compensations}
+    active = [step for step in child.steps if step.step_id not in superseded]
+    planned_steps = [step for step in active if step.step_id not in undo]
     revision = child.metadata.get("plan_revision") or {}
     if revision.get("version", 0):
         from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
@@ -520,7 +513,8 @@ def _observe_call(store, binding, call, read_child):
         unknown
         or unverified_effect
         or any(
-            execution_result_outcome_unknown(output, include_execution=True) for output in outputs
+            execution_result_outcome_unknown(item.output, include_execution=True)
+            for group in (child.steps, child.tool_calls) for item in group
         )
     ):
         return {
@@ -534,20 +528,16 @@ def _observe_call(store, binding, call, read_child):
             "call_receipts": project_call_receipts(child),
         }
     latest = {record.step_id: record for record in child.tool_calls}
-    completed_steps = [
-        step
-        for step in active_plan_steps(child, include_compensations=True)
-        if step.status != "skipped"
-    ]
+    completed_steps = [step for step in active if step.status != "skipped"]
     verified = (
         child.status == "completed"
         and bool(completed_steps)
         and verification["accepted"]
-        and all(_verified_step(child, step, latest.get(step.step_id)) for step in completed_steps)
-        and all(verified_effect_receipt(child, step) for step in compensations)
-        and not child.metadata.get("compensation_pending_node_ids")
-        and not {step.node_id for step in planned_steps}.intersection(
-            child.metadata.get("compensated_node_ids") or []
+        and child_completion(
+            child.metadata,
+            (_verified_step(child, step, latest.get(step.step_id), latest=True) for step in completed_steps),
+            (_verified_effect_for_call(child, step, latest.get(step.step_id)) for step in compensations),
+            planned_steps,
         )
     )
     if verified and child.metadata.get("subtask_contract"):
@@ -688,7 +678,7 @@ def _observe_call(store, binding, call, read_child):
                 "superseded_step_ids": revision.get("superseded_step_ids", []),
                 "active_operations": [
                     {"node_id": item.node_id, "tool_id": item.tool_id, "action": item.action}
-                    for item in active_plan_steps(child)
+                    for item in planned_steps
                 ],
             }
         return {

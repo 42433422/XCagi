@@ -7,8 +7,16 @@ from collections.abc import Iterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from xcagi_core import UNFINISHED_STATES as _UNFINISHED_STATES
-from xcagi_core import ResultEnvelopes, execution_outcome, execution_result_states, surface_policy
+from xcagi_core import (
+    ResultEnvelopes,
+    execution_outcome,
+    proven_not_executed,
+    result_error,
+    surface_policy,
+)
+from xcagi_core import (
+    execution_result_states as execution_result_states,
+)
 from xcagi_core import (
     verification_supports_business_completion as verification_supports_business_completion,
 )
@@ -241,59 +249,7 @@ def execution_result_wait_reason(data: dict[str, Any]) -> str:
 
 def execution_result_error(data: dict[str, Any]) -> str:
     """Inspect canonical result envelopes, never infer success from HTTP delivery."""
-    failure = None
-    for result in execution_result_envelopes(data):
-        if result.get("error"):
-            return str(result["error"])
-        for key in ("verification", "artifact_postcondition"):
-            report = result.get(key)
-            if report is False:
-                return "任务结果未通过核验"
-            if not isinstance(report, dict):
-                continue
-            states = execution_result_states(report, include_verdict=True)
-            # This only rejects explicit negative receipts. A claimed pass is
-            # not independent evidence; its collection belongs to the verifier.
-            if (
-                report.get("error")
-                or states & (_UNFINISHED_STATES | {"unverified", "not_verified", "inconclusive"})
-                or any(
-                    report.get(flag) is False for flag in ("success", "ok", "passed", "accepted")
-                )
-                or (report.get("verified") is False and "not_required" not in states)
-            ):
-                return str(
-                    report.get("error")
-                    or report.get("reason")
-                    or report.get("message")
-                    or "任务结果未通过核验"
-                )
-        states = execution_result_states(result)
-        if (
-            states & _UNFINISHED_STATES
-            or result.get("reconciliation_required")
-            or result.get("requires_reconciliation")
-            or result.get("outcome_unknown") is True
-            or result.get("pending_approval")
-            or result.get("requires_token")
-            or result.get("needs_user_input")
-            or (
-                (result.get("execution_accepted") is True or result.get("accepted") is True)
-                and "completed" not in states
-            )
-        ):
-            return str(result.get("message") or "任务尚未完成")
-        outputs = result.get("outputs")
-        if outputs is not None:
-            if isinstance(outputs, dict):
-                outputs = list(outputs.values())
-            if not isinstance(outputs, list) or any(not isinstance(item, dict) for item in outputs):
-                return "任务结果无效"
-        if failure is None and (result.get("success") is False or result.get("ok") is False):
-            failure = result
-    if failure is not None:
-        return str(failure.get("message") or failure.get("summary") or "任务执行失败")
-    return ""
+    return result_error(execution_result_envelopes(data))
 
 
 def execution_result_outcome_unknown(
@@ -306,45 +262,7 @@ def execution_result_outcome_unknown(
 
 def execution_result_proven_not_executed(data: dict[str, Any]) -> bool:
     """An explicit failed receipt must consistently attest that no effect occurred."""
-    execution = data.get("execution")
-    if not (
-        data.get("success") is False
-        and isinstance(execution, dict)
-        and execution.get("outcome") == "not_executed"
-        and execution.get("committed") is False
-    ):
-        return False
-    return not execution_result_outcome_unknown(data, include_execution=True) and all(
-        not execution_result_states(row)
-        - {"failed", "cancelled", "rejected", "expired", "not_started", "not_executed"}
-        and not any(
-            row.get(flag)
-            for flag in (
-                "success",
-                "ok",
-                "verified",
-                "execution_accepted",
-                "accepted",
-                "pending_approval",
-                "requires_token",
-                "needs_user_input",
-                "requires_user_decision",
-            )
-        )
-        and ("committed" not in row or row["committed"] is False)
-        and row.get("effect") in (None, "none")
-        and (
-            "execution" not in row
-            or (
-                isinstance(row["execution"], dict)
-                and row["execution"].get("outcome") == "not_executed"
-                and row["execution"].get("committed") is False
-            )
-        )
-        and row.get("in_flight", 0) == 0
-        and row.get("unknown", 0) == 0
-        for row in execution_result_envelopes(data, include_execution=True)
-    )
+    return proven_not_executed(data, execution_result_envelopes(data, include_execution=True))
 
 
 def execution_result_pending_state(data: dict[str, Any]) -> str:

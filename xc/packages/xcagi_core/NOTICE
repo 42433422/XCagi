@@ -11,6 +11,9 @@ waits against app-server/src/thread_status.rs and v2 ThreadActiveFlag,
 clarifications against core/src/tools/handlers/request_user_input.rs and lifecycle handling against app-server-protocol/src/protocol/thread_history.rs,
 request usage against protocol/src/protocol.rs and MCP input envelopes against tools/src/mcp_tool.rs.
 XCAGI adopts the embedded catalog pattern of core/src/mcp_tool_approval_templates.rs.
+Manifest invalidation adapts live_thread_spawn_descendants in core/src/agent/control/runtime_context.rs.
+Child outcomes and inventory recovery were compared with core/src/agent/status.rs,
+core/src/agent/control/resume.rs and core/src/session/rollout_reconstruction.rs.
 Risk, budget, review and evaluation policies were compared with core/src/tools/sandboxing.rs,
 core/src/session/context_window.rs, state/src/runtime/memories.rs and ext/goal/src/metrics.rs.
 

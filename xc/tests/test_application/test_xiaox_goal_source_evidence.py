@@ -698,9 +698,11 @@ def test_compensation_uses_current_history_evidence(monkeypatch, live, cited, ex
         "review": {"goals": [{"status": "unmet", "file_citations": citations}]},
     }
     report["report_digest"] = canonical_digest(report)
+    model_call = {"state": "completed"}
     run = SimpleNamespace(
         status="running",
         metadata={
+            "xiaox_runtime": {"model_requests": {"review": model_call}},
             task.JOB_KEY: {
                 "attempts": 1,
                 "next_attempt_at": 0,
@@ -717,7 +719,6 @@ def test_compensation_uses_current_history_evidence(monkeypatch, live, cited, ex
     )
     monkeypatch.setattr(task, "_identity", lambda *_: {"job_id": "job"})
     monkeypatch.setattr(task, "review_input_identity", lambda _: "identity")
-    monkeypatch.setattr(task, "model_unsettled", lambda _: False)
     monkeypatch.setattr(task, "goal_answers", lambda _: [])
     monkeypatch.setattr(task, "goal_evidence_snapshot", lambda *_: {})
     monkeypatch.setattr(
@@ -736,5 +737,7 @@ def test_compensation_uses_current_history_evidence(monkeypatch, live, cited, ex
         saved = job.pop(field)
         assert not task.compensable_verification(run, [])
         job[field] = saved
+    model_call["state"] = "unknown"
+    assert not task.compensable_verification(run, [])
     if not live and cited:
         assert contract_module.valid_compensation_review(report["review"], {}, {}, "Green: 23")
