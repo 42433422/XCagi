@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import xcagi_core
+from xcagi_core import owns_lease as owns_lease
+from xcagi_core import valid_claim as valid_claim
 
 from app.application.agent_orchestrator.run_audit_scope import (
     _clarification_wait,
@@ -379,21 +381,6 @@ __all__ = [
     "record_to_execution",
     "xiaox_queue_outcome",
 ]
-
-
-def valid_claim(owner: str | None, count: int | None) -> bool:
-    return bool(owner) and type(count) is int and count > 0
-
-
-def owns_lease(row: Any, owner: str | None, count: int | None, now: str) -> bool:
-    return bool(
-        valid_claim(owner, count)
-        and row.state in LEASED_STATES
-        and row.lease_owner == owner
-        and row.execution_count == count
-        and row.lease_expires_at
-        and row.lease_expires_at > now
-    )
 
 
 def queue_transition(source: str, target: str) -> str | None:

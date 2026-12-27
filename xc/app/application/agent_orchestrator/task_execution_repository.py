@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
+from xcagi_core import dispatch_candidates
+
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_execution_models import (
@@ -245,28 +247,12 @@ class InMemoryTaskExecutionRepository:
         current = str(now or utc_now_iso())
         wanted = str(run_id or "")
         with self._lock:
-            self._expire_approvals_locked(current)
-            eligible = [
-                row
-                for row in self._rows.values()
-                if (not wanted or row.run_id == wanted)
-                and (tenant_id is None or row.tenant_id == str(tenant_id))
-                and row.available_at <= current
-                and (
-                    row.state == "queued"
-                    or (
-                        row.state in LEASED_STATES
-                        and bool(row.lease_expires_at)
-                        and row.lease_expires_at <= current
-                    )
-                )
-            ]
-            if not eligible:
-                return None
-            eligible.sort(
-                key=lambda row: (row.priority, row.available_at, row.created_at, row.run_id)
-            )
-            for row in eligible:
+            tenant = None if tenant_id is None else str(tenant_id)
+            approvals, candidates = dispatch_candidates(self._rows, current, wanted, tenant)
+            if approvals and self._expire_approvals_locked(current, approvals, expiry_scan=True):
+                # A run-store callback may have changed the queue under this reentrant lock.
+                _, candidates = dispatch_candidates(self._rows, current, wanted, tenant)
+            for row in candidates:
                 recovered = row.state in LEASED_STATES
                 previous = row.state
                 body = self._book.get("agent", row.tenant_id, row.run_id)
@@ -432,16 +418,17 @@ class InMemoryTaskExecutionRepository:
             tenant = row.tenant_id if row is not None else ""
             return copy.deepcopy(self._book.get("agent", tenant, str(run_id or "")))
 
-    def _expire_approvals_locked(self, current: str, *, run_id: str | None = None) -> bool:
+    def _expire_approvals_locked(
+        self, current: str, rows: list[AgentTaskExecution], *, expiry_scan: bool
+    ) -> bool:
         elapsed = False
-        rows = list(self._rows.values()) if run_id is None else [self._rows[run_id]]
         for row in rows:
             if row.state not in APPROVAL_STATES:
                 continue
             body = self._book.get("agent", row.tenant_id, row.run_id)
             started = approval_request_time(body, row.updated_at)
             if not approval_deadline_elapsed(
-                started, current, self._approval_timeout_seconds, expiry_scan=run_id is None
+                started, current, self._approval_timeout_seconds, expiry_scan=expiry_scan
             ):
                 continue
             elapsed = True
@@ -467,7 +454,7 @@ class InMemoryTaskExecutionRepository:
     def expire_approval_if_due(self, run_id: str) -> bool:
         with self._lock:
             return run_id in self._rows and self._expire_approvals_locked(
-                utc_now_iso(), run_id=run_id
+                utc_now_iso(), [self._rows[run_id]], expiry_scan=False
             )
 
     def clear(self) -> None:

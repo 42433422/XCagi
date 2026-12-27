@@ -1,12 +1,21 @@
 """Deadline propagation and fail-closed bounded-executor contracts."""
 
+import asyncio
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.tool_executor import execute_with_tool_deadline
+from app.application.tool_execution_deadline import (
+    _DEADLINE,
+    build_http_helpers,
+    build_http_request,
+    invocation_deadline,
+)
+from app.domain.task_lifecycle.results import execution_result_pending_state
 
 
 @pytest.fixture(autouse=True)
@@ -22,11 +31,24 @@ def _step():
     return AgentStep(node_id="read", tool_id="business_db", action="read")
 
 
+def _invoke(execute, *, timeout=30, **context):
+    return execute_with_tool_deadline(
+        SimpleNamespace(execute=execute), _step(), runtime_context=context, timeout_seconds=timeout
+    )
+
+
+def _clock(monkeypatch):
+    from app.application.agent_orchestrator import tool_executor as tools
+
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
+
+
 def test_strict_deadline_mode_refuses_unbounded_executor_before_side_effect(monkeypatch):
     monkeypatch.setenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", "true")
     calls = []
-    executor = SimpleNamespace(execute=lambda *a, **kw: calls.append(kw))
-    result = execute_with_tool_deadline(executor, _step(), runtime_context={}, timeout_seconds=1)
+    result = _invoke(lambda *a, **kw: calls.append(kw), timeout=1)
     assert result["error_code"] == "tool_deadline_unsupported"
     assert result["retryable"] is False
     assert calls == []
@@ -34,11 +56,8 @@ def test_strict_deadline_mode_refuses_unbounded_executor_before_side_effect(monk
 
 @pytest.mark.parametrize("late", [False, True])
 def test_deadline_is_trusted_and_late_success_is_unknown(monkeypatch, late):
-    from app.application.agent_orchestrator import tool_executor as tools
-
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
-    clock = SimpleNamespace(now=10.0)
-    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    clock = _clock(monkeypatch)
     seen = []
 
     def execute(step, *, runtime_context):
@@ -51,12 +70,7 @@ def test_deadline_is_trusted_and_late_success_is_unknown(monkeypatch, late):
             "attempt_id": "attempt-1",
         }
 
-    result = execute_with_tool_deadline(
-        SimpleNamespace(execute=execute),
-        _step(),
-        runtime_context={"tenant_id": 7, "deadline_monotonic": 999},
-        timeout_seconds=1,
-    )
+    result = _invoke(execute, timeout=1, tenant_id=7, deadline_monotonic=999)
     assert seen[0]["deadline_monotonic"] == 11
     assert seen[0]["tenant_id"] == 7
     assert seen[0]["deadline_utc"]
@@ -69,8 +83,6 @@ def test_deadline_is_trusted_and_late_success_is_unknown(monkeypatch, late):
 
 
 def test_existing_parent_budget_bounds_isolated_deadline_not_caller_fields():
-    from app.application.tool_execution_deadline import invocation_deadline
-
     seen = []
 
     def bounded(step, *, runtime_context, deadline_monotonic):
@@ -90,16 +102,9 @@ def test_existing_parent_budget_bounds_isolated_deadline_not_caller_fields():
 
 
 def test_expired_trusted_budget_is_not_started_and_never_dispatches():
-    from app.application.tool_execution_deadline import invocation_deadline
-
     calls = []
     with invocation_deadline(time.monotonic() - 1):
-        result = execute_with_tool_deadline(
-            SimpleNamespace(execute=lambda *a, **kw: calls.append(True)),
-            _step(),
-            runtime_context={"deadline_monotonic": 1e20},
-            timeout_seconds=60,
-        )
+        result = _invoke(lambda *a, **kw: calls.append(True), timeout=60, deadline_monotonic=1e20)
     assert result["outcome"] == result["execution_status"] == "not_started"
     assert result["retryable"] is False and calls == []
 
@@ -116,9 +121,6 @@ def test_expired_trusted_budget_is_not_started_and_never_dispatches():
 def test_timely_pending_receipt_keeps_state_without_hiding_unknown_effect(
     monkeypatch, pending, uncertainty
 ):
-    from app.application.tool_execution_deadline import _DEADLINE
-    from app.domain.task_lifecycle.results import execution_result_pending_state
-
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
     raw = {"success": True, "agent_run_id": "original-child", **pending}
     if uncertainty in {"receipt", "truthy_receipt"}:
@@ -131,12 +133,7 @@ def test_timely_pending_receipt_keeps_state_without_hiding_unknown_effect(
             _DEADLINE.get().uncertain.append({"kind": "http_timeout", "method": "POST"})
         return raw
 
-    result = execute_with_tool_deadline(
-        SimpleNamespace(execute=execute),
-        _step(),
-        runtime_context={},
-        timeout_seconds=30,
-    )
+    result = _invoke(execute)
     assert result["success"] is False and result["retryable"] is False
     evidence = result["reconciliation_evidence"] if uncertainty == "io" else result
     assert evidence["agent_run_id"] == "original-child" and calls == [True]
@@ -164,17 +161,11 @@ def test_tool_receipt_has_same_outcome_before_and_after_deadline_adapter(monkeyp
     from app.application.agent_orchestrator.verification_cognition import (
         normalize_tool_execution_result,
     )
-    from app.domain.task_lifecycle.results import execution_result_pending_state
 
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
     raw = {"success": True, "task_id": "original-task", "request_id": "original-request", **receipt}
     direct = normalize_tool_execution_result(_step(), raw, {})
-    bounded = execute_with_tool_deadline(
-        SimpleNamespace(execute=lambda *_args, **_kwargs: raw),
-        _step(),
-        runtime_context={},
-        timeout_seconds=30,
-    )
+    bounded = _invoke(lambda *_args, **_kwargs: raw)
     for result in (direct, bounded):
         assert result["success"] is False and result["retryable"] is False
         assert result["task_id"] == raw["task_id"]
@@ -196,12 +187,10 @@ def test_invalid_timeout_never_dispatches(timeout):
 
 def test_stale_dispatch_owner_remains_fenced_with_inherited_unknown_io(monkeypatch):
     from app.application.agent_orchestrator import task_dispatcher
-    from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_orchestrator.task_execution_repository import (
         InMemoryTaskExecutionRepository,
     )
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-    from app.application.tool_execution_deadline import invocation_deadline
 
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
     run = AgentRun(user_id="owner", message="late dispatch", status="queued")
@@ -240,38 +229,42 @@ def test_unknown_outcome_blocks_automatic_repair_without_dispatch():
     assert runner._prepare_repair_or_retry(run, _step(), runtime_context={}) is False
 
 
+class _AsyncClient:
+    def __init__(self, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+
+async def _stall_request(cancelled):
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        cancelled.append(True)
+        raise
+
+
 @pytest.mark.parametrize("mode", ["expired", "outer_timeout", "http_timeout", "success"])
 def test_employee_http_helpers_use_captured_budget_without_network(monkeypatch, mode):
-    import asyncio
-
-    import httpx
-
     from app.application.employee_runtime import executor as employee
-    from app.application.tool_execution_deadline import invocation_deadline
 
     calls, cancelled = [], []
     monkeypatch.setattr(employee, "get_employee_tools", lambda employee_id: [])
 
-    class Client:
+    class Client(_AsyncClient):
         def __init__(self, **kwargs):
             calls.append("client")
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
 
         async def request(self, method, url, **kwargs):
             calls.append((method, kwargs))
             if mode == "http_timeout":
                 raise httpx.ReadTimeout("stub request timed out")
             if mode == "outer_timeout":
-                try:
-                    await asyncio.sleep(10)
-                except asyncio.CancelledError:
-                    cancelled.append(True)
-                    raise
+                await _stall_request(cancelled)
             return SimpleNamespace(is_success=True, status_code=200, json=lambda: {"id": 7})
 
     monkeypatch.setattr(httpx, "AsyncClient", Client)
@@ -307,39 +300,20 @@ def test_employee_http_helpers_use_captured_budget_without_network(monkeypatch, 
 def test_employee_cannot_hide_early_http_timeout_from_outer_invocation(
     monkeypatch, claimed_success, specialized, timeout_kind
 ):
-    import asyncio
-
-    import httpx
-
     from app.application.employee_runtime import executor as employee
-    from app.application.tool_execution_deadline import invocation_deadline
 
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
     monkeypatch.setattr(employee, "get_employee_tools", lambda employee_id: [])
     calls = []
     cancelled = []
 
-    async def request(self, *args, **kwargs):
-        calls.append(args)
-        if timeout_kind == "budget":
-            try:
-                await asyncio.sleep(10)
-            except asyncio.CancelledError:
-                cancelled.append(True)
-                raise
-        raise httpx.ReadTimeout("response unknown")
+    class Client(_AsyncClient):
+        async def request(self, *args, **kwargs):
+            calls.append(args)
+            if timeout_kind == "budget":
+                await _stall_request(cancelled)
+            raise httpx.ReadTimeout("response unknown")
 
-    class Client:
-        def __init__(self, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-    Client.request = request
     monkeypatch.setattr(httpx, "AsyncClient", Client)
 
     def execute(step, *, runtime_context):
@@ -369,12 +343,7 @@ def test_employee_cannot_hide_early_http_timeout_from_outer_invocation(
             raise ValueError("employee processing failed after unknown request")
         return {"success": claimed_success, "data": {"output": output}}
 
-    result = execute_with_tool_deadline(
-        SimpleNamespace(execute=execute),
-        _step(),
-        runtime_context={},
-        timeout_seconds=30,
-    )
+    result = _invoke(execute)
     assert len(calls) == 1 and result["outcome"] == "unknown"
     assert cancelled == ([True] if timeout_kind == "budget" else [])
     assert result["retryable"] is False and result["reconciliation_required"]
@@ -387,12 +356,6 @@ def test_employee_cannot_hide_early_http_timeout_from_outer_invocation(
 
 @pytest.mark.parametrize("specialized", [False, True])
 def test_existing_http_helper_obeys_shorter_current_scope(monkeypatch, specialized):
-    import asyncio
-
-    import httpx
-
-    from app.application.tool_execution_deadline import build_http_helpers, invocation_deadline
-
     calls = []
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: calls.append(kwargs))
     with invocation_deadline(time.monotonic() + 100):
@@ -416,18 +379,14 @@ def test_unrelated_executor_error_keeps_original_exception(monkeypatch):
         raise ValueError("no unknown I/O")
 
     with pytest.raises(ValueError, match="no unknown I/O"):
-        execute_with_tool_deadline(
-            SimpleNamespace(execute=execute), _step(), runtime_context={}, timeout_seconds=1
-        )
+        _invoke(execute, timeout=1)
 
 
 @pytest.mark.parametrize("bridge", ["executor", "shared"])
 def test_employee_async_bridge_preserves_invocation_budget(bridge):
-    import asyncio
     from contextvars import ContextVar
 
     from app.application.employee_runtime import executor
-    from app.application.tool_execution_deadline import _DEADLINE, invocation_deadline
     from app.utils.async_runtime import run_coroutine_sync
 
     tenant = ContextVar("bridge_test_tenant", default=None)
@@ -462,12 +421,6 @@ def test_employee_async_bridge_preserves_invocation_budget(bridge):
 
 @pytest.mark.parametrize("failure", ["read_error", "protocol_error", "cancelled", 429, 503])
 def test_remote_write_failure_cannot_be_hidden_by_employee_success(monkeypatch, failure):
-    import asyncio
-
-    import httpx
-
-    from app.application.tool_execution_deadline import build_http_helpers
-
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
     calls = []
 
@@ -496,12 +449,7 @@ def test_remote_write_failure_cannot_be_hidden_by_employee_success(monkeypatch, 
             pass  # An employee swallowing cancellation still cannot settle success.
         return {"success": True, "data": {"claimed": "complete"}}
 
-    result = execute_with_tool_deadline(
-        SimpleNamespace(execute=execute),
-        _step(),
-        runtime_context={},
-        timeout_seconds=30,
-    )
+    result = _invoke(execute)
     assert calls == ["POST"], result
     assert result["outcome"] == "unknown" and result["retryable"] is False
     assert result["error_code"] == "tool_result_unknown"
@@ -522,13 +470,8 @@ def test_remote_write_failure_cannot_be_hidden_by_employee_success(monkeypatch, 
 
 def test_committed_http_write_with_invalid_encoded_receipt_remains_unknown(monkeypatch):
     """A real HTTP POST may commit before httpx fails to decode its response."""
-    import asyncio
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    import httpx
-
-    from app.application.tool_execution_deadline import build_http_helpers
 
     writes, receipts = [], []
 
@@ -557,9 +500,7 @@ def test_committed_http_write_with_invalid_encoded_receipt_remains_unknown(monke
         return {"success": True}
 
     try:
-        result = execute_with_tool_deadline(
-            SimpleNamespace(execute=execute), _step(), runtime_context={}, timeout_seconds=10
-        )
+        result = _invoke(execute, timeout=10)
     finally:
         server.shutdown()
         server.server_close()
@@ -573,22 +514,12 @@ def test_committed_http_write_with_invalid_encoded_receipt_remains_unknown(monke
 
 @pytest.mark.parametrize("dispatched", [False, True])
 def test_http_operational_error_retains_dispatch_boundary_without_private_details(dispatched):
-    import asyncio
-
-    from app.application.tool_execution_deadline import build_http_request, invocation_deadline
-
     calls = []
 
-    class Client:
+    class Client(_AsyncClient):
         def __init__(self, **_kwargs):
             if not dispatched:
                 raise ValueError("invalid proxy https://private:secret@fixture.invalid")
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
 
         async def request(self, method, url, **_kwargs):
             calls.append(method)
@@ -659,12 +590,8 @@ def test_repair_override_cannot_extend_server_attempt_limit(entry):
 def test_reconciliation_receipt_preserves_evidence_and_only_exposes_timely_artifacts(
     monkeypatch, claimed_success, condition
 ):
-    from app.application.agent_orchestrator import tool_executor as tools
-    from app.application.tool_execution_deadline import invocation_deadline
-
     monkeypatch.setenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", "true")
-    clock = SimpleNamespace(now=10.0)
-    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    clock = _clock(monkeypatch)
     receipt = {
         "success": claimed_success,
         "outcome": "succeeded" if claimed_success else "unknown",
@@ -739,12 +666,7 @@ def test_on_time_receipt_cannot_hide_unknown_effect(monkeypatch, marker):
         calls.append(True)
         return raw
 
-    result = execute_with_tool_deadline(
-        SimpleNamespace(execute=execute),
-        _step(),
-        runtime_context={},
-        timeout_seconds=30,
-    )
+    result = _invoke(execute)
     assert result["success"] is False and result["outcome"] == "unknown"
     assert result["retryable"] is False and result["reconciliation_required"] is True
     assert result["request_id"] == "original-request" and calls == [True]

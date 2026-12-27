@@ -1,24 +1,18 @@
 """A lost Responses stream must preserve its original reservation and tool fence."""
 
 import json
-import threading
 import time
-from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import anyio
 import httpx
 import pytest
 
 from app.infrastructure.billing import model_usage as ledger
+from tests.fixtures import xiaox_model_gateway as provider
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_http_runtime import use_model_transport
-from tests.test_application.test_xiaox_model_gateway import gateway as gateway
-from tests.test_application.test_xiaox_model_gateway import post
-
-
-def frame(data):
-    return f"data: {json.dumps(data)}\n\n".encode()
+from tests.fixtures.xiaox_model_gateway import gateway as gateway
+from tests.fixtures.xiaox_model_gateway import post
 
 
 @pytest.mark.parametrize("after_output", [False, True])
@@ -38,18 +32,13 @@ def test_interrupted_stream_preserves_one_original_request(
     class Interrupted(httpx.AsyncByteStream):
         async def __aiter__(self):
             if after_output:
-                yield frame(
+                yield provider.frame(
                     {"type": "response.created", "response": {**response, "status": "in_progress"}}
                 )
-                yield frame(
+                yield provider.frame(
                     {
                         "type": "response.output_item.added",
-                        "item": {
-                            "type": "function_call",
-                            "name": "mcp__xcmax__request_input",
-                            "call_id": "held-call",
-                            "arguments": "{}",
-                        },
+                        "item": provider.tool_call("held-call", "mcp__xcmax__request_input"),
                     }
                 )
             if ending == "premature_done":
@@ -65,13 +54,8 @@ def test_interrupted_stream_preserves_one_original_request(
                     await anyio.sleep(0.02)
                 drained.append(True)
 
-    def handler(request):
-        calls.append(request)
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, stream=Interrupted()
-        )
-
-    use_model_transport(app, handler)
+    headers = {"content-type": "text/event-stream"}
+    provider.mock(app, calls, lambda _: httpx.Response(200, headers=headers, stream=Interrupted()))
     with monkeypatch.context() as lease:
         if ending == "inference_deadline":
             lease.setitem(store.binding.metadata, "deadline_at", time.time() + 0.25)
@@ -113,9 +97,7 @@ def test_sse_heartbeat_after_event_id_preserves_terminal_receipt(
     client, store, calls, response, app = gateway
     created = {"type": "response.created", "response": {**response, "status": "in_progress"}}
     completed = {"type": "response.completed", "response": response}
-    route = replace(app.state.xiaox_model_route, upstream_vendor=vendor)
-    app.state.xiaox_model_route = route
-    store.binding.metadata["runtime_config"] = route.runtime_identity()
+    provider.set_route(app, store, upstream_vendor=vendor)
     delta = {"type": "response.output_text.delta", "delta": "a"}
     events = [created, *[delta.copy() for _ in numbers[2:]], completed]
     for event, number in zip(events, numbers, strict=True):
@@ -123,11 +105,10 @@ def test_sse_heartbeat_after_event_id_preserves_terminal_receipt(
             event["sequence_number"] = number
 
     def handler(request):
-        calls.append(request)
-        content = b"id: upstream-1\n" + b": heartbeat\n\n".join(map(frame, events))
+        content = b"id: upstream-1\n" + b": heartbeat\n\n".join(map(provider.frame, events))
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
 
-    use_model_transport(app, handler)
+    provider.mock(app, calls, handler)
     result = post(client, stream=True)
     (row,) = store.binding.metadata["model_requests"].values()
     frames = [json.loads(line[6:]) for line in result.text.splitlines() if line]
@@ -148,7 +129,7 @@ def test_real_socket_closes_during_model_response(gateway, stream, truncated_htt
     client, store, _, response, app = gateway
     paths = []
     content = (
-        frame({"type": "response.created", "response": {**response, "status": "in_progress"}})
+        provider.frame({"type": "response.created", "response": {**response, "status": "in_progress"}})
         if stream
         else b'{"id":"resp_1",'
     )
@@ -164,39 +145,25 @@ def test_real_socket_closes_during_model_response(gateway, stream, truncated_htt
             self.end_headers()
             self.wfile.write(content)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
-        worker = threading.Thread(
-            target=lambda: server.serve_forever(poll_interval=0.01), daemon=True
+    with provider.loopback(app, store, Upstream):
+        result = post(client, stream=stream)
+        if stream:
+            assert '"type": "response.created"' in result.text
+            assert '"code": "model_stream_interrupted"' in result.text
+        else:
+            assert result.status_code == 502
+        (row,) = store.binding.metadata["model_requests"].values()
+        assert row["diagnostic"]["failure_kind"] == "model_stream_interrupted"
+        assert row["diagnostic"]["stream_phase"] == (
+            "stream_idle" if stream else "response_body"
         )
-        worker.start()
-        try:
-            route = replace(
-                app.state.xiaox_model_route, base_url=f"http://127.0.0.1:{server.server_port}/v1"
-            )
-            app.state.xiaox_model_route = route
-            store.binding.metadata["runtime_config"] = route.runtime_identity()
-            app.state.xiaox_http_client_factory = httpx.AsyncClient
-            result = post(client, stream=stream)
-            if stream:
-                assert '"type": "response.created"' in result.text
-                assert '"code": "model_stream_interrupted"' in result.text
-            else:
-                assert result.status_code == 502
-            (row,) = store.binding.metadata["model_requests"].values()
-            assert row["diagnostic"]["failure_kind"] == "model_stream_interrupted"
-            assert row["diagnostic"]["stream_phase"] == (
-                "stream_idle" if stream else "response_body"
-            )
-            assert row["diagnostic"]["stream_end_reason"] == (
-                "read_error" if truncated_http_body else "eof"
-            )
-            assert row["diagnostic"]["recovery_action"] == "reconcile"
-            assert row["state"] == "unknown"
-            assert post(client, stream=stream).status_code == 409
-            assert paths == ["/v1/responses"] and not store.run.llm_calls
-        finally:
-            server.shutdown()
-            worker.join(timeout=2)
+        assert row["diagnostic"]["stream_end_reason"] == (
+            "read_error" if truncated_http_body else "eof"
+        )
+        assert row["diagnostic"]["recovery_action"] == "reconcile"
+        assert row["state"] == "unknown"
+        assert post(client, stream=stream).status_code == 409
+        assert paths == ["/v1/responses"] and not store.run.llm_calls
 
 
 def test_json_read_timeout_after_accepted_headers_records_original_failure(gateway):
@@ -207,13 +174,8 @@ def test_json_read_timeout_after_accepted_headers_records_original_failure(gatew
             yield b'{"id":'
             raise httpx.ReadTimeout("private transport detail")
 
-    def handler(request):
-        calls.append(request)
-        return httpx.Response(
-            200, headers={"content-type": "application/json"}, stream=TimeoutBody()
-        )
-
-    use_model_transport(app, handler)
+    headers = {"content-type": "application/json"}
+    provider.mock(app, calls, lambda _: httpx.Response(200, headers=headers, stream=TimeoutBody()))
     result = post(client)
     assert result.status_code == 502 and "private transport detail" not in result.text
     (row,) = store.binding.metadata["model_requests"].values()

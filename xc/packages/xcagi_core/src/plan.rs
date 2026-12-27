@@ -228,6 +228,118 @@ fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResu
     Ok(true)
 }
 
+/// Index once and require a one-to-one binding. A duplicate persisted step
+/// must not hide an earlier receipt when the plan is resumed.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn plan_bindings<'py>(
+    nodes: &Bound<'py, PyAny>,
+    steps: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let py = nodes.py();
+    let id = intern!(py, "node_id");
+    let index = PyDict::new(py);
+    for step in steps.try_iter()? {
+        let step = step?;
+        let key = step.getattr(id)?;
+        if index.contains(&key)? {
+            return Ok(None);
+        }
+        index.set_item(key, step)?;
+    }
+    let keys = PySet::empty(py)?;
+    for node in nodes.try_iter()? {
+        let key = node?.getattr(id)?;
+        if !index.contains(&key)? || keys.contains(&key)? {
+            return Ok(None);
+        }
+        keys.add(key)?;
+    }
+    Ok((index.len() == keys.len()).then_some(index))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature=(metadata, steps=None))]
+fn plan_approvals<'py>(
+    metadata: &Bound<'py, PyDict>,
+    steps: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Option<Bound<'py, PySet>>> {
+    let ids = PySet::empty(metadata.py())?;
+    let values = dict_field!(metadata, "approval_required_node_ids");
+    if values.is_truthy()? {
+        let Ok(items) = values.cast::<pyo3::types::PyList>() else {
+            return Ok(None);
+        };
+        for item in items.iter() {
+            let key = item.str()?;
+            if let Some(steps) = steps {
+                if !steps.contains(&key)? {
+                    return Ok(None);
+                }
+            }
+            ids.add(key)?;
+        }
+    }
+    Ok(Some(ids))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn can_replay_interrupted_read(step: &Bound<'_, PyAny>, spec: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = step.py();
+    let safe = intern!(py, "idempotent");
+    let risk = intern!(py, "risk");
+    Ok(step.getattr(safe)?.is_truthy()?
+        && !spec.is_none()
+        && spec.getattr(safe)?.is_truthy()?
+        && spec.getattr(intern!(py, "read_only"))?.is_truthy()?
+        && step.getattr(risk)?.eq("low")?
+        && spec.getattr(risk)?.eq("low")?)
+}
+
+/// The Codex retry path reviews the actual retry authority. Here an untouched
+/// successor can only re-enter its own approval flow. It inherits no grant.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn continuation_allowed(
+    node: &Bound<'_, PyAny>,
+    step: &Bound<'_, PyAny>,
+    spec: &Bound<'_, PyAny>,
+    approvals: &Bound<'_, PySet>,
+    frontier: bool,
+    approved: &str,
+    checkpoint: &str,
+) -> PyResult<bool> {
+    if spec.is_none() {
+        return Ok(false);
+    }
+    let py = step.py();
+    let risk = intern!(py, "risk");
+    let idem = intern!(py, "idempotent");
+    let status = step.getattr(intern!(py, "status"))?;
+    let pending = status.eq("pending")?;
+    let grade = step.getattr(risk)?;
+    if frontier && pending && node.getattr(risk)?.eq(&grade)? && grade.eq(spec.getattr(risk)?)? {
+        let frozen = step.getattr(idem)?;
+        if node.getattr(idem)?.eq(&frozen)? && frozen.eq(spec.getattr(idem)?)? {
+            return Ok(true);
+        }
+    }
+    if grade.eq("high")? {
+        let id = step.getattr(intern!(py, "step_id"))?;
+        return Ok((!approved.is_empty() && pending && id.eq(approved)?)
+            || (!checkpoint.is_empty()
+                && (pending || status.eq("running")?)
+                && id.eq(checkpoint)?));
+    }
+    Ok(!approvals.contains(node.getattr(intern!(py, "node_id"))?)?
+        && (pending || status.eq("running")? || status.eq("failed")?)
+        && node.getattr(idem)?.is_truthy()?
+        && node.getattr(risk)?.eq(grade)?
+        && can_replay_interrupted_read(step, spec)?)
+}
+
 /// Compare frozen calls before live authorization. Compare policy only after
 /// the current tool contracts and approval IDs have passed host preflight.
 #[cfg(feature = "python")]
@@ -458,6 +570,10 @@ fn clarification_fields(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_bindings, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_approvals, m)?)?;
+    m.add_function(wrap_pyfunction!(can_replay_interrupted_read, m)?)?;
+    m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(plan_mismatch, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
     m.add_function(wrap_pyfunction!(clarification_target, m)?)?;

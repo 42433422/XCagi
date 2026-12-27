@@ -7,7 +7,13 @@ use pyo3::{
 };
 
 type Obj<'py> = Bound<'py, PyAny>;
-type Projection = (Py<PyString>, bool, Option<Py<RecordLayout>>);
+type Projection = (
+    Py<PyString>,
+    bool,
+    Option<Py<RecordLayout>>,
+    bool,
+    Option<Py<PyAny>>,
+);
 type Column = (Py<PyString>, String, Py<PyAny>);
 
 /// The host binds dataclass defaults and legacy converters once, never
@@ -29,19 +35,25 @@ impl RecordLayout {
         projection: Vec<Py<PyString>>,
     ) -> PyResult<Self> {
         let nested = PyDict::new(py);
+        let copy = PyDict::new(py);
         for (name, rule, layout) in &columns {
-            if rule == "children" && layout.bind(py).is_instance_of::<RecordLayout>() {
-                nested.set_item(name, layout)?;
+            if matches!(rule.as_str(), "children" | "plan_nodes")
+                && layout.bind(py).is_instance_of::<RecordLayout>()
+            {
+                nested.set_item(name, (layout, rule == "plan_nodes"))?;
+            } else if matches!(rule.as_str(), "snapshot" | "snapshot_list") {
+                copy.set_item(name, layout)?;
             }
         }
         let mut fields = Vec::with_capacity(projection.len());
         for key in projection {
             let optional = key.bind(py) == "sequence";
-            let children = nested
-                .get_item(&key)?
-                .map(|v| v.cast_into::<RecordLayout>().map(Bound::unbind))
-                .transpose()?;
-            fields.push((key, optional, children));
+            let (children, strict) = match nested.get_item(&key)? {
+                Some(value) => value.extract()?,
+                None => (None, false),
+            };
+            let detach = copy.get_item(&key)?.map(Bound::unbind);
+            fields.push((key, optional, children, strict, detach));
         }
         Ok(Self {
             model,
@@ -52,7 +64,7 @@ impl RecordLayout {
     fn dump<'py>(&self, record: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
         let py = record.py();
         let row = PyDict::new(py);
-        for (name, optional, children) in &self.projection {
+        for (name, optional, children, strict, detach) in &self.projection {
             let key = name.bind(py);
             let value = record.getattr(key)?;
             if let Some(layout) = children {
@@ -60,13 +72,19 @@ impl RecordLayout {
                 let items = PyList::empty(py);
                 for child in value.try_iter()? {
                     let child = child?;
-                    if child.get_type().is(layout.model.bind(py)) {
+                    if *strict || child.get_type().is(layout.model.bind(py)) {
                         items.append(layout.dump(&child)?)?;
                     } else {
                         items.append(child.call_method0(intern!(py, "to_dict"))?)?;
                     }
                 }
                 row.set_item(key, items)?;
+            } else if let Some(detach) = detach {
+                if value.is_exact_instance_of::<PyDict>() && !value.is_truthy()? {
+                    row.set_item(key, PyDict::new(py))?;
+                } else {
+                    row.set_item(key, detach.bind(py).call1((value,))?)?;
+                }
             } else if !optional || value.is_truthy()? {
                 row.set_item(key, value)?;
             }
@@ -83,6 +101,8 @@ impl RecordLayout {
             let absent = raw.is_none();
             let mut value = raw.unwrap_or_else(|| py.None().into_bound(py));
             let cell = match rule.as_str() {
+                "required" => data.as_any().get_item(key)?,
+                "literal" => value,
                 "convert" => fallback.call1((value,))?,
                 "status" => fallback.get_item(0)?.call1((if absent {
                     fallback.get_item(1)?
@@ -97,28 +117,32 @@ impl RecordLayout {
                     }
                 }
                 "flag" => PyBool::new(py, value.is_truthy()?).to_owned().into_any(),
-                "dict" => {
+                "dict" | "snapshot" => {
                     if let Ok(map) = value.cast::<PyDict>() {
                         map.copy()?.into_any()
                     } else if value.is_truthy()? {
-                        fallback.call1((value,))?
+                        py.get_type::<PyDict>().call1((value,))?
                     } else {
                         PyDict::new(py).into_any()
                     }
                 }
-                "list" => {
+                "list" | "snapshot_list" => {
                     if value.is_truthy()? {
                         fallback.call1((value,))?
                     } else {
                         PyList::empty(py).into_any()
                     }
                 }
-                "rows" | "objects" | "children" => {
+                "rows" | "objects" | "children" | "plan_nodes" => {
                     let dest = PyList::empty(py);
                     if (rule != "rows" || value.is_instance_of::<PyList>()) && value.is_truthy()? {
                         for child in value.try_iter()? {
                             let child = child?;
-                            if let Ok(row) = child.cast::<PyDict>() {
+                            // Invalid graph members must never disappear during restore.
+                            if rule == "plan_nodes" {
+                                let layout = fallback.cast::<RecordLayout>()?;
+                                dest.append(layout.get().restore(child.cast::<PyDict>()?)?)?;
+                            } else if let Ok(row) = child.cast::<PyDict>() {
                                 if rule == "children" {
                                     if let Ok(layout) = fallback.cast::<RecordLayout>() {
                                         dest.append(layout.get().restore(row)?)?;
@@ -360,7 +384,7 @@ impl RecordLayout {
             let dump = intern!(py, "to_dict");
             return left.call_method0(dump)?.eq(right.call_method0(dump)?);
         }
-        for (name, optional, _) in &self.projection {
+        for (name, optional, _, _, _) in &self.projection {
             let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
             if !a.is(&b) && (!optional || a.is_truthy()? || b.is_truthy()?) && !a.eq(b)? {
                 return Ok(false);
