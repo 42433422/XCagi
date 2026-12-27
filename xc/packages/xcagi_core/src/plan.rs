@@ -215,6 +215,41 @@ fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResu
     Ok(true)
 }
 
+/// Compare frozen calls before live authorization. Compare policy only after
+/// the current tool contracts and approval IDs have passed host preflight.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn plan_mismatch<'py>(
+    nodes: &Bound<'py, PyAny>,
+    steps: &Bound<'py, PyDict>,
+    approvals: Option<&Bound<'py, PySet>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = nodes.py();
+    for node in nodes.try_iter()? {
+        let node = node?;
+        let id = node.getattr(intern!(py, "node_id"))?;
+        let Some(step) = steps.get_item(&id)? else {
+            return Ok(Some(node));
+        };
+        let matches = if let Some(ids) = approvals {
+            let expected = if ids.contains(&id)? {
+                intern!(py, "high").clone().into_any()
+            } else {
+                node.getattr(intern!(py, "risk"))?
+            };
+            let key = intern!(py, "idempotent");
+            !step.getattr(intern!(py, "risk"))?.ne(expected)?
+                && !step.getattr(key)?.ne(node.getattr(key)?)?
+        } else {
+            same_planned_call(&node, &step)?
+        };
+        if !matches {
+            return Ok(Some(node));
+        }
+    }
+    Ok(None)
+}
+
 /// Dependencies have already been scoped by the host. Return None on a
 /// missing edge or task cycle. Mod activation drains independent components;
 /// Mod authorization raises the original CycleError before granting any access.
@@ -261,6 +296,7 @@ fn dependency_order<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_mismatch, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
     m.add_function(wrap_pyfunction!(plan_order, m)?)
 }

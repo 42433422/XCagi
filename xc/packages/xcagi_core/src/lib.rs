@@ -33,6 +33,8 @@ mod evolution;
 pub mod execution;
 #[cfg(feature = "python")]
 mod hierarchy;
+#[cfg(feature = "python")]
+mod history;
 pub mod input_schemas;
 #[cfg(feature = "python")]
 mod learning;
@@ -235,6 +237,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<breaker::BreakerState>()?;
     m.add_class::<discovery::CapabilityLexicon>()?;
     events::register(m)?;
+    history::register(m)?;
     evolution::register(m)?;
     traffic::register(m)?;
     context::register(m)?;
@@ -255,6 +258,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<record::RecordLayout>()?;
     m.add_function(wrap_pyfunction!(record::request_merge_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(record::event_offset, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::step_disposition, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
     plan::register(m)?;

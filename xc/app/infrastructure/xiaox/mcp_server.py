@@ -16,10 +16,13 @@ from starlette.requests import ClientDisconnect
 
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.tools import (
+    CONTRACT_ERRORS,
     XiaoxToolBridge,
+    action_identity,
     coerce_schema_scalars,
     mcp_tool_definitions,
     schema_violation,
+    tool_refusal,
 )
 
 MCP_PATH = "/api/agent-runtime/xiaox/mcp"
@@ -139,10 +142,7 @@ def _production_server(app: Any):
                 arguments = _assessment_numbers(arguments)
             elif params.name == "capability_describe":
                 arguments = dict(arguments)
-                raw_tool = str(arguments.get("tool_id") or arguments.get("identity") or "").strip()
-                action = str(arguments.get("action") or "").strip()
-                if not action and "." in raw_tool:
-                    raw_tool, action = (part.strip() for part in raw_tool.split(".", 1))
+                raw_tool, action = action_identity(arguments)
                 if raw_tool:
                     arguments["tool_id"] = raw_tool
                 if action:
@@ -152,36 +152,28 @@ def _production_server(app: Any):
                 validator
                 and (error := next(validator.iter_errors(arguments), None)) is not None
             ):
-                result = {
-                    "success": False,
-                    "verified": False,
-                    "status": "not_started",
-                    "error_code": "invalid_arguments",
-                    "message": "工具参数不满足已发布的能力契约",
-                    "schema_violation": schema_violation(error),
-                }
+                violation = schema_violation(error)
+                message = "工具参数不满足已发布的能力契约"
                 if params.name == "execute_action":
-                    result["message"] = (
+                    message = (
                         "未执行。请按已查到的契约传入 tool_id、action 和 params 对象，"
                         "将业务必填字段放在 params 内，不要重复提交空对象。没有回执不得声称已生成或待审批。"
                     )
-                if params.name == "execute_read":
-                    result["message"] = (
+                elif params.name == "execute_read":
+                    message = (
                         "execute_read 必填 tool_id、action、params 对象，不传 schema_digest。"
                         "检索或描述得到的契约用 execute_action，保留原参数和调用标识，不重复检索。"
                     )
-                if params.name == "assess_task" and result["schema_violation"]["path"].endswith(".evidence"):
-                    result["message"] = '所有维度的 evidence 都须为原文字符串数组，如 ["用户原话"]。请一并修正后提交。'
                 elif params.name == "assess_task":
-                    result["message"] = (
-                        f"assessment 参数不符合契约（字段 {result['schema_violation']['path']}，"
-                        f"约束 {result['schema_violation']['validator']}）。"
+                    message = (
+                        '所有维度的 evidence 都须为原文字符串数组，如 ["用户原话"]。请一并修正后提交。'
+                        if violation["path"].endswith(".evidence") else
+                        f"assessment 参数不符合契约（字段 {violation['path']}，约束 {violation['validator']}）。"
                         "required_tools 填企业工具 tool_id.action（如 employee.execute），source_excerpt/evidence 填当前请求原文片段。"
                     )
-                if params.name == "capability_describe":
-                    result["message"] = (
-                        '请按 tool_id、action 两个字段传入，例如 {"tool_id":"employee","action":"execute"}。'
-                    )
+                elif params.name == "capability_describe":
+                    message = '请按 tool_id、action 两个字段传入，例如 {"tool_id":"employee","action":"execute"}。'
+                result = tool_refusal("invalid_arguments", message, schema_violation=violation)
                 result = await anyio.to_thread.run_sync(
                     bridge.reject_invalid_schema, token(), params.name, result
                 )
@@ -212,7 +204,7 @@ def _production_server(app: Any):
                 # child. This does not establish an earlier call_id's outcome.
                 # Do not invite a replay of an original operation.
                 result.update(status="not_started", retryable=False)
-            elif exc.code in {"capability_not_found", "capability_not_projected", "permission_denied", "schema_changed", "capability_catalog_unavailable"}:
+            elif exc.code in CONTRACT_ERRORS:
                 # Unlike discovery, an execution error can arise after dispatch.
                 # Do not assert not_started without its durable receipt.
                 result["retryable"] = False

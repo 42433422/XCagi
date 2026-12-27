@@ -11,6 +11,7 @@ import copy
 from typing import Any
 
 from pydantic import ValidationError
+from xcagi_core import event_delta
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -417,12 +418,12 @@ def preserve_migration_evidence(run, previous, *, cas):
     """Stale display saves cannot erase a freeze or manufacture an activation."""
     old = (previous.metadata.get(MIGRATIONS_KEY) or {}) if previous else {}
     new = run.metadata.get(MIGRATIONS_KEY) or {}
-    events = {
-        row.event_id: row
-        for row in (previous.events if previous else [])
-        if row.event_type.startswith(_EVENT)
-    }
     if not cas:
+        events = {
+            row.event_id: row
+            for row in (previous.events if previous else ())
+            if row.event_type.startswith(_EVENT)
+        }
         if old:
             run.metadata[MIGRATIONS_KEY] = copy.deepcopy(old)
         else:
@@ -436,16 +437,11 @@ def preserve_migration_evidence(run, previous, *, cas):
         raise ValueError("migration record limit exceeded")
     if new and previous is None:
         raise ValueError("migration requires the original persisted task")
-    added = [
-        row
-        for row in run.events
-        if row.event_type.startswith(_EVENT) and row.event_id not in events
-    ]
-    for row in run.events:
-        if row.event_id in events and row.to_dict() != events[row.event_id].to_dict():
-            raise ValueError("original migration event cannot change")
-    if events.keys() - {row.event_id for row in run.events}:
-        raise ValueError("original migration event cannot be removed")
+    added = event_delta(
+        previous, run, _EVENT, prefix=True,
+        changed="original migration event cannot change",
+        missing="original migration event cannot be removed",
+    )
     changed = []
     for key, entry in new.items():
         validate_plan_migration(entry)

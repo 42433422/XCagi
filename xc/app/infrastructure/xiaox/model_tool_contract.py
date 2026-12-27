@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, NoReturn, get_args
+from typing import Any, get_args
 
 from fastapi import HTTPException
-from xcagi_core import ModelToolContract, delta_channel
+from xcagi_core import ModelToolContract
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
@@ -64,94 +64,11 @@ def _function_arguments(raw: Any) -> str:
     return canonical_digest(parsed)
 
 
-def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> list[bytes]:
+def _validated_tool_frames(
+    frames: list[bytes], response: dict[str, Any], *, decode=strict_json_loads
+) -> list[bytes]:
     """Only release original SDK frames whose tool facts match the final snapshot."""
-    output = response["output"]
-    final_arguments = {
-        index: _function_arguments(item.get("arguments"))
-        for index, item in enumerate(output)
-        if item.get("type") == "function_call"
-    }
-    tool_ids = {output[i].get("id") for i in final_arguments} - {None}
-    retained: list[bytes] = []
-    seen: dict[tuple[str, int], str] = {}
-    fragments: dict[int, list[str]] = {}
-    arguments_done: set[int] = set()
-
-    def conflict() -> NoReturn:
-        raise ModelGatewayContractError(
-            "model_tool_stream_conflict", "Streamed tool facts conflict with the final response"
-        )
-
-    for frame in frames:
-        event = strict_json_loads(frame.removeprefix(b"data: ").strip())
-        kind, item = event.get("type"), event.get("item")
-        item_event = (
-            kind in {"response.output_item.added", "response.output_item.done"}
-            and isinstance(item, dict)
-            and item.get("type") == "function_call"
-        )
-        argument_event = kind in {
-            "response.function_call_arguments.delta",
-            "response.function_call_arguments.done",
-        }
-        index, item_id = event.get("output_index"), event.get("item_id")
-        if not (item_event or argument_event):
-            if delta_channel(str(kind)) and (
-                index is not None and (type(index) is not int or index in final_arguments)
-                or item_id is not None and (not isinstance(item_id, str) or item_id in tool_ids)
-            ):
-                conflict()
-            retained.append(frame)
-            continue
-        if type(index) is not int or not 0 <= index < len(output):
-            conflict()
-        final = output[index]
-        if final.get("type") != "function_call":
-            conflict()
-        expected_arguments = final_arguments[index]
-        if item_event:
-            if any(
-                (item.get(key) or "") != (final.get(key) or "")
-                for key in ("id", "call_id", "name", "namespace")
-            ):
-                conflict()
-            raw = item.get("arguments")
-        else:
-            if (
-                not final.get("id")
-                or item_id != final["id"]
-                or ("name" in event and event["name"] != final["name"])
-            ):
-                conflict()
-            raw = event.get("delta" if kind.endswith(".delta") else "arguments")
-        if not isinstance(raw, str):
-            conflict()
-        if kind == "response.function_call_arguments.delta":
-            if index in arguments_done:
-                conflict()
-            fragments.setdefault(index, []).append(raw)
-        else:
-            digest = raw if kind.endswith(".added") else _function_arguments(raw)
-            key = (kind, index)
-            if key in seen:
-                if seen[key] != digest:
-                    conflict()
-                continue  # Repeated item/done observations cannot dispatch another action.
-            seen[key] = digest
-            if kind.endswith(".added"):
-                if index in fragments:
-                    conflict()
-                fragments[index] = [raw]
-            else:
-                if digest != expected_arguments or (
-                    index in fragments
-                    and _function_arguments("".join(fragments[index])) != expected_arguments
-                ):
-                    conflict()
-                arguments_done.add(index)
-        retained.append(frame)
-    for index, chunks in fragments.items():
-        if _function_arguments("".join(chunks)) != final_arguments[index]:
-            conflict()
-    return retained
+    conflict = ModelGatewayContractError(
+        "model_tool_stream_conflict", "Streamed tool facts conflict with the final response"
+    )
+    return _TOOLS.validate_frames(frames, response, decode, _function_arguments, conflict)

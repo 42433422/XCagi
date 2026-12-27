@@ -534,11 +534,13 @@ def _validate_settled_child_receipts(
     from types import SimpleNamespace
 
     from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
-    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.xiaox.receipts import failed_execution_receipt, read_call_receipt
+    from app.infrastructure.xiaox.receipts import (
+        _same_owner,
+        failed_execution_receipt,
+        read_call_receipt,
+    )
 
-    scope = previous.user_id, tenant_id_of_run(previous), mod_id_of_run(previous)
     children = {}
 
     def locked_child(run_id, parent_id, version, call=None):
@@ -547,7 +549,7 @@ def _validate_settled_child_receipts(
         if (
             observed is None
             or observed.updated_at != version
-            or (observed.user_id, tenant_id_of_run(observed), mod_id_of_run(observed)) != scope
+            or not _same_owner(observed, previous)
             or (observed.metadata.get("runtime_context") or {}).get("parent_run_id") != parent_id
             or requires_retry_reconciliation(observed)
         ):
@@ -576,9 +578,7 @@ def _validate_settled_child_receipts(
 
     for call in calls.values():
         if (
-            not isinstance(call, dict)
-            or call.get("reservation_state") != "settled"
-            or call.get("reservation_units") != 0
+            not _reservation_settled(call)
             or receipt_state(call)
             not in {"completed", "failed", "cancelled", "rejected", "blocked"}
             or not (child_id := call.get("child_run_id"))
@@ -590,6 +590,9 @@ def _validate_settled_child_receipts(
 
     # Re-derive each receipt from the entire original read set under queue/run locks.
     binding = XiaoxBinding(previous)
+    reader: Any = SimpleNamespace(
+        repository=SimpleNamespace(get=children.get), _validate_goal=XiaoxBindingStore._validate_goal,
+    )
     for call in calls.values():
         receipt = call["receipt"]
         sources = {
@@ -600,10 +603,6 @@ def _validate_settled_child_receipts(
             if run_id == previous.run_id:
                 reject()
             children[run_id] = locked_child(run_id, source["parent_run_id"], source["version"])
-        reader: Any = SimpleNamespace(
-            repository=SimpleNamespace(get=children.get),
-            _validate_goal=XiaoxBindingStore._validate_goal,
-        )
         if read_call_receipt(reader, binding, call) != receipt:
             reject()
 
@@ -617,6 +616,10 @@ def _binding_closed(run: AgentRun, metadata: Any) -> bool:
         and metadata.get("revoked") is True and metadata.get("coordinator_active") is False
         and metadata.get("token_hashes") == {} and bool(metadata.get("closed_at"))
     )
+
+
+def _reservation_settled(call: Any) -> bool:
+    return isinstance(call, dict) and call.get("reservation_state") == "settled" and call.get("reservation_units") == 0
 
 
 def _models_closed(models: Any) -> bool:
@@ -650,11 +653,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
         goal = XiaoxBindingStore._validate_goal(previous, metadata)
     except XiaoxBindingError as exc:
         raise LegacyTransitionError("原 Xiaox 目标合同不能核验") from exc
-    if (
-        not goal
-        or metadata.get("goal_digest") != goal
-        or previous.metadata.get("runtime_goal_digest") != goal
-    ):
+    if not goal or metadata.get("goal_digest") != goal or previous.metadata.get("runtime_goal_digest") != goal:
         reject()
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
@@ -724,7 +723,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
     calls = metadata.get("calls")
     if (
         not _models_closed(models)
-        or model_unsettled(metadata)
+        or metadata.get("model_reconciliation_required")  # All model rows above are terminal.
         or any(
             not isinstance(row, dict)
             or row.get("state") != "returned"
@@ -735,12 +734,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
         )
         or not isinstance(calls, dict)
         or not calls
-        or any(
-            not isinstance(call, dict)
-            or call.get("reservation_state") != "settled"
-            or call.get("reservation_units") != 0
-            for call in calls.values()
-        )
+        or not all(map(_reservation_settled, calls.values()))
     ):
         raise XiaoxBindingError("reconciliation_required", "原同步请求或调用尚未结清")
     config = metadata.get("runtime_config") or {}

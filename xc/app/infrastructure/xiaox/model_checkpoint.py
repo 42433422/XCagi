@@ -210,6 +210,17 @@ def record_checkpoint_rejection(run: Any, request_id: str, call: dict) -> None:
     run.error = message
 
 
+_CHECKPOINT = "model_checkpoint_request_id"
+
+
+def _same_checkpoint(key: str, queued: dict, admitted: dict) -> bool:
+    original = admitted.get(_CHECKPOINT)
+    return (
+        isinstance(original, str) and bool(original)
+        and original == queued.get(_CHECKPOINT) and key == queued.get("request_key")
+    )
+
+
 def verification_replay_response(binding: Any, job: dict, *, verification_only: bool) -> dict | None:
     """Read the exact response that released a parked review under its original queue claim."""
     from app.infrastructure.xiaox.binding import XiaoxBindingError
@@ -218,18 +229,13 @@ def verification_replay_response(binding: Any, job: dict, *, verification_only: 
     pending = metadata.get("_xiaox_queued_request") or {}
     request_key = metadata.get("runtime_current_request_key")
     admitted = (metadata.get("runtime_requests") or {}).get(request_key) or {}
-    checkpoint = admitted.get("model_checkpoint_request_id")
+    checkpoint = admitted.get(_CHECKPOINT)
     calls = binding.metadata.get("model_requests") or {}
-    pinned = verification_only and (
-        checkpoint is not None or "model_checkpoint_request_id" in pending
-    )
+    pinned = verification_only and (checkpoint is not None or _CHECKPOINT in pending)
     error = "原核验检查点与已结算的模型响应不一致"
     if pinned:
         if (
-            not isinstance(checkpoint, str)
-            or not checkpoint
-            or pending.get("model_checkpoint_request_id") != checkpoint
-            or pending.get("request_key") != request_key
+            not _same_checkpoint(request_key, pending, admitted)
             or admitted.get("source") != "independent_goal_verification"
         ):
             raise XiaoxBindingError("goal_verification_evidence_changed", error)
@@ -238,7 +244,7 @@ def verification_replay_response(binding: Any, job: dict, *, verification_only: 
         progress = job.get("progress") or {}
         if progress.get("state") == "response_received":
             return progress
-        candidates = reversed(list(calls.values()))
+        candidates = reversed(calls.values())
 
     batch = job.get("batch_checkpoint")
     batch_id = f"batch-{len(batch.get('reports') or [])}" if batch else None
@@ -288,18 +294,10 @@ def queued_checkpoint_source(parent: Any, *, verification_only: bool) -> str:
     requests = parent.metadata.get("runtime_requests") or {}
     admitted = requests.get(key) or {}
     queued_row = requests.get(queued.get("request_key")) or {}
-    marker = "model_checkpoint_request_id"
-    if not any(marker in row for row in (queued, admitted, queued_row)):
+    if not any(_CHECKPOINT in row for row in (queued, admitted, queued_row)):
         return ""
-    original_id = admitted.get(marker)
     source = admitted.get("source")
-    if (
-        not isinstance(original_id, str)
-        or not original_id
-        or original_id != queued.get(marker)
-        or key != queued.get("request_key")
-        or admitted.get("state") != "queued"
-    ):
+    if not _same_checkpoint(key, queued, admitted) or admitted.get("state") != "queued":
         raise XiaoxBindingError(
             "goal_verification_evidence_changed", "原模型检查点与队列受理身份不一致"
         )
@@ -336,7 +334,7 @@ async def resume_stored_inventory(store: Any, run_id: str, config: Any, generati
     parent = binding.run
     if queued_checkpoint_source(parent, verification_only=False) != "independent_goal_inventory":
         raise XiaoxBindingError("goal_inventory_changed", "缺少执行前检查点的原队列回执")
-    key = parent.metadata["_xiaox_queued_request"]["model_checkpoint_request_id"]
+    key = parent.metadata["_xiaox_queued_request"][_CHECKPOINT]
 
     def consume(run, runtime):
         job = prepare_goal_inventory(run, runtime)

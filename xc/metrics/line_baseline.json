@@ -1,5 +1,5 @@
 {
-  "lines": 3122535,
+  "lines": 3122490,
   "updated": "2026-12-27",
-  "note": "Inject namespace loss at the actual cleanup phase"
+  "note": "Consolidate run history and model stream evidence in XCAGI Rust"
 }
