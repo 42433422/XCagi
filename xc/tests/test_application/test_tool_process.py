@@ -79,6 +79,12 @@ class FixtureExecutor(AgentToolExecutor):
         return {"success": True, "tenant": runtime_context.get("tenant_id"), "pid": os.getpid()}
 
 
+def _invoke(executor, step, *, timeout=5, **context):
+    return execute_with_tool_deadline(
+        executor, step, runtime_context=context, timeout_seconds=timeout
+    )
+
+
 def test_non_catalog_worker_handoff_does_not_import_business_runtime():
     # A fresh interpreter catches cold imports hidden by the rest of this suite.
     subprocess.run(
@@ -153,12 +159,7 @@ def test_real_adapter_reaps_hung_tool_and_child_then_reuses_executor(tmp_path, b
         assert all(not psutil.pid_exists(pid) for pid in (worker_pid, child_pid))
     assert {child.pid for child in multiprocessing.active_children()} <= children
     assert not late.exists()
-    next_result = execute_with_tool_deadline(
-        executor,
-        _step(),
-        runtime_context={"tenant_id": 9},
-        timeout_seconds=5,
-    )
+    next_result = _invoke(executor, _step(), tenant_id=9)
     assert next_result["success"] and next_result["tenant"] == 9, next_result
     assert next_result["pid"] != os.getpid()
     time.sleep(max(0, write_deadline + 0.5 - time.monotonic()))
@@ -166,12 +167,7 @@ def test_real_adapter_reaps_hung_tool_and_child_then_reuses_executor(tmp_path, b
 
 
 def test_child_unknown_io_cannot_be_hidden_by_successful_tool():
-    result = execute_with_tool_deadline(
-        FixtureExecutor(),
-        _step("uncertain"),
-        runtime_context={},
-        timeout_seconds=5,
-    )
+    result = _invoke(FixtureExecutor(), _step("uncertain"))
     assert result["outcome"] == "unknown" and result["reconciliation_required"]
     assert result["io_reconciliation"] == [{"kind": "http_timeout", "method": "POST"}]
 
@@ -235,12 +231,7 @@ def test_follow_up_memory_never_queries_database_or_infers_an_unverified_record(
         action="write",
         params={"entity": "customers", "operation": "create", "payload": {"id": 9}},
     )
-    assert (
-        execute_with_tool_deadline(
-            executor, step, runtime_context={"user_id": "owner"}, timeout_seconds=5
-        )
-        is result
-    )
+    assert _invoke(executor, step, user_id="owner") is result
     assert targets.get_recent_business_db_target("owner") is None
 
 
@@ -325,12 +316,7 @@ def test_spawned_non_agent_model_call_keeps_each_requests_model_and_credentials(
             )
             try:
                 with llm_client_scope(client, owner):
-                    result = execute_with_tool_deadline(
-                        FixtureExecutor(),
-                        _step("llm"),
-                        runtime_context={"user_id": owner},
-                        timeout_seconds=15,
-                    )
+                    result = _invoke(FixtureExecutor(), _step("llm"), timeout=15, user_id=owner)
             finally:
                 if client_kind == "openai":
                     client.close()
@@ -386,21 +372,11 @@ def test_real_adapter_transports_database_scalars_and_reports_unsupported_result
     failure_stage,
 ):
     executor = FixtureExecutor()
-    result = execute_with_tool_deadline(
-        executor,
-        _step("typed_result"),
-        runtime_context={},
-        timeout_seconds=5,
-    )
+    result = _invoke(executor, _step("typed_result"))
     assert result["success"] and result["price"] == 99.5
     assert result["date"] == "2026-10-21"
     started = time.monotonic()
-    invalid = execute_with_tool_deadline(
-        executor,
-        _step(failure_action),
-        runtime_context={},
-        timeout_seconds=20,
-    )
+    invalid = _invoke(executor, _step(failure_action), timeout=20)
     assert time.monotonic() - started < 10
     assert invalid["outcome"] == "unknown" and invalid["retryable"] is False
     assert invalid["error_code"] == "tool_result_transport_failed"
@@ -424,16 +400,14 @@ def test_cleanup_races_preserve_results_and_unresolved_cleanup_blocks_reuse(
 
     monkeypatch.setattr(tool_process.shutil, "rmtree", raced_cleanup)
     executor = FixtureExecutor()
-    result = execute_with_tool_deadline(
-        executor, _step(), runtime_context={"tenant_id": 9}, timeout_seconds=5
-    )
+    result = _invoke(executor, _step(), tenant_id=9)
     if cleanup_error is FileNotFoundError:
         assert result["success"] and result["tenant"] == 9
         assert not getattr(executor, "_tool_cleanup_failed", False)
     else:
         assert result["outcome"] == "unknown"
         assert executor._tool_cleanup_failed
-        again = execute_with_tool_deadline(executor, _step(), runtime_context={}, timeout_seconds=5)
+        again = _invoke(executor, _step())
         assert again["error_code"] == "tool_cleanup_unresolved"
 
 
@@ -466,7 +440,7 @@ def test_spawned_tool_route_receipt_returns_to_the_original_request(invalid_resu
 
     client, route, _ = _route_receipt_client()
     with llm_client_scope(client, "xiaomi/flash"):
-        result = execute_with_tool_deadline(
+        result = _invoke(
             FixtureExecutor(),
             _step(
                 action,
@@ -478,8 +452,7 @@ def test_spawned_tool_route_receipt_returns_to_the_original_request(invalid_resu
                 },
                 invalid_result=invalid_result,
             ),
-            runtime_context={},
-            timeout_seconds=10,
+            timeout=10,
         )
     assert client.adapter.last_route_metadata == {**route, "route_state": "completed"}
     assert result.get("outcome") == "unknown" if invalid_result else result["success"] is True
@@ -531,6 +504,16 @@ def test_worker_metadata_preserves_state_separately_from_snapshot_identity(state
     assert client.adapter.last_route_metadata == receipt
 
 
+def _worker_envelope(folder, step, control, **options):
+    from unittest.mock import Mock
+
+    from app.application.agent_orchestrator.tool_process import _worker
+
+    payload = json.dumps({"step": step.to_dict(), "context": {}})
+    _worker(FixtureExecutor, payload, str(folder), control, Mock(), time.monotonic() + 5, **options)
+    return (folder / "result").read_text()
+
+
 def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
@@ -545,25 +528,11 @@ def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkey
     except ImportError:
         resource = None
     cpu_before = resource.getrlimit(resource.RLIMIT_CPU) if resource else None
-    payload = json.dumps(
-        {
-            "step": _step(
-                "route_receipt",
-                receipt={**route, "route_token": "private-token", "api_key_masked": "private-mask"},
-            ).to_dict(),
-            "context": {},
-        }
+    step = _step(
+        "route_receipt",
+        receipt={**route, "route_token": "private-token", "api_key_masked": "private-mask"},
     )
-    tool_process._worker(
-        FixtureExecutor,
-        payload,
-        str(tmp_path),
-        Mock(),
-        Mock(),
-        time.monotonic() + 5,
-        {},
-    )
-    encoded = (tmp_path / "result").read_text()
+    encoded = _worker_envelope(tmp_path, step, Mock(), llm_scope={})
     assert json.loads(encoded)["llm_route_metadata"] == route
     assert "private-token" not in encoded and "private-mask" not in encoded
     if resource is not None:
@@ -577,20 +546,8 @@ def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkey
 def test_worker_failure_report_distinguishes_execute_from_encode(tmp_path, action, stage):
     from unittest.mock import Mock
 
-    from app.application.agent_orchestrator.tool_process import _worker
-
     control = Mock()
-    payload = json.dumps({"step": _step(action).to_dict(), "context": {}})
-    _worker(
-        FixtureExecutor,
-        payload,
-        str(tmp_path),
-        control,
-        Mock(),
-        time.monotonic() + 5,
-        initialize=False,
-    )
-    encoded = (tmp_path / "result").read_text()
+    encoded = _worker_envelope(tmp_path, _step(action), control, initialize=False)
     control.send_bytes.assert_called_with(b"d")
     assert "do-not-export-this-secret" not in encoded
     assert json.loads(encoded)["output"] == {
@@ -605,10 +562,12 @@ def test_worker_failure_report_distinguishes_execute_from_encode(tmp_path, actio
 
 
 def test_finance_writes_restore_the_task_tenant():
-    from app.application.agent_orchestrator.tool_executor import _SQL_TENANT_SCOPED_TOOL_IDS
+    from app.application.agent_orchestrator.tool_executor import requires_sql_tenant
 
-    assert "finance" in _SQL_TENANT_SCOPED_TOOL_IDS
-    assert "excel_analysis" in _SQL_TENANT_SCOPED_TOOL_IDS
-    assert "employee" in _SQL_TENANT_SCOPED_TOOL_IDS
-    assert "products" in _SQL_TENANT_SCOPED_TOOL_IDS
-    assert "materials" in _SQL_TENANT_SCOPED_TOOL_IDS
+    assert requires_sql_tenant("finance", "fixture", "write")
+    assert requires_sql_tenant("excel_analysis", "fixture", "write")
+    assert requires_sql_tenant("employee", "fixture", "write")
+    assert requires_sql_tenant("products", "fixture", "write")
+    assert requires_sql_tenant("materials", "fixture", "write")
+    assert requires_sql_tenant("fixture", "products", "batch_delete")
+    assert not requires_sql_tenant("fixture", "products", "read")

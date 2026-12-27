@@ -2,8 +2,11 @@
 
 
 import json
+import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
+from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
 import httpx
@@ -15,6 +18,7 @@ from app.application.agent_orchestrator.run_models import AgentRun
 from app.infrastructure.billing import model_usage as ledger
 from app.infrastructure.xiaox.model_gateway import MODEL_PATH, router
 from app.infrastructure.xiaox.policy import ModelRoute
+from tests.fixtures.xiaox_http_runtime import use_model_transport
 
 
 class Store:
@@ -94,23 +98,13 @@ def gateway(tmp_path, monkeypatch):
         # Cost must be reserved atomically before a request reaches the model.
         assert ledger.get_model_wallet("71")["balance_units"] == 68
         calls.append(request)
-        if b'"stream":true' in request.content:
-            import json
-
-            data = json.dumps({"type": "response.completed", "response": response})
-            return httpx.Response(
-                200, headers={"content-type": "text/event-stream"}, content=f"data: {data}\n\n"
-            )
-        return httpx.Response(200, json=response)
+        return reply(b'"stream":true' in request.content, response)
 
     app = FastAPI()
     app.state.xiaox_binding_store = store
     app.state.xiaox_model_route = route
     app.state.xiaox_run_id = store.run.run_id
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        **kwargs,
-    )
+    use_model_transport(app, handler)
     app.include_router(router)
     with TestClient(app) as client:
         yield client, store, calls, response, app
@@ -122,3 +116,57 @@ def post(client, **body):
         headers={"authorization": "Bearer model-secret"},
         json={"model": "local-agent", "input": "test", **body},
     )
+
+
+def tool_call(call_id, name="mcp__xcmax__execute_action", **extra):
+    return {"type": "function_call", "name": name, "call_id": call_id, "arguments": "{}", **extra}
+
+
+def frame(event):
+    return f"data: {json.dumps(event)}\n\n".encode()
+
+
+def sse(events, headers=()):
+    headers = [*headers, ("content-type", "text/event-stream")]
+    return httpx.Response(200, headers=headers, content=b"".join(map(frame, events)))
+
+
+def reply(stream, response, headers=()):
+    if stream:
+        return sse([{"type": "response.completed", "response": response}], headers)
+    return httpx.Response(200, headers=headers, json=response)
+
+
+def set_route(app, store, **changes):
+    route = replace(app.state.xiaox_model_route, **changes)
+    app.state.xiaox_model_route = route
+    store.binding.metadata["runtime_config"] = route.runtime_identity()
+    return route
+
+
+def mock(app, calls, reply, *, decode=False):
+    """Record each physical request, including attempts that raise before a response."""
+
+    def handle(request):
+        calls.append(json.loads(request.content) if decode else request)
+        return reply(request)
+
+    use_model_transport(app, handle)
+
+
+@contextmanager
+def loopback(app, store, handler, stopped=None):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = threading.Thread(
+            target=lambda: server.serve_forever(poll_interval=0.01), daemon=True
+        )
+        worker.start()
+        try:
+            set_route(app, store, base_url=f"http://127.0.0.1:{server.server_port}/v1")
+            app.state.xiaox_http_client_factory = httpx.AsyncClient
+            yield
+        finally:
+            if stopped is not None:
+                stopped.set()
+            server.shutdown()
+            worker.join(timeout=2)

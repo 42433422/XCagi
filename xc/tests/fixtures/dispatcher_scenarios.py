@@ -16,6 +16,140 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
 
+def queued_run(
+    actor, task_id: str, *, idempotent: bool = True, include_keyword: bool = False
+) -> AgentRun:
+    params = {"entity": "customers"}
+    if include_keyword:
+        params["keyword"] = task_id
+    run = AgentRun(user_id=str(actor.user_id), message=task_id, status="queued")
+    run.metadata["runtime_context"] = dict(actor.context)
+    run.metadata["task_context"] = {"task_id": task_id, "attempt": 1}
+    run.steps.append(
+        AgentStep(
+            node_id="query",
+            tool_id="business_db",
+            action="read",
+            params=dict(params),
+            risk="low" if idempotent else "high",
+            idempotent=idempotent,
+        )
+    )
+    run.metadata["plan"] = plan_to_dict(
+        PlanGraph(
+            plan_id=task_id,
+            intent="customers_query",
+            nodes=[
+                WorkflowNode(
+                    node_id="query",
+                    tool_id="business_db",
+                    action="read",
+                    params=dict(params),
+                    risk="low",
+                    idempotent=True,
+                )
+            ],
+        )
+    )
+    return run
+
+
+def check_worker_failure(_queued_run, monkeypatch, actor, open_effect, fault):
+    repository = InMemoryAgentRunRepository()
+    queue = InMemoryTaskExecutionRepository()
+    run = _queued_run(actor, "worker-assertion")
+    repository.save(run)
+    queue.enqueue(run)
+    claim = queue.claim("worker", lease_seconds=30)
+
+    def fail_before_tool(*_args, **_kwargs):
+        if open_effect:
+            assert queue.mark_open_effect(
+                run.run_id, "external", owner_id="worker", execution_count=claim.execution_count
+            )
+        raise fault("workflow initialization failed")
+
+    monkeypatch.setattr(AgentOrchestrator, "_execute_ready_steps", fail_before_tool)
+    AgentTaskDispatcher(execution_repository=queue, run_repository=repository)._execute_claim(
+        claim, "worker"
+    )
+    saved = repository.get(run.run_id)
+    task = repository.get_task(user_id=run.user_id, task_id="worker-assertion")
+    execution = queue.get(run.run_id)
+    assert saved.status == task.status == ("blocked" if open_effect else "failed")
+    assert execution.state == ("unknown" if open_effect else "failed")
+    assert execution.last_error_code == (
+        "needs_verification" if open_effect else "worker_execution_failed"
+    )
+    assert bool(saved.metadata.get("non_retryable")) is open_effect
+    assert not saved.tool_calls
+    assert queue.claim("another-worker", lease_seconds=30) is None
+
+
+def worker_yield_cases():
+    return pytest.mark.parametrize(
+        "status, tool, output, expected",
+        [
+            ("paused", "products", {}, "paused"),
+            ("blocked", "products", {}, "blocked"),
+            ("waiting_user", "clarify", {}, "waiting_input"),
+            ("waiting_user", "products", {}, "waiting_approval"),
+            ("completed", "products", {"success": True, "pending_approval": True}, "waiting_approval"),
+            ("completed", "products", {"success": True, "requires_token": True}, "waiting_auth"),
+            ("completed", "products", {"success": True, "outcome_unknown": True}, "unknown"),
+            ("running", "products", {}, "unknown"),
+        ],
+    )
+
+
+def accepted_wait_cases():
+    return pytest.mark.parametrize(
+        "state",
+        ["waiting_approval", "waiting_auth", "waiting_input", "unknown", "timeout", "timed_out"],
+    )
+
+
+def xiaox_queue_cases():
+    return pytest.mark.parametrize(
+        ("receipt", "expected"),
+        [
+            ({"execution_state": "paused"}, ("paused", "")),
+            ({"execution_state": "blocked"}, ("blocked", "")),
+            (
+                {"execution_state": "blocked", "error_code": "runtime_policy_blocked"},
+                ("blocked", "runtime_policy_blocked"),
+            ),
+            (
+                {"execution_state": "blocked", "error_code": "owner_changed"},
+                ("blocked", "owner_changed"),
+            ),
+            ({"execution_state": "waiting_user", "needs_user_input": True}, ("waiting_input", "")),
+            ({"execution_state": "waiting_user", "requires_token": True}, ("waiting_auth", "")),
+            ({"execution_state": "waiting_user", "pending_approval": True}, ("waiting_approval", "")),
+            ({"execution_state": "waiting_input"}, ("waiting_input", "")),
+            ({"execution_state": "waiting_auth"}, ("waiting_auth", "")),
+            ({"execution_state": "waiting_approval"}, ("waiting_approval", "")),
+            ({"execution_state": "running"}, ("waiting_approval", "")),
+            ({"execution_state": "cancelled"}, ("cancelled", "")),
+            ({"execution_state": "rejected"}, ("rejected", "")),
+            ({"execution_state": "unknown"}, ("unknown", "needs_verification")),
+            ({"execution_state": "partial"}, ("unknown", "needs_verification")),
+            (
+                {"execution_state": "blocked", "reconciliation_required": True},
+                ("unknown", "needs_verification"),
+            ),
+            ({"execution_state": "completed", "ok": False}, ("unknown", "needs_verification")),
+            (
+                {"execution_state": "completed", "ok": True, "reconciliation_required": True},
+                ("unknown", "needs_verification"),
+            ),
+            ({"execution_state": "completed", "ok": True}, ("succeeded", "")),
+            ({"execution_state": "failed", "error_code": "model_error"}, ("failed", "model_error")),
+            ({"execution_state": "unexpected"}, ("unknown", "needs_verification")),
+        ],
+    )
+
+
 def _orchestrator_factory(repository, executor):
     orchestrator = AgentOrchestrator(repository=repository, tool_executor=executor)
     orchestrator._record_tool_usage_entry = lambda *_args, **_kwargs: True

@@ -161,7 +161,6 @@ async def _wait_for_model_retry(request: Request, delay: float) -> bool:
 
 
 _TERMINAL_STATES = frozenset({"completed", "incomplete", "failed"})
-_TERMINAL_EVENTS = frozenset(f"response.{state}" for state in _TERMINAL_STATES)
 
 
 def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
@@ -1412,11 +1411,12 @@ async def forward_responses(request: Request):
             completed = False
             terminal = False
             failure = None
-            identity_verified = False
             output_visible = False
-            stream_phase = "first_event"
-            stream_frame = 0
-            sequence = EventSequence(route.upstream_vendor)
+            stream = EventSequence(route.upstream_vendor)
+            limit = route.max_request_bytes
+            reject_custom = partial(
+                _ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call"
+            )
             delta_buffer = {"reasoning": "", "reply": ""}
             delta_last = 0.0
 
@@ -1452,76 +1452,41 @@ async def forward_responses(request: Request):
                     )
                     idle_timeout = model_phase_timeout_seconds("stream_idle")
                     while True:
-                        stream_phase = "stream_idle" if stream_frame else "first_event"
+                        stream.reading()
                         event = await next_model_event(source, read_deadline)
-                        # httpx-sse retains the last event ID. A later comment
-                        # can therefore surface as an empty event carrying it.
-                        if (
-                            not event.data
-                            and event.event == "message"
-                            and (event.id or event.retry is not None)
-                        ):
+                        payload = stream.receive(
+                            event, limit, strict_json_loads, canonical_digest, ModelGatewayContractError
+                        )
+                        if payload is None:
                             continue
-                        stream_frame += 1
-                        stream_phase = "event_shape"
-                        if len(event.data.encode()) > route.max_request_bytes:
-                            raise ModelGatewayContractError(
-                                "model_event_too_large", "Model event exceeded its byte budget"
-                            )
-                        payload = strict_json_loads(event.data)
-                        if not isinstance(payload, dict):
-                            raise ValueError("Invalid model event")
-                        if not sequence.accept(payload, canonical_digest, ModelGatewayContractError):
-                            continue
-                        stream_phase = "event_identity"
-                        kind = payload.get("type", event.event)
                         measured = None
                         if "response" in payload:
                             measured = await observe_identity(payload["response"])
-                            identity_verified = True
-                        if not identity_verified:
-                            raise ModelGatewayContractError(
-                                "model_identity_missing",
-                                "Gateway streamed output before its model identity",
-                            )
-                        tool = False
-                        if kind in {"response.output_item.added", "response.output_item.done"}:
-                            stream_phase = "delta_item"
-                            _validate_output_item(payload.get("item"))
-                            tool = payload["item"].get("type") == "function_call"
-                        if str(kind).startswith("response.custom_tool_call_input."):
-                            raise _ModelOutputItemError("item_type_not_allowed", item_type="custom_tool_call")
-                        piece = payload.get("delta")
-                        channel = sequence.stage(str(kind), tool, piece)
+                        kind = payload.get("type", event.event)
+                        channel, ending, done = stream.stage_event(
+                            payload, kind, _validate_output_item, reject_custom, ModelGatewayContractError
+                        )
                         if channel:
-                            await publish(channel, piece)
-                        if kind in _TERMINAL_EVENTS:
+                            await publish(channel, payload["delta"])
+                        if ending:
                             await flush_deltas()
-                            stream_phase = "terminal_output"
+                            # Held frames are strict-decoded before our own JSON encoding.
                             response = payload.get("response") or {}
-                            _validate_model_output(response)
-                            status = response.get("status")
-                            if kind != f"response.{status}":
-                                raise ModelGatewayContractError(
-                                    "model_terminal_state_invalid",
-                                    "Gateway terminal event does not match its response state",
-                                )
-                            if status == "completed":
-                                # Retained frames are our own JSON encoding of strict-decoded input.
-                                # Only the embedded argument strings still need a strict first parse.
-                                sequence.verify_tools(response, partial(_validated_tool_frames, decode=json.loads))
-                            stream_phase = "settlement"
+                            stream.finish(
+                                kind, response, _validate_model_output,
+                                partial(_validated_tool_frames, decode=json.loads), ModelGatewayContractError,
+                            )
                             usage = await settle_response(response, measured, payload)
                             if usage is None:
                                 raise ModelReservationError("Gateway stream omitted verified usage")
                             terminal = True
                             completed = await check_completion(response, output_visible)
                         # Re-check token/session revocation before tool proposals become visible.
-                        if kind == "response.output_item.done" or terminal:
+                        if done or terminal:
                             _remaining(await authenticate())
                         frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
-                        frames, progress = sequence.forward(
-                            frame, completed if terminal else None, route.max_request_bytes, ModelGatewayContractError
+                        frames, progress = stream.forward(
+                            frame, completed if terminal else None, limit, ModelGatewayContractError
                         )
                         for channel, piece in progress:
                             await publish(channel, piece)
@@ -1537,7 +1502,7 @@ async def forward_responses(request: Request):
                         read_deadline = time.monotonic() + idle_timeout
             except BOUNDARY_ERRORS as exc:
                 failure = exc
-                if isinstance(exc, TimeoutError) and stream_phase in {"first_event", "stream_idle"}:
+                if isinstance(exc, TimeoutError) and stream.phase in {"first_event", "stream_idle"}:
                     # The parent task deadline may expire before
                     # the per-event timer while the upstream read is pending.
                     failure = ModelStreamInterrupted("inference_deadline")
@@ -1545,8 +1510,8 @@ async def forward_responses(request: Request):
                 await record_failure(
                     failure,
                     output_started=output_visible,
-                    stream_phase=stream_phase,
-                    stream_frame=stream_frame,
+                    stream_phase=stream.phase,
+                    stream_frame=stream.frame,
                 )
                 error_payload = {
                     "code": getattr(failure, "code", "model_stream_error"),

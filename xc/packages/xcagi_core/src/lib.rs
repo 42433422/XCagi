@@ -27,6 +27,8 @@ pub mod contract_samples;
 #[cfg(feature = "python")]
 mod discovery;
 pub mod dispatch;
+#[cfg(feature = "python")]
+mod dispatcher;
 pub mod employee;
 pub mod employee_catalog;
 #[cfg(feature = "python")]
@@ -38,6 +40,8 @@ mod events;
 #[cfg(feature = "python")]
 mod evolution;
 pub mod execution;
+#[cfg(feature = "python")]
+mod executor;
 #[cfg(feature = "python")]
 mod feedback;
 #[cfg(feature = "python")]
@@ -65,6 +69,8 @@ pub mod permission;
 pub mod plan;
 #[cfg(feature = "python")]
 mod projection;
+#[cfg(feature = "python")]
+mod provider;
 #[cfg(feature = "python")]
 mod quality;
 pub mod queue;
@@ -260,6 +266,9 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
     arguments::register(m)?;
+    provider::register(m)?;
+    executor::register(m)?;
+    dispatcher::register(m)?;
     attention::register(m)?;
     m.add_class::<breaker::BreakerWindow>()?;
     m.add_class::<breaker::BreakerState>()?;

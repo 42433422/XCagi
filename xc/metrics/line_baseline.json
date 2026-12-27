@@ -1,5 +1,5 @@
 {
-  "lines": 3121587,
+  "lines": 3121485,
   "updated": "2026-12-27",
-  "note": "Replace the Codex Python SDK with native XCAGI RPC and consolidate duplicated runtime fixtures"
+  "note": "Unify dispatch leases, model events, tool recovery and frozen plan bindings in the XCAGI Rust kernel"
 }

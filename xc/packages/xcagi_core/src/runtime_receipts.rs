@@ -244,7 +244,7 @@ fn envelopes<'py>(
         .call1((output, step_outputs, execution))
 }
 
-fn unknown_output(output: &Value<'_>, step_outputs: &Value<'_>) -> PyResult<bool> {
+pub(crate) fn unknown_output(output: &Value<'_>, step_outputs: &Value<'_>) -> PyResult<bool> {
     Ok(crate::outcomes::execution_outcome(&envelopes(output, step_outputs, true)?, false, true)?.2)
 }
 
