@@ -317,3 +317,21 @@ def test_admission_without_completion_cannot_be_projected_as_completed_execution
         _raw_execution({"success": True, "execution_accepted": True, "status": "completed"})
         == "completed"
     )
+
+
+def test_original_child_calls_outrank_verified_phase_and_aggregate_before_delivery():
+    from types import SimpleNamespace
+
+    from xcagi_core import run_execution
+
+    from app.domain.task_lifecycle.results import StepOutputs
+
+    run = SimpleNamespace(metadata={}, final_output={}, status="completed")
+    receipt = {
+        "state_dimensions": {"execution_status": "completed"},
+        "tool_calls": [{"output": {"success": True}}, {"output": {"success": False}}],
+    }
+    children = [{"receipt": receipt}]
+    assert run_execution(run, children, StepOutputs) == "partial"
+    receipt["tool_calls"].append({"output": {"requires_reconciliation": True}})
+    assert run_execution(run, children, StepOutputs) == "unknown"

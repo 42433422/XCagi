@@ -100,52 +100,56 @@ if TYPE_CHECKING:
         session_account_meta,
         xcmax_sync_app,
     )
-_SERVICE_EXPORTS: dict[str, str] = {
-    "AIChatApplicationService": "ai_chat_app_service",
-    "get_ai_chat_app_service": "ai_chat_app_service",
-    "AuthApplicationService": "auth_app_service",
-    "get_auth_app_service": "auth_app_service",
-    "ConversationApplicationService": "conversation_app_service",
-    "get_conversation_app_service": "conversation_app_service",
-    "CustomerApplicationService": "customer_app_service",
-    "get_customer_app_service": "customer_app_service",
-    "ExcelVectorIngestApplicationService": "excel_vector_app_service",
-    "ExcelVectorSearchApplicationService": "excel_vector_app_service",
-    "get_excel_vector_ingest_app_service": "excel_vector_app_service",
-    "get_excel_vector_search_app_service": "excel_vector_app_service",
-    "ExtractLogApplicationService": "extract_log_app_service",
-    "get_extract_log_app_service": "extract_log_app_service",
-    "FileAnalysisService": "file_analysis_app_service",
-    "get_file_analysis_app_service": "file_analysis_app_service",
-    "MaterialApplicationService": "material_app_service",
-    "get_material_app_service": "material_app_service",
-    "get_material_application_service": "material_app_service",
-    "OCRApplicationService": "ocr_app_service",
-    "get_ocr_application_service": "ocr_app_service",
-    "PrintApplicationService": "print_app_service",
-    "get_print_application_service": "print_app_service",
-    "ProductApplicationService": "product_app_service",
-    "get_product_app_service": "product_app_service",
-    "get_product_application_service": "product_app_service",
-    "ProductImportApplicationService": "product_import_app_service",
-    "get_product_import_application_service": "product_import_app_service",
-    "ShipmentApplicationService": "shipment_app_service",
-    "get_shipment_application_service": "shipment_app_service",
-    "TemplateApplicationService": "template_app_service",
-    "get_template_app_service": "template_app_service",
-    "UnitProductsImportService": "unit_products_import_app_service",
-    "get_unit_products_import_app_service": "unit_products_import_app_service",
-    "UserApplicationService": "user_app_service",
-    "get_user_app_service": "user_app_service",
-    "UserMemoryRagApplicationService": "user_memory_vector_app_service",
-    "UserMemoryVectorIngestApplicationService": "user_memory_vector_app_service",
-    "get_user_memory_rag_app_service": "user_memory_vector_app_service",
-    "get_user_memory_vector_ingest_app_service": "user_memory_vector_app_service",
-    "UserPreferenceApplicationService": "user_preference_app_service",
-    "get_user_preference_app_service": "user_preference_app_service",
-}
-_MODULE_EXPORTS = frozenset(_SERVICE_EXPORTS.values()) | frozenset(
-    [
+
+
+def _package_api(namespace: dict[str, Any], extra=(), *, relocated=False):
+    """Keep the worker bootstrap lazy, including the native export catalog."""
+    package = namespace["__name__"]
+
+    def exports():
+        if "_SERVICE_EXPORTS" not in namespace:
+            from xcagi_core import package_exports
+
+            services = package_exports(package)
+            namespace.update(
+                __all__=list(services),
+                _MODULE_EXPORTS=frozenset(services.values()).union(extra),
+                _SERVICE_EXPORTS=services,
+            )
+        return namespace["_SERVICE_EXPORTS"]
+
+    def resolve(name: str) -> Any:
+        module = exports().get(name)
+        if name in {"__all__", "_SERVICE_EXPORTS", "_MODULE_EXPORTS"}:
+            return namespace[name]
+        if module is not None:
+            return getattr(import_module(f"{package}.{module}"), name)
+        if name in namespace["_MODULE_EXPORTS"]:
+            value = import_module(f"{package}.{name}")
+            namespace[name] = value
+            return value
+        if relocated:
+            import sys
+
+            for prefix in ("app.domain.app_pure", "app.domain.shared_services"):
+                try:
+                    value = import_module(f"{prefix}.{name}")
+                except ModuleNotFoundError:
+                    continue
+                sys.modules[f"{package}.{name}"] = namespace[name] = value
+                return value
+        raise AttributeError(f"module {package!r} has no attribute {name!r}")
+
+    def names():
+        exports()
+        return sorted(namespace.keys() | namespace["_SERVICE_EXPORTS"].keys() | namespace["_MODULE_EXPORTS"])
+
+    return resolve, names
+
+
+__getattr__, __dir__ = _package_api(
+    globals(),
+    (
         "ai_chat_helpers",
         "chat_business_safety",
         "employee_pack_runner",
@@ -153,75 +157,6 @@ _MODULE_EXPORTS = frozenset(_SERVICE_EXPORTS.values()) | frozenset(
         "facades",
         "session_account_meta",
         "xcmax_sync_app",
-    ]
+    ),
+    relocated=True,
 )
-__all__ = [
-    "AIChatApplicationService",
-    "get_ai_chat_app_service",
-    "AuthApplicationService",
-    "get_auth_app_service",
-    "ConversationApplicationService",
-    "get_conversation_app_service",
-    "CustomerApplicationService",
-    "get_customer_app_service",
-    "ExcelVectorIngestApplicationService",
-    "get_excel_vector_ingest_app_service",
-    "ExcelVectorSearchApplicationService",
-    "get_excel_vector_search_app_service",
-    "UserMemoryVectorIngestApplicationService",
-    "get_user_memory_vector_ingest_app_service",
-    "UserMemoryRagApplicationService",
-    "get_user_memory_rag_app_service",
-    "FileAnalysisService",
-    "get_file_analysis_app_service",
-    "MaterialApplicationService",
-    "get_material_application_service",
-    "get_material_app_service",
-    "OCRApplicationService",
-    "get_ocr_application_service",
-    "PrintApplicationService",
-    "get_print_application_service",
-    "ProductApplicationService",
-    "get_product_app_service",
-    "get_product_application_service",
-    "ProductImportApplicationService",
-    "get_product_import_application_service",
-    "ExtractLogApplicationService",
-    "get_extract_log_app_service",
-    "ShipmentApplicationService",
-    "get_shipment_application_service",
-    "TemplateApplicationService",
-    "get_template_app_service",
-    "UnitProductsImportService",
-    "get_unit_products_import_app_service",
-    "UserApplicationService",
-    "get_user_app_service",
-    "UserPreferenceApplicationService",
-    "get_user_preference_app_service",
-]
-
-
-def __getattr__(name: str) -> Any:
-    import sys
-
-    module = _SERVICE_EXPORTS.get(name)
-    if module is not None:
-        return getattr(import_module(f"{__name__}.{module}"), name)
-    if name in _MODULE_EXPORTS:
-        value = import_module(f"{__name__}.{name}")
-        globals()[name] = value
-        return value
-    # debt19: modules relocated under domain.app_pure / shared_services
-    for prefix in ("app.domain.app_pure", "app.domain.shared_services"):
-        try:
-            value = import_module(f"{prefix}.{name}")
-        except ModuleNotFoundError:
-            continue
-        sys.modules[f"{__name__}.{name}"] = value
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | _SERVICE_EXPORTS.keys() | _MODULE_EXPORTS)

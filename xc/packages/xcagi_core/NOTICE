@@ -6,9 +6,11 @@ the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,
 v2/shared.rs (CodexErrorInfo), core/src/tools/parallel.rs, codex-client/src/retry.rs,
 tools/src/json_schema/types.rs, core/src/tools/router.rs, protocol/src/models.rs and codex-api/src/sse/responses.rs
 for progress, answer selection, dispatch, schema types, retry eligibility and receipt validation in Rust.
-Employee, model, tutorial and template catalogs follow models-manager/src/lib.rs with XCAGI data.
+Host service, employee, model, tutorial and template catalogs follow models-manager/src/lib.rs with XCAGI data.
 Workbook contracts retain XCAGI-specific validation beyond tools/src/json_schema/types.rs.
 Review recovery and receipt states were compared with ext/goal/src/runtime.rs and core/src/agent/status.rs.
+Recovery dispatch was compared with state/src/runtime/memories.rs and memories/write/src/phase1.rs.
+Replanning preserves XCAGI evidence intervals beyond core/src/tools/handlers/plan.rs.
 Static goal guidance follows ext/goal/src/steering.rs with XCAGI prompt text.
 Employee completion and duplicate fields were compared with core/src/tools/handlers/multi_agents/wait.rs
 and core-plugins/src/remote/catalog_cache.rs. XCAGI retains its SQL and receipt evidence requirements.

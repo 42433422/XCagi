@@ -46,6 +46,8 @@ mod goal_admission;
 mod hierarchy;
 #[cfg(feature = "python")]
 mod history;
+#[cfg(feature = "python")]
+mod host;
 pub mod input_schemas;
 #[cfg(feature = "python")]
 mod learning;
@@ -316,9 +318,12 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_state, m)?)?;
     m.add_function(wrap_pyfunction!(task::adapted_task_transition, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch::dispatched_state, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch::xiaox_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch::cross_module_outcome, m)?)?;
+    dispatch::register(m)?;
+    m.add_function(wrap_pyfunction!(host::host_services, m)?)?;
+    m.add_function(wrap_pyfunction!(host::core_modules, m)?)?;
+    m.add_function(wrap_pyfunction!(host::ordered_mod_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(host::package_exports, m)?)?;
+
     outcomes::register(m)?;
     m.add(
         "RETRYABLE_CODES",

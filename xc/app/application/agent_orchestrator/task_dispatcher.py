@@ -15,6 +15,7 @@ from typing import Callable
 
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from xcagi_core import learning_snapshot, recovery_read_available
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
@@ -113,6 +114,12 @@ def _configured_worker_count() -> int:
         return 4
 
 
+_FEEDBACK_COMPONENTS = {
+    "observations": ("agent_orchestrator.observation_contract", "reconcile_pending_observations"),
+    "learning": ("neuro_learning", "maybe_trigger_online_learner"),
+    "files": ("local_file_access.indexer", "schedule_local_file_observations"),
+    "external": ("dataset_rag.auto_sync_scheduler", "ensure_source_observer"),
+}
 _HANDOFF_RETRY_SECONDS = 30.0
 # Preserve registration order. Only observers with a cursor retain scan position.
 _RECOVERY_SCANS = (
@@ -427,15 +434,7 @@ class AgentTaskDispatcher:
                         self._diagnostic_cursor and self._diagnostic_cursor.get("after") != before
                     )
                 except BOUNDARY_ERRORS as exc:
-                    logger.warning(
-                        "agent diagnostic observer remains pending (%s)", type(exc).__name__
-                    )
-                    try:
-                        from app.infrastructure.observability.metrics import observe_diagnostic_scan
-
-                        observe_diagnostic_scan(outcome="error")
-                    except BOUNDARY_ERRORS:
-                        logger.warning("agent diagnostic observer metric unavailable")
+                    self._diagnostic_error("remains pending", exc)
                 finally:
                     # Continue a bounded unfinished sweep promptly. Idle/error
                     # retries wait from completion, not from a slow scan's start.
@@ -453,13 +452,17 @@ class AgentTaskDispatcher:
             # thread exhaustion must not kill the business coordinator/leases.
             self._diagnostic_worker = None
             self._diagnostic_continue = False
-            logger.warning("agent diagnostic observer unavailable (%s)", type(exc).__name__)
-            try:
-                from app.infrastructure.observability.metrics import observe_diagnostic_scan
+            self._diagnostic_error("unavailable", exc)
 
-                observe_diagnostic_scan(outcome="error")
-            except BOUNDARY_ERRORS:
-                logger.warning("agent diagnostic startup metric unavailable")
+    @staticmethod
+    def _diagnostic_error(reason: str, exc: BaseException) -> None:
+        logger.warning("agent diagnostic observer %s (%s)", reason, type(exc).__name__)
+        try:
+            from app.infrastructure.observability.metrics import observe_diagnostic_scan
+
+            observe_diagnostic_scan(outcome="error")
+        except BOUNDARY_ERRORS:
+            logger.warning("agent diagnostic observer metric unavailable")
 
     def _recover_outcomes(self) -> None:
         """Isolate existing recovery, feedback and telemetry in the same dispatcher.
@@ -481,7 +484,9 @@ class AgentTaskDispatcher:
             if self._deferred_handoffs or self._startup_handoff_cutoff is not None:
                 scans += (("handoff", None, "_retry_deferred_handoffs", False),)
             for kind, module, function, has_cursor in scans:
-                observer = self._outcome_workers.setdefault(kind, _RecoveryObserver())
+                observer = self._outcome_workers.get(kind)
+                if observer is None:
+                    observer = self._outcome_workers[kind] = _RecoveryObserver()
                 if (
                     self._stop.is_set()
                     or observer.thread is not None
@@ -651,11 +656,8 @@ class AgentTaskDispatcher:
                 self._wake.set()
 
         with self._active_lock:
-            if (
-                stopped.is_set()
-                or key in self._recovery_reads
-                or sum(label == kind for label, _ in self._recovery_reads)
-                >= max(2, min(self._max_workers, 4))
+            if stopped.is_set() or not recovery_read_available(
+                self._recovery_reads, kind, run_id, self._max_workers
             ):
                 return False
             worker = threading.Thread(
@@ -679,92 +681,30 @@ class AgentTaskDispatcher:
             return
         self._feedback_started_at = time.time()
         status: dict[str, object] = {}
-        try:
-            from app.application.agent_orchestrator.observation_contract import (
-                reconcile_pending_observations,
-            )
-
-            if stopped():
-                return
-            status["observations"] = reconcile_pending_observations(
-                repository=self._run_repo, stopped=stopped
-            )
-        except RECOVERABLE_ERRORS as exc:
-            status["observations"] = {"status": "error", "error": type(exc).__name__}
-            logger.warning("observation feedback remains pending (%s)", type(exc).__name__)
-        if stopped():
-            self._feedback_status = status
-            return
-        try:
-            from app.application.neuro_learning import maybe_trigger_online_learner
-
-            if stopped():
-                return
-            learning = maybe_trigger_online_learner()
-            learning_status: dict[str, object] = {
-                name: learning[name]
-                for name in (
-                    "status",
-                    "reason",
-                    "updated",
-                    "backlog",
-                    "window_size",
-                    "error",
-                    "verified_samples",
-                    "blocked_missing_routing_decision",
-                    "blocked_independent_result_unavailable",
-                    "unverified_observations",
+        # Load each consumer only in its own failure boundary. Check cancellation
+        # after imports too: an old dispatcher may have stopped while waiting.
+        for name, (module, function) in _FEEDBACK_COMPONENTS.items():
+            try:
+                source = importlib.import_module(f"app.application.{module}")
+                try:
+                    consume = getattr(source, function)
+                except AttributeError as exc:
+                    raise ImportError(function) from exc
+                if stopped():
+                    if name == "files":
+                        self._feedback_status = status
+                    return
+                result = (
+                    consume(repository=self._run_repo, stopped=stopped)
+                    if name == "observations" else consume()
                 )
-                if name in learning
-            }
-            scope_issues = sorted(
-                {
-                    str(scope.get("reason") or "consumer_error")
-                    for scope in learning.get("scopes", [])
-                    if isinstance(scope, dict)
-                    and (
-                        scope.get("error")
-                        or scope.get("reason")
-                        in {
-                            "torch_unavailable",
-                            "baseline_policy_unavailable",
-                            "missing_policy_scope",
-                            "candidate_update_failed",
-                            "consumer_error",
-                            "empty_window",
-                            "policy_release_authorization_unavailable",
-                        }
-                    )
-                }
-            )
-            if scope_issues:
-                learning_status["scope_issues"] = scope_issues
-            status["learning"] = learning_status
-        except RECOVERABLE_ERRORS as exc:
-            status["learning"] = {"status": "error", "error": type(exc).__name__}
-            logger.warning("learning feedback remains pending (%s)", type(exc).__name__)
-        try:
-            from app.application.local_file_access.indexer import schedule_local_file_observations
-
-            if stopped():
+                status[name] = learning_snapshot(result) if name == "learning" else result
+            except RECOVERABLE_ERRORS as exc:
+                status[name] = {"status": "error", "error": type(exc).__name__}
+                logger.warning("agent %s feedback remains pending (%s)", name, type(exc).__name__)
+            if name in {"observations", "files"} and stopped():
                 self._feedback_status = status
                 return
-            status["files"] = schedule_local_file_observations()
-        except RECOVERABLE_ERRORS as exc:
-            status["files"] = {"status": "error", "error": type(exc).__name__}
-            logger.warning("file observation discovery pending (%s)", type(exc).__name__)
-        if stopped():
-            self._feedback_status = status
-            return
-        try:
-            from app.application.dataset_rag.auto_sync_scheduler import ensure_source_observer
-
-            if stopped():
-                return
-            status["external"] = ensure_source_observer()
-        except RECOVERABLE_ERRORS as exc:
-            status["external"] = {"status": "error", "error": type(exc).__name__}
-            logger.warning("external observation discovery pending (%s)", type(exc).__name__)
         try:
             from app.application.enterprise_cognition.projection import (
                 register_enterprise_subscriptions,
@@ -799,23 +739,17 @@ class AgentTaskDispatcher:
             if tracer is not None:
                 with tracer.start_as_current_span("agent.observation_feedback") as span:
                     span.set_attribute("xcagi.feedback.completed_at", self._feedback_completed_at)
-                    for name in ("observations", "learning", "files", "external"):
+                    for name in _FEEDBACK_COMPONENTS:
                         component = status.get(name)
-                        if isinstance(component, dict):
-                            for metric in (
-                                "pending",
-                                "recovered",
-                                "errors",
-                                "backlog",
-                                "processed",
-                                "failed",
-                                "blocked",
-                                "deferred",
-                                "queued",
-                            ):
-                                value = component.get(metric)
-                                if isinstance(value, int) and not isinstance(value, bool):
-                                    span.set_attribute(f"xcagi.feedback.{name}.{metric}", value)
+                        if not isinstance(component, dict):
+                            continue
+                        for metric in (
+                            "pending", "recovered", "errors", "backlog", "processed",
+                            "failed", "blocked", "deferred", "queued",
+                        ):
+                            value = component.get(metric)
+                            if isinstance(value, int) and not isinstance(value, bool):
+                                span.set_attribute(f"xcagi.feedback.{name}.{metric}", value)
         except BOUNDARY_ERRORS:
             logger.warning("feedback telemetry unavailable")
 

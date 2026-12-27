@@ -1,5 +1,5 @@
 {
-  "lines": 3121884,
+  "lines": 3121740,
   "updated": "2026-12-27",
-  "note": "Unify gateway settlement, review recovery, employee dispatch and workbook contracts"
+  "note": "Share application and Mod catalogs, recovery filters and revision outcome handling in the Rust core"
 }

@@ -133,3 +133,110 @@ pub fn progress_summary(
         (percent.round_ties_even() as usize).min(if finished { 100 } else { 99 }),
     )
 }
+
+#[cfg(feature = "python")]
+use {
+    crate::verification::Row,
+    pyo3::{
+        prelude::*,
+        types::{PyDict, PyInt, PyList, PySet},
+    },
+};
+
+/// Like Codex stage-one jobs, occupied slots remain charged until released.
+/// The dispatcher holds its lock across admission and thread registration.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn recovery_read_available(
+    reads: &Row<'_>,
+    kind: &Bound<'_, PyAny>,
+    run_id: &Bound<'_, PyAny>,
+    workers: &Bound<'_, PyInt>,
+) -> PyResult<bool> {
+    if reads.contains((kind, run_id))? {
+        return Ok(false);
+    }
+    // Configured worker counts are positive Python ints, possibly larger than usize.
+    let mut slots = workers.extract::<usize>().unwrap_or(4).clamp(2, 4);
+    for (key, _) in reads {
+        if key.get_item(0)?.eq(kind)? {
+            slots -= 1;
+            if slots == 0 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Per-scope learning data must never enter the dispatcher snapshot.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn learning_snapshot<'py>(learning: &Row<'py>) -> PyResult<Row<'py>> {
+    let py = learning.py();
+    let result = PyDict::new(py);
+    macro_rules! fields {
+        ($($name:literal),*) => {[$(pyo3::intern!(py, $name)),*]};
+    }
+    for key in fields![
+        "status",
+        "reason",
+        "updated",
+        "backlog",
+        "window_size",
+        "error",
+        "verified_samples",
+        "blocked_missing_routing_decision",
+        "blocked_independent_result_unavailable",
+        "unverified_observations"
+    ] {
+        if let Some(value) = learning.get_item(key)? {
+            result.set_item(key, value)?;
+        }
+    }
+    let Some(scopes) = learning.get_item(pyo3::intern!(py, "scopes"))? else {
+        return Ok(result);
+    };
+    let issues = PySet::empty(py)?;
+    for item in scopes.try_iter()? {
+        let Ok(scope) = item?.cast_into::<PyDict>() else {
+            continue;
+        };
+        let reason = dict_field!(&scope, "reason");
+        if !dict_field!(&scope, "error").is_truthy()? {
+            reason.hash()?;
+            if !matches!(
+                reason.extract::<&str>(),
+                Ok("torch_unavailable"
+                    | "baseline_policy_unavailable"
+                    | "missing_policy_scope"
+                    | "candidate_update_failed"
+                    | "consumer_error"
+                    | "empty_window"
+                    | "policy_release_authorization_unavailable")
+            ) {
+                continue;
+            }
+        }
+        if reason.is_truthy()? {
+            issues.add(reason.str()?)?;
+        } else {
+            issues.add("consumer_error")?;
+        }
+    }
+    if !issues.is_empty() {
+        let ordered = PyList::new(py, issues.iter())?;
+        ordered.sort()?;
+        result.set_item("scope_issues", ordered)?;
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(dispatched_state, m)?)?;
+    m.add_function(wrap_pyfunction!(xiaox_outcome, m)?)?;
+    m.add_function(wrap_pyfunction!(cross_module_outcome, m)?)?;
+    m.add_function(wrap_pyfunction!(learning_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery_read_available, m)?)
+}

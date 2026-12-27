@@ -8,21 +8,14 @@ from logging import Logger
 from typing import Any
 
 from fastapi.responses import JSONResponse
+from xcagi_core import ordered_mod_ids
 
 from app.application.market_bridge.protocols import EnsureEnterprise, JsonObject, ProxyJSON
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
 def _dedupe_mod_ids(mod_ids: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in mod_ids:
-        mid = str(raw or "").strip()
-        if not mid or mid in seen:
-            continue
-        seen.add(mid)
-        out.append(mid)
-    return out
+    return ordered_mod_ids(mod_ids)
 
 
 @dataclass
