@@ -12,31 +12,25 @@ from app.application.agent_orchestrator.run_models import (
 )
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import cite_review_sources
-from tests.fixtures.xiaox_http_runtime import (
-    dynamic_chat_runtime as dynamic_chat_runtime,
-)
-from tests.fixtures.xiaox_http_runtime import (
-    fixture_goal_review,
-)
-from tests.fixtures.xiaox_http_runtime import (
-    runtime_entry as runtime_entry,
-)
+from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review, seed_pre_receipt_job
+from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
 @pytest.mark.parametrize("same_tenant", [True, False], ids=["actor-target", "foreign-target"])
 @pytest.mark.parametrize(
-    "authenticated,auto_execute,execution_state",
+    "authenticated,auto_execute,execution_state,prior_review",
     [
-        (False, False, None),
-        (False, True, None),
-        (True, False, "paused"),
-        (True, True, "completed"),
-        (True, True, "blocked"),
+        (False, False, None, False),
+        (False, True, None, False),
+        (True, False, "paused", False),
+        (True, True, "completed", False),
+        (True, True, "completed", True),
+        (True, True, "blocked", True),
     ],
 )
 def test_reply_artifacts_never_write_even_with_spoofed_target(
-    monkeypatch, dynamic_chat_runtime, authenticated, auto_execute, execution_state, same_tenant
+    monkeypatch, dynamic_chat_runtime, authenticated, auto_execute, execution_state, same_tenant, prior_review
 ):
     from app.application.agent_runtime.gateway import run_runtime_task
 
@@ -49,15 +43,16 @@ def test_reply_artifacts_never_write_even_with_spoofed_target(
         assert prompt["original_request"]["text"] == "解释知识库是什么"
         assert prompt["response"] == state.reply
         assert prompt["evidence"] == []
+        # Display-only artifacts cannot support a model's claim to have read a file.
+        assert not prompt.get("file_evidence")
         assessment = fixture_goal_review(prompt, kind="reply")
-        if execution_state == "completed":
-            # The definition can be delivered without reading the submitted artifact.
-            assessment["feedback_disposition"] = "none"
-            for goal in assessment["goals"]:
-                goal["file_basis"] = "independent"
-            return cite_review_sources(assessment, prompt["source_batch"])
+        assessment["feedback_disposition"] = "none"
+        for goal in assessment["goals"]:
+            goal["file_basis"] = "independent" if execution_state == "completed" else "passages"
         return assessment
 
+    if prior_review:
+        seed_pre_receipt_job(monkeypatch)
     state.review = review
     service = Mock()
     service.ingest_document.side_effect = AssertionError("reply must not ingest evidence")
@@ -101,6 +96,7 @@ def test_reply_artifacts_never_write_even_with_spoofed_target(
         assert not parent.tool_calls
         assert not parent.metadata.get("dataset_ingest_count")
         assert len(state.transports) == int(auto_execute)
+        assert bool(state.model_requests) == prior_review
     else:
         assert result["ok"] is False
         assert not state.transports

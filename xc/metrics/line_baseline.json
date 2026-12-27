@@ -1,5 +1,5 @@
 {
-  "lines": 3122490,
+  "lines": 3122469,
   "updated": "2026-12-27",
-  "note": "Consolidate run history and model stream evidence in XCAGI Rust"
+  "note": "Distinguish legacy file review from direct reply receipts"
 }

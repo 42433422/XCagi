@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import UNFINISHED_STATES as _UNFINISHED_STATES
-from xcagi_core import execution_outcome, execution_result_states, surface_policy
+from xcagi_core import ResultEnvelopes, execution_outcome, execution_result_states, surface_policy
 from xcagi_core import (
     verification_supports_business_completion as verification_supports_business_completion,
 )
@@ -207,41 +207,6 @@ def goal_receipt_evidence(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str
     return operation, receipt, isinstance(raw, dict)
 
 
-_EXECUTION_ENVELOPE_KEYS = frozenset(
-    {
-        "success",
-        "ok",
-        "error",
-        "outcome",
-        "execution_state",
-        "execution_status",
-        "execution_outcome",
-        "exit_status",
-        "outcome_unknown",
-        "reconciliation_required",
-        "requires_reconciliation",
-        "requires_token",
-        "pending_approval",
-        "needs_user_input",
-        "task_id",
-        "execution_id",
-    }
-)
-
-_EMPLOYEE_RECEIPT_KEYS = (_EXECUTION_ENVELOPE_KEYS - {"ok", "success", "error"}) | {
-    "agent_run_id",
-    "run_id",
-    "agent_status",
-    "run_status",
-    "execution",
-    "effect",
-    "committed",
-    "unknown",
-    "in_flight",
-    "approval_request_id",
-}
-
-
 class StepOutputs(list[dict[str, Any]]):
     """Host-assembled step receipts. A serialized tool response cannot opt in."""
 
@@ -254,97 +219,9 @@ def execution_result_envelopes(
     Ordinary control replies may embed a separate unfinished workflow summary.
     Business rows in items/sheets are never interpreted as run states.
     """
-    pending: list[tuple[dict[str, Any], dict[str, Any] | None, str]] = [(data, None, "")]
-    seen: set[int] = set()
-    read_only_verdict = False
-    start = 0
-    while pending:
-        current, parent, location = pending.pop()
-        if location == "host_step":
-            start = len(seen)  # Keep cycle detection across host steps.
-        if id(current) in seen:
-            continue
-        if len(seen) - start >= 256:
-            yield {"error": "任务结果层级超限，需核对原结果", "requires_reconciliation": True}
-            return
-        seen.add(id(current))
-        # A tool can return an order/customer row in data. Its generic status
-        # describes that entity, not whether the tool ran (e.g. cancelled order).
-        # Keep business evidence visible, but classify only explicit execution
-        # envelopes. Nested output/result wrappers retain their ordinary meaning.
-        # Trace adapters copy their own run ID onto business data; only an
-        # independent child-run identity denotes an execution envelope.
-        if (
-            parent is not None
-            and location == "native_output"
-            and parent.get("handler") == "direct_python"
-            and parent.get("read_only") is True
-            and parent.get("ok") is True
-            and current.get("ok") is True
-            and current.get("read_only") is True
-            and current.get("side_effects") == []
-            and current.get("status") in ("rejected", "blocked")
-        ):
-            # A completed read-only assessment may reject its subject. Only
-            # this native business verdict is omitted from lifecycle projection.
-            read_only_verdict = True
-            if _EMPLOYEE_RECEIPT_KEYS.intersection(current):
-                yield current
-            else:
-                yield {key: value for key, value in current.items() if key != "status"}
-        elif (
-            parent is not None
-            and location == "data"
-            and not (
-                _EXECUTION_ENVELOPE_KEYS.intersection(current)
-                or any(
-                    current.get(key)
-                    and current[key] not in (parent.get("run_id"), parent.get("agent_run_id"))
-                    for key in ("run_id", "agent_run_id")
-                )
-            )
-        ):
-            yield {key: value for key, value in current.items() if key not in {"state", "status"}}
-        else:
-            yield current
-        children = [
-            (
-                current.get(key),
-                current,
-                "native_output" if key == "output" and location == "handler" else key,
-            )
-            for key in (
-                "result",
-                "output",
-                "data",
-                "payload",
-                "final_output",
-                "business_result",
-                "chat_payload",
-            )
-        ]
-        if include_execution:
-            children.append((current.get("execution"), None, ""))
-        for key in ("outputs", "node_outputs"):
-            outputs = current.get(key)
-            if isinstance(outputs, dict):
-                children.extend((value, None, "") for value in outputs.values())
-            elif isinstance(outputs, list):
-                handler = key == "outputs" and current.get("handlers") == ["direct_python"]
-                kind = "handler" if handler else ""
-                if current is data and isinstance(outputs, StepOutputs):
-                    kind = "host_step"
-                children.extend((value, None, kind) for value in outputs)
-        for key in ("tool_records", "legacy_tool_records", "_tool_records"):
-            records = current.get(key)
-            if isinstance(records, list):
-                children.extend(
-                    (record.get("output"), None, "")
-                    for record in records
-                    if isinstance(record, dict)
-                )
-        pending.extend(entry for entry in reversed(children) if isinstance(entry[0], dict))
-    if read_only_verdict and not include_execution:
+    rows = ResultEnvelopes(data, StepOutputs, bool(include_execution))
+    yield from rows
+    if rows.read_only_verdict and not include_execution:
         # A parent's or child's explicit execution summary still owns any
         # uncertain effects, even when the report itself claims a safe verdict.
         if execution_result_outcome_unknown(data, include_execution=True):

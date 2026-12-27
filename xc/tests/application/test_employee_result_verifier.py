@@ -4,6 +4,7 @@ import pytest
 
 from app.application.employee_runtime.result_verifier import verify_employee_run_result
 from app.domain.task_lifecycle.results import (
+    StepOutputs,
     execution_result_awaits_approval,
     execution_result_envelopes,
     execution_result_error,
@@ -244,6 +245,13 @@ def test_first_effect_pending_independent_verification_does_not_override_unknown
     assert execution_result_pending_state(result) == "waiting_auth"
     result["outcome_unknown"] = True
     assert execution_result_pending_state(result) == "unknown"
+
+
+def test_only_host_steps_get_separate_receipt_budgets():
+    steps = StepOutputs([{"outputs": [{} for _ in range(255)]}, {"status": "completed"}])
+    assert list(execution_result_envelopes({"outputs": steps}))[-1] is steps[-1]
+    assert execution_result_requires_reconciliation({"outputs": list(steps)})
+    assert execution_result_requires_reconciliation({"result": {"outputs": steps}})
 
 
 def test_result_envelopes_are_cycle_safe_and_bound_unknown_depth():

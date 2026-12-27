@@ -9,7 +9,6 @@ verifier, supply its verdict, or turn an unavailable verifier into a pass.
 from __future__ import annotations
 
 import copy
-from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
@@ -18,6 +17,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
+from xcagi_core import execution_outcome, preview_proof, readback_policy, verification_totals
 
 from app.application.agent_orchestrator.artifact_attachment import (
     _declared_files,
@@ -45,28 +45,6 @@ from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 PROTOCOL = "xcagi.result-verification.v1"
 ACCEPTED_STATUSES = frozenset({"verified", "not_required"})
-_READBACK_SCHEMA = {
-    "type": "object",
-    "required": ["status", "code", "checks"],
-    "properties": {
-        "status": {"enum": ["verified", "failed", "inconclusive"]},
-        "code": {"type": "string", "minLength": 1},
-        "checks": {
-            "type": "array",
-            "maxItems": 64,
-            "items": {
-                "type": "object",
-                "required": ["check_id", "status", "source", "evidence"],
-                "properties": {
-                    "check_id": {"type": "string", "minLength": 1},
-                    "status": {"enum": ["passed", "failed", "unavailable"]},
-                    "source": {"type": "string", "minLength": 1},
-                    "evidence": {"type": "object"},
-                },
-            },
-        },
-    },
-}
 
 
 def _scope(run: AgentRun, context: dict[str, Any]) -> dict[str, str]:
@@ -416,36 +394,22 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
         # that admission as completion. The existing pending-readback recovery
         # observes this original call again, without dispatching another effect.
         evidence = {**evidence, "status": "inconclusive", "code": "employee_assignment_pending"}
-    if not Draft202012Validator(_READBACK_SCHEMA).is_valid(evidence):
-        return {"status": "inconclusive", "code": "verification_evidence_invalid", "checks": []}
-    checks = evidence["checks"]
-    if evidence["status"] == "verified" and (
-        not checks or any(check["status"] != "passed" or not check["evidence"] for check in checks)
-    ):
-        return {"status": "inconclusive", "code": "verification_evidence_missing", "checks": []}
-    if evidence["status"] == "verified" and not _files_have_evidence(call.output, checks):
-        return {
-            "status": "inconclusive",
-            "code": "artifact_verification_incomplete",
-            "checks": checks,
-        }
-    if delivery_observation and evidence["status"] == "verified":
-        # The original transport outcome, billing and queue effect remain
-        # unsettled. Observing delivery alone cannot authorize generic retry.
-        return {
-            "status": "inconclusive",
-            "code": "original_delivery_observed_execution_unsettled",
-            "checks": checks,
-        }
-    if evidence["code"] == "result_verifier_unavailable" and evidence["status"] == "verified":
-        return {"status": "inconclusive", "code": "verification_evidence_invalid", "checks": []}
-    if (
-        evidence["status"] == "inconclusive"
-        and evidence["code"] == "result_verifier_unavailable"
-        and contract["read_only"]
-        and not pending
-        and not any(check["status"] == "failed" for check in checks)
-    ):
+    policy = readback_policy(evidence)
+    if policy in {"verification_evidence_invalid", "verification_evidence_missing"}:
+        return {"status": "inconclusive", "code": policy, "checks": []}
+    if policy in {"verified", "unavailable_verified"}:
+        checks = evidence["checks"]
+        if not _files_have_evidence(call.output, checks):
+            code = "artifact_verification_incomplete"
+        elif delivery_observation:
+            # Delivery alone cannot settle the original transport and queue effect.
+            code = "original_delivery_observed_execution_unsettled"
+        elif policy == "unavailable_verified":
+            code, checks = "verification_evidence_invalid", []
+        else:
+            return evidence
+        return {"status": "inconclusive", "code": code, "checks": checks}
+    if policy == "contract_only" and contract["read_only"] and not pending:
         # Only a missing adapter/scope may yield a contract-checked read.
         # Explicit failures, factual reads and files still require evidence.
         if _declared_files(call.output):
@@ -495,9 +459,10 @@ def latest_step_call(run: AgentRun, step: AgentStep) -> ToolCall | None:
 def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool = False) -> bool:
     """Recognize known unfinished receipts; a block alone is not admission evidence."""
     states = {"pending", "accepted", "queued", "running", "processing"}
+    rows = tuple(execution_result_envelopes(output))
     native_pending = {
         id(row)
-        for row in execution_result_envelopes(output)
+        for row in rows
         if row.get("runtime") == "xiaox"
         and row.get("handler") == "agent"
         and str(row.get("run_id") or "").startswith("run_")
@@ -525,15 +490,16 @@ def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool =
         states.update({"waiting_user", "waiting_approval", "waiting_input"})
     if include_blocked:
         states.add("blocked")
+    _, pending, unknown, _ = execution_outcome(rows, check_pending=True, stop_on_unknown=True)
     return bool(
-        not execution_result_outcome_unknown(output)
-        and execution_result_pending_state(output) in states
+        not unknown
+        and pending in states
         and not any(
             execution_result_states(row) & {"failed", "rejected", "cancelled", "expired"}
             or row.get("error_code")
             or (include_blocked and row.get("error"))
             or (row.get("ok") is False and id(row) not in native_pending)
-            for row in execution_result_envelopes(output)
+            for row in rows
         )
     )
 
@@ -569,53 +535,15 @@ def preview_continuation_params(run: AgentRun, step: AgentStep, call: ToolCall) 
     original.params, original.output = copy.deepcopy(call.params), copy.deepcopy(call.output)
     if not _accepted_report_valid(run, original, call):
         return None
-    report = call.metadata["verification"]
-    changes = call.output.get("resume_params")
-    if (
-        report.get("code") != "result_preview_verified"
-        or report.get("status") != "verified"
-        or not isinstance(changes, dict)
-        or not changes
-        or set(changes) - {"valid_rows_only", "accept_suggested"}
-        or any(value is not True for value in changes.values())
-        or not any(
-            check.get("source") == "elt_preview"
-            and check.get("status") == "passed"
-            and check.get("evidence", {}).get("scope") == "preview_only"
-            and check["evidence"].get("business_effect_verified") is False
-            and check["evidence"].get("resume_params") == changes
-            for check in report.get("checks", [])
-        )
-    ):
+    if not preview_proof(call.metadata["verification"], call.output, PROTOCOL, True):
         return None
-    proposed = {**call.params, **changes}
+    proposed = {**call.params, **call.output["resume_params"]}
     return proposed if proposed != call.params else None
 
 
 def verification_supports_preview_observation(report: Any, output: Any) -> bool:
     """Qualify a native ELT preview that must not count as a business effect."""
-    if not isinstance(report, dict) or not isinstance(output, dict):
-        return False
-    checks = report.get("checks")
-    if not isinstance(checks, list) or not checks:
-        return False
-    return bool(
-        report.get("protocol") == PROTOCOL
-        and report.get("status") == "verified"
-        and report.get("accepted") is True
-        and report.get("code") == "result_preview_verified"
-        and output.get("success") is True
-        and any(
-            isinstance(check, dict)
-            and check.get("check_id") == "elt_preview"
-            and check.get("source") == "elt_preview"
-            and check.get("status") == "passed"
-            and isinstance(check.get("evidence"), dict)
-            and check["evidence"].get("scope") == "preview_only"
-            and check["evidence"].get("business_effect_verified") is False
-            for check in checks
-        )
-    )
+    return preview_proof(report, output, PROTOCOL, False)
 
 
 def step_verification_blocked(run: AgentRun, step: AgentStep) -> bool:
@@ -838,16 +766,13 @@ def summarize_verification(run: AgentRun) -> dict[str, Any]:
         else:
             continue
         reports.append({"step_id": step.step_id, "node_id": step.node_id, **report})
-    counts = Counter(report.get("status") for report in reports)
-    priority = ("failed", "inconclusive", "pending", "not_verified", "verified")
+    status, accepted, verified, reads = verification_totals(reports)
     return {
         "protocol": PROTOCOL,
-        "status": next(
-            (s for s in priority if counts[s]), "not_required" if reports else "not_verified"
-        ),
-        "accepted": bool(reports) and counts.keys() <= ACCEPTED_STATUSES,
-        "independently_verified_steps": counts["verified"],
-        "contract_only_steps": counts["not_required"],
+        "status": status,
+        "accepted": accepted,
+        "independently_verified_steps": verified,
+        "contract_only_steps": reads,
         "steps": reports,
     }
 

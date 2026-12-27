@@ -119,8 +119,7 @@ mod python {
         types::{PyBool, PyDict, PyFrozenSet, PySet},
     };
 
-    // Python owns dictionary traversal rules and business evidence. Inspect
-    // only its authenticated envelopes, preserving str(value).strip().lower().
+    // Preserve Python str(value).strip().lower() on protocol envelopes only.
     fn visit(
         row: &Bound<'_, PyDict>,
         verdict: bool,
@@ -232,6 +231,76 @@ mod python {
         Ok(best.1)
     }
 
+    fn wait_flags(row: &Bound<'_, PyDict>, facts: &mut Outcome) -> PyResult<()> {
+        facts.waits[0] |= flag!(row, "requires_token");
+        facts.waits[1] |= flag!(row, "pending_approval");
+        facts.waits[2] |= flag!(row, "needs_user_input");
+        Ok(())
+    }
+
+    // Trace priority differs from execution phase: a timed-out call failed,
+    // while an interruption blocks further dispatch until reconciliation.
+    #[pyfunction]
+    fn trace_status(rows: &Bound<'_, PyAny>) -> PyResult<&'static str> {
+        let mut best = (u8::MAX, "");
+        let mut facts = Outcome::default();
+        for row in rows.try_iter()? {
+            let row = row?.cast_into::<PyDict>()?;
+            visit(&row, false, None, |s| {
+                facts.observe_state(s);
+                best = best.min(match s {
+                    "unknown" | "interrupted" | "partial" | "partial_success" => (0, "blocked"),
+                    "cancelled" | "canceled" => (1, "cancelled"),
+                    "rejected" | "expired" => (2, "rejected"),
+                    "blocked" => (3, "blocked"),
+                    "failed" | "timeout" | "timed_out" => (4, "failed"),
+                    "queued" => (5, "queued"),
+                    "planning" => (6, "planning"),
+                    "retrying" => (7, "retrying"),
+                    "pending" | "accepted" | "running" | "processing" => (8, "running"),
+                    _ => return,
+                });
+            })?;
+            if best.0 == 0
+                || flag!(row, "requires_reconciliation")
+                || flag!(row, "reconciliation_required")
+            {
+                return Ok("blocked");
+            }
+            wait_flags(&row, &mut facts)?;
+        }
+        Ok(match facts.project().0 {
+            "" => best.1,
+            "paused" => "paused",
+            _ => "waiting_user",
+        })
+    }
+
+    // ThreadActiveFlag distinguishes pending input from approval. XCAGI also
+    // requires the host to check a preview against the actual step and call.
+    #[pyfunction]
+    fn step_approval(rows: &Bound<'_, PyAny>) -> PyResult<&'static str> {
+        let (mut decision, mut pending) = (false, false);
+        for row in rows.try_iter()? {
+            let row = row?.cast_into::<PyDict>()?;
+            if flag!(row, "needs_user_input") || flag!(row, "requires_token") {
+                return Ok("input");
+            }
+            decision |= flag!(row, "requires_user_decision", true);
+            pending |= flag!(row, "pending_approval");
+            if !decision && !pending {
+                visit(&row, false, None, |s| pending |= WAIT[1].1.contains(&s))?;
+            }
+        }
+        Ok(if decision {
+            "preview"
+        } else if pending {
+            "pending"
+        } else {
+            ""
+        })
+    }
+
     #[pyfunction]
     fn execution_wait_flags(rows: &Bound<'_, PyAny>) -> PyResult<(bool, bool)> {
         let (mut auth, mut input) = (false, false);
@@ -275,9 +344,7 @@ mod python {
             if stop_on_unknown && facts.unknown {
                 break;
             }
-            facts.waits[0] |= flag!(row, "requires_token");
-            facts.waits[1] |= flag!(row, "pending_approval");
-            facts.waits[2] |= flag!(row, "needs_user_input");
+            wait_flags(&row, &mut facts)?;
             facts.accepted |= !completed
                 && (flag!(row, "execution_accepted", true) || flag!(row, "accepted", true));
             if facts.effect.is_some() || pending_error.is_some() {
@@ -322,6 +389,8 @@ mod python {
             .chain(["failed", "cancelled", "canceled", "rejected", "expired"]);
         m.add("UNFINISHED_STATES", PyFrozenSet::new(m.py(), states)?)?;
         m.add_function(wrap_pyfunction!(execution_phase, m)?)?;
+        m.add_function(wrap_pyfunction!(step_approval, m)?)?;
+        m.add_function(wrap_pyfunction!(trace_status, m)?)?;
         m.add_function(wrap_pyfunction!(execution_wait_flags, m)?)?;
         m.add_function(wrap_pyfunction!(crate::dispatch::execution_rollup, m)?)?;
         m.add_function(wrap_pyfunction!(crate::dispatch::progress_units, m)?)?;

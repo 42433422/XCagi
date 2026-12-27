@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 
 from xcagi_core import AIOPEN_OUTPUT
 from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
+from xcagi_core import receipt_permission as _receipt_permission
 from xcagi_core import tool_cost_units as _cost_units
 from xcagi_core import tool_permission as _special_permission
 
@@ -110,17 +111,7 @@ class ToolActionSpecV2:
     @property
     def receipt_permission(self) -> str:
         """Keep action-level audit identity without changing the real RBAC gate."""
-        if (
-            self.tool_id == "document_template"
-            or (self.tool_id == "materials" and self.permission == "material.edit")
-            or (
-                self.tool_id in {"shipment_records", "shipment_orders"}
-                and self.permission == "shipment.edit"
-                and self.action != "clear"
-            )
-        ):
-            return f"tool.{self.tool_id}.{self.action}"
-        return self.permission
+        return _receipt_permission(self.tool_id, self.action, self.permission)
 
     @property
     def test_fixtures(self) -> list[dict[str, Any]]:

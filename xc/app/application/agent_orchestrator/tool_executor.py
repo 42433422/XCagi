@@ -10,6 +10,8 @@ from typing import Any, cast
 from xcagi_core import QUERY_IDENTITY_FIELDS as _QUERY_IDENTITY_FIELDS
 from xcagi_core import (
     bind_tool_arguments,
+    employee_scope_matches,
+    requires_sql_tenant,
     reviewed_query_policy,
     tool_return,
     tool_settlement,
@@ -51,31 +53,6 @@ from app.utils.operational_errors import (
     operational_failure_category,
 )
 from app.utils.path_io.json_records import canonical_digest
-
-_SQL_TENANT_SCOPED_TOOL_IDS = frozenset(
-    {
-        "business_db",
-        "customers",
-        "products",
-        "materials",
-        "sales",
-        "reports",
-        "inventory",
-        "shipment_records",
-        "shipment_orders",
-        "document_template",
-        "purchase",
-        # Upload reads and imports restore the original tenant in background runs.
-        "excel_analysis",
-        "excel_join_compare",
-        # 导入会按当前租户写入客户/产品/订单，同样需要恢复租户。
-        "import_excel_to_database",
-        "elt_import",
-        "finance",
-        "employee",
-    }
-)
-
 
 _NOT_STARTED = {"success": False, "retryable": False, "execution_status": "not_started"}
 _UNKNOWN = {
@@ -284,83 +261,33 @@ def _employee_runtime_gate_denial(
             plan = (current.metadata.get("plan") or {}) if current else {}
             binding = plan.get("metadata") or {}
             if binding.get("employee_continuity_protocol") == CANONICAL_PROTOCOL:
-                original_step = (
-                    next(
-                        (
-                            item
-                            for item in current.steps
-                            if item.step_id == context.get("step_id")
-                            and item.node_id == context.get("node_id")
-                        ),
-                        None,
-                    )
-                    if current
-                    else None
-                )
-                original_call = (
-                    validate_tool_call(
-                        original_step.tool_id, original_step.action, original_step.params
-                    )
-                    if original_step is not None
-                    else None
+                original_step = next((
+                    item for item in current.steps
+                    if item.step_id == context.get("step_id") and item.node_id == context.get("node_id")
+                ), None)
+                if original_step is None:
+                    return denied
+                original_call = validate_tool_call(
+                    original_step.tool_id, original_step.action, original_step.params
                 )
                 if (
-                    current is None
-                    or binding.get("source") != SOURCE
+                    binding.get("source") != SOURCE
                     or current.metadata.get("plan_sha256") != canonical_digest(plan)
                     or binding.get("employee_id") != context.get("employee_id")
-                    or binding.get("employee_gate_contract")
-                    != context.get("_employee_gate_contract")
-                    or original_call is None
+                    or binding.get("employee_gate_contract") != context.get("_employee_gate_contract")
                     or not original_call.ok
-                    or (
-                        original_call.tool_id,
-                        original_call.action,
-                        original_call.normalized_params
-                        or (original_step.params if original_step else {}),
-                    )
+                    or (original_call.tool_id, original_call.action, original_call.normalized_params or original_step.params)
                     != (tool_id, action, params)
                 ):
                     return denied
                 parent = current
                 allowed_actions = binding.get("runtime_allowed_actions")
         if allowed_actions is None:
-            if parent is None or parent.metadata.get("runtime_type") != "xiaox":
-                return denied if employee_bound else None
-            if not parent.metadata.get("runtime_gate_required"):
+            if parent is None or parent.metadata.get("runtime_type") != "xiaox" or not parent.metadata.get("runtime_gate_required"):
                 return denied if employee_bound else None
             allowed_actions = parent.metadata.get("runtime_allowed_actions")
-        if parent is None:
-            return denied
         original = parent.metadata.get("runtime_context") or {}
-        if (
-            parent.status in {"cancelled", "failed", "completed", "unknown"}
-            or any(
-                context.get(key) != original.get(key)
-                for key in (
-                    "user_id",
-                    "local_user_id",
-                    "tenant_id",
-                    "mod_id",
-                    "active_mod_id",
-                    "_actor_authorization",
-                    "_mod_authorization",
-                    "workspace_root",
-                    "employee_id",
-                    "employee_tool_allowlist",
-                    "_employee_gate_contract",
-                )
-            )
-            or any(
-                original.get(key) is not None and context.get(key) != original.get(key)
-                for key in (
-                    "session_id",
-                    "conversation_id",
-                    "_conversation_revision",
-                    "workspace_id",
-                )
-            )
-        ):
+        if not employee_scope_matches(parent.status, context, original):
             return denied
         from app.application.employee_runtime.agent import restore_xiaox_employee_gate
 
@@ -679,10 +606,8 @@ class AgentToolExecutor:
         action = validation.action or step.action
         runtime_tenant_raw = params["_runtime_context"].get("tenant_id")
         runtime_tenant_id: int | None = query_tenant
-        if (
-            execution_tool_identity(step.tool_id, action, params)[0] in _SQL_TENANT_SCOPED_TOOL_IDS
-            or (validation.tool_id, action) == ("products", "batch_delete")
-        ) and runtime_tenant_raw not in (None, ""):
+        adapter = execution_tool_identity(step.tool_id, action, params)[0]
+        if requires_sql_tenant(adapter, validation.tool_id, action) and runtime_tenant_raw not in (None, ""):
             try:
                 if isinstance(runtime_tenant_raw, bool) or not str(runtime_tenant_raw).isdigit():
                     raise ValueError
