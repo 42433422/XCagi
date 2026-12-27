@@ -25,7 +25,7 @@ def _native_groups():
     # The named definitions keep original schema objects shared across aliases.
     catalog = _loads(_input_schemas())
     shared = catalog.pop("shared")
-    return shared, {
+    return {
         name: {
             (tool, action): shared[row] if isinstance(row, str) else row
             for tool, action, row in entries
@@ -34,7 +34,7 @@ def _native_groups():
     }
 
 
-_shared, _groups = _native_groups()
+_groups = _native_groups()
 _host = _groups["host"]
 _employee = _host["employee", "execute"]["properties"]["input"]["properties"]
 _employee["assignments"]["items"] = EmployeeAssignment.model_json_schema()
@@ -85,17 +85,6 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
     **_groups["desktop"],
 }
 
-_PRODUCTS_DELETE_INPUT = _shared["products_delete"]
-_PRINT_TEST_INPUT = _shared["print_test"]
-_SYSTEM_MAINTENANCE_DELETE_DATABASE_BACKUP_INPUT = _shared["database_backup"]
-_EXCEL_TOOLKIT_VIEW_INPUT = _shared["excel_toolkit_view"]
-_EXCEL_TOOLKIT_MERGED_INPUT = _shared["excel_toolkit_merged"]
-_DOCUMENT_TEMPLATE_INGEST_INPUT = _shared["document_template_ingest"]
-_SALES_QUOTE_INPUT = _shared["sales_quote"]
-_MEMORY_V2_REJECT_INPUT = _shared["memory_v2_reject"]
-_OCR_RECOGNIZE_INPUT = _shared["ocr_recognize"]
-_OCR_EXTRACT_INPUT = _shared["ocr_extract"]
-
 _SHIPMENT_PRODUCTS_SCHEMA = deepcopy(
     _SPECIAL_INPUT_SCHEMAS[("shipment_records", "create")]["properties"]["products"]
 )
@@ -107,7 +96,7 @@ _COMPUTER_REQUEST = _SPECIAL_INPUT_SCHEMAS[("desktop_automation", "computer_exec
 for _action in ("computer_result", "computer_stop"):
     _SPECIAL_INPUT_SCHEMAS[("desktop_automation", _action)]["properties"]["request_id"] = _COMPUTER_REQUEST
 
-del _shared, _groups
+del _groups
 
 
 def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:

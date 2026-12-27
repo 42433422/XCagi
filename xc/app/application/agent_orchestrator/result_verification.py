@@ -458,6 +458,13 @@ def latest_step_call(run: AgentRun, step: AgentStep) -> ToolCall | None:
 
 def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool = False) -> bool:
     """Recognize known unfinished receipts; a block alone is not admission evidence."""
+    return receipt_retention_state(output, include_blocked=include_blocked)[0]
+
+
+def receipt_retention_state(
+    output: dict[str, Any], *, include_blocked: bool = False
+) -> tuple[bool, str, bool]:
+    """Resolve admission, wait and reconciliation from the same canonical envelopes."""
     states = {"pending", "accepted", "queued", "running", "processing"}
     rows = tuple(execution_result_envelopes(output))
     native_pending = {
@@ -490,8 +497,8 @@ def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool =
         states.update({"waiting_user", "waiting_approval", "waiting_input"})
     if include_blocked:
         states.add("blocked")
-    _, pending, unknown, _ = execution_outcome(rows, check_pending=True, stop_on_unknown=True)
-    return bool(
+    wait, pending, unknown, reconcile = execution_outcome(rows, check_pending=True, stop_on_unknown=True)
+    admitted = bool(
         not unknown
         and pending in states
         and not any(
@@ -502,6 +509,7 @@ def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool =
             for row in rows
         )
     )
+    return admitted, wait, reconcile
 
 
 def _accepted_report_valid(run: AgentRun, step: AgentStep, call: ToolCall) -> bool:

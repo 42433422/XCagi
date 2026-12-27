@@ -10,6 +10,107 @@ use pyo3::{
 
 type Denial = (&'static str, &'static str);
 
+/// Task and tenant mismatches take precedence over both the deadline and
+/// the queue state. In particular, never consult a different task's lifecycle.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn approval_subject_denial(
+    task: &Bound<'_, PyString>,
+    run: &Bound<'_, PyString>,
+    linked_task: &Bound<'_, PyString>,
+    tenant: &Bound<'_, PyString>,
+    owner: &Bound<'_, PyString>,
+) -> PyResult<Option<Denial>> {
+    Ok(
+        if !task.as_any().eq(run)? && !task.as_any().eq(linked_task)? {
+            Some((
+                "approval_task_mismatch",
+                "执行任务与审批任务不一致，已拒绝执行",
+            ))
+        } else if tenant.is_truthy()? && owner.is_truthy()? && tenant.as_any().ne(owner)? {
+            Some(("approval_tenant_mismatch", "其他租户的审批不能授权本任务"))
+        } else {
+            None
+        },
+    )
+}
+
+/// A local platform overview does not promote the mirrored ERP role.
+/// Desktop operations have their own host consent, never a full-chat grant.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_session_granted(
+    ctx: &Fields<'_>,
+    tool: &Bound<'_, PyAny>,
+    actor: &Bound<'_, PyAny>,
+    local_overview: bool,
+    primary_admin: &Bound<'_, PyAny>,
+    desktop_consent: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    let py = ctx.py();
+    let primary = || primary_admin.call1((ctx,))?.is_truthy();
+    if local_overview && primary()? {
+        return Ok(true);
+    }
+    if let Some(role) = actor.getattr_opt(intern!(py, "role"))? {
+        if role.eq(intern!(py, "admin"))? {
+            return Ok(true);
+        }
+    }
+    if tool.eq(intern!(py, "desktop_automation"))? {
+        return desktop_consent.call0()?.is_truthy();
+    }
+    Ok(dict_field!(ctx, "chat_approval_mode").eq(intern!(py, "full"))? && primary()?)
+}
+
+/// Each receipt is classified once by the same retention rules used for replay.
+/// A retained non-success is uncertain, whereas a released write is a known failure.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_effect_summary(
+    records: &Bound<'_, PyList>,
+    retain: &Bound<'_, PyAny>,
+) -> PyResult<(&'static str, bool, usize, usize, usize)> {
+    let py = records.py();
+    let (mut inflight, mut committed, mut unknown, mut failed) = (0, 0, 0, 0);
+    for item in records.iter() {
+        let row = item.cast::<PyDict>()?;
+        let kind = dict_field!(row, "effect_kind");
+        let digest = dict_field!(row, "fingerprint");
+        let scoped =
+            digest.is_truthy()? && digest.str()?.to_string_lossy().starts_with("scope-v2:");
+        if scoped && kind.eq(intern!(py, "read"))? {
+            continue;
+        }
+        if dict_field!(row, "inflight").is_truthy()? {
+            inflight += 1;
+            continue;
+        }
+        let output = dict_field!(row, "output");
+        if !scoped || !kind.eq(intern!(py, "write"))? || !output.is_instance_of::<PyDict>() {
+            unknown += 1;
+            continue;
+        }
+        let saved = retain.call1((output,))?;
+        if saved.is_none() {
+            failed += 1;
+        } else if dict_field!(saved.cast::<PyDict>()?, "success")
+            .is(pyo3::types::PyBool::new(py, true))
+        {
+            committed += 1;
+        } else {
+            unknown += 1;
+        }
+    }
+    let effect = match (inflight + unknown, committed, failed) {
+        (0, 0, _) => "none",
+        (0, _, 0) => "committed",
+        (0, _, _) => "partial",
+        _ => "unknown",
+    };
+    Ok((effect, committed > 0, inflight, unknown, failed))
+}
+
 /// Resolve execution aliases before legacy agents. Unrecognized values
 /// remain the caller's original observation in the audit record.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
@@ -173,6 +274,20 @@ fn approval_claims_match(
             observed.eq(value)?
         };
         if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// A live scope check compares only recomputed fields. Unlike a grant it
+// does not bind unrelated receipt fields or normalize false-like values.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn execution_scope_matches(actual: &Fields<'_>, expected: &Fields<'_>) -> PyResult<bool> {
+    let get = intern!(actual.py(), "get");
+    for (key, value) in expected.iter() {
+        if actual.call_method1(get, (key,))?.ne(value)? {
             return Ok(false);
         }
     }
@@ -410,6 +525,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
     m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;
+    m.add_function(wrap_pyfunction!(approval_subject_denial, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_session_granted, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_effect_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(execution_scope_matches, m)?)?;
     m.add_function(wrap_pyfunction!(approval_gate, m)?)?;
     m.add_function(wrap_pyfunction!(review_duty_denial, m)?)?;
     m.add_function(wrap_pyfunction!(employee_tool_denial, m)?)

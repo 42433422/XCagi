@@ -1,5 +1,5 @@
 {
-  "lines": 3122320,
+  "lines": 3122180,
   "updated": "2026-12-27",
-  "note": "Converge task classification, evaluation, approval risk, review scheduling and tool examples in Rust"
+  "note": "Converge result manifests, goal inventory, tool authorization and ordered schemas in Rust"
 }

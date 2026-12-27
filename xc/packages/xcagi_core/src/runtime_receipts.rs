@@ -47,7 +47,7 @@ fn receipt_agreement<'py>(
     Ok((!pending && state.eq(status.str()?.call_method0(intern!(py, "strip"))?)?).then_some(state))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
     (1..=160).contains(&id.len()) && id.bytes().all(valid)
 }
@@ -302,7 +302,87 @@ fn child_call_projection<'py>(
     Ok(Some(public))
 }
 
+/// A later attempt cannot erase an unaccounted-for original write. The
+/// host binds each frozen input, verifies any read artifacts and owns SQL.
+#[pyfunction]
+fn rejection_history(
+    steps: &Dict<'_>,
+    calls: &Dict<'_>,
+    artifacts: &Value<'_>,
+    settle: &Value<'_>,
+    denied: &Value<'_>,
+    accepted: &Value<'_>,
+) -> PyResult<bool> {
+    let py = calls.py();
+    let attempted = PySet::empty(py)?;
+    for (_, call) in calls {
+        attempted.add(call.getattr(intern!(py, "step_id"))?)?
+    }
+    for (id, step) in steps {
+        let state = step.getattr(intern!(py, "status"))?;
+        state.hash()?;
+        if matches!(state.extract::<&str>(), Ok("running" | "retrying"))
+            || (!attempted.contains(id)?
+                && (step.getattr("attempt_count")?.is_truthy()?
+                    || step.getattr("started_at")?.is_truthy()?))
+        {
+            return Ok(false);
+        }
+    }
+    let reads = PySet::empty(py)?;
+    let mut safe = true;
+    for (id, call) in calls {
+        match settle.call1((call,))?.extract::<&str>()? {
+            "read" => reads.add(id)?,
+            "not_executed" => (),
+            _ => safe = false,
+        }
+    }
+    if !denied.call0()?.is_truthy()? || !safe {
+        return Ok(false);
+    }
+    for artifact in artifacts.try_iter()? {
+        let meta = artifact?.getattr("metadata")?;
+        if !meta.is_truthy()? {
+            return Ok(false);
+        }
+        let id = meta.call_method1("get", ("call_id",))?;
+        if !id.is_instance_of::<PyString>()
+            || !reads.contains(&id)?
+            || !accepted
+                .call1((calls.as_any().get_item(id)?,))?
+                .is_truthy()?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[pyfunction]
+fn child_completion(
+    metadata: &Dict<'_>,
+    steps: &Value<'_>,
+    compensations: &Value<'_>,
+    planned: &Value<'_>,
+) -> PyResult<bool> {
+    if !passed(steps)?
+        || !passed(compensations)?
+        || dict_field!(metadata, "compensation_pending_node_ids").is_truthy()?
+    {
+        return Ok(false);
+    }
+    let ids = PySet::empty(metadata.py())?;
+    for step in planned.try_iter()? {
+        ids.add(step?.getattr("node_id")?)?;
+    }
+    let undone = dict_field!(metadata, "compensated_node_ids");
+    Ok(!undone.is_truthy()? || !ids.call_method1("intersection", (undone,))?.is_truthy()?)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(rejection_history, m)?)?;
+    m.add_function(wrap_pyfunction!(child_completion, m)?)?;
     m.add_function(wrap_pyfunction!(child_call_projection, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_identity_matches, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_disposition, m)?)?;

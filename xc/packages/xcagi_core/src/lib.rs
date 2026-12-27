@@ -38,6 +38,8 @@ mod events;
 mod evolution;
 pub mod execution;
 #[cfg(feature = "python")]
+mod goal_admission;
+#[cfg(feature = "python")]
 mod hierarchy;
 #[cfg(feature = "python")]
 mod history;
@@ -45,6 +47,8 @@ pub mod input_schemas;
 #[cfg(feature = "python")]
 mod learning;
 pub mod lifecycle;
+#[cfg(feature = "python")]
+mod manifest;
 pub mod mcp;
 pub mod memory;
 pub mod memory_graph;
@@ -255,6 +259,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     model_tools::register(m)?;
     m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
     m.add_class::<hierarchy::GoalTree>()?;
+    goal_admission::register(m)?;
+    manifest::register(m)?;
     runtime_receipts::register(m)?;
     selection::register(m)?;
     learning::register(m)?;

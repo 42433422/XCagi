@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import copy
 import json
-import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+
+from xcagi_core import (
+    artifact_conflict_owners,
+    artifact_dependencies,
+    child_execution_state,
+    manifest_outcome,
+)
+from xcagi_core import clarification_wait as _clarification_wait  # noqa: F401
+from xcagi_core import manual_reconciliation as _manual_reconciliation  # noqa: F401
 
 from app.application.agent_orchestrator.run_model_support import read_result_history
 from app.domain.task_lifecycle.results import verification_supports_business_completion
@@ -151,21 +159,12 @@ def _step_results(run, rows=None):
     return {"final_output": final, "outputs": outputs}
 
 
-def _manual_reconciliation(run: Any) -> bool:
-    recovery = run.metadata.get("recovery")
-    return isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-
-
-def _clarification_wait(run: Any) -> bool:
-    return next((s.tool_id for s in run.steps if s.status == "waiting_user"), "clarify") == "clarify"
-
-
 def child_result_state(child: Any) -> str:
     """Classify the original child without confusing a known wait with an unknown effect."""
     from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
     from app.application.agent_orchestrator.trace_payloads import _payload_status
     from app.domain.task_lifecycle.results import (
-        execution_result_outcome_unknown,
+        execution_result_envelopes,
         execution_result_pending_state,
     )
 
@@ -181,27 +180,9 @@ def child_result_state(child: Any) -> str:
     state = execution_result_pending_state(outputs) or _payload_status(
         {"agent_status": child.status, **outputs}
     )
-    if state == "unknown" or _manual_reconciliation(child):
-        return "unknown"
-    if child.status in {"cancelled", "rejected", "paused"}:
-        return str(child.status)
-    if state == "waiting_user":
-        return "waiting_input" if _clarification_wait(child) else "waiting_approval"
-    runtime_result = (
-        child.final_output.get("xiaox_result") if isinstance(child.final_output, dict) else None
+    return child_execution_state(
+        child, state, execution_result_envelopes(child.final_output, include_execution=True)
     )
-    if (
-        child.status == "completed"
-        and isinstance(runtime_result, dict)
-        and runtime_result.get("ok") is True
-        and runtime_result.get("reply_completed") is True
-        and runtime_result.get("execution_state") == "completed"
-        and not execution_result_outcome_unknown(child.final_output, include_execution=True)
-    ):
-        # The business harness marks business_result.success=False on reply-only
-        # turns because no write is proven; that is not a failed execution.
-        return "completed"
-    return state
 
 
 def project_child_results(
@@ -429,21 +410,6 @@ def _independently_verified_child(
     return True
 
 
-def artifact_conflict_owners(
-    sources: Iterable[tuple[str, list[dict[str, Any]]]],
-) -> dict[str, set[str]]:
-    """Find every owner of each URI whose independently observed digests differ."""
-    versions: dict[str, dict[str, set[str]]] = {}
-    for owner, artifacts in sources:
-        for artifact in artifacts:
-            versions.setdefault(artifact["uri"], {}).setdefault(artifact["sha256"], set()).add(
-                owner
-            )
-    return {
-        uri: set().union(*digests.values()) for uri, digests in versions.items() if len(digests) > 1
-    }
-
-
 def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[str, Any]:
     """Reduce original SQL descendants bottom-up, without executing or copying files.
 
@@ -605,27 +571,7 @@ def observe_result_manifest(
         ).items():
             conflict("artifact_content_conflict", *owners, uri=uri)
         conflicts.sort(key=canonical_hash)
-        states = {row["execution_status"] for row in sources.values()}
-        # Any unsettled source already contributes a result_not_settled conflict.
-        complete = bool(sources) and not conflicts
-        priority = (
-            "unknown", "cancelled", "rejected", "failed", "blocked", "waiting_approval",
-            "waiting_input", "waiting_auth", "paused", "running", "queued", "planning", "retrying",
-        )
-        fallback = "completed" if complete else "blocked"
-        state = next((value for value in priority if value in states), fallback)
-        if any(row["code"] != "result_not_settled" for row in conflicts):
-            state = "unknown"
-        affected = {identity for row in conflicts for identity in row["run_ids"] if identity}
-        while True:
-            prior = len(affected)
-            affected.update(
-                identity
-                for identity, source in sources.items()
-                if affected.intersection(source["children"] + source["dependencies"])
-            )
-            if len(affected) == prior:
-                break
+        complete, state, affected, preserved = manifest_outcome(sources, conflicts)
         body = {
             "protocol": "xcmax.result-manifest.v1",
             "root_run_id": root.run_id,
@@ -636,8 +582,8 @@ def observe_result_manifest(
             "complete": complete,
             "sources": [sources[key] for key in sorted(sources)],
             "conflicts": conflicts,
-            "affected_run_ids": sorted(affected),
-            "preserved_run_ids": sorted(set(sources) - affected),
+            "affected_run_ids": affected,
+            "preserved_run_ids": preserved,
         }
         return ResultManifest.model_validate({**body, "digest": canonical_hash(body)}).model_dump()
 
@@ -740,20 +686,7 @@ def _result_source(run: Any) -> dict[str, Any]:
     )
     if type(generation) is not int or generation < 0:
         raise ValueError("result generation is invalid")
-    dependencies: set[str] = set()
-    pending = [step.params for step, _ in steps]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, dict):
-            pending.extend(value.values())
-        elif isinstance(value, list):
-            pending.extend(value)
-        elif isinstance(value, str) and (
-            match := re.fullmatch(
-                r"/api/agent/runs/([A-Za-z0-9_-]{1,160})/artifacts/[A-Za-z0-9_-]{1,160}", value
-            )
-        ):
-            dependencies.add(match[1])
+    dependencies = artifact_dependencies(step.params for step, _ in steps)
     evidence = []
     # Preserve the first active step and the last attempt, even when a retry failed.
     by_step = {step.step_id: (step, call) for step, call in reversed(steps)}
@@ -854,7 +787,7 @@ def _result_source(run: Any) -> dict[str, Any]:
         ),
         "call_ids": sorted({call.call_id for call in run.tool_calls} | set(native_calls)),
         "step_ids": sorted(step.step_id for step in run.steps),
-        "dependencies": sorted(dependencies),
+        "dependencies": dependencies,
         "evidence": sorted(evidence, key=lambda row: row["call_id"]),
         "artifacts": sorted(references, key=lambda row: (row["uri"], row["artifact_id"])),
     }
