@@ -16,6 +16,8 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any, cast
 
+from xcagi_core import RetryProgress
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -47,71 +49,33 @@ class RetryConfig:
         )
 
 
-class RetryContext:
+class RetryContext(RetryProgress):
     """重试上下文"""
+
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
 
     def __init__(self, config: RetryConfig, operation_name: str, *, retry_timeouts: bool = True):
         self._config = config
         self._operation_name = operation_name
-        self._attempt = 0  # Scheduled retries, used only for backoff.
-        self._started_attempts = 0
         self._retry_timeouts = retry_timeouts
-        self.retry_exhausted = False
         self._last_error: Exception | None = None
-        self._success = False
-        self._total_delay = 0.0
-        self._actual_backoff_sec = 0.0
-
-    @property
-    def retry_count(self) -> int:
-        """Number of invocations started after the initial invocation."""
-        return max(0, self._started_attempts - 1)
 
     @property
     def remaining_attempts(self) -> int:
-        return max(0, self._config.max_retries - self._attempt) + 1
-
-    def record_attempt(self) -> None:
-        self._started_attempts += 1
-        self.retry_exhausted = False
+        return self.remaining(self._config.max_retries)
 
     def should_retry(self, error: Exception) -> bool:
-        """Distinguish an ineligible error from exhausted retry capacity."""
         self._last_error = error
-        self.retry_exhausted = False
-        if not isinstance(error, self._config.retryable_exceptions):
-            return False
-        if not self._retry_timeouts and isinstance(error, TimeoutError):
-            return False
-        if self._attempt >= self._config.max_retries:
-            self.retry_exhausted = True
-            return False
-
-        self._attempt += 1
-        return True
+        eligible = isinstance(error, self._config.retryable_exceptions) and (
+            self._retry_timeouts or not isinstance(error, TimeoutError)
+        )
+        return self.schedule(eligible, self._config.max_retries)
 
     def get_delay(self) -> float:
-        """计算下次重试延迟"""
-        # 指数退避
-        delay = self._config.base_delay * (self._config.exponential_base ** (self._attempt - 1))
-
-        # 上限控制
-        delay = min(delay, self._config.max_delay)
-
-        # 抖动
-        if self._config.jitter:
-            jitter = random.uniform(0, self._config.jitter_max)
-            delay += jitter
-
-        self._total_delay += delay
-        return delay
-
-    def record_backoff(self, elapsed: float) -> None:
-        self._actual_backoff_sec += elapsed
-
-    def record_success(self):
-        """记录成功"""
-        self._success = True
+        cfg = self._config
+        jitter = random.uniform(0, cfg.jitter_max) if cfg.jitter else 0.0
+        return self.delay(cfg.base_delay, cfg.exponential_base, cfg.max_delay, jitter)
 
     def get_report(self) -> dict:
         """获取重试报告"""

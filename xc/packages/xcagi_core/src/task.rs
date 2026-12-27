@@ -78,7 +78,11 @@ pub fn task_transition(current: &str, target: &str, retryable: bool) -> bool {
 // ceiling. The caller applies its own seeded jitter exactly once.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn task_backoff(attempt: u16, ceiling: f64) -> f64 {
-    2f64.powi(i32::from(attempt.saturating_sub(1))).min(ceiling)
+    backoff(i32::from(attempt.saturating_sub(1)), 1., 2., ceiling)
+}
+
+pub(crate) fn backoff(step: i32, base: f64, factor: f64, ceiling: f64) -> f64 {
+    (base * factor.powi(step)).min(ceiling)
 }
 
 #[test]

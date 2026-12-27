@@ -1,210 +1,59 @@
-"""
-去重器（Deduplicator）
+"""按业务键去重。单调时钟驱动到期，只有持有处理权的事件可回写或释放。"""
 
-基于事件内容生成去重键，防止重复处理相同事件
-结合 TTL 机制自动清理过期记录
-"""
-
-import logging
 import time
-from dataclasses import dataclass
 from threading import RLock
 from typing import Any
 
+from xcagi_core import EventClaims
+
 from app.neuro_bus.events.events_base import NeuroEvent
-
-logger = logging.getLogger(__name__)
-
-
-@dataclass
-class DedupEntry:
-    """去重条目"""
-
-    dedup_key: str
-    event_id: str
-    timestamp: float
-    processed: bool
-    result: Any | None = None
 
 
 class EventDeduplicator:
-    """
-    事件去重器
-
-    提供基于内存的高效去重，支持：
-    - SHA-256 内容哈希
-    - TTL 自动过期
-    - 并发安全
-    """
-
     def __init__(
-        self,
-        ttl_seconds: float = 60.0,
-        max_entries: int = 10000,
-        cleanup_interval: float = 30.0,
+        self, ttl_seconds: float = 60.0, max_entries: int = 10000, cleanup_interval: float = 30.0
     ):
+        # cleanup_interval remains accepted. Rust expires claims from the oldest end on access.
         self._ttl = ttl_seconds
         self._max_entries = max_entries
-        self._cleanup_interval = cleanup_interval
-
-        # 存储结构: dedup_key -> DedupEntry
-        self._entries: dict[str, DedupEntry] = {}
-        self._event_to_key: dict[str, str] = {}  # event_id -> dedup_key
-
+        self._claims = EventClaims(ttl_seconds, max_entries)
         self._lock = RLock()
-        self._last_cleanup = time.time()
-
-        logger.info("EventDeduplicator initialized (ttl=%ss, max=%s)", ttl_seconds, max_entries)
 
     def is_duplicate(self, event: NeuroEvent) -> bool:
-        """
-        检查是否为重复事件
-
-        Returns:
-            True: 是重复事件（已存在且未过期）
-            False: 新事件
-        """
-        dedup_key = event.get_dedup_key()
-
+        key = event.get_dedup_key()
         with self._lock:
-            self._maybe_cleanup()
-
-            if dedup_key in self._entries:
-                entry = self._entries[dedup_key]
-                age = time.time() - entry.timestamp
-
-                if age < self._ttl:
-                    logger.debug(f"Duplicate detected: {dedup_key[:16]}... (age={age:.1f}s)")
-                    return True
-                else:
-                    # 已过期，删除旧记录
-                    del self._entries[dedup_key]
-                    if entry.event_id in self._event_to_key:
-                        del self._event_to_key[entry.event_id]
-
-            return False
+            return self._claims.contains(time.monotonic(), key)
 
     def mark_processing(self, event: NeuroEvent) -> bool:
-        """
-        标记事件正在处理
-
-        Returns:
-            True: 成功标记为新事件
-            False: 重复事件或已在处理
-        """
-        dedup_key = event.get_dedup_key()
-
+        key = event.get_dedup_key()
         with self._lock:
-            self._maybe_cleanup()
-
-            # 检查是否已存在
-            if dedup_key in self._entries:
-                entry = self._entries[dedup_key]
-                age = time.time() - entry.timestamp
-
-                if age < self._ttl and entry.processed:
-                    # 已处理完成，是重复事件
-                    return False
-
-                if age < self._ttl and not entry.processed:
-                    # 正在处理中，视为重复
-                    logger.warning("Event already processing: %s...", dedup_key[:16])
-                    return False
-
-            # 容量检查
-            if len(self._entries) >= self._max_entries:
-                self._evict_oldest()
-
-            # 创建新条目
-            entry = DedupEntry(
-                dedup_key=dedup_key,
-                event_id=event.metadata.event_id,
-                timestamp=time.time(),
-                processed=False,
-            )
-
-            self._entries[dedup_key] = entry
-            self._event_to_key[event.metadata.event_id] = dedup_key
-
-            return True
+            return self._claims.acquire(time.monotonic(), key, event.metadata.event_id)
 
     def mark_processed(self, event: NeuroEvent, result: Any | None = None):
-        """标记事件已处理完成"""
-        dedup_key = event.get_dedup_key()
-
+        key = event.get_dedup_key()
         with self._lock:
-            if dedup_key in self._entries:
-                entry = self._entries[dedup_key]
-                entry.processed = True
-                entry.result = result
-                logger.debug("Marked processed: %s...", dedup_key[:16])
+            self._claims.finish(time.monotonic(), key, event.metadata.event_id, result)
 
     def get_result(self, event: NeuroEvent) -> Any | None:
-        """获取已处理事件的结果（用于幂等返回）"""
-        dedup_key = event.get_dedup_key()
-
+        key = event.get_dedup_key()
         with self._lock:
-            if dedup_key in self._entries:
-                entry = self._entries[dedup_key]
-                if entry.processed:
-                    return entry.result
-            return None
+            return self._claims.result(time.monotonic(), key)
 
     def remove(self, event: NeuroEvent):
-        """手动移除事件记录"""
-        dedup_key = event.get_dedup_key()
-
+        key = event.get_dedup_key()
         with self._lock:
-            if dedup_key in self._entries:
-                del self._entries[dedup_key]
-            if event.metadata.event_id in self._event_to_key:
-                del self._event_to_key[event.metadata.event_id]
-
-    def _maybe_cleanup(self):
-        """触发清理检查"""
-        now = time.time()
-        if now - self._last_cleanup > self._cleanup_interval:
-            self._cleanup_expired()
-            self._last_cleanup = now
-
-    def _cleanup_expired(self):
-        """清理过期条目"""
-        now = time.time()
-        expired_keys = [
-            key for key, entry in self._entries.items() if now - entry.timestamp > self._ttl
-        ]
-
-        for key in expired_keys:
-            entry = self._entries.pop(key, None)
-            if entry and entry.event_id in self._event_to_key:
-                del self._event_to_key[entry.event_id]
-
-        if expired_keys:
-            logger.debug("Cleaned up %s expired entries", len(expired_keys))
-
-    def _evict_oldest(self):
-        """淘汰最老的条目（LRU策略）"""
-        if not self._entries:
-            return
-
-        oldest_key = min(self._entries.keys(), key=lambda k: self._entries[k].timestamp)
-
-        entry = self._entries.pop(oldest_key)
-        if entry.event_id in self._event_to_key:
-            del self._event_to_key[entry.event_id]
-
-        logger.debug("Evicted oldest entry: %s...", oldest_key[:16])
+            self._claims.remove(key, event.metadata.event_id)
 
     def get_stats(self) -> dict:
-        """获取统计信息"""
         with self._lock:
-            return {
-                "total_entries": len(self._entries),
-                "processing": sum(1 for e in self._entries.values() if not e.processed),
-                "processed": sum(1 for e in self._entries.values() if e.processed),
-                "ttl_seconds": self._ttl,
-                "max_entries": self._max_entries,
-            }
+            total, processed = self._claims.counts(time.monotonic())
+        return {
+            "total_entries": total,
+            "processing": total - processed,
+            "processed": processed,
+            "ttl_seconds": self._ttl,
+            "max_entries": self._max_entries,
+        }
 
 
 class NeuroBusDeduplicator:

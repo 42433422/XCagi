@@ -1,5 +1,5 @@
 {
-  "lines": 3122993,
+  "lines": 3122923,
   "updated": "2026-12-27",
-  "note": "Rank and reconcile memory once across direct, relationship and employee recall"
+  "note": "工作记忆、反馈和事件准入迁至同一个 Rust 内核，合并重试退避和滑窗，清退 Python 算法"
 }

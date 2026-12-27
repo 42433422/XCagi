@@ -13,6 +13,8 @@ crate-type = ["rlib", "cdylib"]
 python = ["dep:pyo3"]
 
 [dependencies]
+indexmap = "=2.15.0"
+lru = { version = "=0.18.2", default-features = false }
 memchr = "=2.8.4"
 pyo3 = { version = "=0.27.2", features = ["abi3-py311"], optional = true }
 regex = { version = "=1.12.3", default-features = false, features = ["std", "perf", "unicode-perl"] }

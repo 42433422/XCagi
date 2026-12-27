@@ -67,6 +67,15 @@ def test_inmemory_limiter_remaining_and_reset():
     assert limiter.get_reset_time("u1") is not None
 
 
+def test_limiter_reads_do_not_evict_or_refresh_keys():
+    limiter = rl._InMemoryRateLimiter(max_requests=1, window_seconds=60, max_keys=2)
+    assert limiter.is_allowed("a") and limiter.is_allowed("b")
+    assert limiter.get_remaining("missing") == 1
+    assert limiter.get_remaining("a") == 0
+    assert limiter.is_allowed("c")
+    assert limiter.get_remaining("a") == 1 and limiter.get_remaining("b") == 0
+
+
 def test_inmemory_limiter_reset_time_empty_key():
     limiter = rl._InMemoryRateLimiter(max_requests=2, window_seconds=60)
     assert limiter.get_reset_time("never_used") is None

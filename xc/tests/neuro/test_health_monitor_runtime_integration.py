@@ -257,7 +257,7 @@ async def test_lifespan_startup_wires_configured_monitor(
     )
     monkeypatch.setattr(
         "app.domain.neuro.register_cognition_handlers.register_cognition_handlers",
-        lambda: {"enabled": False},
+        lambda *, selection_learning_receiver: {"enabled": False},
     )
 
     await lifespan_mod._init_neuro_ddd_async(app)

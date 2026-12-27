@@ -5,11 +5,15 @@ use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 pub mod admission;
+pub mod attention;
+pub mod breaker;
 #[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
 pub mod dispatch;
 pub mod employee;
+#[cfg(feature = "python")]
+mod evolution;
 pub mod execution;
 pub mod input_schemas;
 pub mod lifecycle;
@@ -35,6 +39,8 @@ mod stream;
 pub mod stuck;
 pub mod task;
 pub mod time_budget;
+#[cfg(feature = "python")]
+mod traffic;
 pub mod workbook;
 pub use stream::delta_channel;
 
@@ -187,6 +193,11 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
+    attention::register(m)?;
+    m.add_class::<breaker::BreakerWindow>()?;
+    m.add_class::<breaker::BreakerState>()?;
+    evolution::register(m)?;
+    traffic::register(m)?;
     context::register(m)?;
     request::register(m)?;
     model_tools::register(m)?;

@@ -16,37 +16,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import REFLECT_DENYLIST, REFLECT_WHITELIST, REFLECTION_STAGES, reflection_transition
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.process_lock import exclusive_file_lock
-from app.utils.time import utc_now_iso
+from app.utils.time import utc_now_iso as _utc_now
 
 logger = logging.getLogger(__name__)
-
-# 可反思 / 可自动晋升对象
-REFLECT_WHITELIST = frozenset(
-    {
-        "routing_policy",
-        "skill_description",
-        "slot_schema",
-        "soft_constraints",
-        "prompt_template",
-        "attention_weights",
-    }
-)
-
-# 明确禁止自改（只能出 RFC/issue）
-REFLECT_DENYLIST = frozenset(
-    {
-        "processor_topology",
-        "permission_boundary",
-        "payment_side_effect",
-        "inventory_side_effect",
-        "source_code",
-        "cognitive_architecture",
-    }
-)
-
-_STAGE_ORDER = ("proposed", "shadow", "canary", "promoted", "rejected")
 
 
 @dataclass
@@ -77,8 +53,6 @@ class ReflectionPatch:
         }
 
 
-_utc_now = utc_now_iso
-
 
 def _ledger_path() -> Path:
     override = (os.environ.get("XCAGI_REFLECTION_LEDGER") or "").strip()
@@ -92,9 +66,7 @@ def _ledger_path() -> Path:
 
 def is_reflectable(target: str) -> bool:
     t = str(target or "").strip()
-    if t in REFLECT_DENYLIST:
-        return False
-    return t in REFLECT_WHITELIST
+    return t not in REFLECT_DENYLIST and t in REFLECT_WHITELIST
 
 
 class SelfReflectionEngine:
@@ -157,31 +129,20 @@ class SelfReflectionEngine:
     ) -> ReflectionPatch:
         now = _utc_now()
         target_key = str(target or "").strip()
-        if target_key in REFLECT_DENYLIST or not is_reflectable(target_key):
-            patch = ReflectionPatch(
-                patch_id=patch_id,
-                target=target_key,
-                critique=str(critique or "")[:500],
-                proposal={
-                    "action": "rfc_only",
-                    "reason": "target_not_whitelisted",
-                    "human_gate": True,
-                    **(proposal or {}),
-                },
-                stage="rejected",
-                evidence=dict(evidence or {}),
-                created_at=now,
-                updated_at=now,
-            )
-            self._append(patch)
-            return patch
-
+        allowed = is_reflectable(target_key)
+        if not allowed:
+            proposal = {
+                "action": "rfc_only",
+                "reason": "target_not_whitelisted",
+                "human_gate": True,
+                **(proposal or {}),
+            }
         patch = ReflectionPatch(
             patch_id=patch_id,
             target=target_key,
             critique=str(critique or "")[:500],
             proposal=dict(proposal or {}),
-            stage="proposed",
+            stage="proposed" if allowed else "rejected",
             evidence=dict(evidence or {}),
             created_at=now,
             updated_at=now,
@@ -198,7 +159,7 @@ class SelfReflectionEngine:
     ) -> ReflectionPatch | None:
         """推进阶段：proposed→shadow→canary→promoted（或 rejected）。"""
         to_stage = str(to_stage or "").strip()
-        if to_stage not in _STAGE_ORDER:
+        if to_stage not in REFLECTION_STAGES:
             return None
         ledger = _ledger_path()
         with exclusive_file_lock(ledger.with_name(ledger.name + ".lock"), blocking=True):
@@ -210,34 +171,21 @@ class SelfReflectionEngine:
         existing = self.get_patch(patch_id)
         if existing is None:
             return None
-        if existing.policy_write_state == "pending":
-            # Two files cannot commit together. An interrupted application must be
-            # reconciled independently; a later policy may already be in effect.
+        # A pending two-file policy write needs independent reconciliation.
+        decision = reflection_transition(
+            existing.stage,
+            to_stage,
+            is_reflectable(existing.target),
+            existing.target == "soft_constraints",
+            existing.policy_write_state,
+        )
+        if decision is None:
             return None
-        if existing.stage == to_stage:
-            if (
-                existing.target == "soft_constraints"
-                and to_stage == "promoted"
-                and existing.policy_write_state != "applied"
-            ):
-                # Older ledgers recorded promotion before persistence completed.
-                return None
+        if decision == "existing":
             return existing
-        if existing.stage in ("promoted", "rejected"):
-            return None
-        if existing.target in REFLECT_DENYLIST or not is_reflectable(existing.target):
-            existing.stage = "rejected"
-            existing.updated_at = _utc_now()
-            existing.evidence = {**existing.evidence, **(evidence or {}), "blocked": True}
-            self._append(existing)
-            return existing
-
-        if to_stage != "rejected":
-            if existing.stage not in _STAGE_ORDER:
-                return None
-            if _STAGE_ORDER.index(to_stage) != _STAGE_ORDER.index(existing.stage) + 1:
-                return None
-
+        if decision == "blocked":
+            to_stage = "rejected"
+            evidence = {**(evidence or {}), "blocked": True}
         if to_stage == "promoted":
             self._apply_promotion(existing)
         existing.stage = to_stage
@@ -272,42 +220,32 @@ class SelfReflectionEngine:
         path = _ledger_path()
         if not path.is_file():
             return None
+
+        def invalid(reason: str) -> None:
+            message = f"reflection ledger contains an {reason} record"
+            if strict:
+                raise ValueError(message) from None
+            logger.warning("%s; advancement blocked", message)
+
         latest: ReflectionPatch | None = None
         try:
             with path.open("r", encoding="utf-8") as fh:
                 for line in fh:
                     if not line.endswith("\n"):
-                        if strict:
-                            raise ValueError("reflection ledger contains an incomplete record")
-                        logger.warning(
-                            "reflection ledger contains an incomplete record; advancement blocked"
-                        )
-                        return None
+                        return invalid("incomplete")
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         rec = json.loads(line)
                     except json.JSONDecodeError:
-                        if strict:
-                            raise ValueError(
-                                "reflection ledger contains an unreadable record"
-                            ) from None
-                        logger.warning(
-                            "reflection ledger contains an unreadable record; advancement blocked"
-                        )
-                        return None
+                        return invalid("unreadable")
                     if (
                         not isinstance(rec, dict)
                         or not isinstance(rec.get("patch_id"), str)
                         or not rec["patch_id"]
                     ):
-                        if strict:
-                            raise ValueError("reflection ledger contains an invalid record")
-                        logger.warning(
-                            "reflection ledger contains an invalid record; advancement blocked"
-                        )
-                        return None
+                        return invalid("invalid")
                     if rec.get("patch_id") != patch_id:
                         continue
                     latest = ReflectionPatch(
