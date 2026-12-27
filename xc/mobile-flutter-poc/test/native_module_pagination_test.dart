@@ -77,7 +77,7 @@ Future<void> _show(WidgetTester tester, _ModuleApi api) async {
     api.dispose();
   });
   await tester.pumpWidget(MaterialApp(
-      home: ModuleWorkspace(repo, MarketCapability(
+      home: ModuleWorkspace(repo, const MarketCapability(
           id: 'xcagi-oa', title: '办公审批', subtitle: '',
           payload: {'is_installed': true}))));
   await tester.pumpAndSettle();
