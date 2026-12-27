@@ -14,10 +14,16 @@ from typing import Any
 from xcagi_core import (
     InventoryLedger,
     inventory_request_allowed,
+    review_input_identity,
     review_segment_items,
     segment_proof_error,
 )
 
+from app.application.agent_runtime.verification_budget import (
+    JOB_KEY,
+    VERIFIER_VERSION,
+    verification_reserve,
+)
 from app.application.tool_execution_deadline import (
     check_invocation_deadline,
     invocation_deadline,
@@ -39,12 +45,14 @@ from app.domain.task_lifecycle.goal_review_models import (
     GoalInventoryBatchReview,
     GoalInventoryDraft,
     GoalInventoryReview,
+    GoalReview,
     goal_inventory_response,
     goal_review_spans,
     inventory_obligations,
     reviewed_inventory_obligations,
     validate_inventory_goals,
 )
+from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -897,23 +905,6 @@ def prepare_runtime_goal(
         ),
         artifacts=artifacts,
     )
-
-
-from app.application.agent_runtime.verification_budget import (
-    JOB_KEY,
-    VERIFIER_VERSION,
-    verification_reserve,
-)
-from app.domain.task_lifecycle.goal_review_models import GoalReview
-from app.infrastructure.xiaox.binding import XiaoxBindingError
-
-
-def review_input_identity(source: dict[str, Any]) -> dict[str, Any]:
-    """Keep legacy no-tree checkpoints stable; a tree binds its exact plan and calls."""
-    keys = ("goal_digest", "evidence_digest", "response_digest")
-    if "hierarchy_digest" in source:
-        keys += ("hierarchy_digest",)
-    return {key: source.get(key) for key in keys}
 
 
 def review_segment_plan(contract: dict[str, Any], capacity: int) -> dict[str, Any] | None:

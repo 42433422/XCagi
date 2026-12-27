@@ -6,7 +6,13 @@ import copy
 import re
 from typing import Any
 
-from xcagi_core import goal_source_spans, goal_span_errors, review_manifest_match, review_tally
+from xcagi_core import (
+    WORKBOOK_WRITER,
+    goal_source_spans,
+    goal_span_errors,
+    review_manifest_match,
+    review_tally,
+)
 
 from app.domain.task_lifecycle import goal_review_models as models
 from app.domain.task_lifecycle.goal_file_evidence import _verified_evidence, runtime_file_evidence
@@ -265,7 +271,7 @@ def _batch_goal_capacity(row: dict[str, Any]) -> int:
         params, dict
     ):
         return 1
-    if params.get("employee_id") != "excel-template-write-employee":
+    if params.get("employee_id") != WORKBOOK_WRITER:
         return 1
     for step in row["receipt"].get("verification", {}).get("steps") or []:
         for check in step.get("checks") or []:

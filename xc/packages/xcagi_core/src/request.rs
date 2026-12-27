@@ -247,6 +247,54 @@ fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
     Ok(false)
 }
 
+/// A terminal model attempt is immutable even when the same request returns
+/// through both the provider stream and late receipt reconciliation.
+#[pyfunction]
+fn gateway_terminal(call: &Row<'_>) -> PyResult<bool> {
+    let state = dict_field!(call, "state");
+    state.hash()?;
+    Ok(state.eq(intern!(call.py(), "completed"))? || state.eq(intern!(call.py(), "failed"))?)
+}
+
+/// Inside the existing run CAS, return None for unaccounted usage, true for
+/// an already charged attempt and false for the first accounting projection.
+/// The host retains the ledger write and publishes only after this CAS commits.
+#[pyfunction]
+fn gateway_settlement(
+    metadata: &Row<'_>,
+    call: &Row<'_>,
+    state: &Obj<'_>,
+    usage_key: &Obj<'_>,
+    settled: &Obj<'_>,
+    usage: &Obj<'_>,
+    now: &Obj<'_>,
+) -> PyResult<Option<bool>> {
+    let terminal = gateway_terminal(call)?;
+    if !terminal {
+        let state = if settled.is_truthy()? {
+            state
+        } else {
+            intern!(call.py(), "unknown").as_any()
+        };
+        let finished = now.call0()?;
+        call.set_item(intern!(call.py(), "state"), state)?;
+        call.set_item(intern!(call.py(), "usage_key"), usage_key)?;
+        call.set_item(intern!(call.py(), "finished_at"), finished)?;
+    }
+    let hold = intern!(call.py(), "model_reconciliation_required");
+    if settled.is_none() || usage.is_none() {
+        if !terminal {
+            metadata.set_item(hold, true)?;
+        }
+        return Ok(None);
+    }
+    let calls = metadata
+        .as_any()
+        .get_item(intern!(metadata.py(), "model_requests"))?;
+    metadata.set_item(hold, model_requests_unsettled(calls.cast()?)?)?;
+    Ok(Some(terminal))
+}
+
 /// A terminal reread can retain an independent review, never a fresh execution.
 #[pyfunction]
 fn model_response_scope(call: &Row<'_>, state: &str) -> PyResult<Option<&'static str>> {
@@ -298,6 +346,8 @@ fn gateway_rejection(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(gateway_terminal, m)?)?;
+    m.add_function(wrap_pyfunction!(gateway_settlement, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_rejection, m)?)?;
     m.add_function(wrap_pyfunction!(model_requests_unsettled, m)?)?;
     m.add_function(wrap_pyfunction!(model_response_scope, m)?)?;

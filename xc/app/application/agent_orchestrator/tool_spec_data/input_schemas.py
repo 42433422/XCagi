@@ -103,11 +103,7 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
     """Bind the current host policies to fresh, ordered workbook contracts."""
     from xcagi_core import workbook_schemas
 
-    from app.domain.workbook_write_contract import (
-        WORKBOOK_READER,
-        WORKBOOK_WRITE_INPUT,
-        WORKBOOK_WRITER,
-    )
+    from app.domain.workbook_write_contract import workbook_employee_conditions
 
     catalog = _loads(workbook_schemas())
     schemas = {}
@@ -126,24 +122,6 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
         schemas[("excel_analysis", action)] = schema
 
     employee = deepcopy(_SPECIAL_INPUT_SCHEMAS[("employee", "execute")])
-    read_input = {
-        "type": "object",
-        "anyOf": [
-            {"required": [key], "properties": {key: {"type": "string", "minLength": 1}}}
-            for key in ("upload_id", "file_path", "path", "excel_path")
-        ],
-    }
-    employee["allOf"] = [
-        {
-            "if": {
-                "anyOf": [
-                    {"required": [key], "properties": {key: {"const": identity}}}
-                    for key in ("employee_id", "pack_id", "tool_name", "id")
-                ]
-            },
-            "then": {"required": ["input"], "properties": {"input": contract}},
-        }
-        for identity, contract in ((WORKBOOK_WRITER, WORKBOOK_WRITE_INPUT), (WORKBOOK_READER, read_input))
-    ]
+    employee["allOf"] = workbook_employee_conditions()
     schemas[("employee", "execute")] = employee
     return schemas

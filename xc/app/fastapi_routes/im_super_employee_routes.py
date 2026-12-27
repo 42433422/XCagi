@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query, Request
 from starlette.concurrency import run_in_threadpool
@@ -20,6 +19,50 @@ def _facade():
     return importlib.import_module("app.fastapi_routes.im_routes")
 
 
+def _messages(request, user, limit, service, operation):
+    host = _facade()
+    uid = host._uid(user)
+    db = host.HostSessionLocal()
+    try:
+        denied = host._require_admin_customer_service_session(request, db)
+        if denied is not None:
+            return denied
+        return {"success": True, "messages": service().list_messages(user_id=uid, limit=limit)}
+    except host.RECOVERABLE_ERRORS as exc:
+        host.logger.exception(operation)
+        return host.JSONResponse({"success": False, "message": str(exc)}, status_code=500)
+    finally:
+        db.close()
+
+
+def _arguments(request, body, *, factory: bool):
+    message = str(body.get("message") or body.get("body") or "").strip()
+    context = body["context"] if isinstance(body.get("context"), dict) else {}
+    if factory:
+        workspace = str(body.get("workspace_id") or context.get("workspace_id") or "xcmax")
+        context = _facade().factory_context(workspace_id=workspace, base=context)
+    return message, request_runtime_context(request, context)
+
+
+def _invoke(request, user, body, service, operation, *, factory: bool):
+    host = _facade()
+    uid = host._uid(user)
+    db = host.HostSessionLocal()
+    try:
+        denied = host._require_admin_customer_service_session(request, db)
+        if denied is not None:
+            return denied
+        text, context = _arguments(request, body, factory=factory)
+        return {"success": True, **service().invoke(user_id=uid, message=text, context=context)}
+    except ValueError as exc:
+        return host.JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+    except host.RECOVERABLE_ERRORS as exc:
+        host.logger.exception(operation)
+        return host.JSONResponse({"success": False, "message": str(exc)}, status_code=500)
+    finally:
+        db.close()
+
+
 @router.get("/api/admin/codex-super-employee/messages")
 def codex_super_employee_messages(
     request: Request,
@@ -27,19 +70,9 @@ def codex_super_employee_messages(
     limit: int = Query(default=80, ge=1, le=200),
 ):
     """管理端 Codex 超级员工软件内对话记录。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        messages = _facade().CodexSuperEmployeeService().list_messages(user_id=uid, limit=limit)
-        return {"success": True, "messages": messages}
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("codex_super_employee_messages")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _messages(
+        request, user, limit, _facade().CodexSuperEmployeeService, "codex_super_employee_messages"
+    )
 
 
 @router.post("/api/admin/codex-super-employee/messages")
@@ -66,16 +99,7 @@ async def codex_super_employee_invoke(
             payload = dict(body["durable_request"])
             payload["message"] = str(body.get("message") or "").strip()
             return await proxy(request, "POST", "tasks", payload)
-        text = str(body.get("message") or body.get("body") or "").strip()
-        raw_context = body.get("context")
-        context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
-        if not isinstance(body, dict):
-            body = {}
-        workspace_id = str(
-            (body or {}).get("workspace_id") or context.get("workspace_id") or "xcmax"
-        )
-        context = _facade().factory_context(workspace_id=workspace_id, base=context)
-        context = request_runtime_context(request, context)
+        text, context = _arguments(request, body, factory=True)
         result = await run_in_threadpool(
             _facade().CodexSuperEmployeeService().invoke,
             user_id=uid,
@@ -99,19 +123,9 @@ def claude_super_employee_messages(
     limit: int = Query(default=80, ge=1, le=200),
 ):
     """管理端 Claude 超级员工软件内对话记录。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        messages = _facade().ClaudeSuperEmployeeService().list_messages(user_id=uid, limit=limit)
-        return {"success": True, "messages": messages}
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("claude_super_employee_messages")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _messages(
+        request, user, limit, _facade().ClaudeSuperEmployeeService, "claude_super_employee_messages"
+    )
 
 
 @router.post("/api/admin/claude-super-employee/messages")
@@ -121,35 +135,9 @@ def claude_super_employee_invoke(
     user: CurrentUser = Depends(require_identified_user),
 ):
     """管理端 Claude 超级员工软件内调用入口。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        text = str(body.get("message") or body.get("body") or "").strip()
-        raw_context = body.get("context")
-        context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
-        if not isinstance(body, dict):
-            body = {}
-        workspace_id = str(
-            (body or {}).get("workspace_id") or context.get("workspace_id") or "xcmax"
-        )
-        context = _facade().factory_context(workspace_id=workspace_id, base=context)
-        context = request_runtime_context(request, context)
-        result = (
-            _facade()
-            .ClaudeSuperEmployeeService()
-            .invoke(user_id=uid, message=text, context=context)
-        )
-        return {"success": True, **result}
-    except ValueError as exc:
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=400)
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("claude_super_employee_invoke")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _invoke(
+        request, user, body, _facade().ClaudeSuperEmployeeService, "claude_super_employee_invoke", factory=True
+    )
 
 
 @router.get("/api/admin/factory/workspaces")
@@ -229,19 +217,9 @@ def cursor_super_employee_messages(
     limit: int = Query(default=80, ge=1, le=200),
 ):
     """管理端 Cursor 超级员工软件内对话记录。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        messages = _facade().CursorSuperEmployeeService().list_messages(user_id=uid, limit=limit)
-        return {"success": True, "messages": messages}
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("cursor_super_employee_messages")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _messages(
+        request, user, limit, _facade().CursorSuperEmployeeService, "cursor_super_employee_messages"
+    )
 
 
 @router.post("/api/admin/cursor-super-employee/messages")
@@ -251,29 +229,9 @@ def cursor_super_employee_invoke(
     user: CurrentUser = Depends(require_identified_user),
 ):
     """管理端 Cursor 超级员工软件内调用入口。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        text = str(body.get("message") or body.get("body") or "").strip()
-        raw_context = body.get("context")
-        context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
-        context = request_runtime_context(request, context)
-        result = (
-            _facade()
-            .CursorSuperEmployeeService()
-            .invoke(user_id=uid, message=text, context=context)
-        )
-        return {"success": True, **result}
-    except ValueError as exc:
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=400)
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("cursor_super_employee_invoke")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _invoke(
+        request, user, body, _facade().CursorSuperEmployeeService, "cursor_super_employee_invoke", factory=False
+    )
 
 
 @router.get("/api/admin/trae-super-employee/messages")
@@ -283,19 +241,9 @@ def trae_super_employee_messages(
     limit: int = Query(default=80, ge=1, le=200),
 ):
     """管理端 Trae 超级员工软件内对话记录。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        messages = _facade().TraeSuperEmployeeService().list_messages(user_id=uid, limit=limit)
-        return {"success": True, "messages": messages}
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("trae_super_employee_messages")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _messages(
+        request, user, limit, _facade().TraeSuperEmployeeService, "trae_super_employee_messages"
+    )
 
 
 @router.post("/api/admin/trae-super-employee/messages")
@@ -305,30 +253,6 @@ def trae_super_employee_invoke(
     user: CurrentUser = Depends(require_identified_user),
 ):
     """管理端 Trae 超级员工软件内调用入口。"""
-    uid = _facade()._uid(user)
-    db = _facade().HostSessionLocal()
-    try:
-        denied = _facade()._require_admin_customer_service_session(request, db)
-        if denied is not None:
-            return denied
-        text = str(body.get("message") or body.get("body") or "").strip()
-        raw_context = body.get("context")
-        context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
-        if not isinstance(body, dict):
-            body = {}
-        workspace_id = str(
-            (body or {}).get("workspace_id") or context.get("workspace_id") or "xcmax"
-        )
-        context = _facade().factory_context(workspace_id=workspace_id, base=context)
-        context = request_runtime_context(request, context)
-        result = (
-            _facade().TraeSuperEmployeeService().invoke(user_id=uid, message=text, context=context)
-        )
-        return {"success": True, **result}
-    except ValueError as exc:
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=400)
-    except _facade().RECOVERABLE_ERRORS as exc:
-        _facade().logger.exception("trae_super_employee_invoke")
-        return _facade().JSONResponse({"success": False, "message": str(exc)}, status_code=500)
-    finally:
-        db.close()
+    return _invoke(
+        request, user, body, _facade().TraeSuperEmployeeService, "trae_super_employee_invoke", factory=True
+    )

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
-from xcagi_core import readback_routes
+from xcagi_core import employee_payload, readback_routes, requested_employee
 
 from app.application.agent_orchestrator.verification_management_documents import (
     _management_documents,
@@ -465,7 +465,6 @@ def verify_independent_result(
     from app.application.agent_orchestrator.verification_multitask import (
         OPERATIONS,
         canonical_employee_request,
-        employee_payload,
     )
     from app.application.agent_orchestrator.verification_surface import (
         supports_surface_verification,
@@ -485,8 +484,7 @@ def verify_independent_result(
     employee = ""
     development = employee_completion = employee_canonical = employee_assignments = False
     if action == ("employee", "execute"):
-        keys = ("employee_id", "pack_id", "tool_name", "id")
-        employee = str(next((step.params[k] for k in keys if step.params.get(k)), "")).strip()
+        employee = requested_employee(step.params)
         development = bool(development_action(step.params)[1])
         continuity = employee_payload(step.params).get("continuity_action")
         employee_completion = str(continuity or "").strip() in OPERATIONS

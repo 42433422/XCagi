@@ -15,12 +15,14 @@ from xcagi_core import (
     browser_observation_verified,
     child_call_projection,
     child_completion,
-    legacy_rejection,
+    legacy_http_rejection,
     receipt_attempts,
     receipt_disposition,
+    receipt_http_failure,
     receipt_identity_matches,
     receipt_snapshot_matches,
     rejection_history,
+    verified_receipt_step,
 )
 
 from app.application.agent_orchestrator import run_lifecycle
@@ -42,7 +44,6 @@ from app.domain.task_lifecycle.budget import parse_cost_units
 from app.domain.task_lifecycle.results import (
     StepOutputs,
     execution_result_envelopes,
-    execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     verification_supports_owned_screen_completion,
@@ -153,21 +154,6 @@ def _unknown(call: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _matching_completion(step: Any, record: Any) -> bool:
-    return (
-        step.status == record.status == "completed"
-        and (record.node_id, record.tool_id, record.action, record.params, record.output)
-        == (step.node_id, step.tool_id, step.action, step.params, step.output)
-    )
-
-
-def _http_failure(output: Any) -> bool:
-    return any(
-        isinstance(row.get("status_code"), int) and row["status_code"] >= 400
-        for row in execution_result_envelopes(output)
-    )
-
-
 def _verified_step(run: AgentRun, step: Any, record: Any, *, latest: bool = False) -> bool:
     """A successful step needs its independently persisted matching tool call."""
     from app.application.agent_orchestrator import result_verification as checks
@@ -177,13 +163,8 @@ def _verified_step(run: AgentRun, step: Any, record: Any, *, latest: bool = Fals
     # A parked attempt may precede the final one. Its verification still belongs to the latest.
     current = record if latest else checks.latest_step_call(run, step)
     output = checks._verified_output_for_call(run, step, current)
-    return bool(
-        _matching_completion(step, record)
-        and output.get("success") is True
-        and not execution_result_error(output)
-        # The latest index is only produced after every original output passed.
-        and (latest or not execution_result_outcome_unknown(step.output, include_execution=True))
-        and not _http_failure(step.output)
+    return verified_receipt_step(
+        step, record, output, execution_result_envelopes(output), StepOutputs, latest,
     )
 
 
@@ -199,7 +180,7 @@ def _pending_step(run: AgentRun, step: Any, record: Any) -> bool:
     if status not in {"pending", "inconclusive", "verified"}:
         return False
     pending = (run.metadata.get("recovery") or {}).get("state") == "result_pending"
-    if not (pending or _verified_step(run, step, record)) or _http_failure(record.output):
+    if not (pending or _verified_step(run, step, record)) or receipt_http_failure(record.output, StepOutputs):
         return False
     return _bound_call(run, step, record)
 
@@ -265,24 +246,6 @@ def _settled_call(child: AgentRun, step: Any, record: Any) -> str:
     return ""
 
 
-def _legacy_http_rejection(child: AgentRun, step: Any, record: Any) -> bool:
-    """Keep an old explicit denial visible as failed, without minting no-effect proof."""
-    return bool(
-        child.status == "completed"
-        and not child.metadata.get("plan_revision")
-        and len(child.steps) == len(child.tool_calls) == 1
-        and not child.artifacts
-        and not record.metadata.get("verification_contract")
-        and step is not None
-        and _matching_completion(step, record)
-        and isinstance(record.output, dict)
-        and record.output.get("success") is False
-        and type(record.output.get("status_code")) is int
-        and record.output.get("status_code") in {401, 403}
-        and legacy_rejection(execution_result_envelopes(record.output, include_execution=True))
-    )
-
-
 def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
     """A revised failure is effect-free only when every original write proves it."""
     return _failure_proof(child, {})
@@ -311,7 +274,10 @@ def _failure_proof(child: AgentRun, settled: dict[str, str]) -> dict[str, Any] |
 
     if not rejection_history(
         steps, calls, child.artifacts, settle,
-        lambda: any(execution_result_proven_not_executed(c.output) for c in calls.values()),
+        lambda: any(
+            settled[c.call_id] == "not_executed" or execution_result_proven_not_executed(c.output)
+            for c in calls.values()
+        ),
         lambda record: _accepted_report_valid(child, steps[record.step_id], record),
     ):
         return None
@@ -464,7 +430,7 @@ def _observe_call(store, binding, call, read_child):
         (record.metadata.get("verification_contract") or {}).get("read_only") is not True
         and record.call_id not in pending_calls
         and not (settled[record.call_id] if settled else _settled_call(child, steps.get(record.step_id), record))
-        and not _legacy_http_rejection(child, steps.get(record.step_id), record)
+        and not legacy_http_rejection(child, steps.get(record.step_id), record, StepOutputs)
         for record in child.tool_calls
     )
     unknown = (

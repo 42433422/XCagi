@@ -18,6 +18,7 @@ from xml.etree.ElementTree import ParseError
 
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring
+from xcagi_core import requested_employee
 
 from app.application.agent_orchestrator.development_workspace_evidence import (
     _MAX_BYTES,
@@ -67,11 +68,7 @@ _CONTEXT_FLAGS = (
 
 
 def development_action(params: dict) -> tuple[str, str]:
-    employee = str(
-        next(
-            (params[k] for k in ("employee_id", "pack_id", "tool_name", "id") if params.get(k)), ""
-        )
-    ).strip()
+    employee = requested_employee(params)
     payload = params.get("input")
     if not isinstance(payload, dict) or payload.get("handler") != "specialized":
         return "", ""

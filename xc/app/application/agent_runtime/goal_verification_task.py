@@ -11,7 +11,7 @@ import math
 import time
 from typing import Any
 
-from xcagi_core import review_checkpoint, review_progress, review_retry, settled_review_available
+from xcagi_core import execution_scope_matches, review_outcome, review_recovery
 
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_admission import (
@@ -50,13 +50,15 @@ from app.domain.task_lifecycle.goal_review_models import GoalReview
 from app.domain.task_lifecycle.verification_schedule import readable_review_source
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 
-_RECOVERABLE = frozenset(
-    {
-        "goal_verification_timeout",
-        "goal_verification_transport_error",
-        "goal_verification_interrupted",
-    }
-)
+
+def _review_policy():
+    return VERIFIER_VERSION, canonical_digest, verification_reserve
+
+
+def report_intact(report: dict) -> bool:
+    payload = report.copy()
+    expected = payload.pop("report_digest", None)
+    return expected == canonical_digest(payload)
 
 
 def terminal_stream_response(stream: Any) -> dict[str, Any]:
@@ -84,23 +86,19 @@ def terminal_stream_response(stream: Any) -> dict[str, Any]:
         raise APIError(
             "Verification stream interrupted", request=stream.response.request, body=None
         ) from exc
-    terminal = next(
-        (
-            event.response
-            for event in reversed(events)
-            if event.type.startswith("response.")
-            and event.type.endswith((".completed", ".incomplete", ".failed"))
-        ),
-        None,
+    for event in reversed(events):
+        if event.type.startswith("response.") and event.type.endswith(
+            (".completed", ".incomplete", ".failed")
+        ):
+            if event.response is None:
+                break
+            payload: dict[str, Any] = event.response.model_dump()
+            return payload
+    raise APIError(
+        "Verification stream ended without a terminal response",
+        request=stream.response.request,
+        body=None,
     )
-    if terminal is None:
-        raise APIError(
-            "Verification stream ended without a terminal response",
-            request=stream.response.request,
-            body=None,
-        )
-    payload: dict[str, Any] = terminal.model_dump()
-    return payload
 
 
 def verbatim_blocks(text: str) -> list[str]:
@@ -302,10 +300,7 @@ def verified_goal_checkpoint(run: Any, metadata: dict, report: dict, output: str
         and report.get("verifier_version") == VERIFIER_VERSION
         and job.get("report_digest") == report.get("report_digest")
         and isinstance(metadata.get("calls", {}), dict)
-        and all(
-            job.get(key) == value
-            for key, value in _identity(run, _current_rows(metadata), output).items()
-        )
+        and execution_scope_matches(job, _identity(run, _current_rows(metadata), output))
     )
 
 
@@ -313,41 +308,11 @@ def _current_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"call_id": key, **call} for key, call in (metadata.get("calls") or {}).items()]
 
 
-def _settled_response_available(job: dict, metadata: dict, batch_id: str | None = None) -> bool:
-    if batch_id is None:
-        batch_id = review_progress(job)
-    if batch_id is None or batch_id == "complete":
-        return batch_id == "complete"  # Only deterministic merge remains.
-    progress = job.get("progress") or {}
-    if (
-        progress.get("state") == "response_received"
-        and progress.get("verifier_version") == VERIFIER_VERSION
-        and progress.get("input") == review_input_identity(job)
-        and isinstance(progress.get("response"), dict)
-        and progress.get("response_digest") == canonical_digest(progress["response"])
-        and (not batch_id or progress.get("batch_id") == batch_id)
-    ):
-        return True
-    return settled_review_available(
-        job, metadata.get("model_requests") or {}, batch_id, VERIFIER_VERSION, canonical_digest
-    )
-
-
-def _retry_state(
-    job: dict, metadata: dict, *, recoverable: bool, awaiting: bool = False, batch: str | None = None
-) -> dict[str, str]:
-    def unavailable() -> bool:
-        return bool(
-            metadata.get("verification_budget")
-            and verification_reserve(metadata)[0] <= 0
-            and not _settled_response_available(job, metadata, batch)
-        )
-
-    state, code = review_retry(int(job.get("attempts") or 0), recoverable, awaiting, unavailable)
-    return {"state": state, "terminal_code": code}
-
-
 def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
+    return _review_snapshot(run, rows, output)[0]
+
+
+def _review_snapshot(run, rows, output):
     validate_runtime_goal(run)
     contract = run.metadata["runtime_goal_contract"]
     snapshot = goal_evidence_snapshot(contract, rows, output, goal_answers(run))
@@ -368,7 +333,7 @@ def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
     if hierarchy is not None:
         identity["hierarchy_digest"] = hierarchy["hierarchy_digest"]
     digest = canonical_digest(identity)
-    return {**identity, "input_digest": digest, "job_id": "verify_" + digest}
+    return {**identity, "input_digest": digest, "job_id": "verify_" + digest}, snapshot
 
 
 def verify_artifact_bytes(rows: list[dict[str, Any]]) -> None:
@@ -428,15 +393,9 @@ def resumable_verification(
     job = run.metadata.get(JOB_KEY) or {}
     metadata = run.metadata.get("xiaox_runtime") or {}
     current_time = time.time() if now is None else now
-    batch = review_checkpoint(job, run.metadata, metadata, VERIFIER_VERSION, False)
-    if (
-        batch is None
-        or _retry_state(job, metadata, recoverable=True, batch=batch)["state"] != "pending"
-        or (respect_backoff and float(job.get("next_attempt_at") or 0) > current_time)
-        or metadata.get("model_reconciliation_required")
-        or run.metadata.get("non_retryable")
-        or run.status in AGENT_TERMINAL_STATES | {"paused"}
-        or not isinstance(job.get("output"), str)
+    if not review_recovery(
+        job, run.metadata, metadata, run.status, _review_policy(), False,
+        current_time if respect_backoff else None,
     ):
         return False
     try:
@@ -451,36 +410,26 @@ def compensable_verification(run: Any, rows: list[dict]) -> bool:
     job = run.metadata.get(JOB_KEY) or {}
     metadata = run.metadata.get("xiaox_runtime") or {}
     report = run.metadata.get("runtime_goal_verification") or {}
-    if (
-        review_checkpoint(job, run.metadata, metadata, VERIFIER_VERSION, True) is None
-        or metadata.get("model_reconciliation_required")
-        or run.metadata.get("non_retryable")
-        or run.status in AGENT_TERMINAL_STATES | {"paused", "waiting_user"}
-        or not isinstance(job.get("output"), str)
-        or (metadata.get("verification_budget") and verification_reserve(metadata)[0] <= 0)
-        or any(
-            receipt_state(row) not in {"missing", "skipped"}
-            and not (receipt_verified(row) or receipt_settled_failure(row))
-            for row in rows
-        )
+    if not review_recovery(
+        job, run.metadata, metadata, run.status, _review_policy(), True, None
+    ) or any(
+        receipt_state(row) not in {"missing", "skipped"}
+        and not (receipt_verified(row) or receipt_settled_failure(row))
+        for row in rows
     ):
         return False
     try:
-        identity = _identity(run, rows, job["output"])
+        identity, snapshot = _review_snapshot(run, rows, job["output"])
         if not (
             job.get("job_id") == identity["job_id"]
             and job.get("report_digest") == report.get("report_digest")
-            and report.get("report_digest")
-            == canonical_digest(
-                {key: value for key, value in report.items() if key != "report_digest"}
-            )
+            and report_intact(report)
             and review_input_identity(report)
             == review_input_identity(job)
             == review_input_identity(identity)
         ):
             return False
         contract = run.metadata["runtime_goal_contract"]
-        snapshot = goal_evidence_snapshot(contract, rows, job["output"], goal_answers(run))
         file_evidence, _ = live_goal_file_evidence(
             run, copy.deepcopy(run.metadata.get("runtime_context") or {}), contract, snapshot
         )
@@ -524,14 +473,16 @@ def begin_verification(
             "next_attempt_at": 0,
             "model_requests_before": sorted((metadata.get("model_requests") or {}).keys()),
         }
-        if same and previous.get("progress", {}).get("state") == "response_received":
-            job["progress"] = copy.deepcopy(previous["progress"])
-        if same and isinstance(previous.get("batch_checkpoint"), dict):
-            job["batch_checkpoint"] = copy.deepcopy(previous["batch_checkpoint"])
-            job["progress"] = copy.deepcopy(previous.get("progress") or {})
-        for key in ("review_repair", "review_segments"):
-            if same and key in previous:
-                job[key] = copy.deepcopy(previous[key])
+        if same:
+            progress = previous.get("progress", {})
+            batch = previous.get("batch_checkpoint")
+            if progress.get("state") == "response_received" or isinstance(batch, dict):
+                job["progress"] = copy.deepcopy(progress or {})
+            if isinstance(batch, dict):
+                job["batch_checkpoint"] = copy.deepcopy(batch)
+            for key in ("review_repair", "review_segments"):
+                if key in previous:
+                    job[key] = copy.deepcopy(previous[key])
         run.metadata[JOB_KEY] = job
         metadata["active_phase"] = "verification"
         store._validate_current(run, metadata, generation)
@@ -621,10 +572,7 @@ def finish_verification(
             raise XiaoxBindingError("goal_verification_changed", "核验输入或版本已变化")
         if (
             review.get("verifier_version") != VERIFIER_VERSION
-            or review.get("report_digest")
-            != canonical_digest(
-                {key: value for key, value in review.items() if key != "report_digest"}
-            )
+            or not report_intact(review)
             or review.get("accepted") is not (review.get("status") == "verified")
         ):
             raise XiaoxBindingError("goal_verification_report_invalid", "核验报告摘要或状态无效")
@@ -656,20 +604,12 @@ def finish_verification(
                 )
         run.metadata["runtime_goal_verification"] = copy.deepcopy(review)
         code = review.get("error_code") or ""
-        state = str(review.get("status") or "unavailable")
-        retry = {"state": state, "terminal_code": ""}
-        if state not in {"verified", "needs_work"}:
-            retry = _retry_state(job, metadata, recoverable=code in _RECOVERABLE)
-        elif (
-            state == "needs_work"
-            and metadata.get("verification_budget")
-            and verification_reserve(metadata)[0] <= 0
-        ):
-            retry = {"state": "blocked", "terminal_code": "goal_verification_budget_exhausted"}
+        state, terminal = review_outcome(job, metadata, _review_policy(), review)
         detail = review.get("review") or {}
         goals = detail.get("goals") or []
         job.update(
-            **retry,
+            state=state,
+            terminal_code=terminal,
             error_code=code,
             report_digest=review.get("report_digest"),
             finished_at=time.time(),
@@ -695,7 +635,8 @@ def finish_verification(
                 # Only the fixed capacity code belongs in live and replayed chat events.
                 **(
                     {"failure_kind": code}
-                    if state == "unavailable" and code == "goal_verification_context_exhausted"
+                    if (review.get("status") or "unavailable") == "unavailable"
+                    and code == "goal_verification_context_exhausted"
                     else {}
                 ),
             },
@@ -721,14 +662,13 @@ def interrupted_verification(
     job = run.metadata.get(JOB_KEY) or {}
     if job.get("state") != "running" or job.get("generation") != metadata.get("generation"):
         return
-    if cancelled:
-        outcome = {"state": "cancelled", "terminal_code": ""}
-    else:
-        outcome = _retry_state(
-            job, metadata, recoverable=not fatal_error_code, awaiting=awaiting_model_receipt
-        )
+    state, terminal = review_outcome(
+        job, metadata, _review_policy(),
+        cancelled=cancelled, awaiting=awaiting_model_receipt, fatal=bool(fatal_error_code),
+    )
     job.update(
-        **outcome,
+        state=state,
+        terminal_code=terminal,
         error_code=fatal_error_code or "goal_verification_interrupted",
         next_attempt_at=time.time() + 10,
     )

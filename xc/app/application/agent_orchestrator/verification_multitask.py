@@ -13,9 +13,11 @@ from typing import Any
 from xcagi_core import (
     employee_authority_matches,
     employee_call_matches,
+    employee_payload,
     employee_plan_matches,
     employee_projection_matches,
     execution_scope_matches,
+    requested_employee,
 )
 
 from app.application.agent_orchestrator.subtask_contracts import saved_employee_call
@@ -31,18 +33,6 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 OPERATIONS = frozenset({"run_tools", "child_return", "chain"})
-
-
-_EMPLOYEE_KEYS = ("employee_id", "pack_id", "tool_name", "id")
-_HOST_FIELDS = frozenset((*_EMPLOYEE_KEYS, "task", "user_request", "input"))
-
-
-def employee_payload(params: dict[str, Any]) -> dict[str, Any]:
-    payload = dict(params["input"]) if isinstance(params.get("input"), dict) else {}
-    for key, value in params.items():
-        if key not in _HOST_FIELDS:
-            payload.setdefault(key, value)
-    return payload
 
 
 class Unavailable(ValueError):
@@ -75,9 +65,7 @@ def verified_employee_admission(step, output: dict, context: dict) -> bool:
     if (step.tool_id, step.action) != ("employee", "execute"):
         return False
     data = output.get("data") or {}
-    employee = next(
-        (str(step.params[key]).strip() for key in _EMPLOYEE_KEYS if step.params.get(key)), ""
-    )
+    employee = requested_employee(step.params)
     if (
         not canonical_employee_request(step.params)
         or not isinstance(data, dict)

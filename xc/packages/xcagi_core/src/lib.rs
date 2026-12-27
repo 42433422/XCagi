@@ -97,6 +97,7 @@ pub mod tutorial;
 #[cfg(feature = "python")]
 mod verification;
 pub mod workbook;
+pub mod workbook_write;
 pub use stream::delta_channel;
 
 fn digest_text(s: &str) -> bool {

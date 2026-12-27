@@ -117,7 +117,7 @@ fn schedule(job: &Value<'_>) -> PyResult<Option<String>> {
     let valid = string(&dict_field!(row, "state"))?
         && n.is_exact_instance_of::<PyInt>()
         && n.ge(1)?
-        && n.le(3)?
+        && n.le(ATTEMPT_LIMIT)?
         && valid_recovery_time(&dict_field!(row, "next_attempt_at"))?;
     Ok(valid.then_some(batch))
 }
@@ -234,54 +234,174 @@ fn malformed_goal_checkpoint(metadata: &Value<'_>, keys: &Bound<'_, PyTuple>) ->
     Ok(present && !(optional(meta, "xiaox_runtime", lease)? && readable_review_inputs(meta)?))
 }
 
+// Bind optional hierarchy only when present. Null and absent are distinct.
 #[pyfunction]
-fn review_checkpoint(
+fn review_input_identity<'py>(source: &Row<'py>) -> PyResult<Row<'py>> {
+    let identity = PyDict::new(source.py());
+    for key in ["goal_digest", "evidence_digest", "response_digest"] {
+        identity.set_item(key, source.get_item(key)?)?;
+    }
+    if let Some(tree) = source.get_item("hierarchy_digest")? {
+        identity.set_item("hierarchy_digest", tree)?;
+    }
+    Ok(identity)
+}
+
+#[pyfunction]
+fn review_response_matches(
+    progress: &Row<'_>,
+    identity: &Row<'_>,
+    version: &Value<'_>,
+    digest: &Value<'_>,
+) -> PyResult<bool> {
+    let Some(response) = child(progress, "response")? else {
+        return Ok(false);
+    };
+    Ok(text(progress, "state", "response_received")?
+        && dict_field!(progress, "verifier_version").eq(version)?
+        && dict_field!(progress, "input").eq(identity)?
+        && dict_field!(progress, "response_digest").eq(digest.call1((response,))?)?)
+}
+
+// Supplied by the host for each observation. Never cache a prior budget or lease.
+type Policy<'py> = (Value<'py>, Value<'py>, Value<'py>);
+type Decision = (&'static str, &'static str);
+const ATTEMPT_LIMIT: u8 = 3;
+const EXHAUSTED: Decision = ("blocked", "goal_verification_budget_exhausted");
+
+fn spent(runtime: &Row<'_>, reserve: &Value<'_>) -> PyResult<bool> {
+    Ok(dict_field!(runtime, "verification_budget").is_truthy()?
+        && reserve.call1((runtime,))?.get_item(0)?.le(0)?)
+}
+
+fn replayable(
+    job: &Row<'_>,
+    runtime: &Row<'_>,
+    policy: &Policy<'_>,
+    batch: Option<&str>,
+) -> PyResult<bool> {
+    let (version, digest, _) = policy;
+    let Some(batch) = batch else { return Ok(false) };
+    if batch == "complete" {
+        return Ok(true);
+    }
+    if let Some(progress) = child(job, "progress")? {
+        if review_response_matches(&progress, &review_input_identity(job)?, version, digest)?
+            && (batch.is_empty() || text(&progress, "batch_id", batch)?)
+        {
+            return Ok(true);
+        }
+    }
+    let Some(calls) = child(runtime, "model_requests")? else {
+        return Ok(false);
+    };
+    crate::goal_admission::settled_review_available(job, &calls, batch, version, digest)
+}
+
+// Codex ext/goal::restore_after_resume re-reads current authorization before
+// continuation. Even an otherwise eligible XCAGI task may only replay a paid
+// response once its original allocation is spent.
+#[pyfunction]
+fn review_recovery(
     job: &Value<'_>,
     meta: &Row<'_>,
     runtime: &Value<'_>,
-    version: &Value<'_>,
+    status: &str,
+    policy: Policy<'_>,
     compensate: bool,
-) -> PyResult<Option<String>> {
+    now: Option<f64>,
+) -> PyResult<bool> {
     let Some(batch) = schedule(job)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let row = job.cast::<PyDict>()?;
+    let (version, _, reserve) = &policy;
     if !readable_review_inputs(meta)?
         || !readable_review_receipts(runtime)?
         || !dict_field!(row, "version").eq(version)?
     {
-        return Ok(None);
+        return Ok(false);
     }
-    let allowed = if compensate {
+    let runtime = runtime.cast::<PyDict>()?;
+    let eligible = if compensate {
         let Some(report) = child(meta, "runtime_goal_verification")? else {
-            return Ok(None);
+            return Ok(false);
         };
         text(row, "state", "needs_work")?
             && dict_field!(&report, "verifier_version").eq(version)?
             && text(&report, "status", "needs_work")?
             && flag(&report, "accepted", false)?
             && child(&report, "review")?.is_some()
+            && status != "waiting_user"
     } else {
-        text(row, "state", "pending")? || text(row, "state", "running")?
+        (text(row, "state", "pending")? || text(row, "state", "running")?)
+            && dict_field!(row, "attempts").lt(ATTEMPT_LIMIT)?
+            && (!spent(runtime, reserve)? || replayable(row, runtime, &policy, Some(&batch))?)
+            && !matches!(now, Some(t) if dict_field!(row, "next_attempt_at").extract::<f64>()? > t)
     };
-    Ok(allowed.then_some(batch))
+    Ok(eligible
+        && !dict_field!(runtime, "model_reconciliation_required").is_truthy()?
+        && !dict_field!(meta, "non_retryable").is_truthy()?
+        && !crate::task::TERMINAL.contains(&status)
+        && !matches!(status, "paused" | "completed")
+        && string(&dict_field!(row, "output"))?
+        && (!compensate || !spent(runtime, reserve)?))
 }
 
-#[pyfunction]
-fn review_retry(
-    attempts: &Bound<'_, PyInt>,
-    recoverable: bool,
+#[pyfunction(signature=(job,runtime,policy,report=None,*,cancelled=false,awaiting=false,fatal=false))]
+fn review_outcome(
+    job: &Row<'_>,
+    runtime: &Row<'_>,
+    policy: Policy<'_>,
+    report: Option<&Row<'_>>,
+    cancelled: bool,
     awaiting: bool,
-    unavailable: &Value<'_>,
-) -> PyResult<(&'static str, &'static str)> {
-    let limit = attempts.ge(3)?;
+    fatal: bool,
+) -> PyResult<Decision> {
+    if cancelled {
+        return Ok(("cancelled", ""));
+    }
+    let recoverable = if let Some(report) = report {
+        if text(report, "status", "verified")? {
+            return Ok(("verified", ""));
+        }
+        if text(report, "status", "needs_work")? {
+            return Ok(if spent(runtime, &policy.2)? {
+                EXHAUSTED
+            } else {
+                ("needs_work", "")
+            });
+        }
+        matches!(
+            dict_field!(report, "error_code").extract::<&str>(),
+            Ok("goal_verification_timeout"
+                | "goal_verification_interrupted"
+                | "goal_verification_transport_error")
+        )
+    } else {
+        !fatal
+    };
+    let attempts = dict_field!(job, "attempts");
+    let limit = attempts.is_truthy()?
+        && job
+            .py()
+            .get_type::<PyInt>()
+            .call1((attempts,))?
+            .ge(ATTEMPT_LIMIT)?;
     if awaiting && !limit {
         return Ok(("pending", ""));
     }
-    let exhausted = limit || unavailable.call0()?.is_truthy()?;
+    let exhausted = limit
+        || (spent(runtime, &policy.2)?
+            && !replayable(
+                job,
+                runtime,
+                &policy,
+                review_progress(job.as_any())?.as_deref(),
+            )?);
     Ok(match (recoverable, exhausted) {
         (true, false) => ("pending", ""),
-        (true, true) => ("blocked", "goal_verification_budget_exhausted"),
+        (true, true) => EXHAUSTED,
         _ => ("blocked", ""),
     })
 }
@@ -295,7 +415,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(readable_review_receipts, m)?)?;
     m.add_function(wrap_pyfunction!(readable_review_source, m)?)?;
     m.add_function(wrap_pyfunction!(malformed_goal_checkpoint, m)?)?;
-    m.add_function(wrap_pyfunction!(review_checkpoint, m)?)?;
-    m.add_function(wrap_pyfunction!(review_retry, m)?)?;
+    m.add_function(wrap_pyfunction!(review_input_identity, m)?)?;
+    m.add_function(wrap_pyfunction!(review_response_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(review_recovery, m)?)?;
+    m.add_function(wrap_pyfunction!(review_outcome, m)?)?;
     Ok(())
 }
