@@ -182,3 +182,29 @@ def test_workflow_dispatch_routes_douyin(env):
 
     result = execute_registered_workflow_tool("douyin", "contacts", {"operation": "list", "_runtime_context": {}})
     assert result["success"] is True and result["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatch_bridges_poll_gap(env):
+    async def delayed_desktop():
+        await asyncio.sleep(0.4)
+        async with FakeDesktop(lambda cmd: {"success": True, "running": True}):
+            await asyncio.sleep(0.5)
+
+    task = asyncio.create_task(delayed_desktop())
+    try:
+        result = await asyncio.to_thread(douyin_tools.run_tool_sync, "status", {}, {})
+        assert result["success"] is True and result["running"] is True
+    finally:
+        await task
+
+
+def test_douyin_readback_verifier(env):
+    from types import SimpleNamespace
+    from app.application.agent_orchestrator.verification_readback import _verify_douyin_readback
+
+    assert _verify_douyin_readback(SimpleNamespace(action="send", params={}), {}, {})["code"] == "result_verifier_unavailable"
+    listed = _verify_douyin_readback(SimpleNamespace(action="contacts", params={"operation": "list"}), {"guests": ["abcdefghijklmnop"]}, {})
+    assert listed["status"] == "verified"
+    added = _verify_douyin_readback(SimpleNamespace(action="contacts", params={"operation": "add", "target": "abcdefghijklmnop"}), {}, {})
+    assert added["status"] == "verified"

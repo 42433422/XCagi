@@ -171,25 +171,31 @@ def _slugs(params: dict[str, Any]) -> list[str]:
 
 
 def _dispatch_sync(binding: str, tool: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-    with _lock:
-        entry = _waiters.get(binding)
-        if entry is None or entry[1].done() or not _host_key():
+    deadline = time.monotonic() + 3.0
+    while True:
+        with _lock:
+            entry = _waiters.get(binding)
+            if entry is not None and not entry[1].done() and _host_key():
+                loop, future = entry
+                call_id = secrets.token_hex(16)
+                call = {"binding": binding, "done": threading.Event(), "box": {}}
+                _calls[call_id] = call
+                payload = json.dumps(
+                    {"id": call_id, "tool": tool, "params": params, "issued": int(time.time() * 1000)},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                message = {"action": "douyin_tool", "id": call_id, "payload": payload, "signature": _sign(payload)}
+                loop.call_soon_threadsafe(_offer, binding, future, call_id, message)
+                break
+        # 长轮询交接有数百毫秒空档，最多等 3 秒桥接后再判定通道离线。
+        if time.monotonic() >= deadline:
             return {
                 "success": False,
                 "code": "DESKTOP_OFFLINE",
                 "message": "桌面抖音工具通道未连接，请在本机桌面端登录并保持桌面应用运行。",
             }
-        loop, future = entry
-        call_id = secrets.token_hex(16)
-        call = {"binding": binding, "done": threading.Event(), "box": {}}
-        _calls[call_id] = call
-        payload = json.dumps(
-            {"id": call_id, "tool": tool, "params": params, "issued": int(time.time() * 1000)},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        message = {"action": "douyin_tool", "id": call_id, "payload": payload, "signature": _sign(payload)}
-        loop.call_soon_threadsafe(_offer, binding, future, call_id, message)
+        time.sleep(0.05)
     if not call["done"].wait(timeout):
         with _lock:
             _calls.pop(call_id, None)
