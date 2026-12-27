@@ -1,6 +1,9 @@
 //! XCAGI's bounded host decision. Scoring never authorizes an execution.
 use crate::{plan::PlanGraph, time_budget::duration};
-use pyo3::prelude::*;
+use pyo3::{
+    prelude::*,
+    types::{PyBool, PyBoolMethods, PyFloat, PyInt},
+};
 use std::collections::{BTreeMap, HashMap};
 
 type Metric = (f64, Option<f64>, f64);
@@ -207,7 +210,107 @@ fn uncovered_goals(items: Vec<Goal>, goals: Vec<Goal>) -> Vec<usize> {
     errors
 }
 
+type Number<'py> = Option<Bound<'py, PyAny>>;
+type Pair<'py> = (Number<'py>, Number<'py>);
+
+// Keep Python's original int or float and exponentiation for persisted digests.
+#[pyfunction]
+fn plan_forecast<'py>(
+    value: Bound<'py, PyAny>,
+    actual: Number<'py>,
+    probability: bool,
+) -> PyResult<Pair<'py>> {
+    let numeric = value.is_exact_instance_of::<PyInt>() || value.is_exact_instance_of::<PyFloat>();
+    let max = if probability { 1. } else { f64::MAX };
+    if !numeric || !value.ge(0)? || !value.le(max)? {
+        return Ok((None, None));
+    }
+    let error = match actual {
+        None => None,
+        Some(y) if probability => Some(value.sub(y)?.pow(2, value.py().None())?),
+        Some(y) => Some(y.sub(&value)?),
+    };
+    Ok((Some(value), error))
+}
+
+#[derive(IntoPyObject)]
+struct Bin {
+    lower: f64,
+    upper: f64,
+    count: usize,
+    predicted: f64,
+    observed: f64,
+}
+
+// A mixed integer/float series must retain Python's summation order and types.
+fn mean(values: Vec<Bound<'_, PyAny>>) -> PyResult<f64> {
+    let n = values.len();
+    let sum = values[0].py().import("builtins")?.getattr("sum")?;
+    sum.call1((values,))?.div(n)?.extract()
+}
+
+type Calibration = (usize, Option<f64>, Option<f64>, Vec<Bin>);
+#[pyfunction]
+fn plan_calibration(rows: Vec<(Bound<'_, PyBool>, Bound<'_, PyAny>)>) -> PyResult<Calibration> {
+    let mut bins = BTreeMap::<usize, (Vec<_>, usize)>::new();
+    let mut errors = Vec::new();
+    let mut wins = 0;
+    let n = rows.len();
+    for (label, value) in rows {
+        let win = usize::from(label.is_true());
+        wins += win;
+        let (Some(value), Some(error)) = plan_forecast(value, Some(label.into_any()), true)? else {
+            continue;
+        };
+        let p = value.extract::<f64>()?;
+        let (values, hits) = bins.entry(((p * 10.) as usize).min(9)).or_default();
+        values.push(value);
+        *hits += win;
+        errors.push(error);
+    }
+    let rate = (n > 0).then(|| wins as f64 / n as f64);
+    let predicted = errors.len();
+    let brier = (predicted > 0).then(|| mean(errors)).transpose()?;
+    let mut report = Vec::new();
+    for (i, (values, hits)) in bins {
+        let count = values.len();
+        report.push(Bin {
+            lower: i as f64 / 10.,
+            upper: (i + 1) as f64 / 10.,
+            count,
+            predicted: mean(values)?,
+            observed: hits as f64 / count as f64,
+        });
+    }
+    Ok((predicted, rate, brier, report))
+}
+
+/// Missing labels only exclude their own pair. Missing costs or times block that whole delta.
+#[pyfunction]
+fn paired_delta(pairs: Vec<Pair<'_>>, complete: bool) -> PyResult<(usize, Option<f64>)> {
+    let mut diffs = Vec::new();
+    for (a, b) in pairs {
+        if let (Some(x), Some(y)) = (a, b) {
+            if complete
+                || (x.is_exact_instance_of::<PyBool>() && y.is_exact_instance_of::<PyBool>())
+            {
+                diffs.push(y.sub(x)?);
+            }
+        } else if complete {
+            return Ok((0, None));
+        }
+    }
+    let n = diffs.len();
+    if n == 0 {
+        return Ok((0, None));
+    }
+    Ok((n, Some(mean(diffs)?)))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(plan_calibration, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
+    m.add_function(wrap_pyfunction!(paired_delta, m)?)?;
     m.add_function(wrap_pyfunction!(score_plan, m)?)?;
     m.add_function(wrap_pyfunction!(rank_plans, m)?)?;
     m.add_function(wrap_pyfunction!(stress_plan, m)?)?;

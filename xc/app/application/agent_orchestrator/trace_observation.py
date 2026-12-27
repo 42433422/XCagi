@@ -9,8 +9,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from collections import Counter
 from typing import TYPE_CHECKING, Any
+
+from xcagi_core import dependency_order
 
 from app.infrastructure.xiaox.lifecycle import METHODS as NATIVE_METHODS
 from app.infrastructure.xiaox.lifecycle import PROTOCOL as NATIVE_PROTOCOL
@@ -33,7 +36,7 @@ def _digest(value: Any) -> str:
     ).hexdigest()
 
 
-def _object(value: Any) -> dict[str, Any]:
+def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
@@ -58,7 +61,7 @@ def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
     for index, event in enumerate(run.events):
         if (
             event.event_id not in persisted
-            and _object(event.data.get(ENVELOPE_KEY)).get("protocol") == OBSERVATION_PROTOCOL
+            and _dict(event.data.get(ENVELOPE_KEY)).get("protocol") == OBSERVATION_PROTOCOL
         ):
             event.data[ENVELOPE_KEY] = {
                 "protocol": OBSERVATION_PROTOCOL,
@@ -252,9 +255,9 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
         data = event.data
         raw_envelope = data.get(ENVELOPE_KEY)
         if ENVELOPE_KEY not in data:
-            legacy = _object(data.get("observation"))
+            legacy = _dict(data.get("observation"))
             raw_envelope = legacy if legacy.get("protocol") == OBSERVATION_PROTOCOL else None
-        envelope = _object(raw_envelope)
+        envelope = _dict(raw_envelope)
         if raw_envelope is not None and not isinstance(raw_envelope, dict):
             fail("observation_envelope_invalid", event.event_id)
             continue
@@ -302,10 +305,10 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
                 if data["item_id"] not in turn["items"]:
                     fail("item_start_missing", event.event_id)
                 turn["items"].discard(data["item_id"])
-    state = _object(run.metadata.get("loop_observation"))
+    state = _dict(run.metadata.get("loop_observation"))
     for event_id in state.get("identity_conflicts", []):
         fail("native_identity_conflict", event_id)
-    checkpoint = _object(state.get("checkpoint"))
+    checkpoint = _dict(state.get("checkpoint"))
     if state.get("checkpoint") is not None and not isinstance(state["checkpoint"], dict):
         fail("checkpoint_invalid")
     count = checkpoint.get("event_count")
@@ -367,8 +370,6 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
 
 def record_runtime_exit(run: AgentRun, result: dict[str, Any], rows: list[dict[str, Any]]) -> None:
     """Bind outcome observation to actual independent verification and receipts."""
-    from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
-
     verification = run.metadata.get("runtime_goal_verification") or {}
     if not run.events or run.events[-1].event_type != "runtime.xiaox.finished":
         raise ValueError("runtime exit requires the original terminal observation")
@@ -400,8 +401,6 @@ def record_runtime_exit(run: AgentRun, result: dict[str, Any], rows: list[dict[s
 
 def record_runtime_progress(run: AgentRun, rows: list[dict[str, Any]], *, turn_id: str) -> None:
     """Measure progress from verified original receipts, never SDK item text."""
-    from app.domain.task_lifecycle.agent_runtime_results import receipt_state, receipt_verified
-
     verified = {
         str(row["call_id"]): _digest(row)
         for row in rows
@@ -429,9 +428,6 @@ def record_runtime_progress(run: AgentRun, rows: list[dict[str, Any]], *, turn_i
     )
 
 
-import math
-from graphlib import CycleError, TopologicalSorter
-
 from app.domain.task_lifecycle.adapters import SUCCEEDED_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -439,7 +435,11 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_report_coverage,
     validate_runtime_goal,
 )
-from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
+from app.domain.task_lifecycle.agent_runtime_results import (
+    model_unsettled,
+    receipt_state,
+    receipt_verified,
+)
 
 TRACE_QUALITY_PROTOCOL = "xcagi.trace-quality.v1"
 _KEY = "trace_quality_contract"
@@ -454,68 +454,38 @@ _RULES = (
 )
 
 
-def _dict(value: Any) -> dict:
-    return value if isinstance(value, dict) else {}
-
-
 def _request_identity(run: Any) -> str:
-    return str(
-        canonical_digest(
-            {
-                "run_id": run.run_id,
-                "owner": run.user_id,
-                "message": run.message,
-                "input": run.metadata.get("_xiaox_input_data"),
-            }
-        )
-    )
+    return canonical_digest({
+        "run_id": run.run_id, "owner": run.user_id, "message": run.message,
+        "input": run.metadata.get("_xiaox_input_data"),
+    })
+
+
+def _trace_rules(run: Any, kind: str) -> dict:
+    body = {"protocol": TRACE_QUALITY_PROTOCOL, "rules": list(_RULES),
+            "request_sha256": _request_identity(run), "task_kind": kind}
+    return {**body, "sha256": canonical_digest(body)}
 
 
 def freeze_trace_rules(run: Any) -> dict:
-    """The actual runtime start freezes rules once, before any SDK action.
-
-    Old rules are not overwritten on resume or silently upgraded during a rollout.
-    The SQL run owns their persistence together with its start event.
-    """
+    """Preserve the original SQL contract on resume, including its original task kind."""
     if _KEY not in run.metadata:
-        body = {
-            "protocol": TRACE_QUALITY_PROTOCOL,
-            "rules": list(_RULES),
-            "request_sha256": _request_identity(run),
-            "task_kind": "action_plan"
-            if run.metadata.get("runtime_requested_deliverable") == "action_plan"
-            else "execution",
-        }
-        run.metadata[_KEY] = {**body, "sha256": canonical_digest(body)}
+        plan = run.metadata.get("runtime_requested_deliverable") == "action_plan"
+        run.metadata[_KEY] = _trace_rules(run, "action_plan" if plan else "execution")
     return copy.deepcopy(run.metadata[_KEY])
 
 
 def _rules_valid(run: Any) -> bool:
     contract = _dict(run.metadata.get(_KEY))
-    return bool(
-        set(contract) == {"protocol", "rules", "request_sha256", "task_kind", "sha256"}
-        and contract.get("protocol") == TRACE_QUALITY_PROTOCOL
-        and contract.get("rules") == list(_RULES)
-        and contract.get("task_kind") in {"execution", "action_plan"}
-        and contract.get("request_sha256") == _request_identity(run)
-        and contract.get("sha256")
-        == canonical_digest({key: value for key, value in contract.items() if key != "sha256"})
-    )
+    kind = contract.get("task_kind")
+    return kind in ("execution", "action_plan") and contract == _trace_rules(run, kind)
 
 
-def _plan_valid(run: Any) -> bool:
-    nodes = [step.node_id for step in run.steps]
-    ids = [step.step_id for step in run.steps]
-    if len(set(nodes)) != len(nodes) or len(set(ids)) != len(ids):
-        return False
-    graph = {step.node_id: set(step.depends_on) for step in run.steps}
-    if any(not node or not deps <= set(nodes) for node, deps in graph.items()):
-        return False
-    try:
-        tuple(TopologicalSorter(graph).static_order())
-        return True
-    except CycleError:
-        return False
+def _plan_order(run: Any) -> list[str] | None:
+    graph = {step.node_id: step.depends_on for step in run.steps}
+    if len(graph) != len(run.steps) or not all(graph) or len({s.step_id for s in run.steps}) != len(graph):
+        return None
+    return dependency_order(graph)
 
 
 def _number(value: Any) -> float | None:
@@ -560,7 +530,6 @@ def grade_trace(run: Any) -> dict:
     Even a PASS requires the existing independent gates for release or learning.
     """
     from app.application.agent_orchestrator.result_verification import summarize_verification
-    from app.application.agent_orchestrator.trace_observation import inspect_observation
 
     runtime = _dict(run.metadata.get("xiaox_runtime"))
     rows = original_goal_receipt_rows(run)
@@ -583,15 +552,11 @@ def grade_trace(run: Any) -> dict:
     repeated = Counter(
         canonical_digest((call.tool_id, call.action, call.params)) for call in run.tool_calls
     )
-    request_present = _KEY in run.metadata
+    original = "FAIL" if _KEY in run.metadata else "BLOCKED"
     checks = {
-        "original_request_preserved": "PASS"
-        if _rules_valid(run)
-        else "FAIL"
-        if request_present
-        else "BLOCKED",
+        "original_request_preserved": "PASS" if _rules_valid(run) else original,
         "observation_complete": observation["status"],
-        "plan_dependencies_valid": "PASS" if _plan_valid(run) else "FAIL",
+        "plan_dependencies_valid": "PASS" if _plan_order(run) is not None else "FAIL",
         "tool_receipts_bound": "FAIL"
         if len(set(call_ids)) != len(call_ids) or verification["status"] == "failed"
         else "PASS"

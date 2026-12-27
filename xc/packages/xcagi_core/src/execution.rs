@@ -39,7 +39,7 @@ pub fn tool_settlement(
         None => "preserve",
         Some((wait, ..)) if admitted || !wait.is_empty() => "preserve",
         Some((_, _, _, true)) => "unknown",
-        _ if !read_only && !success => "prove_not_executed",
+        _ if !read_only && !success => "unknown",
         _ => "preserve",
     }
 }

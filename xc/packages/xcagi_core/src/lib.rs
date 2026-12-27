@@ -4,6 +4,15 @@
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "python")]
+macro_rules! dict_field {
+    ($row:expr, $key:literal) => {{
+        let row = $row;
+        row.get_item(pyo3::intern!(row.py(), $key))?
+            .unwrap_or_else(|| row.py().None().into_bound(row.py()))
+    }};
+}
+
 pub mod actionable;
 pub mod admission;
 pub mod attention;
@@ -19,6 +28,8 @@ pub mod execution;
 #[cfg(feature = "python")]
 mod hierarchy;
 pub mod input_schemas;
+#[cfg(feature = "python")]
+mod learning;
 pub mod lifecycle;
 pub mod mcp;
 pub mod memory;
@@ -29,6 +40,8 @@ pub mod outcomes;
 pub mod output_schemas;
 pub mod permission;
 pub mod plan;
+#[cfg(feature = "python")]
+mod quality;
 pub mod queue;
 pub mod recovery;
 #[cfg(feature = "python")]
@@ -218,6 +231,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<hierarchy::GoalTree>()?;
     runtime_receipts::register(m)?;
     selection::register(m)?;
+    learning::register(m)?;
+    quality::register(m)?;
     verification::register(m)?;
     workbook::register(m)?;
     input_schemas::register(m)?;

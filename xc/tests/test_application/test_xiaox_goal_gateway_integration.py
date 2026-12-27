@@ -27,6 +27,7 @@ from app.infrastructure.xiaox.policy import (
     RuntimeSettings,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_qualification import synthetic_qualification
 from tests.test_application.test_xiaox_gateway_integration import _events
 
@@ -134,7 +135,9 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     from app.db.models import Product
     from app.infrastructure.billing import model_usage as ledger
     from app.infrastructure.tenant_scope import tenant_scope
+    from tests.fixtures.xiaox_http_runtime import seed_pre_receipt_job
 
+    seed_pre_receipt_job(monkeypatch)  # Restore an in-flight independent review.
     actor = trusted_actor(permissions=["product.view"])
     with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
         db.add_all(Product(name=name, model_number=name) for name in ("first", "second"))
@@ -345,7 +348,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
 
 @pytest.mark.integration
 def test_original_greeting_after_worker_reconnect(
-    trusted_actor, tmp_path, monkeypatch, local_tools
+    trusted_actor, tmp_path, monkeypatch, local_tools, pre_receipt
 ):
     from app.application.agent_orchestrator import task_dispatcher
     from app.application.agent_orchestrator.task_execution_sql_repository import (
@@ -412,8 +415,10 @@ def test_original_greeting_after_worker_reconnect(
         assert parent.status == "completed" and result["ok"]
         assert response in json.dumps(result, ensure_ascii=False)
         assert parent.metadata["xiaox_runtime"]["calls"] == {}
-        assert len(requests) == 2
-        assert requests[0]["tools"] and requests[1]["tools"] == []
+        assert len(requests) == 1 + int(pre_receipt)
+        assert requests[0]["tools"]
+        if pre_receipt:
+            assert requests[1]["tools"] == []
         assert result["reply_completed"] and not result["business_completed"]
         assert queue.get(run_id).execution_count == 1
         assert queue.claim("second-worker", lease_seconds=120) is None

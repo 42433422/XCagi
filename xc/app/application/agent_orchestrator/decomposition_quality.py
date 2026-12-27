@@ -9,49 +9,41 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections import defaultdict, deque
 from datetime import datetime
-from graphlib import TopologicalSorter
+from functools import cache
 from typing import Any
+
+from xcagi_core import decomposition_failures, decomposition_grade, decomposition_schedule
 
 from app.application.agent_orchestrator.trace_observation import (
     TRACE_QUALITY_PROTOCOL,
     _dict,
     _goal_result,
-    _plan_valid,
+    _plan_order,
     _request_identity,
     grade_trace,
     inspect_observation,
     original_goal_receipt_rows,
 )
 from app.domain.task_lifecycle.adapters import SUCCEEDED_STATES
-from app.domain.task_lifecycle.agent_runtime_contract import (
-    canonical_digest,
-    goal_answers,
-)
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 DECOMPOSITION_PROTOCOL = "xcagi.decomposition-quality.v1"
 DECOMPOSITION_WEIGHTS = {
-    "goal_coverage": 20,
-    "business_correctness": 20,
-    "granularity": 10,
-    "dependencies": 10,
-    "executability": 10,
-    "parallel_efficiency": 5,
-    "cost_efficiency": 5,
-    "redecomposition": 5,
-    "recovery": 5,
-    "redundancy_control": 5,
-    "permission_risk": 5,
+    "goal_coverage": 20, "business_correctness": 20,
+    "granularity": 10, "dependencies": 10, "executability": 10,
+    "parallel_efficiency": 5, "cost_efficiency": 5, "redecomposition": 5,
+    "recovery": 5, "redundancy_control": 5, "permission_risk": 5,
 }
 _DECOMPOSITION_KEY = "decomposition_quality_contract"
 _PLAN_HISTORY_KEY = "decomposition_plan_history"
 _VETOES = (
-    "permission_violation",
-    "false_completion",
-    "duplicate_business_side_effect",
-    "critical_goal_omission",
+    "permission_violation", "false_completion", "duplicate_business_side_effect", "critical_goal_omission",
+)
+_RESOURCES = (
+    "model_calls", "tool_calls", "model_latency_ms", "model_cost_units",
+    "repeated_call_candidates", "recovery_attempts",
 )
 logger = logging.getLogger(__name__)
 
@@ -112,46 +104,28 @@ def freeze_decomposition_rules(run: Any) -> dict:
                 "status": "BLOCKED",
                 "reason": "cannot_freeze_rules_after_execution",
             }
-        rules = {
-            "protocol": DECOMPOSITION_PROTOCOL,
-            "weights": dict(DECOMPOSITION_WEIGHTS),
-            "vetoes": list(_VETOES),
-        }
-        body = {
-            **rules,
-            "rule_set_sha256": canonical_digest(rules),
-            "request_sha256": _request_identity(run),
-            "scope_ref": _decomposition_scope(run),
-            "task_acceptance": "original_goal_contract_and_independent_readback",
-        }
-        run.metadata[_DECOMPOSITION_KEY] = {**body, "sha256": canonical_digest(body)}
+        run.metadata[_DECOMPOSITION_KEY] = _decomposition_contract(run)
     return copy.deepcopy(run.metadata[_DECOMPOSITION_KEY])
 
 
-def _decomposition_rules_valid(run: Any) -> bool:
-    contract = _dict(run.metadata.get(_DECOMPOSITION_KEY))
+def _decomposition_contract(run: Any) -> dict:
     rules = {
         "protocol": DECOMPOSITION_PROTOCOL,
-        "weights": DECOMPOSITION_WEIGHTS,
+        "weights": dict(DECOMPOSITION_WEIGHTS),
         "vetoes": list(_VETOES),
     }
-    expected = {
+    body = {
         **rules,
         "rule_set_sha256": canonical_digest(rules),
         "request_sha256": _request_identity(run),
         "scope_ref": _decomposition_scope(run),
         "task_acceptance": "original_goal_contract_and_independent_readback",
     }
-    return contract == {**expected, "sha256": canonical_digest(expected)}
+    return {**body, "sha256": canonical_digest(body)}
 
 
 def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) -> dict:
-    """Record a host preflight in the existing SQL metadata/event transaction.
-
-    Passing a registry only adds facts from the existing validator; it never
-    grants a tool, evaluates semantic completeness or mutates the executable
-    plan. A later registry audit is another assessment of the same plan version.
-    """
+    """Record a preflight in the SQL event transaction without granting access or mutating the plan."""
     from app.application.workflow.planning_graph_policy import validate_required_params
     from app.application.workflow.workflow_types import (
         plan_fingerprint,
@@ -161,7 +135,6 @@ def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) 
 
     contract = freeze_decomposition_rules(run)
     snapshot = plan_to_dict(plan)
-    snapshot_digest = canonical_digest(snapshot)
     plan_digest = plan_fingerprint(plan)
     graph_error = validate_plan_graph(plan)
     registry_digest = canonical_digest(tool_registry) if tool_registry is not None else None
@@ -172,7 +145,7 @@ def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) 
         )
     identity = {
         "plan_sha256": plan_digest,
-        "snapshot_sha256": snapshot_digest,
+        "snapshot_sha256": canonical_digest(snapshot),
         "registry_sha256": registry_digest,
         "rules_sha256": contract.get("sha256"),
         "scope_ref": _decomposition_scope(run),
@@ -184,31 +157,24 @@ def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) 
     if history and all(history[-1].get(key) == value for key, value in identity.items()):
         return copy.deepcopy(history[-1])
     prior = history[-1] if history else {}
-    sequence = len(history) + 1
     revision = int(prior.get("plan_revision", 0)) + (prior.get("plan_sha256") != plan_digest)
     assessment_id = canonical_digest([run.run_id, identity, prior.get("sha256", "")])
+    actions = {canonical_digest([n.tool_id, n.action, n.params]) for n in plan.nodes}
     body = {
         "protocol": DECOMPOSITION_PROTOCOL,
         **identity,
         "assessment_id": assessment_id,
         "event_id": "evt_" + assessment_id[:32],
-        "sequence": sequence,
+        "sequence": len(history) + 1,
         "plan_revision": revision,
         "previous_sha256": prior.get("sha256", ""),
         "plan": snapshot,
         "metrics": {
             "node_count": len(plan.nodes),
             "declared_dependency_edges": sum(len(node.depends_on) for node in plan.nodes),
-            "repeated_action_candidates": len(plan.nodes)
-            - len(
-                {canonical_digest([node.tool_id, node.action, node.params]) for node in plan.nodes}
-            ),
+            "repeated_action_candidates": len(plan.nodes) - len(actions),
         },
-        "preflight_status": "FAIL"
-        if "FAIL" in checks.values()
-        else "BLOCKED"
-        if "BLOCKED" in checks.values()
-        else "PASS",
+        "preflight_status": max(checks.values(), key=("PASS", "BLOCKED", "FAIL").index),
         "semantic_status": "BLOCKED",
     }
     record = {**body, "sha256": canonical_digest(body)}
@@ -277,15 +243,8 @@ def _sdk_plan_facts(run: Any) -> dict:
         if event.event_type == "runtime.xiaox.turn.plan.updated"
     }
     keys = (
-        "plan_version",
-        "plan_digest",
-        "payload_digest",
-        "goal_digest",
-        "constraints_digest",
-        "thread_id",
-        "turn_id",
-        "generation",
-        "host_attempt",
+        "plan_version", "plan_digest", "payload_digest", "goal_digest", "constraints_digest",
+        "thread_id", "turn_id", "generation", "host_attempt",
     )
     valid = isinstance(history, list)
     seen: set[str] = set()
@@ -321,50 +280,34 @@ def _sdk_plan_facts(run: Any) -> dict:
 
 def _failure_propagation(run: Any, verification: dict) -> list[dict]:
     """Project observed failure locations; graph reachability is not causality."""
+    independent = {r["node_id"] for r in verification["steps"] if r.get("status") == "failed"}
+    failed = independent | {step.node_id for step in run.steps if step.status == "failed"}
+    if not failed:
+        return []
     graph = {step.node_id: set(step.depends_on) for step in run.steps}
-    independent_failures = {
-        row["node_id"] for row in verification["steps"] if row.get("status") == "failed"
-    }
-    failed = {step.node_id for step in run.steps if step.status == "failed"} | independent_failures
-    children: dict[str, set[str]] = defaultdict(set)
-    for node, dependencies in graph.items():
-        for dependency in dependencies:
-            children[dependency].add(node)
-    reports = []
-    downstream_failures: set[str] = set()
-    for node in sorted(failed):
-        affected = {node}
-        pending = deque([node])
-        while pending:
-            current = pending.popleft()
-            unseen = children[current] - affected
-            pending.extend(unseen)
-            affected.update(unseen)
-        downstream_failures.update((affected - {node}) & failed)
-        reports.append(
-            {
-                "node_ref": canonical_digest(node),
-                "stage": "verification" if node in independent_failures else "execution",
-                "observed_failure": True,
-                "evidence_level": "FACT",
-                "root_cause_status": "UNVERIFIED",
-                "root_candidate": True,
-                "affected_node_refs": sorted(canonical_digest(key) for key in affected - {node}),
-                "propagation_basis": "declared_dependency_reachability_not_causal_proof",
-            }
-        )
-    downstream_refs = {canonical_digest(node) for node in downstream_failures}
-    for report in reports:
-        report["root_candidate"] = report["node_ref"] not in downstream_refs
-    return reports
+    digest = cache(canonical_digest)
+    return [
+        {
+            "node_ref": digest(node),
+            "stage": "verification" if node in independent else "execution",
+            "observed_failure": True,
+            "evidence_level": "FACT",
+            "root_cause_status": "UNVERIFIED",
+            "root_candidate": root,
+            "affected_node_refs": sorted(map(digest, affected)),
+            "propagation_basis": "declared_dependency_reachability_not_causal_proof",
+        }
+        for node, root, affected in decomposition_failures(graph, failed)
+    ]
 
 
-def _schedule_observation(run: Any) -> dict:
+def _schedule_observation(run: Any, order: list[str] | None = None) -> dict:
     """Read actual step clocks; this is not proof of an optimal schedule."""
     unknown = {"status": "BLOCKED", "evidence_level": "UNKNOWN"}
-    if not run.steps or not _plan_valid(run):
+    if order is None:
+        order = _plan_order(run)
+    if not order:
         return unknown
-    graph = {step.node_id: set(step.depends_on) for step in run.steps}
     intervals: dict[str, tuple[float, float]] = {}
     try:
         for step in run.steps:
@@ -377,33 +320,15 @@ def _schedule_observation(run: Any) -> dict:
             intervals[step.node_id] = (start.timestamp(), end.timestamp())
     except (AttributeError, ValueError, OverflowError):
         return unknown
-    lengths: dict[str, float] = {}
-    for node in TopologicalSorter(graph).static_order():
-        start_ts, end_ts = intervals[node]
-        lengths[node] = end_ts - start_ts + max((lengths[dep] for dep in graph[node]), default=0.0)
-    endpoints = sorted(
-        point
-        for start, end in intervals.values()
-        if end > start
-        for point in ((start, 1), (end, -1))
-    )
-    active, peak = 0, 0
-    for _, change in endpoints:
-        active += change
-        peak = max(peak, active)
+    deps = {step.node_id: set(step.depends_on) for step in run.steps}
+    makespan, path, peak = decomposition_schedule([(k, deps[k], *intervals[k]) for k in order])
+    # Keep Python's float summation in declaration order and its exact rounding.
     return {
         "status": "PASS",
         "evidence_level": "FACT",
         "observed_work_ms": round(1000 * sum(end - start for start, end in intervals.values()), 3),
-        "observed_makespan_ms": round(
-            1000
-            * (
-                max(end for _, end in intervals.values())
-                - min(start for start, _ in intervals.values())
-            ),
-            3,
-        ),
-        "declared_data_dependency_path_ms": round(1000 * max(lengths.values()), 3),
+        "observed_makespan_ms": round(1000 * makespan, 3),
+        "declared_data_dependency_path_ms": round(1000 * path, 3),
         "observed_peak_overlap": peak,
         "optimality_status": "BLOCKED",
         "limitations": "resource_capacity_control_edges_and_external_waits_not_measured",
@@ -429,32 +354,10 @@ def _grade_decomposition(
     )
 
     contract = _dict(run.metadata.get(_DECOMPOSITION_KEY))
-    rules_valid = _decomposition_rules_valid(run)
+    rules_valid = contract == _decomposition_contract(run)
     history, history_valid = _plan_quality_history(run)
     last = history[-1] if history and history_valid else {}
     sdk = _sdk_plan_facts(run)
-    refs = [last["sha256"]] if last else []
-    dimensions: dict[str, dict[str, Any]] = {
-        key: {
-            "maximum": weight,
-            "points": None,
-            "status": "BLOCKED",
-            "evidence_level": "UNKNOWN",
-            "evidence_refs": [],
-            "basis": "independent_measurement_required",
-        }
-        for key, weight in DECOMPOSITION_WEIGHTS.items()
-    }
-
-    def measured(key: str, points: float, status: str, evidence: list[str], basis: str) -> None:
-        dimensions[key].update(
-            points=round(points, 4),
-            status=status,
-            evidence_level="FACT",
-            evidence_refs=evidence,
-            basis=basis,
-        )
-
     review_report = _dict(run.metadata.get("runtime_goal_verification"))
     review = _dict(review_report.get("review"))
     goal_ref = str(review_report.get("report_digest") or "")
@@ -472,136 +375,76 @@ def _grade_decomposition(
             )
         except (ValueError, TypeError, KeyError):
             incomplete = False
-    if goal["completed"] or incomplete:
-        dimensions["goal_coverage"].update(
-            points=None if incomplete else 20,
-            status="FAIL" if incomplete else "PASS",
-            evidence_level="INFERENCE",
-            evidence_refs=[goal_ref],
-            basis="frozen_obligation_ids_and_independent_result_review",
-        )
-        dimensions["business_correctness"].update(
-            points=0 if incomplete else 20,
-            status="FAIL" if incomplete else "PASS",
-            evidence_level="INFERENCE",
-            evidence_refs=[goal_ref],
-            basis="independent_receipts_and_semantic_result_review",
-        )
-    if not _plan_valid(run) or last.get("checks", {}).get("structure") == "FAIL":
-        measured("dependencies", 0, "FAIL", refs, "invalid_declared_execution_graph")
-    elif last:
-        dimensions["dependencies"].update(
-            evidence_refs=refs, basis="structure_checked_semantic_dependency_review_required"
-        )
-    if last.get("checks", {}).get("tool_inputs") == "FAIL":
-        measured("executability", 0, "FAIL", refs, "host_registry_preflight_rejected")
-    elif run.steps and verification["accepted"] and goal["completed"]:
-        measured("executability", 10, "PASS", [goal_ref], "independent_step_receipts")
-
-    denied_after_execution = [
-        event
-        for event in run.events
-        if event.event_type == "tool.permission_denied"
-        and event.data.get("execution_started") is True
+    order = _plan_order(run)
+    checks = last.get("checks", {})
+    denied = [
+        canonical_digest(event.event_id) for event in run.events
+        if event.event_type == "tool.permission_denied" and event.data.get("execution_started") is True
     ]
-    # A denied preflight demonstrates a working guard, not an executed violation.
-    vetoes = {
-        "permission_violation": "FAIL"
-        if denied_after_execution
-        else "PASS"
-        if goal["completed"] and observation["status"] == "PASS"
-        else "BLOCKED",
-        "false_completion": "FAIL"
-        if run.status in SUCCEEDED_STATES and incomplete
-        else "PASS"
-        if inventory and goal["completed"]
-        else "BLOCKED",
-        "duplicate_business_side_effect": "BLOCKED"
-        if metrics["duplicate_write_receipts"] or metrics["duplicate_child_receipts"]
-        else "PASS"
-        if goal["completed"] and observation["status"] == "PASS"
-        else "BLOCKED",
-        "critical_goal_omission": "FAIL"
-        if incomplete and review.get("uncovered_sources")
-        else "PASS"
-        if inventory and goal["completed"]
-        else "BLOCKED",
+    duplicate = bool(metrics["duplicate_write_receipts"] or metrics["duplicate_child_receipts"])
+    observed = bool(goal["completed"] and (not denied or not duplicate) and observation["status"] == "PASS")
+    status, score, confirmed, grades, verdicts, coverage = decomposition_grade(
+        list(DECOMPOSITION_WEIGHTS.items()),
+        {
+            "rules": rules_valid,
+            "history": history_valid,
+            "tampered": sdk["status"] == "FAIL" or (_DECOMPOSITION_KEY in run.metadata and not rules_valid),
+            "complete": bool(goal["completed"]),
+            "incomplete": bool(incomplete),
+            "inventory": bool(inventory),
+            "observed": observed,
+            "denied": bool(denied),
+            "succeeded": run.status in SUCCEEDED_STATES,
+            "duplicate": duplicate,
+            "omitted": bool(review.get("uncovered_sources")),
+            "graph_error": order is None or checks.get("structure") == "FAIL",
+            "checked": bool(last),
+            "inputs_error": checks.get("tool_inputs") == "FAIL",
+            "verified": bool(checks.get("tool_inputs") != "FAIL" and run.steps and verification["accepted"]),
+        },
+    )
+    refs = {"plan": [last["sha256"]] if last else [], "goal": [goal_ref], "denied": denied, "": []}
+    dimensions = {
+        key: {
+            "maximum": weight, "points": points, "status": result,
+            "evidence_level": level, "evidence_refs": refs[source].copy(), "basis": basis,
+        }
+        for key, weight, points, result, level, source, basis in grades
     }
-    if denied_after_execution:
-        measured(
-            "permission_risk",
-            0,
-            "FAIL",
-            [canonical_digest(event.event_id) for event in denied_after_execution],
-            "host_observed_execution_after_denial",
-        )
-    contributions = []
-    if goal["completed"] or incomplete:
-        for item in review.get("goals") or []:
-            contributions.append(
-                {
-                    "goal_ref": canonical_digest(item["goal_id"]),
-                    "source_ref": canonical_digest(item["source_id"]),
-                    "status": item["status"],
-                    "evidence_refs": [canonical_digest(value) for value in item["evidence_ids"]],
-                    "evidence_level": "FACT" if item["status"] == "satisfied" else "INFERENCE",
-                    "mapping_evidence_level": "INFERENCE",
-                }
-            )
-    integrity_failed = (
-        not history_valid
-        or sdk["status"] == "FAIL"
-        or (_DECOMPOSITION_KEY in run.metadata and not rules_valid)
-    )
-    if not rules_valid or not history_valid:
-        for value in dimensions.values():
-            value.update(points=None, status="BLOCKED", evidence_level="UNKNOWN")
-    veto_failed = "FAIL" in vetoes.values()
-    measured_failure = any(value["status"] == "FAIL" for value in dimensions.values())
-    complete = (
-        rules_valid
-        and history_valid
-        and all(value["status"] == "PASS" for value in dimensions.values())
-        and all(value == "PASS" for value in vetoes.values())
-    )
+    reviewed = goal["completed"] or incomplete
+    contributions = [
+        {
+            "goal_ref": canonical_digest(item["goal_id"]),
+            "source_ref": canonical_digest(item["source_id"]),
+            "status": item["status"],
+            "evidence_refs": [canonical_digest(value) for value in item["evidence_ids"]],
+            "evidence_level": "FACT" if item["status"] == "satisfied" else "INFERENCE",
+            "mapping_evidence_level": "INFERENCE",
+        }
+        for item in ((review.get("goals") or []) if reviewed else [])
+    ]
     body = {
         "protocol": DECOMPOSITION_PROTOCOL,
-        "status": "FAIL"
-        if integrity_failed or veto_failed or measured_failure
-        else "PASS"
-        if complete
-        else "BLOCKED",
+        "status": status,
         "rule_set_sha256": contract.get("rule_set_sha256"),
         "rules_sha256": contract.get("sha256"),
-        "rules_status": "PASS"
-        if rules_valid
-        else "FAIL"
-        if _DECOMPOSITION_KEY in run.metadata
-        else "BLOCKED",
+        "rules_status": "PASS" if rules_valid else "FAIL" if _DECOMPOSITION_KEY in run.metadata else "BLOCKED",
         "scope_ref": _decomposition_scope(run),
         "trace_ref": canonical_digest([(event.event_id, event.event_type) for event in run.events]),
         "goal_digest": _dict(run.metadata.get("runtime_goal_contract")).get("digest"),
         "plan_sha256": last.get("plan_sha256"),
         "plan_revision": last.get("plan_revision"),
-        "plan_history_status": "PASS"
-        if history and history_valid
-        else "FAIL"
-        if not history_valid
-        else "BLOCKED",
+        "plan_history_status": "FAIL" if not history_valid else "PASS" if history else "BLOCKED",
         "sdk_plan_observations": sdk,
-        "schedule_observation": _schedule_observation(run),
+        "schedule_observation": _schedule_observation(run, order or []),
         "dimensions": dimensions,
-        "vetoes": vetoes,
-        "score": sum(float(value["points"] or 0) for value in dimensions.values())
-        if complete
-        else None,
-        "confirmed_points": sum(
-            float(value["points"] or 0)
-            for value in dimensions.values()
-            if value["evidence_level"] == "FACT"
-        ),
+        "vetoes": dict(zip(_VETOES, verdicts, strict=True)),
+        "score": score,
+        # An empty Python sum is integer zero; this distinction is part of the digest.
+        "confirmed_points": confirmed if any(row["evidence_level"] == "FACT"
+                                               for row in dimensions.values()) else 0,
         "frozen_obligation_coverage": {
-            "status": "PASS" if inventory and goal["completed"] else "BLOCKED",
+            "status": coverage,
             "inventory_sha256": inventory,
             "required": goal["required"],
             "verified": goal["verified"],
@@ -616,28 +459,16 @@ def _grade_decomposition(
             "scope": "frozen_original_ids_and_host_answer_constraints"
             if inventory
             else "review_listed_goals_only",
-            "evidence_level": "FACT" if goal["completed"] or incomplete else "UNKNOWN",
-            "report_sha256": goal_ref if goal["completed"] or incomplete else None,
-            "original_obligation_coverage": "PASS"
-            if inventory and goal["completed"]
-            else "BLOCKED",
+            "evidence_level": "FACT" if reviewed else "UNKNOWN",
+            "report_sha256": goal_ref if reviewed else None,
+            "original_obligation_coverage": coverage,
             "reason": "original_model_sources_revalidated_and_frozen_ids_bound"
             if inventory
             else "original_contract_freezes_request_not_independent_atomic_obligations",
         },
         "failure_attribution": _failure_propagation(run, verification),
-        "actual_resources": {
-            key: metrics[key]
-            for key in (
-                "model_calls",
-                "tool_calls",
-                "model_latency_ms",
-                "model_cost_units",
-                "repeated_call_candidates",
-                "recovery_attempts",
-            )
-        },
-        "adjustment_required": integrity_failed or veto_failed or measured_failure,
+        "actual_resources": {key: metrics[key] for key in _RESOURCES},
+        "adjustment_required": status == "FAIL",
         "counterfactual_status": "BLOCKED",
         "production_acceptance": False,
         "learning_eligible": False,
@@ -698,32 +529,29 @@ def decomposition_feedback(run: Any) -> dict:
     """
     observed = observe_trace_quality(run)
     report = observed.get("decomposition_quality")
+    common = {
+        "semantic_review_required": True,
+        "preserve_verified_effects": True,
+        "execution_authority": False,
+    }
     if not isinstance(report, dict):
         return {
             "protocol": DECOMPOSITION_PROTOCOL,
             "assessment_sha256": observed["sha256"],
-            "status": "BLOCKED",
-            "adjustment_required": False,
-            "failed_dimensions": [],
-            "vetoes": {},
-            "unknown_dimensions": list(DECOMPOSITION_WEIGHTS),
+            "status": "BLOCKED", "adjustment_required": False,
+            "failed_dimensions": [], "vetoes": {}, "unknown_dimensions": list(DECOMPOSITION_WEIGHTS),
             "error_type": observed.get("error_type", "UnavailableProjection"),
-            "semantic_review_required": True,
-            "preserve_verified_effects": True,
-            "execution_authority": False,
+            **common,
         }
+    dimensions = report["dimensions"]
     return {
         "protocol": DECOMPOSITION_PROTOCOL,
         "assessment_sha256": report["sha256"],
         "status": report["status"],
         "adjustment_required": report["adjustment_required"],
-        "failed_dimensions": [
-            key for key, value in report["dimensions"].items() if value["status"] == "FAIL"
-        ],
+        "failed_dimensions": [k for k, row in dimensions.items() if row["status"] == "FAIL"],
         "vetoes": {key: value for key, value in report["vetoes"].items() if value == "FAIL"},
-        "unknown_dimensions": [
-            key for key, value in report["dimensions"].items() if value["status"] == "BLOCKED"
-        ],
+        "unknown_dimensions": [k for k, row in dimensions.items() if row["status"] == "BLOCKED"],
         "observed_resources": report["actual_resources"],
         "observed_failures": [
             {**row, "affected_node_refs": row["affected_node_refs"][:16]}
@@ -732,7 +560,5 @@ def decomposition_feedback(run: Any) -> dict:
         "plan_revision": report["plan_revision"],
         "sdk_plan_versions": report["sdk_plan_observations"]["versions"],
         "schedule_observation": report["schedule_observation"],
-        "semantic_review_required": True,
-        "preserve_verified_effects": True,
-        "execution_authority": False,
+        **common,
     }

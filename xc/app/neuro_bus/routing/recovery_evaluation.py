@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from xcagi_core import recovery_score
+
 
 def _time(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
@@ -27,41 +29,12 @@ def evaluate_recovery_strategy(
     training_finished_at: str,
 ) -> dict[str, Any]:
     """Count independent later task families, never children of the training task."""
-    cutoff = _time(training_finished_at)
-    families: dict[str, list[dict[str, Any]]] = {}
-    if cutoff is not None:
-        for row in observations:
-            family = row.get("root_family")
-            occurred = _time(row.get("baseline_started_at"))
-            if (
-                not isinstance(family, str)
-                or not family
-                or family == training_family
-                or occurred is None
-                or occurred <= cutoff
-                or row.get("baseline_success") is not False
-            ):
-                continue
-            families.setdefault(family, []).append(row)
-    accepted: list[dict[str, Any]] = []
-    for family, rows in sorted(families.items()):
-        # One confirmed failure settles the family. Success requires every sibling.
-        confirmed = [row for row in rows if type(row.get("success")) is bool]
-        failed = any(row["success"] is False for row in confirmed)
-        if not failed and len(confirmed) != len(rows):
-            continue
-        accepted.append(
-            {
-                "root_family": family,
-                "success": not failed,
-                "run_ids": sorted({str(row["run_id"]) for row in confirmed}),
-            }
-        )
-    count = len(accepted)
-    rate = sum(row["success"] for row in accepted) / count if count else 0.0
+    qualified, rate, accepted = recovery_score(
+        observations, training_family, _time(training_finished_at), _time
+    )
     return {
-        "qualified": count >= 2 and rate >= 0.8 and rate - 0.0 >= 0.5,
-        "independent_sample_count": count,
+        "qualified": qualified,
+        "independent_sample_count": len(accepted),
         "recovery_success_rate": rate,
         "baseline_success_rate": 0.0,
         "improvement": rate,

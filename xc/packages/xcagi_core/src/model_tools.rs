@@ -25,14 +25,6 @@ fn local(name: &str) -> bool {
     )
 }
 
-macro_rules! field {
-    ($row:ident,$key:literal) => {{
-        let py = $row.py();
-        $row.get_item(intern!(py, $key))?
-            .unwrap_or_else(|| py.None().into_bound(py))
-    }};
-}
-
 fn text<'a>(value: &'a Bound<'_, PyAny>) -> &'a str {
     value.extract::<&str>().unwrap_or(UNKNOWN)
 }
@@ -64,7 +56,7 @@ impl ModelToolContract {
         let Ok(row) = item.cast::<PyDict>() else {
             return Err(PyErr::from_value(reject.call1(("item_not_object",))?));
         };
-        let kind = field!(row, "type");
+        let kind = dict_field!(row, "type");
         if !kind.is_instance_of::<PyString>() {
             return Err(PyErr::from_value(reject.call1(("item_type_not_string",))?));
         }
@@ -77,9 +69,9 @@ impl ModelToolContract {
                 ))
             }
         }
-        let raw_name = field!(row, "name");
+        let raw_name = dict_field!(row, "name");
         let name = text(&raw_name);
-        let namespace = field!(row, "namespace");
+        let namespace = dict_field!(row, "namespace");
         let ns = (!namespace.is_none()).then(|| text(&namespace));
         if raw_name.is_instance_of::<PyString>() && self.allowed(ns.unwrap_or(""), name) {
             return Ok(Some(row));
@@ -132,11 +124,11 @@ impl ModelToolContract {
                 return reject(400, "Invalid model tool");
             }
             let name = name.as_ref().map(text).unwrap_or("");
-            match text(&field!(row, "type")) {
+            match text(&dict_field!(row, "type")) {
                 "function" if local(name) => continue,
                 "function" if self.allowed("", name) => (),
                 "namespace" if name == MCP => {
-                    let children = field!(row, "tools");
+                    let children = dict_field!(row, "tools");
                     let Ok(children) = children.cast::<PyList>() else {
                         return reject(400, "Invalid model tool namespace");
                     };
@@ -145,8 +137,8 @@ impl ModelToolContract {
                         let Ok(child) = child.cast::<PyDict>() else {
                             return reject(400, "Invalid model tool namespace");
                         };
-                        let child_name = field!(child, "name");
-                        allowed &= text(&field!(child, "type")) == "function"
+                        let child_name = dict_field!(child, "name");
+                        allowed &= text(&dict_field!(child, "type")) == "function"
                             && child_name.is_instance_of::<PyString>()
                             && self.allowed(MCP, text(&child_name));
                     }
@@ -178,7 +170,7 @@ impl ModelToolContract {
             return Ok(());
         };
         let output = output.cast::<PyList>().map_err(|_| invalid())?;
-        let complete = text(&field!(row, "status")) == "completed";
+        let complete = text(&dict_field!(row, "status")) == "completed";
         let calls = PySet::empty(row.py())?;
         let items = PySet::empty(row.py())?;
         for entry in output.iter() {
@@ -188,10 +180,10 @@ impl ModelToolContract {
             if !complete {
                 continue;
             }
-            arguments.call1((field!(call, "arguments"),))?;
+            arguments.call1((dict_field!(call, "arguments"),))?;
             for (id, seen, optional) in [
-                (field!(call, "call_id"), &calls, false),
-                (field!(call, "id"), &items, true),
+                (dict_field!(call, "call_id"), &calls, false),
+                (dict_field!(call, "id"), &items, true),
             ] {
                 if optional && id.is_none() {
                     continue;
