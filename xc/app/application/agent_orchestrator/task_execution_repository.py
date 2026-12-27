@@ -92,6 +92,11 @@ class InMemoryTaskExecutionRepository:
         with _LOCAL_EXECUTION_QUEUES_LOCK:
             _LOCAL_EXECUTION_QUEUES.add(self)
 
+    def _publish_locked(self, row: AgentTaskExecution) -> AgentTaskExecution:
+        """Store a private snapshot. The detached working row can go to the caller."""
+        self._rows[row.run_id] = copy.deepcopy(row)
+        return row
+
     def enqueue(
         self,
         run: AgentRun,
@@ -143,8 +148,7 @@ class InMemoryTaskExecutionRepository:
                 record_queue_event(
                     self._book, row, now, previous, row.state, "task_enqueued", row.requested_by
                 )
-            self._rows[row.run_id] = copy.deepcopy(row)
-            return copy.deepcopy(row)
+            return self._publish_locked(row)
 
     @contextmanager
     def staged_execution(
@@ -264,9 +268,9 @@ class InMemoryTaskExecutionRepository:
                 else:
                     _apply(row, parked_fields(target, code, current))
                 record_queue_event(self._book, row, current, previous, target, code, owner_id)
-                self._rows[row.run_id] = copy.deepcopy(row)
+                self._publish_locked(row)
                 if target == "running":
-                    return copy.deepcopy(row)
+                    return row
             return None
 
     def heartbeat(
@@ -348,8 +352,7 @@ class InMemoryTaskExecutionRepository:
         )
         _apply(row, values)
         self._book.put("agent", row.tenant_id, row.run_id, body)
-        self._rows[row.run_id] = copy.deepcopy(row)
-        return copy.deepcopy(row)
+        return self._publish_locked(row)
 
     def mark_open_effect(
         self, run_id: str, effect_id: str = "dispatch", *, owner_id: str, execution_count: int
@@ -408,8 +411,7 @@ class InMemoryTaskExecutionRepository:
                     body, at=now, source=previous, target="queued", code="approved", actor=actor
                 )
                 self._book.put("agent", row.tenant_id, row.run_id, body)
-                self._rows[row.run_id] = copy.deepcopy(row)
-                return copy.deepcopy(row)
+                return self._publish_locked(row)
             return self._transition_locked(row, target, error_code="approval_rejected")
 
     def lifecycle(self, run_id: str) -> dict[str, object]:
@@ -447,7 +449,7 @@ class InMemoryTaskExecutionRepository:
             _apply(row, approval_timeout_fields(current))
             remember_approval_timeout(body, previous, current)
             self._book.put("agent", row.tenant_id, row.run_id, body)
-            self._rows[row.run_id] = copy.deepcopy(row)
+            self._publish_locked(row)
 
         return elapsed
 

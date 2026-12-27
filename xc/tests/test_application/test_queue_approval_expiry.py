@@ -58,17 +58,18 @@ def approval_storage(request, tmp_path):
         engine.dispose()
 
 
-def _expire(state, queued_run=None):
+def _expire(state, queued_run=None, *, target=None):
     queued = state.queue.enqueue_waiting_approval(queued_run or state.run, approver="owner")
     future = (datetime.fromisoformat(queued.updated_at) + timedelta(days=2)).isoformat()
-    assert state.queue.claim("worker", lease_seconds=30, now=future) is None
+    assert state.queue.claim("worker", lease_seconds=30, now=future, run_id=target) is None
     return future
 
 
-def test_real_queue_expiry_updates_run_task_and_survives_reopen(approval_storage):
+@pytest.mark.parametrize("target", [None, "unrelated-run"])
+def test_real_queue_expiry_updates_run_task_and_survives_reopen(approval_storage, target):
     state = approval_storage
     original_call = state.run.tool_calls[0].to_dict()
-    at = _expire(state)
+    at = _expire(state, target=target)
     if state.engine is not None:
         state.engine.dispose()
         factory = sessionmaker(bind=state.engine)
