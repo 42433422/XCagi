@@ -108,7 +108,7 @@ impl Outcome {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::{execution_outcome, register};
+pub(crate) use python::{execution_outcome, legacy_rejection, register, result_error};
 
 #[cfg(feature = "python")]
 mod python {
@@ -406,7 +406,7 @@ mod python {
     // Preserve first explicit negative check. A bare failure flag is weaker
     // than an explanation in any subsequent canonical envelope.
     #[pyfunction]
-    fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
+    pub(crate) fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
         const REJECTED: &str = "任务结果未通过核验";
         let mut failure = None;
         for item in rows.try_iter()? {
@@ -500,7 +500,7 @@ mod python {
     /// A historical 401/403 remains a visible rejection, never retry authority.
     /// No nested acknowledgement, wait, commit or conflicting effect may coexist.
     #[pyfunction]
-    fn legacy_rejection(rows: &Bound<'_, PyAny>) -> PyResult<bool> {
+    pub(crate) fn legacy_rejection(rows: &Bound<'_, PyAny>) -> PyResult<bool> {
         consistent_rejection(rows, true)
     }
 

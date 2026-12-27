@@ -30,6 +30,8 @@ from starlette.types import Receive, Scope, Send
 from xcagi_core import (
     EventSequence,
     gateway_rejection,
+    gateway_settlement,
+    gateway_terminal,
     model_requests_unsettled,
     model_response_scope,
     prepare_request_input,
@@ -146,10 +148,6 @@ def request_remaining(deadline: float) -> float:
     if left <= 0:
         raise ModelRequestTimeout("Model request budget expired")
     return left
-
-
-def _retry_after_seconds(headers: httpx.Headers) -> float | None:
-    return retry_policy.retry_after_seconds(headers.get("retry-after"))
 
 
 async def _wait_for_model_retry(request: Request, delay: float) -> bool:
@@ -463,6 +461,11 @@ def _claim(
         return binding, reserve
 
 
+def _release_reservation(run: Any, call: dict) -> None:
+    held = int(run.metadata.get("reserved_cost_units") or 0)
+    run.metadata["reserved_cost_units"] = max(0, held - call["reserved_units"])
+
+
 def _finish(
     store: Any,
     run_id: str,
@@ -528,22 +531,10 @@ def _finish(
         call = metadata["model_requests"][request_id]
         if observation:
             call["observation"] = observation
-        terminal = call.get("state") in {"completed", "failed"}
-        if not terminal:
-            call.update(
-                state=state if settled else "unknown",
-                usage_key=usage_key,
-                finished_at=time.time(),
-            )
-        if settled is None or usage is None:
-            if not terminal:
-                metadata["model_reconciliation_required"] = True
+        terminal = gateway_settlement(metadata, call, state, usage_key, settled, usage, time.time)
+        if terminal is None:
             return
-        # A late receipt for this exact request can resolve its model hold. It
-        # cannot clear another request's uncertainty or any business-effect gate.
-        metadata["model_reconciliation_required"] = model_requests_unsettled(
-            metadata["model_requests"]
-        )
+        assert settled is not None and usage is not None
         field, original = "reconciled_response", reconciled_response
         if original is None:
             field, original = "reconciled_rejection", reconciled_rejection
@@ -608,22 +599,21 @@ def _finish(
             # Record the measured original input only during its first settled
             # CAS. Historical terminal rows must never acquire new evidence.
             _record_input(call, usage)
-        call.update(usage=usage, cost_units=settled["cost_units"])
+        cost = settled["cost_units"]
+        call.update(usage=usage, cost_units=cost)
         if state == "failed" and original is not None:
             from app.infrastructure.xiaox.model_checkpoint import record_checkpoint_rejection
 
             record_checkpoint_rejection(run, request_id, call)
+        status = "completed" if state == "completed" else "failed"
         run.add_event(
-            "runtime.model.completed" if state == "completed" else "runtime.model.failed",
+            f"runtime.model.{status}",
             data={"request_id": request_id, "purpose": call.get("purpose")},
         )
         if state == "completed":
             for key in ("runtime_failure_kind", "runtime_failure_reason", "runtime_failure_stage"):
                 run.metadata.pop(key, None)
-        run.metadata["reserved_cost_units"] = max(
-            0,
-            int(run.metadata.get("reserved_cost_units") or 0) - call["reserved_units"],
-        )
+        _release_reservation(run, call)
         verified = call.get("model_identity_verified") is True
         run.llm_calls.append(
             LLMCall(
@@ -633,9 +623,9 @@ def _finish(
                 prompt_tokens=usage["prompt_tokens"],
                 completion_tokens=usage["completion_tokens"],
                 total_tokens=usage["total_tokens"],
-                cost_units=settled["cost_units"],
+                cost_units=cost,
                 billing_status=settled.get("billing_status", ""),
-                status="completed" if state == "completed" else "failed",
+                status=status,
                 metadata={
                     "usage_key": usage_key,
                     "source": "xiaox.model_gateway",
@@ -646,9 +636,7 @@ def _finish(
                 },
             )
         )
-        run.metadata["ai_cost_units_total"] = (
-            int(run.metadata.get("ai_cost_units_total") or 0) + settled["cost_units"]
-        )
+        run.metadata["ai_cost_units_total"] = int(run.metadata.get("ai_cost_units_total") or 0) + cost
         refresh_ai_budget_metadata(run)
         if state == "completed" and verified and call.get("purpose", "execution") == "execution":
             completed_observation = {
@@ -866,7 +854,7 @@ async def forward_responses(request: Request):
     streaming_handoff = cleanup_started = False
     slot_failure: BaseException | None = None
     request_phase = "admission"
-    observed_requests: set[str] = set()
+    observed_requests: dict[str, None] = {}
 
     def finish_usage(usage: dict[str, int] | None, state: str = "completed", **evidence: Any) -> None:
         _finish(
@@ -889,15 +877,22 @@ async def forward_responses(request: Request):
         if claimed:
             finish_usage(None)
 
-    async def close_transport(resource: Any, cleanup_deadline: float | None = None) -> None:
-        if cleanup_deadline is None:
-            cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
+    async def close_transport(resource: Any, cleanup_deadline: float) -> None:
         # Also used between attempts: closing a failed transport is part of
         # bounded recovery and may never prevent the next deadline check.
         with anyio.move_on_after(max(0.0, cleanup_deadline - time.monotonic())) as closing:
             await resource.aclose()
         if closing.cancel_called:
             logger.warning("Xiaox model transport cleanup deadline exceeded")
+
+    async def close_attempt() -> None:
+        nonlocal upstream, client
+        cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
+        if upstream is not None:
+            await close_transport(upstream, cleanup_deadline)
+        await close_transport(client, cleanup_deadline)
+        upstream = client = None
+        close_slot(slot_failure)
 
     async def close_resources(
         error: BaseException | None, settle: Callable[[], None] | None = None
@@ -936,8 +931,9 @@ async def forward_responses(request: Request):
                 def record_observation(_run: Any, metadata: dict[str, Any]) -> None:
                     # Group timing is shared; each durable attempt retains its
                     # own route. Observation never changes usage or task state.
-                    for key, call in metadata.get("model_requests", {}).items():
-                        if key in observed_requests and call.get("request_group") == request_group:
+                    calls = metadata.get("model_requests", {})
+                    for key in observed_requests:
+                        if key in calls and (call := calls[key]).get("request_group") == request_group:
                             call["observation"] = {
                                 **final_observation,
                                 "provider_id": call.get("provider_id"),
@@ -962,7 +958,10 @@ async def forward_responses(request: Request):
                         "model observation persistence unavailable (%s)", type(exc).__name__
                     )
 
-    async def update_generation(mutation: Callable) -> None:
+    async def record_event(kind: str, message: str = "", **facts: Any) -> None:
+        def mutation(run: Any, _metadata: dict[str, Any]) -> None:
+            run.add_event(kind, message, data=facts)
+
         await anyio.to_thread.run_sync(
             lambda: store.update(binding.run_id, mutation, generation=binding.metadata.get("generation"))
         )
@@ -1047,23 +1046,20 @@ async def forward_responses(request: Request):
                     outcome="not_started",
                     retryable=False,
                 )
-            if isinstance(error, ModelGatewayContractError):
-                details.update(failure_kind=error.code, failure_reason=str(error), retryable=False)
+            if isinstance(
+                error, (ModelGatewayContractError, ModelStreamInterrupted, _ModelSettlementStorageError)
+            ):
+                details.update(failure_kind=error.code, failure_reason=str(error))
+            if isinstance(error, (ModelGatewayContractError, ModelStreamInterrupted)):
+                details["retryable"] = False
             if isinstance(error, ModelStreamInterrupted):
                 details.update(
-                    failure_kind=error.code,
-                    failure_reason=str(error),
                     stream_end_reason=error.reason,
                     error_type=type(error.__cause__ or error).__name__,
                     outcome="unknown",
-                    retryable=False,
                 )
             if isinstance(error, _ModelSettlementStorageError):
-                details.update(
-                    error.diagnostic,
-                    failure_kind=error.code,
-                    failure_reason=str(error),
-                )
+                details.update(error.diagnostic)
                 logger.warning(
                     "Xiaox settlement storage phase=%s driver_result=%s run=%s",
                     error.diagnostic["storage_stage"],
@@ -1078,10 +1074,7 @@ async def forward_responses(request: Request):
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
                 if call is not None:
-                    if (
-                        call.get("state") in {"completed", "failed"}
-                        and call.get("usage") is not None
-                    ):
+                    if gateway_terminal(call) and call.get("usage") is not None:
                         details.update(outcome="settled", retryable=False)
                     if call.get("termination_reason"):
                         details["termination_reason"] = call["termination_reason"]
@@ -1204,29 +1197,19 @@ async def forward_responses(request: Request):
                     )
                 except admission_errors as exc:
                     close_slot(exc)
-                    admission_code = exc.code
                     delay = retry_delay(3 - admission_retries_left, str(exc.retry_after))
                     will_retry = admission_retries_left > 0 and request_remaining(deadline) > delay
 
-                    def record_admission(run: Any, _metadata: dict[str, Any]) -> None:
-                        run.add_event(
-                            (
-                                "runtime.model.admission_deferred"
-                                if will_retry
-                                else "runtime.model.admission_denied"
-                            ),
-                            "模型暂时无法准入，正在等待重试" if will_retry else "模型准入重试未获放行",
-                            {
-                                "request_group": request_group,
-                                "route_identity": route.identity,
-                                "failure_kind": admission_code,
-                                "retry_after_seconds": delay,
-                                "retryable": will_retry,
-                                "outcome": "not_started",
-                            },
-                        )
-
-                    await update_generation(record_admission)
+                    await record_event(
+                        "runtime.model.admission_deferred" if will_retry else "runtime.model.admission_denied",
+                        "模型暂时无法准入，正在等待重试" if will_retry else "模型准入重试未获放行",
+                        request_group=request_group,
+                        route_identity=route.identity,
+                        failure_kind=exc.code,
+                        retry_after_seconds=delay,
+                        retryable=will_retry,
+                        outcome="not_started",
+                    )
                     if not will_retry:
                         raise
                     admission_retries_left -= 1
@@ -1237,7 +1220,7 @@ async def forward_responses(request: Request):
                 break
             claimed = True
             observe("attempt", request_id, attempt)
-            observed_requests.add(request_id)
+            observed_requests[request_id] = None
             expected_active_route = route.identity
             await anyio.to_thread.run_sync(reserve_usage)
             # The platform reserves and settles its wallet. _claim still checks
@@ -1290,9 +1273,7 @@ async def forward_responses(request: Request):
                 finished = True
                 if attempt == 3:
                     raise
-                await close_transport(client)
-                client = None
-                close_slot(slot_failure)
+                await close_attempt()
                 delay = retry_delay(attempt)
                 if request_remaining(deadline) <= delay:
                     raise HTTPException(
@@ -1356,17 +1337,14 @@ async def forward_responses(request: Request):
             await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE if definite else None, "failed")
             finished = True
             retry_after = (
-                _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
+                retry_policy.retry_after_seconds(upstream.headers.get("retry-after"))
+                if upstream.status_code == 429 else None
             )
             portable = can_change_route()
             if attempt < 3 and (retry == "any" or (retry == "portable" and portable)):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
-                    cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
-                    await close_transport(upstream, cleanup_deadline)
-                    await close_transport(client, cleanup_deadline)
-                    upstream = client = None
-                    close_slot(slot_failure)
+                    await close_attempt()
                     if not await retry_route(delay):
                         return Response(status_code=499)
                     continue
@@ -1451,14 +1429,8 @@ async def forward_responses(request: Request):
                     delta_buffer[key] = ""
                 delta_last = time.monotonic()
 
-                def record(run: Any, metadata: dict[str, Any]) -> None:
-                    run.add_event(
-                        "runtime.model.delta",
-                        data={"request_id": request_id, **delta_payload},
-                    )
-
                 try:
-                    await update_generation(record)
+                    await record_event("runtime.model.delta", request_id=request_id, **delta_payload)
                 except BOUNDARY_ERRORS:
                     pass
 
@@ -1616,10 +1588,7 @@ async def forward_responses(request: Request):
             def rejected(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]
                 if call["state"] == "reserved":
-                    run.metadata["reserved_cost_units"] = max(
-                        0,
-                        int(run.metadata.get("reserved_cost_units") or 0) - call["reserved_units"],
-                    )
+                    _release_reservation(run, call)
                     call.update(
                         state="failed",
                         error_code="tenant_budget_exceeded"

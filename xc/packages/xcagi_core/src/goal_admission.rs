@@ -243,19 +243,17 @@ fn segment_proof_error(
     Ok("")
 }
 
-#[pyfunction]
-fn settled_review_available(
+pub(crate) fn settled_review_available(
     job: &Row<'_>,
     calls: &Row<'_>,
-    batch: &Value<'_>,
+    batch: &str,
     version: &Value<'_>,
     digest: &Value<'_>,
 ) -> PyResult<bool> {
-    let batched = batch.is_truthy()?;
     for (_, item) in calls.iter() {
         let call = item.cast::<PyDict>()?;
         if settled_review_call(job, call, version)?
-            && (!batched || dict_field!(call, "verification_batch_id").eq(batch)?)
+            && (batch.is_empty() || dict_field!(call, "verification_batch_id").eq(batch)?)
             && review_response(call, digest)?.is_some()
         {
             return Ok(true);
@@ -341,7 +339,6 @@ fn unique_unknown_request<'py>(calls: &Value<'py>) -> PyResult<Option<Value<'py>
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(segment_proof_error, m)?)?;
-    m.add_function(wrap_pyfunction!(settled_review_available, m)?)?;
     m.add_function(wrap_pyfunction!(replay_review_call, m)?)?;
     m.add_function(wrap_pyfunction!(unique_unknown_request, m)?)?;
     m.add_class::<InventoryLedger>()?;

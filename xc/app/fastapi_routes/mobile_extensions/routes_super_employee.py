@@ -244,141 +244,48 @@ class SuperEmployeeRoutes:
         self._turn_workers: set[asyncio.Task] = set()
         self._history_slots = BoundedSemaphore(8)
 
-        @router.get("/admin/codex-super-employee/messages", response_model=None)
-        async def mobile_admin_codex_super_employee_messages(
-            request: Request,
-            limit: int = Query(default=80, ge=1, le=200),
-            user: MobilePrincipal | None = Depends(get_user),
-            conversation_id: str = "",
-            turn_id: str = "",
-        ) -> object:
-            """移动端管理员信息页的 Codex 超级员工对话记录（仅管理端）。"""
-            return await self._history_read(request, "codex", limit, user, conversation_id, turn_id)
+        # Keep each public route, operation name and typed body. Capture the
+        # channel in the endpoint closure so clients cannot override it.
+        def channel(label: str, model: type):
+            tool = label.lower()
+            path = f"/admin/{tool}-super-employee/messages"
 
-        self.mobile_admin_codex_super_employee_messages = mobile_admin_codex_super_employee_messages
+            async def messages(
+                request: Request, limit: int = Query(default=80, ge=1, le=200),
+                user: MobilePrincipal | None = Depends(get_user),
+                conversation_id: str = "", turn_id: str = "",
+            ) -> object:
+                return await self._history_read(request, tool, limit, user, conversation_id, turn_id)
 
-        @router.post("/admin/codex-super-employee/messages", response_model=None)
-        async def mobile_admin_codex_super_employee_invoke(
-            request: Request,
-            body: CodexSuperEmployeeMobileMessageBody,
-            user: MobilePrincipal | None = Depends(get_user),
-        ) -> object:
-            """移动端管理员信息页的软件内 Codex 调用入口（仅管理端）。"""
-            return await self._invoke(request, "codex", body, user)
+            async def invoke(
+                request: Request, body: Any, user: MobilePrincipal | None = Depends(get_user),
+            ) -> object:
+                return await self._invoke(request, tool, body, user)
 
-        self.mobile_admin_codex_super_employee_invoke = mobile_admin_codex_super_employee_invoke
+            async def stream(
+                request: Request, body: dict[str, Any], user: MobilePrincipal | None = Depends(get_user),
+            ) -> object:
+                return await ports.stream_super_employee_invoke(request, tool, body, user)
 
-        @router.get("/admin/claude-super-employee/messages", response_model=None)
-        async def mobile_admin_claude_super_employee_messages(
-            request: Request,
-            limit: int = Query(default=80, ge=1, le=200),
-            user: MobilePrincipal | None = Depends(get_user),
-            conversation_id: str = "",
-            turn_id: str = "",
-        ) -> object:
-            """移动端管理员信息页的 Claude 超级员工对话记录（仅管理端）。"""
-            return await self._history_read(request, "claude", limit, user, conversation_id, turn_id)
+            invoke.__annotations__["body"] = model
+            messages.__doc__ = f"移动端管理员信息页的 {label} 超级员工对话记录（仅管理端）。"
+            invoke.__doc__ = f"移动端管理员信息页的软件内 {label} 调用入口（仅管理端）。"
+            stream.__doc__ = f"移动端 {label} 超级员工 LAN SSE 流式直答。"
+            for handler in (messages, invoke, stream):
+                handler.__name__ = f"mobile_admin_{tool}_super_employee_{handler.__name__}"
+                setattr(self, handler.__name__, handler)
+            router.get(path, response_model=None)(messages)
+            router.post(path, response_model=None)(invoke)
+            return path + "/stream", stream
 
-        self.mobile_admin_claude_super_employee_messages = (
-            mobile_admin_claude_super_employee_messages
+        streams = (
+            channel("Codex", CodexSuperEmployeeMobileMessageBody),
+            channel("Claude", ClaudeSuperEmployeeMobileMessageBody),
+            channel("Cursor", CursorSuperEmployeeMobileMessageBody),
+            channel("Trae", TraeSuperEmployeeMobileMessageBody),
         )
-
-        @router.post("/admin/claude-super-employee/messages", response_model=None)
-        async def mobile_admin_claude_super_employee_invoke(
-            request: Request,
-            body: ClaudeSuperEmployeeMobileMessageBody,
-            user: MobilePrincipal | None = Depends(get_user),
-        ) -> object:
-            """移动端管理员信息页的软件内 Claude 调用入口（仅管理端）。"""
-            return await self._invoke(request, "claude", body, user)
-
-        self.mobile_admin_claude_super_employee_invoke = mobile_admin_claude_super_employee_invoke
-
-        @router.get("/admin/cursor-super-employee/messages", response_model=None)
-        async def mobile_admin_cursor_super_employee_messages(
-            request: Request,
-            limit: int = Query(default=80, ge=1, le=200),
-            user: MobilePrincipal | None = Depends(get_user),
-            conversation_id: str = "",
-            turn_id: str = "",
-        ) -> object:
-            """移动端管理员信息页的 Cursor 超级员工对话记录（仅管理端）。"""
-            return await self._history_read(request, "cursor", limit, user, conversation_id, turn_id)
-
-        self.mobile_admin_cursor_super_employee_messages = (
-            mobile_admin_cursor_super_employee_messages
-        )
-
-        @router.post("/admin/cursor-super-employee/messages", response_model=None)
-        async def mobile_admin_cursor_super_employee_invoke(
-            request: Request,
-            body: CursorSuperEmployeeMobileMessageBody,
-            user: MobilePrincipal | None = Depends(get_user),
-        ) -> object:
-            """移动端管理员信息页的软件内 Cursor 调用入口（仅管理端）。"""
-            return await self._invoke(request, "cursor", body, user)
-
-        self.mobile_admin_cursor_super_employee_invoke = mobile_admin_cursor_super_employee_invoke
-
-        @router.get("/admin/trae-super-employee/messages", response_model=None)
-        async def mobile_admin_trae_super_employee_messages(
-            request: Request,
-            limit: int = Query(default=80, ge=1, le=200),
-            user: MobilePrincipal | None = Depends(get_user),
-            conversation_id: str = "",
-            turn_id: str = "",
-        ) -> object:
-            """移动端管理员信息页的 Trae 超级员工对话记录（仅管理端）。"""
-            return await self._history_read(request, "trae", limit, user, conversation_id, turn_id)
-
-        self.mobile_admin_trae_super_employee_messages = mobile_admin_trae_super_employee_messages
-
-        @router.post("/admin/trae-super-employee/messages", response_model=None)
-        async def mobile_admin_trae_super_employee_invoke(
-            request: Request,
-            body: TraeSuperEmployeeMobileMessageBody,
-            user: MobilePrincipal | None = Depends(get_user),
-        ) -> object:
-            """移动端管理员信息页的软件内 Trae 调用入口（仅管理端）。"""
-            return await self._invoke(request, "trae", body, user)
-
-        self.mobile_admin_trae_super_employee_invoke = mobile_admin_trae_super_employee_invoke
-
-        @router.post("/admin/codex-super-employee/messages/stream", response_model=None)
-        async def mobile_admin_codex_super_employee_stream(
-            request: Request, body: dict[str, Any], user: MobilePrincipal | None = Depends(get_user)
-        ) -> object:
-            """移动端 Codex 超级员工 LAN SSE 流式直答。"""
-            return await ports.stream_super_employee_invoke(request, "codex", body, user)
-
-        self.mobile_admin_codex_super_employee_stream = mobile_admin_codex_super_employee_stream
-
-        @router.post("/admin/claude-super-employee/messages/stream", response_model=None)
-        async def mobile_admin_claude_super_employee_stream(
-            request: Request, body: dict[str, Any], user: MobilePrincipal | None = Depends(get_user)
-        ) -> object:
-            """移动端 Claude 超级员工 LAN SSE 流式直答。"""
-            return await ports.stream_super_employee_invoke(request, "claude", body, user)
-
-        self.mobile_admin_claude_super_employee_stream = mobile_admin_claude_super_employee_stream
-
-        @router.post("/admin/cursor-super-employee/messages/stream", response_model=None)
-        async def mobile_admin_cursor_super_employee_stream(
-            request: Request, body: dict[str, Any], user: MobilePrincipal | None = Depends(get_user)
-        ) -> object:
-            """移动端 Cursor 超级员工 LAN SSE 流式直答。"""
-            return await ports.stream_super_employee_invoke(request, "cursor", body, user)
-
-        self.mobile_admin_cursor_super_employee_stream = mobile_admin_cursor_super_employee_stream
-
-        @router.post("/admin/trae-super-employee/messages/stream", response_model=None)
-        async def mobile_admin_trae_super_employee_stream(
-            request: Request, body: dict[str, Any], user: MobilePrincipal | None = Depends(get_user)
-        ) -> object:
-            """移动端 Trae 超级员工 LAN SSE 流式直答。"""
-            return await ports.stream_super_employee_invoke(request, "trae", body, user)
-
-        self.mobile_admin_trae_super_employee_stream = mobile_admin_trae_super_employee_stream
+        for path, handler in streams:
+            router.post(path, response_model=None)(handler)
 
         def _super_employee_service_for_tool(tool: str) -> SuperEmployeePort | None:
             """根据工具名返回对应的 SuperEmployeeService 实例。"""

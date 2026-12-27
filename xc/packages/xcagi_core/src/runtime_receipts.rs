@@ -3,7 +3,7 @@
 use crate::verification::{
     child, flag, nonempty, text, verification_supports_business_completion, verified_surface,
 };
-use pyo3::types::{PyBool, PyDict, PyList, PySet, PyString};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySet, PyString};
 use pyo3::{intern, prelude::*};
 type Value<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -224,6 +224,103 @@ fn receipt_identity_matches(
     Ok(true)
 }
 
+macro_rules! attr {
+    ($obj:ident, metadata, $key:literal) => {
+        dict_field!(attr!($obj, "metadata").cast_into::<PyDict>()?, $key)
+    };
+    ($obj:ident, $name:literal) => {
+        $obj.getattr(intern!($obj.py(), $name))?
+    };
+}
+
+fn envelopes<'py>(
+    output: &Value<'py>,
+    step_outputs: &Value<'py>,
+    execution: bool,
+) -> PyResult<Value<'py>> {
+    output
+        .py()
+        .get_type::<crate::envelopes::ResultEnvelopes>()
+        .call1((output, step_outputs, execution))
+}
+
+fn unknown_output(output: &Value<'_>, step_outputs: &Value<'_>) -> PyResult<bool> {
+    Ok(crate::outcomes::execution_outcome(&envelopes(output, step_outputs, true)?, false, true)?.2)
+}
+
+fn matching_completion(step: &Value<'_>, call: &Value<'_>) -> PyResult<bool> {
+    if !attr!(step, "status").eq("completed")? || !attr!(call, "status").eq("completed")? {
+        return Ok(false);
+    }
+    Ok(attr!(call, "node_id").eq(attr!(step, "node_id"))?
+        && attr!(call, "tool_id").eq(attr!(step, "tool_id"))?
+        && attr!(call, "action").eq(attr!(step, "action"))?
+        && attr!(call, "params").eq(attr!(step, "params"))?
+        && attr!(call, "output").eq(attr!(step, "output"))?)
+}
+
+#[pyfunction]
+fn receipt_http_failure(output: &Value<'_>, step_outputs: &Value<'_>) -> PyResult<bool> {
+    for row in envelopes(output, step_outputs, false)?.try_iter()? {
+        let code = dict_field!(row?.cast_into::<PyDict>()?, "status_code");
+        if code.is_instance_of::<PyInt>() && code.ge(400)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A parked attempt may precede the final one. Only the latest index has
+/// already checked every original attempt for unknown effects.
+#[pyfunction]
+fn verified_receipt_step(
+    step: &Value<'_>,
+    call: &Value<'_>,
+    proof: &Dict<'_>,
+    rows: &Value<'_>,
+    step_outputs: &Value<'_>,
+    latest: bool,
+) -> PyResult<bool> {
+    if !matching_completion(step, call)?
+        || !flag(proof, "success", true)?
+        || !crate::outcomes::result_error(rows)?.is_empty()
+    {
+        return Ok(false);
+    }
+    let output = attr!(step, "output");
+    Ok((latest || !unknown_output(&output, step_outputs)?)
+        && !receipt_http_failure(&output, step_outputs)?)
+}
+
+/// A historical denial stays visible, without granting authority to replay it.
+#[pyfunction]
+fn legacy_http_rejection(
+    run: &Value<'_>,
+    step: &Value<'_>,
+    call: &Value<'_>,
+    step_outputs: &Value<'_>,
+) -> PyResult<bool> {
+    if !attr!(run, "status").eq("completed")?
+        || attr!(run, metadata, "plan_revision").is_truthy()?
+        || attr!(run, "steps").len()? != 1
+        || attr!(run, "tool_calls").len()? != 1
+        || attr!(run, "artifacts").is_truthy()?
+        || attr!(call, metadata, "verification_contract").is_truthy()?
+        || step.is_none()
+        || !matching_completion(step, call)?
+    {
+        return Ok(false);
+    }
+    let Ok(output) = attr!(call, "output").cast_into::<PyDict>() else {
+        return Ok(false);
+    };
+    let status = dict_field!(&output, "status_code");
+    Ok(flag(&output, "success", false)?
+        && status.is_exact_instance_of::<PyInt>()
+        && (status.eq(401)? || status.eq(403)?)
+        && crate::outcomes::legacy_rejection(&envelopes(&output, step_outputs, true)?)?)
+}
+
 /// Verify all attempts, including superseded effects, before projecting the latest.
 /// Equal dicts are not interchangeable: a boolean and the number 1 compare equal.
 #[pyfunction]
@@ -233,7 +330,6 @@ fn receipt_attempts<'py>(
     step_outputs: &Value<'py>,
 ) -> PyResult<Option<Dict<'py>>> {
     let py = calls.py();
-    let envelopes = py.get_type::<crate::envelopes::ResultEnvelopes>();
     let latest = PyDict::new(py);
     let mut seen = std::collections::HashMap::new();
     for rows in [steps, calls] {
@@ -241,11 +337,10 @@ fn receipt_attempts<'py>(
             let item = item?;
             let output = item.getattr(intern!(py, "output"))?;
             // Keep the object alive while using its address for this observation.
-            if seen.insert(output.as_ptr(), output.clone()).is_none() {
-                let rows = envelopes.call1((&output, step_outputs, true))?;
-                if crate::outcomes::execution_outcome(&rows, false, true)?.2 {
-                    return Ok(None);
-                }
+            if seen.insert(output.as_ptr(), output.clone()).is_none()
+                && unknown_output(&output, step_outputs)?
+            {
+                return Ok(None);
             }
             if rows.is(calls) {
                 latest.set_item(item.getattr(intern!(py, "step_id"))?, item)?;
@@ -423,6 +518,9 @@ fn child_completion(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_http_failure, m)?)?;
+    m.add_function(wrap_pyfunction!(legacy_http_rejection, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_attempts, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_snapshot_matches, m)?)?;
     m.add_function(wrap_pyfunction!(rejection_history, m)?)?;

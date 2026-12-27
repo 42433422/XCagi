@@ -106,8 +106,48 @@ fn employee_memory_matches(
     Ok((long_term && !private) || identity("user_id", viewer)?)
 }
 
+pub(crate) const ID_KEYS: [&str; 4] = ["employee_id", "pack_id", "tool_name", "id"];
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn requested_employee<'py>(params: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+    for key in ID_KEYS {
+        if let Some(v) = params.get_item(key)? {
+            if v.is_truthy()? {
+                return v.str()?.call_method0(intern!(params.py(), "strip"));
+            }
+        }
+    }
+    Ok(PyString::new(params.py(), "").into_any())
+}
+
+// A nested argument wins over the same top-level argument. Dispatch removes
+// its additional host-only controls after the shared projection.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_payload<'py>(params: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
+    let payload = match crate::verification::child(params, "input")? {
+        Some(input) => input.copy()?,
+        None => PyDict::new(params.py()),
+    };
+    for (key, val) in params.iter() {
+        if key
+            .extract::<&str>()
+            .is_ok_and(|k| ID_KEYS.contains(&k) || matches!(k, "task" | "user_request" | "input"))
+        {
+            continue;
+        }
+        if !payload.contains(&key)? {
+            payload.set_item(key, val)?;
+        }
+    }
+    Ok(payload)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
     m.add_function(wrap_pyfunction!(employee_memory_owner, m)?)?;
     m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;

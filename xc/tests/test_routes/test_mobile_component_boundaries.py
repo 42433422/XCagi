@@ -1001,3 +1001,25 @@ async def test_original_dependency_object_still_overrides_registered_endpoints()
         ):
             response = await client.get(path)
             assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["codex", "claude", "cursor", "trae"])
+async def test_employee_route_binds_channel_and_body_before_dispatch(monkeypatch, tool):
+    app = FastAPI()
+    app.include_router(routes._super_employee.router)
+    app.dependency_overrides[mobile_api.get_mobile_user] = lambda: Principal()
+    invoke = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(routes._super_employee, "_invoke", invoke)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://mobile.test"
+    ) as client:
+        path = f"/admin/{tool}-super-employee/messages"
+        invalid = await client.post(path, json={"message": "x" * 4001})
+        assert invalid.status_code == 422
+        invoke.assert_not_awaited()
+        response = await client.post(path, params={"tool": "other"}, json={"message": "test"})
+        assert response.status_code == 200
+        invoke.assert_awaited_once()
+        assert invoke.await_args.args[1] == tool
+        assert type(invoke.await_args.args[2]).__name__ == f"{tool.title()}SuperEmployeeMobileMessageBody"

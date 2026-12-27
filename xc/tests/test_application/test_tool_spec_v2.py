@@ -1219,3 +1219,24 @@ def test_dynamic_mod_examples_keep_schema_order_and_isolate_mutable_defaults():
     assert row["input"]["ids"] == "first" and len(row["input"]["hash"]) == 64
     row["input"]["lines"].clear()
     assert _default_fixture("mod", "check", schema, {})[0]["input"]["lines"] == [{"qty": 1}]
+
+
+@pytest.mark.parametrize("field", ["employee_id", "pack_id", "tool_name", "id"])
+def test_employee_identity_and_workbook_conditions_agree(field):
+    from xcagi_core import employee_payload, requested_employee
+
+    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
+        workbook_input_schemas,
+    )
+    from app.domain.workbook_write_contract import WORKBOOK_WRITE_INPUT, WORKBOOK_WRITER
+
+    params = {field: f" {WORKBOOK_WRITER} ", "task": "edit", "x": 1, "input": {"x": 2}}
+    assert requested_employee(params) == WORKBOOK_WRITER
+    assert employee_payload(params) == {"x": 2}
+    employee = workbook_input_schemas()["employee", "execute"]
+    writer = employee["allOf"][0]
+    assert writer["then"]["properties"]["input"] is WORKBOOK_WRITE_INPUT
+    assert any(item["properties"].get(field) == {"const": WORKBOOK_WRITER}
+               for item in writer["if"]["anyOf"])
+    params["employee_id"] = "primary"
+    assert requested_employee(params) == "primary"

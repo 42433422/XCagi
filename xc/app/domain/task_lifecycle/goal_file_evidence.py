@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from xcagi_core import artifact_check_keys
+from xcagi_core import WORKBOOK_READER, artifact_check_keys
 
 from app.domain.task_lifecycle.attachment_coverage import aggregate_attachment_windows
 from app.domain.task_lifecycle.goal_review_models import reviews_at_delivery
@@ -122,7 +122,7 @@ def runtime_file_evidence(
         data = output.get("data") if isinstance(output, dict) else None
         if (
             (row.get("tool_id"), row.get("action")) == ("employee", "execute")
-            and params.get("employee_id") == "excel-full-read-employee"
+            and params.get("employee_id") == WORKBOOK_READER
             and isinstance(input_data, dict)
             and input_data.get("file_path") in verified_files
             and isinstance(data, dict)

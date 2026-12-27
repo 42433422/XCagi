@@ -10,13 +10,16 @@ import copy
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import merge_goal_reviews, review_manifest_match
+from xcagi_core import execution_scope_matches, merge_goal_reviews, review_manifest_match
 
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
-from app.application.agent_runtime.goal_verification_task import review_input_identity
+from app.application.agent_runtime.goal_verification_task import (
+    report_intact,
+    review_input_identity,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     canonical_digest,
@@ -116,8 +119,7 @@ def _matched_report(report, identity):
     return (
         isinstance(report, dict)
         and review_input_identity(report) == identity
-        and report.get("report_digest")
-        == canonical_digest({key: value for key, value in report.items() if key != "report_digest"})
+        and report_intact(report)
         and report.get("status") in {"verified", "needs_work"}
     )
 
@@ -244,7 +246,7 @@ def verify_runtime_goal(
         checkpoint = {**key, "reports": []}
     if (
         not isinstance(checkpoint, dict)
-        or any(checkpoint.get(k) != v for k, v in key.items())
+        or not execution_scope_matches(checkpoint, key)
         or not isinstance(checkpoint.get("reports"), list)
         or len(checkpoint["reports"]) > len(batches)
     ):
