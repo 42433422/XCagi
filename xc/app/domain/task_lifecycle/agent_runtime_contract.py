@@ -687,9 +687,11 @@ def goal_report_coverage(
             if verified == len(rows):
                 result["completed"] = report.get("status") == "not_required" and (bool(rows) if business else bool(output.strip()))
                 return result
-            if not output.strip() or not report.get("review") or not recovered_read_candidate(rows):
+            if not output.strip() or not recovered_read_candidate(rows) or not (report.get("review") or report.get("error_code")):
                 return result
             result["basis"] = "goal_review"
+            if not report.get("review"):
+                return result
         result["required"] = len(review_obligations(contract, snapshot["answers"]))
         proof = report.get("plan_delivery")
         if contract["scope"].get("plan_delivery_version") == 1 and (
