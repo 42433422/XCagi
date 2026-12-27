@@ -457,7 +457,7 @@ jobs:
 
           report = Path(os.environ["RUNNER_TEMP"]) / "xiaox-event-pump-pressure.xml"
           suite = next(ElementTree.parse(report).iter("testsuite"))
-          assert [int(suite.get(key)) for key in ("tests", "failures", "errors", "skipped")] == [2, 0, 0, 0]
+          assert [int(suite.get(key)) for key in ("tests", "failures", "errors", "skipped")] == [4, 0, 0, 0]
           PYTHON
       - name: Retain Xiaox Event Pump pressure receipt
         if: always()
@@ -1433,7 +1433,7 @@ jobs:
             "$packages/xcagi_langgraph_checkpoint_backends/checkpoint-sqlite" \
             "$packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
             "$packages/xcagi_langgraph_prebuilt" "$packages/xcagi_langgraph_sdk" \
-            "$packages/retort_engine" "$packages/xcagi_common" '.[web,dev,governance]'
+            "$packages/xcagi_core" "$packages/retort_engine" "$packages/xcagi_common" '.[web,dev,governance]'
       - name: Verify public chat replies, commercial terms, intake and widget publishing
         env:
           MODSTORE_PYTEST_USE_SQLITE: '1'

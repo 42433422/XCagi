@@ -383,11 +383,11 @@ def _verify_runtime_goal_batch(
             "按已由宿主绑定并渲染的方案覆盖原始要求来判定。方案步骤无需已执行，"
             "实际执行回执不属于本次交付条件。"
         )
-    # Reserve output within the qualified route limit; bill every attempt.
+    from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
     payload_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     output_estimate = max(
         # MiMo bills internal reasoning against the same output allowance.
-        8192 if mimo_reasoning else 2048,
+        8192 if mimo_reasoning or recovered_read_candidate(rows) else 2048,
         1024 + len(contract["request"]["text"]) + 384 * len(snapshot["evidence"]),
         min(32768, math.ceil(payload_size / 8)),
     )
