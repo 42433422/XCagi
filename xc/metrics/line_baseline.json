@@ -1,5 +1,5 @@
 {
-  "lines": 3121478,
+  "lines": 3121942,
   "updated": "2026-12-27",
-  "note": "Use keyed Rust queue selection and retain one isolated copy per in-memory transition"
+  "note": "负控测试改走HTTP上传消除CodeQL污点告警、同步signed_install_intent归属断言"
 }

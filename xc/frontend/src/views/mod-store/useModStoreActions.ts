@@ -126,7 +126,7 @@ export function useModStoreActions(state: ModStoreState, deps: ModStoreActionsDe
         await catalog.loadMods(true)
         refreshHostMods()
       } else {
-        await appAlert(`卸载失败：${data.error || data.detail}`)
+        await appAlert(`卸载失败：${data.message || data.detail || data.error || '未返回失败原因'}`)
       }
     } catch (error) {
       console.error('Uninstallation failed:', error)
@@ -146,7 +146,7 @@ export function useModStoreActions(state: ModStoreState, deps: ModStoreActionsDe
         await catalog.loadMods(true)
         refreshHostMods()
       } else {
-        await appAlert(`更新失败：${data.error || data.detail}`)
+        await appAlert(`更新失败：${data.message || data.detail || data.error || '未返回失败原因'}`)
       }
     } catch (error) {
       console.error('Update failed:', error)
