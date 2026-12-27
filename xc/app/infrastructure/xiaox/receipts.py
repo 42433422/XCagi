@@ -19,9 +19,10 @@ from xcagi_core import (
     receipt_attempts,
     receipt_disposition,
     receipt_http_failure,
-    receipt_identity_matches,
+    receipt_index,
     receipt_snapshot_matches,
     rejection_history,
+    settled_attempt,
     verified_receipt_step,
 )
 
@@ -44,7 +45,6 @@ from app.domain.task_lifecycle.budget import parse_cost_units
 from app.domain.task_lifecycle.results import (
     StepOutputs,
     execution_result_envelopes,
-    execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     verification_supports_owned_screen_completion,
     verification_supports_surface_completion,
@@ -215,35 +215,22 @@ def _failed_execution_receipt(child: Any, step: Any, record: Any) -> dict[str, A
     return {key: execution[key] for key in ("outcome", "committed", "effect") if key in execution}
 
 
-def _settled_call(child: AgentRun, step: Any, record: Any) -> str:
-    """Check every original attempt, including superseded writes, against its binding."""
+def _attest_attempt(child, step, record, report):
+    original = replace(step, params=record.params, output=record.output)
+    if not report:
+        return _bound_call(child, original, record)
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
-    if step is None or record.status not in {"completed", "failed"}:
-        return ""
-    if execution_result_outcome_unknown(record.output, include_execution=True):
-        return ""
-    contract = record.metadata.get("verification_contract")
-    # Both validators read the original attempt without mutating it. The
-    # accepted report already validates its binding for completed writes.
-    original = replace(step, params=record.params, output=record.output)
-    if not isinstance(contract, dict):
-        return ""
-    if contract.get("read_only") is True:
-        return "read" if _bound_call(child, original, record) else ""
-    if record.status == "failed":
-        return "not_executed" if (
-            _bound_call(child, original, record) and execution_result_proven_not_executed(record.output)
-        ) else ""
     try:
-        if (
-            (record.metadata.get("verification") or {}).get("status") == "verified"
-            and _accepted_report_valid(child, original, record)
-        ):
-            return "verified_effect"
+        return _accepted_report_valid(child, original, record)
     except (KeyError, TypeError, ValueError, OverflowError):
-        pass
-    return ""
+        return False
+
+
+def _settled_call(child: AgentRun, step: Any, record: Any) -> str:
+    return settled_attempt(
+        child, step, record, StepOutputs, _attest_attempt, execution_result_proven_not_executed
+    )
 
 
 def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
@@ -939,16 +926,16 @@ def _ordered_ids(calls):
     return sorted(calls, key=lambda key: (calls[key].get("created_at", ""), key))
 
 
+def _receipt_index(calls, *, snapshot):
+    index = receipt_index(calls, _ordered_ids(calls), snapshot)
+    if index is None:
+        raise XiaoxBindingError("evidence_mismatch", "重复调用的原任务与成果身份冲突")
+    return index
+
+
 def receipt_groups(calls: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
     """One current read per original child, only after validating every alias."""
-    aliases: dict[str, list[str]] = {}
-    for call_id in _ordered_ids(calls):
-        call = calls[call_id]
-        ids = aliases.setdefault(call["child_task_id"], [])
-        if ids and not receipt_identity_matches(call, calls[ids[0]], True):
-            raise XiaoxBindingError("evidence_mismatch", "重复调用的原任务与成果身份冲突")
-        ids.append(call_id)
-    return aliases
+    return _receipt_index(calls, snapshot=False)[0]
 
 
 def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict[str, Any]]:
@@ -963,18 +950,9 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
     original = binding.run.metadata["xiaox_runtime"]
     store._validate_goal(binding.run, original)
     calls = original.get("calls", {})
-    aliases = receipt_groups(calls)
+    aliases, heads, bound = _receipt_index(calls, snapshot=True)
     # Only completed leaf reads share this frozen goal and two separate SQL
     # observations. Subtasks keep their own live permission and tree checks.
-    heads = {task: calls[ids[0]] for task, ids in aliases.items()}
-    bound = [
-        identity
-        for call in heads.values()
-        if call.get("read_only") is True
-        and isinstance(identity := call.get("child_run_id"), str)
-        and identity
-        and identity.isprintable()
-    ]
     many = getattr(store.repository, "get_many", None)
     batch = (many(bound) if len(bound) > 1 and callable(many) else None) or {}
     observed, pending = {}, {}

@@ -105,26 +105,133 @@ pub(crate) mod python {
         };
     }
 
-    #[pyfunction]
-    pub fn notice_scope(thread: &str, turn: &str, payload: &Bound<'_, PyDict>) -> PyResult<String> {
-        let nested = |key: &str| -> PyResult<Option<String>> {
+    fn scoped<'py, T>(
+        thread: &str,
+        turn: &str,
+        payload: &Bound<'py, PyDict>,
+        project: impl FnOnce(&str) -> T,
+    ) -> PyResult<T> {
+        let py = payload.py();
+        let nested = |key: &Bound<'py, PyString>| -> PyResult<_> {
             let Some(value) = payload.get_item(key)? else {
                 return Ok(None);
             };
             Ok(Some(match value.cast::<PyDict>() {
-                Ok(record) => field!(record, "id").unwrap_or_default().to_owned(),
-                Err(_) => String::new(),
+                Ok(row) => dict_field!(row, "id"),
+                Err(_) => py.None().into_bound(py),
             }))
         };
         notice_turn(
             thread,
             turn,
             field!(payload, "threadId"),
-            [field!(payload, "turnId"), nested("turn")?.as_deref()],
-            [field!(payload, "itemId"), nested("item")?.as_deref()],
+            [
+                field!(payload, "turnId"),
+                text(&nested(intern!(py, "turn"))?),
+            ],
+            [
+                field!(payload, "itemId"),
+                text(&nested(intern!(py, "item"))?),
+            ],
         )
-        .map(str::to_owned)
+        .map(project)
         .map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    pub fn notice_scope(thread: &str, turn: &str, payload: &Bound<'_, PyDict>) -> PyResult<String> {
+        scoped(thread, turn, payload, str::to_owned)
+    }
+
+    const INVALID: &str = "xiaox_invalid_event";
+
+    // Keep the original decoded payload. No JSON round-trip or copies of tool output.
+    #[pyfunction]
+    pub fn project_notice<'py>(
+        thread: &Bound<'py, PyString>,
+        turn: &Bound<'py, PyString>,
+        mut observations: PyRefMut<'py, TurnItems>,
+        method: &Bound<'py, PyString>,
+        payload: &Bound<'py, PyDict>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        scoped(thread.to_str()?, turn.to_str()?, payload, |_| ())?;
+        let name = method.to_str()?;
+        if name == "turn/started" {
+            return Ok(None);
+        }
+        let py = payload.py();
+        let event = PyDict::new(py);
+        event.set_item(intern!(py, "method"), method)?;
+        event.set_item(intern!(py, "thread_id"), thread)?;
+        event.set_item(intern!(py, "turn_id"), turn)?;
+        event.set_item(intern!(py, "payload"), payload)?;
+        let item = dict_field!(payload, "item");
+        let row = item.cast::<PyDict>().ok();
+        let identity = match row {
+            Some(item) => item.get_item(intern!(py, "id"))?,
+            None => payload.get_item(intern!(py, "itemId"))?,
+        };
+        if let Some(identity) = identity {
+            event.set_item(intern!(py, "item_id"), &identity)?;
+            let id = identity.extract::<&str>()?;
+            match name {
+                "item/completed" => {
+                    observations.finish(id);
+                }
+                "item/started" => observations.start(
+                    id,
+                    dict_field!(row.ok_or_else(|| PyValueError::new_err(INVALID))?, "type")
+                        .extract()?,
+                ),
+                "item/agentMessage/delta" => observations.start(id, "agentMessage"),
+                _ => {}
+            }
+        }
+        if name == "turn/completed" {
+            let value = dict_field!(payload, "turn");
+            let record = value.cast::<PyDict>()?;
+            let status = dict_field!(record, "status");
+            let status: &str = status.extract()?;
+            if !crate::TURN_ENDS.contains(&status) {
+                return Err(PyValueError::new_err(INVALID));
+            }
+            event.set_item(
+                intern!(py, "terminal_readback_pending"),
+                status == "completed" && observations.unsettled(),
+            )?;
+        }
+        Ok(Some(event))
+    }
+
+    #[pyfunction]
+    pub fn compact_notice(
+        thread: &str,
+        expected: &str,
+        mut item: String,
+        method: &str,
+        payload: &Bound<'_, PyDict>,
+    ) -> PyResult<(String, String, bool)> {
+        let turn = notice_scope(thread, expected, payload)?;
+        let done = method == "turn/completed";
+        if method == "item/completed" {
+            let value = dict_field!(payload, "item");
+            let row = value.cast::<PyDict>()?;
+            if field!(row, "type") == Some("contextCompaction") {
+                let id = dict_field!(row, "id");
+                let id: &str = id.extract()?;
+                if id.chars().count() > 256 || (!item.is_empty() && item != id) {
+                    return Err(PyValueError::new_err(INVALID));
+                }
+                item = id.to_owned();
+            }
+        }
+        if done {
+            let value = dict_field!(payload, "turn");
+            if item.is_empty() || field!(value.cast::<PyDict>()?, "status") != Some("completed") {
+                return Err(PyValueError::new_err("xiaox_compaction_failed"));
+            }
+        }
+        Ok((turn, item, done))
     }
 
     pub fn indices(

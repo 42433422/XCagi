@@ -1,5 +1,5 @@
 {
-  "lines": 3121478,
+  "lines": 3121460,
   "updated": "2026-12-27",
-  "note": "Use keyed Rust queue selection and retain one isolated copy per in-memory transition"
+  "note": "Move scoped notifications, committed turn state and receipt grouping into XCAGI Rust and share repeated test setups"
 }

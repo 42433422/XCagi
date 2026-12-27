@@ -36,6 +36,14 @@ def actor(trusted_actor, monkeypatch):
     return principal
 
 
+def _memory_dispatcher(**options):
+    return AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        **options,
+    )
+
+
 def test_dispatcher_rejects_missing_persisted_plan(actor):
     repository = InMemoryAgentRunRepository()
     executor = _ConcurrentExecutor()
@@ -213,11 +221,7 @@ def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
 
     entered, release = threading.Event(), threading.Event()
     scans, imports = [], []
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-        poll_seconds=0.02,
-    )
+    dispatcher = _memory_dispatcher(poll_seconds=0.02)
     monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
     monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **kw: scans.append(kw))
     original_import = builtins.__import__
@@ -295,10 +299,7 @@ def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
         release.wait(timeout=5)
 
     delivered, counts = _stub_recovery_scans(monkeypatch, blocked)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-    )
+    dispatcher = _memory_dispatcher()
     try:
         dispatcher._recover_outcomes()
         assert entered.wait(timeout=2)
@@ -325,11 +326,7 @@ def test_recovery_scan_deadline_requests_cooperative_stop_without_cancelling_pee
         observed.set()
 
     delivered, counts = _stub_recovery_scans(monkeypatch, cancellable)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-        recovery_timeout_seconds=0.03,
-    )
+    dispatcher = _memory_dispatcher(recovery_timeout_seconds=0.03)
     try:
         dispatcher._recover_outcomes()
         assert delivered.wait(timeout=2) and observed.wait(timeout=2)
@@ -353,11 +350,7 @@ def test_uncancellable_scan_keeps_its_bounded_slot_after_deadline(monkeypatch):
         release.wait(timeout=5)
 
     delivered, counts = _stub_recovery_scans(monkeypatch, uncancellable)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-        recovery_timeout_seconds=0.03,
-    )
+    dispatcher = _memory_dispatcher(recovery_timeout_seconds=0.03)
     try:
         dispatcher._recover_outcomes()
         assert entered.wait(timeout=2) and delivered.wait(timeout=2)
@@ -382,10 +375,7 @@ def test_recovery_defect_is_isolated_and_does_not_spin(monkeypatch):
         raise TypeError("private upstream detail")
 
     delivered, counts = _stub_recovery_scans(monkeypatch, defect)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-    )
+    dispatcher = _memory_dispatcher()
     try:
         dispatcher._recover_outcomes()
         assert delivered.wait(timeout=2), "a faulty observer killed other recovery paths"
@@ -406,10 +396,7 @@ def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
         return original_start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", start)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-    )
+    dispatcher = _memory_dispatcher()
     try:
         dispatcher._recover_outcomes()
         assert delivered.wait(timeout=2)
@@ -432,11 +419,7 @@ def test_restart_does_not_revive_or_replace_stopped_inflight_observer(monkeypatc
         release.wait(timeout=5)
 
     delivered, counts = _stub_recovery_scans(monkeypatch, blocked)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-        poll_seconds=0.02,
-    )
+    dispatcher = _memory_dispatcher(poll_seconds=0.02)
     try:
         dispatcher.start()
         assert entered.wait(timeout=2) and delivered.wait(timeout=2)
@@ -458,11 +441,7 @@ def test_stalled_original_readback_does_not_starve_another_run_of_same_kind(monk
     from app.application.agent_orchestrator import verification_recovery
     from app.application.enterprise_cognition import outcomes
 
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-        max_workers=1,
-    )
+    dispatcher = _memory_dispatcher(max_workers=1)
     entered, completed, release = threading.Event(), threading.Event(), threading.Event()
     calls = []
 
@@ -521,11 +500,7 @@ def test_stalled_original_readback_does_not_starve_another_run_of_same_kind(monk
 
 
 def test_stalled_readbacks_keep_a_bounded_number_of_slots():
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=InMemoryTaskExecutionRepository(),
-        run_repository=InMemoryAgentRunRepository(),
-        max_workers=2,
-    )
+    dispatcher = _memory_dispatcher(max_workers=2)
     release = threading.Event()
     try:
         for index in range(2):
@@ -807,50 +782,7 @@ def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read
 def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_parent(
     trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request
 ):
-    import copy
-    import json
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-    from app.application.agent_runtime.verification_budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-    )
-    from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
-    from tests.test_application.test_xiaox_plan_revisions import (
-        _controlled_runtime_clock,
-        _time_budget_bridge,
-    )
-
-    clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(
-        trusted_actor,
-        monkeypatch,
-        tmp_path,
-        ledger_factory=admission_sessions,
-        runtime_config={},
-    )
-    scenarios._assert_time_ledger_dialect(setup, request)
-    # The old scalar can include the synchronous child's time already. Missing
-    # interval provenance cannot establish which part of this seven seconds did.
-    # Freeze the pre-interval representation before any timed child is admitted;
-    # an already-initialized ledger must never be erased to recreate an old run.
-    setup.store.update(
-        setup.run.run_id,
-        lambda _run, metadata: metadata.update(
-            runtime_config={"max_active_seconds": 40.0}, active_seconds=7.0
-        ),
-    )
-    child = scenarios._admit_deferred_timed_child(setup, monkeypatch)
-    if old_evidence == "started_attempt":
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
-        scenarios._start_original_timed_attempt(
-            setup.store.repository, queue, child, owner="pre-upgrade-worker"
-        )
-    else:
+    def complete_call(setup, child, clock):
         from app.application import get_customer_app_service
 
         monkeypatch.setattr(
@@ -877,65 +809,15 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
             "verified",
             "not_required",
         }
-    before = setup.store.repository.get(child.run_id)
-    calls = [call.to_dict() for call in before.tool_calls]
-    assert before.metadata["execution"]["active_time"]["segments"]
-    assert setup.store.get(setup.run.run_id).metadata["active_seconds"] == 7.0
 
-    # Represent the historical SQL shape at the upgrade boundary, retaining
-    # actual execution and QC evidence. Ordinary save is separately forbidden
-    # from removing this host-owned field on a newly measured task.
-    with setup.store.repository.transaction() as db:
-        row = db.get(AgentRunRecord, child.run_id)
-        payload = json.loads(row.payload_json)
-        payload["metadata"]["execution"].pop("active_time")
-        row.payload_json = json.dumps(payload, ensure_ascii=False)
-    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
-    store = XiaoxBindingStore(reopened)
-    settled = store.reconcile_active_time(setup.run.run_id)
-    accounting = settled.metadata["active_budget"]
-    assert settled.metadata["active_seconds"] == accounting["initial_seconds"] == 7.0
-    assert accounting["measured"] == []
-    assert accounting["legacy_unresolved"] == {
-        child.run_id: {
-            "reason": "missing_execution_intervals",
-            "parent_call_id": "deferred-read",
-        }
-    }
-    assert accounting["legacy_reserved_seconds"] == 23.0
-    assert settled.metadata["active_reserved_seconds"] == 23.0
-    assert runtime_time_remaining(settled.run, settled.metadata) == 0.0
-    assert runtime_time_remaining(settled.run, settled.metadata, verification=True) == 10.0
-    with pytest.raises(XiaoxBindingError) as error:
-        store.check_current(setup.run.run_id)
-    assert error.value.code == "time_reconciliation_required"
-    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls
-
-    changed = copy.deepcopy(settled.run)
-    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_unresolved"] = {}
-    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_reserved_seconds"] = 0.0
-    with pytest.raises(ValueError):
-        reopened.save(changed)
-    clock[0] += 20.0
-    started = clock[0]
-    clock[0] += 4.0
-    store.update(
-        setup.run.run_id, lambda _run, metadata: record_runtime_time(metadata, started, clock[0])
+    scenarios.check_legacy_child_time(
+        trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request, complete_call
     )
-    again = store.reconcile_active_time(setup.run.run_id)
-    assert again.metadata["active_seconds"] == 11.0
-    assert again.metadata["active_budget"]["initial_seconds"] == 7.0
-    assert again.metadata["active_budget"]["legacy_reserved_seconds"] == 23.0
-    assert runtime_time_remaining(again.run, again.metadata, verification=True) == 6.0
-    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls
 
 
 @pytest.mark.parametrize("concurrent_action", ["start", "stop"])
 def test_dispatcher_serializes_coordinator_startup(monkeypatch, concurrent_action):
-    dispatcher = AgentTaskDispatcher(
-        run_repository=InMemoryAgentRunRepository(),
-        execution_repository=InMemoryTaskExecutionRepository(),
-    )
+    dispatcher = _memory_dispatcher()
     entered, release, attempting = (threading.Event() for _ in range(3))
     launches = []
     original_start = threading.Thread.start
@@ -976,10 +858,7 @@ def test_dispatcher_serializes_coordinator_startup(monkeypatch, concurrent_actio
 
 
 def test_dispatcher_retries_start_after_thread_creation_fails(monkeypatch):
-    dispatcher = AgentTaskDispatcher(
-        run_repository=InMemoryAgentRunRepository(),
-        execution_repository=InMemoryTaskExecutionRepository(),
-    )
+    dispatcher = _memory_dispatcher()
 
     def fail_start(thread):
         raise RuntimeError("thread capacity exhausted")

@@ -563,3 +563,104 @@ def check_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_rea
     assert settled.metadata["active_budget"]["unconfirmed"] == {}
     saved = original_get(child.run_id)
     assert saved.metadata["execution"]["active_time"]["segments"][0]["finished_at"] == started + 5.0
+
+
+def check_legacy_child_time(
+    trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request, complete_call
+):
+    import copy
+    import json
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_runtime.verification_budget import (
+        record_runtime_time,
+        runtime_time_remaining,
+    )
+    from app.db.models.agent import AgentRunRecord
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    clock = _controlled_runtime_clock(monkeypatch)
+    setup = _time_budget_bridge(
+        trusted_actor,
+        monkeypatch,
+        tmp_path,
+        ledger_factory=admission_sessions,
+        runtime_config={},
+    )
+    _assert_time_ledger_dialect(setup, request)
+    # The old scalar can include the synchronous child's time already. Missing
+    # interval provenance cannot establish which part of this seven seconds did.
+    # Freeze the pre-interval representation before any timed child is admitted;
+    # an already-initialized ledger must never be erased to recreate an old run.
+    setup.store.update(
+        setup.run.run_id,
+        lambda _run, metadata: metadata.update(
+            runtime_config={"max_active_seconds": 40.0}, active_seconds=7.0
+        ),
+    )
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    if old_evidence == "started_attempt":
+        queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+        _start_original_timed_attempt(
+            setup.store.repository, queue, child, owner="pre-upgrade-worker"
+        )
+    else:
+        complete_call(setup, child, clock)
+    before = setup.store.repository.get(child.run_id)
+    calls = [call.to_dict() for call in before.tool_calls]
+    assert before.metadata["execution"]["active_time"]["segments"]
+    assert setup.store.get(setup.run.run_id).metadata["active_seconds"] == 7.0
+
+    # Represent the historical SQL shape at the upgrade boundary, retaining
+    # actual execution and QC evidence. Ordinary save is separately forbidden
+    # from removing this host-owned field on a newly measured task.
+    with setup.store.repository.transaction() as db:
+        row = db.get(AgentRunRecord, child.run_id)
+        payload = json.loads(row.payload_json)
+        payload["metadata"]["execution"].pop("active_time")
+        row.payload_json = json.dumps(payload, ensure_ascii=False)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    store = XiaoxBindingStore(reopened)
+    settled = store.reconcile_active_time(setup.run.run_id)
+    accounting = settled.metadata["active_budget"]
+    assert settled.metadata["active_seconds"] == accounting["initial_seconds"] == 7.0
+    assert accounting["measured"] == []
+    assert accounting["legacy_unresolved"] == {
+        child.run_id: {
+            "reason": "missing_execution_intervals",
+            "parent_call_id": "deferred-read",
+        }
+    }
+    assert accounting["legacy_reserved_seconds"] == 23.0
+    assert settled.metadata["active_reserved_seconds"] == 23.0
+    assert runtime_time_remaining(settled.run, settled.metadata) == 0.0
+    assert runtime_time_remaining(settled.run, settled.metadata, verification=True) == 10.0
+    with pytest.raises(XiaoxBindingError) as error:
+        store.check_current(setup.run.run_id)
+    assert error.value.code == "time_reconciliation_required"
+    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls
+
+    changed = copy.deepcopy(settled.run)
+    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_unresolved"] = {}
+    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_reserved_seconds"] = 0.0
+    with pytest.raises(ValueError):
+        reopened.save(changed)
+    clock[0] += 20.0
+    started = clock[0]
+    clock[0] += 4.0
+    store.update(
+        setup.run.run_id, lambda _run, metadata: record_runtime_time(metadata, started, clock[0])
+    )
+    again = store.reconcile_active_time(setup.run.run_id)
+    assert again.metadata["active_seconds"] == 11.0
+    assert again.metadata["active_budget"]["initial_seconds"] == 7.0
+    assert again.metadata["active_budget"]["legacy_reserved_seconds"] == 23.0
+    assert runtime_time_remaining(again.run, again.metadata, verification=True) == 6.0
+    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls

@@ -29,7 +29,8 @@ from xcagi_core import (
     RuntimeRouter,
     TurnItems,
     TurnMessages,
-    notice_scope,
+    compact_notice,
+    project_notice,
     wire_history,
     wire_turn,
 )
@@ -205,15 +206,6 @@ class _RuntimeClient:
             raise XiaoxTransportError(
                 "xiaox_invalid_event", "Invalid runtime event", outcome_unknown=True
             ) from exc
-
-
-def _notice(notice, thread_id, turn_id):
-    payload = notice["params"]
-    try:
-        return payload, notice_scope(thread_id, turn_id, payload)
-    except (TypeError, ValueError) as exc:
-        code = str(exc) if isinstance(exc, ValueError) else "xiaox_invalid_event"
-        raise XiaoxTransportError(code, "Invalid notification identity", outcome_unknown=True) from exc
 
 
 def _close_runtime_client(client, job: WindowsRuntimeJob | None = None) -> None:
@@ -470,14 +462,18 @@ class XiaoxTransport:
         self._streaming = True
         return client, subscription
 
-    async def _next_notice(self, client, subscription):
+    async def _next_notice(self, client, subscription, project, turn, state):
         # The turn deadline, not the short RPC timeout, covers real model latency.
         notice = await self._call(
             client.next_notification, subscription, timeout=self.config.turn_timeout_seconds, outcome_unknown=True
         )
         if notice is None:
             raise XiaoxTransportError("xiaox_connection_lost", "Notification EOF", outcome_unknown=True)
-        return notice
+        try:
+            return project(self.thread_id, turn, state, notice["method"], notice["params"])
+        except (TypeError, ValueError) as exc:
+            code = str(exc) if isinstance(exc, ValueError) else "xiaox_invalid_event"
+            raise XiaoxTransportError(code, "Invalid runtime notification", outcome_unknown=True) from exc
 
     def _thread_params(self, instructions: str | None) -> dict:
         if self._client is None or self.thread_id:
@@ -638,7 +634,7 @@ class XiaoxTransport:
                 yield self._event("turn/started", {"threadId": self.thread_id, "turn": result["turn"]})
                 while True:
                     try:
-                        notice = await self._next_notice(client, subscription)
+                        event = await self._next_notice(client, subscription, project_notice, self.turn_id, observations)
                     except XiaoxTransportError as exc:
                         if exc.code not in {"xiaox_connection_lost", "xiaox_request_failed", "xiaox_timeout"}:
                             raise
@@ -649,27 +645,10 @@ class XiaoxTransport:
                         for recovered in self._terminal_readback_events(terminal, observations):
                             yield recovered
                         break
-                    payload, _ = _notice(notice, self.thread_id, self.turn_id)
-                    if notice["method"] == "turn/started":
+                    if event is None:
                         continue
-                    event = self._event(notice["method"], payload)
-                    item = payload.get("item", {})
-                    if identity := item.get("id") or payload.get("itemId"):
-                        event["item_id"] = identity
-                        if notice["method"] == "item/completed":
-                            observations.finish(identity)
-                        elif notice["method"] == "item/started":
-                            observations.start(identity, item["type"])
-                        elif notice["method"] == "item/agentMessage/delta":
-                            observations.start(identity, "agentMessage")
-                    if notice["method"] == "turn/completed":
-                        turn = payload.get("turn", {})
-                        if turn.get("id") != self.turn_id or turn.get("status") not in TURN_ENDS:
-                            raise XiaoxTransportError(
-                                "xiaox_invalid_event",
-                                "Runtime completion is invalid",
-                                outcome_unknown=True,
-                            )
+                    if event["method"] == "turn/completed":
+                        turn = event["payload"]["turn"]
                         # Persist the authenticated terminal before any optional
                         # readback can block, fail, or be cancelled by the host.
                         completed = True
@@ -735,29 +714,10 @@ class XiaoxTransport:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 await self._call(client.request, "thread/compact/start", {"threadId": self.thread_id}, outcome_unknown=True)
                 while True:
-                    notice = await self._next_notice(client, subscription)
-                    payload, compact_turn = _notice(notice, self.thread_id, compact_turn)
-                    if (
-                        notice["method"] == "item/completed"
-                        and payload.get("item", {}).get("type") == "contextCompaction"
-                    ):
-                        item_id = payload["item"].get("id")
-                        if len(item_id) > 256 or (compact_item_id and compact_item_id != item_id):
-                            raise XiaoxTransportError(
-                                "xiaox_invalid_event",
-                                "Ambiguous compaction item",
-                                outcome_unknown=True,
-                            )
-                        compact_item_id = item_id
-                    if notice["method"] == "turn/completed":
-                        turn = payload.get("turn", {})
-                        if turn.get("status") != "completed" or not compact_item_id:
-                            raise XiaoxTransportError(
-                                "xiaox_compaction_failed",
-                                "Runtime compaction did not complete",
-                                outcome_unknown=True,
-                            )
-                        completed = True
+                    compact_turn, compact_item_id, completed = await self._next_notice(
+                        client, subscription, compact_notice, compact_turn, compact_item_id
+                    )
+                    if completed:
                         return {
                             "thread_id": self.thread_id,
                             "turn_id": compact_turn,
@@ -795,7 +755,9 @@ def verify_packaged_runtime() -> None:
     messages = TurnMessages()
     messages.complete("final", "XCAGI", "final_answer", True)
     messages.complete("late", "draft", "partial_answer", True)
-    if messages.response() != "XCAGI" or notice_scope("t", "", {"threadId": "t", "turnId": "a"}) != "a":
+    terminal = {"threadId": "t", "turn": {"id": "a", "status": "completed"}}
+    event = project_notice("t", "a", TurnItems(), "turn/completed", terminal)
+    if messages.response() != "XCAGI" or event["turn_id"] != "a" or event["terminal_readback_pending"]:
         raise RuntimeError("XCAGI native turn probe failed")
     with tempfile.TemporaryDirectory(prefix="xcagi-xiaox-probe-") as temporary:
         config = XiaoxTransportConfig(

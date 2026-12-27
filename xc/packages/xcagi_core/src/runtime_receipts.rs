@@ -321,6 +321,92 @@ fn legacy_http_rejection(
         && crate::outcomes::legacy_rejection(&envelopes(&output, step_outputs, true)?)?)
 }
 
+/// Preserve the frozen attempt, not the step's most recent parameters.
+/// Only the host may validate its original contract and independent report.
+#[pyfunction]
+fn settled_attempt(
+    run: &Value<'_>,
+    step: &Value<'_>,
+    call: &Value<'_>,
+    step_outputs: &Value<'_>,
+    attest: &Value<'_>,
+    rejected: &Value<'_>,
+) -> PyResult<&'static str> {
+    if step.is_none() {
+        return Ok("");
+    }
+    let state = attr!(call, "status");
+    state.hash()?;
+    if !matches!(state.extract::<&str>(), Ok("failed" | "completed")) {
+        return Ok("");
+    }
+    let output = attr!(call, "output");
+    if unknown_output(&output, step_outputs)? {
+        return Ok("");
+    }
+    let Ok(contract) = attr!(call, metadata, "verification_contract").cast_into::<PyDict>() else {
+        return Ok("");
+    };
+    let valid = |report: bool| attest.call1((run, step, call, report))?.is_truthy();
+    let (kind, confirmed) = if flag(&contract, "read_only", true)? {
+        ("read", valid(false)?)
+    } else if state.eq("failed")? {
+        (
+            "not_executed",
+            valid(false)? && rejected.call1((output,))?.is_truthy()?,
+        )
+    } else {
+        let proof = attr!(call, metadata, "verification");
+        let verified =
+            proof.is_truthy()? && proof.call_method1("get", ("status",))?.eq("verified")?;
+        ("verified_effect", verified && valid(true)?)
+    };
+    Ok(if confirmed { kind } else { "" })
+}
+
+/// Keep Python object identities for evidence and SQL keys. Validate all
+/// aliases against the first call, including strict types, before any I/O.
+#[pyfunction]
+fn receipt_index<'py>(
+    calls: &Dict<'py>,
+    ordered: &Bound<'py, PyList>,
+    snapshot: bool,
+) -> PyResult<Option<(Dict<'py>, Dict<'py>, Bound<'py, PyList>)>> {
+    let py = calls.py();
+    let groups = PyDict::new(py);
+    let heads = PyDict::new(py);
+    let bound = PyList::empty(py);
+    for id in ordered.iter() {
+        let call = calls.as_any().get_item(&id)?.cast_into::<PyDict>()?;
+        let task = call.as_any().get_item(intern!(py, "child_task_id"))?;
+        if let Some(head) = heads.get_item(&task)? {
+            if !receipt_identity_matches(&call, head.cast()?, true)? {
+                return Ok(None);
+            }
+            let members = groups.as_any().get_item(task)?;
+            members.cast::<PyList>()?.append(id)?;
+        } else {
+            groups.set_item(&task, PyList::new(py, [id])?)?;
+            heads.set_item(task, call)?;
+        }
+    }
+    if snapshot {
+        for (_, call) in &heads {
+            let row = call.cast::<PyDict>()?;
+            if dict_field!(row, "read_only").is(PyBool::new(py, true)) {
+                let run = dict_field!(row, "child_run_id");
+                if run.is_instance_of::<PyString>()
+                    && run.is_truthy()?
+                    && run.call_method0(intern!(py, "isprintable"))?.is_truthy()?
+                {
+                    bound.append(run)?;
+                }
+            }
+        }
+    }
+    Ok(Some((groups, heads, bound)))
+}
+
 /// Verify all attempts, including superseded effects, before projecting the latest.
 /// Equal dicts are not interchangeable: a boolean and the number 1 compare equal.
 #[pyfunction]
@@ -688,6 +774,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_http_failure, m)?)?;
     m.add_function(wrap_pyfunction!(legacy_http_rejection, m)?)?;
+    m.add_function(wrap_pyfunction!(settled_attempt, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_index, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_attempts, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_snapshot_matches, m)?)?;
     m.add_function(wrap_pyfunction!(rejection_history, m)?)?;

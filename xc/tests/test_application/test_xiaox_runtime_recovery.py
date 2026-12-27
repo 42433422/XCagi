@@ -6,12 +6,14 @@ import asyncio
 import copy
 import json
 import threading
+import time
 from dataclasses import asdict
 from unittest.mock import Mock
 
 import pytest
 
-from app.application.agent_runtime import gateway
+from app.application.agent_runtime import gateway, goal_verifier
+from app.application.agent_runtime.chat import runtime_chat_payload
 from app.infrastructure.xiaox import XiaoxTransportError
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
@@ -29,6 +31,10 @@ class ShutdownTransport(Transport):
         self.store.log.append("interrupt")
         if self.interrupt_error:
             raise self.interrupt_error
+
+
+def _revocation_outage(*_args, **_kwargs):
+    raise RuntimeError("injected SQL revocation outage")
 
 
 def _fail_terminal_write(monkeypatch, store, error):
@@ -65,8 +71,6 @@ def _exhaust_review_budget(store, prefix=""):
 def test_owned_deadline_interrupts_verification_without_cancelling_worker(
     setup_runtime, monkeypatch
 ):
-    import time
-
     from app.application.tool_execution_deadline import invocation_deadline
 
     invoke, _ = setup_runtime
@@ -98,8 +102,6 @@ def test_owned_deadline_interrupts_verification_without_cancelling_worker(
 
 
 def test_paused_verification_resumes_only_its_frozen_candidate(setup_runtime, monkeypatch):
-    from app.application.agent_runtime import goal_verifier
-
     invoke, _ = setup_runtime
     store = Store(rows=[receipt()])
     original_verifier = goal_verifier.verify_runtime_goal
@@ -130,7 +132,6 @@ def test_paused_verification_resumes_only_its_frozen_candidate(setup_runtime, mo
 
 
 def test_third_recoverable_verification_failure_is_terminal(setup_runtime, monkeypatch):
-    from app.application.agent_runtime import goal_verifier
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     invoke, _ = setup_runtime
@@ -175,9 +176,6 @@ def test_original_active_time_controls_verification_recovery_not_waiting_wall_ti
     monkeypatch,
     exhausted,
 ):
-    import time
-
-    from app.application.agent_runtime import goal_verifier
 
     invoke, config = setup_runtime
     store = Store(rows=[receipt()])
@@ -220,7 +218,6 @@ def test_recovered_missing_goals_reach_next_execution_only_with_a_review_budget(
     monkeypatch,
     verification_calls_remaining,
 ):
-    from app.application.agent_runtime import goal_verifier
     from app.domain.task_lifecycle.agent_runtime_contract import (
         build_goal_contract,
         canonical_digest,
@@ -284,8 +281,6 @@ def test_recovered_missing_goals_reach_next_execution_only_with_a_review_budget(
 def test_review_calls_consumed_by_format_repair_stop_same_turn_compensation(
     setup_runtime, monkeypatch
 ):
-    from app.application.agent_runtime import goal_verifier
-
     invoke, _ = setup_runtime
     store = Store(rows=[receipt()])
     store.review_missing = True
@@ -498,10 +493,7 @@ def test_failed_revocation_still_interrupts_the_runtime(setup_runtime, monkeypat
         error=XiaoxTransportError("xiaox_connection_lost", "lost", outcome_unknown=True),
     )
 
-    def unavailable(*_args, **_kwargs):
-        raise RuntimeError("injected SQL revocation outage")
-
-    monkeypatch.setattr(store, "close", unavailable)
+    monkeypatch.setattr(store, "close", _revocation_outage)
     with pytest.raises(RuntimeError, match="SQL revocation outage"):
         asyncio.run(invoke(store, transport))
     assert "interrupt" in store.log
@@ -549,10 +541,7 @@ def test_cancellation_survives_revocation_and_terminal_write_failure(
     store = Store(rows=[receipt(status="unknown", verified=False, success=False)])
     transport = ShutdownTransport(store, events=completed()[:1], hang=True)
 
-    def unavailable(*_args, **_kwargs):
-        raise RuntimeError("injected SQL revocation outage")
-
-    monkeypatch.setattr(store, "close", unavailable)
+    monkeypatch.setattr(store, "close", _revocation_outage)
     if fail_terminal_write:
         _fail_terminal_write(monkeypatch, store, RuntimeError("injected terminal-write outage"))
 
@@ -799,7 +788,6 @@ def test_gateway_database_pool_timeout_has_safe_diagnostic(setup_gateway, monkey
     assert result["failure_stage"] == "runtime_storage"
     assert result["failure_kind"] == "database_pool_timeout"
     assert "execution_started" not in result
-    from app.application.agent_runtime.chat import runtime_chat_payload
 
     reply = runtime_chat_payload(result)
     assert "数据库连接池等待超时" in reply["response"]
@@ -812,7 +800,6 @@ def test_gateway_database_pool_timeout_has_safe_diagnostic(setup_gateway, monkey
 
 
 def test_gateway_executor_exception_does_not_claim_no_execution(setup_gateway, monkeypatch):
-    from app.application.agent_runtime.chat import runtime_chat_payload
 
     async def fail(**_kwargs):
         raise ConnectionError("private transport details")

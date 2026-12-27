@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from xcagi_core import TurnMessages
+from xcagi_core import AgentTurn, reserve_turn_retry
 
 from app.application.agent_orchestrator import run_events, run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
@@ -73,8 +73,8 @@ from app.domain.task_lifecycle.react_progress import (
     requires_actions,
     review_signature,
 )
+from app.infrastructure.xiaox import lifecycle
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
-from app.infrastructure.xiaox.lifecycle import METHODS
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
 from app.infrastructure.xiaox.transport import XiaoxTransportError
@@ -84,7 +84,6 @@ if TYPE_CHECKING:
     from app.infrastructure.xiaox import XiaoxTransportConfig
 
 _CONTROL_POLL_SECONDS = 2.0  # Cross-process changes and expiring credentials.
-_MAX_TOOL_EVIDENCE_RETRIES = 2
 logger = logging.getLogger(__name__)
 
 
@@ -242,19 +241,7 @@ async def run_xiaox_agent(
         def reserve(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal consumed
             store._validate_current(run, metadata, generation)
-            if not evidence:
-                consumed = metadata.get("goal_format_retry_used", False) is False
-                if consumed:
-                    metadata["goal_format_retry_used"] = True
-                return
-            # Older runs recorded only whether the first retry was used.
-            count = metadata.get("tool_evidence_retry_count")
-            if count is None:
-                count = int(bool(metadata.get("tool_evidence_retry_used")))
-            consumed = type(count) is int and 0 <= count < _MAX_TOOL_EVIDENCE_RETRIES
-            if consumed:
-                metadata["tool_evidence_retry_count"] = count + 1
-                metadata["tool_evidence_retry_used"] = True
+            consumed = reserve_turn_retry(metadata, evidence)
 
         mutate(reserve)
         return consumed
@@ -1212,10 +1199,8 @@ async def run_xiaox_agent(
 
             binding = mutate(bind_goal)
         if not verification_only and not binding.run.metadata["xiaox_runtime"].get("waiting_input"):
-            from app.infrastructure.xiaox.lifecycle import require_settled_runtime_attempt
-
             # Preserve native-turn reconciliation; semantic inventory is not an execution prerequisite.
-            require_settled_runtime_attempt(binding.run.metadata["xiaox_runtime"])
+            lifecycle.require_settled_runtime_attempt(binding.run.metadata["xiaox_runtime"])
             if checkpoint_source == "independent_goal_inventory":
                 from app.infrastructure.xiaox.model_checkpoint import resume_stored_inventory
 
@@ -1464,6 +1449,17 @@ async def run_xiaox_agent(
                         action_schema = await asyncio.to_thread(plan_delivery_schema, binding)
                     limits = binding.run.metadata["xiaox_runtime"][CONTROL_KEY]["limits"]
                     max_turns = limits["execution"] + limits["repair"]
+
+                    def refresh_lease() -> None:
+                        with observe_read_completion(run_id):
+                            store.observe_model_turn(grant.model_token)
+
+                    def prior_item(turn_id, identity, item):
+                        ledger = store.get(run_id).metadata.get("lifecycle") or {}
+                        previous = (ledger.get("turns") or {}).get(turn_id, {})
+                        prior = (previous.get("items") or {}).get(identity, {})
+                        return prior.get("type") == item.get("type"), lifecycle.native_snapshot_item_terminal(item)
+
                     for attempt in range(max_turns):
 
                         def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
@@ -1483,7 +1479,7 @@ async def run_xiaox_agent(
                             admit=admit,
                         )
                         public_text = ""
-                        messages = TurnMessages()
+                        turn = AgentTurn(thread_id)
                         result.pop("goal_response", None)
                         runtime_status = "running"
                         if goal_feedback is not None:
@@ -1494,8 +1490,6 @@ async def run_xiaox_agent(
                             stream = active.stream_turn(text)
                         iterator = stream.__aiter__()
                         pending = asyncio.ensure_future(anext(iterator))
-                        turn_id = ""
-                        terminal_readback_pending = False
                         wake = run_events.watch_control(run_id)
                         deadline_check = time.monotonic() + _CONTROL_POLL_SECONDS
                         try:
@@ -1507,15 +1501,14 @@ async def run_xiaox_agent(
                                 if wake in done or time.monotonic() >= deadline_check:
                                     run_events.unwatch_control(wake)
                                     wake = run_events.watch_control(run_id)
-                                    with observe_read_completion(run_id):
-                                        store.observe_model_turn(grant.model_token)
+                                    refresh_lease()
                                     deadline_check = time.monotonic() + _CONTROL_POLL_SECONDS
                                 if pending not in done:
                                     continue
                                 try:
                                     event = pending.result()
                                 except StopAsyncIteration:
-                                    if terminal_readback_pending:
+                                    if turn.readback:
                                         break
                                     raise XiaoxTransportError(
                                         "xiaox_native_stream_incomplete",
@@ -1532,50 +1525,8 @@ async def run_xiaox_agent(
                                         "原生事件传输中断，原业务效果待核对",
                                         outcome_unknown=True,
                                     ) from None
-                                if event.get("method") not in (
-                                    "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
-                                ):
-                                    with observe_read_completion(run_id):
-                                        store.observe_model_turn(grant.model_token)
-                                if event.get("thread_id") != thread_id:
-                                    raise XiaoxBindingError(
-                                        "binding_conflict", "运行事件不属于当前会话"
-                                    )
-                                event_turn = str(event.get("turn_id") or "")
-                                if turn_id and event_turn and event_turn != turn_id:
-                                    raise XiaoxBindingError(
-                                        "binding_conflict", "运行事件不属于当前轮次"
-                                    )
-                                turn_id = turn_id or event_turn
-                                method, payload = event.get("method"), event.get("payload") or {}
-                                item = payload.get("item") or {}
-                                if terminal_readback_pending:
-                                    from app.infrastructure.xiaox.lifecycle import (
-                                        native_snapshot_item_terminal,
-                                    )
-
-                                    identity = item.get("id") or event.get("item_id")
-                                    ledger = store.get(run_id).metadata.get("lifecycle") or {}
-                                    prior_item = (
-                                        (ledger.get("turns") or {}).get(turn_id, {}).get("items")
-                                        or {}
-                                    ).get(identity, {})
-                                    observed = prior_item.get("type") == item.get("type") or (
-                                        item.get("type") == "agentMessage"
-                                        and messages.pending(identity)
-                                    )
-                                    if (
-                                        method != "item/completed"
-                                        or event.get("observation_source") != "native_snapshot"
-                                        or not identity
-                                        or not observed
-                                        or not native_snapshot_item_terminal(item)
-                                    ):
-                                        raise XiaoxBindingError(
-                                            "runtime_event_conflict",
-                                            "终态后仅允许原生已观察条目回读",
-                                        )
-                                if method in METHODS:
+                                method = turn.observe(event, refresh_lease, prior_item, XiaoxBindingError)
+                                if method in lifecycle.METHODS:
                                     # Commit native identity and monotonic lifecycle facts
                                     # before projecting text or progress to any consumer.
                                     # Host feedback attempts are not SDK turn identities.
@@ -1593,22 +1544,14 @@ async def run_xiaox_agent(
                                     result["trajectory"].append(
                                         {"round": attempt + 1, "host_attempt": attempt + 1, "event": method, **data}
                                     )
-                                if method == "turn/started":
-                                    result.update(turn_id=turn_id, rounds=attempt + 1)
-                                if method == "item/agentMessage/delta":
-                                    messages.delta(event.get("item_id") or payload.get("itemId") or "message")
-                                elif method == "item/completed" and item.get("type") == "agentMessage":
-                                    messages.complete(
-                                        item.get("id") or event.get("item_id") or "message",
-                                        str(item.get("text") or ""),
-                                        item.get("phase"),
-                                        data["status"] == "completed",
-                                    )
+                                    turn.commit(event, data)
+                                    if method == "turn/started":
+                                        result.update(turn_id=turn.turn_id, rounds=attempt + 1)
+                                    if on_event is not None:
+                                        emitted = on_event(_public_event(method, data))
+                                        if inspect.isawaitable(emitted):
+                                            await emitted
                                 if method == "turn/plan/updated":
-                                    from app.infrastructure.xiaox.lifecycle import (
-                                        RuntimeEventUnchanged,
-                                    )
-
                                     plan_observation = None
 
                                     def record_plan(
@@ -1619,35 +1562,22 @@ async def run_xiaox_agent(
                                             run, metadata, event, round_number=attempt + 1
                                         )
                                         if plan_observation is None:
-                                            raise RuntimeEventUnchanged
+                                            raise lifecycle.RuntimeEventUnchanged
 
                                     try:
                                         store.update(run_id, record_plan, generation=generation)
-                                    except RuntimeEventUnchanged:
+                                    except lifecycle.RuntimeEventUnchanged:
                                         pass
                                     if plan_observation is not None:
                                         result["trajectory"].append(
                                             {"event": method, **plan_observation}
                                         )
-                                if on_event is not None and method in METHODS:
-                                    emitted = on_event(_public_event(method, data))
-                                    if inspect.isawaitable(emitted):
-                                        await emitted
                                 if method == "turn/completed":
                                     runtime_status = data["status"]
-                                    from app.infrastructure.xiaox.lifecycle import (
-                                        native_item_completion_missing,
-                                        require_settled_runtime_attempt,
-                                    )
-
                                     terminal_metadata = store.get(run_id).run.metadata["xiaox_runtime"]
-                                    if not native_item_completion_missing(terminal_metadata):
-                                        require_settled_runtime_attempt(terminal_metadata)
-                                    terminal_readback_pending = (
-                                        runtime_status == "completed"
-                                        and event.get("terminal_readback_pending") is True
-                                    )
-                                    if not terminal_readback_pending:
+                                    if not lifecycle.native_item_completion_missing(terminal_metadata):
+                                        lifecycle.require_settled_runtime_attempt(terminal_metadata)
+                                    if not turn.readback:
                                         break
                                 pending = asyncio.ensure_future(anext(iterator))
                         finally:
@@ -1659,23 +1589,18 @@ async def run_xiaox_agent(
                                 await close_iterator()
                         if runtime_status != "completed":
                             break
-                        from app.infrastructure.xiaox.lifecycle import (
-                            native_item_completion_missing,
-                        )
-
-                        # A completed turn alone cannot authorize delta-only or unfinished items.
+                        # No delta-only message or unfinished tool can authorize an answer.
                         completed = store.get(run_id).run.metadata["xiaox_runtime"]
-                        if native_item_completion_missing(completed) or messages.unsettled():
+                        if lifecycle.native_item_completion_missing(completed) or (output := turn.response()) is None:
                             result["native_item_completion_missing"] = True
-                            public_text = ""
                             break
-                        public_text = output = messages.response()
+                        public_text = output
                         rows = store.receipt_snapshot(run_id)
                         with observe_read_completion(run_id):
                             binding = store.update(
                                 run_id,
                                 lambda run, _metadata: record_runtime_progress(
-                                    run, rows, turn_id=turn_id
+                                    run, rows, turn_id=turn.turn_id
                                 ),
                                 generation=generation,
                             )

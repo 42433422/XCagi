@@ -58,18 +58,17 @@ fn dispatch_candidates<'py>(
     } else {
         None
     };
+    let state_key = intern!(py, "state");
     for (id, row) in rows.iter() {
-        let state = row.getattr(intern!(py, "state"))?;
-        if state.eq(intern!(py, "waiting_approval"))? {
-            approvals.append(row)?;
-            continue;
-        }
-        if target.as_ref().is_some_and(|v| !v.is(&row)) {
-            continue;
-        }
-        let recovered = match state.extract::<&str>().ok() {
-            Some("queued") => false,
-            Some(s) if leased(s) => true,
+        let state = row.getattr(state_key)?;
+        let recovered = match state.extract::<&str>() {
+            Ok("waiting_approval") => {
+                approvals.append(row)?;
+                continue;
+            }
+            _ if target.as_ref().is_some_and(|v| !v.is(&row)) => continue,
+            Ok("queued") => false,
+            Ok(s) if leased(s) => true,
             _ => continue,
         };
         if !tenant.is_none() && !row.getattr(intern!(py, "tenant_id"))?.eq(tenant)? {

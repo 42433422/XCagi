@@ -28,6 +28,35 @@ from tests.test_application.test_xiaox_tools import (
 )
 
 
+def _record(step, output, **fields):
+    return ToolCall(
+        step.step_id, step.node_id, step.tool_id, step.action,
+        status=step.status, output=output, **fields,
+    )
+
+
+def _write_child(step, record, *, status, message, **node_fields):
+    operation = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
+    child = AgentRun(
+        "owner", message, run_id="original", status=status, steps=[step], tool_calls=[record],
+        metadata={
+            "runtime_context": {"tenant_id": "tenant", "parent_run_id": "parent"},
+            "task_context": {"task_id": "task"},
+            "plan": {"nodes": [{"node_id": step.node_id, **node_fields, **operation}]},
+        },
+    )
+    return child, {
+        "child_task_id": "task",
+        "child_run_id": child.run_id,
+        "fingerprint": canonical_digest(operation),
+        **operation,
+    }
+
+
+def _read_receipt(repository, **call):
+    return receipts.read_call_receipt(XiaoxBindingStore(repository), _receipt_binding(), call)
+
+
 def _revised_failure(trusted_actor, monkeypatch):
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
@@ -53,15 +82,7 @@ def _revised_failure(trusted_actor, monkeypatch):
             output=copy.deepcopy(output),
             status="completed" if action == "query" else "failed",
         )
-        record = ToolCall(
-            step.step_id,
-            step.node_id,
-            step.tool_id,
-            step.action,
-            params=copy.deepcopy(step.params),
-            status=step.status,
-            output=copy.deepcopy(output),
-        )
+        record = _record(step, copy.deepcopy(output), params=copy.deepcopy(step.params))
         run.steps.append(step)
         run.tool_calls.append(record)
         context = {**actor.context, "run_id": run.run_id, "step_id": step.step_id}
@@ -177,23 +198,9 @@ def test_no_effect_receipt_requires_original_frozen_binding(monkeypatch):
     ],
 )
 def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output, reopened):
-    operation = {"tool_id": "customers", "action": "ensure_exists", "params": {}}
     step = AgentStep("write", "customers", "ensure_exists", status="failed", output=output)
-    record = ToolCall(
-        step.step_id, step.node_id, step.tool_id, step.action, status="failed", output=output
-    )
-    child = AgentRun(
-        status=status,
-        user_id="owner",
-        message="Check the original write",
-        run_id="original",
-        metadata={
-            "runtime_context": {"tenant_id": "tenant", "parent_run_id": "parent"},
-            "task_context": {"task_id": "task"},
-            "plan": {"nodes": [{"node_id": "write", "depends_on": [], **operation}]},
-        },
-        steps=[step],
-        tool_calls=[record],
+    child, call = _write_child(
+        step, _record(step, output), status=status, message="Check the original write", depends_on=[]
     )
     if reopened:
         child = agent_run_from_dict(child.to_dict())
@@ -204,17 +211,7 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output, 
     )
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = child
-    binding = _receipt_binding()
-    result = receipts.read_call_receipt(
-        XiaoxBindingStore(repository),
-        binding,
-        {
-            "child_task_id": "task",
-            "child_run_id": "original",
-            "fingerprint": canonical_digest(operation),
-            **operation,
-        },
-    )
+    result = _read_receipt(repository, **call)
     assert result["task_id"] == "task" and result["run_id"] == "original"
     assert result["status"] == "unknown"
     assert result["success"] is False and result["verified"] is False
@@ -227,7 +224,6 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output, 
     "conflict", ["none", "partial", "nested_success", "unknown", "other_attempt"]
 )
 def test_legacy_http_rejection_does_not_create_replay_authority(conflict):
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.agent_runtime_results import receipt_settled_failure
 
     output = {"success": False, "status_code": 403, "data": {"message": "denied"}}
@@ -237,56 +233,19 @@ def test_legacy_http_rejection_does_not_create_replay_authority(conflict):
         output["data"]["result"] = {"success": True}
     elif conflict == "unknown":
         output["outcome"] = "unknown"
-    child = AgentRun("owner", "Create the original customer", run_id="original", status="completed")
-    child.metadata.update(
-        runtime_context={"tenant_id": "tenant", "parent_run_id": "parent"},
-        task_context={"task_id": "task"},
-    )
     step = AgentStep(
-        "write",
-        "customers",
-        "create",
-        params={"unit_name": "fixture"},
-        status="completed",
-        output=output,
+        "write", "customers", "create",
+        params={"unit_name": "fixture"}, status="completed", output=output,
     )
-    record = ToolCall(
-        step.step_id,
-        step.node_id,
-        step.tool_id,
-        step.action,
-        params=step.params,
-        status="completed",
-        output=output,
+    child, call = _write_child(
+        step, _record(step, output, params=step.params),
+        status="completed", message="Create the original customer",
     )
-    child.steps, child.tool_calls = [step], [record]
-    operation = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
-    child.metadata["plan"] = {"nodes": [{"node_id": step.node_id, **operation}]}
     if conflict == "other_attempt":
-        child.tool_calls.append(
-            ToolCall(
-                step.step_id,
-                step.node_id,
-                step.tool_id,
-                step.action,
-                params=step.params,
-                status="completed",
-                output=copy.deepcopy(output),
-            )
-        )
+        child.tool_calls.append(_record(step, copy.deepcopy(output), params=step.params))
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = child
-    binding = _receipt_binding()
-    result = receipts.read_call_receipt(
-        XiaoxBindingStore(repository),
-        binding,
-        {
-            "child_task_id": "task",
-            "child_run_id": child.run_id,
-            "fingerprint": canonical_digest(operation),
-            **operation,
-        },
-    )
+    result = _read_receipt(repository, **call)
     assert result["status"] == ("failed" if conflict == "none" else "unknown")
     assert result["verified"] is False and result["retryable"] is False
     assert result["reconciliation_required"] is (conflict != "none")
@@ -319,15 +278,8 @@ def _receipt_binding():
 def test_missing_bound_child_cannot_adopt_current_attempt_or_report_claimed():
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = None
-    result = receipts.read_call_receipt(
-        XiaoxBindingStore(repository),
-        _receipt_binding(),
-        {
-            "child_task_id": "task",
-            "child_run_id": "original",
-            "state": "claimed",
-            "generation": 1,
-        },
+    result = _read_receipt(
+        repository, child_task_id="task", child_run_id="original", state="claimed", generation=1
     )
     assert result["run_id"] == "original"
     assert result["status"] == "unknown"
@@ -345,11 +297,7 @@ def test_unbound_receipt_cannot_adopt_multiple_admissions(attempt, run_count):
         run_count=run_count,
         active_run_id="replacement",
     )
-    result = receipts.read_call_receipt(
-        XiaoxBindingStore(repository),
-        _receipt_binding(),
-        {"child_task_id": "task", "state": "claimed", "generation": 1},
-    )
+    result = _read_receipt(repository, child_task_id="task", state="claimed", generation=1)
     assert result["status"] == "unknown"
     assert result["retryable"] is False
     repository.get.assert_not_called()
@@ -365,10 +313,6 @@ def test_lost_binding_ack_can_read_only_the_single_original_admission():
     )
     repository.get.return_value = SimpleNamespace(user_id="other", metadata={})
     with pytest.raises(receipts.XiaoxBindingError) as exc:
-        receipts.read_call_receipt(
-            XiaoxBindingStore(repository),
-            _receipt_binding(),
-            {"child_task_id": "task", "state": "claimed", "generation": 1},
-        )
+        _read_receipt(repository, child_task_id="task", state="claimed", generation=1)
     assert exc.value.code == "owner_changed"
     repository.get.assert_called_once_with("original")

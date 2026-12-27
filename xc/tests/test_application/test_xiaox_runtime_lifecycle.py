@@ -346,6 +346,18 @@ def test_native_terminal_commits_before_optional_message_readback(setup_runtime,
     assert exit_event.data["native_terminal_observed"] is True
 
 
+@pytest.mark.parametrize("identity", [None, 7, ["invalid"]])
+def test_readback_requires_valid_item_identity(setup_runtime, identity, caplog):
+    start, message, finish = completed("不得发布")
+    finish["terminal_readback_pending"] = True
+    message["observation_source"] = "native_snapshot"
+    message["item_id"] = message["payload"]["item"]["id"] = identity
+    store, _, result = _reply(setup_runtime, [start, started_message(), finish, message])
+    _assert_unsettled_reply(result)
+    assert "终态后仅允许原生已观察条目回读" in caplog.text
+    assert not any(row.event_type == "runtime.xiaox.item.completed" for row in store.run.events)
+
+
 def test_feedback_projection_uses_committed_item_status_and_event_identity(setup_runtime):
     start, message, finish = completed("原任务已核对")
     # Extra turn metadata must not override the actual completed item.

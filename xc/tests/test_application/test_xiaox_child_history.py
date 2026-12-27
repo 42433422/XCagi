@@ -5,16 +5,28 @@ import json
 
 import pytest
 
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.db.models.agent import AgentRunRecord
-from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.hierarchy_tools import _task_workspace_parent_context
 from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
 from app.infrastructure.xiaox.receipts import call_feedback
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_plan_revisions import _failed_native_child
-from tests.test_application.test_xiaox_tools import _invoke
+from tests.test_application.test_xiaox_tools import (
+    _customer_query,
+    _drop_child_ack,
+    _original_customer_request,
+    _reopen_sql_store,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
+
+
+def _damage_and_reopen(setup, run_id, damage):
+    with setup.actor.factory.begin() as db:
+        row = db.get(AgentRunRecord, run_id)
+        payload = json.loads(row.payload_json)
+        payload["metadata"].update(damage)
+        row.payload_json = json.dumps(payload)
+    return _reopen_sql_store(setup)
 
 
 @pytest.mark.parametrize(
@@ -43,27 +55,11 @@ def test_damaged_child_cannot_interrupt_native_receipt_snapshot(bridge_setup, da
     setup = bridge_setup
     children = {}
     for key in ("lookup", "refine"):
-        reply = _invoke(
-            setup.bridge,
-            setup.grant.mcp_token,
-            "execute_action",
-            {
-                "tool_id": "customers",
-                "action": "query",
-                "params": {"keyword": key},
-                "call_id": key,
-            },
-        )
+        reply = _customer_query(setup.bridge, setup.grant, key, call_id=key)
         assert reply["verified"] is True
         children[key] = reply["run_id"]
 
-    with setup.actor.factory.begin() as db:
-        row = db.get(AgentRunRecord, children["lookup"])
-        payload = json.loads(row.payload_json)
-        payload["metadata"].update(damage)
-        row.payload_json = json.dumps(payload)
-
-    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory))
+    reopened = _damage_and_reopen(setup, children["lookup"], damage)
     before = reopened.get(setup.run.run_id).run.metadata["ai_cost_units_total"]
     for _ in range(2):
         results = {
@@ -102,28 +98,10 @@ def test_damaged_child_cannot_interrupt_native_receipt_snapshot(bridge_setup, da
 )
 def test_damaged_history_cannot_supply_a_lost_binding(bridge_setup, damage):
     setup = bridge_setup
-    original = _invoke(
-        setup.bridge,
-        setup.grant.mcp_token,
-        "execute_action",
-        {
-            "call_id": "original",
-            "tool_id": "customers",
-            "action": "create",
-            "params": {"unit_name": "fixture"},
-        },
-    )
+    original = _original_customer_request(setup)
     assert original["pending_approval"] is True
-    setup.store.update(
-        setup.run.run_id,
-        lambda _run, metadata: metadata["calls"]["original"].update(child_run_id=""),
-    )
-    with setup.actor.factory.begin() as db:
-        row = db.get(AgentRunRecord, original["run_id"])
-        payload = json.loads(row.payload_json)
-        payload["metadata"].update(damage)
-        row.payload_json = json.dumps(payload)
-    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory))
+    setup.store.update(setup.run.run_id, _drop_child_ack)
+    reopened = _damage_and_reopen(setup, original["run_id"], damage)
     snapshot = reopened.receipt_snapshot(setup.run.run_id)[0]
     assert snapshot["child_run_id"] == snapshot["receipt"]["run_id"] == ""
     assert snapshot["receipt"]["status"] == "unknown"
@@ -179,9 +157,6 @@ def test_revised_receipt_keeps_exact_history_version_contract(version):
     "nodes", [[], 1, "x", {"0": {}}, [None], ["x"], [[]], [1], [{"node_id": []}]]
 )
 def test_revision_matcher_rejects_damaged_graph_without_changing_original(position, nodes):
-    from app.infrastructure.xiaox.hierarchy_tools import _task_workspace_parent_context
-    from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
-
     child, parent, call = _revision_pair()
     assert revised_receipt_matches(child, call)
     assert not revised_receipt_matches(child, {**call, "fingerprint": "different"})
@@ -199,8 +174,6 @@ def test_revision_matcher_rejects_damaged_graph_without_changing_original(positi
 
 @pytest.mark.parametrize("damage", ["nodes", "steps", "dependencies", "empty"])
 def test_same_fingerprint_still_requires_one_active_step_per_node(damage):
-    from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
-
     child, _, call = _revision_pair()
     nodes = child.metadata["plan"]["nodes"]
     if damage == "nodes":
@@ -237,7 +210,7 @@ def test_revised_receipt_and_workspace_require_readable_original_and_active_plan
     child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
     setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
     setup.bridge.orchestrator.execute_dispatched_run(child.run_id)
-    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory))
+    reopened = _reopen_sql_store(setup)
     parent = reopened.get(setup.run.run_id).run
     call = parent.metadata["xiaox_runtime"]["calls"]["original"]
     restored = reopened.repository.get(child.run_id)

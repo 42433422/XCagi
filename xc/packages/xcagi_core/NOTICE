@@ -1,6 +1,8 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted ItemStarted, ItemCompleted and TurnCompleted processing from
+exec/src/event_processor_with_jsonl_output.rs, retaining scoped receipt checks and late readback.
 XCAGI adapted request correlation from app-server-client/src/remote.rs and stdio approval
 responses from sdk/python/src/openai_codex/client.py. XCAGI adapted codex-rs/core/src/stream_events_utils.rs, sdk/python/src/openai_codex/_run.py,
 the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,
