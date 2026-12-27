@@ -339,7 +339,204 @@ fn surface_policy(
         && digest(&assertion, "before_snapshot_sha256")?)
 }
 
+/// Match the frozen declaration and the resolved execution alias independently.
+/// The host retains precedence, authorization and the original ledger reader.
+#[pyfunction]
+fn readback_routes(raw: (&str, &str), target: (&str, &str)) -> (&'static str, &'static str) {
+    let declared = match raw {
+        (tool, action) if tool.starts_with("mod__") && !action.starts_with("query_") => "mod",
+        ("excel_analysis", "read" | "structure" | "query" | "statistics" | "aggregate") => {
+            "workbook"
+        }
+        ("catalog_products_v1", "append_price" | "correct_price") => "catalog",
+        ("enterprise_cognition", "bind_goal" | "plan" | "evaluate") => "cognition",
+        ("document_template", "create" | "update" | "delete") => "template",
+        ("shipment_records", "create" | "update" | "delete") => "shipment",
+        (
+            "inventory",
+            "stock_in" | "stock_out" | "transfer" | "setup_warehouse" | "inventory_count",
+        ) => "inventory",
+        ("dataset_rag", "rebuild_index" | "cancel_rebuild") => "rebuild",
+        ("customers", "update" | "delete" | "batch_delete") => "customer_write",
+        ("memory_v2", "propose_candidate" | "confirm" | "reject" | "correct" | "delete") => {
+            "memory"
+        }
+        _ => "",
+    };
+    let resolved = match target {
+        ("conversation_history", "read_attachment") => "attachment",
+        ("sales", "execute_closed_loop" | "verify_closed_loop") => "sales_loop",
+        ("kellai", "send") => "delivery",
+        ("excel_import", "office_stage") => "stage",
+        ("business_db", "write") => "business_write",
+        ("sales", "query" | "list" | "get_orders")
+        | ("business_db", "read" | "query" | "list")
+        | ("customers", "query")
+        | ("products", "query" | "exists")
+        | ("materials" | "shipment_records", "query" | "list") => "business_read",
+        ("dataset_rag", "ingest_document" | "rollback_version" | "delete_document") => "document",
+        ("elt_import", "preview") => "preview",
+        ("elt_import", "execute") => "import",
+        ("customers" | "products", "create") => "creation",
+        ("reports" | "excel_analysis" | "customers" | "shipment_records", "export")
+        | ("generate_office_document", "execute")
+        | ("shipment_orders", "generate") => "file",
+        _ => "",
+    };
+    (declared, resolved)
+}
+
+/// The host validates each tool's dynamic JSON schema separately. This fixed
+/// readback protocol accepts extra fields but never an empty verified claim.
+#[pyfunction]
+fn readback_policy(report: &Row<'_>) -> PyResult<&'static str> {
+    let invalid = "verification_evidence_invalid";
+    let verified = text(report, "status", "verified")?;
+    let inconclusive = text(report, "status", "inconclusive")?;
+    let rows = dict_field!(report, "checks");
+    let Ok(items) = rows.cast::<PyList>() else {
+        return Ok(invalid);
+    };
+    if items.len() > 64
+        || !nonempty(report, &["code"])?
+        || !(verified || inconclusive || text(report, "status", "failed")?)
+    {
+        return Ok(invalid);
+    }
+    let mut missing = items.is_empty();
+    let mut failed = false;
+    for item in items {
+        let Ok(check) = item.cast::<PyDict>() else {
+            return Ok(invalid);
+        };
+        let Some(facts) = child(check, "evidence")? else {
+            return Ok(invalid);
+        };
+        let passed = text(check, "status", "passed")?;
+        let failure = text(check, "status", "failed")?;
+        if !nonempty(check, &["source", "check_id"])?
+            || !(passed || failure || text(check, "status", "unavailable")?)
+        {
+            return Ok(invalid);
+        }
+        missing |= !passed || facts.is_empty();
+        failed |= failure;
+    }
+    let unavailable = text(report, "code", "result_verifier_unavailable")?;
+    Ok(match () {
+        _ if verified && missing => "verification_evidence_missing",
+        _ if verified && unavailable => "unavailable_verified",
+        _ if verified => "verified",
+        _ if inconclusive && unavailable && !failed => "contract_only",
+        _ => "retain",
+    })
+}
+
+/// Observation requires a host check ID. A continuation instead binds the
+/// proposed switches to the original accepted call, checked before this gate.
+#[pyfunction]
+fn preview_proof(
+    report: &Bound<'_, PyAny>,
+    output: &Bound<'_, PyAny>,
+    protocol: &str,
+    continuation: bool,
+) -> PyResult<bool> {
+    let (Ok(row), Ok(result)) = (report.cast::<PyDict>(), output.cast::<PyDict>()) else {
+        return Ok(false);
+    };
+    if !text(row, "status", "verified")? || !text(row, "code", "result_preview_verified")? {
+        return Ok(false);
+    }
+    let changes = if continuation {
+        let Some(changes) = child(result, "resume_params")? else {
+            return Ok(false);
+        };
+        if changes.is_empty()
+            || changes.len()
+                != usize::from(flag(&changes, "valid_rows_only", true)?)
+                    + usize::from(flag(&changes, "accept_suggested", true)?)
+        {
+            return Ok(false);
+        }
+        Some(changes)
+    } else {
+        if !text(row, "protocol", protocol)?
+            || !flag(row, "accepted", true)?
+            || !flag(result, "success", true)?
+        {
+            return Ok(false);
+        }
+        None
+    };
+    let checks = dict_field!(row, "checks");
+    let Ok(checks) = checks.cast::<PyList>() else {
+        return Ok(false);
+    };
+    for value in checks {
+        let Ok(check) = value.cast::<PyDict>() else {
+            if continuation {
+                return Ok(false);
+            }
+            continue;
+        };
+        if !text(check, "source", "elt_preview")? || !text(check, "status", "passed")? {
+            continue;
+        }
+        let Some(facts) = child(check, "evidence")? else {
+            if continuation && check.contains("evidence")? {
+                return Ok(false);
+            }
+            continue;
+        };
+        if text(&facts, "scope", "preview_only")?
+            && flag(&facts, "business_effect_verified", false)?
+            && match &changes {
+                Some(changes) => dict_field!(&facts, "resume_params").eq(changes)?,
+                None => text(check, "check_id", "elt_preview")?,
+            }
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[pyfunction]
+fn verification_totals(reports: Vec<Row<'_>>) -> PyResult<(&'static str, bool, usize, usize)> {
+    let priority = [
+        "failed",
+        "inconclusive",
+        "pending",
+        "not_verified",
+        "verified",
+        "not_required",
+    ];
+    let mut rank = if reports.is_empty() { 3 } else { 5 };
+    let (mut verified, mut reads) = (0, 0);
+    for row in &reports {
+        let status = dict_field!(row, "status");
+        status.hash()?;
+        if let Ok(value) = status.extract::<&str>() {
+            if let Some(index) = priority.iter().position(|s| *s == value) {
+                rank = rank.min(index);
+                verified += usize::from(value == "verified");
+                reads += usize::from(value == "not_required");
+            }
+        }
+    }
+    Ok((
+        priority[rank],
+        !reports.is_empty() && verified + reads == reports.len(),
+        verified,
+        reads,
+    ))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(readback_routes, m)?)?;
+    m.add_function(wrap_pyfunction!(readback_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(preview_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(verification_totals, m)?)?;
     m.add_function(wrap_pyfunction!(
         verification_supports_business_completion,
         m

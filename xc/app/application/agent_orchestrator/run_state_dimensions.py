@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import execution_phase, execution_rollup, execution_wait_flags
+from xcagi_core import execution_phase, execution_rollup, execution_wait_flags, step_approval
 
 from app.application.agent_orchestrator.run_audit_scope import _step_results
 from app.application.agent_orchestrator.run_model_support import read_result_history
@@ -23,13 +23,11 @@ from app.domain.task_lifecycle.results import (
 from app.domain.task_lifecycle.results import (
     STATE_DIMENSION_PROTOCOL,
     execution_result_envelopes,
-    execution_result_states,
 )
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
 
-_APPROVAL = {"waiting_approval", "awaiting_approval", "pending_approval"}
 _CHILD_EXECUTION = {
     "not_started", "queued", "running", "waiting", "paused",
     "completed", "partial", "failed", "cancelled", "unknown",
@@ -458,10 +456,10 @@ def _approval_status(run: Any, children: list[dict[str, Any]]) -> str:
     for step in run.steps:
         if step.status != "waiting_user" or (step.tool_id, step.action) == ("clarify", "ask"):
             continue
-        envelopes = list(execution_result_envelopes(step.output))
-        if any(item.get("needs_user_input") or item.get("requires_token") for item in envelopes):
+        evidence = step_approval(execution_result_envelopes(step.output))
+        if evidence == "input":
             continue
-        if any(item.get("requires_user_decision") is True for item in envelopes):
+        if evidence == "preview":
             from app.application.agent_orchestrator.result_verification import (
                 latest_step_call,
                 preview_continuation_params,
@@ -475,14 +473,7 @@ def _approval_status(run: Any, children: list[dict[str, Any]]) -> str:
             ):
                 return "pending"
             continue
-        if (
-            _requested_step_approval(run, step)
-            or step.risk == "high"
-            or any(
-                item.get("pending_approval") or execution_result_states(item) & _APPROVAL
-                for item in envelopes
-            )
-        ):
+        if _requested_step_approval(run, step) or step.risk == "high" or evidence == "pending":
             return "pending"
     receipt = _mapping(run.metadata.get("approval_receipt"))
     if receipt:

@@ -11,7 +11,7 @@ from typing import Any
 
 import jwt
 from sqlalchemy.exc import SQLAlchemyError
-from xcagi_core import same_planned_call
+from xcagi_core import approval_claims_match, approval_scope_change, same_planned_call
 
 from app.application.agent_orchestrator.run_events import RunEvent
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -132,32 +132,26 @@ def _scope_claims(run: AgentRun, step: AgentStep) -> dict[str, str]:
     return execution_scope_claims(context, step.tool_id, step.action)
 
 
+# Catalog originals and renewable sessions bind the same actor identity.
+_ACTOR_FIELDS = ("user_id", "tenant_id", "execution_tenant_id", "market_authorization", "role", "tier", "mod_id")
+_MOD_FIELDS = ("user_id", "mod_id", "account_tenant_id", "account_role")
+_APPROVAL_FIELDS = (
+    "user_id", "actor_id", "tenant_id", "mod_id", "active_mod_id", "employee_id",
+    "employee_tool_allowlist", "_credential_authorization", "mutation_policy",
+    "_bulk_preview_scope", "_bulk_preview_scopes", "workspace_root", "workspace_id",
+    "workspace_path", "service_source", "template_base_dir", "route_module",
+)
+_CONTRACT_FIELDS = (
+    "version", "owner_mod_id", "permission", "risk", "read_only", "idempotent", "input_schema",
+    "output_schema", "retry", "timeout_seconds", "required_params", "availability", "policy",
+)
+
+
 def authorization_scope_hash(context: dict[str, Any]) -> str:
     from app.domain.workbook_write_contract import WORKBOOK_WRITE_REVIEW
     from app.infrastructure.workspace import workspace_root
 
-    scope = {
-        key: context.get(key)
-        for key in (
-            "user_id",
-            "actor_id",
-            "tenant_id",
-            "mod_id",
-            "active_mod_id",
-            "employee_id",
-            "employee_tool_allowlist",
-            "_credential_authorization",
-            "mutation_policy",
-            "_bulk_preview_scope",
-            "_bulk_preview_scopes",
-            "workspace_root",
-            "workspace_id",
-            "workspace_path",
-            "service_source",
-            "template_base_dir",
-            "route_module",
-        )
-    }
+    scope = {key: context.get(key) for key in _APPROVAL_FIELDS}
     # The executor always rebinds this field from server configuration. Bind the
     # same effective root, including for old runs with a stale serialized path.
     scope["workspace_root"] = str(workspace_root())
@@ -176,23 +170,7 @@ def authorization_scope_hash(context: dict[str, Any]) -> str:
         scope["_bulk_preview_scope"] = None
     # Session renewal is allowed only for the same identity. The live executor
     # still revalidates the renewed session and its proof before every attempt.
-    for name, fields in {
-        "_actor_authorization": (
-            "user_id",
-            "tenant_id",
-            "execution_tenant_id",
-            "market_authorization",
-            "role",
-            "tier",
-            "mod_id",
-        ),
-        "_mod_authorization": (
-            "user_id",
-            "mod_id",
-            "account_tenant_id",
-            "account_role",
-        ),
-    }.items():
+    for name, fields in (("_actor_authorization", _ACTOR_FIELDS), ("_mod_authorization", _MOD_FIELDS)):
         binding = context.get(name)
         scope[name] = (
             {key: binding.get(key) for key in fields} if isinstance(binding, dict) else binding
@@ -204,28 +182,7 @@ def execution_scope_claims(context: dict[str, Any], tool_id: str, action: str) -
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
     spec = get_tool_action_spec(tool_id, action)
-    contract = (
-        {
-            key: getattr(spec, key)
-            for key in (
-                "version",
-                "owner_mod_id",
-                "permission",
-                "risk",
-                "read_only",
-                "idempotent",
-                "input_schema",
-                "output_schema",
-                "retry",
-                "timeout_seconds",
-                "required_params",
-                "availability",
-                "policy",
-            )
-        }
-        if spec is not None
-        else None
-    )
+    contract = {key: getattr(spec, key) for key in _CONTRACT_FIELDS} if spec is not None else None
     claims = {
         "authorization_scope_sha256": authorization_scope_hash(context),
         "tool_contract_sha256": _approval_digest(contract),
@@ -255,19 +212,11 @@ def approval_receipt_claims(
     if step.tool_id != "catalog_products_v1":
         expected.update(_scope_claims(run, step))
         expected.update(_continuation_claims(run, step))
-    if claims is not None and ("resume_params_sha256" in claims) != (
-        "resume_params_sha256" in expected
-    ):
-        raise ApprovalGrantError("审批后的续跑提案已变化")
-    if claims is not None and ("enterprise_binding_sha256" in claims) != (
-        "enterprise_binding_sha256" in expected
-    ):
-        raise ApprovalGrantError("审批后的经营目标绑定已变化")
-    if claims is not None and ("development_scope_sha256" in claims) != (
-        "development_scope_sha256" in expected
-    ):
-        raise ApprovalGrantError("审批后的开发验收范围已变化")
-    return expected if claims is None else {key: str(claims.get(key) or "") for key in expected}
+    if claims is None:
+        return expected
+    if change := approval_scope_change(claims, expected):
+        raise ApprovalGrantError(change)
+    return {key: str(claims.get(key) or "") for key in expected}
 
 
 def approval_scope_matches(
@@ -282,21 +231,8 @@ def approval_scope_matches(
         claims = approval_receipt_claims(run, step)
     except ApprovalGrantError:
         return False
-    return (
-        isinstance(receipt, dict)
-        and ("resume_params_sha256" in receipt) == ("resume_params_sha256" in claims)
-        and ("enterprise_binding_sha256" in receipt) == ("enterprise_binding_sha256" in claims)
-        and ("development_scope_sha256" in receipt) == ("development_scope_sha256" in claims)
-        and all(
-            receipt.get(key) == value
-            for key, value in {
-                "step_id": step.step_id,
-                "tool_id": step.tool_id,
-                "action": step.action,
-                **claims,
-            }.items()
-        )
-    )
+    expected = {"step_id": step.step_id, "tool_id": step.tool_id, "action": step.action, **claims}
+    return isinstance(receipt, dict) and approval_claims_match(receipt, expected, signed=False)
 
 
 def _action_claims(run: AgentRun, step: AgentStep, principal_id: str) -> dict[str, str]:
@@ -314,13 +250,9 @@ def _action_claims(run: AgentRun, step: AgentStep, principal_id: str) -> dict[st
         "node_id": step.node_id,
         "tool_id": step.tool_id,
         "action": step.action,
-        "params_sha256": _params_hash(step),
-        **_enterprise_claims(run),
-        **_development_claims(run, step),
+        **approval_receipt_claims(run, step),
     }
     if step.tool_id != "catalog_products_v1":
-        claims.update(_scope_claims(run, step))
-        claims.update(_continuation_claims(run, step))
         return claims
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
@@ -354,20 +286,7 @@ def _action_claims(run: AgentRun, step: AgentStep, principal_id: str) -> dict[st
         mod_id=mod,
         owner_mod_id=spec.owner_mod_id,
         tool_version=spec.version,
-        actor_scope_sha256=_approval_digest(
-            {
-                key: actor.get(key)
-                for key in (
-                    "user_id",
-                    "tenant_id",
-                    "execution_tenant_id",
-                    "market_authorization",
-                    "role",
-                    "tier",
-                    "mod_id",
-                )
-            }
-        ),
+        actor_scope_sha256=_approval_digest({key: actor.get(key) for key in _ACTOR_FIELDS}),
         source_binding_sha256=_approval_digest(binding),
         operation_digest=digest,
     )
@@ -415,7 +334,7 @@ def issue_approval_grant(
         # must not create two independently consumable grants for one side effect.
         "jti": (
             hashlib.sha256(
-                f"{principal_id}:{run.run_id}:{step.step_id}:{_params_hash(step)}".encode()
+                f"{principal_id}:{run.run_id}:{step.step_id}:{action_claims['params_sha256']}".encode()
             ).hexdigest()
             if step.tool_id == "catalog_products_v1"
             else _approval_digest(action_claims)
@@ -452,13 +371,7 @@ def validate_approval_grant(token: str, *, run: AgentRun, principal_id: str) -> 
         event = latest_wait_event(run, step)
         if event is None or event.event_id != claims["waiting_event_id"]:
             raise ApprovalGrantError("原等待事件已变化，请刷新审批")
-    if (
-        step is None
-        or ("resume_params_sha256" in claims) != ("resume_params_sha256" in expected)
-        or ("enterprise_binding_sha256" in claims) != ("enterprise_binding_sha256" in expected)
-        or ("development_scope_sha256" in claims) != ("development_scope_sha256" in expected)
-        or any(str(claims.get(key) or "") != value for key, value in expected.items())
-    ):
+    if step is None or not approval_claims_match(claims, expected, signed=True):
         raise ApprovalGrantError("approval_grant 与当前待审批步骤不匹配")
 
     return claims

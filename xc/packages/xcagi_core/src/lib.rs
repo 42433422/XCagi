@@ -27,6 +27,8 @@ mod discovery;
 pub mod dispatch;
 pub mod employee;
 #[cfg(feature = "python")]
+mod envelopes;
+#[cfg(feature = "python")]
 mod events;
 #[cfg(feature = "python")]
 mod evolution;
@@ -236,6 +238,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<breaker::BreakerWindow>()?;
     m.add_class::<breaker::BreakerState>()?;
     m.add_class::<discovery::CapabilityLexicon>()?;
+    m.add_class::<envelopes::ResultEnvelopes>()?;
     events::register(m)?;
     history::register(m)?;
     evolution::register(m)?;

@@ -1,5 +1,5 @@
 {
-  "lines": 3122490,
+  "lines": 3122473,
   "updated": "2026-12-27",
-  "note": "Consolidate run history and model stream evidence in XCAGI Rust"
+  "note": "Fold receipt traversal, clarification, approval and readback into xcagi_core"
 }

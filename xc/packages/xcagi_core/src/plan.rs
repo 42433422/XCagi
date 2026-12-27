@@ -1,6 +1,9 @@
 //! Ordered workflow scheduling. Match graphlib's discovery order for diagnostics.
 #[cfg(feature = "python")]
+use crate::verification::{child, Row};
+#[cfg(feature = "python")]
 use pyo3::{
+    exceptions::PyValueError,
     intern,
     prelude::*,
     types::{PyDict, PySet, PyString},
@@ -293,11 +296,163 @@ fn dependency_order<'py>(
     }
 }
 
+/// Codex request_user_input binds the answer to an offered choice. XCAGI's
+/// displayed IDs may be numeric; always recover the original typed row.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn clarification_target<'py>(
+    parameters: &Row<'py>,
+    choices: &Bound<'py, PyAny>,
+    nested: bool,
+    ambiguous: bool,
+) -> PyResult<Row<'py>> {
+    let invalid = "答案只能指定一个唯一目标 ID";
+    let unmatched = "请选择当前问题列出的候选对象，目标范围不能在回答中更换";
+    let patch = if nested && parameters.len() == 1 {
+        child(parameters, "payload")?.unwrap_or_else(|| parameters.clone())
+    } else {
+        parameters.clone()
+    };
+    if patch.len() != 1 || !patch.contains("id")? {
+        return Err(PyValueError::new_err(invalid));
+    }
+    let id = dict_field!(&patch, "id");
+    if id.is_none() || id.eq("")? {
+        return Err(PyValueError::new_err(if nested {
+            "请提供唯一目标 ID"
+        } else {
+            invalid
+        }));
+    }
+    if !ambiguous && !choices.is_truthy()? {
+        return Ok(patch);
+    }
+    let key = id.str()?;
+    let mut selected = None;
+    for item in choices.try_iter()? {
+        let Ok(row) = item?.cast_into::<PyDict>() else {
+            continue;
+        };
+        let value = dict_field!(&row, "id");
+        if value.is_none() || value.eq("")? || !value.str()?.as_any().eq(&key)? {
+            continue;
+        }
+        if selected.replace(row).is_some() {
+            return Err(PyValueError::new_err(unmatched));
+        }
+    }
+    selected.ok_or_else(|| PyValueError::new_err(unmatched))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn clarification_candidates<'py>(rows: &Bound<'py, PyAny>) -> PyResult<Vec<(usize, Row<'py>)>> {
+    let mut result = Vec::new();
+    for (index, row) in rows.try_iter()?.take(20).enumerate() {
+        let row = row?;
+        let entry = PyDict::new(row.py());
+        if let Ok(data) = row.cast::<PyDict>() {
+            for key in [
+                "id",
+                "product_id",
+                "customer_id",
+                "material_id",
+                "record_id",
+            ] {
+                let Some(id) = data.get_item(key)? else {
+                    continue;
+                };
+                if !id.is_none() && !id.eq("")? {
+                    entry.set_item("id", id)?;
+                    break;
+                }
+            }
+            if entry.is_empty() {
+                continue;
+            }
+            for key in [
+                "name",
+                "product_name",
+                "unit_name",
+                "customer_name",
+                "material_name",
+                "model_number",
+            ] {
+                let Some(name) = data.get_item(key)? else {
+                    continue;
+                };
+                if !name.is_truthy()? {
+                    continue;
+                }
+                let name = name.str()?.call_method0(intern!(row.py(), "strip"))?;
+                if name.is_truthy()? {
+                    entry.set_item("name", name)?;
+                    break;
+                }
+            }
+        } else if !row.is_none() && !row.eq("")? {
+            entry.set_item("id", row)?;
+        } else {
+            continue;
+        }
+        result.push((index, entry));
+    }
+    Ok(result)
+}
+
+/// Explicitly scoped operations never gain permissions from displayed fields.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn clarification_fields(
+    reason: &str,
+    parameters: &Row<'_>,
+    fields: &Bound<'_, PyAny>,
+    allowed: &Bound<'_, PySet>,
+) -> PyResult<Option<&'static str>> {
+    if parameters.is_empty() {
+        return Ok(None);
+    }
+    let strict = matches!(
+        reason,
+        "multi_unit"
+            | "report_scope"
+            | "reversal_confirm"
+            | "inventory_count_diff"
+            | "journal_entry_reverse"
+            | "batch_scope"
+            | "credit_limit_exceed"
+    );
+    let permitted = PySet::new(allowed.py(), allowed.iter())?;
+    if !strict && fields.is_truthy()? {
+        for item in fields.try_iter()? {
+            if let Ok(row) = item?.cast::<PyDict>() {
+                let key = dict_field!(row, "key");
+                if key.is_truthy()? {
+                    permitted.add(key.str()?)?;
+                }
+            }
+        }
+    }
+    for (key, _) in parameters.iter() {
+        if !permitted.contains(key)? {
+            return Ok(Some(if strict {
+                "答案包含当前澄清步骤未授权的参数"
+            } else {
+                "答案参数与当前澄清字段不匹配"
+            }));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
     m.add_function(wrap_pyfunction!(plan_mismatch, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
+    m.add_function(wrap_pyfunction!(clarification_target, m)?)?;
+    m.add_function(wrap_pyfunction!(clarification_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(clarification_fields, m)?)?;
     m.add_function(wrap_pyfunction!(plan_order, m)?)
 }
 
