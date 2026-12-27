@@ -24,9 +24,11 @@ from xcagi_core import (
     employee_tool_denial,
     execution_scope_matches,
     replay_scope_denial,
+    replay_scope_fields,
     retained_tool_result,
     review_duty_denial,
     tool_approval_review,
+    tool_context_fields,
     tool_effect_summary,
     tool_http_error,
     tool_session_granted,
@@ -40,9 +42,11 @@ from app.application.agent_orchestrator.run_audit_scope import mutate_run_audit 
 from app.application.agent_orchestrator.run_audit_scope import read_run_audit as read_run_audit
 from app.application.agent_orchestrator.runtime_context import (
     AUTH_BINDINGS,
+    CONVERSATION_CONTEXT_FIELDS,
     EMPLOYEE_AUTHORITY_FIELDS,
     EVENT_BINDINGS,
     TOOL_CONTROLS,
+    validate_conversation_context,
 )
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, get_tool_action_spec
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -75,6 +79,9 @@ _SERVER_FIELDS = _PROTECTED_CONTROL | {
     "business_action_id", "system_instruction",
 }
 _UNTRUSTED_CONTROL = _PROTECTED_CONTROL | TOOL_CONTROL_FIELDS | {"grant_tools", "_approval_agent_run_required"}
+_SERVER_DROP = _UNTRUSTED_CONTROL - _SERVER_FIELDS
+_TURN_DROP = _UNTRUSTED_CONTROL | _SERVER_FIELDS
+_RESUME_DROP = _UNTRUSTED_CONTROL.union(CONVERSATION_CONTEXT_FIELDS, EMPLOYEE_AUTHORITY_FIELDS)
 _FINGERPRINT_SKIP = QUERY_IDENTITY_FIELDS.union(AUTH_BINDINGS, {"idempotency_key"})
 
 
@@ -405,27 +412,7 @@ def _fingerprint(params: dict[str, Any], context: dict[str, Any] | None = None) 
 
     ctx = context if context is not None else params.get("_runtime_context")
     ctx = ctx if isinstance(ctx, dict) else {}
-    actor = ctx.get("_actor_authorization")
-    actor = actor if isinstance(actor, dict) else {}
-    mod = ctx.get("_mod_authorization")
-    mod = mod if isinstance(mod, dict) else {}
-    visible = {key: value for key, value in params.items() if key not in _FINGERPRINT_SKIP}
-    # Keep existing durable keys and transaction receipts addressable. Identity
-    # is immutable within a key; session renewal does not create a new effect.
-    return "scope-v2:" + canonical_hash(
-        [
-            str(ctx.get("tenant_id") or ""),
-            str(actor.get("user_id") or ctx.get("actor_id") or ctx.get("user_id") or ""),
-            str(
-                mod.get("mod_id")
-                or actor.get("mod_id")
-                or ctx.get("mod_id")
-                or ctx.get("active_mod_id")
-                or ""
-            ),
-            visible,
-        ]
-    )
+    return "scope-v2:" + canonical_hash(replay_scope_fields(ctx, params, _FINGERPRINT_SKIP))
 
 
 def _idempotency_scope_keys(
@@ -1120,11 +1107,10 @@ def seal_server_context(context: dict[str, Any] | None) -> dict[str, Any]:
     """Drop client control fields. Server identity and tenant stay as already bound."""
     from app.infrastructure.workspace import workspace_root
 
-    sealed = dict(context or {})
+    source = context if type(context) is dict else dict(context or {})
+    sealed = tool_context_fields(source, _SERVER_DROP)
     # Rebind legacy persisted runs as well as new HTTP requests at execution.
     sealed["workspace_root"] = str(workspace_root())
-    for key in _UNTRUSTED_CONTROL - _SERVER_FIELDS:
-        sealed.pop(key, None)
     return sealed
 
 
@@ -1134,18 +1120,16 @@ def merge_turn_context(server: dict[str, Any], turn: dict[str, Any] | None) -> d
     untrusted: list[dict[str, str]] = [
         item for item in list(merged.get("untrusted_sources") or []) if isinstance(item, dict)
     ]
-    for key, value in dict(turn or {}).items():
-        if key in _SERVER_FIELDS or key in _UNTRUSTED_CONTROL:
-            continue
+    updates = turn if type(turn) is dict else dict(turn or {})
+    for key, value in tool_context_fields(updates, _TURN_DROP).items():
         if key == "untrusted_sources" and isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict):
-                    untrusted.append(
-                        {
-                            "source": str(item.get("source") or "unknown")[:40],
-                            "text": str(item.get("text") or "")[:4000],
-                        }
-                    )
+            untrusted.extend(
+                {
+                    "source": str(item.get("source") or "unknown")[:40],
+                    "text": str(item.get("text") or "")[:4000],
+                }
+                for item in value if isinstance(item, dict)
+            )
             continue
         if key in {"message", "document", "knowledge", "email", "excel", "ticket"}:
             untrusted.append({"source": key, "text": str(value)[:4000]})
@@ -1194,23 +1178,10 @@ def overlay_resume_context(
     stored: dict[str, Any] | None, incoming: dict[str, Any] | None
 ) -> dict[str, Any]:
     """Resume may add notes. It cannot replace tenant, actor, or employee authority."""
-    from app.application.agent_orchestrator.runtime_context import (
-        CONVERSATION_CONTEXT_FIELDS,
-        validate_conversation_context,
-    )
-
     merged = dict(stored or {})
     updates = dict(incoming or {})
     validate_conversation_context(merged, updates)
-    for key, value in updates.items():
-        if key in CONVERSATION_CONTEXT_FIELDS or key in EMPLOYEE_AUTHORITY_FIELDS:
-            continue
-        if key in _SERVER_FIELDS and merged.get(key) not in (None, "", [], {}):
-            continue
-        if key in _UNTRUSTED_CONTROL:
-            continue
-        merged[key] = value
-    return merged
+    return tool_context_fields(updates, _RESUME_DROP, (merged, _SERVER_FIELDS, (None, "", [], {})))
 
 
 def execution_trace(

@@ -10,6 +10,74 @@ use pyo3::{
 
 type Denial = (&'static str, &'static str);
 
+/// Turn and replay fields have unconditional exclusions. A resumption may
+/// additionally fill a missing server value, never replace one already bound.
+#[cfg(feature = "python")]
+#[pyfunction(signature = (values, blocked, resume=None))]
+fn tool_context_fields<'py>(
+    values: &Fields<'py>,
+    blocked: &Bound<'py, PyFrozenSet>,
+    resume: Option<(Fields<'py>, Bound<'py, PyFrozenSet>, Bound<'py, PyTuple>)>,
+) -> PyResult<Fields<'py>> {
+    let out = match &resume {
+        Some((stored, ..)) => stored.clone(),
+        None if values.len() > blocked.len() => {
+            let out = values.copy()?;
+            for key in blocked.iter() {
+                if out.contains(&key)? {
+                    out.del_item(key)?;
+                }
+            }
+            return Ok(out);
+        }
+        None => PyDict::new(values.py()),
+    };
+    for (key, value) in values.iter() {
+        if blocked.contains(&key)? {
+            continue;
+        }
+        if let Some((_, server, empty)) = &resume {
+            if server.contains(&key)? && !empty.contains(out.get_item(&key)?)? {
+                continue;
+            }
+        }
+        out.set_item(key, value)?;
+    }
+    Ok(out)
+}
+
+/// The scope-v2 order is durable. A renewed session must address the original
+/// effect while a different principal or Mod must not inherit its receipt.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn replay_scope_fields<'py>(
+    ctx: &Fields<'py>,
+    params: &Fields<'py>,
+    skip: &Bound<'py, PyFrozenSet>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = ctx.py();
+    let actor = dict_field!(ctx, "_actor_authorization");
+    let module = dict_field!(ctx, "_mod_authorization");
+    macro_rules! first {
+        ($($source:ident => $key:literal),+) => { 'first: {
+            $(if let Ok(row) = $source.cast::<PyDict>() {
+                let value = dict_field!(row, $key);
+                if value.is_truthy()? {
+                    break 'first value.str()?;
+                }
+            })+
+            intern!(py, "").clone()
+        }};
+    }
+    let tenant = first!(ctx => "tenant_id");
+    let user = first!(actor => "user_id", ctx => "actor_id", ctx => "user_id");
+    let tenant_mod =
+        first!(module => "mod_id", actor => "mod_id", ctx => "mod_id", ctx => "active_mod_id");
+    let fields = PyList::new(py, [tenant, user, tenant_mod])?;
+    fields.append(tool_context_fields(params, skip, None)?)?;
+    Ok(fields)
+}
+
 /// Task and tenant mismatches take precedence over both the deadline and
 /// the queue state. In particular, never consult a different task's lifecycle.
 #[cfg(feature = "python")]
@@ -640,6 +708,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TOOL_ACTION_COST_OVERRIDES", COSTS.into_py_dict(py)?)?;
     m.add("DEFAULT_COST", COST)?;
     m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
+    m.add_function(wrap_pyfunction!(tool_context_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(replay_scope_fields, m)?)?;
     m.add_function(wrap_pyfunction!(tool_http_error, m)?)?;
     m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
     m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;

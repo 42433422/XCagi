@@ -517,7 +517,174 @@ fn child_completion(
     Ok(!undone.is_truthy()? || !ids.call_method1("intersection", (undone,))?.is_truthy()?)
 }
 
+// Read the original executor calls before any verifier-redacted phase.
+// A child without a receipt still contributes an unknown outcome.
+fn mapping<'py>(row: &Dict<'py>, key: &str) -> PyResult<Dict<'py>> {
+    Ok(child(row, key)?.unwrap_or_else(|| PyDict::new(row.py())))
+}
+
+fn child_phases(
+    receipt: &Dict<'_>,
+    steps_type: &Value<'_>,
+    states: &mut Vec<String>,
+) -> PyResult<()> {
+    let calls = dict_field!(receipt, "tool_calls");
+    let before = states.len();
+    if calls.is_truthy()? {
+        for call in calls.try_iter()? {
+            let Ok(call) = call?.cast_into::<PyDict>() else {
+                continue;
+            };
+            let output = mapping(&call, "output")?;
+            states.push(
+                raw_execution(&output, steps_type, text(&call, "status", "running")?)?.into(),
+            );
+        }
+    }
+    if states.len() == before {
+        let dimensions = mapping(receipt, "state_dimensions")?;
+        let phase = dict_field!(dimensions, "execution_status");
+        let state = match phase.extract::<&str>().unwrap_or_default() {
+            s @ ("not_started" | "queued" | "running" | "waiting" | "paused" | "completed"
+            | "partial" | "failed" | "cancelled" | "unknown") => s,
+            _ if flag(receipt, "verified", true)? && text(receipt, "status", "completed")? => {
+                "completed"
+            }
+            _ => raw_execution(receipt, steps_type, false)?,
+        };
+        states.push(state.into());
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn raw_execution(
+    output: &Value<'_>,
+    steps_type: &Value<'_>,
+    running: bool,
+) -> PyResult<&'static str> {
+    crate::outcomes::execution_phase(&envelopes(output, steps_type, true)?, running)
+}
+
+fn local_phases(
+    run: &Value<'_>,
+    meta: &Dict<'_>,
+    steps_type: &Value<'_>,
+    states: &mut Vec<String>,
+) -> PyResult<()> {
+    let latest = PyDict::new(run.py());
+    for call in attr!(run, "tool_calls").try_iter()? {
+        let call = call?;
+        latest.set_item(attr!(call, "step_id"), call)?;
+    }
+    let decision = mapping(meta, "approval_decision")?;
+    for step in attr!(run, "steps").try_iter()? {
+        let step = step?;
+        let status = attr!(step, "status");
+        if status.eq("skipped")?
+            || (attr!(step, "tool_id").eq("clarify")? && attr!(step, "action").eq("ask")?)
+        {
+            continue;
+        }
+        let id = attr!(step, "step_id");
+        if let Some(call) = latest.get_item(&id)? {
+            states.push(
+                raw_execution(
+                    &attr!(call, "output"),
+                    steps_type,
+                    attr!(call, "status").eq("running")?,
+                )?
+                .into(),
+            );
+        } else if status.eq("pending")?
+            || status.eq("waiting_user")?
+            || ((text(&decision, "decision", "rejected")?
+                || text(&decision, "decision", "expired")?)
+                && dict_field!(&decision, "step_id").eq(id)?)
+        {
+            states.push("not_started".into());
+        }
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn run_execution(
+    run: &Value<'_>,
+    children: &Bound<'_, PyList>,
+    steps_type: &Value<'_>,
+) -> PyResult<String> {
+    let meta = attr!(run, "metadata").cast_into::<PyDict>()?;
+    let native = mapping(&meta, "xiaox_runtime")?;
+    let result = mapping(
+        &attr!(run, "final_output").cast_into::<PyDict>()?,
+        "xiaox_result",
+    )?;
+    // Loss of observation takes priority even over a previously running worker.
+    if text(
+        &result,
+        "error_code",
+        "runtime_event_reconciliation_required",
+    )? && flag(&result, "reconciliation_required", true)?
+        && text(&result, "execution_state", "unknown")?
+    {
+        return Ok("unknown".into());
+    }
+    let mut states = Vec::new();
+    if children.is_empty() {
+        local_phases(run, &meta, steps_type, &mut states)?;
+    } else {
+        for row in children {
+            child_phases(&mapping(row.cast()?, "receipt")?, steps_type, &mut states)?;
+        }
+    }
+    let coordinating = dict_field!(&native, "coordinator_active").is_truthy()?
+        && text(&native, "active_phase", "execution")?
+        && text(&native, "runtime_status", "running")?;
+    if let Some(status) = crate::dispatch::execution_rollup(states, coordinating) {
+        return Ok(status.into());
+    }
+    let status = attr!(run, "status");
+    let status = status.extract::<&str>().unwrap_or_default();
+    let runtime = dict_field!(&native, "runtime_status");
+    Ok(match runtime.extract::<&str>().unwrap_or_default() {
+        _ if text(&result, "execution_state", "blocked")?
+            && text(&result, "error_code", "runtime_qualification_required")? =>
+        {
+            "blocked"
+        }
+        // A later verifier failure cannot erase the candidate it received.
+        _ if dict_field!(
+            mapping(&meta, "runtime_goal_verification_task")?,
+            "input_digest"
+        )
+        .is_truthy()? =>
+        {
+            "completed"
+        }
+        _ if dict_field!(&native, "waiting_input").is_truthy()? => "waiting",
+        s @ ("completed" | "failed" | "cancelled" | "paused") => s,
+        "not_started" if status == "queued" => "queued",
+        "not_started" => "not_started",
+        _ if dict_field!(&meta, "approval_decision").is_truthy()?
+            || dict_field!(&meta, "approval_timeout").is_truthy()? =>
+        {
+            "not_started"
+        }
+        _ => match status {
+            "queued" | "running" | "paused" | "cancelled" => status,
+            "planning" => "not_started",
+            "retrying" => "running",
+            "waiting_user" => "waiting",
+            _ => "unknown",
+        },
+    }
+    .into())
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(raw_execution, m)?)?;
+    m.add_function(wrap_pyfunction!(run_execution, m)?)?;
     m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_http_failure, m)?)?;
     m.add_function(wrap_pyfunction!(legacy_http_rejection, m)?)?;

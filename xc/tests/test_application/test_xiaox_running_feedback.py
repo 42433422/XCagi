@@ -5,11 +5,28 @@ import pytest
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
+def _assert_completion_basis(state, run, pre_receipt):
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
+
+    report = run.metadata["runtime_goal_verification"]
+    assert len(state.model_requests) == int(pre_receipt)
+    if pre_receipt:
+        assert report["status"] == "verified" and report["accepted"] is True
+    else:
+        assert report["status"] == "not_required" and not report.get("review")
+        output = run.final_output["xiaox_result"]["output"]
+        coverage = goal_report_coverage(
+            run.metadata["runtime_goal_contract"], [], output, goal_answers(run), report
+        )
+        assert coverage["completed"] and coverage["basis"] == "receipts" and coverage["mode"] == "reply"
+
+
 def test_active_worker_reads_committed_correction_on_same_thread_before_review(
-    dynamic_chat_runtime, monkeypatch
+    dynamic_chat_runtime, monkeypatch, pre_receipt
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -113,7 +130,7 @@ def test_active_worker_reads_committed_correction_on_same_thread_before_review(
     assert run.status == "completed", run.final_output.get("xiaox_result")
     assert len(turns) == 2 and len({entry[:2] for entry in turns}) == 1
     assert "feedback_target" not in state.client.get(f"/api/agent/runs/{run_id}").json()
-    assert len(state.model_requests) == 1
+    _assert_completion_basis(state, run, pre_receipt)
     assert state.queue.get(run_id).execution_count == 1
     assert state.client.post(url, json=body).json()["feedback_receipt"] == receipt
     assert (
@@ -153,7 +170,7 @@ def test_feedback_target_is_only_advertised_for_the_current_root_request():
 
 
 def test_concurrent_feedback_and_duplicate_share_original_worker_and_verification(
-    dynamic_chat_runtime, monkeypatch
+    dynamic_chat_runtime, monkeypatch, pre_receipt
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier, Event
@@ -239,7 +256,7 @@ def test_concurrent_feedback_and_duplicate_share_original_worker_and_verificatio
         run = worker.result()
     assert run.status == "completed", run.final_output.get("xiaox_result")
     assert len(turns) == 2 and len(set(turns)) == 1
-    assert reviewed == [set(expected)]
-    assert len(state.model_requests) == 1
+    assert reviewed == ([set(expected)] if pre_receipt else [])
+    _assert_completion_basis(state, run, pre_receipt)
     assert state.queue.get(run_id).execution_count == 1
     assert state.repository.latest_task_control(run_id) is None

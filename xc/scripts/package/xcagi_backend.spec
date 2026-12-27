@@ -126,6 +126,7 @@ hiddenimports = collect_submodules("xcagi_core", on_error="raise")
 if not hiddenimports or version("xcagi-core") != "0.1.0":
     raise RuntimeError("Build the pinned XCAGI Rust core before freezing")
 datas.extend(copy_metadata("xcagi-core"))
+hiddenimports.extend(_bundle_policy["native_service_modules"]())
 # The standard executor must survive freezing with the upstream package layout.
 # bundled_codex_path() requires codex-package.json beside bin/codex[.exe]; keep
 # its helpers/resources too, and fail the build for missing or mismatched wheels.

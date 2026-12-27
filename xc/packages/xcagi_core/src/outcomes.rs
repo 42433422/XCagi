@@ -108,7 +108,9 @@ impl Outcome {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::{execution_outcome, legacy_rejection, register, result_error};
+pub(crate) use python::{
+    execution_outcome, execution_phase, legacy_rejection, register, result_error,
+};
 
 #[cfg(feature = "python")]
 mod python {
@@ -188,7 +190,10 @@ mod python {
     /// Executor facts exclude verdicts. Lower ranks take precedence across
     /// the original tool result and its nested execution envelopes.
     #[pyfunction]
-    fn execution_phase(rows: &Bound<'_, PyAny>, running: bool) -> PyResult<&'static str> {
+    pub(crate) fn execution_phase(
+        rows: &Bound<'_, PyAny>,
+        running: bool,
+    ) -> PyResult<&'static str> {
         let mut best = (u8::MAX, if running { "running" } else { "unknown" });
         for (index, row) in rows.try_iter()?.enumerate() {
             let row = row?.cast_into::<PyDict>()?;

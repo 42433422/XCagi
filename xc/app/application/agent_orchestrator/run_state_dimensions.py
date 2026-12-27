@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import execution_phase, execution_rollup, execution_wait_flags, step_approval
+from xcagi_core import execution_wait_flags, raw_execution, run_execution, step_approval
 
 from app.application.agent_orchestrator.run_audit_scope import _step_results
 from app.application.agent_orchestrator.run_model_support import read_result_history
@@ -22,16 +22,12 @@ from app.domain.task_lifecycle.results import (
 )
 from app.domain.task_lifecycle.results import (
     STATE_DIMENSION_PROTOCOL,
+    StepOutputs,
     execution_result_envelopes,
 )
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
-
-_CHILD_EXECUTION = {
-    "not_started", "queued", "running", "waiting", "paused",
-    "completed", "partial", "failed", "cancelled", "unknown",
-}
 
 
 def assert_no_active_success(run: AgentRun) -> None:
@@ -294,85 +290,7 @@ def _child_receipts(run: Any) -> list[dict[str, Any]]:
 
 def _raw_execution(output: dict[str, Any], *, running: bool = False) -> str:
     """Inspect the original executor envelope, excluding verifier verdicts."""
-    return execution_phase(execution_result_envelopes(output, include_execution=True), running)
-
-
-def _child_execution(receipt: dict[str, Any]):
-    # The parent may hold a verifier's redacted copy. Read original child calls first.
-    calls = [call for call in receipt.get("tool_calls") or () if isinstance(call, dict)]
-    if calls:
-        for call in calls:
-            yield _raw_execution(_mapping(call.get("output")), running=call.get("status") == "running")
-        return
-    phase = _mapping(receipt.get("state_dimensions")).get("execution_status")
-    if phase in _CHILD_EXECUTION:
-        yield phase
-    elif receipt.get("verified") is True and receipt.get("status") == "completed":
-        yield "completed"
-    else:
-        yield _raw_execution(receipt)
-
-
-def _execution_status(run: Any, children: list[dict[str, Any]]) -> str:
-    native = _mapping(run.metadata.get("xiaox_runtime"))
-    result = _mapping(run.final_output.get("xiaox_result"))
-    if (
-        result.get("error_code") == "runtime_event_reconciliation_required"
-        and result.get("reconciliation_required") is True
-        and result.get("execution_state") == "unknown"
-    ):
-        # The host has stopped observing an admitted native attempt. Neither
-        # an old running child nor a failed transport settles its business effect.
-        return "unknown"
-    if children:
-        states = [s for row in children for s in _child_execution(_mapping(row.get("receipt")))]
-    else:
-        decision = _mapping(run.metadata.get("approval_decision"))
-        latest = {call.step_id: call for call in run.tool_calls}
-        states = []
-        for step in run.steps:
-            if step.status == "skipped" or (step.tool_id, step.action) == ("clarify", "ask"):
-                continue
-            call = latest.get(step.step_id)
-            if call is not None:
-                states.append(_raw_execution(call.output, running=call.status == "running"))
-            elif step.status in {"pending", "waiting_user"} or (
-                decision.get("decision") in {"rejected", "expired"}
-                and decision.get("step_id") == step.step_id
-            ):
-                states.append("not_started")
-    coordinating = (
-        bool(native.get("coordinator_active"))
-        and native.get("active_phase") == "execution"
-        and native.get("runtime_status") == "running"
-    )
-    if state := execution_rollup(states, coordinating):
-        return state
-    if (
-        result.get("execution_state") == "blocked"
-        and result.get("error_code") == "runtime_qualification_required"
-    ):
-        # This host qualification gate is the final execution receipt. Native
-        # process failure is not a different business execution dimension.
-        return "blocked"
-    # Starting review proves that the executor produced this candidate. A later
-    # verifier crash/cancellation cannot turn that completed execution into failure.
-    if _mapping(run.metadata.get("runtime_goal_verification_task")).get("input_digest"):
-        return "completed"
-    if native.get("waiting_input"):
-        return "waiting"
-    runtime_status = native.get("runtime_status")
-    if runtime_status in {"completed", "failed", "cancelled", "paused"}:
-        return str(runtime_status)
-    if runtime_status == "not_started":
-        return "queued" if run.status == "queued" else "not_started"
-    if run.metadata.get("approval_decision") or run.metadata.get("approval_timeout"):
-        return "not_started"
-    if run.status in {"queued", "running", "paused", "cancelled"}:
-        return str(run.status)
-    return {"planning": "not_started", "retrying": "running", "waiting_user": "waiting"}.get(
-        run.status, "unknown"
-    )
+    return raw_execution(output, StepOutputs, running)
 
 
 def _waiting_outputs(run: Any):
@@ -543,7 +461,7 @@ def run_state_dimensions(run: Any) -> dict[str, str]:
             "verification_status": "inconclusive",
             "delivery_status": "withheld",
         }
-    execution = _execution_status(run, children)
+    execution = run_execution(run, children, StepOutputs)
     verification = _verification_status(run, children)
     from app.application.ai_chat.queued_chat_delivery import queued_delivery_status
 

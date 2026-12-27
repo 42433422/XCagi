@@ -752,8 +752,164 @@ fn review_segment_items(
     Ok(Some((size, starts)))
 }
 
+/// Preserve the frozen critic's dimension order, including unknown accounting.
+#[pyfunction]
+fn revision_features(state: &Bound<'_, PyAny>, limits: (f64, f64, f64)) -> PyResult<Vec<f64>> {
+    let (versions, nodes, depth) = limits;
+    let counts = state.get_item("counts")?;
+    let count = |key: &str| counts.get_item(key)?.extract::<Option<f64>>();
+    let value = |key: &str| state.get_item(key)?.extract::<Option<f64>>();
+    let ratio = |x: Option<f64>, limit: f64| match (x, limit) {
+        (None, _) | (_, 0.) => 0.,
+        (Some(n), d) => (n / d).min(1.),
+    };
+    let calls = counts.get_item("calls")?.extract::<f64>()?;
+    let budget = value("budget_units")?.unwrap_or(0.);
+    let mut result = vec![ratio(value("plan_version")?, versions)];
+    for key in ["nodes", "composite", "atomic"] {
+        result.push(ratio(count(key)?, nodes));
+    }
+    result.push(ratio(count("maximum_depth")?, depth));
+    result.push(ratio(Some(calls), 1024.));
+    for key in [
+        "verified_calls",
+        "failed_calls",
+        "unknown_calls",
+        "waiting_calls",
+    ] {
+        result.push(ratio(count(key)?, calls.max(1.)));
+    }
+    result.extend([
+        f64::from(budget > 0.),
+        ratio(value("spent_units")?, budget),
+        ratio(value("reserved_units")?, budget),
+        ratio(count("allowed_actions")?, 256.),
+        ratio(count("model_calls")?, 1024.),
+        ratio(value("active_seconds")?, 3570.),
+    ]);
+    Ok(result)
+}
+
+/// Index failure ordinals once. A revision owns neither boundary event.
+#[pyfunction]
+fn revision_failures<'py>(
+    events: &Bound<'py, PyList>,
+    sequences: Vec<usize>,
+) -> PyResult<Vec<Vec<Bound<'py, PyAny>>>> {
+    let kind = pyo3::intern!(events.py(), "event_type");
+    let mut failures = vec![];
+    for (i, event) in events.iter().enumerate() {
+        let tag = event.getattr(kind)?;
+        if matches!(
+            tag.extract::<&str>(),
+            Ok("tool.failed"
+                | "run.failed"
+                | "tool.permission_denied"
+                | "runtime.goal.verification.failed")
+        ) {
+            failures.push(i + 1);
+        }
+    }
+    let mut result = Vec::with_capacity(sequences.len());
+    for (i, start) in sequences.iter().enumerate() {
+        let end = sequences.get(i + 1).copied().unwrap_or(events.len() + 1);
+        let first = failures.partition_point(|p| p <= start);
+        let stop = failures.partition_point(|p| *p < end).max(first);
+        result.push(
+            failures[first..stop]
+                .iter()
+                .map(|p| events.get_item(p - 1))
+                .collect::<PyResult<_>>()?,
+        );
+    }
+    Ok(result)
+}
+
+#[pyfunction]
+fn revision_response<'py>(
+    job: &Bound<'py, PyDict>,
+    row: &Bound<'py, PyDict>,
+    version: &Bound<'py, PyAny>,
+    digest: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    use crate::goal_admission::{review_response, settled_review_call};
+    use crate::verification::{child, flag, text};
+    let cost = dict_field!(row, "cost_units");
+    if !settled_review_call(job, row, version)?
+        || !flag(row, "model_identity_verified", true)?
+        || !cost.is_exact_instance_of::<PyInt>()
+        || cost.lt(0)?
+        || child(row, "usage")?.is_none()
+    {
+        return Ok(None);
+    }
+    match review_response(row, digest)? {
+        Some(raw) if text(&raw, "status", "completed")? => Ok(Some(raw)),
+        _ => Ok(None),
+    }
+}
+
+// Legacy reviews use goal IDs in reviewer order. Delivery reviews bind each
+// frozen source to exactly one original read/write judgment in contract order.
+#[pyfunction]
+fn revision_judgments<'py>(
+    contract: &Bound<'py, PyDict>,
+    review: &Bound<'py, PyAny>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let ids = contract.as_any().get_item("goal_ids")?;
+    let goals = review.get_item("goals")?;
+    let Some(sources) = contract.get_item("declared_source_spans")? else {
+        let mut selected = vec![];
+        for row in goals.try_iter()? {
+            let row = row?;
+            if ids.contains(row.get_item("goal_id")?)? {
+                selected.push(row);
+            }
+        }
+        return Ok(selected);
+    };
+    const ERROR: &str =
+        "independent business judgment does not match the predeclared original source";
+    let invalid = || pyo3::exceptions::PyValueError::new_err(ERROR);
+    let mut spans = HashMap::new();
+    for row in goals.try_iter()? {
+        let row = row?;
+        let claims = row.get_item("source_span_ids")?;
+        let single = claims.cast::<PyList>().is_ok_and(|v| v.len() == 1);
+        for id in claims.try_iter()? {
+            spans
+                .entry(id?.extract::<String>()?)
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| single.then(|| row.clone()));
+        }
+    }
+    let mut selected = vec![];
+    for key in ids.try_iter()? {
+        let source = sources.get_item(key?)?;
+        let id = source.get_item("span_id")?;
+        let Some(Some(row)) = spans.get(id.extract::<&str>()?) else {
+            return Err(invalid());
+        };
+        let kind = row.get_item("kind")?;
+        let changed = |key: &str| row.get_item(key)?.ne(source.get_item(key)?);
+        if changed("source_id")?
+            || changed("source")?
+            || !matches!(kind.extract::<&str>(), Ok("read" | "write"))
+        {
+            return Err(invalid());
+        }
+        selected.push(row.clone())
+    }
+    Ok(selected)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(revision_features, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_failures, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_response, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_judgments, m)?)?;
     m.add_function(wrap_pyfunction!(goal_source_spans, m)?)?;
+
     m.add_function(wrap_pyfunction!(obligation_mismatches, m)?)?;
     m.add_function(wrap_pyfunction!(goal_span_errors, m)?)?;
     m.add_function(wrap_pyfunction!(review_tally, m)?)?;

@@ -5,8 +5,9 @@ spreadsheet facades. Existing names and dotted dependency overrides remain valid
 
 from __future__ import annotations
 
-from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from app.application import _package_api
 
 if TYPE_CHECKING:
     from app.application.facades.ai_conversation_facade import (
@@ -79,107 +80,6 @@ if TYPE_CHECKING:
         EMPLOYEE_MOD_ID as EMPLOYEE_MOD_ID,
         run_user_cs_employee as run_user_cs_employee,
     )
-_SERVICE_EXPORTS: dict[str, str] = {
-    "AIConversationService": "ai_conversation_facade",
-    "get_conversation_service": "conversation_facade",
-    "get_data_analysis_service": "conversation_facade",
-    "get_user_preference_service": "conversation_facade",
-    "get_ai_product_parser": "excel_facade",
-    "get_product_import_service": "excel_facade",
-    "BertIntentClassifier": "intent_facade",
-    "InventoryService": "inventory_facade",
-    "PurchaseService": "inventory_facade",
-    "ReportService": "inventory_facade",
-    "FinancialReportPlugin": "kitten_facade",
-    "InventoryValuationPlugin": "kitten_facade",
-    "KittenReportExportService": "kitten_facade",
-    "analysis_save_service": "kitten_facade",
-    "build_kitten_business_snapshot": "kitten_facade",
-    "build_kitten_docx": "kitten_facade",
-    "chart_service": "kitten_facade",
-    "generate_office_file": "kitten_facade",
-    "pop_document_pickup": "kitten_facade",
-    "MobileRelayService": "mobile_relay_facade",
-    "register_desktop_relay": "mobile_relay_facade",
-    "get_ocr_service": "ocr_facade",
-    "printer_service": "print_facade",
-    "find_product": "query_facade",
-    "find_purchase_unit": "query_facade",
-    "get_product_names": "query_facade",
-    "get_purchase_units": "query_facade",
-    "query_service": "query_facade",
-    "get_auth_service": "session_facade",
-    "get_database_service": "session_facade",
-    "get_session_service": "session_facade",
-    "get_system_service": "session_facade",
-    "ShipmentApplicationServiceEventPrimary": "shipment_event_primary",
-    "_extract_structured_excel_preview": "template_facade",
-    "document_templates_service": "template_facade",
-    "_parse_order_text": "tools_facade",
-    "execute_registered_workflow_tool": "tools_facade",
-    "get_workflow_tool_registry": "tools_facade",
-    "synthesize_to_data_uri": "tts_facade",
-    "trigger_common_tts_warmup": "tts_facade",
-    "EMPLOYEE_MOD_ID": "user_cs_employee_facade",
-    "run_user_cs_employee": "user_cs_employee_facade",
-}
-_MODULE_EXPORTS = frozenset(_SERVICE_EXPORTS.values())
-__all__ = [
-    "ShipmentApplicationServiceEventPrimary",
-    "AIConversationService",
-    "BertIntentClassifier",
-    "EMPLOYEE_MOD_ID",
-    "InventoryService",
-    "MobileRelayService",
-    "PurchaseService",
-    "ReportService",
-    "KittenReportExportService",
-    "FinancialReportPlugin",
-    "InventoryValuationPlugin",
-    "document_templates_service",
-    "_extract_structured_excel_preview",
-    "_parse_order_text",
-    "execute_registered_workflow_tool",
-    "get_workflow_tool_registry",
-    "build_kitten_business_snapshot",
-    "build_kitten_docx",
-    "chart_service",
-    "analysis_save_service",
-    "generate_office_file",
-    "pop_document_pickup",
-    "find_product",
-    "find_purchase_unit",
-    "get_product_names",
-    "get_purchase_units",
-    "query_service",
-    "get_conversation_service",
-    "get_data_analysis_service",
-    "get_user_preference_service",
-    "get_ai_product_parser",
-    "get_product_import_service",
-    "get_auth_service",
-    "get_database_service",
-    "get_session_service",
-    "get_system_service",
-    "get_ocr_service",
-    "printer_service",
-    "register_desktop_relay",
-    "run_user_cs_employee",
-    "synthesize_to_data_uri",
-    "trigger_common_tts_warmup",
-]
 
 
-def __getattr__(name: str) -> Any:
-    module = _SERVICE_EXPORTS.get(name)
-    if module is not None:
-        return getattr(import_module(f"{__name__}.{module}"), name)
-    if name in _MODULE_EXPORTS:
-        value = import_module(f"{__name__}.{name}")
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | _SERVICE_EXPORTS.keys() | _MODULE_EXPORTS)
+__getattr__, __dir__ = _package_api(globals())

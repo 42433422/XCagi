@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from starlette.requests import Request
 
 from app.mod_sdk.industry_baseline import (
     build_industry_baseline_plan,
@@ -354,7 +355,7 @@ async def test_onboarding_catalog_request_uses_authorization_session(monkeypatch
         },
     )
 
-    request = SimpleNamespace(headers={"Authorization": "Bearer sid-1"}, cookies={})
+    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer sid-1")]})
     catalog = await industry_baseline.build_onboarding_industry_catalog_for_request(request)
 
     assert called["sync"] is True
@@ -387,7 +388,7 @@ async def test_industry_baseline_request_uses_authorization_session(monkeypatch)
     )
     monkeypatch.setattr(industry_baseline, "build_industry_baseline_plan", fake_plan)
 
-    request = SimpleNamespace(headers={"Authorization": "Bearer sid-1"}, cookies={})
+    request = Request({"type": "http", "headers": [(b"authorization", b"Bearer sid-1")]})
     result = await industry_baseline.build_industry_baseline_plan_for_request(request, "考勤")
 
     assert result == {"industry_id": "考勤"}

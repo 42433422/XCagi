@@ -1,7 +1,7 @@
 """冻结后端动态导入覆盖守卫（1.0.0.5 安装版 500 的回归测试）。
 
 桌面安装包的后端是 PyInstaller 冻结产物，只能看见静态 import；但宿主能力是通过
-``app/mod_sdk/host_services.py`` 的字符串映射和 ``import_module("app...")`` 字面量
+Rust 内核 ``host_services.json`` 的导出映射和 ``import_module("app...")`` 字面量
 动态取用的，PyInstaller 看不到它们。出现目标模块缺失时，安装版会在请求时抛
 ``ModuleNotFoundError`` 返回 500 —— 1.0.0.5 的
 ``GET /api/mod/xcagi-lan-license-bridge/status``（宿主日志：
@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import runpy
 from functools import lru_cache
@@ -84,16 +85,11 @@ def _module_path(module: str) -> Path | None:
 
 @lru_cache(maxsize=1)
 def _exports() -> dict[str, tuple[str, str]]:
-    tree = _parse(HOST_SERVICES_PATH)
-    assert tree is not None, "host_services.py 不可解析"
-    declarations = {
-        target.id: ast.literal_eval(node.value)
-        for node in tree.body if isinstance(node, ast.Assign)
-        for target in node.targets
-        if isinstance(target, ast.Name) and target.id in {"_SERVICES", "_ALIASES"}
-    }
-    exports = declarations["_ALIASES"].copy()
-    for module, names in declarations["_SERVICES"].items():
+    source = PRODUCT_ROOT / "packages/xcagi_core/src/host_services.json"
+    services, aliases = json.loads(source.read_text(encoding="utf-8"))
+    exports = {name: (module, attr) for name, module, attr in aliases}
+    assert len(exports) == len(aliases)
+    for module, names in services:
         for name in names:
             assert name not in exports, f"重复导出 {name}"
             exports[name] = (module, name)
@@ -132,12 +128,22 @@ def _dynamic_targets() -> dict[str, str]:
             module = node.args[0].value
             if isinstance(module, str) and (module == "app" or module.startswith("app.")):
                 targets.setdefault(module, f"importlib 字面量：{path.relative_to(PRODUCT_ROOT)}")
+    catalog = PRODUCT_ROOT / "packages/xcagi_core/src/package_exports.json"
+    if catalog.exists():
+        for package, groups in json.loads(catalog.read_text(encoding="utf-8")).items():
+            for module, _names in groups:
+                targets.setdefault(f"{package}.{module}", "lazy service exports")
     # The dispatcher resolves a declarative (kind, module, callback, cursor)
     # table through import_module(module), rather than an import-call literal.
     dispatcher = PRODUCT_ROOT / "app/application/agent_orchestrator/task_dispatcher.py"
     tree = _parse(dispatcher)
     if tree is not None:
         for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "_FEEDBACK_COMPONENTS" for t in node.targets
+            ):
+                for kind, (module, _) in ast.literal_eval(node.value).items():
+                    targets.setdefault(f"app.application.{module}", f"dispatcher feedback {kind}")
             if not isinstance(node, ast.Tuple) or len(node.elts) != 4:
                 continue
             kind, module, callback, _cursor = node.elts
@@ -161,6 +167,10 @@ def _spec_entries() -> frozenset[str]:
         and _APP_MODULE_RE.match(node.value)
     }
     assert entries, "spec 未声明任何 app 模块收集项"
+    policy = runpy.run_path(str(SPEC_PATH.with_name("bundled_mod_policy.py")))
+    statement = ast.parse('hiddenimports.extend(_bundle_policy["native_service_modules"]())').body[0]
+    assert any(ast.dump(node) == ast.dump(statement) for node in tree.body)
+    entries.update(policy["native_service_modules"]())
     return frozenset(entries)
 
 
@@ -219,6 +229,10 @@ def test_dispatcher_observer_table_is_in_dynamic_coverage():
         "app.application.employee_runtime.scheduler_failure_notice",
         "app.application.agent_orchestrator.purchase_recovery",
         "app.application.agent_orchestrator.kellai_reply_observer",
+        "app.application.neuro_learning",
+        "app.application.agent_orchestrator.observation_contract",
+        "app.application.local_file_access.indexer",
+        "app.application.dataset_rag.auto_sync_scheduler",
     } <= _dynamic_targets().keys()
 
 
