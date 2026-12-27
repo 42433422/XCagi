@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from typing import Any, get_args
 
-from fastapi import HTTPException
 from xcagi_core import ModelToolContract
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
 from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
-_TOOLS = ModelToolContract(XIAOX_TOOL_NAMES)
+MODEL_TOOLS = ModelToolContract(XIAOX_TOOL_NAMES)
 
 
 class ModelGatewayContractError(ValueError):
@@ -24,10 +23,6 @@ class _ModelOutputItemError(ValueError):
     def __init__(self, reason: str, **fields: str | None) -> None:
         super().__init__("Model output item did not match the controlled response contract")
         self.diagnostic = {"reason": reason, **fields}
-
-
-def _controlled_tools(tools: Any) -> list[dict[str, Any]]:
-    return _TOOLS.select(tools, HTTPException)
 
 
 def _item_error(reason, kind=None, namespace=None, name=None):
@@ -46,11 +41,11 @@ def _item_error(reason, kind=None, namespace=None, name=None):
 
 
 def _validate_output_item(item: Any) -> None:
-    _TOOLS.validate_item(item, _item_error)
+    MODEL_TOOLS.validate_item(item, _item_error)
 
 
 def _validate_model_output(response: Any) -> None:
-    _TOOLS.validate_response(response, _item_error, _function_arguments, ModelGatewayContractError)
+    MODEL_TOOLS.validate_response(response, _item_error, _function_arguments, ModelGatewayContractError)
 
 
 def _function_arguments(raw: Any) -> str:
@@ -71,4 +66,4 @@ def _validated_tool_frames(
     conflict = ModelGatewayContractError(
         "model_tool_stream_conflict", "Streamed tool facts conflict with the final response"
     )
-    return _TOOLS.validate_frames(frames, response, decode, _function_arguments, conflict)
+    return MODEL_TOOLS.validate_frames(frames, response, decode, _function_arguments, conflict)

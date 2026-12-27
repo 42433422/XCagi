@@ -1,6 +1,10 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted scoped provider and tool configuration from model-provider-info/src/lib.rs
+and config/src/mcp_types.rs, request checks from codex-api/src/common.rs and lifecycle
+projection from app-server-protocol/src/protocol/thread_history.rs. Host authentication,
+billing, SQL transactions and evidence ownership remain XCAGI-specific.
 XCAGI adapted ItemStarted, ItemCompleted and TurnCompleted processing from
 exec/src/event_processor_with_jsonl_output.rs, retaining scoped receipt checks and late readback.
 XCAGI adapted request correlation from app-server-client/src/remote.rs and stdio approval

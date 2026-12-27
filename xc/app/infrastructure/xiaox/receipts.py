@@ -254,18 +254,10 @@ def _failure_proof(child: AgentRun, settled: dict[str, str]) -> dict[str, Any] |
         return None
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
-    def settle(record):
-        # Reuse only within this immutable observation, after checking unique call IDs.
-        settled[record.call_id] = _settled_call(child, steps.get(record.step_id), record)
-        return settled[record.call_id]
-
+    # Only the uniquely indexed original attempts may share a verdict.
     if not rejection_history(
-        steps, calls, child.artifacts, settle,
-        lambda: any(
-            settled[c.call_id] == "not_executed" or execution_result_proven_not_executed(c.output)
-            for c in calls.values()
-        ),
-        lambda record: _accepted_report_valid(child, steps[record.step_id], record),
+        steps, calls, child, settled, StepOutputs,
+        (_attest_attempt, execution_result_proven_not_executed, _accepted_report_valid),
     ):
         return None
     return {"outcome": "not_executed", "committed": False, "effect": "none"}

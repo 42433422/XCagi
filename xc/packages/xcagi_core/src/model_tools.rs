@@ -30,7 +30,7 @@ fn text<'a>(value: &'a Bound<'_, PyAny>) -> &'a str {
 }
 
 #[pyclass(frozen, module = "xcagi_core")]
-struct ModelToolContract {
+pub(crate) struct ModelToolContract {
     bound: HashSet<String>,
 }
 
@@ -101,7 +101,7 @@ impl ModelToolContract {
     }
 
     /// Keep original dictionaries, declarations and parameter schemas, in order.
-    fn select<'py>(
+    pub(crate) fn select<'py>(
         &self,
         tools: &Bound<'py, PyAny>,
         http: &Bound<'_, PyType>,

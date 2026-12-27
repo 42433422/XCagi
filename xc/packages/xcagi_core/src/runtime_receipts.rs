@@ -204,12 +204,18 @@ fn receipt_identity_matches(
     original: &Dict<'_>,
     strict: bool,
 ) -> PyResult<bool> {
+    let py = current.py();
     macro_rules! compare {
         ($($key:literal),*) => {$({
-            let a = dict_field!(current, $key);
-            let b = dict_field!(original, $key);
-            if a.ne(&b)? || (strict && !a.get_type().is(b.get_type())) {
-                return Ok(false);
+            let key = intern!(py, $key);
+            let a = current.get_item(key)?;
+            let b = original.get_item(key)?;
+            if a.is_some() || b.is_some() {
+                let a = a.unwrap_or_else(|| py.None().into_bound(py));
+                let b = b.unwrap_or_else(|| py.None().into_bound(py));
+                if a.ne(&b)? || (strict && !a.get_type().is(b.get_type())) {
+                    return Ok(false);
+                }
             }
         })*};
     }
@@ -335,31 +341,43 @@ fn settled_attempt(
     if step.is_none() {
         return Ok("");
     }
+    let py = call.py();
     let state = attr!(call, "status");
     state.hash()?;
-    if !matches!(state.extract::<&str>(), Ok("failed" | "completed")) {
-        return Ok("");
-    }
+    let failed = match state.extract::<&str>() {
+        Ok("failed") => true,
+        Ok("completed") => false,
+        _ => return Ok(""),
+    };
     let output = attr!(call, "output");
     if unknown_output(&output, step_outputs)? {
         return Ok("");
     }
-    let Ok(contract) = attr!(call, metadata, "verification_contract").cast_into::<PyDict>() else {
+    let meta = attr!(call, "metadata").cast_into::<PyDict>()?;
+    let Ok(contract) = dict_field!(&meta, "verification_contract").cast_into::<PyDict>() else {
         return Ok("");
     };
     let valid = |report: bool| attest.call1((run, step, call, report))?.is_truthy();
-    let (kind, confirmed) = if flag(&contract, "read_only", true)? {
+    let (kind, confirmed) = if dict_field!(&contract, "read_only").is(PyBool::new(py, true)) {
         ("read", valid(false)?)
-    } else if state.eq("failed")? {
+    } else if failed {
         (
             "not_executed",
             valid(false)? && rejected.call1((output,))?.is_truthy()?,
         )
     } else {
-        let proof = attr!(call, metadata, "verification");
-        let verified =
-            proof.is_truthy()? && proof.call_method1("get", ("status",))?.eq("verified")?;
-        ("verified_effect", verified && valid(true)?)
+        let proof = dict_field!(&meta, "verification");
+        let status = intern!(py, "status");
+        let verified = intern!(py, "verified");
+        let ok = if let Ok(row) = proof.cast_exact::<PyDict>() {
+            dict_field!(row, "status").eq(verified)?
+        } else {
+            proof.is_truthy()?
+                && proof
+                    .call_method1(intern!(py, "get"), (status,))?
+                    .eq(verified)?
+        };
+        ("verified_effect", ok && valid(true)?)
     };
     Ok(if confirmed { kind } else { "" })
 }
@@ -528,13 +546,13 @@ fn child_call_projection<'py>(
 /// A later attempt cannot erase an unaccounted-for original write. The
 /// host binds each frozen input, verifies any read artifacts and owns SQL.
 #[pyfunction]
-fn rejection_history(
-    steps: &Dict<'_>,
-    calls: &Dict<'_>,
-    artifacts: &Value<'_>,
-    settle: &Value<'_>,
-    denied: &Value<'_>,
-    accepted: &Value<'_>,
+fn rejection_history<'py>(
+    steps: &Dict<'py>,
+    calls: &Dict<'py>,
+    run: &Value<'py>,
+    settled: &Dict<'py>,
+    step_outputs: &Value<'py>,
+    checks: (Value<'py>, Value<'py>, Value<'py>),
 ) -> PyResult<bool> {
     let py = calls.py();
     let attempted = PySet::empty(py)?;
@@ -552,30 +570,51 @@ fn rejection_history(
             return Ok(false);
         }
     }
-    let reads = PySet::empty(py)?;
+    let (attest, rejected, accepted) = checks;
+    let step_for = |call: &Value<'py>| {
+        Ok::<_, PyErr>(
+            steps
+                .get_item(attr!(call, "step_id"))?
+                .unwrap_or_else(|| py.None().into_bound(py)),
+        )
+    };
     let mut safe = true;
     for (id, call) in calls {
-        match settle.call1((call,))?.extract::<&str>()? {
-            "read" => reads.add(id)?,
-            "not_executed" => (),
-            _ => safe = false,
+        let kind = settled_attempt(
+            run,
+            &step_for(&call)?,
+            &call,
+            step_outputs,
+            &attest,
+            &rejected,
+        )?;
+        settled.set_item(id, kind)?;
+        safe &= matches!(kind, "read" | "not_executed");
+    }
+    // A batch requires an explicit rejection. Preserve the original scan
+    // order and short circuit, even if a different attempt remains unsafe.
+    let known = |id: &Value<'py>, kind: &str| settled.as_any().get_item(id)?.eq(kind);
+    let mut denied = false;
+    for (id, call) in calls {
+        if known(&id, "not_executed")? || rejected.call1((attr!(call, "output"),))?.is_truthy()? {
+            denied = true;
+            break;
         }
     }
-    if !denied.call0()?.is_truthy()? || !safe {
+    if !denied || !safe {
         return Ok(false);
     }
-    for artifact in artifacts.try_iter()? {
+    for artifact in attr!(run, "artifacts").try_iter()? {
         let meta = artifact?.getattr("metadata")?;
         if !meta.is_truthy()? {
             return Ok(false);
         }
         let id = meta.call_method1("get", ("call_id",))?;
-        if !id.is_instance_of::<PyString>()
-            || !reads.contains(&id)?
-            || !accepted
-                .call1((calls.as_any().get_item(id)?,))?
-                .is_truthy()?
-        {
+        if !id.is_instance_of::<PyString>() || !calls.contains(&id)? || !known(&id, "read")? {
+            return Ok(false);
+        }
+        let call = calls.as_any().get_item(id)?;
+        if !accepted.call1((run, step_for(&call)?, call))?.is_truthy()? {
             return Ok(false);
         }
     }

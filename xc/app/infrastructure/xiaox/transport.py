@@ -26,12 +26,16 @@ from urllib.parse import urlsplit
 from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
     TURN_ENDS,
+    XIAOX_PROVIDER,
     RuntimeRouter,
     TurnItems,
     TurnMessages,
     compact_notice,
     project_notice,
+    wire_config,
     wire_history,
+    wire_thread,
+    wire_thread_id,
     wire_turn,
 )
 
@@ -45,7 +49,7 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 
 CODEX_SDK_VERSION = CODEX_PROTOCOL_VERSION  # Persisted receipt field for pre-migration tasks.
 CODEX_RUNTIME_VERSION = "0.171.0"
-_PROVIDER = "xcmax_gateway"
+
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +115,7 @@ class XiaoxTransportConfig:
         limit = self.auto_compact_token_limit
         if limit is not None and (type(limit) is not int or not 0 < limit < self.context_window):
             raise ValueError("Xiaox compaction threshold must fit the model context")
-        if not self.mcp_tools or set(self.mcp_tools) - set(XIAOX_TOOL_NAMES):
+        if not self.mcp_tools or len(set(self.mcp_tools) & set(XIAOX_TOOL_NAMES)) != len(self.mcp_tools):
             raise ValueError("Xiaox may only expose the controlled business bridge tools")
         for value in (self.timeout_seconds, self.turn_timeout_seconds):
             if not math.isfinite(value) or value <= 0:
@@ -279,71 +283,13 @@ class XiaoxTransport:
                     "xiaox_scope_invalid", "Runtime directory is not isolated"
                 )
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        q = json.dumps
         cfg = self.config
-        settings = [
-            f"model = {q(cfg.model)}",
-            f"model_provider = {q(_PROVIDER)}",
-            f"model_context_window = {cfg.context_window}",
-            # Keep the largest core tool contract visible without unbounding other outputs.
-            "tool_output_token_limit = 4096",
-            'approval_policy = "never"',
-            'sandbox_mode = "read-only"',
-            "project_doc_max_bytes = 0",
-            'web_search = "disabled"',
-            "check_for_update_on_startup = false",
-            'cli_auth_credentials_store = "file"',
-            'mcp_oauth_credentials_store = "file"',
-            "analytics.enabled = false",
-            "feedback.enabled = false",
-            'otel.exporter = "none"',
-            "agents.enabled = false",
-            "tools.experimental_request_user_input.enabled = false",
-            "tools.update_plan.enabled = true",
-            "features.skip_host_skill_discovery = true",
-            *(f"features.{name} = false" for name in (
-                "api_key_model_discovery", "api_key_cyber_access_programs", "shell_tool",
-                "shell_snapshot", "unified_exec", "apply_patch_freeform", "default_mode_request_user_input",
-                "goals", "view_image", "browser_use", "computer_use", "image_generation", "code_mode",
-                "apps", "plugins", "remote_plugin", "hooks", "memories", "memory_tool", "multi_agent",
-                "multi_agent_v2", "request_permissions_tool", "skill_search", "skill_mcp_dependency_install",
-                "search_tool", "tool_search",
-            )),
-            "plugins._default.enabled = false",
-            "skills.include_instructions = false",
-            "skills.bundled.enabled = false",
-            "memories.generate_memories = false",
-            "memories.use_memories = false",
-        ]
-        if cfg.auto_compact_token_limit is not None:
-            settings.append(f"model_auto_compact_token_limit = {cfg.auto_compact_token_limit}")
-        settings.extend(
-            [
-                f"[model_providers.{_PROVIDER}]",
-                'name = "XCMAX scoped gateway"',
-                f"base_url = {q(_endpoint(cfg.provider_url, loopback_only=True))}",
-                'env_key = "XCMAX_XIAOX_PROVIDER_KEY"',
-                'wire_api = "responses"',
-                "requires_openai_auth = false",
-                "supports_websockets = false",
-                "request_max_retries = 0",
-                "stream_max_retries = 0",
-                'capabilities.remote_compaction = "unsupported"',
-                "capabilities.external_web_access = false",
-                "[mcp_servers.xcmax]",
-                f"url = {q(_endpoint(cfg.mcp_url, loopback_only=False))}",
-                'bearer_token_env_var = "XCMAX_XIAOX_MCP_TOKEN"',
-                "required = true",
-                f"enabled_tools = {q(list(cfg.mcp_tools))}",
-                "supports_parallel_tool_calls = true",
-                'default_tools_approval_mode = "prompt"',
-            ]
+        policy = wire_config(
+            cfg.model, cfg.context_window, cfg.auto_compact_token_limit,
+            _endpoint(cfg.provider_url, loopback_only=True),
+            _endpoint(cfg.mcp_url, loopback_only=False), cfg.mcp_tools,
         )
-        # Permit entry into the host-controlled gates. This does not approve
-        # business operations: execute_action still enforces XCMAX authorization.
-        for name in cfg.mcp_tools:
-            settings.extend([f"[mcp_servers.xcmax.tools.{q(name)}]", 'approval_mode = "approve"'])
-        _write_private(self.runtime_dir / "config.toml", "\n".join(settings) + "\n")
+        _write_private(self.runtime_dir / "config.toml", policy)
         return self.runtime_dir / "launch.json"
 
     async def __aenter__(self) -> XiaoxTransport:
@@ -480,39 +426,20 @@ class XiaoxTransport:
             raise XiaoxTransportError(
                 "xiaox_session_invalid", "Open one thread per runtime session"
             )
-        return {
-            "cwd": str(self.workspace),
-            "model": self.config.model,
-            "modelProvider": _PROVIDER,
-            "approvalPolicy": "never",
-            "sandbox": "read-only",
-            **({"developerInstructions": instructions} if instructions is not None else {}),
-        }
+        return wire_thread(str(self.workspace), self.config.model, instructions)
 
     def _binding(self, thread_id: str) -> dict:
         return {
-            "scope": self._scope_hash,
-            "thread_id": thread_id,
-            "model": self.config.model,
-            "provider": _PROVIDER,
-            "runtime_version": CODEX_RUNTIME_VERSION,
+            "scope": self._scope_hash, "thread_id": thread_id, "model": self.config.model,
+            "provider": XIAOX_PROVIDER, "runtime_version": CODEX_RUNTIME_VERSION,
         }
 
     def _validate_thread(self, actual: dict) -> str:
-        thread_id = actual["thread"]["id"]
-        if (
-            actual.get("modelProvider") != _PROVIDER
-            or actual.get("model") != self.config.model
-            or actual.get("cwd") != str(self.workspace)
-            or actual.get("approvalPolicy") != "never"
-            or actual.get("sandbox", {}).get("type") != "readOnly"
-            or actual.get("instructionSources")
-            or not thread_id
-        ):
+        thread_id = wire_thread_id(str(self.workspace), self.config.model, actual)
+        if not thread_id:
             raise XiaoxTransportError(
                 "xiaox_policy_mismatch", "Runtime did not retain the scoped policy"
             )
-
         return thread_id
 
     async def start_thread(

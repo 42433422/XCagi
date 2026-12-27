@@ -1,17 +1,3 @@
-"""The runtime, model gateway and MCP adapter expose the same controlled tools."""
+"""Public import for the bridge allowlist owned by the native MCP catalog."""
 
-XIAOX_TOOL_NAMES = (
-    "assess_task",
-    "capability_search",
-    "capability_describe",
-    "execute_action",
-    "execute_read",
-    "task_evidence",
-    "task_plan_read",
-    "task_plan_revise",
-    "task_recovery_context",
-    "evaluate_task_plans",
-    "propose_task_strategies",
-    "revise_task_plan",
-    "request_input",
-)
+from xcagi_core import XIAOX_TOOL_NAMES as XIAOX_TOOL_NAMES

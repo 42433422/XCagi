@@ -2,8 +2,9 @@
 //! Check wire shapes here. The host owns the scoped identity and pinned policy.
 use pyo3::{
     exceptions::PyValueError,
+    intern,
     prelude::*,
-    types::{IntoPyDict, PyDict, PyList},
+    types::{IntoPyDict, PyDict, PyList, PyString},
 };
 use serde_json::{json, Value};
 
@@ -200,7 +201,157 @@ fn wire_turn<'py>(
     Ok(params)
 }
 
+const PROVIDER: &str = "xcmax_gateway";
+const APPROVAL: &str = "never";
+const SANDBOX: &str = "read-only";
+
+/// Codex ModelProviderInfo and McpServerConfig. Credentials stay in launcher
+/// environment variables. Tool approval only admits the request to the host.
+#[pyfunction]
+fn wire_config(
+    model: &str,
+    window: u64,
+    limit: Option<u64>,
+    provider: &str,
+    mcp: &str,
+    tools: Vec<String>,
+) -> PyResult<String> {
+    use std::fmt::Write;
+    let mut seen = std::collections::HashSet::new();
+    if tools.is_empty()
+        || tools
+            .iter()
+            .any(|name| crate::mcp::BRIDGE.get(name).is_none() || !seen.insert(name))
+    {
+        return Err(PyValueError::new_err("Invalid bridge tool list"));
+    }
+    // JSON strings are TOML basic strings except for the unescaped DEL byte.
+    let quote = |s: &str| Value::from(s).to_string().replace('\x7f', "\\u007f");
+    let mut config = format!(
+        r#"model = {}
+model_provider = "{PROVIDER}"
+model_context_window = {window}
+tool_output_token_limit = 4096
+approval_policy = "{APPROVAL}"
+sandbox_mode = "{SANDBOX}"
+project_doc_max_bytes = 0
+web_search = "disabled"
+check_for_update_on_startup = false
+cli_auth_credentials_store = "file"
+mcp_oauth_credentials_store = "file"
+analytics.enabled = false
+feedback.enabled = false
+otel.exporter = "none"
+agents.enabled = false
+tools.experimental_request_user_input.enabled = false
+tools.update_plan.enabled = true
+features.skip_host_skill_discovery = true
+plugins._default.enabled = false
+skills.include_instructions = false
+skills.bundled.enabled = false
+memories.generate_memories = false
+memories.use_memories = false
+"#,
+        quote(model)
+    );
+    for name in "api_key_model_discovery api_key_cyber_access_programs shell_tool shell_snapshot \
+        unified_exec apply_patch_freeform default_mode_request_user_input goals view_image browser_use \
+        computer_use image_generation code_mode apps plugins remote_plugin hooks memories memory_tool \
+        multi_agent multi_agent_v2 request_permissions_tool skill_search skill_mcp_dependency_install \
+        search_tool tool_search".split_ascii_whitespace() {
+        writeln!(config, "features.{name} = false").unwrap();
+    }
+    if let Some(n) = limit {
+        writeln!(config, "model_auto_compact_token_limit = {n}").unwrap();
+    }
+    write!(
+        config,
+        r#"[model_providers.{PROVIDER}]
+name = "XCMAX scoped gateway"
+base_url = {}
+env_key = "XCMAX_XIAOX_PROVIDER_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+request_max_retries = 0
+stream_max_retries = 0
+capabilities.remote_compaction = "unsupported"
+capabilities.external_web_access = false
+[mcp_servers.xcmax]
+url = {}
+bearer_token_env_var = "XCMAX_XIAOX_MCP_TOKEN"
+required = true
+enabled_tools = {}
+supports_parallel_tool_calls = true
+default_tools_approval_mode = "prompt"
+"#,
+        quote(provider),
+        quote(mcp),
+        json!(tools)
+    )
+    .unwrap();
+    for name in tools {
+        writeln!(
+            config,
+            "[mcp_servers.xcmax.tools.{}]\napproval_mode = \"approve\"",
+            quote(&name)
+        )
+        .unwrap();
+    }
+    Ok(config)
+}
+
+#[pyfunction]
+fn wire_thread<'py>(
+    py: Python<'py>,
+    cwd: &Bound<'py, PyString>,
+    model: &Bound<'py, PyString>,
+    instructions: Option<&Bound<'py, PyString>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let params = [
+        (intern!(py, "cwd"), cwd),
+        (intern!(py, "model"), model),
+        (intern!(py, "modelProvider"), intern!(py, PROVIDER)),
+        (intern!(py, "approvalPolicy"), intern!(py, APPROVAL)),
+        (intern!(py, "sandbox"), intern!(py, SANDBOX)),
+    ]
+    .into_py_dict(py)?;
+    if let Some(value) = instructions {
+        params.set_item(intern!(py, "developerInstructions"), value)?;
+    }
+    Ok(params)
+}
+
+#[pyfunction]
+fn wire_thread_id<'py>(
+    cwd: &Bound<'py, PyString>,
+    model: &Bound<'py, PyString>,
+    reply: &Bound<'py, PyDict>,
+) -> PyResult<Option<Bound<'py, PyString>>> {
+    let py = reply.py();
+    if !dict_field!(reply, "modelProvider").eq(intern!(py, PROVIDER))?
+        || !dict_field!(reply, "model").eq(model)?
+        || !dict_field!(reply, "cwd").eq(cwd)?
+        || !dict_field!(reply, "approvalPolicy").eq(intern!(py, APPROVAL))?
+        || dict_field!(reply, "instructionSources").is_truthy()?
+    {
+        return Ok(None);
+    }
+    let sandbox = dict_field!(reply, "sandbox");
+    let thread = dict_field!(reply, "thread");
+    if let (Ok(policy), Ok(row)) = (sandbox.cast::<PyDict>(), thread.cast::<PyDict>()) {
+        if dict_field!(policy, "type").eq(intern!(py, "readOnly"))? {
+            return Ok(dict_field!(row, "id").cast_into::<PyString>().ok());
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("XIAOX_PROVIDER", PROVIDER)?;
+    m.add_function(wrap_pyfunction!(wire_config, m)?)?;
+    m.add_function(wrap_pyfunction!(wire_thread, m)?)?;
+    m.add_function(wrap_pyfunction!(wire_thread_id, m)?)?;
     m.add("CODEX_PROTOCOL_VERSION", "0.171.0")?;
     m.add_function(wrap_pyfunction!(wire_history, m)?)?;
     m.add_function(wrap_pyfunction!(wire_turn, m)?)

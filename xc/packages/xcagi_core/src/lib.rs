@@ -266,7 +266,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TURN_ENDS", PyFrozenSet::new(m.py(), TURN_ENDS)?)?;
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
-    m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
+    lifecycle::register(m)?;
     agent_turn::register(m)?;
     arguments::register(m)?;
     provider::register(m)?;

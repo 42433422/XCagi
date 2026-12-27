@@ -1,5 +1,5 @@
 {
-  "lines": 3121460,
+  "lines": 3121351,
   "updated": "2026-12-27",
-  "note": "Move scoped notifications, committed turn state and receipt grouping into XCAGI Rust and share repeated test setups"
+  "note": "Unify MCP configuration and request admission, reduce receipt crossings and retire the duplicate conversation read timer"
 }

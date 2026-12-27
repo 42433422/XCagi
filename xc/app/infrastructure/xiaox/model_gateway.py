@@ -34,7 +34,7 @@ from xcagi_core import (
     gateway_terminal,
     model_requests_unsettled,
     model_response_scope,
-    prepare_request_input,
+    prepare_provider_request,
     response_usage,
 )
 from xcagi_core import portable_fallback_body as _portable_fallback_body
@@ -62,8 +62,8 @@ from app.infrastructure.xiaox.model_stream import (
     next_model_event,
 )
 from app.infrastructure.xiaox.model_tool_contract import (
+    MODEL_TOOLS,
     ModelGatewayContractError,
-    _controlled_tools,
     _ModelOutputItemError,
     _validate_model_output,
     _validate_output_item,
@@ -163,73 +163,36 @@ async def _wait_for_model_retry(request: Request, delay: float) -> bool:
 _TERMINAL_STATES = frozenset({"completed", "incomplete", "failed"})
 
 
+_encode_schema = partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
+
+
 def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
 
     from app.domain.neuro.cognition.token_estimator import estimate_tokens
     from app.infrastructure.llm.model_context_windows import ModelLimits
 
-    if not isinstance(body, dict) or body.get("model", route.model) != route.model:
-        raise HTTPException(409, "The model route is pinned to this task")
-    body = dict(body)
-    # Pinned CLI 0.171 sends its own trace metadata; it is not a Responses
-    # provider option or an authorization source. Keep it out of upstream I/O.
-    body.pop("client_metadata", None)
-    # Reuse the installed SDK's Responses field contract. Provider-specific
-    # routing/fallback/retry controls belong to the qualified host, not the CLI.
-    if body.keys() - ResponseCreateParamsBase.__annotations__.keys() - {"stream"}:
-        raise HTTPException(400, "Unsupported Responses fields or provider routing controls")
-    if body.get("background") or body.get("conversation") or body.get("previous_response_id"):
-        raise HTTPException(400, "Remote conversation storage is not enabled")
-    maximum = body.setdefault("max_output_tokens", route.max_output_tokens)
-    body["model"] = route.model
-    text = body.get("text")
-    output_format = text.get("format") if isinstance(text, dict) else None
-    xiaomi = route.upstream_vendor.strip().casefold() == "xiaomi"
-    if (
-        xiaomi and route.model.startswith("mimo-")
-        and isinstance(output_format, dict)
-        and output_format.get("type") == "json_schema"
-    ):
-        schema = output_format.get("schema")
-        instructions = body.get("instructions") or ""
-        if (
-            not isinstance(schema, dict)
-            or schema.get("type") != "object"
-            or not isinstance(instructions, str)
-        ):
-            raise HTTPException(400, "MiMo structured output requires an object schema")
-        # MiMo Responses supports JSON objects. Preserve the requested schema in
-        # its instructions; the host still validates proposals before dispatch.
-        body["text"] = {**text, "format": {"type": "json_object"}}
-        body["instructions"] = (
-            instructions
-            + "\n\nReturn only a JSON object conforming to this JSON Schema:\n"
-            + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-        )
-    tools = _controlled_tools(body.get("tools", []))
-    if type(maximum) is not int or not 0 < maximum <= route.max_output_tokens:
-        raise HTTPException(400, "Requested output exceeds the qualified model capacity")
-    prepared = {
-        **body,
-        "store": False,
-        "tools": tools,
-        # Existing MODstore LiteLLM wire contract; these are not generic
-        # Responses fields and must never be sent to another gateway kind.
-        **(
-            {"num_retries": 0, "disable_fallbacks": True} if route.gateway_kind == "litellm" else {}
+    prepared, budget = prepare_provider_request(
+        body,
+        (
+            route.model,
+            route.max_output_tokens,
+            route.upstream_vendor.strip().casefold() == "xiaomi",
+            route.gateway_kind == "litellm",
         ),
-    }
-
-    # The provider keeps media bytes. Only text counts against this estimate.
-    text = json.dumps(prepare_request_input(prepared, xiaomi), ensure_ascii=False)
+        ResponseCreateParamsBase.__annotations__,
+        MODEL_TOOLS,
+        _encode_schema,
+        HTTPException,
+    )
+    text = json.dumps(budget, ensure_ascii=False)
     estimated = max(estimate_tokens(text), (len(text.encode("utf-8")) + 3) // 4)
     limits = ModelLimits(
         model=route.model,
         context_window=route.context_window,
         max_output_tokens=route.max_output_tokens,
     )
-    if estimated > limits.input_budget(output_tokens=maximum):
+    if estimated > limits.input_budget(output_tokens=prepared["max_output_tokens"]):
         raise HTTPException(400, "Model request text exceeds the qualified context capacity")
     return prepared
 

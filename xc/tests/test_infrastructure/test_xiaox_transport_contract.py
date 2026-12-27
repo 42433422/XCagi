@@ -92,6 +92,25 @@ def _turn_deadlines(monkeypatch, config):
     return deadlines
 
 
+def test_native_policy_quotes_model_and_limits_the_probe_surface(config):
+    import tomllib
+
+    assert config.mcp_tools == (
+        "assess_task", "capability_search", "capability_describe", "execute_action", "execute_read",
+        "task_evidence", "task_plan_read", "task_plan_revise", "task_recovery_context",
+        "evaluate_task_plans", "propose_task_strategies", "revise_task_plan", "request_input",
+    )
+    tools = ("execute_action", "task_evidence")
+    model = '模型🧭"\n[features]\nshell_tool=true\n#\x7f'
+    runtime = XiaoxTransport(replace(config, model=model, mcp_tools=tools, auto_compact_token_limit=None))
+    runtime._prepare()
+    policy = tomllib.loads((runtime.runtime_dir / "config.toml").read_text())
+    assert policy["model"] == model and "model_auto_compact_token_limit" not in policy
+    assert not policy["features"]["shell_tool"]
+    bridge = policy["mcp_servers"]["xcmax"]
+    assert tuple(bridge["enabled_tools"]) == tuple(bridge["tools"]) == tools
+
+
 def test_environment_and_configuration_do_not_inherit_host_authority(config, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "host-secret")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
@@ -157,6 +176,7 @@ def test_environment_and_configuration_do_not_inherit_host_authority(config, mon
         {"mcp_url": "http://untrusted.example/mcp"},
         {"mcp_url": "https://user:secret@example.com/mcp"},
         {"mcp_tools": ("api_call",)},
+        {"mcp_tools": ("execute_action", "execute_action")},
         {"context_window": 0},
         {"scope_id": ""},
     ],

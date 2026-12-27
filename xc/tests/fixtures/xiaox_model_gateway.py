@@ -9,6 +9,7 @@ from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -144,14 +145,46 @@ def set_route(app, store, **changes):
     return route
 
 
-def mock(app, calls, reply, *, decode=False):
+def mock(app, calls, reply, *, decode=False, client=None):
     """Record each physical request, including attempts that raise before a response."""
 
     def handle(request):
         calls.append(json.loads(request.content) if decode else request)
         return reply(request)
 
-    use_model_transport(app, handle)
+    if client is None:
+        use_model_transport(app, handle)
+    else:
+        app.state.xiaox_http_client_factory = lambda **kw: client(
+            transport=httpx.MockTransport(handle), **kw
+        )
+
+
+async def cancel_after_dispatch(app, calls, timeout, *, client=None):
+    """Cancel the original ASGI request only after its provider has begun waiting."""
+    started = anyio.Event()
+    cancellations = []
+
+    async def pending(request):
+        started.set()
+        await anyio.sleep_forever()
+
+    mock(app, calls, pending, client=client)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://runtime.test"
+    ) as http:
+
+        async def send():
+            with anyio.CancelScope() as cancellation:
+                cancellations.append(cancellation)
+                await post(http)
+
+        async with anyio.create_task_group() as requests:
+            requests.start_soon(send)
+            with anyio.fail_after(timeout):
+                await started.wait()
+            cancellations[0].cancel()
+    return cancellations
 
 
 @contextmanager

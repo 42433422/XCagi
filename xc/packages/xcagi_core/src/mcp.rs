@@ -23,12 +23,18 @@ fn input(required: Option<&[&str]>, fields: Value, closed: bool) -> Value {
     schema
 }
 
+// The regular MCP catalog is also the ordered allowlist for the scoped bridge.
+// Live business actions and the separate screen catalog cannot add entries.
+#[cfg(feature = "python")]
+pub(crate) static BRIDGE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(catalog);
+
 pub fn catalog() -> Value {
     let call = json!({"type":"string","minLength":1,"maxLength":160});
     let node = json!({"type":"string","minLength":1,"maxLength":80});
     let digest = json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
     let nonempty = json!({"type":"string","minLength":1});
     json!({
+        "assess_task": {"description": r#"用当前SDK推理提交原任务十二维复杂度及策略评估，不执行业务、不扩张目标或权限。先传 {} 读取观察，再同时传 assessment、expected_revision、observation_digest。constraints 每项仅填 source_id、source_excerpt、text。当前请求的 source_id 用 request。所有 evidence（含 persistent_goal）用字符串数组，如 ["用户原话"]。collaboration.benefit 和 cost 填非负数字，说明写入 reason。"#},
         "capability_search": tool(r#"优先使用 execute_read 已列出的只读契约。缺少所需能力时才检索，返回完整契约和 schema_digest，可直接提交 execute_action；桌面页面仅供导航。query 留空可分页浏览。"#,
             Some(&[]), json!({"query": "string",
                 "limit": {"type":"integer","minimum":1,"maximum":30},
@@ -50,14 +56,17 @@ pub fn catalog() -> Value {
                 "goal_node_id": node})),
         "task_evidence": tool(r#"读取本次运行已提交动作的真实任务状态和证据。"#,
             Some(&["call_id"]), json!({"call_id": "string"})),
-        "request_input": tool(r#"仅当缺失信息确实阻断当前交付或业务操作缺关键参数时登记问题并等待；可在对话内完成的草案和修订应先直接交付，不得为对话内修订索要任务或目标内部 ID。提问不等于任务完成，也不构成审批或执行授权。"#,
-            Some(&["question"]), json!({"question": "string"})),
+        "task_plan_read": tool(r#"读取原 SQL 任务的层级目标、计划版本、可执行叶节点、剩余资源和原回执。简单任务无需建树；规划成功不等于业务完成。"#,
+            None, json!({"node_id": node,
+                "offset": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":1,"maximum":32}})),
+        "task_plan_revise": {"description": r#"提交模型自主选择的局部层级分解；expected_version 来自 task_plan_read。替换指定父目标的直接子节点，保留其他分支及已执行节点；需求 source 必须引用原始目标原文。按需递归，无最少三个任务限制。保留原失败节点；原回执证明没有业务效果时，可用 replacements 显式关联新替代节点。只提交计划，实际动作仍使用 execute_action 或 execute_read 和 goal_node_id。"#},
         "task_recovery_context": tool(r#"读取原子任务的局部失败、影响范围、已核验成果、剩余目标和严格计划修订合同。"#,
             Some(&["call_id"]), json!({"call_id": call})),
-        "propose_task_strategies": tool(r#"在原任务登记并预审多个替代策略，不执行业务。先读取 task_recovery_context 的strategies.batch_schema 和 context_digest；保留失败候选与证据后由原线程比较。"#,
-            Some(&["call_id","batch"]), json!({"call_id": call, "batch": "object"})),
         "evaluate_task_plans": tool(r#"独立评估原 propose_task_strategies 已登记候选的同一 ID、修订和 schema。使用登记回执 selection_context_digest；缺失或失效时重新读取 task_recovery_context.selection；模型不得指定宿主权重或赢家。只读预演不执行业务动作，返回 selection_id 不代表已执行。"#,
             Some(&["call_id","candidate_set"]), json!({"call_id": call, "candidate_set": "object"})),
+        "propose_task_strategies": tool(r#"在原任务登记并预审多个替代策略，不执行业务。先读取 task_recovery_context 的strategies.batch_schema 和 context_digest；保留失败候选与证据后由原线程比较。"#,
+            Some(&["call_id","batch"]), json!({"call_id": call, "batch": "object"})),
         "revise_task_plan": tool(r#"在原任务上提交局部替代子图。必须先读取 task_recovery_context 和当前能力契约；未知副作用须先对账，权限、审批、预算和目标保持原约束。提交成功不代表业务完成。"#,
             Some(&["call_id","attempt_id"]), json!({"call_id": call,
                 "attempt_id": call,
@@ -66,12 +75,8 @@ pub fn catalog() -> Value {
                 "selection_reason": {"type":"string","minLength":1,"maxLength":4000},
                 "revision": "object",
                 "schema_digests": {"type":"object","additionalProperties":digest}})),
-        "assess_task": {"description": r#"用当前SDK推理提交原任务十二维复杂度及策略评估，不执行业务、不扩张目标或权限。先传 {} 读取观察，再同时传 assessment、expected_revision、observation_digest。constraints 每项仅填 source_id、source_excerpt、text。当前请求的 source_id 用 request。所有 evidence（含 persistent_goal）用字符串数组，如 ["用户原话"]。collaboration.benefit 和 cost 填非负数字，说明写入 reason。"#},
-        "task_plan_read": tool(r#"读取原 SQL 任务的层级目标、计划版本、可执行叶节点、剩余资源和原回执。简单任务无需建树；规划成功不等于业务完成。"#,
-            None, json!({"node_id": node,
-                "offset": {"type":"integer","minimum":0},
-                "limit": {"type":"integer","minimum":1,"maximum":32}})),
-        "task_plan_revise": {"description": r#"提交模型自主选择的局部层级分解；expected_version 来自 task_plan_read。替换指定父目标的直接子节点，保留其他分支及已执行节点；需求 source 必须引用原始目标原文。按需递归，无最少三个任务限制。保留原失败节点；原回执证明没有业务效果时，可用 replacements 显式关联新替代节点。只提交计划，实际动作仍使用 execute_action 或 execute_read 和 goal_node_id。"#},
+        "request_input": tool(r#"仅当缺失信息确实阻断当前交付或业务操作缺关键参数时登记问题并等待；可在对话内完成的草案和修订应先直接交付，不得为对话内修订索要任务或目标内部 ID。提问不等于任务完成，也不构成审批或执行授权。"#,
+            Some(&["question"]), json!({"question": "string"})),
     })
 }
 
@@ -244,10 +249,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[pyfunction]
     fn mcp_schemas() -> &'static str {
         static SCHEMAS: std::sync::LazyLock<String> =
-            std::sync::LazyLock::new(|| catalog().to_string());
+            std::sync::LazyLock::new(|| BRIDGE.to_string());
         &SCHEMAS
     }
-    use pyo3::types::PyFrozenSet;
+    use pyo3::types::{PyFrozenSet, PyTuple};
+    m.add(
+        "XIAOX_TOOL_NAMES",
+        PyTuple::new(m.py(), BRIDGE.as_object().unwrap().keys())?,
+    )?;
     let output = crate::schema::object(
         &["success"],
         json!({

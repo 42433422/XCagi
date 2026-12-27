@@ -1,10 +1,11 @@
 //! Codex protocol/src/models.rs ResponseItem and ContentItem boundaries.
 //! Portability inspects the original history. A text budget uses a separate view.
+use crate::model_tools::ModelToolContract;
 use crate::verification::{child, flag, text, Row};
 use pyo3::{
     intern,
     prelude::*,
-    types::{PyDict, PyFloat, PyInt, PyList, PySet, PyString},
+    types::{IntoPyDict, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyType},
 };
 
 fn tag(item: &Bound<'_, PyDict>, strict: bool) -> PyResult<Option<String>> {
@@ -191,6 +192,104 @@ fn budget_view<'py>(value: &Obj<'py>) -> PyResult<Obj<'py>> {
     Ok(root)
 }
 
+/// Codex codex-api/src/common.rs::ResponsesApiRequest and TextControls.
+/// Preserve the CLI's field order. Trace metadata never authorizes routing,
+/// storage, or retries. Check the installed API schema without copying its keys.
+#[pyfunction]
+fn prepare_provider_request<'py>(
+    value: &Obj<'py>,
+    route: (&str, Obj<'py>, bool, bool),
+    fields: &Row<'_>,
+    tools: &ModelToolContract,
+    encode_schema: &Obj<'_>,
+    http: &Bound<'_, PyType>,
+) -> PyResult<(Row<'py>, Row<'py>)> {
+    let (model, capacity, xiaomi, litellm) = route;
+    let py = value.py();
+    let reject = |status: u16, reason: &str| Err(PyErr::from_value(http.call1((status, reason))?));
+    let pinned = || reject(409, "The model route is pinned to this task");
+    let Ok(source) = value.cast::<PyDict>() else {
+        return pinned();
+    };
+    if let Some(requested) = source.get_item(intern!(py, "model"))? {
+        if requested.ne(model)? {
+            return pinned();
+        }
+    }
+    let body = source.copy()?;
+    if body.contains("client_metadata")? {
+        body.del_item("client_metadata")?;
+    }
+    for (key, _) in body.iter() {
+        if !fields.contains(&key)? && key.ne("stream")? {
+            return reject(
+                400,
+                "Unsupported Responses fields or provider routing controls",
+            );
+        }
+    }
+    for name in ["background", "conversation", "previous_response_id"] {
+        if let Some(v) = body.get_item(name)? {
+            if v.is_truthy()? {
+                return reject(400, "Remote conversation storage is not enabled");
+            }
+        }
+    }
+    let maximum = body.call_method1(intern!(py, "setdefault"), ("max_output_tokens", &capacity))?;
+    body.set_item("model", model)?;
+    if xiaomi && model.starts_with("mimo-") {
+        mimo_schema(&body, encode_schema, http)?;
+    }
+    let declarations = body
+        .get_item("tools")?
+        .unwrap_or_else(|| PyList::empty(py).into_any());
+    let selected = tools.select(&declarations, http)?;
+    if !maximum.is_exact_instance_of::<PyInt>() || maximum.le(0)? || maximum.gt(&capacity)? {
+        return reject(400, "Requested output exceeds the qualified model capacity");
+    }
+    body.set_item("store", false)?;
+    body.set_item("tools", selected)?;
+    if litellm {
+        body.set_item("num_retries", 0)?;
+        body.set_item("disable_fallbacks", true)?;
+    }
+    let budget = prepare_request_input(&body, xiaomi)?;
+    Ok((body, budget))
+}
+
+/// MiMo accepts a JSON object. Keep the full requested schema in the prompt,
+/// never mutate the original schema or change validation of host proposals.
+fn mimo_schema(body: &Row<'_>, encode: &Obj<'_>, http: &Bound<'_, PyType>) -> PyResult<()> {
+    let Some(options) = child(body, "text")? else {
+        return Ok(());
+    };
+    let Some(format) = child(&options, "format")? else {
+        return Ok(());
+    };
+    if !text(&format, "type", "json_schema")? {
+        return Ok(());
+    }
+    let mut prompt = dict_field!(body, "instructions");
+    if !prompt.is_truthy()? {
+        prompt = intern!(body.py(), "").clone().into_any();
+    }
+    let schema = dict_field!(&format, "schema");
+    if !prompt.is_instance_of::<PyString>()
+        || !schema.is_instance_of::<PyDict>()
+        || !text(schema.cast()?, "type", "object")?
+    {
+        return Err(PyErr::from_value(http.call1((
+            400,
+            "MiMo structured output requires an object schema",
+        ))?));
+    }
+    let options = options.copy()?;
+    options.set_item("format", [("type", "json_object")].into_py_dict(body.py())?)?;
+    body.set_item("text", options)?;
+    let prompt = prompt.add("\n\nReturn only a JSON object conforming to this JSON Schema:\n")?;
+    body.set_item("instructions", prompt.add(encode.call1((schema,))?)?)
+}
+
 /// MiMo omits unsupported top-level history items on its own wire copy only.
 #[pyfunction]
 fn prepare_request_input<'py>(
@@ -352,5 +451,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(model_requests_unsettled, m)?)?;
     m.add_function(wrap_pyfunction!(model_response_scope, m)?)?;
     m.add_function(wrap_pyfunction!(portable_fallback_body, m)?)?;
-    m.add_function(wrap_pyfunction!(prepare_request_input, m)?)
+    m.add_function(wrap_pyfunction!(prepare_request_input, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare_provider_request, m)?)
 }

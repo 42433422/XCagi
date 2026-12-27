@@ -371,43 +371,11 @@ def _advance_lifecycle(
         )
         if target["type"] != fact["item_type"]:
             _conflict("原生条目身份不能改变类型")
-    phase = fact["method"].split("/")[1]
-    previous = target["state"]
-    state = core.receipt_transition(
-        phase == "started", fact["item_type"], turn["state"], previous,
-        fact["status"], fact["receipt_digest"], target["seen"].get(phase),
-    )
+    state = core.project_native_receipt(fact, turn, target, ledger, attempt, metadata)
     if state == "conflict":
         _conflict("相同运行事件身份出现不同的原始回执")
     if state == "unchanged":
         raise RuntimeEventUnchanged
-    if attempt:
-        attempt["turn_id"] = turn_id
-        for call in metadata.get("calls", {}).values():
-            if (call.get("generation"), call.get("host_attempt"), call.get("thread_id")) == (
-                generation,
-                host_attempt,
-                fact["thread_id"],
-            ) and not call.get("turn_id"):
-                call["turn_id"] = turn_id
-    target.update(state=state, native_status=fact["status"])
-    target["seen"][phase] = fact["receipt_digest"]
-    if item_id is None and fact["status"] in {"interrupted", "failed"}:
-        # The native turn itself reported interruption. This is a derived item
-        # state, not an invented item/completed event or successful receipt.
-        for child in turn["items"].values():
-            if child["state"] == "running":
-                child["state"] = "interrupted"
-    if item_id is not None and turn["state"] == "unknown":
-        turn["state"] = "running"
-    ledger["sequence"] += 1
-    fact.update(
-        sequence=ledger["sequence"],
-        previous_status=previous,
-        next_status=target["state"],
-        generation=generation,
-        host_attempt=host_attempt,
-    )
     return target
 
 
