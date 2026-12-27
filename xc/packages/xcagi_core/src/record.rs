@@ -349,3 +349,122 @@ pub(crate) fn request_merge_allowed(
     }
     Ok(true)
 }
+
+impl RecordLayout {
+    /// Compare the declared RunEvent projection without allocating two dictionaries.
+    /// Legacy events omit a false sequence. Custom event types own their projection.
+    pub(crate) fn same_event(&self, left: &Obj<'_>, right: &Obj<'_>) -> PyResult<bool> {
+        let py = left.py();
+        let model = self.model.bind(py);
+        if !left.get_type().is(model) || !right.get_type().is(model) {
+            let dump = intern!(py, "to_dict");
+            return left.call_method0(dump)?.eq(right.call_method0(dump)?);
+        }
+        for (name, optional, _) in &self.projection {
+            let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
+            if !a.is(&b) && (!optional || a.is_truthy()? || b.is_truthy()?) && !a.eq(b)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Preserve the caller's live action objects. A delayed writer can contribute
+/// a new attempt, but cannot turn an unresolved failure into a completed action.
+#[pyfunction]
+fn merge_actions<'py>(
+    previous: &Obj<'py>,
+    run: &Obj<'py>,
+    latest: &Bound<'py, PyDict>,
+    revising: bool,
+    settled: bool,
+    preview: &Obj<'py>,
+    restore: &Obj<'py>,
+) -> PyResult<()> {
+    let py = previous.py();
+    let old = previous.getattr(intern!(py, "metadata"))?;
+    let old = old.cast::<PyDict>()?;
+    let recovery = dict_field!(old, "recovery");
+    let locked = dict_field!(old, "non_retryable").is_truthy()?
+        || (recovery.is_truthy()?
+            && dict_field!(recovery.cast::<PyDict>()?, "state")
+                .eq("manual_reconciliation_required")?);
+    let mut approvals = None;
+    for (step, field, key) in [
+        (true, intern!(py, "steps"), intern!(py, "step_id")),
+        (false, intern!(py, "tool_calls"), intern!(py, "call_id")),
+    ] {
+        let incoming = PyDict::new(py);
+        for item in run.getattr(field)?.cast::<PyList>()? {
+            incoming.set_item(item.getattr(key)?, item)?;
+        }
+        let combined = PyDict::new(py);
+        for item in previous.getattr(field)?.cast::<PyList>()? {
+            let id = item.getattr(key)?;
+            let Some(next) = incoming.get_item(&id)? else {
+                combined.set_item(id, restore.call1((item, py.None(), step))?)?;
+                continue;
+            };
+            incoming.del_item(&id)?;
+            let status = item.getattr(intern!(py, "status"))?;
+            let failed = status.eq(intern!(py, "failed"))?;
+            let output = item.getattr(intern!(py, "output"))?;
+            let output = output.cast::<PyDict>()?;
+            let blocked = failed
+                && !(step && settled)
+                && !revising
+                && (locked
+                    || dict_field!(output, "outcome").eq("unknown")?
+                    || dict_field!(output, "reconciliation_required").is_truthy()?);
+            let new_status = next.getattr(intern!(py, "status"))?;
+            let mut regressed = (status.eq(intern!(py, "completed"))? || (!step && failed))
+                && new_status.ne(&status)?;
+            if regressed && crate::verification::flag(output, "pending_approval", true)? {
+                if approvals.is_none() {
+                    let mut resolved = vec![];
+                    for event in run.getattr("events")?.cast::<PyList>()? {
+                        if event.getattr("event_type")?.eq("approval.resolved")? {
+                            let data = event.getattr("data")?;
+                            resolved
+                                .push(dict_field!(data.cast::<PyDict>()?, "approval_request_id"));
+                        }
+                    }
+                    approvals = Some(resolved);
+                }
+                if let Some(a) = crate::verification::child(output, "approval")? {
+                    if let Some(ids) = a.get_item("approval_request_ids")? {
+                        for resolved in approvals.iter().flatten() {
+                            if ids.contains(resolved)? {
+                                regressed = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if regressed && step && new_status.eq("waiting_user")? {
+                if let Some(call) = latest.get_item(&id)? {
+                    regressed = next.getattr("output")?.ne(call.getattr("output")?)?
+                        || next
+                            .getattr("params")?
+                            .ne(preview.call1((previous, &item, call))?)?;
+                }
+            }
+            if blocked || regressed {
+                restore.call1((item, &next, step))?;
+            }
+            combined.set_item(id, next)?;
+        }
+        combined.call_method1("update", (incoming,))?;
+        run.setattr(field, combined.values())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RecordLayout>()?;
+    m.add_function(wrap_pyfunction!(merge_actions, m)?)?;
+    m.add_function(wrap_pyfunction!(request_merge_allowed, m)?)?;
+    m.add_function(wrap_pyfunction!(event_offset, m)?)
+}

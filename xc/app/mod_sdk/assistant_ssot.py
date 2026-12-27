@@ -13,141 +13,17 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from typing import Any, cast
+
+from xcagi_core import WORKFORCE_DEFAULTS_JSON
 
 from app.mod_sdk.host_profile import read_config_object as _read_json
 from app.mod_sdk.host_profile import resolve_fhd_config_dir
 
-# 文件缺失/损坏时的 fail-safe 兜底：与 ai_workforce.json 中的声明保持一致。
-_FALLBACK_DOC: dict[str, Any] = {
-    "schema_version": 1,
-    "tiers": [
-        {
-            "id": "assistant",
-            "rank": 1,
-            "label": "数字生命体",
-            "persona_shared": True,
-            "can_call": ["super"],
-        },
-        {
-            "id": "super",
-            "rank": 2,
-            "label": "超级员工",
-            "persona_shared": False,
-            "can_call": ["platform"],
-        },
-        {"id": "platform", "rank": 3, "label": "平台员工", "persona_shared": True, "can_call": []},
-    ],
-    "assistants": {
-        "xiaoc": {
-            "id": "xiaoc",
-            "tier": "assistant",
-            "display_name": "小C",
-            "short_name": "小C",
-            "avatar_letter": "C",
-            "brief": "企业数字生命体，提供智能对话与员工协作入口",
-            "management_display": {
-                "display_name": "小X",
-                "avatar_letter": "X",
-                "brief": "修茈科技内部数字生命体",
-            },
-            "consult_title_suffix": "咨询",
-            "persona": {"shared_engine": True, "fixed_identity_name": True, "identity_brief": ""},
-            "conversation_surfaces": {
-                "desktop": [
-                    {"id": "floating", "label": "悬浮窗"},
-                    {"id": "sidebar", "label": "侧栏智能对话", "route": "chat"},
-                ],
-                "mutual_exclusive": True,
-            },
-        }
-    },
-    "super_employees": {
-        "claude-super-employee": {
-            "id": "claude-super-employee",
-            "tier": "super",
-            "display_name": "超级员工-Claude",
-            "display_tool": "Claude",
-            "avatar_letter": "超",
-        },
-        "codex-super-employee": {
-            "id": "codex-super-employee",
-            "tier": "super",
-            "display_name": "超级员工-Codex",
-            "display_tool": "Codex",
-            "avatar_letter": "超",
-        },
-        "cursor-super-employee": {
-            "id": "cursor-super-employee",
-            "tier": "super",
-            "display_name": "超级员工-Cursor",
-            "display_tool": "Cursor",
-            "avatar_letter": "超",
-        },
-        "trae-super-employee": {
-            "id": "trae-super-employee",
-            "tier": "super",
-            "display_name": "超级员工-Trae",
-            "display_tool": "Trae",
-            "avatar_letter": "超",
-        },
-    },
-    "factory_employees": {
-        "claude-factory-employee": {
-            "id": "claude-factory-employee",
-            "tier": "super",
-            "scope": "factory",
-            "visibility": "internal",
-            "display_name": "工厂员工-Claude",
-            "display_tool": "Claude",
-            "avatar_letter": "厂",
-        },
-        "codex-factory-employee": {
-            "id": "codex-factory-employee",
-            "tier": "super",
-            "scope": "factory",
-            "visibility": "internal",
-            "display_name": "工厂员工-Codex",
-            "display_tool": "Codex",
-            "avatar_letter": "厂",
-        },
-        "cursor-factory-employee": {
-            "id": "cursor-factory-employee",
-            "tier": "super",
-            "scope": "factory",
-            "visibility": "internal",
-            "display_name": "工厂员工-Cursor",
-            "display_tool": "Cursor",
-            "avatar_letter": "厂",
-        },
-        "trae-factory-employee": {
-            "id": "trae-factory-employee",
-            "tier": "super",
-            "scope": "factory",
-            "visibility": "internal",
-            "display_name": "工厂员工-Trae",
-            "display_tool": "Trae",
-            "avatar_letter": "厂",
-        },
-    },
-    "contact_kinds": {
-        "assistant": {"label": "数字生命体", "is_employee_tier": False, "tier": "assistant"},
-        "super": {"label": "超级员工", "is_employee_tier": True, "tier": "super"},
-        "platform": {"label": "平台员工", "is_employee_tier": True, "tier": "platform"},
-        "dedicated_cs": {"label": "专属客服", "is_employee_tier": False, "sides": ["enterprise"]},
-    },
-    "surfaces": {
-        "desktop": {
-            "enterprise": ["platform", "super", "dedicated_cs"],
-            "admin": [],
-        },
-        "mobile": {
-            "enterprise": ["assistant", "dedicated_cs", "platform", "super"],
-            "admin": ["assistant", "platform", "super"],
-        },
-    },
-}
+# 仅保留配置文件不可用时的兼容显示数据，员工实际编制由 ai_workforce.json 决定。
+_FALLBACK_DOC: dict[str, Any] = json.loads(WORKFORCE_DEFAULTS_JSON)
 
 
 @lru_cache(maxsize=1)

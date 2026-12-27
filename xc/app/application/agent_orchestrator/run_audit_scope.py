@@ -8,10 +8,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
+    artifact_check_keys,
     artifact_conflict_owners,
     artifact_dependencies,
+    artifact_proofs,
     child_execution_state,
     manifest_outcome,
+    registered_children,
 )
 from xcagi_core import clarification_wait as _clarification_wait  # noqa: F401
 from xcagi_core import manual_reconciliation as _manual_reconciliation  # noqa: F401
@@ -26,15 +29,7 @@ if TYPE_CHECKING:
 
 def bound_child_run_ids(parent: Any) -> list[str]:
     """Read registered links, never infer children from an employee or task title."""
-    children = parent.metadata.get("child_results") or {}
-    runtime = parent.metadata.get("xiaox_runtime") or {}
-    calls = runtime.get("calls") or {} if isinstance(runtime, dict) else {}
-    identities = list(children) if isinstance(children, dict) else []
-    if isinstance(calls, dict):
-        identities.extend(
-            row.get("child_run_id") for row in calls.values() if isinstance(row, dict)
-        )
-    return list(dict.fromkeys(value for value in identities if isinstance(value, str) and value))
+    return registered_children(parent.metadata)
 
 
 def contracted_child_identity(
@@ -389,25 +384,14 @@ def _independently_verified_child(
         or child.final_output.get("artifacts", []) != artifacts
     ):
         return False
-    checks = [
-        check
-        for call in child.tool_calls
+    checked = artifact_check_keys(
+        check for call in child.tool_calls
         for check in (call.metadata.get("verification") or {}).get("checks", [])
-        if isinstance(check, dict)
-    ]
-    for artifact in artifacts:
-        if artifact.get("artifact_type") not in {"file", "office_document"}:
-            continue
-        if not any(
-            check.get("source") == "run_artifact"
-            and check.get("status") == "passed"
-            and (check.get("evidence") or {}).get("artifact_id") == artifact["artifact_id"]
-            and (check.get("evidence") or {}).get("sha256")
-            == (artifact.get("metadata") or {}).get("sha256")
-            for check in checks
-        ):
-            return False
-    return True
+    )
+    return all(
+        (artifact["artifact_id"], (artifact.get("metadata") or {}).get("sha256")) in checked
+        for artifact in artifacts if artifact.get("artifact_type") in {"file", "office_document"}
+    )
 
 
 def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[str, Any]:
@@ -653,15 +637,7 @@ def _result_source(run: Any) -> dict[str, Any]:
             == "completed"
             and result.get("ok") is True
         )
-    checked = {
-        (proof.get("artifact_id"), proof.get("sha256"))
-        for report in summary.get("steps", [])
-        for check in report.get("checks", [])
-        if check.get("source") == "run_artifact"
-        and check.get("status") == "passed"
-        and isinstance(proof := check.get("evidence"), dict)
-        and proof.get("run_id") == run.run_id
-    }
+    checked = artifact_proofs(summary.get("steps", []), run.run_id)
     references = []
     for artifact in run.artifacts:
         if artifact.artifact_type not in {"file", "office_document"}:

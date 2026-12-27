@@ -10,6 +10,15 @@ import copy
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import (
+    employee_authority_matches,
+    employee_call_matches,
+    employee_plan_matches,
+    employee_projection_matches,
+    execution_scope_matches,
+)
+
+from app.application.agent_orchestrator.subtask_contracts import saved_employee_call
 from app.application.agent_orchestrator.verification_readback import _report, _scope_matches
 from app.application.employee_runtime.task_continuity import (
     SOURCE,
@@ -24,18 +33,14 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 OPERATIONS = frozenset({"run_tools", "child_return", "chain"})
 
 
+_EMPLOYEE_KEYS = ("employee_id", "pack_id", "tool_name", "id")
+_HOST_FIELDS = frozenset((*_EMPLOYEE_KEYS, "task", "user_request", "input"))
+
+
 def employee_payload(params: dict[str, Any]) -> dict[str, Any]:
     payload = dict(params["input"]) if isinstance(params.get("input"), dict) else {}
     for key, value in params.items():
-        if key not in {
-            "employee_id",
-            "pack_id",
-            "tool_name",
-            "id",
-            "task",
-            "user_request",
-            "input",
-        }:
+        if key not in _HOST_FIELDS:
             payload.setdefault(key, value)
     return payload
 
@@ -71,12 +76,7 @@ def verified_employee_admission(step, output: dict, context: dict) -> bool:
         return False
     data = output.get("data") or {}
     employee = next(
-        (
-            str(step.params[key]).strip()
-            for key in ("employee_id", "pack_id", "tool_name", "id")
-            if step.params.get(key)
-        ),
-        "",
+        (str(step.params[key]).strip() for key in _EMPLOYEE_KEYS if step.params.get(key)), ""
     )
     if (
         not canonical_employee_request(step.params)
@@ -87,15 +87,13 @@ def verified_employee_admission(step, output: dict, context: dict) -> bool:
         or data.get("employee_id") != employee
     ):
         return False
-    from app.application.agent_orchestrator.result_verification import latest_step_call
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 
     try:
         parent = get_agent_run_repository().get(str(context.get("run_id") or ""))
         if parent is None:
             return False
-        original = next((row for row in parent.steps if row.step_id == step.step_id), None)
-        call = latest_step_call(parent, original) if original is not None else None
+        original, call = saved_employee_call(parent, step.step_id)
         if (
             original is None
             or original.params != step.params
@@ -115,34 +113,6 @@ def verified_employee_admission(step, output: dict, context: dict) -> bool:
         return False
 
 
-def _canonical_request_matches_plan(payload: dict[str, Any], plan: dict[str, Any]) -> bool:
-    raw = payload.get("steps")
-    if not isinstance(raw, list) or not raw:
-        return False
-    expected: list[dict[str, Any]] = []
-    for index, item in enumerate(raw):
-        if not isinstance(item, dict):
-            return False
-        tool_id, action = item.get("tool_id"), item.get("action")
-        if not tool_id and isinstance(item.get("tool"), str) and "." in item["tool"]:
-            tool_id, action = item["tool"].rsplit(".", 1)
-        expected.append(
-            {
-                "node_id": item.get("step_id", f"s{index + 1}"),
-                "tool_id": tool_id,
-                "action": action,
-                "params": item.get("params", {}),
-                "depends_on": item.get("depends_on", [expected[-1]["node_id"]] if expected else []),
-            }
-        )
-    nodes = plan.get("nodes")
-    return (
-        isinstance(nodes, list)
-        and all(isinstance(node, dict) for node in nodes)
-        and [{key: node.get(key) for key in expected[0]} for node in nodes] == expected
-    )
-
-
 def _scope(node: dict, user: str, tenant: str) -> None:
     if (
         node.get("user_id") != user
@@ -151,6 +121,11 @@ def _scope(node: dict, user: str, tenant: str) -> None:
         or node.get("error_code")
     ):
         raise Unavailable("employee_original_task_incomplete")
+
+
+def _active_mod(context):
+    authorization = context.get("_mod_authorization") or {}
+    return authorization.get("mod_id") or context.get("mod_id") or context.get("active_mod_id") or ""
 
 
 def _original_handoff(task, body, receipt, context, workspace, *, source="") -> tuple[str, list]:
@@ -187,20 +162,8 @@ def _original_handoff(task, body, receipt, context, workspace, *, source="") -> 
             if saved.get(key) is not None
         },
     }
-    original_mod = (
-        (saved.get("_mod_authorization") or {}).get("mod_id")
-        or saved.get("mod_id")
-        or saved.get("active_mod_id")
-        or ""
-    )
-    current_mod = (
-        (context.get("_mod_authorization") or {}).get("mod_id")
-        or context.get("mod_id")
-        or context.get("active_mod_id")
-        or ""
-    )
     if (
-        original_mod != current_mod
+        _active_mod(saved) != _active_mod(context)
         or not handoff._same_parent(parent, identity, bindings)
         or source not in {task["owner_employee"], *task.get("authorized_employees", [])}
     ):
@@ -327,23 +290,26 @@ def _chain_receipts(ledger, task, context, workspace):
         params = resolve_references(copy.deepcopy(step["params"]), outputs, problems)
         source, target = employees[max(index - 1, 0)], employees[index]
         key = f"{task['task_id']}:chain:{step['step_id']}"
+        request = {
+            "permissions": chain["permissions"],
+            "idempotency_key": key,
+            "delegated_tool": step["tool"],
+            "delegated_action": step["action"],
+            "delegated_params": params,
+        }
         expected = {
             "task_id": task["task_id"],
             "source_employee": source,
             "target_employee": target,
             "chain_step_id": step["step_id"],
-            "delegated_tool": step["tool"],
-            "delegated_action": step["action"],
-            "delegated_params": params,
-            "permissions": chain["permissions"],
-            "idempotency_key": key,
+            **request,
             "status": "completed",
         }
         receipt = record.get("result_payload") or {}
         side = ledger["side_effects"].get(key) or {}
         if (
             problems
-            or any(record.get(key) != value for key, value in expected.items())
+            or not execution_scope_matches(record, expected)
             or record.get("handoff_id") != completed[step["step_id"]]
             or record.get("handoff_id") not in task["handoff_ids"]
             or side != {"task_id": task["task_id"], "invocations": 1, "result": receipt}
@@ -351,19 +317,7 @@ def _chain_receipts(ledger, task, context, workspace):
         ):
             raise Unavailable("employee_original_chain_changed")
         child_id, checks = _original_handoff(
-            task,
-            {
-                "target": target,
-                "permissions": chain["permissions"],
-                "idempotency_key": key,
-                "delegated_tool": step["tool"],
-                "delegated_action": step["action"],
-                "delegated_params": params,
-            },
-            receipt,
-            context,
-            workspace,
-            source=source,
+            task, {"target": target, **request}, receipt, context, workspace, source=source
         )
         outputs[step["step_id"]] = receipt["result"]["final_output"]["node_outputs"]["handoff-work"]
         previous_child = child_id
@@ -411,9 +365,7 @@ def verify_employee_completion(run, step, call, output, context, employee) -> di
                 dict(item, step_id=str(item.get("step_id") or f"s{index + 1}"))
                 for index, item in enumerate(definition["steps"] or [])
             ]
-            if any(
-                (task.get("chain") or {}).get(key) != value for key, value in definition.items()
-            ):
+            if not execution_scope_matches(task.get("chain") or {}, definition):
                 raise Unavailable("employee_original_chain_changed")
         root = task
         if operation == "child_return":
@@ -499,36 +451,11 @@ def verify_canonical_employee_completion(
     parent = repository.get(run.run_id)
     if parent is None:
         return _report("inconclusive", "employee_original_run_unavailable", source)
-    saved_step = next((row for row in parent.steps if row.step_id == step.step_id), None)
-    saved_call = latest_step_call(parent, saved_step) if saved_step is not None else None
+    saved_step, saved_call = saved_employee_call(parent, step.step_id)
     if (
-        saved_step is None
-        or saved_call is None
+        saved_call is None
         or not _scope_matches(parent, step, call, context)
-        or any(
-            getattr(saved_step, key) != getattr(step, key)
-            for key in ("step_id", "node_id", "tool_id", "action", "params")
-        )
-        or any(
-            getattr(saved_call, key) != getattr(call, key)
-            for key in (
-                "call_id",
-                "step_id",
-                "node_id",
-                "tool_id",
-                "action",
-                "params",
-                "output",
-                "status",
-            )
-        )
-        or saved_step.output != saved_call.output
-        or saved_call.output != output
-        or not saved_call.metadata.get("verification_contract")
-        or saved_call.metadata.get("verification_contract")
-        != call.metadata.get("verification_contract")
-        or saved_call.metadata.get("verification_output_sha256") != canonical_hash(output)
-        or call.metadata.get("verification_output_sha256") != canonical_hash(output)
+        or not employee_call_matches(saved_step, saved_call, step, call, output, canonical_hash)
     ):
         return _report("failed", "employee_original_call_changed", source)
     parent_plan = (parent.metadata.get("plan") or {}).get("metadata") or {}
@@ -555,75 +482,30 @@ def verify_canonical_employee_completion(
             return _report("failed", "employee_assignment_contract_changed", source)
         assignment_task_id = step.node_id
     projected = _project_run(child, employee)
-    original_admission = False
-    if assignment_task_id and operation == "start" and data != projected:
-        # Original dispatch remains an immutable admission receipt after its
-        # child progresses. Only the same frozen SQL call may observe that child.
-        original_admission = bool(
-            data.get("execution_state") == "waiting_approval"
-            and data.get("business_success") is False
-            and all(
-                data.get(key) == projected.get(key)
-                for key in ("source", "employee_id", "task_id", "agent_run_id", "plan_id")
-            )
-        )
+    assigned_start = bool(assignment_task_id and operation == "start")
     if (
         binding.get("employee_continuity_protocol") != CANONICAL_PROTOCOL
         or binding.get("source") != SOURCE
         or binding.get("employee_id") != employee
         or original.get("employee_id") != employee
         or str(child.user_id) != str(context.get("user_id"))
-        or any(
-            original.get(key) != context.get(key)
-            for key in (
-                "user_id",
-                "tenant_id",
-                "mod_id",
-                "active_mod_id",
-                "_actor_authorization",
-                "_mod_authorization",
-                "_credential_authorization",
-                "session_id",
-                "conversation_id",
-                "_conversation_revision",
-            )
-        )
+        or not employee_authority_matches(original, context, True)
         or binding.get("workspace_sha256")
         != task_admission_origin({}, workspace)["workspace_sha256"]
         or binding.get("workspace_sha256")
         != (call.metadata.get("verification_contract") or {}).get("workspace_sha256")
         or child.metadata.get("plan_sha256") != canonical_hash(plan)
-        or (data != projected and not original_admission)
+        or not employee_projection_matches(data, projected, assigned_start)
     ):
         return _report("failed", "employee_original_scope_changed", source)
     if operation == "start":
         if (
-            not _canonical_request_matches_plan(payload, plan)
-            or not _canonical_request_matches_plan(
-                {
-                    "steps": [
-                        {
-                            "step_id": row.node_id,
-                            "tool_id": row.tool_id,
-                            "action": row.action,
-                            "params": row.params,
-                            "depends_on": row.depends_on,
-                        }
-                        for row in child.steps
-                    ]
-                },
-                plan,
-            )
+            not employee_plan_matches(payload.get("steps"), plan.get("nodes"), child.steps)
             or original.get("parent_run_id") != run.run_id
-            or any(
-                original.get(key) != value
-                for key, value in {
-                    "run_id": run.run_id,
-                    "step_id": step.step_id,
-                    "node_id": step.node_id,
-                    "idempotency_key": context.get("idempotency_key"),
-                }.items()
-            )
+            or original.get("run_id") != run.run_id
+            or original.get("step_id") != step.step_id
+            or original.get("node_id") != step.node_id
+            or original.get("idempotency_key") != context.get("idempotency_key")
         ):
             return _report("failed", "employee_original_admission_changed", source)
     elif (
@@ -717,41 +599,33 @@ def verify_canonical_employee_completion(
         checks.extend(checked["checks"])
     if not checks:
         return _report("inconclusive", "employee_original_receipt_unverified", source)
-    if not business_verified:
+    evidence = {
+        "task_id": child.run_id,
+        "parent_run_id": str(original.get("parent_run_id") or ""),
+        "employee_id": employee,
+        "business_effect_verified": business_verified,
+        "scope": "original_execution_receipts",
+    }
+    if business_verified:
+        evidence["plan_sha256"] = child.metadata["plan_sha256"]
+        if assignment_task_id:
+            evidence.update(assignment_task_id=assignment_task_id, verified_delivery=projected)
+        report = _report("verified", "result_verified", source, **evidence)
+    else:
         external_only = any(
             check.get("source") == "super_employee_outbox"
             or (check.get("evidence") or {}).get("completion_scope") == "external_tool_receipt"
             for check in checks
         )
+        if external_only:
+            evidence["scope"] = "external_tool_receipt"
         report = _report(
             "inconclusive",
             "external_receipt_only" if external_only else "employee_business_result_unverified",
             source,
-            task_id=child.run_id,
-            parent_run_id=str(original.get("parent_run_id") or ""),
-            employee_id=employee,
             current_child_status="completed",
-            business_effect_verified=False,
             external_receipt_verified=external_only,
-            scope="external_tool_receipt" if external_only else "original_execution_receipts",
+            **evidence,
         )
-        report["checks"].extend(checks)
-        return report
-    report = _report(
-        "verified",
-        "result_verified",
-        source,
-        task_id=child.run_id,
-        parent_run_id=str(original.get("parent_run_id") or ""),
-        employee_id=employee,
-        plan_sha256=child.metadata["plan_sha256"],
-        business_effect_verified=True,
-        scope="original_execution_receipts",
-        **(
-            {"assignment_task_id": assignment_task_id, "verified_delivery": projected}
-            if assignment_task_id
-            else {}
-        ),
-    )
     report["checks"].extend(checks)
     return report

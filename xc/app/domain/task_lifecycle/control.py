@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from xcagi_core import RETRYABLE_CODES as RETRYABLE_CODES
-from xcagi_core import queue_claim, queue_settle
+from xcagi_core import queue_claim, queue_settle, unique_json_object
 
 from app.domain.task_lifecycle.machine import (
     DEFAULT_MAX_ATTEMPTS,
@@ -114,10 +114,7 @@ class MemoryBook:
 
 
 def _unique_receipt_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate lifecycle receipt field")
-    return fields
+    return unique_json_object(pairs, "duplicate lifecycle receipt field")
 
 
 class SessionBook:

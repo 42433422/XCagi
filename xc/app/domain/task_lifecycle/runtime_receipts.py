@@ -8,7 +8,7 @@ import math
 import re
 from typing import Any
 
-from xcagi_core import receipt_agreement, verified_files
+from xcagi_core import artifact_proofs, receipt_agreement, verified_files
 
 from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -591,16 +591,7 @@ def verified_receipt_artifacts(
         if (not isinstance(verification, dict) or verification.get("accepted") is not True
                 or verification.get("protocol", protocol) != protocol):
             continue
-        checked = {
-            (e.get("artifact_id"), e.get("sha256"), e.get("draft_sha256"))
-            for step in verification.get("steps") or []
-            if isinstance(step, dict) and step.get("protocol", protocol) == protocol
-            for check in step.get("checks") or []
-            if isinstance(check, dict) and check.get("source") == "run_artifact"
-            and check.get("status") == "passed" and isinstance(e := check.get("evidence"), dict)
-            and e.get("run_id") == run_id and isinstance(e.get("artifact_id"), str)
-            and isinstance(e.get("sha256"), str) and isinstance(e.get("draft_sha256", ""), str)
-        }
+        checked = artifact_proofs(verification.get("steps") or [], run_id, protocol=protocol)
         for item, publication in verified_files(run_id, checked, receipt.get("artifacts") or [],
                                                 DRAFT, publication_for if drafts else None):
             identity = (run_id, item["artifact_id"])

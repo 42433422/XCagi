@@ -12,7 +12,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, cast
@@ -21,11 +21,12 @@ from xcagi_core import ENTITY_READ_PERMISSIONS as _ENTITY_READ_PERMISSIONS
 from xcagi_core import (
     QUERY_IDENTITY_FIELDS,
     TOOL_CONTROL_FIELDS,
-    approval_gate,
-    approval_subject_denial,
     employee_tool_denial,
     execution_scope_matches,
+    replay_scope_denial,
+    retained_tool_result,
     review_duty_denial,
+    tool_approval_review,
     tool_effect_summary,
     tool_http_error,
     tool_session_granted,
@@ -215,13 +216,8 @@ def actor_tool_denial(
         if not permitted:
             return deny("credential_scope_denied", "调用凭据已撤销、过期或未授权此能力")
     receipt = ctx.get("_tool_approval_scope")
-    if isinstance(receipt, dict) and (
-        receipt.get("tool_id"),
-        receipt.get("action"),
-    ) == (tool_id, action):
-        from app.application.agent_orchestrator.approval_grant import (
-            execution_scope_claims,
-        )
+    if isinstance(receipt, dict) and (receipt.get("tool_id"), receipt.get("action")) == (tool_id, action):
+        from app.application.agent_orchestrator.approval_grant import execution_scope_claims
 
         if not execution_scope_matches(receipt, execution_scope_claims(ctx, tool_id, action)):
             return deny(
@@ -231,11 +227,10 @@ def actor_tool_denial(
             )
     if not _visible_to_tenant(str(tool_id), ctx.get("tenant_id") or ""):
         return deny("tenant_tool_forbidden", "工具不在当前企业可用范围内", normalize=True)
-    spec = resolved_spec if resolved_spec is not None else get_tool_action_spec(tool_id, action)
-    if resolved_spec is not None and (resolved_spec.tool_id, resolved_spec.action) != (
-        str(tool_id),
-        str(action),
-    ):
+    spec = resolved_spec
+    if spec is None:
+        spec = get_tool_action_spec(tool_id, action)
+    elif (spec.tool_id, spec.action) != (str(tool_id), str(action)):
         spec = None
     bound = isinstance(ctx.get("_actor_authorization"), dict)
     if tool_id == "internet_search" and not bound:
@@ -328,11 +323,7 @@ def actor_tool_denial(
             return None
         # Admin was handled above. Only a synchronous catalog projection can
         # reuse the bound actor's role codes. Execution always reads live policy.
-        if (
-            _CATALOG_LISTING.get()
-            and resolved_actor is not None
-            and catalog_permissions is not None
-        ):
+        if _CATALOG_LISTING.get() and resolved_actor is not None and catalog_permissions is not None:
             allowed = permission in catalog_permissions
         else:
             allowed = get_auth_service().has_permission(actor, permission)
@@ -358,13 +349,8 @@ def _approval_expired(repository: object, run_id: str) -> bool:
     )
 
     lifecycle = getattr(repository, "lifecycle", None)
-    if not callable(lifecycle):
-        return False
-    body = lifecycle(run_id)
-    if not isinstance(body, dict):
-        return False
-    stored = body.get("approval_requested_at")
-    if stored is None or stored == "":
+    body = lifecycle(run_id) if callable(lifecycle) else None
+    if not isinstance(body, dict) or body.get("approval_requested_at") in (None, ""):
         return False
     timeout = float(getattr(repository, "_approval_timeout_seconds", 86400.0) or 0)
     return approval_deadline_elapsed(approval_request_time(body), utc_now_iso(), timeout)
@@ -399,37 +385,19 @@ def approval_execution_denial(
     if repository is None or row is None:
         return None
 
-    def deny(reason: str, message: str, state: str = "") -> dict[str, Any]:
-        return _denial(
-            "approval_required",
-            message,
-            context=ctx,
-            tool_id=str(tool_id or ""),
-            action=str(action or ""),
-            reason=reason,
-            event_type="security.approval_execution_denied",
-            execution_state=state,
-        )
-
-    approval_run_id = str(getattr(row, "run_id", "") or "")
-    mismatch = approval_subject_denial(
-        task_id, approval_run_id, str(getattr(row, "task_id", "") or ""),
-        str(ctx.get("tenant_id") or ""), str(getattr(row, "tenant_id", "") or ""),
+    decision = tool_approval_review(
+        task_id, row, str(ctx.get("tenant_id") or ""),
+        lambda original: _approval_expired(repository, original),
+        bool(unbound),
     )
-    if mismatch and mismatch[0] == "approval_task_mismatch":
-        return deny(*mismatch)
-    raw = str(getattr(row, "state", "") or "")
-    if mismatch:
-        return deny(*mismatch, raw)
-    state = raw.strip().lower()
-    expired = _approval_expired(repository, approval_run_id) or (
-        str(getattr(row, "last_error_code", "") or "") == "approval_timeout"
-    )
-    decision = approval_gate(state if state.isascii() else "", bool(expired), bool(unbound))
     if decision is None:
         return None
-    (reason, message), canonical = decision
-    return deny(reason, message, canonical or state)
+    (reason, message), state = decision
+    return _denial(
+        "approval_required", message, context=ctx, reason=reason,
+        tool_id=str(tool_id or ""), action=str(action or ""),
+        event_type="security.approval_execution_denied", execution_state=state,
+    )
 
 
 def _fingerprint(params: dict[str, Any], context: dict[str, Any] | None = None) -> str:
@@ -481,6 +449,12 @@ def _idempotency_scope_keys(
     return f"{tenant}:{task}:{tool_id}:{action}:{raw}", server_scope
 
 
+def _has_claim_bindings(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "select 1 from sqlite_master where type = 'table' and name = 'tool_idempotency_bindings'"
+    ).fetchone() is not None
+
+
 def _bound_idempotency_scope(conn: sqlite3.Connection | None, key: str, server_key: str) -> str:
     if not server_key:
         return key
@@ -489,9 +463,7 @@ def _bound_idempotency_scope(conn: sqlite3.Connection | None, key: str, server_k
             server_key, server_key if server_key in _IDEMPOTENCY else key
         )
     # Readers also handle ledgers created before the identity index existed.
-    if conn.execute(
-        "select 1 from sqlite_master where type = 'table' and name = 'tool_idempotency_bindings'"
-    ).fetchone():
+    if _has_claim_bindings(conn):
         bound = conn.execute(
             "select scope_key from tool_idempotency_bindings where server_scope_key = ?",
             (server_key,),
@@ -518,11 +490,12 @@ def idempotency_scope_key(
         return _bound_idempotency_scope(None, key, server_key)
     if not path.exists():
         return key
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-    try:
+    with closing(_read_ledger(path)) as conn:
         return _bound_idempotency_scope(conn, key, server_key)
-    finally:
-        conn.close()
+
+
+def _read_ledger(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
 
 
 def _idempotency_path(*, create_parent: bool = True) -> Path | None:
@@ -602,30 +575,27 @@ def _try_claim(
         if server_key:
             _IDEMPOTENCY_BINDINGS.setdefault(server_key, key)
         return key, _IDEMPOTENCY.get(key)
-    try:
-        with conn:
-            conn.execute("begin immediate")
-            key = _bound_idempotency_scope(conn, key, server_key)
-            if server_key:
-                conn.execute(
-                    "insert into tool_idempotency_bindings(server_scope_key, scope_key) "
-                    "values (?, ?) on conflict(server_scope_key) do nothing",
-                    (server_key, key),
-                )
-            inserted = conn.execute(
-                "insert into tool_idempotency("
-                "scope_key, fingerprint, owner, inflight, output_json, effect_kind) "
-                "values (?, ?, ?, 1, '', ?) on conflict(scope_key) do nothing",
-                (key, record["fingerprint"], record["owner"], record["effect_kind"]),
-            ).rowcount
-            if inserted == 1:
-                return key, None
-            row = conn.execute(_CLAIM_QUERY + " where scope_key = ?", (key,)).fetchone()
-            if row is None:
-                raise RuntimeError("工具幂等记录不可用，已拒绝重复执行")
-            return key, _stored_claim(row)
-    finally:
-        conn.close()
+    with closing(conn), conn:
+        conn.execute("begin immediate")
+        key = _bound_idempotency_scope(conn, key, server_key)
+        if server_key:
+            conn.execute(
+                "insert into tool_idempotency_bindings(server_scope_key, scope_key) "
+                "values (?, ?) on conflict(server_scope_key) do nothing",
+                (server_key, key),
+            )
+        inserted = conn.execute(
+            "insert into tool_idempotency("
+            "scope_key, fingerprint, owner, inflight, output_json, effect_kind) "
+            "values (?, ?, ?, 1, '', ?) on conflict(scope_key) do nothing",
+            (key, record["fingerprint"], record["owner"], record["effect_kind"]),
+        ).rowcount
+        if inserted == 1:
+            return key, None
+        row = conn.execute(_CLAIM_QUERY + " where scope_key = ?", (key,)).fetchone()
+        if row is None:
+            raise RuntimeError("工具幂等记录不可用，已拒绝重复执行")
+        return key, _stored_claim(row)
 
 
 def _finish_claim(
@@ -665,30 +635,15 @@ def _finish_claim(
 
 def _retained_result(output: dict[str, Any]) -> dict[str, Any] | None:
     from app.application.agent_orchestrator.result_verification import receipt_retention_state
-    from app.application.agent_orchestrator.tool_executor import _unknown_receipt
+    from app.application.agent_orchestrator.tool_executor import _UNKNOWN, _unknown_receipt
 
-    unknown = _unknown_receipt(output)
-    if not unknown:
-        pending, wait, reconcile = receipt_retention_state(output)
-    if not unknown and (pending or wait):
-        # Acceptance pins the original claim just like uncertain effects, while
-        # retaining the provider's known state for independent readback later.
-        return {**output, "success": False, "retryable": False}
-    if (
-        unknown
-        or reconcile
-        or str(output.get("execution_status") or "").lower()
-        in {"unknown", "timeout", "timed_out", "interrupted"}
-        or (output.get("success") is not True and output.get("success") is not False)
-    ):
-        return {
-            **output,
-            "success": False,
-            "outcome": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-        }
-    return dict(output) if output.get("success") is True else None
+    facts = None if _unknown_receipt(output) else receipt_retention_state(output)
+    return retained_tool_result(output, _UNKNOWN, facts)
+
+
+def _saved_result(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    output = record.get("output") if record is not None else None
+    return _retained_result(output) if isinstance(output, dict) else None
 
 
 def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, Any]:
@@ -711,20 +666,12 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
     path = _idempotency_path(create_parent=False)
     # A missing/incompatible ledger is missing evidence, never a fresh empty
     # ledger proving no effect. Propagate storage errors to the caller.
-    conn = (
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-        if path is not None
-        else None
-    )
-    try:
+    with closing(_read_ledger(path)) if path is not None else nullcontext() as conn:
         if conn is not None:
             conn.execute("begin")
             bindings = (
                 conn.execute("select server_scope_key, scope_key from tool_idempotency_bindings")
-                if conn.execute(
-                    "select 1 from sqlite_master "
-                    "where type = 'table' and name = 'tool_idempotency_bindings'"
-                ).fetchone()
+                if _has_claim_bindings(conn)
                 else ()
             )
         else:
@@ -747,9 +694,6 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
                 matched.append(
                     dict(fields[0]) if conn is None else {**_stored_claim(tuple(fields)), "effect_kind": fields[4]}
                 )
-    finally:
-        if conn is not None:
-            conn.close()
     if not matched:
         return empty
     effect, committed, in_flight, unknown, failed = tool_effect_summary(matched, _retained_result)
@@ -906,7 +850,7 @@ def _reread_claim(key: str, *, durable_read_only: bool = False) -> dict[str, Any
         if path is None:
             return None
         try:
-            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            conn = _read_ledger(path)
         except (OSError, sqlite3.Error):
             return None
     else:
@@ -919,9 +863,7 @@ def _reread_claim(key: str, *, durable_read_only: bool = False) -> dict[str, Any
         return None
     finally:
         conn.close()
-    if row is None:
-        return None
-    return _stored_claim(row)
+    return _stored_claim(row) if row is not None else None
 
 
 def recover_idempotent_claims() -> dict[str, int]:
@@ -929,21 +871,12 @@ def recover_idempotent_claims() -> dict[str, int]:
     report = {"cleared_unknown": 0, "retained_unknown": 0, "replayable": 0}
     with _IDEMPOTENCY_LOCK:
         conn = _idempotency_conn()
-        try:
-            records = (
-                map(_stored_claim, conn.execute(_CLAIM_QUERY))
-                if conn is not None else iter(_IDEMPOTENCY.values())
-            )
+        with closing(conn) if conn is not None else nullcontext():
+            records = map(_stored_claim, conn.execute(_CLAIM_QUERY)) if conn is not None else _IDEMPOTENCY.values()
             for record in records:
-                output = record.get("output")
-                saved = _retained_result(output) if isinstance(output, dict) else None
-                if not record.get("inflight") and saved and saved.get("success") is True:
-                    report["replayable"] += 1
-                else:
-                    report["retained_unknown"] += 1
-        finally:
-            if conn is not None:
-                conn.close()
+                saved = _saved_result(record)
+                replay = not record.get("inflight") and saved and saved.get("success") is True
+                report["replayable" if replay else "retained_unknown"] += 1
     return report
 
 
@@ -965,15 +898,11 @@ def begin_idempotent_replay(
 
     spec = get_tool_action_spec(tool_id, action)
     safe_read = spec is not None and spec.read_only and spec.idempotent and spec.risk == "low"
-    # The executor passes its already validated host verdict before internal
-    # dispatch parameters can change schema evaluation. Direct server callers
-    # still resolve the registered contract. Neither params nor output can
-    # supply this internal argument.
-    effect_kind = "unknown"
-    if validated_read_only is not None:
-        effect_kind = "read" if validated_read_only else "write"
-    elif spec is not None:
-        effect_kind = "read" if spec.is_read_only_call(params) else "write"
+    # The host verdict precedes internal dispatch parameters. Only direct
+    # server callers resolve the registered effect here.
+    if validated_read_only is None and spec is not None:
+        validated_read_only = bool(spec.is_read_only_call(params))
+    effect_kind = "unknown" if validated_read_only is None else ("read" if validated_read_only else "write")
     elt = (tool_id, action) == ("elt_import", "execute") and owns_elt_step(context)
     claim_kind = "elt" if elt else "read"
     with _IDEMPOTENCY_LOCK:
@@ -1033,6 +962,7 @@ def _begin_idempotent_replay(
     key, server_key = _idempotency_scope_keys(context, tool_id, action, params)
     if key.endswith(":"):
         return "", None
+
     def refuse(code, message, *, reason=None, uncertain=False):
         denial = _denial(
             code, message, context=context, tool_id=tool_id, action=action, reason=reason or code
@@ -1047,11 +977,13 @@ def _begin_idempotent_replay(
         return refuse(
             "idempotency_conflict", "幂等参数无法校验，已拒绝执行", reason="idempotency_fingerprint_rejected"
         )
+    unresolved = "相同幂等键的调用仍在执行或结果待核验，不可重复执行"
+    customer_create = (tool_id, action) == ("customers", "create")
     receipt_marker = (
         _lease_claim_marker(lease_claim, claim_kind)
         if lease_claim is not None
         else "customer-receipt-v1:"
-        if (tool_id, action) == ("customers", "create")
+        if customer_create
         else ""
     )
     owner = f"{os.getpid()}:{receipt_marker}{uuid.uuid4().hex}"
@@ -1063,78 +995,54 @@ def _begin_idempotent_replay(
         "effect_kind": effect_kind,
     }
     key, current = _try_claim(key, record, server_key=server_key)
+
+    def acquired(new_owner):
+        record["owner"] = new_owner
+        _IDEMPOTENCY[key] = record
+        _LIVE_OWNERS.add(new_owner)
+        return key, None
+
     if current is None:
-        _IDEMPOTENCY[key] = record
-        _LIVE_OWNERS.add(owner)
-        return key, None
-    if not str(current.get("fingerprint") or "").startswith("scope-v2:"):
-        # Old records cannot establish which actor/Mod owned the effect. Neither
-        # disclose their result nor create a fresh claim that could repeat it.
-        return refuse(
-            "idempotency_scope_unverified",
-            "原调用缺少身份范围回执，必须核验原结果，不可重复执行",
-            uncertain=True,
-        )
-    if current.get("fingerprint") != fingerprint:
-        return refuse("idempotency_conflict", "相同幂等键不能改用新的执行身份或参数")
-    cached = current.get("output")
-    saved = _retained_result(cached) if isinstance(cached, dict) else None
-    if not current.get("inflight") and saved is not None:
-        return key, saved
-    if (
-        current.get("inflight")
-        and lease_claim is not None
-        and _expired_lease_claim(str(current.get("owner") or ""), lease_claim, claim_kind)
-        and _replace_dead_claim(key, str(current["owner"]), fingerprint, owner, effect_kind)
-    ):
-        # The caller still holds the current queue generation's SQL lock.
-        # The previous owner cannot complete its receipt after this CAS.
-        _IDEMPOTENCY[key] = record
-        _LIVE_OWNERS.add(owner)
-        return key, None
-    if (
-        current.get("inflight")
-        and tool_id == "customers"
-        and action == "create"
-        and _owner_liveness(str(current.get("owner") or "")) == "dead"
-    ):
+        return acquired(owner)
+    if mismatch := replay_scope_denial(current, fingerprint):
+        return refuse(*mismatch, uncertain=mismatch[0] == "idempotency_scope_unverified")
+    saved = _saved_result(current)
+    if not current.get("inflight"):
+        if saved is not None:
+            return key, saved
+        return refuse("idempotency_outcome_unknown", unresolved, uncertain=True)
+
+    previous = str(current.get("owner") or "")
+    if lease_claim is not None and _expired_lease_claim(previous, lease_claim, claim_kind):
+        # The worker still holds the queue generation lock across this CAS.
+        if _replace_dead_claim(key, str(current["owner"]), fingerprint, owner, effect_kind):
+            return acquired(owner)
+    if customer_create and _owner_liveness(previous) == "dead":
         effect, receipt = _customer_create_effect(
             str(context.get("tenant_id") or ""),
             params,
             key=key,
             fingerprint=fingerprint,
-            receipted=":customer-receipt-v1:" in str(current.get("owner") or ""),
+            receipted=":customer-receipt-v1:" in previous,
         )
-        owner = str(current.get("owner") or "")
         if effect == "matched" and receipt is not None:
-            if _finish_claim(key, owner, receipt, recovering=True):
-                current["inflight"] = False
-                current["output"] = receipt
+            if _finish_claim(key, previous, receipt, recovering=True):
+                current.update(inflight=False, output=receipt)
                 _IDEMPOTENCY[key] = current
                 return key, receipt
-            latest = _reread_claim(key)
-            replay = latest.get("output") if isinstance(latest, dict) else None
-            restored = _retained_result(replay) if isinstance(replay, dict) else None
+            restored = _saved_result(_reread_claim(key))
             if restored is not None and restored.get("success") is True:
                 return key, restored
         elif effect == "absent":
             new_owner = f"{os.getpid()}:{receipt_marker}{uuid.uuid4().hex}"
-            if _replace_dead_claim(key, owner, fingerprint, new_owner, effect_kind):
-                record["owner"] = new_owner
-                _IDEMPOTENCY[key] = record
-                _LIVE_OWNERS.add(new_owner)
-                return key, None
+            if _replace_dead_claim(key, previous, fingerprint, new_owner, effect_kind):
+                return acquired(new_owner)
             latest = _reread_claim(key)
-            if latest is not None and str(latest.get("owner") or "") != owner:
-                saved_latest = latest.get("output")
-                restored = (
-                    _retained_result(saved_latest) if isinstance(saved_latest, dict) else None
-                )
+            if latest is not None and str(latest.get("owner") or "") != previous:
+                restored = _saved_result(latest)
                 if not latest.get("inflight") and restored is not None:
                     return key, restored
-    # Losing the replacement race leaves the original claim in flight.
-    code = "idempotency_in_progress" if current.get("inflight") else "idempotency_outcome_unknown"
-    return refuse(code, "相同幂等键的调用仍在执行或结果待核验，不可重复执行", uncertain=True)
+    return refuse("idempotency_in_progress", unresolved, uncertain=True)
 
 
 def finish_idempotent_replay(key: str, output: dict[str, Any]) -> None:
@@ -1170,19 +1078,13 @@ def finish_idempotent_replay(key: str, output: dict[str, Any]) -> None:
 
 
 def clear_idempotent_replay_for_tests() -> None:
-    with _IDEMPOTENCY_LOCK:
-        _IDEMPOTENCY.clear()
-        _IDEMPOTENCY_BINDINGS.clear()
-        _LIVE_OWNERS.clear()
+    drop_process_idempotency_memory()
     conn = _idempotency_conn()
-    if conn is None:
-        return
-    try:
-        conn.execute("delete from tool_idempotency_bindings")
-        conn.execute("delete from tool_idempotency")
-        conn.commit()
-    finally:
-        conn.close()
+    if conn is not None:
+        with closing(conn):
+            conn.execute("delete from tool_idempotency_bindings")
+            conn.execute("delete from tool_idempotency")
+            conn.commit()
 
 
 def classify_http_status(status: int) -> dict[str, Any]:
