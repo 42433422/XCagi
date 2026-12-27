@@ -325,6 +325,8 @@ mod python {
         m.add_function(wrap_pyfunction!(execution_wait_flags, m)?)?;
         m.add_function(wrap_pyfunction!(crate::dispatch::execution_rollup, m)?)?;
         m.add_function(wrap_pyfunction!(crate::dispatch::progress_units, m)?)?;
+        m.add_function(wrap_pyfunction!(crate::dispatch::progress_summary, m)?)?;
+        m.add_function(wrap_pyfunction!(crate::queue::queue_transition, m)?)?;
         m.add_function(wrap_pyfunction!(execution_result_states, m)?)?;
         m.add_function(wrap_pyfunction!(execution_outcome, m)?)
     }

@@ -8,7 +8,9 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from app.application.agent_orchestrator.run_model_support import new_id, utc_now_iso
+from xcagi_core import event_offset
+
+from app.application.agent_orchestrator.run_model_support import new_id, record_layout, utc_now_iso
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
@@ -68,31 +70,14 @@ class RunEvent:
     sequence: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "event_id": self.event_id,
-            "run_id": self.run_id,
-            "event_type": self.event_type,
-            "message": self.message,
-            "data": self.data,
-            "created_at": self.created_at,
-        }
-        # Do not alter legacy CAS snapshots merely by reading them. The next
-        # ordinary ledger commit assigns their durable order under its row lock.
-        if self.sequence:
-            result["sequence"] = self.sequence
-        return result
+        return _RUNEVENT.dump(self)
+
+
+_RUNEVENT = record_layout(RunEvent, "event_id")
 
 
 def run_event_from_dict(data: dict[str, Any]) -> RunEvent:
-    return RunEvent(
-        run_id=str(data.get("run_id") or ""),
-        event_type=str(data.get("event_type") or ""),
-        message=str(data.get("message") or ""),
-        data=dict(data.get("data") or {}),
-        event_id=str(data.get("event_id") or "") or new_id("evt"),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        sequence=int(data.get("sequence") or 0),
-    )
+    return _RUNEVENT.restore(data)
 
 
 def sequence_run_events(run: AgentRun) -> None:
@@ -128,18 +113,9 @@ def events_after(
     run_id: str, events: list[RunEvent], after_event_id: str | None = None
 ) -> list[RunEvent]:
     """Return a validated suffix; detect missing, duplicate and reordered history."""
-    seen: set[str] = set()
-    for ordinal, event in enumerate(events, 1):
-        if (
-            event.run_id != run_id
-            or event.event_id in seen
-            or (event.sequence and event.sequence != ordinal)
-        ):
-            raise EventCursorExpired(run_id, after_event_id or "", "event_history_gap")
-        seen.add(event.event_id)
-    if not after_event_id:
-        return events
-    for index, event in enumerate(events):
-        if event.event_id == after_event_id:
-            return events[index + 1 :]
-    raise EventCursorExpired(run_id, after_event_id)
+    offset = event_offset(run_id, events, after_event_id)
+    if offset is None:
+        raise EventCursorExpired(run_id, after_event_id)
+    if offset < 0:
+        raise EventCursorExpired(run_id, after_event_id or "", "event_history_gap")
+    return events[offset:] if offset else events

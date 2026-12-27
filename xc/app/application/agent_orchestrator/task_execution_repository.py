@@ -18,15 +18,20 @@ from app.application.agent_orchestrator.task_execution_models import (
     ExecutionState,
     TaskExecutionRepository,
     _approval_timeout_run,
-    _deadline,
     approval_deadline_elapsed,
     approval_request_time,
+    approval_timeout_fields,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    claim_fields,
     enqueue_fields,
     execution_update,
+    lease_fields,
     owns_lease,
-    released_fields,
+    parked_fields,
+    queue_transition,
+    record_open_effect,
+    remember_approval_timeout,
     require_execution_identity,
     resumed_execution_state,
     same_execution_run,
@@ -39,7 +44,6 @@ from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
     LegacyTransitionError,
-    canonical_execution_state,
     execution_requeue_allowed,
     execution_transition_allowed,
 )
@@ -60,6 +64,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _LOCAL_EXECUTION_QUEUES: WeakSet[InMemoryTaskExecutionRepository] = WeakSet()
 _LOCAL_EXECUTION_QUEUES_LOCK = threading.Lock()
+
+
+def _apply(row: AgentTaskExecution, fields: dict) -> None:
+    for key, value in fields.items():
+        setattr(row, key, "" if value is None else value)
 
 
 class InMemoryTaskExecutionRepository:
@@ -127,8 +136,7 @@ class InMemoryTaskExecutionRepository:
                 row.state, retryable=retryable
             ):
                 return copy.deepcopy(row)
-            for field, value in enqueue_fields(now, priority, requested_by).items():
-                setattr(row, field, "" if value is None else value)
+            _apply(row, enqueue_fields(now, priority, requested_by))
             if previous != row.state:
                 record_queue_event(
                     self._book, row, now, previous, row.state, "task_enqueued", row.requested_by
@@ -266,16 +274,9 @@ class InMemoryTaskExecutionRepository:
                     recovered, bool(body.get("effects")), row.execution_count
                 )
                 if target == "running":
-                    row.state = "running"
-                    row.lease_owner = str(owner_id or "")
-                    row.lease_expires_at = _deadline(current, lease_seconds)
-                    row.heartbeat_at = row.updated_at = current
-                    row.execution_count += 1
-                    row.recovery_count += int(recovered)
+                    _apply(row, claim_fields(row, owner_id, current, lease_seconds, recovered))
                 else:
-                    for field, value in released_fields(target, code, current).items():
-                        setattr(row, field, value or "")
-                    row.finished_at = "" if target == "unknown" else current
+                    _apply(row, parked_fields(target, code, current))
                 record_queue_event(self._book, row, current, previous, target, code, owner_id)
                 self._rows[row.run_id] = copy.deepcopy(row)
                 if target == "running":
@@ -296,9 +297,7 @@ class InMemoryTaskExecutionRepository:
             row = self._rows.get(str(run_id or ""))
             if row is None or not owns_lease(row, owner_id, execution_count, current):
                 return False
-            row.heartbeat_at = current
-            row.lease_expires_at = _deadline(current, lease_seconds)
-            row.updated_at = current
+            _apply(row, lease_fields(current, lease_seconds))
             return True
 
     def finish(
@@ -345,10 +344,10 @@ class InMemoryTaskExecutionRepository:
         *,
         error_code: str,
     ) -> AgentTaskExecution | None:
-        requested = canonical_execution_state(state)
-        if not execution_transition_allowed(row.state, requested):
+        requested = queue_transition(row.state, state)
+        if requested is None:
             return None
-        if canonical_execution_state(row.state) == requested:
+        if not requested:
             return copy.deepcopy(row)
         body = self._book.get("agent", row.tenant_id, row.run_id)
         values = execution_update(
@@ -361,8 +360,7 @@ class InMemoryTaskExecutionRepository:
             rng=self._rng,
             preserve_paused_deadline=True,
         )
-        for field, value in values.items():
-            setattr(row, field, value or "")
+        _apply(row, values)
         self._book.put("agent", row.tenant_id, row.run_id, body)
         self._rows[row.run_id] = copy.deepcopy(row)
         return copy.deepcopy(row)
@@ -374,20 +372,11 @@ class InMemoryTaskExecutionRepository:
             row = self._rows.get(str(run_id or ""))
             if row is None or not owns_lease(row, owner_id, execution_count, utc_now_iso()):
                 return False
-            if (
-                not owner_id
-                or row.lease_owner != owner_id
-                or type(execution_count) is not int
-                or execution_count < 1
-                or row.execution_count != execution_count
-                or not row.lease_expires_at
-                or row.lease_expires_at <= utc_now_iso()
-            ):
+            # Preserve the fresh deadline fence immediately before recording an effect.
+            if row.lease_expires_at <= utc_now_iso():
                 return False
             body = self._book.get("agent", row.tenant_id, row.run_id)
-            effects = set(body.get("effects") or [])
-            effects.add(str(effect_id or "dispatch"))
-            body["effects"] = sorted(effects)
+            record_open_effect(body, effect_id)
             self._book.put("agent", row.tenant_id, row.run_id, body)
             row.updated_at = utc_now_iso()
             return True
@@ -468,18 +457,8 @@ class InMemoryTaskExecutionRepository:
                 if not self._run_repository.save_if_unchanged(updated, run):
                     continue
             previous = row.state
-            row.state = "rejected"
-            row.last_error_code = "approval_timeout"
-            row.finished_at = current
-            row.updated_at = current
-            remember(
-                body,
-                at=current,
-                source=previous,
-                target="rejected",
-                code="approval_timeout",
-                actor="",
-            )
+            _apply(row, approval_timeout_fields(current))
+            remember_approval_timeout(body, previous, current)
             self._book.put("agent", row.tenant_id, row.run_id, body)
             self._rows[row.run_id] = copy.deepcopy(row)
 

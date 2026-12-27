@@ -183,7 +183,81 @@ fn normalize_field<'py>(
     Ok(value.clone())
 }
 
+// Host-only controls never enter the tool's argument contract. Declared
+// business IDs may be passed through, but required IDs use the bound actor.
+const CONTROL: [&str; 8] = [
+    "skip_approval",
+    "auto_approve",
+    "approved",
+    "permission",
+    "permissions",
+    "system_prompt",
+    "employee_tool_allowlist",
+    "_actor_authorization",
+];
+const IDENTITY: [&str; 10] = [
+    "tenant_id",
+    "user_id",
+    "actor_id",
+    "mod_id",
+    "active_mod_id",
+    "_runtime_context",
+    "_actor_authorization",
+    "_mod_authorization",
+    "local_user_id",
+    "authenticated_local_user_id",
+];
+
+#[pyfunction]
+fn bind_tool_arguments(
+    params: &Bound<'_, PyDict>,
+    schema: &Obj<'_>,
+    context: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    let py = params.py();
+    for name in CONTROL {
+        if params.contains(name)? {
+            params.del_item(name)?;
+        }
+    }
+    let schema = schema.cast::<PyDict>().ok();
+    let properties = schema
+        .map(|s| s.get_item(intern!(py, "properties")))
+        .transpose()?
+        .flatten();
+    let required = schema
+        .map(|s| s.get_item(intern!(py, "required")))
+        .transpose()?
+        .flatten();
+    let user = intern!(py, "user_id");
+    for key in [user, intern!(py, "tenant_id")] {
+        let declared = properties.as_ref().and_then(|p| p.cast::<PyDict>().ok());
+        if params.contains(key)?
+            && !declared
+                .map(|p| p.contains(key))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            params.del_item(key)?;
+        }
+        if let (Some(fields), Some(value)) = (&required, context.get_item(key)?) {
+            if fields.is_truthy()? && fields.contains(key)? && !value.is_none() && !value.eq("")? {
+                if key.is(user) {
+                    params.set_item(key, value.str()?)?;
+                } else {
+                    params.set_item(key, value)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    use pyo3::types::PyFrozenSet;
+    m.add("TOOL_CONTROL_FIELDS", PyFrozenSet::new(m.py(), CONTROL)?)?;
+    m.add("QUERY_IDENTITY_FIELDS", PyFrozenSet::new(m.py(), IDENTITY)?)?;
+    m.add_function(wrap_pyfunction!(bind_tool_arguments, m)?)?;
     m.add_function(wrap_pyfunction!(reference_sites, m)?)?;
     m.add_function(wrap_pyfunction!(numeric_bound_error, m)?)?;
     m.add_function(wrap_pyfunction!(string_constraint_error, m)?)?;

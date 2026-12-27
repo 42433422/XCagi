@@ -165,17 +165,56 @@ pub fn tool_cost_units(tool_id: &str, action: &str, risk: &str) -> u8 {
         .map_or(if risk == LOW { LOW_COST } else { COST }, |&(_, v)| v)
 }
 
+// A reviewed read is an explicit route. A generic read-only declaration
+// cannot select it. Business DB and native actions share the same grants.
+fn owned_query(tool: &str, action: &str) -> Option<&'static str> {
+    match (tool, action) {
+        ("products", "exists" | "query") => Some("product.view"),
+        ("customers", "query") => Some("customer.view"),
+        ("shipment_records", "query" | "list") => Some("shipment.view"),
+        _ => None,
+    }
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn reviewed_query_policy(
+    tool: &str,
+    action: &str,
+    products: bool,
+) -> (bool, Option<&'static str>, bool) {
+    let database = (tool, action) == ("business_db", "read");
+    let grant = if database && products {
+        owned_query("products", "query")
+    } else {
+        owned_query(tool, action)
+    };
+    let registered = matches!(
+        (tool, action),
+        ("finance", "ledger_query") | ("inventory", "query_transactions")
+    );
+    (registered || grant.is_some(), grant, database)
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_write_policy(policy: &str, tool: &str, action: &str) -> (bool, bool) {
+    let guarded = matches!((tool, action), ("customers" | "products", "batch_delete"));
+    (
+        matches!(policy, "block" | "model_only") || policy == "allow_once" && !guarded,
+        guarded,
+    )
+}
+
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn tool_permission(tool_id: &str, action: &str) -> String {
+    if let Some(grant) = owned_query(tool_id, action) {
+        return grant.to_owned();
+    }
     match (tool_id, action) {
         (id, _) if id.starts_with("mod__") => "",
-        ("products", "exists" | "query") => "product.view",
         ("products", _) => "product.edit",
-        ("shipment_records", "query" | "list") => "shipment.view",
         ("shipment_orders", "generate" | "generate_batch") => "shipment.create",
         ("materials", "list" | "query") => "material.view",
         ("materials", "create" | "update" | "delete" | "batch_delete" | "clear") => "material.edit",
-        ("customers", "query") => "customer.view",
         ("customers", "ensure_exists" | "delete" | "batch_delete" | "clear") => "customer.edit",
         ("shipment_records", "clear") => "shipment.edit",
         ("employee", "context") => "employee.execute",
@@ -217,6 +256,15 @@ fn tool_http_error(code: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Option<(&'s
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use pyo3::types::{IntoPyDict, PyFrozenSet};
     let py = m.py();
+    let entities = ["customers", "products", "materials", "shipment_records"];
+    m.add(
+        "ENTITY_READ_PERMISSIONS",
+        entities
+            .map(|id| (id, tool_permission(id, "query")))
+            .into_py_dict(py)?,
+    )?;
+    m.add_function(wrap_pyfunction!(reviewed_query_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_write_policy, m)?)?;
     m.add("AIOPEN_LOW_RISK_ACTIONS", PyFrozenSet::new(py, SCREEN_LOW)?)?;
     m.add("AIOPEN_LOW_RISK", LOW)?;
     m.add("AIOPEN_DEFAULT_RISK", DEFAULT_RISK)?;

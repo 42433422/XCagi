@@ -87,14 +87,49 @@ pub fn execution_rollup(states: Vec<String>, coordinating: bool) -> Option<&'sta
 
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn progress_units(states: Vec<String>) -> (usize, usize, usize) {
-    let (mut completed, mut settled, mut current) = (0, 0, states.len());
-    for (i, status) in states.iter().enumerate() {
-        completed += usize::from(status == "completed");
-        if matches!(status.as_str(), "completed" | "failed" | "skipped") {
-            settled += 1;
-        } else {
+    let (completed, settled, current, _) = progress_summary(states, false, false);
+    (completed, settled, current)
+}
+
+/// The first live file takes precedence over an earlier waiting file. A failed
+/// file is settled but contributes no completion credit. Preserve Python's
+/// distinct rounding order for file receipts and ordinary step progress.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn progress_summary(
+    states: Vec<String>,
+    files: bool,
+    finished: bool,
+) -> (usize, usize, usize, usize) {
+    let n = states.len();
+    let (mut completed, mut settled, mut current, mut live) = (0, 0, n, None);
+    for (i, state) in states.iter().map(String::as_str).enumerate() {
+        let done = state == "completed";
+        completed += usize::from(done);
+        let closed =
+            done || state == "failed" || state == if files { "partial" } else { "skipped" };
+        settled += usize::from(closed);
+        if !closed || files && !done {
             current = current.min(i + 1);
         }
+        if files && matches!(state, "previewing" | "executing" | "persisting") {
+            live.get_or_insert(i + 1);
+        }
     }
-    (completed, settled, current)
+    let percent = if n == 0 {
+        if finished {
+            100.
+        } else {
+            0.
+        }
+    } else if files {
+        (completed * 100) as f64 / n as f64
+    } else {
+        settled as f64 / n as f64 * 100.
+    };
+    (
+        completed,
+        settled,
+        live.unwrap_or(current),
+        (percent.round_ties_even() as usize).min(if finished { 100 } else { 99 }),
+    )
 }

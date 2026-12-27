@@ -9,7 +9,7 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from typing import Callable
 
@@ -102,6 +102,7 @@ class _RecoveryObserver:
     finished_at: float = float("-inf")
     outcome: str = "pending"
     error_type: str = ""
+    cursor: dict[str, str] = field(default_factory=dict)
 
 
 def _configured_worker_count() -> int:
@@ -113,6 +114,41 @@ def _configured_worker_count() -> int:
 
 
 _HANDOFF_RETRY_SECONDS = 30.0
+# Preserve registration order. Only observers with a cursor retain scan position.
+_RECOVERY_SCANS = (
+    ("cancel_propagation", "app.application.agent_orchestrator.run_lifecycle",
+     "reconcile_cancelled_subtasks", True),
+    ("goal_verification", "app.application.agent_runtime.goal_verification_task",
+     "enqueue_pending_goal_verifications", True),
+    ("verification", "app.application.agent_orchestrator.verification_recovery",
+     "reconcile_pending_verifications", False),
+    ("recovery_learning", "app.application.agent_orchestrator.recovery_learning",
+     "reconcile_recovery_learning", True),
+    ("billing_refund", "app.application.agent_orchestrator.run_usage",
+     "reconcile_pending_tool_refunds", True),
+    ("terminal_memory", "app.application.agent_orchestrator.run_knowledge",
+     "reconcile_unavailable_terminal_memory", True),
+    ("selection_learning", "app.application.agent_orchestrator.plan_selection_feedback",
+     "reconcile_selection_learning", True),
+    ("outcome", "app.application.enterprise_cognition.outcomes", "reconcile_pending_outcomes", False),
+    ("continuation", "app.infrastructure.xiaox.receipt_projection", "resume_ready_xiaox_runs", True),
+    ("delivery", "app.application.ai_chat.queued_chat_delivery", "reconcile_pending_chat_replies", True),
+    ("inventory_review", "app.application.employee_runtime.inventory_review",
+     "replay_inventory_reviews", True),
+    ("feedback", None, "_recover_feedback", False),
+    ("telemetry", "app.infrastructure.llm.trace_store", "maintain_trace_delivery", False),
+)
+_SQL_RECOVERY_SCANS = (
+    ("file_review", "app.application.employee_runtime.file_review", "replay_file_reviews", True),
+    ("cron_failure_notice", "app.application.employee_runtime.scheduler_failure_notice",
+     "reconcile_cron_failure_notices", True),
+    ("purchase_notification", "app.application.agent_orchestrator.purchase_recovery",
+     "reconcile_purchase_notifications", True),
+    ("input_deadline", "app.application.agent_orchestrator.clarification_deadlines",
+     "reconcile_input_deadlines", True),
+    ("owner_reply", "app.application.agent_orchestrator.kellai_reply_observer",
+     "reconcile_owner_replies", True),
+)
 
 
 class AgentTaskDispatcher:
@@ -154,27 +190,13 @@ class AgentTaskDispatcher:
         self._deferred_handoffs: dict[str, str] = {}
         self._startup_handoff_cutoff: str | None = None
         self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
-        self._xiaox_resume_cursor: dict[str, str] = {}
-        self._chat_delivery_cursor: dict[str, str] = {}
         self._diagnostic_worker: threading.Thread | None = None
         self._last_diagnostic_scan = float("-inf")
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
-        self._goal_verification_cursor: dict[str, str] = {}
-        self._inventory_review_cursor: dict[str, str] = {}
-        self._file_review_cursor: dict[str, str] = {}
-        self._cron_failure_notice_cursor: dict[str, str] = {}
-        self._purchase_notice_cursor: dict[str, str] = {}
-        self._owner_reply_cursor: dict[str, str] = {}
-        self._input_deadline_cursor: dict[str, str] = {}
-        self._cancel_propagation_cursor: dict[str, str] = {}
         self._feedback_status: dict[str, object] = {}
         self._feedback_started_at = 0.0
         self._feedback_completed_at = 0.0
-        self._recovery_learning_cursor: dict[str, str] = {}
-        self._billing_refund_cursor: dict[str, str] = {}
-        self._terminal_memory_cursor: dict[str, str] = {}
-        self._selection_learning_cursor: dict[str, str] = {}
 
     @property
     def instance_id(self) -> str:
@@ -448,122 +470,17 @@ class AgentTaskDispatcher:
         """
         if self._stop.is_set():
             return
-        scans = (
-            (
-                "cancel_propagation",
-                "app.application.agent_orchestrator.run_lifecycle",
-                "reconcile_cancelled_subtasks",
-                self._cancel_propagation_cursor,
-            ),
-            (
-                "goal_verification",
-                "app.application.agent_runtime.goal_verification_task",
-                "enqueue_pending_goal_verifications",
-                self._goal_verification_cursor,
-            ),
-            (
-                "verification",
-                "app.application.agent_orchestrator.verification_recovery",
-                "reconcile_pending_verifications",
-                None,
-            ),
-            (
-                "recovery_learning",
-                "app.application.agent_orchestrator.recovery_learning",
-                "reconcile_recovery_learning",
-                self._recovery_learning_cursor,
-            ),
-            (
-                "billing_refund",
-                "app.application.agent_orchestrator.run_usage",
-                "reconcile_pending_tool_refunds",
-                self._billing_refund_cursor,
-            ),
-            (
-                "terminal_memory",
-                "app.application.agent_orchestrator.run_knowledge",
-                "reconcile_unavailable_terminal_memory",
-                self._terminal_memory_cursor,
-            ),
-            (
-                "selection_learning",
-                "app.application.agent_orchestrator.plan_selection_feedback",
-                "reconcile_selection_learning",
-                self._selection_learning_cursor,
-            ),
-            (
-                "outcome",
-                "app.application.enterprise_cognition.outcomes",
-                "reconcile_pending_outcomes",
-                None,
-            ),
-            (
-                "continuation",
-                "app.infrastructure.xiaox.receipt_projection",
-                "resume_ready_xiaox_runs",
-                self._xiaox_resume_cursor,
-            ),
-            (
-                "delivery",
-                "app.application.ai_chat.queued_chat_delivery",
-                "reconcile_pending_chat_replies",
-                self._chat_delivery_cursor,
-            ),
-            (
-                "inventory_review",
-                "app.application.employee_runtime.inventory_review",
-                "replay_inventory_reviews",
-                self._inventory_review_cursor,
-            ),
-            ("feedback", None, "_recover_feedback", None),
-            (
-                "telemetry",
-                "app.infrastructure.llm.trace_store",
-                "maintain_trace_delivery",
-                None,
-            ),
-        )
         from app.application.agent_orchestrator.run_sql_repository import (
             SQLAlchemyAgentRunRepository,
         )
 
+        scans = _RECOVERY_SCANS
         if isinstance(self._run_repo, SQLAlchemyAgentRunRepository):
-            scans += (
-                (
-                    "file_review",
-                    "app.application.employee_runtime.file_review",
-                    "replay_file_reviews",
-                    self._file_review_cursor,
-                ),
-                (
-                    "cron_failure_notice",
-                    "app.application.employee_runtime.scheduler_failure_notice",
-                    "reconcile_cron_failure_notices",
-                    self._cron_failure_notice_cursor,
-                ),
-                (
-                    "purchase_notification",
-                    "app.application.agent_orchestrator.purchase_recovery",
-                    "reconcile_purchase_notifications",
-                    self._purchase_notice_cursor,
-                ),
-                (
-                    "input_deadline",
-                    "app.application.agent_orchestrator.clarification_deadlines",
-                    "reconcile_input_deadlines",
-                    self._input_deadline_cursor,
-                ),
-                (
-                    "owner_reply",
-                    "app.application.agent_orchestrator.kellai_reply_observer",
-                    "reconcile_owner_replies",
-                    self._owner_reply_cursor,
-                ),
-            )
+            scans += _SQL_RECOVERY_SCANS
         with self._active_lock:
             if self._deferred_handoffs or self._startup_handoff_cutoff is not None:
-                scans += (("handoff", None, "_retry_deferred_handoffs", None),)
-            for kind, module, function, cursor in scans:
+                scans += (("handoff", None, "_retry_deferred_handoffs", False),)
+            for kind, module, function, has_cursor in scans:
                 observer = self._outcome_workers.setdefault(kind, _RecoveryObserver())
                 if (
                     self._stop.is_set()
@@ -573,6 +490,7 @@ class AgentTaskDispatcher:
                     < (_HANDOFF_RETRY_SECONDS if kind == "handoff" else 30.0)
                 ):
                     continue
+                cursor = observer.cursor if has_cursor else None
                 observer.started_at = time.monotonic()
                 observer.outcome, observer.error_type = "running", ""
                 observer.thread = threading.Thread(
