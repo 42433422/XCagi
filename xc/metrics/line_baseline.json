@@ -1,5 +1,5 @@
 {
-  "lines": 3122469,
+  "lines": 3122320,
   "updated": "2026-12-27",
-  "note": "Distinguish legacy file review from direct reply receipts"
+  "note": "Converge task classification, evaluation, approval risk, review scheduling and tool examples in Rust"
 }

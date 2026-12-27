@@ -8,6 +8,7 @@ on:
     paths:
       - "**"
       - "xc/packages/xcagi_common/**"
+      - "xc/packages/xcagi_core/**"
       - "xc/packages/retort_engine/**"
       - "xc/mods/_employees/**"
       - "xc/mods_admin/_employees/**"
@@ -16,6 +17,7 @@ on:
     paths:
       - "**"
       - "xc/packages/xcagi_common/**"
+      - "xc/packages/xcagi_core/**"
       - "xc/packages/retort_engine/**"
       - "xc/mods/_employees/**"
       - "xc/mods_admin/_employees/**"
@@ -79,6 +81,7 @@ jobs:
             "$GITHUB_WORKSPACE/xc/packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
             "$GITHUB_WORKSPACE/xc/packages/xcagi_langgraph_prebuilt" \
             "$GITHUB_WORKSPACE/xc/packages/xcagi_langgraph_sdk" \
+            "$GITHUB_WORKSPACE/xc/packages/xcagi_core" \
             -e "$GITHUB_WORKSPACE/xc/packages/retort_engine" \
             -e "$GITHUB_WORKSPACE/xc/packages/xcagi_common" -e ".[web,dev,governance]" "$pytest_pin"
 
@@ -134,6 +137,7 @@ jobs:
             "$GITHUB_WORKSPACE/xc/packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
             "$GITHUB_WORKSPACE/xc/packages/xcagi_langgraph_prebuilt" \
             "$GITHUB_WORKSPACE/xc/packages/xcagi_langgraph_sdk" \
+            "$GITHUB_WORKSPACE/xc/packages/xcagi_core" \
             -e "$GITHUB_WORKSPACE/xc/packages/retort_engine" \
             -e "$GITHUB_WORKSPACE/xc/packages/xcagi_common" -e ".[web,dev,governance,llm-router]" "$pytest_pin"
 

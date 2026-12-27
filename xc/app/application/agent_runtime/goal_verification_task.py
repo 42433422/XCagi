@@ -11,6 +11,8 @@ import math
 import time
 from typing import Any
 
+from xcagi_core import review_checkpoint, review_progress, review_retry
+
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_admission import (
     review_input_identity as review_input_identity,
@@ -40,20 +42,13 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 from app.domain.task_lifecycle.agent_runtime_results import (
     hierarchy_report_verified,
     hierarchy_review_state,
-    model_unsettled,
     receipt_settled_failure,
     receipt_state,
     receipt_verified,
     verified_receipt_artifacts,
 )
 from app.domain.task_lifecycle.goal_review_models import GoalReview
-from app.domain.task_lifecycle.verification_schedule import (
-    readable_review_inputs,
-    readable_review_progress,
-    readable_review_receipts,
-    readable_review_source,
-    valid_schedule,
-)
+from app.domain.task_lifecycle.verification_schedule import readable_review_source
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 
 _RECOVERABLE = frozenset(
@@ -186,7 +181,6 @@ def invoke_goal_inventory(binding: Any, config: Any) -> None:
         inventory_request_context,
     )
     from app.application.agent_runtime.verification_budget import phase_deadline
-    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
 
     job = binding.run.metadata[INVENTORY_KEY]
     inventory_request_context(binding.run, binding.metadata, job["request"], job["job_id"])
@@ -320,16 +314,11 @@ def _current_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"call_id": key, **call} for key, call in (metadata.get("calls") or {}).items()]
 
 
-def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -> bool:
-    if not readable_review_progress(job):
-        return False
-    checkpoint = job.get("batch_checkpoint")
-    batch_id = None
-    if isinstance(checkpoint, dict):
-        completed = len(checkpoint.get("reports") or [])
-        if completed == checkpoint.get("batch_count") and completed > 0:
-            return True  # All metered batches settled; only deterministic merge remains.
-        batch_id = f"batch-{completed}"
+def _settled_response_available(job: dict, metadata: dict, batch_id: str | None = None) -> bool:
+    if batch_id is None:
+        batch_id = review_progress(job)
+    if batch_id is None or batch_id == "complete":
+        return batch_id == "complete"  # Only deterministic merge remains.
     progress = job.get("progress") or {}
     if (
         progress.get("state") == "response_received"
@@ -337,12 +326,12 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
         and progress.get("input") == review_input_identity(job)
         and isinstance(progress.get("response"), dict)
         and progress.get("response_digest") == canonical_digest(progress["response"])
-        and (batch_id is None or progress.get("batch_id") == batch_id)
+        and (not batch_id or progress.get("batch_id") == batch_id)
     ):
         return True
     return any(
         settled_review_call(job, row)
-        and (batch_id is None or row.get("verification_batch_id") == batch_id)
+        and (not batch_id or row.get("verification_batch_id") == batch_id)
         and isinstance(row.get("verification_response"), dict)
         and row.get("verification_response_digest")
         == canonical_digest(row["verification_response"])
@@ -350,25 +339,18 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
     )
 
 
-def _retry_exhausted(job: dict, metadata: dict) -> bool:
-    return int(job.get("attempts") or 0) >= 3 or bool(
-        metadata.get("verification_budget")
-        and verification_reserve(metadata)[0] <= 0
-        and not _settled_response_available(job, metadata)
-    )
-
-
 def _retry_state(
-    job: dict[str, Any],
-    metadata: dict[str, Any],
-    *,
-    recoverable: bool,
-) -> dict[str, Any]:
-    exhausted = _retry_exhausted(job, metadata)
-    return {
-        "state": "pending" if recoverable and not exhausted else "blocked",
-        "terminal_code": "goal_verification_budget_exhausted" if recoverable and exhausted else "",
-    }
+    job: dict, metadata: dict, *, recoverable: bool, awaiting: bool = False, batch: str | None = None
+) -> dict[str, str]:
+    def unavailable() -> bool:
+        return bool(
+            metadata.get("verification_budget")
+            and verification_reserve(metadata)[0] <= 0
+            and not _settled_response_available(job, metadata, batch)
+        )
+
+    state, code = review_retry(int(job.get("attempts") or 0), recoverable, awaiting, unavailable)
+    return {"state": state, "terminal_code": code}
 
 
 def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
@@ -452,15 +434,12 @@ def resumable_verification(
     job = run.metadata.get(JOB_KEY) or {}
     metadata = run.metadata.get("xiaox_runtime") or {}
     current_time = time.time() if now is None else now
+    batch = review_checkpoint(job, run.metadata, metadata, VERIFIER_VERSION, False)
     if (
-        not valid_schedule(job)
-        or not readable_review_inputs(run.metadata)
-        or not readable_review_receipts(metadata)
-        or job.get("state") not in {"pending", "running"}
-        or job.get("version") != VERIFIER_VERSION
-        or _retry_exhausted(job, metadata)
+        batch is None
+        or _retry_state(job, metadata, recoverable=True, batch=batch)["state"] != "pending"
         or (respect_backoff and float(job.get("next_attempt_at") or 0) > current_time)
-        or model_unsettled(metadata)
+        or metadata.get("model_reconciliation_required")
         or run.metadata.get("non_retryable")
         or run.status in AGENT_TERMINAL_STATES | {"paused"}
         or not isinstance(job.get("output"), str)
@@ -479,17 +458,8 @@ def compensable_verification(run: Any, rows: list[dict]) -> bool:
     metadata = run.metadata.get("xiaox_runtime") or {}
     report = run.metadata.get("runtime_goal_verification") or {}
     if (
-        not valid_schedule(job)
-        or not readable_review_inputs(run.metadata)
-        or not readable_review_receipts(metadata)
-        or job.get("state") != "needs_work"
-        or job.get("version") != VERIFIER_VERSION
-        or not isinstance(report, dict)
-        or report.get("verifier_version") != VERIFIER_VERSION
-        or report.get("status") != "needs_work"
-        or report.get("accepted") is not False
-        or not isinstance(report.get("review"), dict)
-        or model_unsettled(metadata)
+        review_checkpoint(job, run.metadata, metadata, VERIFIER_VERSION, True) is None
+        or metadata.get("model_reconciliation_required")
         or run.metadata.get("non_retryable")
         or run.status in AGENT_TERMINAL_STATES | {"paused", "waiting_user"}
         or not isinstance(job.get("output"), str)
@@ -565,10 +535,9 @@ def begin_verification(
         if same and isinstance(previous.get("batch_checkpoint"), dict):
             job["batch_checkpoint"] = copy.deepcopy(previous["batch_checkpoint"])
             job["progress"] = copy.deepcopy(previous.get("progress") or {})
-        if same and "review_repair" in previous:
-            job["review_repair"] = copy.deepcopy(previous["review_repair"])
-        if same and "review_segments" in previous:
-            job["review_segments"] = copy.deepcopy(previous["review_segments"])
+        for key in ("review_repair", "review_segments"):
+            if same and key in previous:
+                job[key] = copy.deepcopy(previous[key])
         run.metadata[JOB_KEY] = job
         metadata["active_phase"] = "verification"
         store._validate_current(run, metadata, generation)
@@ -610,12 +579,10 @@ def save_verification_progress(
             or run.status in AGENT_TERMINAL_STATES | {"paused"}
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验执行权或控制状态已变化")
-        if (
-            progress.get("state") == "requesting"
-            and _identity(run, _current_rows(metadata), job.get("output", ""))["job_id"] != job_id
-        ):
-            raise XiaoxBindingError("goal_verification_changed", "核验请求前原目标或证据已变化")
         if progress.get("state") == "requesting":
+            identity = _identity(run, _current_rows(metadata), job.get("output", ""))
+            if identity["job_id"] != job_id:
+                raise XiaoxBindingError("goal_verification_changed", "核验请求前原目标或证据已变化")
             store._validate_current(run, metadata, generation)
         # This is only an observation. It neither extends a deadline nor
         # publishes a verdict; completion rechecks live authority and evidence.
@@ -627,10 +594,9 @@ def save_verification_progress(
             if batch_checkpoint.get("input") != review_input_identity(job):
                 raise XiaoxBindingError("goal_verification_changed", "核验批次不属于原任务输入")
             job["batch_checkpoint"] = copy.deepcopy(batch_checkpoint)
-        if isinstance(progress.get("review_repair"), dict):
-            job["review_repair"] = copy.deepcopy(progress["review_repair"])
-        if isinstance(progress.get("review_segments"), dict):
-            job["review_segments"] = copy.deepcopy(progress["review_segments"])
+        for key in ("review_repair", "review_segments"):
+            if isinstance(progress.get(key), dict):
+                job[key] = copy.deepcopy(progress[key])
         job["observed_at"] = time.time()
 
     store.update(run_id, save)
@@ -670,48 +636,30 @@ def finish_verification(
             raise XiaoxBindingError("goal_verification_report_invalid", "核验报告摘要或状态无效")
         if review_input_identity(review) != review_input_identity(job):
             raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
-        for key in ("goal_digest", "evidence_digest", "response_digest"):
-            if review.get(key) != job.get(key):
-                raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
-        from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
-
-        if review.get("accepted") and not hierarchy_report_verified(
-            run.metadata, _current_rows(metadata), review
-        ):
-            raise XiaoxBindingError("goal_verification_changed", "层级任务尚未全部核验或计划已变化")
-        if review.get("accepted") and selection_goal_coverage_errors(
-            run.metadata["runtime_goal_contract"],
-            _current_rows(metadata),
-            review.get("review") or {},
-            answers=goal_answers(run),
-        ):
-            raise XiaoxBindingError(
-                "goal_verification_report_invalid", "核验报告遗漏了选优前冻结的原始义务"
-            )
         if review.get("accepted"):
+            from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
+
+            current = _current_rows(metadata)
+            if not hierarchy_report_verified(run.metadata, current, review):
+                raise XiaoxBindingError("goal_verification_changed", "层级任务尚未全部核验或计划已变化")
             contract = run.metadata["runtime_goal_contract"]
-            snapshot = goal_evidence_snapshot(
-                contract, _current_rows(metadata), job["output"], goal_answers(run)
-            )
+            answers = goal_answers(run)
+            if selection_goal_coverage_errors(
+                contract, current, review.get("review") or {}, answers=answers
+            ):
+                raise XiaoxBindingError(
+                    "goal_verification_report_invalid", "核验报告遗漏了选优前冻结的原始义务"
+                )
+            snapshot = goal_evidence_snapshot(contract, current, job["output"], answers)
             file_evidence, _ = live_goal_file_evidence(
                 run, copy.deepcopy(run.metadata.get("runtime_context") or {}), contract, snapshot
             )
-        else:
-            file_evidence = None
-        if (
-            review.get("accepted")
-            and not goal_report_coverage(
-                run.metadata["runtime_goal_contract"],
-                _current_rows(metadata),
-                job["output"],
-                goal_answers(run),
-                review,
-                file_evidence=file_evidence,
-            )["completed"]
-        ):
-            raise XiaoxBindingError(
-                "goal_verification_report_invalid", "原始目标尚未得到完整有效的证据证明"
-            )
+            if not goal_report_coverage(
+                contract, current, job["output"], answers, review, file_evidence=file_evidence
+            )["completed"]:
+                raise XiaoxBindingError(
+                    "goal_verification_report_invalid", "原始目标尚未得到完整有效的证据证明"
+                )
         run.metadata["runtime_goal_verification"] = copy.deepcopy(review)
         code = review.get("error_code") or ""
         state = str(review.get("status") or "unavailable")
@@ -724,6 +672,8 @@ def finish_verification(
             and verification_reserve(metadata)[0] <= 0
         ):
             retry = {"state": "blocked", "terminal_code": "goal_verification_budget_exhausted"}
+        detail = review.get("review") or {}
+        goals = detail.get("goals") or []
         job.update(
             **retry,
             error_code=code,
@@ -732,18 +682,12 @@ def finish_verification(
             next_attempt_at=time.time() + min(60, 5 * 2 ** int(job["attempts"])),
             completed_goals=[
                 goal["goal_id"]
-                for goal in (review.get("review") or {}).get("goals") or []
+                for goal in goals
                 if goal.get("status") in {"satisfied", "not_applicable"}
             ],
-            gaps=[
-                copy.deepcopy(goal)
-                for goal in (review.get("review") or {}).get("goals") or []
-                if goal.get("status") == "unmet"
-            ],
-            violations=copy.deepcopy((review.get("review") or {}).get("violations") or []),
-            uncovered_sources=copy.deepcopy(
-                (review.get("review") or {}).get("uncovered_sources") or []
-            ),
+            gaps=[copy.deepcopy(goal) for goal in goals if goal.get("status") == "unmet"],
+            violations=copy.deepcopy(detail.get("violations") or []),
+            uncovered_sources=copy.deepcopy(detail.get("uncovered_sources") or []),
         )
         metadata["active_phase"] = "execution"
         run.add_event(
@@ -785,10 +729,10 @@ def interrupted_verification(
         return
     if cancelled:
         outcome = {"state": "cancelled", "terminal_code": ""}
-    elif awaiting_model_receipt and int(job.get("attempts") or 0) < 3:
-        outcome = {"state": "pending", "terminal_code": ""}
     else:
-        outcome = _retry_state(job, metadata, recoverable=not fatal_error_code)
+        outcome = _retry_state(
+            job, metadata, recoverable=not fatal_error_code, awaiting=awaiting_model_receipt
+        )
     job.update(
         **outcome,
         error_code=fatal_error_code or "goal_verification_interrupted",
@@ -864,17 +808,20 @@ def enqueue_pending_goal_verifications(
             if not _readable_checkpoint(binding.run):
                 continue
             inventory = inventory_recovery_ready(binding.run)
-            review = binding.run.metadata.get(JOB_KEY)
-            if not inventory and not valid_schedule(review):
+            job = binding.run.metadata.get(INVENTORY_KEY if inventory else JOB_KEY)
+            if not isinstance(job, dict):
                 continue
-            compensating = not inventory and review.get("state") == "needs_work"
-            eligible = (
-                (lambda run, _rows: inventory_recovery_ready(run))
-                if inventory
-                else compensable_verification
-                if compensating
-                else resumable_verification
-            )
+            if inventory:
+                source = "independent_goal_inventory"
+
+                def eligible(run, _rows):
+                    return inventory_recovery_ready(run)
+            elif job.get("state") == "needs_work":
+                source, eligible = "independent_goal_compensation", compensable_verification
+                prefix = "compensate_"
+            else:
+                source, eligible = "independent_goal_verification", resumable_verification
+                prefix = ""
             if (
                 binding.metadata.get("coordinator_active")
                 or not eligible(binding.run, rows)
@@ -882,18 +829,18 @@ def enqueue_pending_goal_verifications(
             ):
                 continue
             verify_artifact_bytes(rows)
-            job = binding.run.metadata[INVENTORY_KEY if inventory else JOB_KEY]
-            key = (
-                f"{job['job_id']}_{job['generation']}_{job['recovery_count']}"
-                if inventory
-                else f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
-            )
+            if inventory:
+                key = f"{job['job_id']}_{job['generation']}_{job['recovery_count']}"
+            else:
+                key = f"{prefix}{job['job_id']}_{job['attempts']}"
             if key in (binding.run.metadata.get("runtime_requests") or {}):
                 continue
 
             checkpoint = (binding.run.final_output.get("xiaox_result") or {}).get(
                 "pending_model_checkpoint"
             )
+
+            resume = {"model_checkpoint_request_id": checkpoint} if checkpoint else {}
 
             def enqueue(parent: Any, metadata: dict[str, Any]) -> None:
                 if not eligible(parent, _current_rows(metadata)):
@@ -904,32 +851,22 @@ def enqueue_pending_goal_verifications(
                     "digest": job["job_id"],
                     "state": "admitted",
                     "created_at": utc_now_iso(),
-                    "source": "independent_goal_inventory"
-                    if inventory
-                    else "independent_goal_compensation"
-                    if compensating
-                    else "independent_goal_verification",
+                    "source": source,
+                    **resume,
                 }
-                if checkpoint:
-                    parent.metadata["runtime_requests"][key]["model_checkpoint_request_id"] = (
-                        checkpoint
-                    )
                 stage_queued_request(
                     parent,
                     key,
                     {
                         "task": parent.message,
-                        **({"model_checkpoint_request_id": checkpoint} if checkpoint else {}),
+                        **resume,
                         "input_data": copy.deepcopy(parent.metadata.get("_xiaox_input_data")),
                         "history": copy.deepcopy(parent.metadata.get("_xiaox_history")),
                         "answer_to_waiting_input": False,
                     },
                 )
 
-            if checkpoint:
-                enqueue_resume(store, binding.run, enqueue, model_checkpoint=checkpoint)
-            else:
-                enqueue_resume(store, binding.run, enqueue)
+            enqueue_resume(store, binding.run, enqueue, model_checkpoint=checkpoint)
             queued += 1
         except XiaoxBindingError:
             continue  # Cancellation, ownership, metering and the original lease win.

@@ -251,18 +251,11 @@ def _attachment_metadata(bridge: Any, binding: Any) -> list[dict[str, Any]]:
 def _facts_view(facts: dict[str, Any]) -> dict[str, Any]:
     # Capability search already owns paginated discovery. Do not duplicate the
     # entire catalogue in every recognition result and spend the task budget.
-    return {
-        key: value
-        for key, value in facts.items()
-        if key
-        not in {
-            "available_tools",
-            "tool_risks",
-            "irrevocable_tools",
-            "non_idempotent_tools",
-            "unknown_reversibility_tools",
-        }
-    } | {
+    private = {
+        "available_tools", "tool_risks", "irrevocable_tools",
+        "non_idempotent_tools", "unknown_reversibility_tools",
+    }
+    return {k: v for k, v in facts.items() if k not in private} | {
         "available_tool_count": len(facts["available_tools"]),
         "available_tools_sample": sorted(facts["available_tools"])[:80],
         "required_tools_format": "企业能力 tool_id.action（如 employee.execute、dataset_rag.query）；不要填 execute_action 等宿主工具名",
@@ -272,78 +265,49 @@ def _facts_view(facts: dict[str, Any]) -> dict[str, Any]:
 def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
     from app.application.agent_runtime.verification_budget import verification_reserve
     from app.application.capability_catalog import available_employees
-    from app.application.workflow.workflow_types import plan_from_dict, step_plan_nodes
+    from app.application.workflow.workflow_types import plan_from_dict, plan_graph_profile
 
-    specs = list(bridge.visible_actions(binding, []))
-    tools = {f"{spec.tool_id}.{spec.action}": spec for spec in specs}
-    metadata = binding.metadata
-    capacities = (binding.run.metadata.get(CONFIG_KEY) or {}).get("model_capacities") or {}
-    cost_limit = binding.run.metadata.get("ai_cost_budget_units")
-    _reserved_calls, review_cost = verification_reserve(metadata)
-    remaining_cost = (
-        max(
-            0,
-            cost_limit
-            - int(binding.run.metadata.get("ai_cost_units_total") or 0)
-            - int(binding.run.metadata.get("reserved_cost_units") or 0)
-            - review_cost,
-        )
-        if type(cost_limit) is int and cost_limit >= 0
-        else None
-    )
-    # Use original accounted active time, not wall-clock sampling, so identical
-    # network replays have an identical input digest. The original execution
-    # deadline still enforces the live limit on every real model/tool call.
+    tools = {f"{s.tool_id}.{s.action}": s for s in bridge.visible_actions(binding, [])}
+    run, metadata = binding.run.metadata, binding.metadata
+    capacities = (run.get(CONFIG_KEY) or {}).get("model_capacities") or {}
+    cost_limit = run.get("ai_cost_budget_units")
+    _, review_cost = verification_reserve(metadata)
+    remaining_cost = None
+    if type(cost_limit) is int and cost_limit >= 0:
+        spent = int(run.get("ai_cost_units_total") or 0) + int(run.get("reserved_cost_units") or 0)
+        remaining_cost = max(0, cost_limit - spent - review_cost)
+    # Frozen accounting keeps replay digests stable. Live deadlines still apply.
     active_limit = (metadata.get("runtime_config") or {}).get("max_active_seconds")
-    remaining_seconds = (
-        max(
-            0.0,
-            float(active_limit)
-            - float(metadata.get("active_seconds") or 0)
-            - float((metadata.get("verification_budget") or {}).get("seconds") or 0),
+    remaining_seconds = None
+    if isinstance(active_limit, (int, float)) and not isinstance(active_limit, bool):
+        active = float(metadata.get("active_seconds") or 0)
+        reserve = float((metadata.get("verification_budget") or {}).get("seconds") or 0)
+        remaining_seconds = max(0.0, float(active_limit) - active - reserve)
+
+    # Count a group once by its first call, but require every receipt to verify.
+    groups: dict[tuple[Any, ...], bool] = {}
+    observed, unknown, waiting = 0, False, False
+    for key, call in (metadata.get("calls") or {}).items():
+        row = {"call_id": key, **call}
+        identity = (row.get("child_run_id"), row.get("child_task_id"), row.get("fingerprint"))
+        group = identity if all(identity) else (row["call_id"],)
+        if group not in groups and row.get("state") not in {"failed", "skipped"}:
+            observed += 1
+        state, verified = receipt_state(row), receipt_verified(row)
+        groups[group] = groups.get(group, True) and verified
+        unknown |= state == "unknown" or (
+            row.get("read_only") is not True and state == "completed" and not verified
         )
-        if isinstance(active_limit, (int, float)) and not isinstance(active_limit, bool)
-        else None
+        waiting |= (row.get("receipt") or {}).get("status") in {
+            "waiting_user", "waiting_approval", "running", "queued",
+        }
+    plan = plan_from_dict(run.get("plan"))
+    nodes, error, edges, critical_path = (
+        plan_graph_profile(plan) if plan and plan.nodes else ([], None, 0, 0)
     )
-    original_calls = [
-        {"call_id": key, **call} for key, call in (metadata.get("calls") or {}).items()
-    ]
-    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-    for call in original_calls:
-        identity: tuple[Any, ...] = (
-            call.get("child_run_id"),
-            call.get("child_task_id"),
-            call.get("fingerprint"),
-        )
-        if not all(identity):
-            identity = (call["call_id"],)
-        groups.setdefault(identity, []).append(call)
-    calls = [rows[0] for rows in groups.values()]
-    plan = plan_from_dict(binding.run.metadata.get("plan"))
-    nodes, error = step_plan_nodes(plan) if plan is not None else ([], None)
-    predecessors = {node.node_id: set(node.depends_on) for node in nodes}
-    for node in nodes:
-        for target in [node.next, *(branch.target for branch in node.branches)]:
-            if target is not None:
-                predecessors[target].add(node.node_id)
-    depth: dict[str, int] = {}
-    for node in nodes:
-        depth[node.node_id] = 1 + max((depth[key] for key in predecessors[node.node_id]), default=0)
-    edges = sum(len(before) for before in predecessors.values())
     attachments = _attachment_metadata(bridge, binding)
-    sizes = [row.get("size_bytes") for row in attachments]
-    data_bytes = sum(size for size in sizes if type(size) is int and size >= 0)
+    sizes = [size for row in attachments if type(size := row.get("size_bytes")) is int and size >= 0]
     formats = sorted({str(row.get("suffix") or "unknown")[:160] for row in attachments})
-    active_calls = [row for row in calls if row.get("state") not in {"failed", "skipped"}]
-    unknown = any(
-        receipt_state(row) == "unknown"
-        or (
-            row.get("read_only") is not True
-            and receipt_state(row) == "completed"
-            and not receipt_verified(row)
-        )
-        for row in original_calls
-    )
     persistent_goal_bound = False
     if binding.context.get("enterprise_cognition"):
         from app.application.enterprise_cognition.execution import validate_goal_action
@@ -356,27 +320,18 @@ def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
             persistent_goal_bound = True
         except GoalBindingError:
             pass
+    writes = {name: spec for name, spec in tools.items() if not spec.read_only}
+    reversible = {name: spec.policy.get("reversible") for name, spec in writes.items()}
     return {
         "available_tools": list(tools),
         "catalogue_complete": True,
         "plan_nodes": len(nodes),
         "plan_edges": edges,
-        "critical_path": max(depth.values(), default=0),
-        "observed_tool_calls": len(active_calls),
-        "completed_tool_calls": sum(
-            all(receipt_verified(row) for row in rows) for rows in groups.values()
-        ),
+        "critical_path": critical_path,
+        "observed_tool_calls": observed,
+        "completed_tool_calls": sum(groups.values()),
         "unknown_effects": unknown,
-        "external_wait": any(
-            (row.get("receipt") or {}).get("status")
-            in {
-                "waiting_user",
-                "waiting_approval",
-                "running",
-                "queued",
-            }
-            for row in original_calls
-        ),
+        "external_wait": waiting,
         "can_delegate": "employee.execute" in tools
         and bool(available_employees(binding.context, include_execution_facts=False)),
         "can_plan_graph": error is None,  # Original validated PlanGraph lane.
@@ -386,27 +341,17 @@ def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
         "max_context_tokens": capacities.get("context_window"),
         "max_output_tokens": capacities.get("max_output_tokens"),
         "remaining_active_seconds": remaining_seconds,
-        "data_bytes": data_bytes,
+        "data_bytes": sum(sizes),
         "data_sources": len(attachments),
         "data_formats": formats,
-        "data_coverage_complete": all(type(size) is int and size >= 0 for size in sizes),
+        "data_coverage_complete": len(sizes) == len(attachments),
         "tool_risks": {
             name: spec.risk if spec.risk in {"low", "medium", "high", "critical"} else "unknown"
             for name, spec in tools.items()
         },
-        "irrevocable_tools": [
-            name
-            for name, spec in tools.items()
-            if not spec.read_only and spec.policy.get("reversible") is False
-        ],
-        "non_idempotent_tools": [
-            name for name, spec in tools.items() if not spec.read_only and not spec.idempotent
-        ],
-        "unknown_reversibility_tools": [
-            name
-            for name, spec in tools.items()
-            if not spec.read_only and type(spec.policy.get("reversible")) is not bool
-        ],
+        "irrevocable_tools": [name for name, flag in reversible.items() if flag is False],
+        "non_idempotent_tools": [name for name, spec in writes.items() if not spec.idempotent],
+        "unknown_reversibility_tools": [name for name, flag in reversible.items() if type(flag) is not bool],
     }
 
 
@@ -454,20 +399,18 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
         if exc.code == "permission_denied":
             exc.before_dispatch = True
         raise
+    def response(run: Any, success: bool) -> dict[str, Any]:
+        return {"success": success, "complexity": complexity_view(run), "host_facts": _facts_view(facts)}
+
     if not arguments:
-        return {
-            "success": True,
-            "complexity": complexity_view(binding.run),
-            "host_facts": _facts_view(facts),
-        }
+        return response(binding.run, True)
     expected = arguments.get("expected_revision")
     if type(expected) is not int or expected < 0 or arguments.keys() != set(_ASSESSMENT_FIELDS):
         raise XiaoxBindingError("invalid_arguments", "评估必须绑定原观察版本与摘要")
     observed = observation_identity(binding.run)
     if arguments["observation_digest"] != observed:
         return {
-            "success": False,
-            "error_code": "complexity_observation_changed",
+            "success": False, "error_code": "complexity_observation_changed",
             "complexity": complexity_view(binding.run),
         }
     assessment_input = copy.deepcopy(arguments["assessment"])
@@ -475,18 +418,19 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
         assessment_input["required_tools"] = [
             tool for tool in assessment_input["required_tools"] if tool not in _HOST_BRIDGE_TOOLS
         ]
+    answers = goal_answers(binding.run)
     assessed = evaluate_complexity(
         assessment_input,
         binding.run.metadata["runtime_goal_contract"],
         facts=facts,
         previous=binding.run.metadata.get(KEY),
-        answers=goal_answers(binding.run),
+        answers=answers,
     )
     identity = canonical_digest([observed, facts, arguments["assessment"]])
     assessed.update(
         input_digest=identity,
         observation_digest=observed,
-        answers_digest=canonical_digest(goal_answers(binding.run)),
+        answers_digest=canonical_digest(answers),
         host_facts_digest=canonical_digest(facts),
         reassessment_required=assessed["status"] == "unknown",
     )
@@ -519,11 +463,7 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
 
     saved = bridge.store.update(binding.run_id, persist, generation=binding.metadata["generation"])
     _observe_assessment(saved.run)
-    return {
-        "success": assessed["status"] in {"assessed", "degraded"},
-        "complexity": complexity_view(saved.run),
-        "host_facts": _facts_view(facts),
-    }
+    return response(saved.run, assessed["status"] in {"assessed", "degraded"})
 
 
 def execution_advice(binding: Any, spec: Any, params: dict[str, Any]) -> dict[str, Any] | None:
@@ -566,24 +506,17 @@ def execution_advice(binding: Any, spec: Any, params: dict[str, Any]) -> dict[st
                     "(include_controls=true)，确认窗口后把返回的 snapshot_id 传给 computer_execute。"
                     "computer_status 不能代替观察，无需 assess_task。",
                 }
-        return {
-            "success": False,
-            "verified": False,
-            "status": "not_started",
-            "error_code": "complexity_assessment_required",
-            "message": "先沿原任务核对目标、能力和当前证据并提交评估；原审批和预算继续生效",
-            "complexity": complexity_view(binding.run),
-        }
-    if current.get("strategy") == "plan_graph" and not metadata.get("runtime_hierarchy"):
-        return {
-            "success": False,
-            "verified": False,
-            "status": "not_started",
-            "error_code": "complexity_plan_required",
-            "message": "先用 task_plan_read 读取原目标和版本，再用 task_plan_revise 登记计划。按返回的拒绝原因修订，计划通过后才执行就绪节点。",
-            "complexity": complexity_view(binding.run),
-        }
-    return None
+        error = "complexity_assessment_required"
+        message = "先沿原任务核对目标、能力和当前证据并提交评估；原审批和预算继续生效"
+    elif current.get("strategy") == "plan_graph" and not metadata.get("runtime_hierarchy"):
+        error = "complexity_plan_required"
+        message = "先用 task_plan_read 读取原目标和版本，再用 task_plan_revise 登记计划。按返回的拒绝原因修订，计划通过后才执行就绪节点。"
+    else:
+        return None
+    return {
+        "success": False, "verified": False, "status": "not_started",
+        "error_code": error, "message": message, "complexity": complexity_view(binding.run),
+    }
 
 
 def observe_complexity(

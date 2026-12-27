@@ -20,6 +20,8 @@ mod arguments;
 pub mod attention;
 pub mod breaker;
 #[cfg(feature = "python")]
+mod complexity;
+#[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
 #[cfg(feature = "python")]
@@ -28,6 +30,8 @@ pub mod dispatch;
 pub mod employee;
 #[cfg(feature = "python")]
 mod envelopes;
+#[cfg(feature = "python")]
+mod evaluation;
 #[cfg(feature = "python")]
 mod events;
 #[cfg(feature = "python")]
@@ -63,6 +67,9 @@ mod relations;
 pub mod repair;
 #[cfg(feature = "python")]
 mod request;
+#[cfg(feature = "python")]
+mod review_schedule;
+mod risk;
 #[cfg(feature = "python")]
 mod runtime_receipts;
 pub mod schedule;
@@ -265,6 +272,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluation::compare_complexity, m)?)?;
+    complexity::register(m)?;
+    review_schedule::register(m)?;
+    risk::register(m)?;
     plan::register(m)?;
     repair::register(m)?;
     relations::register(m)?;
@@ -272,6 +283,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     stream::register(m)?;
     m.add_function(wrap_pyfunction!(input_schemas::input_schemas, m)?)?;
     m.add_function(wrap_pyfunction!(contract_samples::contract_samples, m)?)?;
+    m.add_function(wrap_pyfunction!(contract_samples::default_fixture, m)?)?;
     m.add_function(wrap_pyfunction!(output_schemas::output_schemas, m)?)?;
     time_budget::register(m)?;
     m.add_function(wrap_pyfunction!(schema::type_matches, m)?)?;

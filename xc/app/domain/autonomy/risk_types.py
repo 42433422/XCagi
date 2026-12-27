@@ -98,38 +98,16 @@ def aggregate_risk_decisions(
 ) -> RiskDecision:
     """Combine evaluated nodes without recreating risk policy in application callers."""
 
-    decisions = list(node_decisions)
-    blocking_nodes = [node_id for node_id, decision in decisions if decision.requires_confirmation]
-    denied_nodes = [
-        node_id
-        for node_id, decision in decisions
-        if not decision.requires_confirmation and not decision.allowed
-    ]
-    rank = {
-        RiskLevel.LOW: 0,
-        RiskLevel.MEDIUM: 1,
-        RiskLevel.HIGH: 2,
-        RiskLevel.BLOCKED: 3,
-    }
-    aggregate = max(
-        (decision.risk_level for _, decision in decisions),
-        key=lambda item: rank[item],
-        default=RiskLevel.LOW,
-    )
-    reason = (
-        "plan contains actions denied by autonomy_guard"
-        if denied_nodes
-        else "plan requires human risk approval"
-        if blocking_nodes
-        else "all plan actions approved by autonomy_guard"
-    )
+    import xcagi_core
+
+    level, decision, reason, blocking_nodes, denied_nodes = xcagi_core.aggregate_risk(node_decisions, RiskLevel.LOW)
     return RiskDecision(
         requires_confirmation=bool(blocking_nodes),
         reason=reason,
         blocking_nodes=blocking_nodes,
-        allowed=not blocking_nodes and not denied_nodes,
-        risk_level=aggregate,
-        decision="blocked" if denied_nodes else "require_human" if blocking_nodes else "allow",
+        allowed=decision == "allow",
+        risk_level=level,
+        decision=decision,
         action=action,
         action_id=action_id,
         denied_nodes=denied_nodes,

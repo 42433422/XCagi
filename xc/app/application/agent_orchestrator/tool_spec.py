@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 
 from xcagi_core import AIOPEN_OUTPUT
 from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
+from xcagi_core import default_fixture as _default_fixture
 from xcagi_core import receipt_permission as _receipt_permission
 from xcagi_core import tool_cost_units as _cost_units
 from xcagi_core import tool_permission as _special_permission
@@ -40,7 +41,6 @@ from app.application.agent_orchestrator.tool_spec_data.constants import (
     DEFAULT_RETRY,
     DEFAULT_TIMEOUT_SECONDS,
 )
-from app.application.agent_orchestrator.tool_spec_data.contract_samples import _default_fixture
 from app.domain.workflow_tool_action import _normalize_action as _normalize_tool_action
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.json_records import canonical_digest
