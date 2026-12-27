@@ -367,11 +367,18 @@ def validate_goal_review(
         and goal.source in sources[goal.source_id]["text"]
         for goal in review.goals
     )
-    prior_requests = [
-        source["text"] for key, source in sources.items() if key.startswith("history:")
-    ]
+    prior_requests = [source["text"] for key, source in sources.items() if key.startswith("history:")]
     evidence = {row["evidence_id"]: row for row in snapshot["evidence"]}
     verified = _verified_evidence(snapshot)
+    attempts: set[str] = set()
+    if contract["scope"].get("completion_basis") == "receipts" and verified.keys() != evidence.keys():
+        from app.domain.task_lifecycle.runtime_read_failures import terminal_read_failure
+
+        failed = [dict(row, child_run_id=k, child_task_id=row["task_id"]) for k, row in evidence.items() if k not in verified]
+        if any(g.kind == "write" and g.status == "satisfied" for g in review.goals) and all(
+            row["state"] == "failed" for row in failed
+        ) and terminal_read_failure(failed):
+            attempts = evidence.keys() - verified.keys()
     if file_evidence is None:
         file_evidence = runtime_file_evidence(contract, snapshot)
     errors = list(snapshot["conflicts"]) + obligation_review_errors(
@@ -496,8 +503,7 @@ def validate_goal_review(
             if goal.status != "satisfied" or selected != {"response"} or not output.strip():
                 errors.append(f"回复目标 {goal.goal_id} 没有完整正文")
         elif goal.kind in {"read", "write"}:
-            # The advertised evidence enum admits "response" beside a receipt; the
-            # reply citation is not itself a business receipt to verify.
+            # Only verified receipts prove a read or write.
             receipts = selected - {"response"}
             if not receipts or not receipts <= verified.keys():
                 errors.append(f"业务目标 {goal.goal_id} 缺少独立核验的原任务回执")
@@ -520,7 +526,7 @@ def validate_goal_review(
                         errors.append(f"目标 {goal.goal_id} 重用了 {owners[0]} 的同一写入回执")
             elif any(not verified.get(key, {}).get("read_only", True) for key in receipts):
                 errors.append(f"只读目标 {goal.goal_id} 包含额外写入")
-        elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys():
+        elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys() - attempts:
             errors.append(f"约束 {goal.goal_id} 的核验无效")
     if deferred_preferences and not any(
         goal.kind == "reply"
@@ -707,9 +713,7 @@ def goal_report_coverage(
         review, errors = validate_goal_review(
             report.get("review"), contract, snapshot, output, file_evidence=file_evidence
         )
-        # All final projections share the same frozen-obligation fence, including
-        # cached reports, classification and independent outcome learning. The
-        # local import avoids coupling module initialization to selection DTOs.
+        # All projections share the frozen-obligation fence.
         from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
 
         errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers or ()))
