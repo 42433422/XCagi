@@ -26,12 +26,12 @@ from urllib.parse import urlsplit
 from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
     TURN_ENDS,
-    XIAOX_PROVIDER,
     RuntimeRouter,
     TurnItems,
     TurnMessages,
     compact_notice,
     project_notice,
+    thread_binding,
     wire_config,
     wire_history,
     wire_thread,
@@ -425,60 +425,43 @@ class XiaoxTransport:
             code = str(exc) if isinstance(exc, ValueError) else "xiaox_invalid_event"
             raise XiaoxTransportError(code, "Invalid runtime notification", outcome_unknown=True) from exc
 
-    def _thread_params(self, instructions: str | None) -> dict:
-        if self._client is None or self.thread_id:
-            raise XiaoxTransportError(
-                "xiaox_session_invalid", "Open one thread per runtime session"
-            )
-        return wire_thread(str(self.workspace), self.config.model, instructions)
-
-    def _binding(self, thread_id: str) -> dict:
-        return {
-            "scope": self._scope_hash, "thread_id": thread_id, "model": self.config.model,
-            "provider": XIAOX_PROVIDER, "runtime_version": CODEX_RUNTIME_VERSION,
-        }
-
-    def _validate_thread(self, actual: dict) -> str:
-        thread_id = wire_thread_id(str(self.workspace), self.config.model, actual)
-        if not thread_id:
-            raise XiaoxTransportError(
-                "xiaox_policy_mismatch", "Runtime did not retain the scoped policy"
-            )
-        return thread_id
-
     async def start_thread(
         self, *, developer_instructions: str = "", history: list[dict[str, str]] | None = None
     ) -> str:
-        params = self._thread_params(developer_instructions)
-        if (self.runtime_dir / "binding.json").exists():
-            raise XiaoxTransportError(
-                "xiaox_resume_required", "Existing runtime scope must be resumed"
-            )
-        result = await self._call(self._client.request, "thread/start", params)
-        thread_id = self._validate_thread(result)
-        if history:
-            await self._call(self._client.request, "thread/inject_items", wire_history(thread_id, history))
-        self.thread_id = thread_id
-        _write_private(self.runtime_dir / "binding.json", json.dumps(self._binding(self.thread_id)))
-        return self.thread_id
+        return await self._open_thread(None, developer_instructions, history)
 
     async def resume_thread(
         self, thread_id: str, *, developer_instructions: str | None = None
     ) -> str:
-        params = self._thread_params(developer_instructions)
-        try:
-            binding = json.loads((self.runtime_dir / "binding.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            binding = None
-        if binding != self._binding(thread_id):
-            raise XiaoxTransportError(
-                "xiaox_scope_mismatch", "Thread is not bound to this runtime scope"
-            )
-        result = await self._call(
-            self._client.request, "thread/resume", {"threadId": thread_id, **params, "excludeTurns": True}
-        )
-        if self._validate_thread(result) != thread_id:
+        if not isinstance(thread_id, str) or not thread_id.strip():
+            raise XiaoxTransportError("xiaox_scope_mismatch", "Missing original thread")
+        return await self._open_thread(thread_id, developer_instructions)
+
+    async def _open_thread(self, resume, instructions, history=None) -> str:
+        if self._client is None or self.thread_id:
+            raise XiaoxTransportError("xiaox_session_invalid", "Open one thread per runtime session")
+        path = self.runtime_dir / "binding.json"
+        cwd, model = str(self.workspace), self.config.model
+        if resume is not None:
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                saved = None
+            if saved != thread_binding(self._scope_hash, resume, model):
+                raise XiaoxTransportError("xiaox_scope_mismatch", "Thread is not bound to this runtime scope")
+        elif path.exists():
+            raise XiaoxTransportError("xiaox_resume_required", "Existing runtime scope must be resumed")
+        method, params = wire_thread(cwd, model, instructions, resume)
+        reply = await self._call(self._client.request, method, params)
+        thread_id = wire_thread_id(cwd, model, reply)
+        if not thread_id:
+            raise XiaoxTransportError("xiaox_policy_mismatch", "Runtime did not retain the scoped policy")
+        if resume is not None and thread_id != resume:
             raise XiaoxTransportError("xiaox_scope_mismatch", "Runtime returned a different thread")
+        if history:
+            await self._call(self._client.request, "thread/inject_items", wire_history(thread_id, history))
+        if resume is None:
+            _write_private(path, json.dumps(thread_binding(self._scope_hash, thread_id, model)))
         self.thread_id = thread_id
         return thread_id
 

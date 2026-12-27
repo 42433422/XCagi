@@ -592,6 +592,8 @@ def test_gateway_new_and_resume_keep_narrowed_scope_and_optional_data(setup_gate
         )
     )
     assert resumed["exit_status"] == "waiting_user", resumed
+    restored = boundary.repository.get(first["run_id"]).metadata["runtime_context"]
+    assert restored["parent_run_id"] == state.context["parent_run_id"] != "fake"
     assert boundary.calls[-1]["allowed_actions"] == ["inventory.read"]
     assert boundary.calls[-1]["history"] is None
 

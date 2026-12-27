@@ -202,6 +202,7 @@ fn wire_turn<'py>(
 }
 
 const PROVIDER: &str = "xcmax_gateway";
+const PROTOCOL: &str = "0.171.0";
 const APPROVAL: &str = "never";
 const SANDBOX: &str = "read-only";
 
@@ -302,12 +303,30 @@ default_tools_approval_mode = "prompt"
 }
 
 #[pyfunction]
+fn thread_binding<'py>(
+    py: Python<'py>,
+    scope: &str,
+    thread: &str,
+    model: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    [
+        ("scope", scope),
+        ("thread_id", thread),
+        ("model", model),
+        ("provider", PROVIDER),
+        ("runtime_version", PROTOCOL),
+    ]
+    .into_py_dict(py)
+}
+
+#[pyfunction]
 fn wire_thread<'py>(
     py: Python<'py>,
     cwd: &Bound<'py, PyString>,
     model: &Bound<'py, PyString>,
     instructions: Option<&Bound<'py, PyString>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    resume: Option<&Bound<'py, PyString>>,
+) -> PyResult<(&'static str, Bound<'py, PyDict>)> {
     let params = [
         (intern!(py, "cwd"), cwd),
         (intern!(py, "model"), model),
@@ -319,7 +338,13 @@ fn wire_thread<'py>(
     if let Some(value) = instructions {
         params.set_item(intern!(py, "developerInstructions"), value)?;
     }
-    Ok(params)
+    if let Some(id) = resume {
+        params.set_item(intern!(py, "threadId"), id)?;
+        params.set_item(intern!(py, "excludeTurns"), true)?;
+        Ok(("thread/resume", params))
+    } else {
+        Ok(("thread/start", params))
+    }
 }
 
 #[pyfunction]
@@ -350,9 +375,10 @@ fn wire_thread_id<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
     m.add_function(wrap_pyfunction!(wire_config, m)?)?;
+    m.add_function(wrap_pyfunction!(thread_binding, m)?)?;
     m.add_function(wrap_pyfunction!(wire_thread, m)?)?;
     m.add_function(wrap_pyfunction!(wire_thread_id, m)?)?;
-    m.add("CODEX_PROTOCOL_VERSION", "0.171.0")?;
+    m.add("CODEX_PROTOCOL_VERSION", PROTOCOL)?;
     m.add_function(wrap_pyfunction!(wire_history, m)?)?;
     m.add_function(wrap_pyfunction!(wire_turn, m)?)
 }

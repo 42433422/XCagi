@@ -591,6 +591,13 @@ def test_new_employee_parent_links_original_task_without_sharing_business_plan(s
     assert parent.steps == [] and "plan" not in parent.metadata
     assert parent.metadata["task_context"]["parent_run_id"] == ancestor.run_id
     assert parent.metadata["task_context"]["root_run_id"] == ancestor.run_id
+    for key in ("step_id", "node_id", "employee_id"):
+        wrong = dict(state.context, turn_id="followup", **{key: "unrelated"})
+        denied = asyncio.run(state.invoke(
+            run_id=parent.run_id, runtime_context=wrong, gate=lambda *_: {"ok": True}
+        ))
+        assert denied["error_code"] == "owner_changed", key
+    assert len(state.calls) == 1
 
 
 def test_cleared_conversation_cannot_turn_repeated_request_into_new_run(setup_gateway):

@@ -16,6 +16,8 @@ macro_rules! dict_field {
 pub mod actionable;
 pub mod admission;
 #[cfg(feature = "python")]
+mod agent_thread;
+#[cfg(feature = "python")]
 mod agent_turn;
 #[cfg(feature = "python")]
 mod arguments;
@@ -49,6 +51,10 @@ pub mod dispatch;
 mod dispatcher;
 pub mod employee;
 pub mod employee_catalog;
+#[cfg(feature = "python")]
+mod employee_spawn;
+#[cfg(feature = "python")]
+mod employee_wait;
 #[cfg(feature = "python")]
 mod envelopes;
 #[cfg(feature = "python")]
@@ -423,7 +429,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TurnMessages>()?;
     m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
     admission::register(m)?;
+    agent_thread::register(m)?;
     employee::register(m)?;
+    employee_spawn::register(m)?;
+    employee_wait::register(m)?;
     m.add(
         "WORKFORCE_DEFAULTS_JSON",
         employee_catalog::WORKFORCE_DEFAULTS,

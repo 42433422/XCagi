@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
+from xcagi_core import employee_spawn
 
 from app.application.employee_runtime.loader import (
     list_installed_pack_records,
@@ -29,33 +29,6 @@ from app.mod_sdk.duty_roster import load_duty_roster_document
 
 logger = logging.getLogger(__name__)
 ASSIGNMENT_PROTOCOL = "employee.assignments.v1"
-_REFERENCE = re.compile(r"\{\{([^{}]+)\}\}")
-_ASSIGNMENT_CONTROL_KEYS = frozenset(
-    {
-        "assignments",
-        "children",
-        "chain",
-        "execute_limit",
-        "runtime_context",
-        "user_id",
-        "tenant_id",
-        "owner_id",
-        "mod_id",
-        "active_mod_id",
-        "task_id",
-        "run_id",
-        "agent_run_id",
-        "step_id",
-        "node_id",
-        "parent_task_id",
-        "parent_run_id",
-        "root_task_id",
-        "root_run_id",
-        "contract_digest",
-        "contract_sha256",
-        "permissions",
-    }
-)
 
 
 class CollaborationPlanError(ValueError):
@@ -64,25 +37,6 @@ class CollaborationPlanError(ValueError):
     def __init__(self, message: str, code: str = "employee_assignment_invalid") -> None:
         super().__init__(message)
         self.code = code
-
-
-def _proposal_references(value: Any, task_ids: dict[str, str]) -> Any:
-    """Map already validated local references to host task identities."""
-    if isinstance(value, dict):
-        return {key: _proposal_references(item, task_ids) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_proposal_references(item, task_ids) for item in value]
-    if not isinstance(value, str):
-        return value
-
-    def replace(match: re.Match[str]) -> str:
-        path = match.group(1).strip()
-        while path.startswith(("node_outputs.", "outputs.", "steps.", "nodes.")):
-            path = path.split(".", 1)[1]
-        source = re.split(r"[.\[]", path, maxsplit=1)[0]
-        return "{{" + task_ids[source] + path[len(source) :] + "}}"
-
-    return _REFERENCE.sub(replace, value)
 
 
 def _request_scope(employee_id: str, task: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -399,19 +353,16 @@ class EmployeeOrchestrator:
         nodes = []
         contracts = {}
         for proposal in proposals:
-            if any(dependency not in task_ids for dependency in proposal.depends_on):
-                raise CollaborationPlanError("拆分提案依赖的 task_id 不存在")
-            if any(
-                key.startswith("_") or key in _ASSIGNMENT_CONTROL_KEYS for key in proposal.input
-            ):
-                raise CollaborationPlanError("拆分输入不能覆盖执行身份、权限或再次提交拆分")
+            contract = proposal.model_dump(mode="json", exclude={"task_id", "depends_on"})
             params = {
                 "employee_id": proposal.employee_id,
                 "task": proposal.objective,
-                "input": deepcopy(proposal.input),
+                "input": contract.pop("input"),
             }
-            if error := validate_plan_references(params, set(proposal.depends_on)):
-                raise CollaborationPlanError(error)
+            try:
+                parents = employee_spawn(params, proposal.depends_on, task_ids, validate_plan_references)
+            except ValueError as exc:
+                raise CollaborationPlanError(str(exc)) from exc
             task_id = task_ids[proposal.task_id]
             nodes.append(
                 WorkflowNode(
@@ -420,15 +371,15 @@ class EmployeeOrchestrator:
                     action="execute",
                     risk=spec.risk,
                     idempotent=spec.idempotent,
-                    params=_proposal_references(params, task_ids),
-                    depends_on=[task_ids[dependency] for dependency in proposal.depends_on],
+                    params=params,
+                    depends_on=parents,
                     description=proposal.objective,
                 )
             )
             contracts[task_id] = {
-                **proposal.model_dump(mode="json", exclude={"task_id", "depends_on", "input"}),
+                **contract,
                 "task_id": task_id,
-                "dependency_task_ids": [task_ids[dependency] for dependency in proposal.depends_on],
+                "dependency_task_ids": parents.copy(),
             }
         plan = PlanGraph(
             plan_id="employee-assignments-" + canonical_digest(scope)[:32],
@@ -598,122 +549,73 @@ class EmployeeOrchestrator:
 
 def _project_collaboration_result(employee_id: str, plan: PlanGraph, run: Any) -> dict[str, Any]:
     """The original AgentRun steps, not a group status or model text, decide completion."""
+    from xcagi_core import employee_wait
+
     from app.application.agent_orchestrator.result_verification import verified_step_output
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
-    from app.domain.task_lifecycle.results import (
-        execution_result_error,
-        execution_result_pending_state,
-    )
+    from app.domain.task_lifecycle import results
 
     expected = {node.node_id: node for node in plan.nodes}
-    seen: set[str] = set()
-    exact = run.plan_id == plan.plan_id and len(run.steps) == len(expected)
-    node_results = []
-    completed_outputs = {}
     assignment = plan.metadata.get("assignment_protocol") == ASSIGNMENT_PROTOCOL
-    step_outputs = (
-        {step.node_id: verified_step_output(run, step) for step in run.steps} if assignment else {}
-    )
-    outputs = (run.final_output or {}).get("node_outputs")
+    waiting = assignment and run.status == "waiting_user"
+    # Waiting assignments have SQL steps and their bound verifier, no final publication.
+    outputs = None if waiting else (run.final_output or {}).get("node_outputs")
     outputs = outputs if isinstance(outputs, dict) else {}
-    if assignment and run.status == "waiting_user":
-        # A waiting graph has not published final_output yet. Project only the
-        # original SQL steps and their bound verifier; admission is not completion.
-        outputs = {
-            step.node_id: step_outputs[step.node_id]
-            for step in run.steps
-            if step.status == "completed"
-        }
+    exact = (
+        run.plan_id == plan.plan_id
+        and len(run.steps) == len(expected) == len(plan.nodes)
+        and outputs.keys() <= expected.keys()
+    )
+    receipts, candidates = [], {}
     for step in run.steps:
         node = expected.get(step.node_id)
-        bound = (
-            node is not None
-            and step.node_id not in seen
+        employee = step.params.get("employee_id")
+        parents = list(step.depends_on)
+        exact = (
+            exact
+            and node is not None
             and step.tool_id == node.tool_id
             and step.action == node.action
-            and list(step.depends_on) == list(node.depends_on)
-            and step.params.get("employee_id") == node.params.get("employee_id")
+            and parents == list(node.depends_on)
+            and employee == node.params.get("employee_id")
             and (step.params.get("input") or {}).get("management_skill_id")
             == (node.params.get("input") or {}).get("management_skill_id")
         )
-        exact = exact and bound
-        seen.add(step.node_id)
-        output = step_outputs.get(step.node_id, step.output)
-        published = outputs.get(step.node_id)
-        # AgentOrchestrator unwraps a business_outcome when collecting graph results.
+        output = verified_step_output(run, step) if assignment else step.output
+        published = output if waiting else outputs.get(step.node_id)
         outcome = output.get("business_outcome") if isinstance(output, dict) else None
-        projected = outcome if isinstance(outcome, dict) else output
-        completed = bool(
-            bound
+        if (
+            exact
             and step.status == "completed"
             and isinstance(output, dict)
             and isinstance(published, dict)
-            and projected == published
+            and (outcome if isinstance(outcome, dict) else output) == published
             and all(
-                receipt.get("employee_id", step.params.get("employee_id"))
-                == step.params.get("employee_id")
-                for receipt in (output, published)
+                row.get("employee_id", employee) == employee
+                and not results.execution_result_error(row)
+                and not results.execution_result_pending_state(row)
+                for row in ((output,) if output is published else (output, published))
             )
-            and not execution_result_error(output)
-            and not execution_result_pending_state(output)
-            and not execution_result_error(published)
-            and not execution_result_pending_state(published)
-        )
-        if completed:
-            completed_outputs[step.node_id] = published
-        node_results.append(
-            {
-                "node_id": step.node_id,
-                "task_id": step.node_id,
-                "employee_id": step.params.get("employee_id"),
-                "step_id": step.step_id,
-                "status": step.status,
-                "success": completed,
-                "tool_id": step.tool_id,
-                "error": step.error,
-            }
-        )
-    # A receipt cannot establish responsibility outside the original roster.
-    # Preserve raw step status for diagnostics, but never publish contradictory
-    # per-employee success flags when the graph's identity is untrustworthy.
-    roster_valid = exact and set(expected) == seen and not (set(outputs) - set(expected))
-    if not roster_valid:
-        completed_outputs = {}
-    else:
-        # A completed descendant cannot establish an accepted handoff when an
-        # upstream receipt is missing or invalid. Keep unrelated branches.
-        while True:
-            invalid = {
-                node_id
-                for node_id in completed_outputs
-                if any(dep not in completed_outputs for dep in expected[node_id].depends_on)
-            }
-            if not invalid:
-                break
-            for node_id in invalid:
-                completed_outputs.pop(node_id)
-    for row in node_results:
-        row["success"] = roster_valid and row["node_id"] in completed_outputs
+        ):
+            candidates[step.node_id] = published
+        receipts.append((step.node_id, parents, step.status, step.node_id in candidates))
 
-    success = bool(
-        run.status == "completed"
-        and roster_valid
-        and set(expected) == seen == set(outputs)
-        and node_results
-        and all(row["success"] for row in node_results)
-    )
-    admission = bool(
-        not success
-        and roster_valid
-        and assignment
-        and run.status == "waiting_user"
-        and child_result_state(run) == "waiting_approval"
-        and not run.error
-        and all(row.status in {"pending", "waiting_user", "completed"} for row in run.steps)
-        and all(row["success"] for row in node_results if row["status"] == "completed")
-    )
-    # A partial projection is never permission to release dependents.
-    completed_ids = sorted(completed_outputs)
+    accepted, success, ready = employee_wait(receipts if exact else [], run.status)
+    admission = ready and assignment and not run.error and child_result_state(run) == "waiting_approval"
+    completed_outputs = {key: row for key, row in candidates.items() if key in accepted}
+    node_results = [
+        {
+            "node_id": step.node_id,
+            "task_id": step.node_id,
+            "employee_id": step.params.get("employee_id"),
+            "step_id": step.step_id,
+            "status": step.status,
+            "success": step.node_id in accepted,
+            "tool_id": step.tool_id,
+            "error": step.error,
+        }
+        for step in run.steps
+    ]
     result = {
         "skipped": False,
         "employee_id": employee_id,
@@ -734,8 +636,8 @@ def _project_collaboration_result(employee_id: str, plan: PlanGraph, run: Any) -
         "node_outputs": completed_outputs,
         "node_results": node_results,
         "partial_completion": bool(completed_outputs) and not success,
-        "completed_node_ids": completed_ids,
-        "remaining_node_ids": sorted(set(expected) - set(completed_ids)),
+        "completed_node_ids": sorted(accepted),
+        "remaining_node_ids": sorted(expected.keys() - accepted),
     }
     if assignment:
         result.update(

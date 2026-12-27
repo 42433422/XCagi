@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from collections.abc import Callable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
+from xcagi_core import employee_thread_context
+
 from app.application.tool_execution_deadline import (
     invocation_deadline,
     remaining_invocation_seconds,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.path_io.json_records import canonical_digest
 
 logger = logging.getLogger(__name__)
 
@@ -187,33 +189,9 @@ def _xiaox_employee_tool_scope(
 
 
 def _employee_runtime_context(
-    employee_id: str,
-    runtime_context: dict[str, Any] | None,
-    workspace_root: str | None,
+    employee_id: str, runtime_context: dict[str, Any] | None, workspace_root: str | None
 ) -> dict[str, Any]:
-    """Use only host context for identity and stable request correlation."""
-    import hashlib
-
-    context = dict(runtime_context or {})
-    context.update(employee_id=employee_id, source="employee_runtime")
-    if workspace_root is not None:
-        context["workspace_root"] = workspace_root
-    node = context.get("step_id") or context.get("node_id")
-    if node and context.get("run_id"):
-        # StepExecution supplies its current durable run, which is this nested
-        # employee runtime's immediate parent. The gateway verifies ownership.
-        context["parent_run_id"] = context["run_id"]
-    if context.get("parent_run_id") and node:
-        identity = [context["parent_run_id"], employee_id, node]
-        context["turn_id"] = (
-            "employee_"
-            + hashlib.sha256(
-                json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-    elif not context.get("turn_id") and context.get("client_request_id"):
-        context["turn_id"] = context["client_request_id"]
-    return context
+    return employee_thread_context(runtime_context or {}, employee_id, canonical_digest, workspace_root)
 
 
 def default_employee_tools() -> list[dict[str, Any]]:

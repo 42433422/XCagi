@@ -71,6 +71,63 @@ fn employee_authority_matches(a: &Row<'_>, b: &Row<'_>, canonical: bool) -> PyRe
                 && same!(a, b, "_conversation_revision"))))
 }
 
+/// Like Codex owner-validated reload, match the original dispatch before
+/// checking authority. A second matching child is ambiguous even if one
+/// has changed permissions. Consume all SQL reads before deciding.
+#[pyfunction]
+fn native_employee_child<'py>(
+    children: &Value<'py>,
+    parent: &Value<'py>,
+    step: &Value<'py>,
+    context: &Row<'py>,
+    employee: &Value<'py>,
+    validate: &Value<'py>,
+) -> PyResult<(Option<(Value<'py>, Value<'py>)>, &'static str)> {
+    let py = step.py();
+    let step_id = step.getattr(intern!(py, "step_id"))?;
+    let node_id = step.getattr(intern!(py, "node_id"))?;
+    let (mut matched, mut ambiguous) = (None, false);
+    for child in children.try_iter()? {
+        let child = child?;
+        if child.is_none() {
+            continue;
+        }
+        let meta = child
+            .getattr(intern!(py, "metadata"))?
+            .cast_into::<PyDict>()?;
+        if dict_field!(&meta, "runtime_type").ne(intern!(py, "xiaox"))? {
+            continue;
+        }
+        let raw = dict_field!(&meta, "runtime_context");
+        let saved = if raw.is_truthy()? {
+            raw.cast_into::<PyDict>()?
+        } else {
+            PyDict::new(py)
+        };
+        if dict_field!(&saved, "step_id").eq(&step_id)?
+            && dict_field!(&saved, "node_id").eq(&node_id)?
+        {
+            ambiguous |= matched.replace((child, saved)).is_some();
+        }
+    }
+    if ambiguous {
+        return Ok((None, "employee_native_child_ambiguous"));
+    }
+    let Some((child, saved)) = matched else {
+        return Ok((None, ""));
+    };
+    let contract = validate.call1((&child, parent))?;
+    let params = step.getattr("params")?.cast_into::<PyDict>()?;
+    if contract.getattr("employee_id")?.ne(employee)?
+        || dict_field!(&saved, "run_id").ne(parent.getattr("run_id")?)?
+        || child.getattr("message")?.ne(dict_field!(&params, "task"))?
+        || !employee_authority_matches(&saved, context, false)?
+    {
+        return Ok((None, "employee_native_scope_changed"));
+    }
+    Ok((Some((child, contract)), ""))
+}
+
 // Only the same assigned start may retain its earlier approval admission.
 #[pyfunction]
 fn employee_projection_matches(data: &Row<'_>, projected: &Row<'_>, start: bool) -> PyResult<bool> {
@@ -140,6 +197,7 @@ fn employee_plan_matches(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
     m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
     m.add_function(wrap_pyfunction!(employee_authority_matches, m)?)?;
     m.add_function(wrap_pyfunction!(employee_projection_matches, m)?)?;

@@ -155,3 +155,18 @@ def test_default_collaboration_requires_complete_root_and_worker_receipts():
     assert missing_root["success"] is False
     assert missing_root["error_code"] == "employee_collaboration_incomplete"
     assert missing_root["node_outputs"] == {}
+
+
+def test_employee_wait_never_releases_a_cycle_or_unverified_dependency():
+    from xcagi_core import employee_wait
+
+    def done(node, *parents):
+        return (node, parents, "completed", True)
+
+    for cycle in ([done("a", "a")], [done("a", "b"), done("b", "a")], [done("a"), done("a")]):
+        for state in ("completed", "waiting_user"):
+            assert employee_wait(cycle, state) == (set(), False, False)
+    rows = [done("downstream", "review"), done("independent"), ("review", [], "completed", False)]
+    assert employee_wait(rows, "completed") == ({"independent"}, False, False)
+    rows[-1] = done("review")
+    assert employee_wait(rows, "completed") == ({"review", "downstream", "independent"}, True, False)

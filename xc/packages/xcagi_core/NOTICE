@@ -1,6 +1,9 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted employee dispatch, thread ownership and waiting semantics from
+core/src/thread_spawn.rs, core/src/agent/control/spawn.rs and
+core/src/tools/handlers/multi_agents_v2/wait.rs with host SQL and receipt checks.
 XCAGI compared terminal errors in protocol/src/protocol.rs and core/src/session/mod.rs,
 event history in app-server-protocol/src/protocol/thread_history.rs, and promotion
 in memories/write/src/phase2.rs. XCAGI separately verifies business results,

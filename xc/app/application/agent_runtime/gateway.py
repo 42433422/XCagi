@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from xcagi_core import thread_owner_patch
 
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -91,15 +92,6 @@ def _log_gateway_failure(stage: str, error: Exception, *, run_id: str, admitted:
     return kind
 
 
-_CONTEXT_COMPARISON = (
-    "user_id", "actor_id", "tenant_id", "local_user_id", "mod_id", "active_mod_id",
-    "_actor_authorization", "_credential_authorization", "_mod_authorization",
-    "session_id", "conversation_id", "_conversation_revision", "workspace_id",
-    "employee_id", "employee_tool_allowlist", "_employee_gate_contract", "_employee_event_binding", "workspace_root",
-)
-_EMPLOYEE_CONTEXT = frozenset({"employee_id", "employee_tool_allowlist", "_employee_gate_contract", "workspace_root"})
-
-
 def _actions(value: list[str] | None) -> list[str] | None:
     if value is None:
         return None
@@ -120,23 +112,10 @@ def _same_owner(
     original = run.metadata.get("runtime_context") or {}
     if run.user_id != owner:
         raise XiaoxBindingError("owner_changed", "原任务不属于当前登录账号")
-    # Actor seals must match as well as IDs. A different session cannot borrow
-    # the authorization frozen into a previous worker's task.
-    fields = tuple(
-        key for key in _CONTEXT_COMPARISON if not ancestor or key not in _EMPLOYEE_CONTEXT
-    )
-    for key in fields:
-        before, after = original.get(key), incoming.get(key)
-        matches = (
-            str(before) == str(after)
-            if key in {"user_id", "tenant_id"}
-            and type(before) in {str, int}
-            and type(after) in {str, int}
-            else before == after
-        )
-        if not matches:
-            raise XiaoxBindingError("owner_changed", "原任务的身份、会话或员工范围已变化")
-    merge_runtime_context(run, {key: incoming[key] for key in fields if key in incoming})
+    patch = thread_owner_patch(original, incoming, ancestor)
+    if patch is None:
+        raise XiaoxBindingError("owner_changed", "原任务的身份、会话或员工范围已变化")
+    merge_runtime_context(run, patch)
     _bound_actor(original)
     if "_credential_authorization" in original:
         from app.application.aiopen.service import api_key_execution_context_current

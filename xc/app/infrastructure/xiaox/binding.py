@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
-from xcagi_core import model_unsettled
+from xcagi_core import model_unsettled, thread_identity
 
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import AgentRun, RunEvent, utc_now_iso
@@ -52,26 +52,6 @@ _TOOL_STOP_MESSAGES = {
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
 }
-_IDENTITY_FIELDS = (
-    "user_id",
-    "actor_id",
-    "tenant_id",
-    "mod_id",
-    "active_mod_id",
-    "_actor_authorization",
-    "_mod_authorization",
-    "session_id",
-    "conversation_id",
-    "_conversation_revision",
-    "workspace_id",
-    "workspace_root",
-    "parent_run_id",
-    "parent_task_id",
-    "root_run_id",
-    "employee_id",
-    "employee_tool_allowlist",
-    "_employee_gate_contract",
-)
 
 
 def has_legacy_runtime_binding(run: AgentRun) -> bool:
@@ -137,13 +117,9 @@ def validate_model_routes(run: AgentRun, identities: list[str]) -> None:
 
 def _identity(run: AgentRun) -> str:
     context = run.metadata.get("runtime_context") or {}
-    identity = {"owner": run.user_id, **{k: context.get(k) for k in _IDENTITY_FIELDS}}
+    identity = thread_identity(context, run.user_id)
     if "management_dispatch_sha256" in run.metadata:
         identity["management_dispatch_sha256"] = run.metadata["management_dispatch_sha256"]
-    if "_credential_authorization" in context:
-        identity["_credential_authorization"] = context["_credential_authorization"]
-    if "_employee_event_binding" in context:
-        identity["_employee_event_binding"] = context["_employee_event_binding"]
     return canonical_digest(identity)
 
 
