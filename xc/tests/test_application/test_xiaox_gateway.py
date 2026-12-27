@@ -817,3 +817,32 @@ def test_dual_request_namespaces_are_not_merged_or_executed(setup_gateway, monke
     assert all(state.repository.get(rid).to_dict() == saved for rid, saved in snapshots.items())
     unavailable.assert_not_called()
     assert state.calls == [] and state.servers == []
+
+
+def test_interactive_workspace_bound_at_admission_and_resume(setup_gateway, trusted_actor):
+    state = setup_gateway
+    admin = trusted_actor(tenant_id=None, tier="admin", role="admin")
+    context = dict(admin.context, turn_id="workspace")
+    first = asyncio.run(state.invoke(
+        _interactive_chat=True, runtime_context=context, completion_mode="auto"
+    ))
+    assert first["exit_status"] == "waiting_user", first
+    if gateway.sys.platform not in {"darwin", "linux"}:
+        assert not state.calls[-1]["config"].native_workspace
+        return
+    assert state.calls[-1]["config"].native_workspace
+    assert state.calls[-1]["runtime_config"]["native_workspace"] is True
+    resumed = asyncio.run(state.invoke(
+        run_id=first["run_id"], runtime_context=dict(context, turn_id="again"), completion_mode="auto"
+    ))
+    assert resumed["exit_status"] == "waiting_user", resumed
+    assert state.calls[-1]["config"].native_workspace
+    for key in ("employee_id", "parent_run_id", "mod_id", "active_mod_id", "_credential_authorization"):
+        assert not gateway._workspace_authorized({**context, key: "other"})
+    for ctx in (dict(context, turn_id="plan", _runtime_execution_mode="plan"),
+                dict(state.context, native_workspace=True, runtime_native_workspace=True)):
+        result = asyncio.run(state.invoke(
+            _interactive_chat=True, runtime_context=ctx, completion_mode="auto"
+        ))
+        assert result["exit_status"] == "waiting_user", result
+        assert not state.calls[-1]["config"].native_workspace

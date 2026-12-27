@@ -688,3 +688,28 @@ def test_write_contract_declares_which_structural_capabilities_exist():
         if option["properties"]["phase"]["const"] == "cell_styles":
             style_fields = set(option["properties"])
     assert "font_size" in style_fields
+
+
+def test_employee_batch_reads_original_results_across_write_approval(workbook_runtime):
+    state = workbook_runtime
+    read = state.invoke("read", {
+        "employee_id": WORKBOOK_READER, "task": "读取上传的工作簿",
+        "input": {"upload_id": state.upload["upload_id"]},
+    })
+    write = state.invoke("write", state.params)
+    assert read["verified"] and write["pending_approval"]
+
+    def evidence():
+        return state.bridge.invoke(
+            state.grant.mcp_token, "task_evidence", {"call_ids": ["write", "read"]}
+        )
+
+    pending = evidence()
+    assert pending["pending_approval"] and not pending["verified"] and pending["verified_count"] == 1
+    assert not pending["reconciliation_required"] and state.workspace_copy.read_bytes() == state.original
+    assert state.approve(write).status == "completed"
+    done = evidence()
+    assert done["verified"] and done["status"] == "completed" and done["verified_count"] == 2
+    assert not done["pending_approval"] and done["validation_scope"] == "requested_employee_calls"
+    assert [row["run_id"] for row in done["receipts"]] == [write["run_id"], read["run_id"]]
+    assert len(state.repository.list_recent()) == 3

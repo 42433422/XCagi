@@ -111,16 +111,19 @@ class _ReadersWriterGate:
     @staticmethod
     def is_reader(node: WorkflowNode) -> bool:
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+        from app.application.workflow.planning_graph_policy import effective_execution_policy
 
         spec = get_tool_action_spec(node.tool_id, node.action)
-        return (
-            node.idempotent is True
-            and node.risk == "low"
-            and spec is not None
-            and spec.idempotent is True
-            and spec.risk == "low"
-            and spec.is_read_only_call(node.params)
-        )
+        if spec is None or node.idempotent is not True or node.risk != "low":
+            return False
+        risk, idempotent = spec.risk, spec.idempotent
+        if (node.tool_id, node.action) == ("employee", "execute"):
+            # A generic employee.execute spec also covers writes. Recheck
+            # the specific installed reader and its payload at each gate.
+            risk, idempotent = effective_execution_policy(
+                node.tool_id, node.action, node.params, risk=risk, idempotent=idempotent
+            )
+        return idempotent is True and risk == "low" and spec.is_read_only_call(node.params)
 
     def _is_exclusive(self, node: WorkflowNode) -> bool:
         if not self._parallel:

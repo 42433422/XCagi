@@ -441,3 +441,67 @@ def test_first_direct_revision_pins_critic_before_original_decision(
     later = _advice(bridge_setup)
     assert later["status"] == ("BLOCKED" if approved else "UNAVAILABLE")
     assert bridge_setup.store.get(bridge_setup.run.run_id).run.metadata[CRITIC_KEY] == pin
+
+
+def test_employee_append_preserves_started_and_unissued_nodes(trusted_actor, monkeypatch, tmp_path):
+    from tests.test_application.test_xiaox_tools import _make_bridge
+
+    setup = _make_bridge(
+        trusted_actor, monkeypatch, tmp_path, kind="read", customer_names=("lookup",),
+        extra_permissions=("employee.execute",),
+    )
+    plan = _proposal(setup, ("lookup", "later"))
+    _invoke(setup, "task_plan_revise", plan)
+    lookup = _invoke(setup, "execute_action", {
+        **plan["nodes"][0]["capability"], "params": {"keyword": "lookup"}, "goal_node_id": "lookup",
+    })
+    assert lookup["verified"]
+    before = setup.store.get(setup.run.run_id).run.metadata["runtime_hierarchy"]
+    spec = _invoke(setup, "capability_describe", {"tool_id": "employee", "action": "execute"})["capability"]
+    review = {
+        "node_id": "review", "goal": "Review the customer lookup", "depends_on": ["lookup"],
+        "kind": "atomic", "covers": ["original"],
+        "capability": {key: spec[key] for key in ("tool_id", "action", "schema_digest")},
+    }
+    append = {"expected_version": 1, "append_employees": True, "reason": "Review", "nodes": [review]}
+    for node in (dict(review, node_id="later"), dict(review, capability=plan["nodes"][0]["capability"])):
+        with binding_error("hierarchy_append_invalid"):
+            _invoke(setup, "task_plan_revise", dict(append, nodes=[node]))
+    result = _invoke(setup, "task_plan_revise", append)
+    assert result["planning_only"] and not result["verified"]
+    assert _invoke(setup, "task_plan_revise", append)["hierarchy"]["version"] == 2
+    current = setup.store.get(setup.run.run_id)
+    after = current.run.metadata["runtime_hierarchy"]
+    assert before["nodes"].items() <= after["nodes"].items()
+    assert after["execution_dependencies"]["review"] == ["lookup"]
+    assert list(current.metadata["calls"]) == [lookup["call_id"]]
+    with binding_error("call_missing"):
+        _invoke(setup, "task_evidence", {"call_ids": [lookup["call_id"]]})
+
+    receipt = _invoke(setup, "execute_action", {
+        **review["capability"], "goal_node_id": "review",
+        "params": {"employee_id": "xc-smart-accountant", "task": "Review customer lookup"},
+    })
+    assert receipt["pending_approval"] and not receipt["verified"]
+    batch = _invoke(setup, "task_evidence", {"call_ids": [receipt["call_id"]]})
+    assert batch["status"] == "waiting" and not batch["verified"] and batch["verified_count"] == 0
+    assert batch["receipts"][0]["run_id"] == receipt["run_id"]
+    assert batch["receipts"][0]["pending_approval"]
+    assert len(setup.store.repository.list_recent()) == 3
+
+
+def test_employee_receipt_group_is_scoped_to_verified_original_calls():
+    from xcagi_core import employee_wait_summary
+
+    tool = next(tool for tool in mcp_tool_definitions() if tool.name == "task_evidence")
+    validator = Draft202012Validator(tool.input_schema)
+    assert validator.is_valid({"call_id": "a"})
+    assert validator.is_valid({"call_ids": ["a", "b"]})
+    for ids in ([], ["a", "a"], ["a", None], ["a"] * 33):
+        assert not validator.is_valid({"call_ids": ids})
+    assert not validator.is_valid({"call_id": "a", "call_ids": ["b"]})
+    done = ("completed", True)
+    assert employee_wait_summary([done, done]) == ("completed", 2)
+    assert employee_wait_summary([done, ("completed", False)]) == ("unknown", 1)
+    assert employee_wait_summary([done, ("waiting_user", False)]) == ("waiting", 1)
+    assert employee_wait_summary([done, ("failed", False)]) == ("partial", 1)

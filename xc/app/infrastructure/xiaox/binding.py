@@ -118,8 +118,9 @@ def validate_model_routes(run: AgentRun, identities: list[str]) -> None:
 def _identity(run: AgentRun) -> str:
     context = run.metadata.get("runtime_context") or {}
     identity = thread_identity(context, run.user_id)
-    if "management_dispatch_sha256" in run.metadata:
-        identity["management_dispatch_sha256"] = run.metadata["management_dispatch_sha256"]
+    for key in ("management_dispatch_sha256", "runtime_native_workspace"):
+        if key in run.metadata:
+            identity[key] = run.metadata[key]
     return canonical_digest(identity)
 
 

@@ -641,8 +641,9 @@ def rank_available_employees(query: str, employees: list[dict[str, Any]]) -> lis
     scores = capability_search_scores(
         query,
         (
-            (str(row["employee_id"]), str(row.get("label", "")) + " "
-             + str(row.get("description", "")), "")
+            (str(row["employee_id"]), " ".join(
+                str(row.get(key) or "") for key in ("label", "description", "department", "area")
+            ).strip(), "")
             for row in employees
         ),
     )

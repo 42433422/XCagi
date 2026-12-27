@@ -330,3 +330,39 @@ def test_low_risk_idempotent_artifact_writes_are_exclusive():
     ]
     assert WorkflowEngine(dispatch).run(_plan(nodes)).success is True
     assert maximum == 1
+
+
+def test_independent_signed_employee_assignments_run_concurrently(monkeypatch):
+    from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
+    from app.domain.workbook_write_contract import WORKBOOK_READER
+    from app.infrastructure.workflow.langgraph_runtime import _ReadersWriterGate
+
+    monkeypatch.setenv("XCAGI_PLAN_PARALLEL_MAX", "2")
+    assignments = [
+        {
+            "task_id": file,
+            "employee_id": WORKBOOK_READER,
+            "objective": f"核对{file}",
+            "input": {"upload_id": file},
+        }
+        for file in ("north", "south")
+    ]
+    plan = EmployeeOrchestrator._assignment_plan(
+        "lead", "核对两份文件", assignments, {"run_id": "original"}
+    )
+    barrier = threading.Barrier(2, timeout=5)
+
+    def dispatch(tool_id, action, params):
+        assert (tool_id, action) == ("employee", "execute")
+        barrier.wait()
+        return {"success": True, "source": params["input"]["upload_id"]}
+
+    result = _engine_with_dispatch(dispatch).run(plan)
+    assert result.success
+    outputs = result.final_context["node_outputs"]
+    assert {out["source"] for out in outputs.values()} == {"north", "south"}
+    first, second = plan.nodes
+    first.risk = "high"
+    second.params["employee_id"] = "untrusted"
+    assert not _ReadersWriterGate.is_reader(first)
+    assert not _ReadersWriterGate.is_reader(second)

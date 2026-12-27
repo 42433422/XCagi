@@ -913,3 +913,15 @@ def test_tenant_limit_denies_before_gateway_io_and_reflects_actual_receipt(gatew
     assert post(client).status_code == 200
     assert read_budget("1")["settled_units"] == 2
     assert read_budget("1")["reserved_units"] == 0
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_native_workspace_tools_require_bound_grant(gateway, stream):
+    client, store, calls, response, _ = gateway
+    tools = [{"type": "function", "name": name} for name in ("exec_command", "write_stdin")]
+    assert post(client, tools=tools).status_code == 403 and not calls
+    store.binding.metadata["runtime_config"]["native_workspace"] = True
+    response["output"] = [provider.tool_call("c1", "exec_command", arguments='{"cmd":"pwd"}')]
+    reply = post(client, tools=tools, stream=stream)
+    assert reply.status_code == 200 and "exec_command" in reply.text
+    assert json.loads(calls[0].content)["tools"] == tools

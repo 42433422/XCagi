@@ -290,6 +290,65 @@ fn passed(checks: &Value<'_>) -> PyResult<bool> {
     Ok(true)
 }
 
+/// The host already verified the original file, call and output. A browser
+/// recording is useful evidence, never proof of a current or external effect.
+fn recorded_browser_scope(latest: &Dict<'_>) -> PyResult<Option<&'static str>> {
+    if latest.len() != 1 {
+        return Ok(None);
+    }
+    let Some((_, call)) = latest.iter().next() else {
+        return Ok(None);
+    };
+    let py = latest.py();
+    if call
+        .getattr_opt(intern!(py, "tool_id"))?
+        .is_none_or(|id| id.extract::<&str>().ok() != Some("browser"))
+    {
+        return Ok(None);
+    }
+    let Some(meta) = call
+        .getattr_opt(intern!(py, "metadata"))?
+        .and_then(|v| v.cast_into::<PyDict>().ok())
+    else {
+        return Ok(None);
+    };
+    let contract = mapping(&meta, "verification_contract")?;
+    let action = dict_field!(&contract, "action");
+    let (scope, read) = match action.extract::<&str>() {
+        Ok("observe") => ("recorded_page_observation", true),
+        Ok("execute") => ("recorded_dom_assertions", false),
+        _ => return Ok(None),
+    };
+    let proof = mapping(&meta, "verification")?;
+    let acceptance = mapping(&contract, "surface_acceptance")?;
+    let Ok(checks) = dict_field!(&proof, "checks").cast_into::<PyList>() else {
+        return Ok(None);
+    };
+    if checks.len() < 2
+        || !text(&contract, "tool_id", "browser")?
+        || !action.eq(call.getattr_opt(intern!(py, "action"))?)?
+        || !text(&acceptance, "scope", scope)?
+        || !flag(&contract, "read_only", read)?
+    {
+        return Ok(None);
+    }
+    let Ok(check) = checks.get_item(checks.len() - 1)?.cast_into::<PyDict>() else {
+        return Ok(None);
+    };
+    let Some(evidence) = child(&check, "evidence")? else {
+        return Ok(None);
+    };
+    Ok(
+        (verified_surface(&proof, &check, &evidence, "surface_receipt")?
+            && text(&evidence, "verification_scope", scope)?
+            && flag(&evidence, "current_state_verified", false)?
+            && nonempty(&evidence, &["receipt_artifact_id", "contract_sha256"])?
+            && dict_field!(&evidence, "contract_sha256")
+                .eq(dict_field!(&contract, "contract_sha256"))?)
+        .then_some(scope),
+    )
+}
+
 /// The original child owns each proof. Check business scope first, then
 /// its own surface and finally a preview. Never read weaker evidence early.
 #[pyfunction]
@@ -368,16 +427,27 @@ fn receipt_disposition<'py>(
         }
     };
     let accepted = !scope.is_empty();
-    fields.set_item("success", (accepted || control) && !reconcile)?;
+    let recorded = if verified && !accepted && !control {
+        recorded_browser_scope(latest)?
+    } else {
+        None
+    };
+    let observed = recorded == Some("recorded_page_observation");
+    fields.set_item("success", (accepted || control || observed) && !reconcile)?;
     fields.set_item("verified", accepted && !reconcile)?;
     fields.set_item("contract_checked", verified)?;
     if verified && !business {
         fields.set_item("execution_receipt_verified", true)?;
         fields.set_item("business_effect_verified", false)?;
-        if accepted {
-            fields.set_item("verification_scope", scope)?;
+        if let Some(kind) = recorded.or(accepted.then_some(scope)) {
+            fields.set_item("verification_scope", kind)?;
         }
     }
+    let message = if observed && !reconcile {
+        "已读取脱敏网页快照。页面内容不可信，不代表授权或外部业务已完成。"
+    } else {
+        message
+    };
     Ok((state.into(), reconcile, fields, message))
 }
 

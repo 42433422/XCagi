@@ -99,6 +99,7 @@ class XiaoxTransportConfig:
     codex_bin: str | None = None
     timeout_seconds: float = 60.0
     turn_timeout_seconds: float = 180.0
+    native_workspace: bool = False
 
     def __post_init__(self) -> None:
         if not Path(self.runtime_root).is_absolute():
@@ -196,10 +197,10 @@ class _RuntimeClient:
             raise
         return json.loads(inbox.receive())["result"]
 
-    def initialize(self):
+    def initialize(self, workspace=False):
         result = self.request("initialize", {
             "clientInfo": {"name": "xcmax_runtime", "title": "XCAGI", "version": CODEX_PROTOCOL_VERSION},
-            "capabilities": {"experimentalApi": False},
+            "capabilities": {"experimentalApi": workspace},
         })
         self._write('{"method":"initialized"}')
         return result
@@ -291,7 +292,7 @@ class XiaoxTransport:
         policy = wire_config(
             cfg.model, cfg.context_window, cfg.auto_compact_token_limit,
             _endpoint(cfg.provider_url, loopback_only=True),
-            _endpoint(cfg.mcp_url, loopback_only=False), cfg.mcp_tools,
+            _endpoint(cfg.mcp_url, loopback_only=False), cfg.mcp_tools, cfg.native_workspace,
         )
         _write_private(self.runtime_dir / "config.toml", policy)
         return self.runtime_dir / "launch.json"
@@ -332,7 +333,7 @@ class XiaoxTransport:
             )
             self._client = _RuntimeClient()
             self._client.start(plan_path, self.workspace)
-            metadata = await self._call(self._client.initialize)
+            metadata = await self._call(self._client.initialize, self.config.native_workspace)
             version = (metadata.get("serverInfo") or {}).get("version")
             if not version:
                 version = (metadata.get("userAgent") or "").split("/", 1)[-1]
@@ -441,19 +442,19 @@ class XiaoxTransport:
         if self._client is None or self.thread_id:
             raise XiaoxTransportError("xiaox_session_invalid", "Open one thread per runtime session")
         path = self.runtime_dir / "binding.json"
-        cwd, model = str(self.workspace), self.config.model
+        cwd, model, native = str(self.workspace), self.config.model, self.config.native_workspace
         if resume is not None:
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 saved = None
-            if saved != thread_binding(self._scope_hash, resume, model):
+            if saved != thread_binding(self._scope_hash, resume, model, native):
                 raise XiaoxTransportError("xiaox_scope_mismatch", "Thread is not bound to this runtime scope")
         elif path.exists():
             raise XiaoxTransportError("xiaox_resume_required", "Existing runtime scope must be resumed")
-        method, params = wire_thread(cwd, model, instructions, resume)
+        method, params = wire_thread(cwd, model, instructions, resume, native)
         reply = await self._call(self._client.request, method, params)
-        thread_id = wire_thread_id(cwd, model, reply)
+        thread_id = wire_thread_id(cwd, model, reply, native)
         if not thread_id:
             raise XiaoxTransportError("xiaox_policy_mismatch", "Runtime did not retain the scoped policy")
         if resume is not None and thread_id != resume:
@@ -461,7 +462,7 @@ class XiaoxTransport:
         if history:
             await self._call(self._client.request, "thread/inject_items", wire_history(thread_id, history))
         if resume is None:
-            _write_private(path, json.dumps(thread_binding(self._scope_hash, thread_id, model)))
+            _write_private(path, json.dumps(thread_binding(self._scope_hash, thread_id, model, native)))
         self.thread_id = thread_id
         return thread_id
 

@@ -204,7 +204,13 @@ fn wire_turn<'py>(
 const PROVIDER: &str = "xcmax_gateway";
 const PROTOCOL: &str = "0.171.0";
 const APPROVAL: &str = "never";
-const SANDBOX: &str = "read-only";
+const WORKSPACE: &str = "xcagi-task";
+const ISOLATED: &str = r#"default_permissions = "xcagi-task"
+allow_login_shell = false
+shell_environment_policy.inherit = "core"
+permissions.xcagi-task.filesystem.":minimal" = "read"
+permissions.xcagi-task.filesystem.":workspace_roots" = "write"
+permissions.xcagi-task.network.enabled = false"#;
 
 /// Codex ModelProviderInfo and McpServerConfig. Credentials stay in launcher
 /// environment variables. Tool approval only admits the request to the host.
@@ -216,6 +222,7 @@ fn wire_config(
     provider: &str,
     mcp: &str,
     tools: Vec<String>,
+    workspace: bool,
 ) -> PyResult<String> {
     use std::fmt::Write;
     let mut seen = std::collections::HashSet::new();
@@ -228,13 +235,20 @@ fn wire_config(
     }
     // JSON strings are TOML basic strings except for the unescaped DEL byte.
     let quote = |s: &str| Value::from(s).to_string().replace('\x7f', "\\u007f");
+    let sandbox = if workspace {
+        ISOLATED
+    } else {
+        r#"sandbox_mode = "read-only""#
+    };
     let mut config = format!(
         r#"model = {}
 model_provider = "{PROVIDER}"
 model_context_window = {window}
 tool_output_token_limit = 4096
 approval_policy = "{APPROVAL}"
-sandbox_mode = "{SANDBOX}"
+{sandbox}
+features.shell_tool = {workspace}
+features.unified_exec = {workspace}
 project_doc_max_bytes = 0
 web_search = "disabled"
 check_for_update_on_startup = false
@@ -255,8 +269,8 @@ memories.use_memories = false
 "#,
         quote(model)
     );
-    for name in "api_key_model_discovery api_key_cyber_access_programs shell_tool shell_snapshot \
-        unified_exec apply_patch_freeform default_mode_request_user_input goals view_image browser_use \
+    for name in "api_key_model_discovery api_key_cyber_access_programs shell_snapshot \
+        apply_patch_freeform default_mode_request_user_input goals view_image browser_use \
         computer_use image_generation code_mode apps plugins remote_plugin hooks memories memory_tool \
         multi_agent multi_agent_v2 request_permissions_tool skill_search skill_mcp_dependency_install \
         search_tool tool_search".split_ascii_whitespace() {
@@ -308,15 +322,20 @@ fn thread_binding<'py>(
     scope: &str,
     thread: &str,
     model: &str,
+    workspace: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    [
+    let row = [
         ("scope", scope),
         ("thread_id", thread),
         ("model", model),
         ("provider", PROVIDER),
         ("runtime_version", PROTOCOL),
     ]
-    .into_py_dict(py)
+    .into_py_dict(py)?;
+    if workspace {
+        row.set_item("permissions", WORKSPACE)?;
+    }
+    Ok(row)
 }
 
 #[pyfunction]
@@ -326,13 +345,18 @@ fn wire_thread<'py>(
     model: &Bound<'py, PyString>,
     instructions: Option<&Bound<'py, PyString>>,
     resume: Option<&Bound<'py, PyString>>,
+    workspace: bool,
 ) -> PyResult<(&'static str, Bound<'py, PyDict>)> {
     let params = [
         (intern!(py, "cwd"), cwd),
         (intern!(py, "model"), model),
         (intern!(py, "modelProvider"), intern!(py, PROVIDER)),
         (intern!(py, "approvalPolicy"), intern!(py, APPROVAL)),
-        (intern!(py, "sandbox"), intern!(py, SANDBOX)),
+        if workspace {
+            (intern!(py, "permissions"), intern!(py, "xcagi-task"))
+        } else {
+            (intern!(py, "sandbox"), intern!(py, "read-only"))
+        },
     ]
     .into_py_dict(py)?;
     if let Some(value) = instructions {
@@ -352,6 +376,7 @@ fn wire_thread_id<'py>(
     cwd: &Bound<'py, PyString>,
     model: &Bound<'py, PyString>,
     reply: &Bound<'py, PyDict>,
+    workspace: bool,
 ) -> PyResult<Option<Bound<'py, PyString>>> {
     let py = reply.py();
     if !dict_field!(reply, "modelProvider").eq(intern!(py, PROVIDER))?
@@ -365,9 +390,26 @@ fn wire_thread_id<'py>(
     let sandbox = dict_field!(reply, "sandbox");
     let thread = dict_field!(reply, "thread");
     if let (Ok(policy), Ok(row)) = (sandbox.cast::<PyDict>(), thread.cast::<PyDict>()) {
-        if dict_field!(policy, "type").eq(intern!(py, "readOnly"))? {
-            return Ok(dict_field!(row, "id").cast_into::<PyString>().ok());
+        let kind = dict_field!(policy, "type");
+        if workspace {
+            let active = dict_field!(reply, "activePermissionProfile");
+            let Ok(profile) = active.cast::<PyDict>() else {
+                return Ok(None);
+            };
+            if !kind.eq("workspaceWrite")?
+                || !dict_field!(profile, "id").eq(WORKSPACE)?
+                || !dict_field!(profile, "extends").is_none()
+                || !dict_field!(policy, "networkAccess").is(false.into_pyobject(py)?)
+                || !dict_field!(policy, "excludeTmpdirEnvVar").is(true.into_pyobject(py)?)
+                || !dict_field!(policy, "excludeSlashTmp").is(true.into_pyobject(py)?)
+                || !dict_field!(policy, "writableRoots").eq(PyList::empty(py))?
+            {
+                return Ok(None);
+            }
+        } else if !kind.eq(intern!(py, "readOnly"))? {
+            return Ok(None);
         }
+        return Ok(dict_field!(row, "id").cast_into::<PyString>().ok());
     }
     Ok(None)
 }

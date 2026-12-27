@@ -85,6 +85,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
     from app.infrastructure.xiaox.model_tool_contract import (
         ModelGatewayContractError,
         _ModelOutputItemError,
+        run_model_tools,
     )
     from app.infrastructure.xiaox.qualification import _market_receipt, _QualificationError
     from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -239,7 +240,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
             ) != ["0"]:
                 continue
             try:
-                _validate_model_output(terminal)
+                _validate_model_output(terminal, run_model_tools(metadata))
             except (_ModelOutputItemError, ModelGatewayContractError):
                 usage = response_usage(terminal)
                 if usage is not None:

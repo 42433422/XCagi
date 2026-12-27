@@ -323,6 +323,19 @@ class XiaoxToolBridge:
             )
         except GoalBindingError as exc:
             raise XiaoxBindingError("goal_scope_denied", str(exc)) from exc
+        payload = params.get("input")
+        if (
+            (spec.tool_id, spec.action) == ("employee", "execute")
+            and isinstance(payload, dict) and "assignments" in payload
+            and not self._original_employee_call(binding)
+        ):
+            # A published page is not a grant. Recheck all members before dispatch.
+            roster, _ = self._discover_employees(binding, "")
+            visible = {row["employee_id"] for row in roster}
+            if params["employee_id"] not in visible or any(
+                row["employee_id"] not in visible for row in payload["assignments"]
+            ):
+                raise XiaoxBindingError("permission_denied", "派工只能选择本任务当前可用的员工")
         if self.gate is None:
             if (binding.run.metadata["xiaox_runtime"].get("runtime_config") or {}).get("gate_required"):
                 raise XiaoxBindingError("gate_required", "原员工工作空间授权必须恢复后才能执行")
@@ -570,7 +583,7 @@ class XiaoxToolBridge:
                 return [], None
             raise
         employees = [
-            row for row in available_employees(binding.context)
+            row for row in available_employees(binding.context, include_execution_facts=bool(query))
             if self._allowed(execute, binding, {"employee_id": row["employee_id"]})
         ]
         matches = rank_available_employees(query, employees)
@@ -833,18 +846,19 @@ class XiaoxToolBridge:
             return assess_task(self, binding, arguments)
         if name == "capability_search":
             words = str(arguments.get("query") or "").strip().casefold()[:200].split()
-            limit = arguments.get("limit", 12)
+            staff_only = arguments.get("employees_only") is True
+            limit = arguments.get("limit", 30 if staff_only else 12)
             offset = arguments.get("offset", 0)
             if type(limit) is not int or not 1 <= limit <= 30:
                 raise XiaoxBindingError("invalid_arguments", "能力检索数量必须为 1 至 30")
             if type(offset) is not int or offset < 0:
                 raise XiaoxBindingError("invalid_arguments", "能力检索起点必须为非负整数")
-            matches = list(self.visible_actions(binding, words, exact_lookup=True))
+            matches = [] if staff_only else list(self.visible_actions(binding, words, exact_lookup=True))
             employees, employee_spec = self._discover_employees(binding, " ".join(words))
             end = offset + limit
             # These are display-only rows from this run's renderer. Describe and
             # _execute resolve exclusive authority from the server tool catalog.
-            navigation = [
+            navigation = [] if staff_only else [
                 row
                 for row in desktop_navigation_items(binding.context.get("desktop_navigation"))
                 if all(
@@ -855,13 +869,17 @@ class XiaoxToolBridge:
             page = matches[offset:end]
             published = list(page)
             employee_page = employees[offset:end]
-            employee_fields = ("employee_id", "label", "description", "allowed_actions", "actions_status")
+            employee_fields = (
+                "employee_id", "label", "department", "area", "description", "allowed_actions", "actions_status"
+            )
             if employee_spec is not None and employee_page:
                 published.append(employee_spec)
             self._remember_contracts(binding, published)
             next_step = ("选中后直接用 execute_action，传 tool_id、action、params，不必再 describe。"
                          "execute_read 仅支持首层列出的只读项。" if page else "没有匹配动作，不重复相同查询。")
-            if offset == 0:
+            if employee_page and not page:
+                next_step = "按岗位和职责选择 employee_id，用 employee_execution_contract 提交 execute_action；协作用 input.assignments。"
+            if offset == 0 and not staff_only:
                 from app.application.desktop_consent import device_guidance, local_input_session
 
                 hint = device_guidance(binding.context)
@@ -916,6 +934,8 @@ class XiaoxToolBridge:
                 "verified": False,
             }
         if name == "task_evidence":
+            if "call_ids" in arguments:
+                return self._employee_evidence(binding, arguments)
             return self._evidence(binding, str(arguments.get("call_id") or ""))
         if name in {"task_plan_read", "task_plan_revise"}:
             from app.infrastructure.xiaox.hierarchy_tools import invoke_plan_tool
@@ -991,6 +1011,54 @@ class XiaoxToolBridge:
                     )
             raise XiaoxBindingError("permission_denied", "当前账号或员工未获授权使用该能力")
         return spec
+
+    def _employee_evidence(self, binding: XiaoxBinding, arguments: dict) -> dict:
+        from xcagi_core import employee_wait_summary
+
+        from app.domain.task_lifecycle.runtime_receipts import receipt_state, receipt_verified
+        from app.infrastructure.xiaox.receipts import call_feedback
+
+        ids = arguments["call_ids"]
+        if (
+            len(arguments) != 1 or not isinstance(ids, list) or not 1 <= len(ids) <= 32
+            or any(not isinstance(key, str) or not 1 <= len(key) <= 160 for key in ids)
+            or len(ids) != len(set(ids))
+        ):
+            raise XiaoxBindingError("invalid_arguments", "请只提交一至三十二个不同的原员工调用标识")
+
+        def selected(current):
+            calls = current.run.metadata["xiaox_runtime"].get("calls", {})
+            rows = []
+            for key in ids:
+                call = calls.get(key) or {}
+                if (call.get("tool_id"), call.get("action")) != ("employee", "execute"):
+                    raise XiaoxBindingError("call_missing", "本次运行没有该员工委派调用")
+                self.authorized_action_spec(current, call)
+                rows.append(call)
+            if len({row["child_task_id"] for row in rows}) != len(ids):
+                raise XiaoxBindingError("invalid_arguments", "同一业务任务只能汇总一次")
+            return rows
+
+        # Check live access before and after the original conflict-aware SQL snapshot.
+        selected(binding)
+        self.store.receipt_snapshot(binding.run_id)
+        current = self.store.check_current(binding.run_id, generation=binding.generation)
+        rows = selected(current)
+        status, verified = employee_wait_summary([(receipt_state(row), receipt_verified(row)) for row in rows])
+        return {
+            "validation_scope": "requested_employee_calls",
+            "status": status,
+            "success": status == "completed",
+            "verified": status == "completed",
+            "verified_count": verified,
+            "reconciliation_required": status == "unknown",
+            "pending_approval": any(row["receipt"].get("pending_approval") is True for row in rows),
+            "needs_user_input": any(row["receipt"].get("needs_user_input") is True for row in rows),
+            "receipts": [
+                {**row["receipt"], "call_id": key, "feedback": call_feedback(current, key)}
+                for key, row in zip(ids, rows, strict=True)
+            ],
+        }
 
     def _evidence(
         self, binding: XiaoxBinding, call_id: str, *, dispatched: bool = False
@@ -1261,7 +1329,12 @@ class XiaoxToolBridge:
                     )
         # A matching query alone cannot prove a plan dependency or rebind an existing call.
         planned = "goal_node_id" in args or binding.run.metadata.get("runtime_hierarchy")
-        if safe_read and not planned:
+        # A fresh snapshot supersedes prior page references. The SQL claim
+        # still reuses an identical call_id, including the host-generated one.
+        snapshot = action == ("browser", "observe") or (
+            spec.tool_id.startswith("mcp__") and spec.action == "browser_snapshot"
+        )
+        if safe_read and not planned and not snapshot:
             runtime = binding.run.metadata["xiaox_runtime"]
             calls = runtime.get("calls", {})
             fingerprint = canonical_digest(

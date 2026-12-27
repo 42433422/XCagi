@@ -70,6 +70,7 @@ from app.infrastructure.xiaox.model_tool_contract import (
     _validate_model_output,
     _validate_output_item,
     _validated_tool_frames,
+    run_model_tools,
 )
 from app.infrastructure.xiaox.policy import ModelRoute, QualificationHostChanged, RuntimePolicyError
 
@@ -168,7 +169,7 @@ _TERMINAL_STATES = frozenset({"completed", "incomplete", "failed"})
 _encode_schema = partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
 
 
-def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
+def _prepare_body(body: Any, route: ModelRoute, tools=MODEL_TOOLS) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
 
     from app.domain.neuro.cognition.token_estimator import estimate_tokens
@@ -183,7 +184,7 @@ def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
             route.gateway_kind == "litellm",
         ),
         ResponseCreateParamsBase.__annotations__,
-        MODEL_TOOLS,
+        tools,
         _encode_schema,
         HTTPException,
     )
@@ -682,6 +683,9 @@ async def forward_responses(request: Request):
     expected_active_route = binding.run.metadata.get("runtime_effective_model_route", primary_identity)
     attempts = GatewayAttempts(primary, routes, authorized, expected_active_route, HTTPException)
     route = routes[attempts.index]
+    tools = run_model_tools(binding.metadata)
+    if binding.metadata.get("active_phase") in ("verification", "goal_inventory"):
+        tools = MODEL_TOOLS
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -690,10 +694,10 @@ async def forward_responses(request: Request):
     try:
         requested_body = strict_json_loads(raw)
         request_digest = canonical_digest(requested_body)
-        body = _prepare_body(requested_body, primary)  # Keep the SDK's original contract.
+        body = _prepare_body(requested_body, primary, tools)  # Keep the SDK's original contract.
         requested_body["max_output_tokens"] = body["max_output_tokens"]
         if attempts.index:
-            body = _prepare_body({**requested_body, "model": route.model}, route)
+            body = _prepare_body({**requested_body, "model": route.model}, route, tools)
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, "Invalid Responses request") from exc
 
@@ -927,7 +931,7 @@ async def forward_responses(request: Request):
         if not attempts.advance(requested_body):
             return True
         route = routes[attempts.index]
-        body = _prepare_body({**requested_body, "model": route.model}, route)
+        body = _prepare_body({**requested_body, "model": route.model}, route, tools)
         require_capabilities(route, body)
         route.token()
         return True
@@ -1315,7 +1319,7 @@ async def forward_responses(request: Request):
             with anyio.fail_after(request_remaining(inference_deadline)), model_body_read():
                 response = strict_json_loads(await upstream.aread())
             measured = await observe_identity(response)
-            _validate_model_output(response)
+            _validate_model_output(response, tools)
             status = response.get("status")
             if status not in _TERMINAL_STATES:
                 raise ModelGatewayContractError(
@@ -1386,7 +1390,8 @@ async def forward_responses(request: Request):
                             measured = await observe_identity(payload["response"])
                         kind = payload.get("type", event.event)
                         channel, ending, done = stream.stage_event(
-                            payload, kind, _validate_output_item, reject_custom, ModelGatewayContractError
+                            payload, kind, partial(_validate_output_item, tools=tools),
+                            reject_custom, ModelGatewayContractError
                         )
                         if channel:
                             await publish(channel, payload["delta"])
@@ -1395,8 +1400,8 @@ async def forward_responses(request: Request):
                             # Held frames are strict-decoded before our own JSON encoding.
                             response = payload.get("response") or {}
                             stream.finish(
-                                kind, response, _validate_model_output,
-                                partial(_validated_tool_frames, decode=json.loads), ModelGatewayContractError,
+                                kind, response, partial(_validate_model_output, tools=tools),
+                                partial(_validated_tool_frames, decode=json.loads, tools=tools), ModelGatewayContractError,
                             )
                             usage = await settle_response(response, measured, payload)
                             if usage is None:

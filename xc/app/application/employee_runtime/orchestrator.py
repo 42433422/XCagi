@@ -333,6 +333,7 @@ class EmployeeOrchestrator:
     ) -> PlanGraph:
         from app.application.agent_orchestrator.param_references import validate_plan_references
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+        from app.application.workflow.planning_graph_policy import effective_execution_policy
 
         if not isinstance(assignments, list) or not 1 <= len(assignments) <= 256:
             raise CollaborationPlanError("拆分提案须包含 1 至 256 个独立任务")
@@ -364,13 +365,16 @@ class EmployeeOrchestrator:
             except ValueError as exc:
                 raise CollaborationPlanError(str(exc)) from exc
             task_id = task_ids[proposal.task_id]
+            risk, idempotent = effective_execution_policy(
+                "employee", "execute", params, risk=spec.risk, idempotent=spec.idempotent
+            )
             nodes.append(
                 WorkflowNode(
                     node_id=task_id,
                     tool_id="employee",
                     action="execute",
-                    risk=spec.risk,
-                    idempotent=spec.idempotent,
+                    risk=risk,
+                    idempotent=idempotent,
                     params=params,
                     depends_on=parents,
                     description=proposal.objective,

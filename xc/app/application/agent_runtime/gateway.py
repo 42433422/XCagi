@@ -10,6 +10,7 @@ import asyncio
 import copy
 import logging
 import os
+import sys
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -90,6 +91,27 @@ def _log_gateway_failure(stage: str, error: Exception, *, run_id: str, admitted:
         run_id,
     )
     return kind
+
+
+def _workspace_authorized(context: dict) -> bool:
+    """Only after trusted_runtime_context has revalidated the host session."""
+    from app.application.agent_runtime.chat import xiaox_admin
+
+    # Codex has no default Windows sandbox without a separately configured token.
+    if sys.platform not in {"darwin", "linux"}:
+        return False
+    if any(context.get(k) for k in ("employee_id", "parent_run_id", "mod_id", "active_mod_id")) or any(
+        k in context for k in ("_credential_authorization", "_mod_authorization", "_employee_gate_contract")
+    ):
+        return False
+    actor = context["_actor_authorization"]
+    return xiaox_admin(context) or (
+        actor["role"] == actor["tier"] == "admin" and not actor["tenant_id"]
+        and not actor["execution_tenant_id"] and all(
+            actor["market_authorization"][key] is None
+            for key in ("account_owner_id", "session_owner_id", "impersonating_owner_id")
+        )
+    )
 
 
 def _actions(value: list[str] | None) -> list[str] | None:
@@ -443,6 +465,15 @@ async def run_runtime_task_async(
                 ),
                 **options,
             )
+        native_workspace = (
+            completion_mode == "auto" and mode == "execute" and gate is None and actions is None
+            and (_interactive_chat or is_resume) and _workspace_authorized(context)
+        )
+        if is_resume:
+            granted = parent.metadata.get("runtime_native_workspace") is True
+            if granted and not native_workspace:
+                raise XiaoxBindingError("owner_changed", "原任务的本地执行权限已变化")
+            native_workspace = granted
         surface = "employee" if context.get("employee_id") else "chat"
         if surface not in settings.surfaces:
             raise RuntimePolicyError("当前入口未启用固定 Xiaox 执行器")
@@ -475,6 +506,13 @@ async def run_runtime_task_async(
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
+            if native_workspace:
+                parent.metadata["runtime_native_workspace"] = True
+                developer_instructions += (
+                    "\n本次可在独立任务目录用 exec_command 执行本地命令，用 write_stdin 跟进进程。"
+                    "编辑文件时通过 exec_command 提交独立的 apply_patch heredoc，核对 fileChange 和文件回读。"
+                    "禁止联网或访问任务目录外的数据。目录内产物不等同于已交付文件，业务、员工、浏览器和交付仍走授权工具。"
+                )
             parent.metadata.update(
                 runtime_type="xiaox",
                 runtime_task_id=_task_id,
@@ -667,6 +705,8 @@ async def run_runtime_task_async(
         interactive = parent.metadata.get(INTERACTIVE_BUDGET_KEY)
         turn_seconds = settings.turn_timeout_seconds
         model_config = route.runtime_identity()
+        if native_workspace:
+            model_config["native_workspace"] = True
         if parent.metadata.get("runtime_completion_basis") == "receipts":
             model_config["completion_basis"] = "receipts"
         if interactive is not None:
@@ -687,6 +727,7 @@ async def run_runtime_task_async(
                 auto_compact_token_limit=route.context_window - route.max_output_tokens,
                 codex_bin=settings.codex_bin,
                 turn_timeout_seconds=turn_seconds,
+                native_workspace=native_workspace,
             )
             failure_stage = "runtime_execution"
             runtime_invoked = True

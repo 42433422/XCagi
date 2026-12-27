@@ -320,9 +320,18 @@ def revise_hierarchy(
         _reject("hierarchy_replacement_invalid", "只能为未替代的原同层目标增加唯一新目标")
     if ROOT_NODE_ID in incoming or any(key in nodes and key not in old_direct for key in incoming):
         _reject("hierarchy_identity_conflict", "不能移动已有目标、引用父目标或重用其他分支标识")
-    direct, parents = old_direct - incoming.keys(), tree.ancestors
+    # An append keeps every existing node, even those without a call yet.
+    if revision.append_employees:
+        if not old_direct or revision.replacements or incoming.keys() & nodes.keys() or any(
+            node.kind != "atomic" or not node.capability
+            or (node.capability.tool_id, node.capability.action) != ("employee", "execute")
+            for node in revision.nodes
+        ):
+            _reject("hierarchy_append_invalid", "仅可向已有分解追加新的员工执行节点")
+    direct = set() if revision.append_employees else old_direct - incoming.keys()
+    parents = tree.ancestors
     removed = direct | {k for k in nodes if direct.intersection(parents[k])}
-    protected = set()
+    protected = set(nodes) if revision.append_employees else set()
     for call in calls.values():
         bound_node = call.get("goal_node_id")
         if isinstance(bound_node, str) and bound_node in nodes:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
@@ -237,3 +238,46 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     assert saved.final_output["business_result"]["status"] == "reply_completed"
     assert saved.final_output["business_result"]["success"] is False
     assert len(repository.list_recent()) == 1
+
+
+@pytest.mark.skipif(gateway.sys.platform not in {"darwin", "linux"}, reason="Requires native POSIX sandbox")
+def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monkeypatch):
+    actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
+    repository, _, budget = fixture.cli_host(actor, tmp_path, monkeypatch)
+    upstream, requests, events = FastAPI(), [], []
+    commands = [
+        "printf 'draft\\n' > report.txt",
+        "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: report.txt\n@@\n-draft\n+verified\n*** End Patch\nPATCH",
+        "cat report.txt",
+    ]
+
+    @upstream.post("/v1/responses")
+    async def respond(request: Request):
+        body = await request.json()
+        index = len(requests)
+        requests.append(body)
+        if index < len(commands):
+            target = fixture.tool_target(body["tools"], "exec_command")
+            args = json.dumps({"cmd": commands[index], "login": False})
+            item = fixture.function_call(f"workspace-{index}", target, args)
+        elif index == len(commands):
+            target = fixture.tool_target(body["tools"], "request_input")
+            item = fixture.function_call("workspace-confirm", target, '{"question":"确认内容？"}')
+        else:
+            item = fixture.message(index, "确认内容？")
+        return fixture.model_stream(index, item, body["model"])
+
+    with LocalRuntimeServer(upstream) as server:
+        settings = fixture.cli_settings(tmp_path, server.url, model="fixture-model", provider_id="local-files")
+        result = gateway.run_runtime_task(
+            task="在本任务目录创建草稿，修改、回读后向我确认内容", settings=settings,
+            system_prompt="只在本任务目录修改报告。", completion_mode="auto",
+            runtime_context={**actor.context, "turn_id": "local-edit", "ai_cost_budget_units": budget},
+            _interactive_chat=True, on_event=events.append,
+        )
+    assert result.get("needs_user_input"), (len(requests), result.get("error_code"), result.get("error"))
+    assert repository.get(result["run_id"]).status == "waiting_user"
+    assert any(e.get("payload", {}).get("item", {}).get("type") == "fileChange" for e in events)
+    assert any(i["type"] == "function_call_output" and "verified" in i["output"] for i in requests[3]["input"])
+    report, = settings.runtime_root.glob("*/workspace/report.txt")
+    assert report.read_text() == "verified\n"

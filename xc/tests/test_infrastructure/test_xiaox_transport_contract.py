@@ -717,3 +717,31 @@ async def test_native_terminal_survives_optional_readback_deadline(
             assert runtime._streaming is False
             assert runtime.turn_id == ""
     assert _methods(log).count("turn/start") == 1
+
+
+def test_native_workspace_pins_permissions_and_rejects_expanded_sandbox(config):
+    import tomllib
+
+    from xcagi_core import thread_binding, wire_thread, wire_thread_id
+
+    runtime = XiaoxTransport(replace(config, native_workspace=True))
+    runtime._prepare()
+    settings = tomllib.loads((runtime.runtime_dir / "config.toml").read_text())
+    assert settings["features"]["shell_tool"] and settings["features"]["unified_exec"]
+    assert settings["shell_environment_policy"]["inherit"] == "core"
+    profile = settings["default_permissions"]
+    assert settings["permissions"][profile] == {
+        "filesystem": {":minimal": "read", ":workspace_roots": "write"}, "network": {"enabled": False}
+    }
+    assert thread_binding("a", "t", "m", True) != thread_binding("a", "t", "m", False)
+    for resume in (None, "t"):
+        _, params = wire_thread("/task", "m", "", resume, True)
+        assert params["permissions"] == profile and "sandbox" not in params
+    sandbox = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                   "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+    reply = dict(params, thread={"id": "t"}, sandbox=sandbox, activePermissionProfile={"id": profile})
+    assert wire_thread_id("/task", "m", reply, True) == "t"
+    assert wire_thread_id("/task", "m", reply, False) is None
+    assert wire_thread_id("/task", "m", dict(reply, activePermissionProfile=None), True) is None
+    for patch in ({"networkAccess": True}, {"writableRoots": ["/"]}, {"excludeSlashTmp": False}):
+        assert wire_thread_id("/task", "m", dict(reply, sandbox={**sandbox, **patch}), True) is None

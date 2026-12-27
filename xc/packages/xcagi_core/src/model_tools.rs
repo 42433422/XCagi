@@ -32,6 +32,7 @@ fn text<'a>(value: &'a Bound<'_, PyAny>) -> &'a str {
 #[pyclass(frozen, module = "xcagi_core")]
 pub(crate) struct ModelToolContract {
     bound: HashSet<String>,
+    workspace: bool,
 }
 
 impl ModelToolContract {
@@ -39,6 +40,7 @@ impl ModelToolContract {
         match ns {
             "" => {
                 name == "update_plan"
+                    || self.workspace && matches!(name, "exec_command" | "write_stdin")
                     || name
                         .strip_prefix("mcp__xcmax__")
                         .is_some_and(|n| self.bound.contains(n))
@@ -94,9 +96,11 @@ impl ModelToolContract {
 #[pymethods]
 impl ModelToolContract {
     #[new]
-    fn new(names: Vec<String>) -> Self {
+    #[pyo3(signature=(names, workspace=false))]
+    fn new(names: Vec<String>, workspace: bool) -> Self {
         Self {
             bound: names.into_iter().collect(),
+            workspace,
         }
     }
 

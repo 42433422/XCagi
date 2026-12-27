@@ -40,6 +40,30 @@ fn employee_wait(steps: Vec<Receipt>, status: &str) -> (HashSet<String>, bool, b
     (accepted, complete, waiting)
 }
 
+/// A selected set is not an independent verdict on the parent goal.
+#[pyfunction]
+fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, usize) {
+    let mut verified = 0;
+    let states = receipts
+        .into_iter()
+        .map(|(state, accepted)| match state.as_str() {
+            "completed" if accepted => {
+                verified += 1;
+                state
+            }
+            "running" | "queued" | "paused" | "failed" | "cancelled" => state,
+            "waiting_user" | "waiting" | "blocked" => "waiting".into(),
+            "planning" | "retrying" => "running".into(),
+            _ => "unknown".into(),
+        })
+        .collect();
+    (
+        crate::dispatch::execution_rollup(states, false).unwrap_or("unknown"),
+        verified,
+    )
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(employee_wait_summary, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait, m)?)
 }
