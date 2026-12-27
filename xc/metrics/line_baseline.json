@@ -1,5 +1,5 @@
 {
-  "lines": 3121485,
+  "lines": 3121478,
   "updated": "2026-12-27",
-  "note": "Unify dispatch leases, model events, tool recovery and frozen plan bindings in the XCAGI Rust kernel"
+  "note": "Use keyed Rust queue selection and retain one isolated copy per in-memory transition"
 }

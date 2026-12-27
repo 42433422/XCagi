@@ -44,25 +44,35 @@ fn dispatch_candidates<'py>(
     now: &Value<'py>,
     wanted: &Value<'py>,
     tenant: &Value<'py>,
-) -> PyResult<(Bound<'py, PyList>, Vec<Value<'py>>)> {
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
     let py = rows.py();
     let approvals = PyList::empty(py);
     let selected = PyList::empty(py);
-    let scoped = wanted.is_truthy()?;
-    for (index, (_, row)) in rows.iter().enumerate() {
+    // Match by object identity after one keyed lookup. An absent or stale key
+    // still requires the global approval scan, but must not admit another run.
+    let target = if wanted.is_truthy()? {
+        Some(match rows.get_item(wanted)? {
+            Some(row) if row.getattr("run_id")?.eq(wanted)? => row,
+            _ => py.None().into_bound(py),
+        })
+    } else {
+        None
+    };
+    for (id, row) in rows.iter() {
         let state = row.getattr(intern!(py, "state"))?;
+        if state.eq(intern!(py, "waiting_approval"))? {
+            approvals.append(row)?;
+            continue;
+        }
+        if target.as_ref().is_some_and(|v| !v.is(&row)) {
+            continue;
+        }
         let recovered = match state.extract::<&str>().ok() {
-            Some("waiting_approval") => {
-                approvals.append(row)?;
-                continue;
-            }
             Some("queued") => false,
             Some(s) if leased(s) => true,
             _ => continue,
         };
-        if scoped && !row.getattr(intern!(py, "run_id"))?.eq(wanted)?
-            || !tenant.is_none() && !row.getattr(intern!(py, "tenant_id"))?.eq(tenant)?
-        {
+        if !tenant.is_none() && !row.getattr(intern!(py, "tenant_id"))?.eq(tenant)? {
             continue;
         }
         let available = row.getattr(intern!(py, "available_at"))?;
@@ -75,22 +85,20 @@ fn dispatch_candidates<'py>(
                 continue;
             }
         }
-        // Keep arbitrary Python integers and Unicode ordering, including ties.
+        // The unique run key breaks ties after priority and timestamps.
         selected.append((
             row.getattr(intern!(py, "priority"))?,
             available,
             row.getattr(intern!(py, "created_at"))?,
-            row.getattr(intern!(py, "run_id"))?,
-            index,
+            id,
             row,
         ))?;
     }
     selected.sort()?;
-    let candidates = selected
-        .iter()
-        .map(|entry| entry.get_item(5))
-        .collect::<PyResult<_>>()?;
-    Ok((approvals, candidates))
+    for (i, entry) in selected.iter().enumerate() {
+        selected.set_item(i, entry.get_item(4)?)?;
+    }
+    Ok((approvals, selected))
 }
 
 /// A renewal must come no later than halfway through the shortest lease.

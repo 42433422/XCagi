@@ -34,6 +34,14 @@ def lifecycle_queue(request, tmp_path):
     engine.dispose()
 
 
+def _claimed(queue, message, owner="worker"):
+    run = AgentRun(user_id="owner", message=message, status="queued")
+    queue.enqueue(run)
+    claim = queue.claim(owner, lease_seconds=30)
+    assert claim is not None
+    return run, claim
+
+
 @pytest.mark.parametrize(
     "state,repeated",
     [
@@ -55,10 +63,7 @@ def test_repeated_queue_state_preserves_lease_receipts_and_history(
     lifecycle_queue, state, repeated
 ):
     queue = lifecycle_queue
-    run = AgentRun(user_id="owner", message="repeat the original observation", status="queued")
-    queue.enqueue(run)
-    claimed = queue.claim("worker", lease_seconds=30)
-    assert claimed is not None
+    run, claimed = _claimed(queue, "repeat the original observation")
     if state in {"running", "unknown"}:
         assert queue.mark_open_effect(
             run.run_id,
@@ -89,10 +94,7 @@ def test_repeated_queue_state_preserves_lease_receipts_and_history(
 
 def test_normalized_retry_waits_for_its_persisted_deadline(lifecycle_queue):
     queue = lifecycle_queue
-    run = AgentRun(user_id="owner", message="retry temporary failure", status="queued")
-    queue.enqueue(run)
-    first = queue.claim("worker", lease_seconds=30)
-    assert first is not None
+    run, first = _claimed(queue, "retry temporary failure")
 
     retry = queue.finish(
         run.run_id,
@@ -110,15 +112,17 @@ def test_normalized_retry_waits_for_its_persisted_deadline(lifecycle_queue):
     assert second is not None and second.execution_count == first.execution_count + 1
 
 
-def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queue, monkeypatch):
+def _freeze_lease_clock(monkeypatch, at):
     from app.application.agent_orchestrator import task_execution_repository as memory
     from app.application.agent_orchestrator import task_execution_sql_repository as sql
 
+    for module in (memory, sql):
+        monkeypatch.setattr(module, "utc_now_iso", lambda: at)
+
+
+def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queue, monkeypatch):
     queue = lifecycle_queue
-    run = AgentRun(user_id="owner", message="no-op cannot bypass worker authority", status="queued")
-    queue.enqueue(run)
-    claimed = queue.claim("worker", lease_seconds=30)
-    assert claimed is not None
+    run, claimed = _claimed(queue, "no-op cannot bypass worker authority")
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
     for owner, generation in [("stale-worker", claimed.execution_count), ("worker", 99)]:
         assert queue.finish(run.run_id, owner, "claimed", execution_count=generation) is None
@@ -131,8 +135,7 @@ def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queu
     )
     assert unchanged is not None and unchanged.to_dict() == before
     expired = (datetime.fromisoformat(claimed.lease_expires_at) + timedelta(seconds=1)).isoformat()
-    monkeypatch.setattr(memory, "utc_now_iso", lambda: expired)
-    monkeypatch.setattr(sql, "utc_now_iso", lambda: expired)
+    _freeze_lease_clock(monkeypatch, expired)
     assert (
         queue.finish(run.run_id, "worker", "running", execution_count=claimed.execution_count)
         is None
@@ -155,10 +158,7 @@ def test_repeated_approval_request_keeps_original_approver_and_deadline(lifecycl
 @pytest.mark.parametrize("state", ["paused", "blocked", "waiting_input", "waiting_auth"])
 def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(lifecycle_queue, state):
     repo = lifecycle_queue
-    run = AgentRun(user_id="owner", message="original task", status="queued")
-    repo.enqueue(run)
-    claimed = repo.claim("worker", lease_seconds=30)
-    assert claimed is not None
+    run, claimed = _claimed(repo, "original task")
     waiting = repo.finish(run.run_id, "worker", state, execution_count=claimed.execution_count)
     assert waiting is not None and waiting.state == state
     assert not waiting.finished_at
@@ -174,9 +174,7 @@ def test_lost_completion_is_unknown_and_cannot_be_approved_or_requeued(lifecycle
     from app.application.agent_orchestrator.task_execution_models import dispatched_run_state
 
     repo = lifecycle_queue
-    run = AgentRun(user_id="owner", message="write once", status="queued")
-    repo.enqueue(run)
-    assert (claim := repo.claim("worker", lease_seconds=30)) is not None
+    run, claim = _claimed(repo, "write once")
     repo.mark_open_effect(
         run.run_id, "original-write", execution_count=claim.execution_count, owner_id="worker"
     )
@@ -205,9 +203,7 @@ def test_lost_completion_is_unknown_and_cannot_be_approved_or_requeued(lifecycle
 )
 def test_unconfirmed_effect_stays_unknown_on_interruption(lifecycle_queue, interrupted_state):
     repo = lifecycle_queue
-    run = AgentRun(user_id="owner", message="external write with missing receipt", status="queued")
-    repo.enqueue(run)
-    assert (claim := repo.claim("original-worker", lease_seconds=30)) is not None
+    run, claim = _claimed(repo, "external write with missing receipt", "original-worker")
     assert repo.mark_open_effect(
         run.run_id,
         "external-write",
@@ -322,9 +318,7 @@ def test_raw_success_without_independent_receipt_never_clears_open_effect(
 
 def test_stale_worker_cannot_clear_effects_or_append_lifecycle_history(lifecycle_queue):
     repo = lifecycle_queue
-    run = AgentRun(user_id="owner", message="late receipt", status="queued")
-    repo.enqueue(run)
-    assert (claim := repo.claim("current-worker", lease_seconds=30)) is not None
+    run, claim = _claimed(repo, "late receipt", "current-worker")
     repo.mark_open_effect(
         run.run_id,
         "original-write",
@@ -340,23 +334,23 @@ def test_stale_worker_cannot_clear_effects_or_append_lifecycle_history(lifecycle
     assert repo.get(run.run_id).lease_owner == "current-worker"
 
 
-def test_stale_worker_cannot_open_effect_or_poison_current_claim(lifecycle_queue):
+def _assert_stale_effect(queue, run, owner, claim, effect):
     from app.application.agent_orchestrator import task_dispatcher
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
-    repo = lifecycle_queue
-    run = AgentRun(user_id="owner", message="late dispatch", status="queued")
-    repo.enqueue(run)
-    assert (claim := repo.claim("current-worker", lease_seconds=30)) is not None
-    before = repo.lifecycle(run.run_id)
-    token = task_dispatcher._open_effect.set(
-        (repo, run.run_id, "stale-worker", claim.execution_count)
-    )
+    token = task_dispatcher._open_effect.set((queue, run.run_id, owner, claim.execution_count))
     try:
         with pytest.raises(WorkerLeaseLost):
-            task_dispatcher.note_open_effect(run.run_id, "must-not-write")
+            task_dispatcher.note_open_effect(run.run_id, effect)
     finally:
         task_dispatcher._open_effect.reset(token)
+
+
+def test_stale_worker_cannot_open_effect_or_poison_current_claim(lifecycle_queue):
+    repo = lifecycle_queue
+    run, claim = _claimed(repo, "late dispatch", "current-worker")
+    before = repo.lifecycle(run.run_id)
+    _assert_stale_effect(repo, run, "stale-worker", claim, "must-not-write")
     assert repo.lifecycle(run.run_id) == before
     assert (
         repo.mark_open_effect(
@@ -371,19 +365,13 @@ def test_stale_worker_cannot_open_effect_or_poison_current_claim(lifecycle_queue
 
 
 def test_reused_owner_cannot_publish_from_an_older_claim(lifecycle_queue, monkeypatch):
-    from app.application.agent_orchestrator import task_dispatcher
-    from app.application.agent_orchestrator import task_execution_repository as memory
-    from app.application.agent_orchestrator import task_execution_sql_repository as sql
-    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-
     queue = lifecycle_queue
     run = AgentRun(user_id="owner", message="same worker name after restart")
     queued = queue.enqueue(run)
     first = queue.claim("same-owner", lease_seconds=5, now=queued.available_at)
     assert first is not None
     now = (datetime.fromisoformat(first.lease_expires_at) + timedelta(seconds=1)).isoformat()
-    monkeypatch.setattr(memory, "utc_now_iso", lambda: now)
-    monkeypatch.setattr(sql, "utc_now_iso", lambda: now)
+    _freeze_lease_clock(monkeypatch, now)
     second = queue.claim("same-owner", lease_seconds=60)
     assert second is not None and second.execution_count == first.execution_count + 1
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
@@ -406,14 +394,7 @@ def test_reused_owner_cannot_publish_from_an_older_claim(lifecycle_queue, monkey
         )
         is None
     )
-    token = task_dispatcher._open_effect.set(
-        (queue, run.run_id, first.lease_owner, first.execution_count)
-    )
-    try:
-        with pytest.raises(WorkerLeaseLost):
-            task_dispatcher.note_open_effect(run.run_id, "old-tool-dispatch")
-    finally:
-        task_dispatcher._open_effect.reset(token)
+    _assert_stale_effect(queue, run, first.lease_owner, first, "old-tool-dispatch")
     assert queue.get(run.run_id).to_dict() == before
     assert queue.lifecycle(run.run_id) == history
     assert queue.heartbeat(
