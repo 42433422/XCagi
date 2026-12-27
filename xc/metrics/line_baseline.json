@@ -1,5 +1,5 @@
 {
-  "lines": 3122075,
+  "lines": 3122016,
   "updated": "2026-12-27",
-  "note": "Converge selection, employee catalogs, dispatch, model settlement and MCP parameters in Rust"
+  "note": "Unify model checkpoints, verification batches, task receipts and course catalogs in Rust"
 }

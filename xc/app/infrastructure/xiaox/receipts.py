@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
+from itertools import chain
 from typing import Any
 
 from xcagi_core import (
@@ -15,8 +16,10 @@ from xcagi_core import (
     child_call_projection,
     child_completion,
     legacy_rejection,
+    receipt_attempts,
     receipt_disposition,
     receipt_identity_matches,
+    receipt_snapshot_matches,
     rejection_history,
 )
 
@@ -37,6 +40,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.budget import parse_cost_units
 from app.domain.task_lifecycle.results import (
+    StepOutputs,
     execution_result_envelopes,
     execution_result_error,
     execution_result_outcome_unknown,
@@ -56,11 +60,10 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
     """Display child receipts while retaining their original verification owner."""
     known = {call.call_id: i for i, call in enumerate(run.tool_calls)}
-    # Historical display records stay immutable; only exact child provenance maps a rename.
+    # The child owns verification. Only exact legacy provenance suppresses a rename.
     legacy = {
-        (call.call_id, call.metadata.get("child_run_id"), call.metadata.get("child_call_id"))
-        for call in run.tool_calls
-        if (call.metadata or {}).get("source") == "codex_child_receipt"
+        (c.call_id, c.metadata.get("child_run_id"), c.metadata.get("child_call_id"))
+        for c in run.tool_calls if (c.metadata or {}).get("source") == "codex_child_receipt"
     }
     for row in rows:
         child_id = str(row.get("child_run_id") or "")
@@ -96,7 +99,8 @@ def resume_error(
     if model_unsettled(original_metadata):
         return "原模型请求或计量结果尚待核对，禁止自动恢复"
     for row in rows:
-        if receipt_state(row) == "unknown":
+        state = receipt_state(row)
+        if state == "unknown":
             return "业务结果尚未确定，禁止恢复模型执行或重放工具"
         child_id = str(row.get("child_run_id") or "")
         child = store.repository.get(child_id) if child_id else None
@@ -106,7 +110,7 @@ def resume_error(
             if (
                 no_effect is not None
                 and not run_lifecycle.requires_retry_reconciliation(child)
-                and receipt_state(row) == "failed"
+                and state == "failed"
                 and row["receipt"].get("execution") == no_effect
                 and isinstance(original, dict)
                 and all(
@@ -166,21 +170,19 @@ def _http_failure(output: Any) -> bool:
 
 def _verified_step(run: AgentRun, step: Any, record: Any, *, latest: bool = False) -> bool:
     """A successful step needs its independently persisted matching tool call."""
-    from app.application.agent_orchestrator.result_verification import (
-        _verified_output_for_call,
-        latest_step_call,
-    )
+    from app.application.agent_orchestrator import result_verification as checks
 
     if step is None or record is None:
         return False
     # A parked attempt may precede the final one. Its verification still belongs to the latest.
-    current = record if latest else latest_step_call(run, step)
-    output = _verified_output_for_call(run, step, current)
+    current = record if latest else checks.latest_step_call(run, step)
+    output = checks._verified_output_for_call(run, step, current)
     return bool(
         _matching_completion(step, record)
         and output.get("success") is True
         and not execution_result_error(output)
-        and not execution_result_outcome_unknown(step.output, include_execution=True)
+        # The latest index is only produced after every original output passed.
+        and (latest or not execution_result_outcome_unknown(step.output, include_execution=True))
         and not _http_failure(step.output)
     )
 
@@ -189,21 +191,15 @@ def _pending_step(run: AgentRun, step: Any, record: Any) -> bool:
     """An acknowledged effect can wait while its host is parked for readback."""
     from app.application.agent_orchestrator.result_verification import pending_execution_receipt
 
-    if (
-        run.status != "blocked"
-        or step is None
-        or record is None
-        or step.status != "completed"
-        or record.status != "completed"
-        or not pending_execution_receipt(record.output)
-        or (record.metadata.get("verification") or {}).get("status")
-        not in {"pending", "inconclusive", "verified"}
-        or (
-            (run.metadata.get("recovery") or {}).get("state") != "result_pending"
-            and not _verified_step(run, step, record)
-        )
-        or _http_failure(record.output)
-    ):
+    if run.status != "blocked" or step is None or record is None:
+        return False
+    if step.status != "completed" or record.status != "completed" or not pending_execution_receipt(record.output):
+        return False
+    status = (record.metadata.get("verification") or {}).get("status")
+    if status not in {"pending", "inconclusive", "verified"}:
+        return False
+    pending = (run.metadata.get("recovery") or {}).get("state") == "result_pending"
+    if not (pending or _verified_step(run, step, record)) or _http_failure(record.output):
         return False
     return _bound_call(run, step, record)
 
@@ -297,15 +293,10 @@ def _failure_proof(child: AgentRun, settled: dict[str, str]) -> dict[str, Any] |
         return _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
     from app.application.agent_orchestrator.compensation import registered_compensation_steps
 
-    if (
-        not (
-            (child.metadata.get("plan_revision") or {}).get("version")
-            or registered_compensation_steps(child)
-        )
-        or child.status != "failed"
-        or run_lifecycle.requires_retry_reconciliation(child)
-        or not child.tool_calls
-    ):
+    revised = (child.metadata.get("plan_revision") or {}).get("version")
+    if not (revised or registered_compensation_steps(child)):
+        return None
+    if child.status != "failed" or run_lifecycle.requires_retry_reconciliation(child) or not child.tool_calls:
         return None
     steps = {step.step_id: step for step in child.steps}
     calls = {record.call_id: record for record in child.tool_calls}
@@ -358,12 +349,11 @@ def _child_cost_units(child: AgentRun) -> int | None:
     if reported is None:
         return None
     recorded = 0
-    for calls in (child.tool_calls, child.llm_calls):
-        for call in calls:
-            units = parse_cost_units(call.cost_units)
-            if units is None:
-                return None
-            recorded += units
+    for call in chain(child.tool_calls, child.llm_calls):
+        units = parse_cost_units(call.cost_units)
+        if units is None:
+            return None
+        recorded += units
     return max(reported, recorded)
 
 
@@ -509,14 +499,10 @@ def _observe_call(store, binding, call, read_child):
             or list(node.get("depends_on") or []) != step.depends_on
         ):
             raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    if (
-        unknown
-        or unverified_effect
-        or any(
-            execution_result_outcome_unknown(item.output, include_execution=True)
-            for group in (child.steps, child.tool_calls) for item in group
-        )
-    ):
+    latest = None if unknown or unverified_effect else receipt_attempts(
+        child.steps, child.tool_calls, StepOutputs
+    )
+    if latest is None:
         return {
             **_unknown(call),
             **(worker_failure(child, call) if unknown else {}),
@@ -527,7 +513,6 @@ def _observe_call(store, binding, call, read_child):
             "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
             "call_receipts": project_call_receipts(child),
         }
-    latest = {record.step_id: record for record in child.tool_calls}
     completed_steps = [step for step in active if step.status != "skipped"]
     verified = (
         child.status == "completed"
@@ -977,23 +962,21 @@ def intermediate_artifact_records(
 
 def sync_child_artifacts(store: XiaoxBindingStore, run_id: str, child_run_id: str) -> None:
     def attach(run: AgentRun, metadata: dict[str, Any]) -> None:
-        attach_verified_child_artifacts(
-            store,
-            run,
-            (
-                row
-                for row in (metadata.get("calls") or {}).values()
-                if row.get("child_run_id") == child_run_id
-            ),
-        )
+        rows = (metadata.get("calls") or {}).values()
+        children = (row for row in rows if row.get("child_run_id") == child_run_id)
+        attach_verified_child_artifacts(store, run, children)
 
     store.update(run_id, attach, skip_unchanged=True)
+
+
+def _ordered_ids(calls):
+    return sorted(calls, key=lambda key: (calls[key].get("created_at", ""), key))
 
 
 def receipt_groups(calls: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
     """One current read per original child, only after validating every alias."""
     aliases: dict[str, list[str]] = {}
-    for call_id in sorted(calls, key=lambda key: (calls[key].get("created_at", ""), key)):
+    for call_id in _ordered_ids(calls):
         call = calls[call_id]
         ids = aliases.setdefault(call["child_task_id"], [])
         if ids and not receipt_identity_matches(call, calls[ids[0]], True):
@@ -1052,20 +1035,18 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
     # observations and their affected identities; never choose a winner.
     source_owners: dict[str, str] = {}
     conflicts: dict[str, list[dict[str, Any]]] = {}
+    sources = []
     for task_id, receipt in observed.items():
         for source in (receipt.get("result_manifest") or {}).get("sources", []):
+            sources.append((task_id, source))
             identity = source["run_id"]
             if identity in source_owners and source_owners[identity] != task_id:
                 detail = {"code": "result_branch_overlap", "run_ids": [identity]}
                 for owner in (task_id, source_owners[identity]):
                     conflicts.setdefault(owner, []).append(detail)
             source_owners[identity] = task_id
-    artifact_conflicts = artifact_conflict_owners(
-        (task_id, source["artifacts"])
-        for task_id, receipt in observed.items()
-        for source in (receipt.get("result_manifest") or {}).get("sources", [])
-    )
-    for uri, owners in artifact_conflicts.items():
+    artifacts = ((task, source["artifacts"]) for task, source in sources)
+    for uri, owners in artifact_conflict_owners(artifacts).items():
         detail = {
             "code": "artifact_content_conflict",
             "run_ids": sorted({observed[owner]["run_id"] for owner in owners}),
@@ -1104,9 +1085,8 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
         current = metadata.get("calls", {})
         if set(current) != set(calls):
             raise XiaoxBindingError("binding_conflict", "成果收集期间预期子任务集合已变化")
-        for call_id, call in calls.items():
-            if not receipt_identity_matches(current[call_id], call, False):
-                raise XiaoxBindingError("evidence_mismatch", "成果收集期间原调用身份已变化")
+        if not receipt_snapshot_matches(current, calls):
+            raise XiaoxBindingError("evidence_mismatch", "成果收集期间原调用身份已变化")
         # One pure metadata CAS for the complete observation. It retains
         # newer receipts and settles each aliased original task only once.
         for task_id, ids in aliases.items():
@@ -1127,7 +1107,4 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
     # caller; the parent and the previously observed children are not borrowed.
     committed = store.update(run_id, collect, skip_unchanged=True)
     saved = committed.run.metadata["xiaox_runtime"].get("calls", {})
-    return [
-        {"call_id": call_id, **saved[call_id]}
-        for call_id in sorted(saved, key=lambda key: (saved[key].get("created_at", ""), key))
-    ]
+    return [{"call_id": key, **saved[key]} for key in _ordered_ids(saved)]

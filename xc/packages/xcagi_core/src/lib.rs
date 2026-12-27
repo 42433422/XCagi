@@ -39,6 +39,8 @@ mod events;
 mod evolution;
 pub mod execution;
 #[cfg(feature = "python")]
+mod feedback;
+#[cfg(feature = "python")]
 mod goal_admission;
 #[cfg(feature = "python")]
 mod hierarchy;
@@ -73,6 +75,8 @@ pub mod repair;
 #[cfg(feature = "python")]
 mod request;
 #[cfg(feature = "python")]
+mod review_batches;
+#[cfg(feature = "python")]
 mod review_schedule;
 mod risk;
 #[cfg(feature = "python")]
@@ -87,6 +91,7 @@ pub mod task;
 pub mod time_budget;
 #[cfg(feature = "python")]
 mod traffic;
+pub mod tutorial;
 #[cfg(feature = "python")]
 mod verification;
 pub mod workbook;
@@ -261,6 +266,11 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
     m.add_class::<hierarchy::GoalTree>()?;
     goal_admission::register(m)?;
+    feedback::register(m)?;
+    review_batches::register(m)?;
+    m.add_function(wrap_pyfunction!(employee_catalog::starter_templates, m)?)?;
+    m.add_function(wrap_pyfunction!(tutorial::tutorial_courses, m)?)?;
+    m.add_function(wrap_pyfunction!(tutorial::observed_tutorial_execution, m)?)?;
     manifest::register(m)?;
     runtime_receipts::register(m)?;
     selection::register(m)?;

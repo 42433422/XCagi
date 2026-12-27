@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.orm import Session
+from xcagi_core import observed_tutorial_execution
 
 from app.application.tutorial_v2.common import json_load as _load_json
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord, AgentTaskRecord
@@ -103,21 +104,7 @@ class TutorialMasterTaskVerifierMixin:
             .first()
         )
         payload = _load_json(run_record.payload_json, {}) if run_record else {}
-        steps = payload.get("steps") if isinstance(payload, dict) else None
-        calls = payload.get("tool_calls") if isinstance(payload, dict) else None
-        final_output = payload.get("final_output") if isinstance(payload, dict) else None
-        events = payload.get("events") if isinstance(payload, dict) else None
-        has_completed_step = isinstance(steps, list) and any(
-            isinstance(item, dict) and item.get("status") == "completed" for item in steps
-        )
-        has_completed_call = isinstance(calls, list) and any(
-            isinstance(item, dict) and item.get("status") == "completed" for item in calls
-        )
-        has_terminal_event = isinstance(events, list) and any(
-            isinstance(item, dict) and item.get("event_type") == "run.completed" for item in events
-        )
-        has_result = isinstance(final_output, dict) and bool(final_output)
-        return int((has_completed_step or has_completed_call or has_terminal_event) and has_result)
+        return int(observed_tutorial_execution(payload))
 
     def _verify_task(self, db: Session, run: TutorialRun, _context: dict[str, Any]):
         tasks = self._task_rows(db, run)

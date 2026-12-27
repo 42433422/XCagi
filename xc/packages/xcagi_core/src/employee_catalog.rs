@@ -43,6 +43,22 @@ pub fn employee_models() -> (&'static str, Vec<String>, Vec<String>) {
     )
 }
 
+/// Only the built-in templates live here. Visibility and customer content
+/// are bound per request by the host.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn starter_templates() -> String {
+    type Field = (String, String, bool);
+    let mut rows: Vec<Value> =
+        serde_json::from_str(include_str!("starter_templates.json")).unwrap();
+    for row in &mut rows {
+        let fields: Vec<Field> = serde_json::from_value(row["fields"].take()).unwrap();
+        row["fields"] = fields.into_iter().map(|(key,label,required)| {
+            serde_json::json!({"key":key,"label":label,"required":required,"editable":true})
+        }).collect();
+    }
+    serde_json::to_string(&rows).unwrap()
+}
+
 #[test]
 fn host_and_provider_keys_share_one_ordered_namespace() {
     let assignments: std::collections::HashMap<String, Vec<String>> =

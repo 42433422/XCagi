@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from xcagi_core import replay_review_call, unique_unknown_request
+
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_runtime.goal_admission import INVENTORY_KEY, review_input_identity
 from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
@@ -126,18 +128,10 @@ def pending_model_checkpoint(run: Any, rows: list[dict]) -> str:
         requires_retry_reconciliation(run)
         or run.metadata.get("stream_interruption")
         or runtime.get("waiting_input")
-        or not isinstance(calls, dict)
-        or not all(isinstance(row, dict) for row in calls.values())
     ):
         return ""
-    pending = [key for key, row in calls.items() if row.get("state") not in {"completed", "failed"}]
-    if len(pending) != 1:
-        return ""
-    key = pending[0]
-    call = calls[key]
-    if call.get("state") != "unknown" or not _checkpoint_kind(run, call, rows):
-        return ""
-    return key
+    key = unique_unknown_request(calls)
+    return key if key is not None and _checkpoint_kind(run, calls[key], rows) else ""
 
 
 def checkpoint_recovery_exhausted(run: Any, request_id: str) -> bool:
@@ -239,48 +233,29 @@ def verification_replay_response(binding: Any, job: dict, *, verification_only: 
             or admitted.get("source") != "independent_goal_verification"
         ):
             raise XiaoxBindingError("goal_verification_evidence_changed", error)
-        candidates = (calls.get(checkpoint) or {},)
     else:
         progress = job.get("progress") or {}
         if progress.get("state") == "response_received":
             return progress
-        candidates = reversed(calls.values())
 
     batch = job.get("batch_checkpoint")
     batch_id = f"batch-{len(batch.get('reports') or [])}" if batch else None
-    for call in candidates:
-        raw = call.get("verification_response")
-        if (
-            call.get("state") != "completed"
-            or not isinstance(raw, dict)
-            or call.get("verification_job_id") != job["job_id"]
-            or call.get("verification_input_digest") != job["input_digest"]
-            or (batch and call.get("verification_batch_id") != batch_id)
-        ):
-            continue
-        digest = canonical_digest(raw)
-        if call.get("verification_response_digest") != digest:
-            continue
-        if pinned and (
-            call.get("purpose") != "verification"
-            or call.get("verification_version") != VERIFIER_VERSION
-            or call.get("verification_batch_id") != batch_id
-            or call.get("reconciled_response") != raw
-            or call.get("model_identity_verified") is not True
-        ):
-            continue
-        return {
-            "state": "response_received",
-            "response": raw,
-            "verifier_version": VERIFIER_VERSION,
-            "response_digest": digest,
-            "attempt": 1,
-            "batch_id": call.get("verification_batch_id"),
-            "input": review_input_identity(job),
-        }
-    if pinned:
-        raise XiaoxBindingError("goal_verification_evidence_changed", error)
-    return None
+    call = replay_review_call(
+        job, calls, batch_id, VERIFIER_VERSION, canonical_digest, checkpoint if pinned else None
+    )
+    if call is None:
+        if pinned:
+            raise XiaoxBindingError("goal_verification_evidence_changed", error)
+        return None
+    return {
+        "state": "response_received",
+        "response": call["verification_response"],
+        "verifier_version": VERIFIER_VERSION,
+        "response_digest": call["verification_response_digest"],
+        "attempt": 1,
+        "batch_id": call.get("verification_batch_id"),
+        "input": review_input_identity(job),
+    }
 
 
 def queued_checkpoint_source(parent: Any, *, verification_only: bool) -> str:

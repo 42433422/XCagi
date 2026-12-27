@@ -224,6 +224,48 @@ fn receipt_identity_matches(
     Ok(true)
 }
 
+/// Verify all attempts, including superseded effects, before projecting the latest.
+/// Equal dicts are not interchangeable: a boolean and the number 1 compare equal.
+#[pyfunction]
+fn receipt_attempts<'py>(
+    steps: &Value<'py>,
+    calls: &Value<'py>,
+    step_outputs: &Value<'py>,
+) -> PyResult<Option<Dict<'py>>> {
+    let py = calls.py();
+    let envelopes = py.get_type::<crate::envelopes::ResultEnvelopes>();
+    let latest = PyDict::new(py);
+    let mut seen = std::collections::HashMap::new();
+    for rows in [steps, calls] {
+        for item in rows.try_iter()? {
+            let item = item?;
+            let output = item.getattr(intern!(py, "output"))?;
+            // Keep the object alive while using its address for this observation.
+            if seen.insert(output.as_ptr(), output.clone()).is_none() {
+                let rows = envelopes.call1((&output, step_outputs, true))?;
+                if crate::outcomes::execution_outcome(&rows, false, true)?.2 {
+                    return Ok(None);
+                }
+            }
+            if rows.is(calls) {
+                latest.set_item(item.getattr(intern!(py, "step_id"))?, item)?;
+            }
+        }
+    }
+    Ok(Some(latest))
+}
+
+#[pyfunction]
+fn receipt_snapshot_matches(current: &Dict<'_>, original: &Dict<'_>) -> PyResult<bool> {
+    for (id, call) in original {
+        let row = current.as_any().get_item(id)?;
+        if !receipt_identity_matches(row.cast()?, call.cast()?, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[pyfunction]
 fn child_call_projection<'py>(
     raw: &Dict<'py>,
@@ -381,6 +423,8 @@ fn child_completion(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(receipt_attempts, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_snapshot_matches, m)?)?;
     m.add_function(wrap_pyfunction!(rejection_history, m)?)?;
     m.add_function(wrap_pyfunction!(child_completion, m)?)?;
     m.add_function(wrap_pyfunction!(child_call_projection, m)?)?;
