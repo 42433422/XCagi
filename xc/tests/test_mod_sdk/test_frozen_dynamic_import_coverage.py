@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import re
+import runpy
 from functools import lru_cache
 from pathlib import Path
 
@@ -85,23 +86,23 @@ def _module_path(module: str) -> Path | None:
 def _exports() -> dict[str, tuple[str, str]]:
     tree = _parse(HOST_SERVICES_PATH)
     assert tree is not None, "host_services.py 不可解析"
-    exports: dict[str, tuple[str, str]] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Dict):
-            continue
-        for key, value in zip(node.keys, node.values):
-            if (
-                isinstance(key, ast.Constant)
-                and isinstance(key.value, str)
-                and isinstance(value, ast.Tuple)
-                and len(value.elts) == 2
-                and all(
-                    isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                    for elt in value.elts
-                )
-            ):
-                exports[key.value] = (value.elts[0].value, value.elts[1].value)
-    assert len(exports) > 100, f"host_services 导出表异常（{len(exports)} 项）"
+    declarations = {
+        target.id: ast.literal_eval(node.value)
+        for node in tree.body if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name) and target.id in {"_SERVICES", "_ALIASES"}
+    }
+    exports = declarations["_ALIASES"].copy()
+    for module, names in declarations["_SERVICES"].items():
+        for name in names:
+            assert name not in exports, f"重复导出 {name}"
+            exports[name] = (module, name)
+    assert len(exports) >= 166, f"host_services 导出表异常（{len(exports)} 项）"
+    host = runpy.run_path(str(HOST_SERVICES_PATH))
+    assert exports == host["_EXPORTS"]
+    assert sorted(exports) == host["__all__"]
+    with pytest.raises(TypeError):
+        host["_EXPORTS"]["unknown"] = ("app", "")
     return exports
 
 

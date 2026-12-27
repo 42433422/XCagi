@@ -67,7 +67,10 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn observe(&mut self, value: &str) {
-        let state = canonical_state(value);
+        self.observe_state(canonical_state(value));
+    }
+
+    fn observe_state(&mut self, state: &str) {
         self.unknown |= UNKNOWN.contains(&state);
         if let Some(i) = WAIT.iter().position(|(_, states)| states.contains(&state)) {
             self.waits[i] = true;
@@ -122,7 +125,7 @@ mod python {
         row: &Bound<'_, PyDict>,
         verdict: bool,
         states: Option<&Bound<'_, PySet>>,
-        mut facts: Option<&mut Outcome>,
+        mut observe: impl FnMut(&str),
     ) -> PyResult<bool> {
         let py = row.py();
         let mut completed = false;
@@ -153,18 +156,95 @@ mod python {
                 continue;
             }
             if let Ok(label) = text.extract::<&str>() {
+                let state = canonical_state(label);
                 if let Some(states) = states {
-                    states.add(canonical_state(label))?;
+                    states.add(state)?;
                 }
-                if let Some(facts) = facts.as_deref_mut() {
-                    facts.observe(label);
-                }
-                completed |= canonical_state(label) == "completed";
+                observe(state);
+                completed |= state == "completed";
             } else if let Some(states) = states {
                 states.add(text)?;
             }
         }
         Ok(completed)
+    }
+
+    macro_rules! flag {
+        ($row:ident,$key:literal) => {
+            $row.get_item(intern!($row.py(), $key))?
+                .map(|v| v.is_truthy())
+                .transpose()?
+                .unwrap_or(false)
+        };
+        ($row:ident,$key:literal, $expected:expr) => {
+            $row.get_item(intern!($row.py(), $key))?
+                .is_some_and(|v| v.is(PyBool::new($row.py(), $expected)))
+        };
+    }
+
+    /// Executor facts exclude verdicts. Lower ranks take precedence across
+    /// the original tool result and its nested execution envelopes.
+    #[pyfunction]
+    fn execution_phase(rows: &Bound<'_, PyAny>, running: bool) -> PyResult<&'static str> {
+        let mut best = (u8::MAX, if running { "running" } else { "unknown" });
+        for (index, row) in rows.try_iter()?.enumerate() {
+            let row = row?.cast_into::<PyDict>()?;
+            let completed = visit(&row, false, None, |s| {
+                best = best.min(match s {
+                    "unknown" | "interrupted" | "timeout" | "timed_out" => (0, "unknown"),
+                    "partial" | "partial_success" => (1, "partial"),
+                    s if WAIT[1].1.contains(&s) => (2, "not_started"),
+                    "waiting_user" | "waiting_input" | "waiting_auth" => (3, "waiting"),
+                    "running" | "processing" | "accepted" | "submitted" | "retrying"
+                    | "pending" => (4, "running"),
+                    "queued" | "planning" => (5, "queued"),
+                    "paused" => (6, "paused"),
+                    "not_started" | "rejected" | "expired" => (7, "not_started"),
+                    "cancelled" | "canceled" => (8, "cancelled"),
+                    "failed" => (9, "failed"),
+                    "blocked" => (10, "unknown"),
+                    "completed" => (13, "completed"),
+                    _ => return,
+                });
+            })?;
+            if flag!(row, "outcome_unknown")
+                || flag!(row, "requires_reconciliation")
+                || flag!(row, "reconciliation_required")
+            {
+                best = (0, "unknown");
+                continue;
+            }
+            let failed = !completed && (flag!(row, "success", false) || flag!(row, "ok", false));
+            let accepted = !completed
+                && (flag!(row, "execution_accepted", true) || flag!(row, "accepted", true));
+            best = best.min(match () {
+                _ if flag!(row, "pending_approval") => (2, "not_started"),
+                _ if flag!(row, "needs_user_input") => (3, "waiting"),
+                _ if flag!(row, "execution_started", false) => (7, "not_started"),
+                _ if index > 0 && failed => (11, "failed"),
+                _ if accepted => (12, "queued"),
+                _ if index > 0 => continue,
+                _ if flag!(row, "success", true) || flag!(row, "ok", true) => (13, "completed"),
+                _ if failed => (14, "failed"),
+                _ => continue,
+            });
+        }
+        Ok(best.1)
+    }
+
+    #[pyfunction]
+    fn execution_wait_flags(rows: &Bound<'_, PyAny>) -> PyResult<(bool, bool)> {
+        let (mut auth, mut input) = (false, false);
+        for item in rows.try_iter()? {
+            let row = item?.cast_into::<PyDict>()?;
+            visit(&row, false, None, |s| {
+                auth |= WAIT[0].1.contains(&s);
+                input |= matches!(s, "waiting_input" | "awaiting_input");
+            })?;
+            auth |= flag!(row, "requires_token");
+            input |= flag!(row, "needs_user_input", true);
+        }
+        Ok((auth, input))
     }
 
     #[pyfunction(signature=(data, *, include_verdict=false))]
@@ -173,7 +253,7 @@ mod python {
         include_verdict: bool,
     ) -> PyResult<Bound<'py, PySet>> {
         let labels = PySet::empty(data.py())?;
-        visit(data, include_verdict, Some(&labels), None)?;
+        visit(data, include_verdict, Some(&labels), |_| {})?;
         Ok(labels)
     }
 
@@ -188,30 +268,18 @@ mod python {
         let mut pending_error = None;
         for row in rows.try_iter()? {
             let row = row?.cast_into::<PyDict>()?;
-            let completed = visit(&row, false, None, Some(&mut facts))?;
-            macro_rules! flag {
-                ($key:literal) => {
-                    row.get_item(intern!(py, $key))?
-                        .map(|v| v.is_truthy())
-                        .transpose()?
-                        .unwrap_or(false)
-                };
-                ($key:literal, $expected:expr) => {
-                    row.get_item(intern!(py, $key))?
-                        .is_some_and(|v| v.is(PyBool::new(py, $expected)))
-                };
-            }
-            facts.unknown |= flag!("reconciliation_required")
-                || flag!("requires_reconciliation")
-                || flag!("outcome_unknown", true);
+            let completed = visit(&row, false, None, |state| facts.observe_state(state))?;
+            facts.unknown |= flag!(row, "reconciliation_required")
+                || flag!(row, "requires_reconciliation")
+                || flag!(row, "outcome_unknown", true);
             if stop_on_unknown && facts.unknown {
                 break;
             }
-            facts.waits[0] |= flag!("requires_token");
-            facts.waits[1] |= flag!("pending_approval");
-            facts.waits[2] |= flag!("needs_user_input");
-            facts.accepted |=
-                !completed && (flag!("execution_accepted", true) || flag!("accepted", true));
+            facts.waits[0] |= flag!(row, "requires_token");
+            facts.waits[1] |= flag!(row, "pending_approval");
+            facts.waits[2] |= flag!(row, "needs_user_input");
+            facts.accepted |= !completed
+                && (flag!(row, "execution_accepted", true) || flag!(row, "accepted", true));
             if facts.effect.is_some() || pending_error.is_some() {
                 continue;
             }
@@ -253,6 +321,10 @@ mod python {
             .chain(UNKNOWN)
             .chain(["failed", "cancelled", "canceled", "rejected", "expired"]);
         m.add("UNFINISHED_STATES", PyFrozenSet::new(m.py(), states)?)?;
+        m.add_function(wrap_pyfunction!(execution_phase, m)?)?;
+        m.add_function(wrap_pyfunction!(execution_wait_flags, m)?)?;
+        m.add_function(wrap_pyfunction!(crate::dispatch::execution_rollup, m)?)?;
+        m.add_function(wrap_pyfunction!(crate::dispatch::progress_units, m)?)?;
         m.add_function(wrap_pyfunction!(execution_result_states, m)?)?;
         m.add_function(wrap_pyfunction!(execution_outcome, m)?)
     }

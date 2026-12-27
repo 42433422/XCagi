@@ -248,6 +248,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         &SCHEMAS
     }
     use pyo3::types::PyFrozenSet;
+    let output = crate::schema::object(
+        &["success"],
+        json!({
+            "success":"boolean", "message":"string", "code":"string", "data":{},
+            "routes":"array", "sessions":"array", "status_code":"integer"
+        }),
+    );
+    m.add("AIOPEN_OUTPUT", output.to_string())?;
     m.add("AIOPEN_TOOLS", SCREEN.tools.as_str())?;
     m.add("SCREEN_READS", PyFrozenSet::new(m.py(), &SCREEN.reads)?)?;
     m.add("SCREEN_WRITES", PyFrozenSet::new(m.py(), &SCREEN.writes)?)?;

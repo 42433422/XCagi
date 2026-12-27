@@ -7,6 +7,10 @@ verify_release_core() (
   "$2" -BES - <<'PYCORE'
 from json import loads
 from xcagi_core import (
+    AIOPEN_OUTPUT, CapabilityLexicon, tool_permission, tool_cost_units, aiopen_tool_risk,
+    validate_event_payload, execution_phase, execution_wait_flags, execution_rollup, progress_units,
+    plan_review_text, inventory_error, gateway_message, execution_message,
+    reference_sites, normalize_field, numeric_bound_error, string_constraint_error,
     ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
     employee_memory_owner, employee_run_source, employee_memory_matches, EMPLOYEE_MEMORY_PREFIX,
     rank_recall, relation_score, exact_identifiers, exact_matches, relation_walk, relation_mentions,

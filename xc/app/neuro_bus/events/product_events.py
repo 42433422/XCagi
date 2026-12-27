@@ -6,44 +6,12 @@ Product 领域事件定义
 
 from typing import Any
 
-from app.neuro_bus.events.events_base import EventMetadata, EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import EventPriority, ValidatedEvent
 
 
-class _ProductEvent(NeuroEvent):
-    """Product event constructor compatible with the non-dataclass base class."""
-
+class _ProductEvent(ValidatedEvent):
     event_type = "product.unknown"
     priority = EventPriority.NORMAL
-
-    def __init__(
-        self,
-        payload: dict[str, Any],
-        event_type: str | None = None,
-        priority: EventPriority | None = None,
-        metadata: EventMetadata | None = None,
-        *,
-        source: str | None = None,
-        correlation_id: str | None = None,
-        preserve_queue_identity: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        event_metadata = metadata or EventMetadata()
-        if source is not None:
-            event_metadata.source = source
-        if correlation_id is not None:
-            event_metadata.correlation_id = correlation_id
-        super().__init__(
-            event_type=event_type or self.event_type,
-            payload=payload,
-            priority=priority or self.priority,
-            metadata=event_metadata,
-            preserve_queue_identity=preserve_queue_identity,
-            **kwargs,
-        )
-        self._validate_payload()
-
-    def _validate_payload(self) -> None:
-        return
 
 
 class ProductCreatedEvent(_ProductEvent):
@@ -51,13 +19,7 @@ class ProductCreatedEvent(_ProductEvent):
 
     event_type: str = "product.created"
     priority: EventPriority = EventPriority.NORMAL
-
-    def _validate_payload(self) -> None:
-        # 验证必要字段
-        required_fields = ["product_id", "unit_name", "product_name"]
-        for field in required_fields:
-            if field not in self.payload:
-                raise ValueError(f"ProductCreatedEvent 缺少必要字段: {field}")
+    _fields = ("product_id", "unit_name", "product_name")
 
 
 class ProductUpdatedEvent(_ProductEvent):
@@ -65,10 +27,7 @@ class ProductUpdatedEvent(_ProductEvent):
 
     event_type: str = "product.updated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def _validate_payload(self) -> None:
-        if "product_id" not in self.payload:
-            raise ValueError("ProductUpdatedEvent 缺少必要字段: product_id")
+    _fields = ("product_id",)
 
 
 class ProductDeletedEvent(_ProductEvent):
@@ -76,10 +35,7 @@ class ProductDeletedEvent(_ProductEvent):
 
     event_type: str = "product.deleted"
     priority: EventPriority = EventPriority.NORMAL
-
-    def _validate_payload(self) -> None:
-        if "product_id" not in self.payload:
-            raise ValueError("ProductDeletedEvent 缺少必要字段: product_id")
+    _fields = ("product_id",)
 
 
 class ProductImportedEvent(_ProductEvent):
@@ -87,10 +43,7 @@ class ProductImportedEvent(_ProductEvent):
 
     event_type: str = "product.imported"
     priority: EventPriority = EventPriority.LOW  # 批量导入优先级较低
-
-    def _validate_payload(self) -> None:
-        if "unit_name" not in self.payload:
-            raise ValueError("ProductImportedEvent 缺少必要字段: unit_name")
+    _fields = ("unit_name",)
 
 
 class ProductPriceChangedEvent(_ProductEvent):
@@ -98,12 +51,7 @@ class ProductPriceChangedEvent(_ProductEvent):
 
     event_type: str = "product.price_changed"
     priority: EventPriority = EventPriority.NORMAL
-
-    def _validate_payload(self) -> None:
-        required_fields = ["product_id", "old_price", "new_price"]
-        for field in required_fields:
-            if field not in self.payload:
-                raise ValueError(f"ProductPriceChangedEvent 缺少必要字段: {field}")
+    _fields = ("product_id", "old_price", "new_price")
 
 
 class ProductCacheInvalidatedEvent(_ProductEvent):
@@ -111,11 +59,8 @@ class ProductCacheInvalidatedEvent(_ProductEvent):
 
     event_type: str = "product.cache_invalidated"
     priority: EventPriority = EventPriority.HIGH  # 缓存失效需要快速处理
-
-    def _validate_payload(self) -> None:
-        # 可以是单个产品或整个单位
-        if "product_id" not in self.payload and "unit_name" not in self.payload:
-            raise ValueError("ProductCacheInvalidatedEvent 需要 product_id 或 unit_name")
+    _fields = ("product_id", "unit_name")
+    _any_of = True
 
 
 # 事件处理器注册表

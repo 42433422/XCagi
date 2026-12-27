@@ -85,11 +85,10 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.goal_review_models import (
     GoalReview,
-    goal_json_text,
+    decode_review_json,
     language_continuity_feedback,
     readonly_goal_response_text,
     review_obligations,
-    unique_goal_json,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     _review_result_manifest as _review_result_manifest,
@@ -162,6 +161,11 @@ def _verify_runtime_goal_batch(
         "error_code": "goal_verification_unavailable",
         "attempts": [],
     }
+
+    def blocked(code: str, feedback: str) -> dict[str, Any]:
+        report.update(error_code=code, feedback=feedback)
+        return _finish_report(report)
+
     if hierarchy is not None:
         report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
     from app.domain.task_lifecycle.goal_review_models import reviews_at_delivery
@@ -174,8 +178,7 @@ def _verify_runtime_goal_batch(
         try:
             require_goal_inventory(binding.run)
         except AgentRuntimeContractError as exc:
-            report.update(error_code=exc.code, feedback=str(exc))
-            return _finish_report(report)
+            return blocked(exc.code, str(exc))
     input_identity = review_input_identity(report)
     if replay_response is not None and (
         replay_response.get("state") != "response_received"
@@ -185,11 +188,10 @@ def _verify_runtime_goal_batch(
         or replay_response.get("response_digest")
         != canonical_digest(replay_response.get("response"))
     ):
-        report.update(
-            error_code="goal_verification_evidence_changed",
-            feedback="原核验响应与当前目标或结果版本不一致，不能复用旧证据。",
+        return blocked(
+            "goal_verification_evidence_changed",
+            "原核验响应与当前目标或结果版本不一致，不能复用旧证据。",
         )
-        return _finish_report(report)
     try:
         repair_context = (
             restore_review_repair(binding.run, replay_response, input_identity)
@@ -197,11 +199,9 @@ def _verify_runtime_goal_batch(
             else None
         )
     except ValueError:
-        report.update(
-            error_code="goal_verification_evidence_changed",
-            feedback="原核验报告修复前提已变化，不能复用修正结果。",
+        return blocked(
+            "goal_verification_evidence_changed", "原核验报告修复前提已变化，不能复用修正结果。"
         )
-        return _finish_report(report)
     if repair_context:
         report.update(
             review=repair_context["review"],
@@ -223,15 +223,9 @@ def _verify_runtime_goal_batch(
         "pending_approval",
         "waiting_auth",
     }:
-        report.update(
-            error_code="goal_evidence_pending", feedback="原任务仍有执行、审批或计量待核对。"
-        )
-        return _finish_report(report)
+        return blocked("goal_evidence_pending", "原任务仍有执行、审批或计量待核对。")
     if snapshot["conflicts"]:
-        report.update(
-            error_code="goal_evidence_conflict", feedback="原任务的执行回执身份冲突，不能核验完成。"
-        )
-        return _finish_report(report)
+        return blocked("goal_evidence_conflict", "原任务的执行回执身份冲突，不能核验完成。")
     from app.domain.task_lifecycle.plan_selection import (
         frozen_selection_obligations,
         selection_goal_coverage_errors,
@@ -240,11 +234,10 @@ def _verify_runtime_goal_batch(
     try:
         frozen_obligations = frozen_selection_obligations(contract, rows, answers=answers)
     except ValueError:
-        report.update(
-            error_code="goal_selection_obligations_invalid",
-            feedback="选优前冻结的原始义务无法核对，不能确认原任务完成。",
+        return blocked(
+            "goal_selection_obligations_invalid",
+            "选优前冻结的原始义务无法核对，不能确认原任务完成。",
         )
-        return _finish_report(report)
     if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
         report.update(hierarchy_incomplete_update(hierarchy))
         return _finish_report(report)
@@ -334,11 +327,9 @@ def _verify_runtime_goal_batch(
     started = time.monotonic()
     verification_job = active_verification_job_id(binding.run, runtime)
     if runtime.get("verification_budget") and not verification_job:
-        report.update(
-            error_code="goal_verification_task_missing",
-            feedback="目标核验没有原任务的持久核验授权，不能消耗预留资源。",
+        return blocked(
+            "goal_verification_task_missing", "目标核验没有原任务的持久核验授权，不能消耗预留资源。"
         )
-        return _finish_report(report)
     persisted_deadline = phase_deadline(binding.run, runtime)
     seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time(), 90.0)
     # Verification can outlast a normal tool RPC; the original task still bounds it.
@@ -352,11 +343,7 @@ def _verify_runtime_goal_batch(
         or request_limit <= 0
         or capacity <= 0
     ):
-        report.update(
-            error_code="goal_verification_budget_exhausted",
-            feedback="目标核验预算不足，原任务未确认完成。",
-        )
-        return _finish_report(report)
+        return blocked("goal_verification_budget_exhausted", "目标核验预算不足，原任务未确认完成。")
     deadline = started + seconds
     request_view = {
         key: value for key, value in contract["request"].items() if key != "context_evidence"
@@ -370,8 +357,7 @@ def _verify_runtime_goal_batch(
             for spec in XiaoxToolBridge.visible_actions(binding, []):
                 action_catalog.setdefault(spec.tool_id, []).append(spec.action)
         except XiaoxBindingError as exc:
-            report.update(error_code=exc.code, feedback=str(exc))
-            return _finish_report(report)
+            return blocked(exc.code, str(exc))
     documents, source_blocks = _file_citation_catalogue(file_evidence or {})
     response_blocks = (
         {f"r{index}": block for index, block in enumerate(_verbatim_blocks(output), start=1)}
@@ -455,11 +441,10 @@ def _verify_runtime_goal_batch(
         min(32768, math.ceil(payload_size / 8)),
     )
     if capacity < 512:
-        report.update(
-            error_code="goal_verification_budget_exhausted",
-            feedback="模型路由可用输出容量不足以提交核验报告，原任务保持未完成。",
+        return blocked(
+            "goal_verification_budget_exhausted",
+            "模型路由可用输出容量不足以提交核验报告，原任务保持未完成。",
         )
-        return _finish_report(report)
     # Source batches already bind every reviewed judgment to an exact source span.
     segment_plan = (
         review_segment_plan(contract, capacity)
@@ -479,8 +464,17 @@ def _verify_runtime_goal_batch(
                 on_progress is not None and bool(verification_job),
             )
         except XiaoxBindingError as exc:
-            report.update(error_code=exc.code, feedback=str(exc))
-            return _finish_report(report)
+            return blocked(exc.code, str(exc))
+
+    def current_inputs() -> bool:
+        return _current_review_inputs(
+            binding,
+            contract,
+            snapshot,
+            rows,
+            output,
+            hierarchy_digest=report.get("hierarchy_digest"),
+        )
 
     error = ""
     format_failure = False
@@ -500,19 +494,11 @@ def _verify_runtime_goal_batch(
                 break
             if error and (consume_format_retry is None or not consume_format_retry()):
                 break
-            if attempt and not _current_review_inputs(
-                binding,
-                contract,
-                snapshot,
-                rows,
-                output,
-                hierarchy_digest=report.get("hierarchy_digest"),
-            ):
-                report.update(
-                    error_code="goal_verification_evidence_changed",
-                    feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
+            if attempt and not current_inputs():
+                return blocked(
+                    "goal_verification_evidence_changed",
+                    "报告修复前原目标或证据已变化，不能再次使用旧输入。",
                 )
-                return _finish_report(report)
             if segment_plan:
                 payload["review_segment"] = review_segment_payload(
                     segment_plan, segment_index, contract["request"]["text"]
@@ -626,20 +612,12 @@ def _verify_runtime_goal_batch(
                     }
                 )
             diagnostic.update(response_id=raw.get("id"), response_status=raw.get("status"))
-            if not _current_review_inputs(
-                binding,
-                contract,
-                snapshot,
-                rows,
-                output,
-                hierarchy_digest=report.get("hierarchy_digest"),
-            ):
+            if not current_inputs():
                 diagnostic["state"] = "evidence_changed"
-                report.update(
-                    error_code="goal_verification_evidence_changed",
-                    feedback="核验期间原目标或证据已变化，不能复用旧报告。",
+                return blocked(
+                    "goal_verification_evidence_changed",
+                    "核验期间原目标或证据已变化，不能复用旧报告。",
                 )
-                return _finish_report(report)
             if remaining_invocation_seconds(deadline - time.monotonic()) <= 0:
                 diagnostic["state"] = "expired"
                 format_failure = False
@@ -673,20 +651,16 @@ def _verify_runtime_goal_batch(
             recorded_segment = False
             try:
                 try:
-                    decoded = json.loads(
-                        goal_json_text(output_text), object_pairs_hook=unique_goal_json
-                    )
-                    json.dumps(decoded, allow_nan=False)
+                    decoded = decode_review_json(output_text)
                 except RecursionError as exc:
                     raise ValueError("Goal review JSON exceeds decoder nesting limit") from exc
                 if isinstance(decoded, dict) and isinstance(decoded.get("goals"), list):
                     if len(decoded["goals"]) > 64:
                         diagnostic["state"] = "goal_limit_exceeded"
-                        report.update(
-                            error_code="goal_verification_goal_limit_exceeded",
-                            feedback="原任务超过单次64项目标核验范围；全部原文及回执已保留，不能将部分核验当作全部完成。",
+                        return blocked(
+                            "goal_verification_goal_limit_exceeded",
+                            "原任务超过单次64项目标核验范围；全部原文及回执已保留，不能将部分核验当作全部完成。",
                         )
-                        return _finish_report(report)
                 decoded = _normalize_review_provenance(decoded, contract)
                 try:
                     wire_review = copy.deepcopy(decoded)
@@ -861,8 +835,5 @@ def _verify_runtime_goal_batch(
                 )
             return _finish_report(report)
     if format_failure:
-        report.update(
-            error_code="goal_verification_format_invalid",
-            feedback="目标核验格式无效，原任务未确认完成。",
-        )
+        return blocked("goal_verification_format_invalid", "目标核验格式无效，原任务未确认完成。")
     return _finish_report(report)

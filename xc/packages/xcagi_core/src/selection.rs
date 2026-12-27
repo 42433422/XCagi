@@ -2,9 +2,9 @@
 use crate::{plan::PlanGraph, time_budget::duration};
 use pyo3::{
     prelude::*,
-    types::{PyBool, PyBoolMethods, PyFloat, PyInt},
+    types::{PyBool, PyBoolMethods, PyDict, PyFloat, PyInt, PyList, PyString},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type Metric = (f64, Option<f64>, f64);
 type Score = (f64, f64, Option<f64>, f64, Vec<f64>);
@@ -307,7 +307,181 @@ fn paired_delta(pairs: Vec<Pair<'_>>, complete: bool) -> PyResult<(usize, Option
     Ok((n, Some(mean(diffs)?)))
 }
 
+// Codex protocol::models::{ResponseItem,ContentItem}. The independent reviewer
+// admits only completed text and reasoning, including on a cached response.
+#[pyfunction]
+fn plan_review_text(items: &Bound<'_, PyList>) -> PyResult<Option<Py<PyAny>>> {
+    let py = items.py();
+    let invalid = || pyo3::exceptions::PyValueError::new_err("invalid review output");
+    let parts = PyList::empty(py);
+    for item in items {
+        let row = item.cast::<PyDict>()?;
+        let kind = row.as_any().get_item("type")?;
+        let message = kind.eq("message")?;
+        if !message && !kind.eq("reasoning")? {
+            return Err(invalid());
+        }
+        if let Some(status) = row.get_item("status")? {
+            if !status.is_none() && !status.eq("completed")? {
+                return Ok(None);
+            }
+        }
+        if message {
+            for part in item.get_item("content")?.cast::<PyList>()? {
+                let row = part.cast::<PyDict>()?.as_any();
+                if !row.get_item("type")?.eq("output_text")? {
+                    return Err(invalid());
+                }
+                parts.append(row.get_item("text")?.cast::<PyString>()?)?;
+            }
+        }
+    }
+    Ok(Some(
+        PyString::new(py, "")
+            .call_method1("join", (parts,))?
+            .unbind(),
+    ))
+}
+
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct Obligation {
+    obligation_id: String,
+    source_id: String,
+    source: String,
+    kind: String,
+    applicability: String,
+}
+
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct Coverage {
+    source_id: String,
+    status: String,
+}
+
+type Violation = Option<&'static str>;
+/// Live inventory must enumerate every original source. On parent readback
+/// answer sources are optional and child-only contracts do not enlarge the goal.
+#[pyfunction]
+fn inventory_error(
+    items: Vec<Obligation>,
+    entries: Vec<Coverage>,
+    unknown: bool,
+    sources: &Bound<'_, PyDict>,
+    required: Option<Vec<String>>,
+) -> PyResult<Violation> {
+    let frozen = required.is_some();
+    let uncertain = unknown
+        || items.iter().any(|o| o.applicability == "unknown")
+        || entries.iter().any(|e| e.status == "unknown");
+    if frozen && uncertain {
+        return Ok(Some("selection_inventory_unknown"));
+    }
+    let ids: HashSet<_> = items.iter().map(|o| &o.obligation_id).collect();
+    let rows: HashMap<_, _> = entries
+        .iter()
+        .map(|r| (r.source_id.as_str(), r.status.as_str()))
+        .collect();
+    let duplicates = ids.len() != items.len();
+    let repeated = rows.len() != entries.len();
+    if frozen && (duplicates || repeated) {
+        return Ok(Some("selection_inventory_duplicate"));
+    }
+    if duplicates {
+        return Ok(Some("plan_review_obligation_duplicate"));
+    }
+    let mentioned: HashSet<_> = items.iter().map(|o| o.source_id.as_str()).collect();
+    if let Some(required) = required {
+        if required.iter().any(|k| !rows.contains_key(k.as_str())) {
+            return Ok(Some("selection_inventory_source_missing"));
+        }
+        if rows.get("request") != Some(&"enumerated") {
+            return Ok(Some("selection_inventory_request_omitted"));
+        }
+        if rows
+            .get("host:constraints")
+            .is_some_and(|s| *s != "enumerated")
+        {
+            return Ok(Some("selection_inventory_host_constraints_omitted"));
+        }
+        for r in &entries {
+            if (r.status == "enumerated") != mentioned.contains(r.source_id.as_str()) {
+                return Ok(Some("selection_inventory_source_mismatch"));
+            }
+            if !r.source_id.starts_with("child:") && !sources.contains(&r.source_id)? {
+                return Ok(Some("selection_inventory_source_unknown"));
+            }
+        }
+    } else {
+        if repeated || rows.len() != sources.len() {
+            return Ok(Some("plan_review_source_omitted"));
+        }
+        for id in rows.keys() {
+            if !sources.contains(*id)? {
+                return Ok(Some("plan_review_source_omitted"));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for o in &items {
+        let id = o.source_id.as_str();
+        let blank = o
+            .source
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
+        if frozen {
+            if !rows.contains_key(id) || blank {
+                return Ok(Some("selection_inventory_source_mismatch"));
+            }
+            if id.starts_with("child:") {
+                continue;
+            }
+        }
+        let mismatch = "selection_obligation_source_mismatch";
+        let Some(src) = sources.get_item(id)? else {
+            return Ok(Some(if frozen {
+                mismatch
+            } else {
+                "plan_review_source_fabricated"
+            }));
+        };
+        let error = if blank || !src.is_truthy()? || !src.get_item("text")?.contains(&o.source)? {
+            "plan_review_source_fabricated"
+        } else if !src.get_item("allowed_kinds")?.contains(&o.kind)? {
+            "plan_review_source_kind_invalid"
+        } else {
+            ""
+        };
+        if !error.is_empty() {
+            return Ok(Some(if frozen { mismatch } else { error }));
+        }
+        if frozen && !seen.insert((id, &o.kind, &o.source)) {
+            return Ok(Some("selection_inventory_ambiguous_obligations"));
+        }
+    }
+    if !frozen {
+        for r in entries {
+            let id = r.source_id.as_str();
+            if (r.status == "enumerated") != mentioned.contains(id) {
+                return Ok(Some("plan_review_source_coverage_invalid"));
+            }
+            if (matches!(id, "request" | "host:constraints") || id.starts_with("child:"))
+                && r.status != "enumerated"
+            {
+                return Ok(Some("plan_review_inventory_incomplete"));
+            }
+        }
+        if uncertain || !items.iter().any(|o| o.applicability == "remaining_child") {
+            return Ok(Some("plan_review_inventory_unknown"));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(plan_review_text, m)?)?;
+    m.add_function(wrap_pyfunction!(inventory_error, m)?)?;
     m.add_function(wrap_pyfunction!(plan_calibration, m)?)?;
     m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
     m.add_function(wrap_pyfunction!(paired_delta, m)?)?;

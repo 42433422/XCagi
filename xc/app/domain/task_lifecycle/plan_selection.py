@@ -11,7 +11,7 @@ from itertools import accumulate
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from xcagi_core import rank_plans, score_plan, stress_plan, uncovered_goals
+from xcagi_core import inventory_error, rank_plans, score_plan, stress_plan, uncovered_goals
 
 from app.utils.path_io.json_records import canonical_digest as selection_digest
 
@@ -431,8 +431,11 @@ def simulate_scenarios(
     return output
 
 
-class _SelectionObligation(_Contract):
-    model_config = ConfigDict(str_strip_whitespace=False)
+class ReviewContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class _Obligation(ReviewContract):
     obligation_id: str = Field(min_length=1, max_length=80)
     source_id: str = Field(min_length=1, max_length=256)
     source: str = Field(min_length=1, max_length=4000)
@@ -441,16 +444,32 @@ class _SelectionObligation(_Contract):
     reason: str = Field(min_length=1, max_length=1000)
 
 
-class _SelectionSource(_Contract):
+class _SourceCoverage(ReviewContract):
     source_id: str = Field(min_length=1, max_length=256)
     status: Literal["enumerated", "context_only", "unknown"]
     reason: str = Field(min_length=1, max_length=1000)
 
 
-class _SelectionInventory(_Contract):
-    obligations: list[_SelectionObligation] = Field(min_length=1, max_length=64)
-    source_coverage: list[_SelectionSource] = Field(min_length=1, max_length=256)
+class _Inventory(ReviewContract):
+    obligations: list[_Obligation] = Field(min_length=1, max_length=64)
+    source_coverage: list[_SourceCoverage] = Field(min_length=1, max_length=256)
     unknowns: list[str] = Field(max_length=64)
+
+
+# A frozen receipt must compare exactly after the legacy normalization.
+class _SelectionSource(_SourceCoverage):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class _SelectionInventory(_Inventory):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    source_coverage: list[_SelectionSource] = Field(min_length=1, max_length=256)
+
+
+def inventory_issue(value, sources, required=None):
+    return inventory_error(
+        value["obligations"], value["source_coverage"], bool(value["unknowns"]), sources, required
+    )
 
 
 class _SelectionReceipt(_Contract):
@@ -502,40 +521,15 @@ def frozen_selection_obligations(
             raise ValueError("selection_receipt_conflict")
         if proof.inventory_digest != selection_digest(raw["inventory"]):
             raise ValueError("selection_inventory_digest_mismatch")
-        inventory = proof.inventory
-        items, entries = inventory.obligations, inventory.source_coverage
-        coverage = {e.source_id: e.status for e in entries}
-        uncertain = any(o.applicability == "unknown" for o in items)
-        if inventory.unknowns or uncertain or any(e.status == "unknown" for e in entries):
-            raise ValueError("selection_inventory_unknown")
         sources = goal_source_catalogue(contract, answers)
-        if len(coverage) != len(entries) or len({o.obligation_id for o in items}) != len(items):
-            raise ValueError("selection_inventory_duplicate")
-        if set(goal_source_catalogue(contract)) - set(coverage):
-            raise ValueError("selection_inventory_source_missing")
-        if coverage["request"] != "enumerated":
-            raise ValueError("selection_inventory_request_omitted")
-        if coverage.get("host:constraints", "enumerated") != "enumerated":
-            raise ValueError("selection_inventory_host_constraints_omitted")
-        mentioned = {o.source_id for o in items}
-        for source_id, status in coverage.items():
-            if (status == "enumerated") != (source_id in mentioned):
-                raise ValueError("selection_inventory_source_mismatch")
-            if not source_id.startswith("child:") and source_id not in sources:
-                raise ValueError("selection_inventory_source_unknown")
-        local_obligations = set()
-        for item in items:
-            if item.source_id not in coverage or not item.source.strip():
-                raise ValueError("selection_inventory_source_mismatch")
+        if error := inventory_issue(
+            raw["inventory"], sources, list(goal_source_catalogue(contract))
+        ):
+            raise ValueError(error)
+        for item in proof.inventory.obligations:
             if item.source_id.startswith("child:"):
-                continue  # Internal implementation contracts do not enlarge the parent goal.
-            src = sources.get(item.source_id)
-            if not src or item.source not in src["text"] or item.kind not in src["allowed_kinds"]:
-                raise ValueError("selection_obligation_source_mismatch")
+                continue
             key = (item.source_id, item.kind, item.source)
-            if key in local_obligations:
-                raise ValueError("selection_inventory_ambiguous_obligations")
-            local_obligations.add(key)
             data = item.model_dump(mode="json")
             data.update(selection_child_run_id=child, selection_decision_id=proof.decision_id)
             obligations.setdefault(key, data)

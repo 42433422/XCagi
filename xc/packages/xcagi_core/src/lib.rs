@@ -15,13 +15,19 @@ macro_rules! dict_field {
 
 pub mod actionable;
 pub mod admission;
+#[cfg(feature = "python")]
+mod arguments;
 pub mod attention;
 pub mod breaker;
 #[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
+#[cfg(feature = "python")]
+mod discovery;
 pub mod dispatch;
 pub mod employee;
+#[cfg(feature = "python")]
+mod events;
 #[cfg(feature = "python")]
 mod evolution;
 pub mod execution;
@@ -219,9 +225,12 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
+    arguments::register(m)?;
     attention::register(m)?;
     m.add_class::<breaker::BreakerWindow>()?;
     m.add_class::<breaker::BreakerState>()?;
+    m.add_class::<discovery::CapabilityLexicon>()?;
+    events::register(m)?;
     evolution::register(m)?;
     traffic::register(m)?;
     context::register(m)?;

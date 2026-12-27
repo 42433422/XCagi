@@ -6,102 +6,68 @@ Shipment 领域事件定义
 
 from dataclasses import dataclass
 
-from app.neuro_bus.events.events_base import EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import DeclaredEvent, EventPriority
 
 
 @dataclass
-class ShipmentCreatedEvent(NeuroEvent):
+class ShipmentCreatedEvent(DeclaredEvent):
     """发货单创建事件"""
 
     event_type: str = "shipment.created"
     priority: EventPriority = EventPriority.HIGH  # 创建是高频核心操作
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["shipment_id", "unit_name"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"ShipmentCreatedEvent 缺少必要字段: {field}")
+    _fields = ("shipment_id", "unit_name")
 
 
 @dataclass
-class ShipmentItemAddedEvent(NeuroEvent):
+class ShipmentItemAddedEvent(DeclaredEvent):
     """发货单添加产品事件"""
 
     event_type: str = "shipment.item_added"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["shipment_id", "product_id", "quantity"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"ShipmentItemAddedEvent 缺少必要字段: {field}")
+    _fields = ("shipment_id", "product_id", "quantity")
 
 
 @dataclass
-class ShipmentPrintedEvent(NeuroEvent):
+class ShipmentPrintedEvent(DeclaredEvent):
     """发货单打印事件"""
 
     event_type: str = "shipment.printed"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "shipment_id" not in self.payload:
-            raise ValueError("ShipmentPrintedEvent 缺少必要字段: shipment_id")
+    _fields = ("shipment_id",)
 
 
 @dataclass
-class ShipmentCancelledEvent(NeuroEvent):
+class ShipmentCancelledEvent(DeclaredEvent):
     """发货单取消事件"""
 
     event_type: str = "shipment.cancelled"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "shipment_id" not in self.payload:
-            raise ValueError("ShipmentCancelledEvent 缺少必要字段: shipment_id")
+    _fields = ("shipment_id",)
 
 
 @dataclass
-class ShipmentDeletedEvent(NeuroEvent):
+class ShipmentDeletedEvent(DeclaredEvent):
     """发货单删除事件"""
 
     event_type: str = "shipment.deleted"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "shipment_id" not in self.payload:
-            raise ValueError("ShipmentDeletedEvent 缺少必要字段: shipment_id")
+    _fields = ("shipment_id",)
 
 
 @dataclass
-class ShipmentExportedEvent(NeuroEvent):
+class ShipmentExportedEvent(DeclaredEvent):
     """发货单导出事件"""
 
     event_type: str = "shipment.exported"
     priority: EventPriority = EventPriority.LOW  # 导出是后台操作
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "file_path" not in self.payload:
-            raise ValueError("ShipmentExportedEvent 缺少必要字段: file_path")
+    _fields = ("file_path",)
 
 
 # 发货单相关库存事件
 @dataclass
-class ShipmentInventoryDeductedEvent(NeuroEvent):
+class ShipmentInventoryDeductedEvent(DeclaredEvent):
     """发货单库存扣减事件"""
 
     event_type: str = "shipment.inventory_deducted"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["shipment_id", "items"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"ShipmentInventoryDeductedEvent 缺少必要字段: {field}")
+    _fields = ("shipment_id", "items")

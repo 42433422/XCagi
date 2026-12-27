@@ -66,3 +66,35 @@ pub fn cross_module_outcome(
         _ => VERIFY,
     }
 }
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn execution_rollup(states: Vec<String>, coordinating: bool) -> Option<&'static str> {
+    let has = |label| states.iter().any(|s| s == label);
+    let done = has("completed");
+    let active = ["running", "waiting", "paused", "queued"];
+    let stopped = ["failed", "cancelled"];
+    match active.into_iter().chain(stopped).find(|&s| has(s)) {
+        _ if has("unknown") => Some("unknown"),
+        _ if coordinating => Some("running"),
+        _ if states.is_empty() => None,
+        _ if has("partial") || done && stopped.into_iter().any(has) => Some("partial"),
+        Some(s) => Some(s),
+        _ if !done => Some("not_started"),
+        _ if has("not_started") => Some("partial"),
+        _ => Some("completed"),
+    }
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn progress_units(states: Vec<String>) -> (usize, usize, usize) {
+    let (mut completed, mut settled, mut current) = (0, 0, states.len());
+    for (i, status) in states.iter().enumerate() {
+        completed += usize::from(status == "completed");
+        if matches!(status.as_str(), "completed" | "failed" | "skipped") {
+            settled += 1;
+        } else {
+            current = current.min(i + 1);
+        }
+    }
+    (completed, settled, current)
+}
