@@ -10,6 +10,8 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+from xcagi_core import same_planned_call
+
 from app.application.agent_orchestrator.result_verification import (
     pending_execution_receipt,
     restore_verified_artifacts,
@@ -635,8 +637,7 @@ def checkpoint_readback_source(run: AgentRun) -> str:
         step = steps[node.node_id]
         spec = get_tool_action_spec(step.tool_id, step.action)
         if (
-            (node.tool_id, node.action, node.params, node.depends_on)
-            != (step.tool_id, step.action, step.params, step.depends_on)
+            not same_planned_call(node, step)
             or spec is None
             or not (spec.read_only and spec.idempotent and step.idempotent and node.idempotent)
             or not (spec.risk == step.risk == node.risk == "low")

@@ -174,8 +174,29 @@ fn plan_order(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>)
     invalid(format!("计划依赖或条件边形成环: {path}"))
 }
 
+/// Plan identity and node ID are checked by the owning repository. Compare
+/// the four mutable call fields without JSON coercion or a second parameter copy.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = node.py();
+    for key in [
+        intern!(py, "tool_id"),
+        intern!(py, "action"),
+        intern!(py, "params"),
+        intern!(py, "depends_on"),
+    ] {
+        let (a, b) = (node.getattr(key)?, step.getattr(key)?);
+        if !a.is(&b) && !a.eq(b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
     m.add_function(wrap_pyfunction!(plan_order, m)?)
 }
 
