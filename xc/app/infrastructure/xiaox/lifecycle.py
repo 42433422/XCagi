@@ -200,31 +200,9 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return fact, native
 
 
-def _current_turn(metadata: dict[str, Any]) -> dict[str, Any]:
-    prior = metadata.get("runtime_attempt") or {}
-    turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id")) or {}
-    if prior and all(turn.get(key) == prior.get(key) for key in ("generation", "host_attempt")):
-        return turn
-    return {}
-
-
-def native_terminal_observed(metadata: dict[str, Any]) -> bool:
-    return _current_turn(metadata).get("native_status") in core.TURN_ENDS
-
-
-def native_attempt_unsettled(metadata: dict[str, Any]) -> bool:
-    """Host termination is not proof of native completion or safe replay."""
-    return bool(metadata.get("runtime_attempt")) and (
-        not native_terminal_observed(metadata) or native_item_completion_missing(metadata)
-    )
-
-
-def native_item_completion_missing(metadata: dict[str, Any]) -> bool:
-    """Identify unfinished items on the authenticated completed native turn."""
-    turn = _current_turn(metadata)
-    return turn.get("native_status") == "completed" and any(
-        item.get("native_status") not in core.ITEM_ENDS for item in (turn.get("items") or {}).values()
-    )
+native_terminal_observed = core.native_terminal_observed
+native_attempt_unsettled = core.native_attempt_unsettled
+native_item_completion_missing = core.native_item_completion_missing
 
 
 def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:

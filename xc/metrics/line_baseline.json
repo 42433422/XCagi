@@ -1,5 +1,5 @@
 {
-  "lines": 3121151,
+  "lines": 3121105,
   "updated": "2026-12-27",
-  "note": "Centralize pending intent, progress, receipt and result decisions in Rust and remove duplicate host setup"
+  "note": "Unify qualification, route retries, checkpoint recovery and child evidence in Rust and deduplicate SQL test setup"
 }

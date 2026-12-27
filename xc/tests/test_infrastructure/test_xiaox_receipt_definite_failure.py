@@ -53,6 +53,17 @@ def _write_child(step, record, *, status, message, **node_fields):
     }
 
 
+def _repository(child, *, admission=None):
+    repository = Mock(spec=SQLAlchemyAgentRunRepository)
+    repository.get.return_value = child
+    if admission:
+        attempt, count, run_id = admission
+        repository.get_task.return_value = SimpleNamespace(
+            attempt=attempt, run_count=count, active_run_id=run_id,
+        )
+    return repository
+
+
 def _read_receipt(repository, **call):
     return receipts.read_call_receipt(XiaoxBindingStore(repository), _receipt_binding(), call)
 
@@ -209,8 +220,7 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output, 
         "summarize_verification",
         lambda run: {"accepted": False, "status": "inconclusive", "steps": []},
     )
-    repository = Mock(spec=SQLAlchemyAgentRunRepository)
-    repository.get.return_value = child
+    repository = _repository(child)
     result = _read_receipt(repository, **call)
     assert result["task_id"] == "task" and result["run_id"] == "original"
     assert result["status"] == "unknown"
@@ -243,8 +253,7 @@ def test_legacy_http_rejection_does_not_create_replay_authority(conflict):
     )
     if conflict == "other_attempt":
         child.tool_calls.append(_record(step, copy.deepcopy(output), params=step.params))
-    repository = Mock(spec=SQLAlchemyAgentRunRepository)
-    repository.get.return_value = child
+    repository = _repository(child)
     result = _read_receipt(repository, **call)
     assert result["status"] == ("failed" if conflict == "none" else "unknown")
     assert result["verified"] is False and result["retryable"] is False
@@ -276,8 +285,7 @@ def _receipt_binding():
 
 
 def test_missing_bound_child_cannot_adopt_current_attempt_or_report_claimed():
-    repository = Mock(spec=SQLAlchemyAgentRunRepository)
-    repository.get.return_value = None
+    repository = _repository(None)
     result = _read_receipt(
         repository, child_task_id="task", child_run_id="original", state="claimed", generation=1
     )
@@ -291,12 +299,7 @@ def test_missing_bound_child_cannot_adopt_current_attempt_or_report_claimed():
 
 @pytest.mark.parametrize(("attempt", "run_count"), [(2, 2), (1, 2), (2, 1)])
 def test_unbound_receipt_cannot_adopt_multiple_admissions(attempt, run_count):
-    repository = Mock(spec=SQLAlchemyAgentRunRepository)
-    repository.get_task.return_value = SimpleNamespace(
-        attempt=attempt,
-        run_count=run_count,
-        active_run_id="replacement",
-    )
+    repository = _repository(None, admission=(attempt, run_count, "replacement"))
     result = _read_receipt(repository, child_task_id="task", state="claimed", generation=1)
     assert result["status"] == "unknown"
     assert result["retryable"] is False
@@ -305,13 +308,8 @@ def test_unbound_receipt_cannot_adopt_multiple_admissions(attempt, run_count):
 
 
 def test_lost_binding_ack_can_read_only_the_single_original_admission():
-    repository = Mock(spec=SQLAlchemyAgentRunRepository)
-    repository.get_task.return_value = SimpleNamespace(
-        attempt=1,
-        run_count=1,
-        active_run_id="original",
-    )
-    repository.get.return_value = SimpleNamespace(user_id="other", metadata={})
+    foreign = SimpleNamespace(user_id="other", metadata={})
+    repository = _repository(foreign, admission=(1, 1, "original"))
     with pytest.raises(receipts.XiaoxBindingError) as exc:
         _read_receipt(repository, child_task_id="task", state="claimed", generation=1)
     assert exc.value.code == "owner_changed"

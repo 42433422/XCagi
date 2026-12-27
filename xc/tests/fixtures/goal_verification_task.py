@@ -140,6 +140,28 @@ def _review(state, *, status="verified", error_code=""):
     return {**body, "report_digest": canonical_digest(body)}
 
 
+def save_progress(state, progress, *, job=None, store=None):
+    return checkpoint.save_verification_progress(
+        state.store if store is None else store, state.run_id,
+        job_id=(state.job if job is None else job)["job_id"],
+        generation=state.generation, progress=progress,
+    )
+
+
+def interrupt_review(state):
+    return state.store.update(
+        state.run_id,
+        lambda run, metadata: checkpoint.interrupted_verification(run, metadata, cancelled=False),
+    )
+
+
+def restart_review(state, *, store=None, rows=None, output=None):
+    return checkpoint.begin_verification(
+        state.store if store is None else store, state.run_id, generation=state.generation,
+        rows=[] if rows is None else rows, output=state.output if output is None else output,
+    )
+
+
 def _finish(state, report=None, *, store=None):
     return checkpoint.finish_verification(
         store or state.store,

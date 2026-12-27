@@ -24,6 +24,8 @@ pub mod breaker;
 #[cfg(feature = "python")]
 mod complexity;
 #[cfg(feature = "python")]
+mod configuration;
+#[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
 #[cfg(feature = "python")]
@@ -287,6 +289,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     history::register(m)?;
     evolution::register(m)?;
     traffic::register(m)?;
+    configuration::register(m)?;
     context::register(m)?;
     request::register(m)?;
     model_tools::register(m)?;

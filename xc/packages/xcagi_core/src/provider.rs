@@ -7,7 +7,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::{
     intern,
     prelude::*,
-    types::{PyBytes, PyDict, PyInt, PyString, PyType},
+    types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple, PyType},
 };
 
 type Progress = (&'static str, Py<PyString>);
@@ -272,6 +272,174 @@ impl EventSequence {
     }
 }
 
+// Codex codex-client/src/retry.rs caps physical attempts. Local admission
+// refusals never touch the network and share a separate cap across routes.
+const ATTEMPTS: usize = 3;
+type Obj<'py> = Bound<'py, PyAny>;
+
+#[pyclass(module = "xcagi_core")]
+struct GatewayAttempts {
+    #[pyo3(get)]
+    index: usize,
+    identities: Py<PyList>,
+    denials: usize,
+}
+
+#[pymethods]
+impl GatewayAttempts {
+    #[new]
+    fn new(
+        primary: &Obj<'_>,
+        routes: &Bound<'_, PyTuple>,
+        authorized: &Obj<'_>,
+        active: &Obj<'_>,
+        error: &Bound<'_, PyType>,
+    ) -> PyResult<Self> {
+        let identities = PyList::empty(routes.py());
+        if (1..=ATTEMPTS).contains(&routes.len()) && routes.get_item(0)?.eq(primary)? {
+            for route in routes.iter() {
+                identities.append(route.getattr(intern!(routes.py(), "identity"))?)?;
+            }
+        }
+        if identities.is_empty() || !identities.eq(authorized)? {
+            return Err(PyErr::from_value(error.call1((
+                409,
+                "Authorized model routes no longer match this task",
+            ))?));
+        }
+        if !authorized.contains(active)? {
+            return Err(PyErr::from_value(error.call1((
+                409,
+                "The task's effective model route is no longer authorized",
+            ))?));
+        }
+        Ok(Self {
+            index: authorized.call_method1("index", (active,))?.extract()?,
+            identities: identities.unbind(),
+            denials: 0,
+        })
+    }
+
+    #[getter]
+    fn identity<'py>(&self, py: Python<'py>) -> PyResult<Obj<'py>> {
+        self.identities.bind(py).get_item(self.index)
+    }
+
+    #[classattr]
+    const LIMIT: usize = ATTEMPTS;
+
+    fn defer(
+        &mut self,
+        after: &str,
+        delay: &Obj<'_>,
+        remaining: &Obj<'_>,
+        deadline: f64,
+    ) -> PyResult<(f64, bool)> {
+        self.denials += 1;
+        let wait = delay.call1((self.denials, after))?.extract()?;
+        Ok((
+            wait,
+            self.denials < ATTEMPTS && remaining.call1((deadline,))?.gt(wait)?,
+        ))
+    }
+
+    // Verify original history both when planning and after the asynchronous
+    // wait. Provider-bound material may only retry on its existing route.
+    fn retryable(&self, attempt: usize, scope: &str, body: &Row<'_>) -> PyResult<bool> {
+        let portable = self.can_switch(body)?;
+        Ok(attempt < ATTEMPTS && (scope == "any" || (scope == "portable" && portable)))
+    }
+
+    fn advance(&mut self, body: &Row<'_>) -> PyResult<bool> {
+        let switch = self.can_switch(body)?;
+        self.index += usize::from(switch);
+        Ok(switch)
+    }
+}
+
+impl GatewayAttempts {
+    fn can_switch(&self, body: &Row<'_>) -> PyResult<bool> {
+        Ok(self.index + 1 < self.identities.bind(body.py()).len()
+            && crate::request::portable_fallback_body(body)?)
+    }
+}
+
+fn identity(value: &Obj<'_>) -> PyResult<bool> {
+    Ok(value.is_instance_of::<PyString>()
+        && (1..=256).contains(&value.len()?)
+        && value
+            .call_method0(intern!(value.py(), "isprintable"))?
+            .is_truthy()?)
+}
+
+// Persist the observed provider before deciding whether to publish its output.
+// Only a reconciled, host-validated receipt may supply the original identity.
+#[pyfunction]
+fn provider_identity(
+    call: &Row<'_>,
+    response: &Row<'_>,
+    expected: &Obj<'_>,
+    terminal: bool,
+    digest: &Obj<'_>,
+    reason: &Obj<'_>,
+    error: &Bound<'_, PyType>,
+) -> PyResult<bool> {
+    let py = call.py();
+    let reconciled = expected.is_none();
+    let id = dict_field!(response, "id");
+    if !reconciled {
+        if terminal {
+            call.set_item(
+                intern!(py, "provider_response_digest"),
+                digest.call1((response,))?,
+            )?;
+        }
+        let prior = dict_field!(call, "provider_response_id");
+        if prior.is_truthy()? && !id.eq(&prior)? {
+            return Err(PyErr::from_value(error.call1((
+                "model_response_identity_conflict",
+                "Original response identity changed",
+            ))?));
+        }
+    }
+    let model = if reconciled {
+        response.as_any().get_item("model")?
+    } else {
+        let value = dict_field!(response, "model");
+        if identity(&value)? {
+            value
+        } else {
+            response.py().None().into_bound(response.py())
+        }
+    };
+    let matches = reconciled || model.eq(expected)?;
+    call.set_item(intern!(py, "observed_model"), model)?;
+    call.set_item(intern!(py, "model_identity_verified"), matches)?;
+    if reconciled {
+        call.set_item(intern!(py, "gateway_attempts_verified"), true)?;
+        call.set_item(
+            intern!(py, "termination_reason"),
+            reason.call1((response,))?,
+        )?;
+        call.set_item(
+            intern!(py, "provider_response_digest"),
+            digest.call1((response,))?,
+        )?;
+    }
+    if identity(&id)? {
+        call.set_item(intern!(py, "provider_response_id"), id)?;
+    }
+    if terminal && !reconciled {
+        call.set_item(
+            intern!(py, "termination_reason"),
+            reason.call1((response,))?,
+        )?;
+    }
+    Ok(matches)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<GatewayAttempts>()?;
+    m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
     m.add_class::<EventSequence>()
 }

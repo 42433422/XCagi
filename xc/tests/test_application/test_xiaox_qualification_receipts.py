@@ -11,7 +11,14 @@ import pytest
 from app.application.agent_runtime import configuration, gateway
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
-from tests.test_application.test_xiaox_account_configuration import account as account
+from tests.test_application.test_xiaox_account_configuration import (
+    account as account,
+)
+from tests.test_application.test_xiaox_account_configuration import (
+    assert_probe_rejected,
+    qualify_account,
+    quota_rejection,
+)
 from tests.test_application.test_xiaox_queued_runtime import create
 
 
@@ -21,21 +28,12 @@ def unresolved_receipt(account):
     account.pending_request_id = key
     account.succeeds = False
     account.error_code = "runtime_qualification_receipt_pending"
-    with pytest.raises(configuration.RuntimeSetupError):
-        configuration.get_account_runtime_settings("41", qualify=True)
+    assert_probe_rejected()
     settings = account.attempts[0][0]
     account.receipt = {
         "client_request_id": key,
         "state": "completed",
-        "rejection": {
-            "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
-            "provider": "litellm",
-            "model": "team-model",
-            "response_model": "claude-fixture",
-            "key_source": "platform",
-            "config_revision": "7",
-            "billing_status": "released",
-        },
+        "rejection": quota_rejection("platform"),
     }
     return settings, settings.qualification_file.with_name("setup-attempt.json")
 
@@ -66,9 +64,7 @@ def test_unbound_or_incomplete_receipt_keeps_original_pending_request(
     for _ in range(2):
         status = configuration.get_account_runtime_status("41")
         assert status["qualification"] == "in_progress" and status["retry_required"] is False
-        with pytest.raises(configuration.RuntimeSetupError) as retry:
-            configuration.get_account_runtime_settings("41", qualify=True, retry=True)
-        assert retry.value.code == "runtime_qualification_receipt_pending"
+        assert_probe_rejected("runtime_qualification_receipt_pending", retry=True)
         assert attempt.read_bytes() == original
     assert len(account.attempts) == 1
 
@@ -222,22 +218,20 @@ def test_explicit_retry_reconciles_and_requalifies_in_one_call(account, unresolv
     account.succeeds = True
     account.pending_request_id = None
 
-    qualified = configuration.get_account_runtime_settings("41", qualify=True, retry=True)
+    qualified = qualify_account(retry=True)
 
     assert qualified.require_qualified() == qualified.route
     assert len(account.attempts) == 2
     assert json.loads(attempt.read_text())["pending_request_id"] is None
     assert json.loads(attempt.read_text())["state"] == "passed"
-    configuration.get_account_runtime_settings("41", qualify=True, retry=True)
+    qualify_account(retry=True)
     assert len(account.attempts) == 2
 
 
 def test_explicit_retry_does_not_reprobe_reconciled_quota_exhaustion(account, unresolved_receipt):
     _, attempt = unresolved_receipt
     account.succeeds = True
-    with pytest.raises(configuration.RuntimeSetupError) as error:
-        configuration.get_account_runtime_settings("41", qualify=True, retry=True)
-    assert error.value.code == "runtime_model_quota_exhausted"
+    assert_probe_rejected("runtime_model_quota_exhausted", retry=True)
     assert len(account.attempts) == 1
     assert json.loads(attempt.read_text())["pending_request_id"] is None
 
@@ -257,7 +251,7 @@ def test_expired_terminal_receipt_releases_the_settlement_without_manual_retry(
     account.succeeds = True
     account.pending_request_id = None
 
-    settings = configuration.get_account_runtime_settings("41", qualify=True)
+    settings = qualify_account()
 
     assert settings.require_qualified() == settings.route
     record = json.loads(attempt.read_text())
@@ -274,8 +268,7 @@ def test_missing_original_with_legacy_retry_hint_never_starts_another_qualificat
     account.receipt = {"client_request_id": "a" * 32, "state": "not_found", "retry_safe": True}
     account.succeeds = True
     account.pending_request_id = None
-    with pytest.raises(configuration.RuntimeSetupError):
-        configuration.get_account_runtime_settings("41", qualify=True)
+    assert_probe_rejected()
     assert json.loads(attempt.read_text())["pending_request_id"] == "a" * 32
     assert len(account.attempts) == 1
 
@@ -290,9 +283,7 @@ def test_confirmed_failed_receipt_does_not_repeat_automatic_requalification(
     attempt.write_text(json.dumps(record))
     account.receipt = {"client_request_id": "a" * 32, "state": "failed", "retry_safe": True}
     account.succeeds = True
-    with pytest.raises(configuration.RuntimeSetupError) as error:
-        configuration.get_account_runtime_settings("41", qualify=True)
-    assert error.value.code == "runtime_qualification_receipt_unavailable"
+    assert_probe_rejected("runtime_qualification_receipt_unavailable")
     assert len(account.attempts) == 1
     archived = json.loads(attempt.with_name("attempt-reconciled-" + "a" * 32 + ".json").read_text())
     assert archived["reconciled_request_id"] == "a" * 32
@@ -301,9 +292,7 @@ def test_confirmed_failed_receipt_does_not_repeat_automatic_requalification(
 def test_unexpired_terminal_receipt_keeps_waiting_for_its_deadline(account, unresolved_receipt):
     _, attempt = unresolved_receipt
     account.receipt = {"client_request_id": "a" * 32, "state": "failed"}
-    with pytest.raises(configuration.RuntimeSetupError) as error:
-        configuration.get_account_runtime_settings("41", qualify=True)
-    assert error.value.code == "runtime_qualification_receipt_pending"
+    assert_probe_rejected("runtime_qualification_receipt_pending")
     assert len(account.attempts) == 1
     assert json.loads(attempt.read_text())["pending_request_id"] == "a" * 32
 
@@ -319,8 +308,7 @@ def test_expired_unproven_receipt_never_starts_another_paid_qualification(
     account.receipt = {"client_request_id": "a" * 32, "state": state}
     account.succeeds = True
     account.pending_request_id = None
-    with pytest.raises(configuration.RuntimeSetupError):
-        configuration.get_account_runtime_settings("41", qualify=True)
+    assert_probe_rejected()
     assert json.loads(attempt.read_text())["pending_request_id"] == "a" * 32
     assert len(account.attempts) == 1
 
@@ -350,7 +338,7 @@ def test_expired_http_404_never_releases_the_original_request(
 def test_status_never_reuses_old_pass_over_current_failed_attempt(
     account, monkeypatch, max_age, failure
 ):
-    settings = configuration.get_account_runtime_settings("41", qualify=True)
+    settings = qualify_account()
     attempt = settings.qualification_file.with_name("setup-attempt.json")
     record = json.loads(attempt.read_text())
     code = {
@@ -375,8 +363,7 @@ def test_status_never_reuses_old_pass_over_current_failed_attempt(
         == {"pending": "in_progress", "unknown": "blocked", "quota": "failed"}[failure]
     )
     assert status["error_code"] == code
-    with pytest.raises(configuration.RuntimeSetupError):
-        configuration.get_account_runtime_settings("41", qualify=True)
+    assert_probe_rejected()
     assert attempt.read_bytes() == original
     assert len(account.attempts) == 1
 
@@ -392,9 +379,7 @@ def test_expired_unverified_receipt_retains_original_key_even_on_retry(
     account.receipt = {"client_request_id": "a" * 32, "state": state}
     account.succeeds = True
     for retry in (False, True):
-        with pytest.raises(configuration.RuntimeSetupError) as error:
-            configuration.get_account_runtime_settings("41", qualify=True, retry=retry)
-        assert error.value.code == "runtime_qualification_receipt_unknown"
+        assert_probe_rejected("runtime_qualification_receipt_unknown", retry=retry)
     assert json.loads(attempt.read_text())["pending_request_id"] == "a" * 32
     assert len(account.attempts) == 1
 
@@ -407,7 +392,7 @@ def test_expired_verified_terminal_automatically_qualifies_once_and_archives_ori
     account.receipt["rejection"]["code"] = "CODEX_UPSTREAM_CONTEXT_LIMIT"
     account.succeeds = True
     account.pending_request_id = None
-    settings = configuration.get_account_runtime_settings("41", qualify=True)
+    settings = qualify_account()
     assert settings.require_qualified() == settings.route
     assert len(account.attempts) == 2
     assert json.loads(attempt.read_text())["state"] == "passed"
@@ -425,9 +410,7 @@ def test_automatic_requalification_is_not_repeated_after_a_second_failure(
     attempt.write_text(json.dumps(record))
     account.receipt["rejection"]["code"] = "CODEX_UPSTREAM_CONTEXT_LIMIT"
     account.succeeds = True
-    with pytest.raises(configuration.RuntimeSetupError) as error:
-        configuration.get_account_runtime_settings("41", qualify=True)
-    assert error.value.code == "runtime_qualification_receipt_unavailable"
+    assert_probe_rejected("runtime_qualification_receipt_unavailable")
     assert len(account.attempts) == 1
 
 
@@ -435,7 +418,5 @@ def test_expired_verified_quota_rejection_does_not_automatically_retry(account, 
     _, attempt = unresolved_receipt
     _expire_receipt_deadline(attempt)
     account.succeeds = True
-    with pytest.raises(configuration.RuntimeSetupError) as error:
-        configuration.get_account_runtime_settings("41", qualify=True)
-    assert error.value.code == "runtime_model_quota_exhausted"
+    assert_probe_rejected("runtime_model_quota_exhausted")
     assert len(account.attempts) == 1

@@ -134,6 +134,28 @@ fn browser_observation_verified(report: &Value<'_>, output: &Value<'_>) -> PyRes
     )
 }
 
+macro_rules! attr {
+    ($obj:ident, metadata, $key:literal) => {
+        dict_field!(attr!($obj, "metadata").cast_into::<PyDict>()?, $key)
+    };
+    ($obj:ident, $name:literal) => {
+        $obj.getattr(intern!($obj.py(), $name))?
+    };
+}
+
+// Retain legacy mapping semantics but keep SQL-decoded dicts on the native path.
+fn field<'py>(row: &Value<'py>, key: &Bound<'py, PyString>) -> PyResult<Value<'py>> {
+    let py = row.py();
+    if let Ok(data) = row.cast_exact::<PyDict>() {
+        if let Some(item) = data.get_item(key)? {
+            return Ok(item);
+        }
+    } else if row.is_truthy()? {
+        return row.call_method1(intern!(py, "get"), (key,));
+    }
+    Ok(py.None().into_bound(py))
+}
+
 // Host checks are lazy. Never read preview evidence after business or surface acceptance.
 fn passed(checks: &Value<'_>) -> PyResult<bool> {
     if checks.is_none() {
@@ -147,16 +169,58 @@ fn passed(checks: &Value<'_>) -> PyResult<bool> {
     Ok(true)
 }
 
+/// The original child owns each proof. Check business scope first, then
+/// its own surface and finally a preview. Never read weaker evidence early.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 fn receipt_disposition<'py>(
     status: &str,
     unknown: bool,
     verified: bool,
-    control: bool,
     report: &Value<'py>,
-    surfaces: &Value<'py>,
-    previews: &Value<'py>,
+    steps: &Value<'py>,
+    latest: &Dict<'py>,
+    browser: &Value<'py>,
+    checks: (Value<'py>, Value<'py>, Value<'py>),
 ) -> PyResult<(String, bool, Dict<'py>, &'static str)> {
+    let py = report.py();
+    let mut control = false;
+    if verified
+        && dict_field!(report.cast::<PyDict>()?, "status").eq(intern!(py, "not_required"))?
+    {
+        for (_, record) in latest {
+            let contract = attr!(record, metadata, "verification_contract");
+            if field(&contract, intern!(py, "result_semantics"))?.eq(intern!(py, "control"))? {
+                control = true;
+                break;
+            }
+        }
+    }
+    let (owned, surface, preview) = checks;
+    let supports = |observe: bool| -> PyResult<bool> {
+        for step in steps.try_iter()? {
+            let step = step?;
+            let Some(call) = latest.get_item(attr!(step, "step_id"))? else {
+                return Ok(false);
+            };
+            let meta = attr!(call, "metadata").cast_into::<PyDict>()?;
+            let proof = dict_field!(&meta, "verification");
+            let output = attr!(call, "output");
+            let valid = if !observe {
+                preview.call1((proof, output))?.is_truthy()?
+            } else if browser.contains(attr!(step, "action"))? {
+                browser_observation_verified(&proof, &output)?
+            } else {
+                let contract = dict_field!(&meta, "verification_contract");
+                owned.call1((&proof, &contract, &output))?.is_truthy()?
+                    || surface.call1((proof, contract, output))?.is_truthy()?
+            };
+            if !valid {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
     let reconcile = status == "completed" && unknown;
     let state = match status {
         "completed" if reconcile => "unknown",
@@ -171,12 +235,12 @@ fn receipt_disposition<'py>(
     } else if business {
         ("business", "业务回执已核验")
     } else {
-        if passed(surfaces)? {
+        if !browser.is_none() && supports(true)? {
             (
                 "visible_page_assertion",
                 "原页面操作已满足冻结验收条件，外部业务效果尚未独立核验",
             )
-        } else if passed(previews)? {
+        } else if supports(false)? {
             ("preview_only", "原原生预演已核验，外部业务效果尚未独立核验")
         } else {
             ("", "原执行回执已核验，业务目标尚未独立核验")
@@ -228,15 +292,6 @@ fn receipt_identity_matches(
     );
     compare!("narrowed_allowed_actions", "draft_scope", "context_keys");
     Ok(true)
-}
-
-macro_rules! attr {
-    ($obj:ident, metadata, $key:literal) => {
-        dict_field!(attr!($obj, "metadata").cast_into::<PyDict>()?, $key)
-    };
-    ($obj:ident, $name:literal) => {
-        $obj.getattr(intern!($obj.py(), $name))?
-    };
 }
 
 fn envelopes<'py>(
@@ -299,7 +354,6 @@ fn verified_receipt_step(
 }
 
 /// A historical denial stays visible, without granting authority to replay it.
-#[pyfunction]
 fn legacy_http_rejection(
     run: &Value<'_>,
     step: &Value<'_>,
@@ -329,7 +383,6 @@ fn legacy_http_rejection(
 
 /// Preserve the frozen attempt, not the step's most recent parameters.
 /// Only the host may validate its original contract and independent report.
-#[pyfunction]
 fn settled_attempt(
     run: &Value<'_>,
     step: &Value<'_>,
@@ -367,19 +420,66 @@ fn settled_attempt(
         )
     } else {
         let proof = dict_field!(&meta, "verification");
-        let status = intern!(py, "status");
-        let verified = intern!(py, "verified");
-        let ok = if let Ok(row) = proof.cast_exact::<PyDict>() {
-            dict_field!(row, "status").eq(verified)?
-        } else {
-            proof.is_truthy()?
-                && proof
-                    .call_method1(intern!(py, "get"), (status,))?
-                    .eq(verified)?
-        };
+        let ok = field(&proof, intern!(py, "status"))?.eq(intern!(py, "verified"))?;
         ("verified_effect", ok && valid(true)?)
     };
     Ok(if confirmed { kind } else { "" })
+}
+
+fn step_for<'py>(steps: &Dict<'py>, call: &Value<'py>) -> PyResult<Value<'py>> {
+    Ok(steps
+        .get_item(attr!(call, "step_id"))?
+        .unwrap_or_else(|| steps.py().None().into_bound(steps.py())))
+}
+
+/// Raw results commit before QC. An active worker still owns verification.
+/// A blocked child must identify all pending acknowledgments before any
+/// attempt can be classified, even when the first write is unresolved.
+#[pyfunction]
+fn child_effects<'py>(
+    run: &Value<'py>,
+    steps: &Dict<'py>,
+    settled: &Dict<'py>,
+    step_outputs: &Value<'py>,
+    checks: (Value<'py>, Value<'py>, Value<'py>),
+) -> PyResult<(Bound<'py, PySet>, bool)> {
+    let py = run.py();
+    let (waiting, attest, rejected) = checks;
+    let pending = PySet::empty(py)?;
+    let state = attr!(run, "status");
+    let calls = attr!(run, "tool_calls");
+    if state.eq(intern!(py, "blocked"))? {
+        for call in calls.try_iter()? {
+            let call = call?;
+            if waiting
+                .call1((run, step_for(steps, &call)?, &call))?
+                .is_truthy()?
+            {
+                pending.add(attr!(call, "call_id"))?;
+            }
+        }
+    }
+    for call in calls.try_iter()? {
+        let call = call?;
+        let contract = attr!(call, metadata, "verification_contract");
+        if field(&contract, intern!(py, "read_only"))?.is(PyBool::new(py, true)) {
+            continue;
+        }
+        let id = attr!(call, "call_id");
+        if pending.contains(&id)? {
+            continue;
+        }
+        let step = step_for(steps, &call)?;
+        let accounted = if settled.is_empty() {
+            !settled_attempt(run, &step, &call, step_outputs, &attest, &rejected)?.is_empty()
+        } else {
+            settled.as_any().get_item(id)?.is_truthy()?
+        };
+        if !accounted && !legacy_http_rejection(run, &step, &call, step_outputs)? {
+            return Ok((pending, true));
+        }
+    }
+    Ok((pending, false))
 }
 
 /// Keep Python object identities for evidence and SQL keys. Validate all
@@ -571,18 +671,11 @@ fn rejection_history<'py>(
         }
     }
     let (attest, rejected, accepted) = checks;
-    let step_for = |call: &Value<'py>| {
-        Ok::<_, PyErr>(
-            steps
-                .get_item(attr!(call, "step_id"))?
-                .unwrap_or_else(|| py.None().into_bound(py)),
-        )
-    };
     let mut safe = true;
     for (id, call) in calls {
         let kind = settled_attempt(
             run,
-            &step_for(&call)?,
+            &step_for(steps, &call)?,
             &call,
             step_outputs,
             &attest,
@@ -614,7 +707,10 @@ fn rejection_history<'py>(
             return Ok(false);
         }
         let call = calls.as_any().get_item(id)?;
-        if !accepted.call1((run, step_for(&call)?, call))?.is_truthy()? {
+        if !accepted
+            .call1((run, step_for(steps, &call)?, call))?
+            .is_truthy()?
+        {
             return Ok(false);
         }
     }
@@ -915,8 +1011,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_execution, m)?)?;
     m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_http_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(legacy_http_rejection, m)?)?;
-    m.add_function(wrap_pyfunction!(settled_attempt, m)?)?;
+    m.add_function(wrap_pyfunction!(child_effects, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_index, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_attempts, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_snapshot_matches, m)?)?;

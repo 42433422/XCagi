@@ -10,13 +10,13 @@ import hashlib
 import json
 import logging
 import os
-import re
 import time
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import xcagi_core as core
 from filelock import FileLock, Timeout
 
 logger = logging.getLogger(__name__)
@@ -139,32 +139,13 @@ def _account_connection(owner: str) -> Connection:
 def _model_route(prepared: PreparedChatRoute) -> ModelRoute:
     prepared.assert_valid(prepared.connection)
     snapshot = prepared.snapshot
-    runtime = snapshot.get("runtime")
-    capacities = snapshot.get("model_capabilities") or {}
-    if (
-        not isinstance(runtime, dict)
-        # 平台模型快照仍可能下发历史 schema 标识，两者都表示同一 Responses 路由。
-        or runtime.get("schema") not in {"xcmax.xiaox-route.v1", "xcmax.codex-route.v1"}
-        or runtime.get("codex_version") != CODEX_VERSION
-        or runtime.get("gateway_kind") != "market"
-        or runtime.get("failover_policy") != "disabled"
-        or any(
-            key not in runtime
-            for key in ("upstream_vendor", "response_model", "max_model_calls", "max_request_bytes")
-        )
-        or not isinstance(snapshot.get("route_token"), str)
-        or not snapshot["route_token"]
-        or not snapshot.get("config_revision")
-        or snapshot.get("key_source") not in {"platform", "user_override"}
-        or not isinstance(capacities, dict)
-        or any(
-            type(capacities.get(key)) is not int for key in ("context_window", "max_output_tokens")
-        )
-    ):
+    contract = core.market_route_contract(snapshot, CODEX_VERSION)
+    if contract is None:
         raise RuntimeSetupError(
             "runtime_configuration_required",
             "当前模型缺少 Xiaox 运行信息，请在模型设置中核对上游模型、容量和 Responses 支持。",
         )
+    runtime, capacities = contract
     try:
         return ModelRoute(
             base_url=prepared.connection.platform_url.rstrip("/") + "/v1",
@@ -247,9 +228,7 @@ def _qualified_settings(
             upgrade = False
             try:
                 require_qualified()
-                previous = read_qualification_attempt(attempt, qualification)
-                if _attempt_blocks_qualification(previous, settings):
-                    raise RuntimePolicyError("Current qualification receipt is not successful")
+                previous = _accepted_journal(settings, attempt, qualification)
                 if journal_settings.qualification_ack_recoverable(previous):
                     previous.update(state="passed", qualified_at=time.time(), recovered_ack=True)
                     _write_private(attempt, json.dumps(previous))
@@ -267,44 +246,19 @@ def _qualified_settings(
             except RuntimePolicyError:
                 pass  # Probe the unqualified route.
             previous = read_qualification_attempt(attempt, qualification)
-            if previous.get("pending_request_id") and not _attempt_binding_changed(
-                previous, settings
-            ):
-                diagnostic: dict[str, str] = {}
-                current = _check_qualification_receipt(route, previous, diagnostic=diagnostic)
-                if current != previous:
-                    _persist_reconciled_attempt(attempt, previous, current)
-                # After a verified terminal and an expired deadline, allow at
-                # most one fresh automatic probe. Missing evidence never authorizes retry.
-                if not (
-                    current.get("pending_request_id") is None
-                    and current.get("error_code") == "runtime_qualification_receipt_unavailable"
-                    and (retry or current.get("receipt_timeout_released") is True)
-                ):
-                    raise _qualification_failure(
-                        current, retry_hint=retry_hint, receipt_problem=diagnostic.get("reason", "")
-                    )
-                previous = current
-            if (
-                previous
-                and not retry
-                and previous.get("receipt_timeout_released") is not True
-                and previous.get("model_attempted") is not False
-                and not _attempt_binding_changed(previous, settings)
-                and not (
-                    upgrade
-                    and previous.get("state") == "passed"
-                    and previous.get("route_identity") == route.identity
-                )
-            ):
-                raise _qualification_failure(previous, retry_hint=retry_hint)
-            automatic_receipt_retry_used = (
-                not _attempt_binding_changed(previous, settings)
-                and (
-                    previous.get("automatic_receipt_retry_used") is True
-                    or (not retry and previous.get("receipt_timeout_released") is True)
-                )
+            diagnostic: dict[str, str] = {}
+            decision, automatic_receipt_retry_used = core.qualification_probe(
+                previous, route, qualification_host_identity, retry, upgrade, False
             )
+            if decision == "reconcile":
+                previous = _reconcile_attempt(route, attempt, previous, diagnostic)
+                decision, automatic_receipt_retry_used = core.qualification_probe(
+                    previous, route, qualification_host_identity, retry, upgrade, True
+                )
+            if decision != "probe":
+                raise _qualification_failure(
+                    previous, retry_hint=retry_hint, receipt_problem=diagnostic.get("reason", "")
+                )
             _private_directory(qualification.parent)
             binding = {
                 "route_identity": route.identity,
@@ -599,9 +553,7 @@ def _account_runtime_inputs(
         qualification_file=evidence_root / "qualification.json",
         turn_timeout_seconds=_turn_timeout_seconds(),
     )
-    if forced_applied and not _allow_forced:
-        pass
-    elif forced_applied and not settings.qualification_file.is_file() and not allow_unqualified_forced:
+    if forced_applied and not settings.qualification_file.is_file() and not allow_unqualified_forced:
         # 强制模型必须已有 Responses 流式协议的验收凭证，否则回退到账号默认路由。
         return _account_runtime_inputs(
             owner, previous, selected_candidate=selected_candidate, _allow_forced=False
@@ -714,33 +666,23 @@ def get_account_runtime_settings(
     return settings
 
 
-def _attempt_binding_changed(attempt: dict, settings: RuntimeSettings) -> bool:
-    # An unidentified/interrupted legacy attempt is never proof that a retry is safe.
-    previous_host, previous_route = attempt.get("host_identity"), attempt.get("route_identity")
-    return bool(
-        isinstance(previous_host, dict)
-        and set(previous_host) == {"git_sha", "system", "machine"}
-        and isinstance(previous_host.get("git_sha"), str)
-        and re.fullmatch(r"[0-9a-f]{40}", previous_host["git_sha"])
-        and all(
-            isinstance(previous_host.get(key), str) and previous_host[key].strip()
-            for key in ("system", "machine")
-        )
-        and isinstance(previous_route, str)
-        and re.fullmatch(r"[0-9a-f]{64}", previous_route)
-        and attempt.get("state") in {"passed", "failed"}
-        and settings.route is not None
-        and (
-            previous_route != settings.route.identity
-            or previous_host != qualification_host_identity()
-        )
-    )
+def _accepted_journal(settings: RuntimeSettings, attempt: Path, qualification: Path) -> dict:
+    journal = read_qualification_attempt(attempt, qualification)
+    if (journal.get("pending_request_id") or journal.get("state") == "failed") and not (
+        core.qualification_superseded(journal, settings.route, qualification_host_identity, False)
+    ):
+        raise RuntimePolicyError("Current qualification receipt is not successful")
+    return journal
 
 
-def _attempt_blocks_qualification(previous: dict, settings: RuntimeSettings) -> bool:
-    return bool(previous.get("pending_request_id") or previous.get("state") == "failed") and not (
-        _attempt_binding_changed(previous, settings)
-    )
+def _reconcile_attempt(
+    route: ModelRoute, attempt: Path, previous: dict, diagnostic: dict[str, str]
+) -> dict:
+    """Reconcile only the original request, under the caller's existing setup lock."""
+    current = _check_qualification_receipt(route, previous, diagnostic=diagnostic)
+    if current != previous:
+        _persist_reconciled_attempt(attempt, previous, current)
+    return current
 
 
 def _validate_storage(settings: RuntimeSettings, *, create: bool = False) -> None:
@@ -804,9 +746,7 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
     def read() -> dict[str, Any]:
         try:
             settings.require_qualified()
-            journal = read_qualification_attempt(attempt, qualification)
-            if _attempt_blocks_qualification(journal, settings):
-                raise RuntimePolicyError("Current qualification receipt is not successful")
+            journal = _accepted_journal(settings, attempt, qualification)
             if not attempt.exists():
                 status["freshness"] = "unknown"
             elif qualification_refresh_due(journal):
@@ -818,43 +758,27 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
                 raise QualificationUpgradeRequired("Qualification freshness expired")
         except RuntimePolicyError as exc:
             previous = read_qualification_attempt(attempt, qualification)
-            if _attempt_binding_changed(previous, settings) or (
-                isinstance(exc, QualificationUpgradeRequired)
-                and previous.get("state") == "passed"
-                and settings.route is not None
-                and previous.get("route_identity") == settings.route.identity
+            if core.qualification_superseded(
+                previous, settings.route, qualification_host_identity,
+                isinstance(exc, QualificationUpgradeRequired),
             ):
                 return status
             if previous:
                 diagnostic: dict[str, str] = {}
                 if previous.get("pending_request_id") and settings.route is not None:
-                    current = _check_qualification_receipt(
-                        settings.route, previous, diagnostic=diagnostic
-                    )
-                    if current != previous:
-                        _persist_reconciled_attempt(attempt, previous, current)
-                    previous = current
+                    previous = _reconcile_attempt(settings.route, attempt, previous, diagnostic)
                 failure = _qualification_failure(
                     previous, receipt_problem=diagnostic.get("reason", "")
                 )
                 if failure.receipt_problem:
                     status["receipt_problem"] = failure.receipt_problem
-                state = "interrupted" if previous.get("state") == "interrupted" else "failed"
-                if previous.get("pending_request_id"):
-                    state = (
-                        "in_progress"
-                        if failure.code == "runtime_qualification_receipt_pending"
-                        else "blocked"
-                    )
+                state, retry = core.qualification_failure_state(previous, failure.code)
                 status.update(
-                    qualification="required" if previous.get("model_attempted") is False else state,
+                    qualification=state,
                     error_code=failure.code,
                     message=str(failure),
                     checks=failure.checks,
-                    retry_required=(
-                        previous.get("model_attempted") is not False
-                        and not previous.get("pending_request_id")
-                    ),
+                    retry_required=retry,
                 )
             return status
         status.update(

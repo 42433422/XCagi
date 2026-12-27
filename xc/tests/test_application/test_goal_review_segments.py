@@ -20,6 +20,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 )
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.goal_verification_task import interrupt_review, restart_review, save_progress
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_goal_review import goal, receipt, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
@@ -325,9 +326,7 @@ def _begin_hierarchy_review(state):
         },
         generation=state.generation,
     )
-    state.job = checkpoint.begin_verification(
-        state.store, state.run_id, generation=state.generation, rows=[], output=state.output
-    )
+    state.job = restart_review(state)
 
 
 @pytest.mark.parametrize("with_hierarchy", [False, True])
@@ -366,25 +365,10 @@ def test_segment_checkpoint_survives_sql_reopen_even_if_next_request_was_in_prog
             }
         ),
     )
-    checkpoint.save_verification_progress(
-        state.store,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        progress={"state": "requesting", "review_segments": segment_state},
-    )
-    state.store.update(
-        state.run_id,
-        lambda run, metadata: checkpoint.interrupted_verification(run, metadata, cancelled=False),
-    )
+    save_progress(state, {"state": "requesting", "review_segments": segment_state})
+    interrupt_review(state)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
-    job = checkpoint.begin_verification(
-        reopened,
-        state.run_id,
-        generation=state.generation,
-        rows=[],
-        output=state.output,
-    )
+    job = restart_review(state, store=reopened)
     assert job["job_id"] == state.job["job_id"]
     assert job["review_segments"] == segment_state and job["attempts"] == 2
     persisted = reopened.get(state.run_id).run

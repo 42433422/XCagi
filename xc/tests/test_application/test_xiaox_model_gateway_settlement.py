@@ -29,16 +29,6 @@ from tests.fixtures.xiaox_model_gateway import gateway as gateway
 from tests.fixtures.xiaox_model_gateway import post
 
 
-def rate_limit_once(app, calls, response, *, decode=False, retry_after=None):
-    def respond(request):
-        if len(calls) == 1:
-            headers = {"retry-after": retry_after} if retry_after else {}
-            return httpx.Response(429, headers=headers)
-        return httpx.Response(200, json=response)
-
-    provider.mock(app, calls, respond, decode=decode)
-
-
 def test_connect_failure_retries_on_same_route_and_charges_each_attempt_once(gateway):
     client, store, calls, response, app = gateway
 
@@ -64,7 +54,7 @@ def test_429_rejection_retries_with_original_task_deadline(gateway):
     client, store, calls, response, app = gateway
     deadline = store.binding.metadata["deadline_at"]
 
-    rate_limit_once(app, calls, response, retry_after="0")
+    provider.rate_limit(app, calls, response, retry_after="0")
     assert post(client).status_code == 200 and len(calls) == 2
     assert store.binding.metadata["deadline_at"] == deadline
     first = next(iter(store.binding.metadata["model_requests"].values()))
@@ -85,8 +75,7 @@ def test_uncertain_provider_failure_never_replays_request(gateway, failure):
 
     provider.mock(app, calls, uncertain)
     assert post(client).status_code == 502 and len(calls) == 1
-    assert store.binding.metadata["model_reconciliation_required"] is True
-    assert post(client).status_code == 409 and len(calls) == 1
+    provider.assert_replay_blocked(gateway)
     assert store.run.metadata["runtime_failure_kind"] in {
         "transport_unknown",
         "provider_unavailable",
@@ -146,11 +135,7 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
     use_model_transport(app, successful)
 
     def invoke(token):
-        return client.post(
-            MODEL_PATH,
-            headers={"authorization": f"Bearer {token}"},
-            json={"model": route.model, "input": "test"},
-        )
+        return post(client, auth_token=token, model=route.model)
 
     assert invoke(grant.model_token).status_code == 200
     assert invoke(grant.model_token).status_code == 200
@@ -280,20 +265,12 @@ def test_account_missing_settlement_blocks_tools_and_requires_reconciliation(
     control["receipt"] = False
     if zero_usage:
         response["usage"] = dict.fromkeys(response["usage"], 0)
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__execute_action",
-            "call_id": "must-not-run",
-            "arguments": "{}",
-        }
-    ]
+    response["output"] = [provider.tool_call("must-not-run")]
     received = post(client, model="enterprise/local-agent", stream=stream)
     assert received.status_code == (200 if stream else 409)
     assert "must-not-run" not in received.text
-    assert store.binding.metadata["model_reconciliation_required"] is True
-    assert post(client, model="enterprise/local-agent").status_code == 409
-    assert len(calls) == 1 and ledger.get_model_wallet("71")["balance_units"] == 100
+    provider.assert_replay_blocked(market_gateway, model="enterprise/local-agent")
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
 
 
 @pytest.mark.parametrize("status,unknown", [(401, False), (409, True), (502, True)])
@@ -310,8 +287,7 @@ def test_account_gateway_distinguishes_nonstarted_rejection_from_pending_receipt
     assert bool(store.binding.metadata.get("model_reconciliation_required")) is unknown
     assert ledger.get_model_wallet("71")["balance_units"] == 100
     if unknown:
-        assert post(client, model="enterprise/local-agent").status_code == 409
-        assert len(calls) == 1
+        provider.assert_replay_blocked(market_gateway, model="enterprise/local-agent")
 
 
 def test_market_409_records_bounded_upstream_error_for_reconciliation(market_gateway):
@@ -326,8 +302,7 @@ def test_market_409_records_bounded_upstream_error_for_reconciliation(market_gat
     assert call["diagnostic"]["upstream_error"] == (
         '{"code":"concurrent_limit","message":"account has a pending request"}'
     )
-    assert post(client, model="enterprise/local-agent").status_code == 409
-    assert len(calls) == 1
+    provider.assert_replay_blocked(market_gateway, model="enterprise/local-agent")
 
 
 def test_model_request_deadline_is_one_clock_for_headers_retries_and_reads(monkeypatch):
@@ -458,21 +433,6 @@ def test_real_http_slow_headers_and_body_share_bounded_phase_deadlines(
         assert store.binding.metadata["model_reconciliation_required"]
         assert post(client).status_code == 409
         assert received == ["/v1/responses"]
-
-
-@pytest.mark.asyncio
-async def test_disconnect_during_backoff_stops_the_original_request():
-    from starlette.requests import Request
-
-    from app.infrastructure.xiaox.model_gateway import _wait_for_model_retry
-
-    async def disconnected():
-        return {"type": "http.disconnect"}
-
-    request = Request({"type": "http"}, receive=disconnected)
-    started = time.monotonic()
-    assert not await _wait_for_model_retry(request, 60)
-    assert time.monotonic() - started < 0.1
 
 
 @pytest.fixture
@@ -619,12 +579,7 @@ def test_plain_business_file_identifiers_do_not_block_a_self_contained_tool_hist
     body = {
         "tools": [{"parameters": {"properties": {"file_id": {"type": "string"}}}}],
         "input": [
-            {
-                "type": "function_call",
-                "call_id": "c1",
-                "name": "mcp__xcmax__task_evidence",
-                "arguments": '{"file_id":"business-id"}',
-            },
+            provider.tool_call("c1", "mcp__xcmax__task_evidence", arguments='{"file_id":"business-id"}'),
             {
                 "type": "function_call_output",
                 "call_id": "c1",
@@ -650,7 +605,7 @@ def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(
     monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "2")
     primary, backup = authorize_backup(app, store, max_output_tokens=8000, max_model_calls=100)
     store.binding.metadata["runtime_config"]["max_model_calls"] = 2
-    rate_limit_once(app, calls, {**response, "model": backup.model}, decode=True)
+    provider.rate_limit(app, calls, {**response, "model": backup.model}, decode=True)
     assert post(client).status_code == 200
     assert [item["max_output_tokens"] for item in calls] == [primary.max_output_tokens] * 2
     assert post(client).status_code == 429
@@ -672,7 +627,7 @@ def test_fallback_retry_leaves_verification_inside_original_call_ceiling(
     }
     reserve(store.run, metadata, calls=4, seconds=60)
 
-    rate_limit_once(app, calls, response, decode=True)
+    provider.rate_limit(app, calls, response, decode=True)
     refused = post(client)
     assert refused.status_code == 429 and "reserved" in refused.text
     assert len(calls) == 1 and len(metadata["model_requests"]) == 3
@@ -697,7 +652,7 @@ def test_verification_fallback_keeps_job_receipt_and_actual_route_observation(
     reserve(store.run, metadata, calls=8, seconds=60)
     reviewing(store.run, metadata)
 
-    rate_limit_once(app, calls, {**response, "model": backup.response_model}, decode=True)
+    provider.rate_limit(app, calls, {**response, "model": backup.response_model}, decode=True)
     assert post_review(client).status_code == 200
     attempts = list(metadata["model_requests"].values())
     assert [row["model"] for row in attempts] == [primary.model, backup.model]

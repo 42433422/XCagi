@@ -20,6 +20,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 from app.domain.task_lifecycle.goal_review_models import GoalReview, goal_review_spans
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.goal_verification_task import interrupt_review, restart_review, save_progress
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_goal_review import freeze_inventory, goal, receipt, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
@@ -151,13 +152,7 @@ def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_c
     verifier.replies = state.replies
 
     def progress(value):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            progress=value,
-        )
+        save_progress(state, value)
         if value["state"] == crash_at and value["batch_id"] == (
             "batch-0" if crash_at == "batch_completed" else "batch-1"
         ):
@@ -173,14 +168,9 @@ def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_c
         )
     calls_before = len(verifier.requests)
     assert calls_before == (1 if crash_at == "batch_completed" else 2)
-    state.store.update(
-        state.run_id,
-        lambda run, metadata: checkpoint.interrupted_verification(run, metadata, cancelled=False),
-    )
+    interrupt_review(state)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
-    job = checkpoint.begin_verification(
-        reopened, state.run_id, generation=state.generation, rows=state.rows, output=state.output
-    )
+    job = restart_review(state, store=reopened, rows=state.rows)
     assert len(job["batch_checkpoint"]["reports"]) == 1
     assert job["batch_checkpoint"]["input"] == checkpoint.review_input_identity(job)
     if hierarchy:
@@ -196,13 +186,7 @@ def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_c
         rows=state.rows,
         output=state.output,
         replay_response=replay,
-        on_progress=lambda value: checkpoint.save_verification_progress(
-            reopened,
-            state.run_id,
-            job_id=job["job_id"],
-            generation=state.generation,
-            progress=value,
-        ),
+        on_progress=lambda value: save_progress(state, value, store=reopened, job=job),
     )
     assert report["accepted"] and len(report["review"]["goals"]) == 130
     assert len(verifier.requests) == 3
@@ -226,13 +210,7 @@ def test_persisted_source_batches_reject_changed_input_or_revoked_authority(
     state = _large_sql_review(review_task, verifier)
 
     def progress(value):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            progress=value,
-        )
+        save_progress(state, value)
         if value["state"] == "batch_completed":
             raise ProcessLost("persisted first batch")
 
@@ -259,9 +237,7 @@ def test_persisted_source_batches_reject_changed_input_or_revoked_authority(
         with state.actor.factory.begin() as db:
             db.get(User, state.actor.user_id).is_active = False
         with pytest.raises(XiaoxBindingError):
-            checkpoint.begin_verification(
-                state.store, state.run_id, generation=state.generation, rows=[], output=state.output
-            )
+            restart_review(state)
         assert len(verifier.requests) == 1
         return
     if changed in {"goal", "tenant"}:
@@ -351,13 +327,7 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
                 ),
             )
             raise ProcessLost("gateway settled correction before coordinator observation")
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            progress=value,
-        )
+        save_progress(state, value)
         if value["state"] == "response_received" and value["attempt"] == 2:
             raise ProcessLost("crash after saving correction, before comparing verdicts")
 
@@ -371,18 +341,9 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
             on_progress=progress,
         )
     assert len(verifier.requests) == 2
-    state.store.update(
-        state.run_id,
-        lambda run, metadata: checkpoint.interrupted_verification(run, metadata, cancelled=False),
-    )
+    interrupt_review(state)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
-    job = checkpoint.begin_verification(
-        reopened,
-        state.run_id,
-        generation=state.generation,
-        rows=[],
-        output=state.output,
-    )
+    job = restart_review(state, store=reopened)
     assert job["review_repair"]["review"]["goals"][1]["status"] == "unmet"
     if replay_origin == "progress":
         replay = job["progress"]
@@ -504,13 +465,7 @@ def test_changed_input_starts_a_new_job_without_the_old_repair(review_task, veri
     state.store.update(
         state.run_id, lambda run, _metadata: run.metadata[JOB_KEY].update(review_repair=context)
     )
-    job = checkpoint.begin_verification(
-        state.store,
-        state.run_id,
-        generation=state.generation,
-        rows=[],
-        output=state.output + " 新成稿。",
-    )
+    job = restart_review(state, output=state.output + " 新成稿。")
     assert job["job_id"] != state.job["job_id"]
     assert "review_repair" not in job
     assert job["attempts"] == 1
@@ -649,13 +604,7 @@ def test_sql_input_drift_blocks_a_second_request_from_a_detached_binding(
         return consumed
 
     def progress(value):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            progress=value,
-        )
+        save_progress(state, value)
         if value["state"] == "response_received" and value["attempt"] == 1:
 
             def change_live_input(run, metadata):

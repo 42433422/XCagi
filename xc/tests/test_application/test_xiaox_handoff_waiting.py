@@ -17,21 +17,21 @@ from app.infrastructure.xiaox.receipt_projection import (
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
+from tests.test_routes.test_xiaox_receipt_projection import (
+    _assert_execution_counts,
+    _defer_child_readback,
+    _queue_original_parent,
+)
 
 
 def _refresh_parent(state):
     return refresh_xiaox_receipts(state.repository.get(state.parent_id), repository=state.repository)
 
 
-def _resume_once(state):
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-
-
 def _assert_completed_once(state):
     parent = state.drain(state.parent_id)
     assert parent.status == "completed", parent.final_output
-    assert state.effect_count() == state.resume_count == 1
+    _assert_execution_counts(state, resumes=1)
 
 
 @pytest.mark.parametrize("outcome", ["completed", "unknown"])
@@ -119,7 +119,7 @@ def test_unversioned_unknown_receipt_still_requires_reconciliation(receipt_task)
     assert stored.metadata["calls"][completed["call_id"]]["state"] == "unknown"
     assert stored.run.metadata["non_retryable"] is True
     assert stored.run.metadata["recovery"]["state"] == "manual_reconciliation_required"
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
 
 @pytest.mark.parametrize("action", ["cancel", "pause"])
@@ -135,7 +135,7 @@ def test_late_child_receipt_does_not_resume_a_controlled_parent(receipt_task, ac
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
     assert state.repository.get(state.parent_id).status == expected
     assert state.queue.get(state.parent_id).state == expected
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
 
 def test_live_dispatcher_wakes_only_original_parent_once(receipt_task):
@@ -161,7 +161,7 @@ def test_live_dispatcher_wakes_only_original_parent_once(receipt_task):
         dispatcher._coordinator = None
         dispatcher.stop(timeout=10)
     assert state.drain(state.parent_id).status == "completed"
-    assert state.effect_count() == state.resume_count == 1
+    _assert_execution_counts(state, resumes=1)
 
 
 def test_failed_wakeup_commit_is_recovered_once_after_repository_reopen(receipt_task, monkeypatch):
@@ -185,10 +185,10 @@ def test_failed_wakeup_commit_is_recovered_once_after_repository_reopen(receipt_
     assert not parent.metadata["runtime_requests"]
     assert not parent.metadata.get("_xiaox_queued_request")
     assert state.queue.get(state.parent_id).state == "waiting_approval"
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
     monkeypatch.setattr(state.queue, "enqueue_in_session", enqueue)
-    _resume_once(state)
+    _queue_original_parent(state.repository)
     _assert_completed_once(state)
 
 
@@ -220,27 +220,17 @@ def test_two_scanners_enqueue_one_continuation_from_the_same_sql_parent(receipt_
     parent = state.repository.get(state.parent_id)
     assert len(parent.metadata["runtime_requests"]) == 1
     assert state.queue.get(parent.run_id).state == "queued"
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
     _assert_completed_once(state)
 
 
 def test_restart_preserves_pending_readback_and_wakes_the_original_parent(
     receipt_task, monkeypatch
 ):
-    from app.application.agent_orchestrator import verification_readback
-
     state = receipt_task
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
     state.outcome, state.acknowledged_success = "pending", True
-    readback = verification_readback.verify_independent_result
-    source_ready = False
-
-    def delayed_readback(**kwargs):
-        if not source_ready:
-            return {"status": "inconclusive", "code": "source_pending", "checks": []}
-        return readback(**kwargs)
-
-    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
+    verify_child = _defer_child_readback(state, monkeypatch)
     state.complete_child()
     child = state.repository.get(state.child_id)
     assert child.status == "blocked" and child.metadata["recovery"]["state"] == "result_pending"
@@ -252,15 +242,11 @@ def test_restart_preserves_pending_readback_and_wakes_the_original_parent(
     assert state.repository.get(parent.run_id).to_dict() == before
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
     assert state.effect_count() == 1
-    source_ready = True
-    response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
-    child = state.drain(state.child_id)
+    child = verify_child()
     assert child.status == "completed"
 
     # The dispatcher scan resumes without another user message or result GET.
-    _resume_once(state)
+    _queue_original_parent(state.repository)
     _assert_completed_once(state)
     assert len(state.repository.get(state.child_id).tool_calls) == 1
 
@@ -308,7 +294,7 @@ def test_parked_queue_label_alone_cannot_exempt_an_interrupted_parent(
     parent = state.repository.get(state.parent_id)
     assert parent.status in {"unknown", "failed"}
     assert parent.metadata["interrupted"]["error_code"] == "interrupted_by_restart"
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
 
 def _synchronous_parent_with_settled_child(state):
@@ -319,7 +305,7 @@ def _synchronous_parent_with_settled_child(state):
     assert state.queue.get(state.parent_id) is None
     assert not parent.metadata["xiaox_runtime"]["coordinator_active"]
     assert parent.metadata["xiaox_runtime"]["revoked"] is True
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
     return parent
 
 
@@ -336,7 +322,7 @@ def _new_state_transitions(current, previous):
 def test_synchronous_parent_first_queue_resumes_original_thread_once(receipt_task):
     state = receipt_task
     original = _synchronous_parent_with_settled_child(state)
-    _resume_once(state)
+    _queue_original_parent(state.repository)
     queued = state.repository.get(state.parent_id)
     assert queued.status == state.queue.get(state.parent_id).state == "queued"
     assert state.queue.get(state.parent_id).execution_count == 0
@@ -360,7 +346,7 @@ def test_synchronous_parent_first_queue_resumes_original_thread_once(receipt_tas
         ("queued", "running"),
         ("running", "completed"),
     ]
-    assert state.resume_count == state.effect_count() == 1
+    _assert_execution_counts(state, resumes=1)
 
 
 def _continuation_snapshot(state, *, keep_timestamp=False):
@@ -394,7 +380,7 @@ def test_deleted_original_queue_is_not_a_first_synchronous_admission(receipt_tas
     assert before[1] is None and before[3]["history"]
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
     assert _continuation_snapshot(state) == before
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 @pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
@@ -429,7 +415,7 @@ def test_first_synchronous_queue_preserves_independent_gates(receipt_task, pendi
     assert before[0]["status"] == "running" and before[1] is None
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
     assert _continuation_snapshot(state) == before
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 def _assert_insert_rollback(state, monkeypatch, *, before_insert=None, after_insert=None):
@@ -469,12 +455,12 @@ def test_first_synchronous_queue_insert_rolls_back_before_a_single_retry(receipt
 
     _assert_insert_rollback(state, monkeypatch, after_insert=interrupt)
     assert state.queue.get(state.parent_id) is None
-    assert state.resume_count == 0 and state.effect_count() == 1
-    _resume_once(state)
+    _assert_execution_counts(state)
+    _queue_original_parent(state.repository)
     completed = state.drain(state.parent_id)
     assert completed.status == "completed", completed.final_output
     assert completed.final_output["xiaox_result"]["business_completed"] is True
-    assert state.resume_count == state.effect_count() == 1
+    _assert_execution_counts(state, resumes=1)
 
 
 @pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
@@ -510,7 +496,7 @@ def test_first_synchronous_queue_cannot_replace_a_concurrent_admission(
     assert execution.execution_count == int(leased)
     assert bool(execution.lease_owner) is leased
     assert not state.repository.get(state.parent_id).metadata["runtime_requests"]
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 @pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
@@ -530,7 +516,7 @@ def test_first_synchronous_queue_rechecks_control_after_admission_read(
     _assert_insert_rollback(state, monkeypatch, before_insert=publish_control)
     command = state.repository.latest_task_control(state.parent_id)
     assert (command.action, command.status) == (action, "requested")
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 @pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
@@ -561,7 +547,7 @@ def test_first_synchronous_queue_rechecks_child_execution_after_projection(
     assert state.queue.get(state.child_id).to_dict() == child_before
     with state.actor.factory() as db:
         assert SessionBook(db).get("agent", str(state.actor.tenant_id), state.child_id) == control
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
@@ -663,16 +649,16 @@ def test_damaged_handoff_preserves_parent_until_original_restored(receipt_task, 
         parent = state.repository.get(state.parent_id)
         assert refresh_xiaox_receipts(parent, repository=state.repository).status == parent.status
         assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
     assert state.queue.get(state.parent_id).state == "waiting_approval"
     with state.actor.factory.begin() as db:
         row = db.get(AgentRunRecord, state.parent_id)
         assert row.payload_json == damaged
         row.payload_json = original
 
-    _resume_once(state)
+    _queue_original_parent(state.repository)
     assert state.drain(state.parent_id).status == "completed"
-    assert state.effect_count() == state.resume_count == 1
+    _assert_execution_counts(state, resumes=1)
 
 
 @pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
@@ -692,4 +678,4 @@ def test_synchronous_handoff_rejects_unrepresentable_time_without_replaying(rece
             _synchronous_continuation_calls(damaged)
         assert error.value.code == "runtime_budget_exhausted"
     assert state.queue.get(state.parent_id) is None
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)

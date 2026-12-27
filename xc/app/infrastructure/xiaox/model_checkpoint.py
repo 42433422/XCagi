@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from xcagi_core import replay_review_call, unique_unknown_request
+import xcagi_core as core
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_runtime.goal_admission import INVENTORY_KEY, review_input_identity
@@ -15,53 +15,15 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_verified,
 )
 from app.domain.task_lifecycle.goal_review_models import reviews_at_delivery
-from app.infrastructure.xiaox.lifecycle import native_attempt_unsettled, native_terminal_observed
+from app.infrastructure.xiaox.lifecycle import native_attempt_unsettled
 
-
-def missing_reconciled_inventory_response(call: dict[str, Any]) -> bool:
-    """Older readbacks settled the model request without publishing its inventory checkpoint."""
-    return (
-        call.get("state") == "completed"
-        and call.get("purpose") == "execution"
-        and bool(call.get("inventory_job_id"))
-        and isinstance(call.get("reconciled_response"), dict)
-        and "inventory_response" not in call
-        and "inventory_response_digest" not in call
-    )
+missing_reconciled_inventory_response = core.missing_reconciled_inventory_response
 
 
 def original_model_response(
     call: dict[str, Any], terminal: Any, response_model: str
 ) -> dict[str, Any] | None:
-    """Require the platform's terminal response to match every known original response witness."""
-    if (
-        not isinstance(terminal, dict)
-        or terminal.get("model") != response_model
-        or call.get("observed_model") not in (None, "", response_model)
-        or terminal.get("status") not in ("completed", "failed", "incomplete")
-        or terminal.get("fallback_used")
-        or terminal.get("_fallback_used")
-        or (
-            call.get("provider_response_id")
-            and terminal.get("id") != call["provider_response_id"]
-        )
-    ):
-        return None
-    digest = canonical_digest(terminal)
-    if (
-        ("provider_response_digest" in call and call["provider_response_digest"] != digest)
-        or (
-            "reconciled_response" in call
-            and canonical_digest(call["reconciled_response"]) != digest
-        )
-        or any(
-            (field in call and canonical_digest(call[field]) != digest)
-            or (field + "_digest" in call and call[field + "_digest"] != digest)
-            for field in ("verification_response", "inventory_response")
-        )
-    ):
-        return None
-    return terminal
+    return core.original_model_response(call, terminal, response_model, canonical_digest)
 
 
 def _checkpoint_kind(run: Any, call: dict, rows: list[dict]) -> str:
@@ -73,51 +35,19 @@ def _checkpoint_kind(run: Any, call: dict, rows: list[dict]) -> str:
     if call.get("gateway_kind") != "market" or not call.get("receipt_endpoint"):
         return ""
     if call.get("purpose") == "verification":
-        job = run.metadata.get(JOB_KEY) or {}
-        checkpoint = job.get("batch_checkpoint")
-        batch_id = (
-            f"batch-{len(checkpoint.get('reports') or [])}"
-            if isinstance(checkpoint, dict)
-            else None
-        )
-        if (
-            call.get("verification_batch_id") == batch_id
-            and (job.get("progress") or {}).get("batch_id") == batch_id
-            and native_terminal_observed(runtime)
-            and job.get("state") in {"pending", "running"}
-            and job.get("generation") == runtime.get("generation")
-            and call.get("verification_job_id") == job.get("job_id")
-            and call.get("verification_input_digest") == job.get("input_digest")
-            and job.get("version") == call.get("verification_version") == VERIFIER_VERSION
-            and job.get("job_id")
-            and job.get("input_digest")
-        ):
-            return "verification"
+        kind, key = "verification", JOB_KEY
     elif (
         call.get("purpose") == "execution"
         and not run.metadata.get(JOB_KEY)
         and not reviews_at_delivery(run.metadata.get("runtime_goal_contract") or {})
+        and not rows
+        and not run.tool_calls
     ):
-        job = run.metadata.get(INVENTORY_KEY) or {}
-        phase = job.get("phase")
-        if "batch" in job:
-            phase = f"{phase}:{job['batch']}"
-        if (
-            not rows
-            and not run.tool_calls
-            and not runtime.get("runtime_attempt")
-            and not runtime.get("thread_id")
-            and job.get("state") == "running"
-            and job.get("generation") == runtime.get("generation")
-            and job.get("job_id")
-            and call.get("inventory_job_id") == job["job_id"]
-            and phase
-            and call.get("inventory_phase") == phase
-            and job.get("request_digest")
-            and call.get("inventory_request_digest") == job["request_digest"]
-        ):
-            return "inventory"
-    return ""
+        kind, key = "inventory", INVENTORY_KEY
+    else:
+        return ""
+    job = run.metadata.get(key) or {}
+    return kind if core.checkpoint_matches(job, runtime, call, VERIFIER_VERSION) else ""
 
 
 def pending_model_checkpoint(run: Any, rows: list[dict]) -> str:
@@ -130,7 +60,7 @@ def pending_model_checkpoint(run: Any, rows: list[dict]) -> str:
         or runtime.get("waiting_input")
     ):
         return ""
-    key = unique_unknown_request(calls)
+    key = core.unique_unknown_request(calls)
     return key if key is not None and _checkpoint_kind(run, calls[key], rows) else ""
 
 
@@ -151,15 +81,7 @@ def settled_model_checkpoint(run: Any, rows: list[dict], request_id: str) -> boo
         return False
     call = (runtime.get("model_requests") or {}).get(request_id) or {}
     kind = _checkpoint_kind(run, call, rows)
-    terminal = call.get("reconciled_response")
-    return bool(
-        kind
-        and call.get("state") == "completed"
-        and call.get("model_identity_verified") is True
-        and isinstance(terminal, dict)
-        and call.get(f"{kind}_response") == terminal
-        and call.get(f"{kind}_response_digest") == canonical_digest(terminal)
-    )
+    return bool(kind) and core.settled_checkpoint(call, kind, canonical_digest)
 
 
 def record_checkpoint_rejection(run: Any, request_id: str, call: dict) -> None:
@@ -240,7 +162,7 @@ def verification_replay_response(binding: Any, job: dict, *, verification_only: 
 
     batch = job.get("batch_checkpoint")
     batch_id = f"batch-{len(batch.get('reports') or [])}" if batch else None
-    call = replay_review_call(
+    call = core.replay_review_call(
         job, calls, batch_id, VERIFIER_VERSION, canonical_digest, checkpoint if pinned else None
     )
     if call is None:

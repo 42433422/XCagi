@@ -8,6 +8,7 @@ import math
 import re
 from typing import Any
 
+import xcagi_core
 from xcagi_core import artifact_proofs, receipt_agreement, verified_files
 
 from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
@@ -614,10 +615,7 @@ def receipt_settled_failure(row: dict[str, Any]) -> bool:
 
 
 def model_unsettled(metadata: dict[str, Any]) -> bool:
-    return bool(metadata.get("model_reconciliation_required")) or any(
-        isinstance(request, dict) and request.get("state") in {"reserved", "unknown"}
-        for request in (metadata.get("model_requests") or {}).values()
-    )
+    return xcagi_core.model_unsettled(metadata, strict=False)
 
 
 def classification_metadata(run: Any) -> dict[str, Any]:

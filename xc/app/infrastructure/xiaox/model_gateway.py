@@ -29,13 +29,15 @@ from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
 from xcagi_core import (
     EventSequence,
+    GatewayAttempts,
     gateway_rejection,
     gateway_settlement,
     gateway_terminal,
     model_requests_unsettled,
-    model_response_scope,
     prepare_provider_request,
+    provider_identity,
     response_usage,
+    retain_model_response,
 )
 from xcagi_core import portable_fallback_body as _portable_fallback_body
 
@@ -246,10 +248,6 @@ def _inventory_context(run: Any, metadata: dict, body: dict, job: str) -> dict:
         raise HTTPException(403, str(exc)) from exc
 
 
-def _identity(value: Any) -> str | None:
-    return value if isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable() else None
-
-
 def _record_input(call: dict, usage: dict) -> None:
     call.setdefault("_context_input_receipt", {
         "basis": "responses.usage.input_tokens",
@@ -285,8 +283,9 @@ def _claim(
         config = binding.metadata.get("runtime_config") or {}
         primary = config.get("route_identity")
         authorized = config.get("authorized_model_routes", [primary])
-        wrong_model = route.identity == primary and config.get("model") != route.model
-        if wrong_model or not isinstance(authorized, list) or route.identity not in authorized:
+        identity = route.identity  # Recheck inside the fresh grant, then bind that exact route.
+        wrong_model = identity == primary and config.get("model") != route.model
+        if wrong_model or not isinstance(authorized, list) or identity not in authorized:
             raise HTTPException(409, "The configured gateway no longer matches this task")
         admit_model_call(None, profile="xiaox", kwargs={"model": route.model})
 
@@ -372,7 +371,7 @@ def _claim(
             calls[request_id] = {
                 "state": "reserved",
                 **frozen_context_fields(
-                    route.identity, route.context_window, metadata, prepared_body
+                    identity, route.context_window, metadata, prepared_body
                 ),
                 "reserved_units": reserve,
                 **({"patch_token_reservation": patch_reservation} if patch_limit else {}),
@@ -384,7 +383,7 @@ def _claim(
                 "attempt": attempt,
                 "started_at": time.time(),
                 "trace_id": ensure_run_trace(run, live=False)["trace_id"],
-                "route_identity": route.identity,
+                "route_identity": identity,
                 "receipt_scope": {
                     name: getattr(route, name)
                     for name in PlatformModelReceiptScope.__dataclass_fields__
@@ -410,7 +409,7 @@ def _claim(
             # The SDK thread keeps its original logical model. Persist the
             # actual route so its later opaque history never goes back to the
             # previous provider after a successful switch or a host restart.
-            run.metadata["runtime_effective_model_route"] = route.identity
+            run.metadata["runtime_effective_model_route"] = identity
 
         update = partial(
             store.update, binding.run_id, generation=binding.metadata.get("generation")
@@ -508,15 +507,10 @@ def _finish(
             call.setdefault(field, original)
             call["gateway_receipt_state"] = "completed"
             if reconciled_response is not None:
-                call.update(
-                    observed_model=reconciled_response["model"],
-                    model_identity_verified=True,
-                    gateway_attempts_verified=True,
-                    termination_reason=termination_reason(reconciled_response),
-                    provider_response_digest=canonical_digest(reconciled_response),
+                provider_identity(
+                    call, reconciled_response, None, True, canonical_digest,
+                    termination_reason, ModelGatewayContractError,
                 )
-                if response_id := _identity(reconciled_response.get("id")):
-                    call["provider_response_id"] = response_id
             if reconciled_rejection is not None:
                 kind, reason = _REFUSALS.get(
                     reconciled_rejection["code"], _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED]
@@ -534,22 +528,10 @@ def _finish(
                     "已核对原模型终态与计量，未重放调用",
                     {"model_request_id": request_id},
                 )
-        prefix = model_response_scope(call, state)
-        response = verification_response if prefix == "verification" else inventory_response
-        if prefix and response is not None:
-            # Keep a settled read-only response before publishing to the caller.
-            # Losing that connection never requires a second metered request.
-            response_key, digest_key = f"{prefix}_response", f"{prefix}_response_digest"
-            digest = canonical_digest(response)
-            if (digest_key in call and call[digest_key] != digest) or (
-                response_key in call and canonical_digest(call[response_key]) != digest
-            ):
-                raise ModelGatewayContractError(
-                    f"{prefix}_response_conflict",
-                    "A settled independent review response cannot change",
-                )
-            call.setdefault(response_key, response)
-            call.setdefault(digest_key, digest)
+        retain_model_response(
+            call, state, verification_response, inventory_response, canonical_digest,
+            ModelGatewayContractError,
+        )
         if terminal:
             return
         if (
@@ -693,21 +675,13 @@ async def forward_responses(request: Request):
     if binding.run_id != getattr(request.app.state, "xiaox_run_id", None):
         raise HTTPException(403, "Runtime model authorization belongs to another task")
     routes = tuple(getattr(request.app.state, "xiaox_model_routes", (primary,)))
+    primary_identity = primary.identity
     authorized = (binding.metadata.get("runtime_config") or {}).get(
-        "authorized_model_routes", [primary.identity]
+        "authorized_model_routes", [primary_identity]
     )
-    if (
-        not 1 <= len(routes) <= 3
-        or routes[0] != primary
-        or [item.identity for item in routes] != authorized
-    ):
-        raise HTTPException(409, "Authorized model routes no longer match this task")
-    active = binding.run.metadata.get("runtime_effective_model_route", primary.identity)
-    if active not in authorized:
-        raise HTTPException(409, "The task's effective model route is no longer authorized")
-    route_index = authorized.index(active)
-    expected_active_route = active
-    route = routes[route_index]
+    expected_active_route = binding.run.metadata.get("runtime_effective_model_route", primary_identity)
+    attempts = GatewayAttempts(primary, routes, authorized, expected_active_route, HTTPException)
+    route = routes[attempts.index]
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -718,7 +692,7 @@ async def forward_responses(request: Request):
         request_digest = canonical_digest(requested_body)
         body = _prepare_body(requested_body, primary)  # Keep the SDK's original contract.
         requested_body["max_output_tokens"] = body["max_output_tokens"]
-        if route_index:
+        if attempts.index:
             body = _prepare_body({**requested_body, "model": route.model}, route)
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, "Invalid Responses request") from exc
@@ -776,7 +750,7 @@ async def forward_responses(request: Request):
         logger.warning("model trace initialization unavailable (%s)", type(exc).__name__)
 
     def route_fields() -> dict:
-        return {"provider_id": route.provider_id, "model": route.model, "route_identity": route.identity}
+        return {"provider_id": route.provider_id, "model": route.model, "route_identity": attempts.identity}
 
     def observe(method: str, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -788,7 +762,7 @@ async def forward_responses(request: Request):
                         {
                             "gen_ai.system": route.provider_id,
                             "gen_ai.request.model": route.model,
-                            "xcagi.route_identity": route.identity,
+                            "xcagi.route_identity": attempts.identity,
                         }
                     )
                     observation.span.add_event(
@@ -945,18 +919,14 @@ async def forward_responses(request: Request):
         else:
             reserve_model_usage(usage_key=usage_key, usage_scope=scope, **params)
 
-    def can_change_route() -> bool:
-        return route_index + 1 < len(routes) and _portable_fallback_body(requested_body)
-
     async def retry_route(delay: float) -> bool:
-        nonlocal route_index, route, body, request_phase
+        nonlocal route, body, request_phase
         request_phase = "backoff"
         if not await _wait_for_model_retry(request, delay):
             return False
-        if not can_change_route():  # Recheck the actual request after backoff.
+        if not attempts.advance(requested_body):
             return True
-        route_index += 1
-        route = routes[route_index]
+        route = routes[attempts.index]
         body = _prepare_body({**requested_body, "model": route.model}, route)
         require_capabilities(route, body)
         route.token()
@@ -1074,26 +1044,18 @@ async def forward_responses(request: Request):
                 platform_receipt = response.get("xcagi")
                 if not isinstance(platform_receipt, dict):
                     raise ModelReservationError("Platform terminal settlement receipt is missing")
-            observed = _identity(response.get("model"))
-            matches = observed == route.response_model
             measured = response_usage(response) if final else None
+            matches = False
 
             def record(run: Any, metadata: dict[str, Any]) -> None:
+                nonlocal matches
                 call = metadata["model_requests"][request_id]
-                if final:
-                    call["provider_response_digest"] = canonical_digest(response)
-                response_id = response.get("id")
-                if call.get("provider_response_id") and response_id != call["provider_response_id"]:
-                    raise ModelGatewayContractError(
-                        "model_response_identity_conflict", "Original response identity changed"
-                    )
-                call.update(observed_model=observed, model_identity_verified=matches)
-                if _identity(response_id):
-                    call["provider_response_id"] = response_id
-                if final:
-                    call["termination_reason"] = termination_reason(response)
-                    if matches and measured is not None:
-                        _record_input(call, measured)
+                matches = provider_identity(
+                    call, response, route.response_model, final, canonical_digest,
+                    termination_reason, ModelGatewayContractError,
+                )
+                if matches and measured is not None:
+                    _record_input(call, measured)
                 call["duration_ms"] = round((time.monotonic() - attempt_started) * 1000, 1)
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
@@ -1113,8 +1075,7 @@ async def forward_responses(request: Request):
                 )
             return measured
 
-        admission_retries_left = 2  # Shared by all physical attempts in this request group.
-        for attempt in range(1, 4):
+        for attempt in range(1, attempts.LIMIT + 1):
             attempt_started = time.monotonic()
             request_id = "model_" + uuid.uuid4().hex
             usage_key = f"xiaox:{binding.run_id}:{request_id}"
@@ -1159,14 +1120,14 @@ async def forward_responses(request: Request):
                     )
                 except admission_errors as exc:
                     close_slot(exc)
-                    delay = retry_delay(3 - admission_retries_left, str(exc.retry_after))
-                    will_retry = admission_retries_left > 0 and request_remaining(deadline) > delay
-
+                    delay, will_retry = attempts.defer(
+                        str(exc.retry_after), retry_delay, request_remaining, deadline
+                    )
                     await record_event(
                         "runtime.model.admission_deferred" if will_retry else "runtime.model.admission_denied",
                         "模型暂时无法准入，正在等待重试" if will_retry else "模型准入重试未获放行",
                         request_group=request_group,
-                        route_identity=route.identity,
+                        route_identity=attempts.identity,
                         failure_kind=exc.code,
                         retry_after_seconds=delay,
                         retryable=will_retry,
@@ -1174,7 +1135,6 @@ async def forward_responses(request: Request):
                     )
                     if not will_retry:
                         raise
-                    admission_retries_left -= 1
                     request_phase = "backoff"
                     if not await _wait_for_model_retry(request, delay):
                         return Response(status_code=499)
@@ -1183,7 +1143,7 @@ async def forward_responses(request: Request):
             claimed = True
             observe("attempt", request_id, attempt)
             observed_requests[request_id] = None
-            expected_active_route = route.identity
+            expected_active_route = attempts.identity
             await anyio.to_thread.run_sync(reserve_usage)
             # The platform reserves and settles its wallet. _claim still checks
             # the original task's accumulated budget and model-call ceiling.
@@ -1233,7 +1193,7 @@ async def forward_responses(request: Request):
                     raise
                 await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE, "failed")
                 finished = True
-                if attempt == 3:
+                if attempt == attempts.LIMIT:
                     raise
                 await close_attempt()
                 delay = retry_delay(attempt)
@@ -1302,8 +1262,7 @@ async def forward_responses(request: Request):
                 retry_policy.retry_after_seconds(upstream.headers.get("retry-after"))
                 if upstream.status_code == 429 else None
             )
-            portable = can_change_route()
-            if attempt < 3 and (retry == "any" or (retry == "portable" and portable)):
+            if attempts.retryable(attempt, retry, requested_body):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     await close_attempt()

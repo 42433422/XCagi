@@ -5,12 +5,58 @@ import copy
 import httpx
 import pytest
 
+from app.application.market_llm.protocols import Connection
 from app.infrastructure.billing import model_usage as ledger
+from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
 from tests.test_application.test_xiaox_model_gateway import gateway as gateway
 from tests.test_application.test_xiaox_model_gateway import post
 from tests.test_application.test_xiaox_model_gateway_settlement import (
     market_gateway as market_gateway,
 )
+
+
+def _interrupted(gateway):
+    client, store, calls, response, _, control = gateway
+    control["status"] = 503
+    assert post(client, model="enterprise/local-agent").status_code == 502
+    key, original = next(iter(store.binding.metadata["model_requests"].items()))
+    store.run.status = "blocked"
+    return store, calls, response, key, original
+
+
+def _mock_reads(monkeypatch, read, connection=None):
+    def original_connection(owner):
+        return Connection("http://127.0.0.1:9876", "original-account-session", None, 5)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        "app.application.agent_runtime.configuration._account_connection",
+        connection or original_connection,
+    )
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(read), **kw)
+    )
+
+
+def _settled_reads(monkeypatch, key, terminal, *, upper):
+    reads = []
+    headers = {"X-XCMax-Upstream-Attempts": "1", "X-XCMax-Upstream-Fallbacks": "0"}
+
+    def read(request):
+        reads.append(request)
+        assert request.method == "GET" and request.url.path.endswith("/" + key)
+        return httpx.Response(
+            200,
+            json={
+                "state": "completed",
+                "client_request_id": key,
+                "response": terminal,
+                "headers": headers if upper else {k.lower(): v for k, v in headers.items()},
+            },
+        )
+
+    _mock_reads(monkeypatch, read)
+    return reads
 
 
 def _original_billing_receipt(key, usage):
@@ -89,14 +135,8 @@ def test_repository_preserves_original_inventory_checkpoint(gateway, change):
 def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
     market_gateway, monkeypatch, defect
 ):
-    from app.application.market_llm.protocols import Connection
-    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
 
-    client, store, calls, response, app, control = market_gateway
-    control["status"] = 503
-    assert post(client, model="enterprise/local-agent").status_code == 502
-    key, original = next(iter(store.binding.metadata["model_requests"].items()))
-    store.run.status = "blocked"
+    store, calls, response, key, original = _interrupted(market_gateway)
     execution_context = defect in {"execution_context", "existing_execution_context"}
     original.update(
         purpose="execution" if execution_context else "verification",
@@ -143,7 +183,6 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
     if defect == "unverified_attempts":
         headers.clear()
     reads = []
-    real_client = httpx.Client
 
     def read(request):
         reads.append(request)
@@ -178,13 +217,7 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
             },
         )
 
-    monkeypatch.setattr(
-        "app.application.agent_runtime.configuration._account_connection",
-        lambda owner: Connection("http://127.0.0.1:9876", "original-account-session", None, 5),
-    )
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(read), **kw)
-    )
+    _mock_reads(monkeypatch, read)
     if defect == "active_during_settlement":
         from app.infrastructure.billing import model_reservation
 
@@ -257,43 +290,12 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
 def test_invalid_reconciled_model_output_fails_once_without_retry_loop(
     market_gateway, monkeypatch, caplog, name, args
 ):
-    from app.application.market_llm.protocols import Connection
-    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
 
-    client, store, calls, response, _, control = market_gateway
-    control["status"] = 503
-    assert post(client, model="enterprise/local-agent").status_code == 502
-    key, original = next(iter(store.binding.metadata["model_requests"].items()))
-    store.run.status = "blocked"
+    store, calls, response, key, original = _interrupted(market_gateway)
     item = {"type": "function_call", "name": name, "arguments": args, "call_id": "bad"}
     receipt = _original_billing_receipt(key, response["usage"])
     terminal = dict(response, output=[item], xcagi=receipt)
-    reads = []
-    real_client = httpx.Client
-
-    def read(request):
-        reads.append(request)
-        assert request.method == "GET" and request.url.path.endswith("/" + key)
-        return httpx.Response(
-            200,
-            json={
-                "state": "completed",
-                "client_request_id": key,
-                "response": terminal,
-                "headers": {
-                    "X-XCMax-Upstream-Attempts": "1",
-                    "X-XCMax-Upstream-Fallbacks": "0",
-                },
-            },
-        )
-
-    monkeypatch.setattr(
-        "app.application.agent_runtime.configuration._account_connection",
-        lambda owner: Connection("http://127.0.0.1:9876", "original-account-session", None, 5),
-    )
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(read), **kw)
-    )
+    reads = _settled_reads(monkeypatch, key, terminal, upper=True)
     reconcile_model_receipts(store, store.run)
     assert original["state"] == "failed"
     assert not store.binding.metadata["model_reconciliation_required"]
@@ -311,14 +313,9 @@ def test_missing_draft_slows_only_original_reads_and_still_settles_once(
     import time
     from types import SimpleNamespace
 
-    from app.application.market_llm.protocols import Connection
     from app.infrastructure.xiaox import receipt_projection
 
-    client, store, calls, response, _, control = market_gateway
-    control["status"] = 503
-    assert post(client, model="enterprise/local-agent").status_code == 502
-    key, original = next(iter(store.binding.metadata["model_requests"].items()))
-    store.run.status = "blocked"
+    store, calls, response, key, original = _interrupted(market_gateway)
     reads = []
     now = time.time()
     terminal = {**response, "xcagi": _original_billing_receipt(key, response["usage"])}
@@ -335,14 +332,7 @@ def test_missing_draft_slows_only_original_reads_and_still_settles_once(
             )
         return httpx.Response(200, json=payload)
 
-    real_client = httpx.Client
-    monkeypatch.setattr(
-        "app.application.agent_runtime.configuration._account_connection",
-        lambda owner: Connection("http://127.0.0.1:9876", "original-account-session", None, 5),
-    )
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(read), **kw)
-    )
+    _mock_reads(monkeypatch, read)
     monkeypatch.setattr(
         receipt_projection, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
     )
@@ -380,10 +370,8 @@ def test_interrupted_goal_inventory_consumes_original_response_once(
         advance_goal_inventory,
         inventory_recovery_ready,
     )
-    from app.application.market_llm.protocols import Connection
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.infrastructure.xiaox.model_gateway import MODEL_PATH
-    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
     from tests.fixtures.xiaox_goal_review import response as model_response
     from tests.test_application.test_goal_obligation_inventory import _inventory_phase
 
@@ -413,29 +401,7 @@ def test_interrupted_goal_inventory_consumes_original_response_once(
         }
     )["output"]
     terminal = {**response, "output": output, "xcagi": receipt}
-    reads = []
-
-    def read(request):
-        reads.append(request)
-        assert request.method == "GET" and request.url.path.endswith("/" + key)
-        return httpx.Response(
-            200,
-            json={
-                "client_request_id": key,
-                "state": "completed",
-                "response": terminal,
-                "headers": {"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"},
-            },
-        )
-
-    real_client = httpx.Client
-    monkeypatch.setattr(
-        "app.application.agent_runtime.configuration._account_connection",
-        lambda owner: Connection("http://127.0.0.1:9876", "original-account-session", None, 5),
-    )
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(read), **kw)
-    )
+    reads = _settled_reads(monkeypatch, key, terminal, upper=False)
     assert not inventory_recovery_ready(store.run)
     reconcile_model_receipts(store, store.run)
     if historical:
@@ -481,8 +447,6 @@ def test_original_receipt_guard_never_dispatches_or_releases_unknown(
     import time
 
     from app.application.agent_runtime.configuration import RuntimeSetupError
-    from app.application.market_llm.protocols import Connection
-    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
 
     client, store, calls, _, _, control = market_gateway
     control["status"] = 503
@@ -521,13 +485,7 @@ def test_original_receipt_guard_never_dispatches_or_releases_unknown(
             },
         )
 
-    original_client = httpx.Client
-    monkeypatch.setattr(
-        "app.application.agent_runtime.configuration._account_connection", connection
-    )
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: original_client(transport=httpx.MockTransport(read), **kw)
-    )
+    _mock_reads(monkeypatch, read, connection)
     reconcile_model_receipts(store, store.run)
     assert call["state"] == "unknown"
     assert len(calls) == 1 and not store.run.llm_calls
@@ -561,7 +519,6 @@ def test_quota_exhaustion_without_an_authorized_backup_never_spends_retry_calls(
     ],
 )
 def test_invalid_historical_request_metadata_never_crashes_scan(gateway, monkeypatch, corruption):
-    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
 
     _, store, calls, _, _ = gateway
     store.binding.metadata["model_requests"] = corruption

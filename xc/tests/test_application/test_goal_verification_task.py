@@ -18,6 +18,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStor
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import _finish as _finish
 from tests.fixtures.goal_verification_task import _review as _review
+from tests.fixtures.goal_verification_task import interrupt_review, restart_review, save_progress
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
@@ -33,21 +34,8 @@ def test_checkpoint_and_settled_progress_survive_a_new_sql_repository(review_tas
         "response": response,
         "response_digest": canonical_digest(response),
     }
-    checkpoint.save_verification_progress(
-        state.store,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        progress=progress,
-    )
-    state.store.update(
-        state.run_id,
-        lambda run, metadata: checkpoint.interrupted_verification(
-            run,
-            metadata,
-            cancelled=False,
-        ),
-    )
+    save_progress(state, progress)
+    interrupt_review(state)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     original = state.store.get(state.run_id).run
     recovered = reopened.get(state.run_id).run
@@ -115,9 +103,7 @@ def test_batch_checkpoint_cannot_drop_or_replace_original_hierarchy_identity(rev
         },
         generation=state.generation,
     )
-    job = checkpoint.begin_verification(
-        state.store, state.run_id, generation=state.generation, rows=[], output=state.output
-    )
+    job = restart_review(state)
     assert job["hierarchy_digest"]
     progress = {
         "state": "requesting",
@@ -125,26 +111,14 @@ def test_batch_checkpoint_cannot_drop_or_replace_original_hierarchy_identity(rev
         "batch_id": "batch-0",
         "batch_checkpoint": {"input": checkpoint.review_input_identity(job), "reports": []},
     }
-    checkpoint.save_verification_progress(
-        state.store,
-        state.run_id,
-        job_id=job["job_id"],
-        generation=state.generation,
-        progress=progress,
-    )
+    save_progress(state, progress, job=job)
     invalid = copy.deepcopy(progress)
     if mutation == "missing":
         invalid["batch_checkpoint"]["input"].pop("hierarchy_digest")
     else:
         invalid["batch_checkpoint"]["input"]["hierarchy_digest"] = "0" * 64
     with pytest.raises(XiaoxBindingError, match="核验批次不属于原任务输入"):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=job["job_id"],
-            generation=state.generation,
-            progress=invalid,
-        )
+        save_progress(state, invalid, job=job)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     retained = reopened.get(state.run_id).run.metadata[JOB_KEY]
     assert retained["progress"] == progress
@@ -190,13 +164,7 @@ def test_late_progress_cannot_change_a_canonical_terminal_review_checkpoint(
     state.store.update(state.run_id, lambda run, _metadata: setattr(run, "status", run_status))
     before = state.repository.get(state.run_id)
     with pytest.raises(XiaoxBindingError):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            progress={"state": "response_received", "response": {"id": "late-response"}},
-        )
+        save_progress(state, {"state": "response_received", "response": {"id": "late-response"}})
     after = state.repository.get(state.run_id)
     assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
     assert after.status == before.status == run_status
@@ -370,13 +338,7 @@ def test_third_recoverable_timeout_is_explicitly_exhausted_and_cannot_claim_agai
     report = _review(state, status="unavailable", error_code="goal_verification_timeout")
     for attempt in range(1, 4):
         if attempt > 1:
-            state.job = checkpoint.begin_verification(
-                state.store,
-                state.run_id,
-                generation=state.generation,
-                rows=[],
-                output=state.output,
-            )
+            state.job = restart_review(state)
         result = _finish(state, report)
         assert result["attempts"] == attempt
         assert result["state"] == ("pending" if attempt < 3 else "blocked")
@@ -386,13 +348,7 @@ def test_third_recoverable_timeout_is_explicitly_exhausted_and_cannot_claim_agai
     assert saved.metadata[JOB_KEY]["output"] == state.output
     assert not checkpoint.resumable_verification(saved, [], now=time.time() + 120)
     with pytest.raises(XiaoxBindingError) as exhausted:
-        checkpoint.begin_verification(
-            state.store,
-            state.run_id,
-            generation=state.generation,
-            rows=[],
-            output=state.output,
-        )
+        restart_review(state)
     assert exhausted.value.code == "goal_verification_budget_exhausted"
 
 
@@ -659,13 +615,7 @@ def test_expired_worker_lease_cannot_publish_a_late_semantic_verdict(review_task
     claimed = XiaoxBindingStore(
         _ClaimedRuntimeRepository(state.repository, execution, "original-verifier")
     )
-    checkpoint.save_verification_progress(
-        claimed,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        progress={"state": "requesting"},
-    )
+    save_progress(state, {"state": "requesting"}, store=claimed)
     before = state.repository.get(state.run_id)
     report = _review(state)
     with state.actor.factory.begin() as db:

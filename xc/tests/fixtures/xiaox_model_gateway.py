@@ -111,10 +111,10 @@ def gateway(tmp_path, monkeypatch):
         yield client, store, calls, response, app
 
 
-def post(client, **body):
+def post(client, *, auth_token="model-secret", **body):
     return client.post(
         MODEL_PATH,
-        headers={"authorization": "Bearer model-secret"},
+        headers={"authorization": f"Bearer {auth_token}"},
         json={"model": "local-agent", "input": "test", **body},
     )
 
@@ -158,6 +158,23 @@ def mock(app, calls, reply, *, decode=False, client=None):
         app.state.xiaox_http_client_factory = lambda **kw: client(
             transport=httpx.MockTransport(handle), **kw
         )
+
+
+def rate_limit(app, calls, response, *, refusals=1, decode=False, retry_after=None):
+    def respond(request):
+        if len(calls) <= refusals:
+            headers = {"retry-after": retry_after} if retry_after else {}
+            return httpx.Response(429, headers=headers)
+        return httpx.Response(200, json=response)
+
+    mock(app, calls, respond, decode=decode)
+
+
+def assert_replay_blocked(gateway, **body):
+    client, store, calls, *_ = gateway
+    assert store.binding.metadata["model_reconciliation_required"] is True
+    assert post(client, **body).status_code == 409
+    assert len(calls) == 1
 
 
 async def cancel_after_dispatch(app, calls, timeout, *, client=None):

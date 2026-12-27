@@ -1,6 +1,10 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted provider checks, retry limits and recovery boundaries from
+config/src/config_toml.rs, model-provider-info/src/lib.rs, codex-client/src/retry.rs,
+core/src/tools/parallel.rs and core/src/session/rollout_reconstruction.rs.
+Platform qualification, billing witnesses and original child effects remain XCAGI rules.
 XCAGI compared core/src/session/mod.rs, ext/goal/src/runtime.rs, core/src/agent/status.rs
 and core/src/session/rollout_reconstruction.rs for pending inputs, budget and terminal events.
 Business fields, per-revision evidence and reservation settlement are XCAGI-specific.

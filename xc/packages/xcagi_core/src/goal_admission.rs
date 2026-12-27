@@ -337,7 +337,155 @@ fn unique_unknown_request<'py>(calls: &Value<'py>) -> PyResult<Option<Value<'py>
     Ok(found)
 }
 
+/// A late response may only fill in missing evidence. Unlike a fresh model
+/// response, it must agree with every earlier witness, including legacy jobs.
+#[pyfunction]
+fn original_model_response<'py>(
+    call: &Row<'py>,
+    terminal: &Value<'py>,
+    response_model: &Value<'py>,
+    digest: &Value<'py>,
+) -> PyResult<Option<Row<'py>>> {
+    let Ok(row) = terminal.cast::<PyDict>() else {
+        return Ok(None);
+    };
+    let observed = dict_field!(call, "observed_model");
+    let id = dict_field!(call, "provider_response_id");
+    if !dict_field!(row, "model").eq(response_model)?
+        || !(observed.is_none() || observed.eq("")? || observed.eq(response_model)?)
+        || !matches!(
+            dict_field!(row, "status").extract::<&str>(),
+            Ok("completed" | "failed" | "incomplete")
+        )
+        || dict_field!(row, "fallback_used").is_truthy()?
+        || dict_field!(row, "_fallback_used").is_truthy()?
+        || (id.is_truthy()? && !dict_field!(row, "id").eq(id)?)
+    {
+        return Ok(None);
+    }
+    let stamp = digest.call1((row,))?;
+    for (key, raw) in [
+        ("provider_response_digest", false),
+        ("reconciled_response", true),
+        ("verification_response", true),
+        ("verification_response_digest", false),
+        ("inventory_response", true),
+        ("inventory_response_digest", false),
+    ] {
+        if let Some(value) = call.get_item(key)? {
+            let expected = if raw { digest.call1((value,))? } else { value };
+            if !expected.eq(&stamp)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(row.clone()))
+}
+
+#[pyfunction]
+fn missing_reconciled_inventory_response(call: &Row<'_>) -> PyResult<bool> {
+    Ok(text(call, "state", "completed")?
+        && text(call, "purpose", "execution")?
+        && dict_field!(call, "inventory_job_id").is_truthy()?
+        && child(call, "reconciled_response")?.is_some()
+        && !call.contains("inventory_response")?
+        && !call.contains("inventory_response_digest")?)
+}
+
+/// Like Codex select_input_compaction, resume only at the current complete
+/// boundary. XCAGI requires a matching job generation, phase and input.
+#[pyfunction]
+fn checkpoint_matches(
+    job: &Row<'_>,
+    runtime: &Row<'_>,
+    call: &Row<'_>,
+    version: &Value<'_>,
+) -> PyResult<bool> {
+    if text(call, "purpose", "verification")? {
+        let batch = dict_field!(job, "batch_checkpoint");
+        let index = if let Ok(saved) = batch.cast::<PyDict>() {
+            let reports = dict_field!(saved, "reports");
+            let n = if reports.is_truthy()? {
+                reports.len()?
+            } else {
+                0
+            };
+            format!("batch-{n}").into_pyobject(job.py())?.into_any()
+        } else {
+            job.py().None().into_bound(job.py())
+        };
+        if !dict_field!(call, "verification_batch_id").eq(&index)? {
+            return Ok(false);
+        }
+        let progress = dict_field!(job, "progress");
+        let progress_id = if progress.is_truthy()? {
+            crate::agent_turn::read_field(&progress, pyo3::intern!(job.py(), "batch_id").as_any())?
+        } else {
+            job.py().None().into_bound(job.py())
+        };
+        if !progress_id.eq(index)? || !crate::agent_turn::native_terminal_observed(runtime)? {
+            return Ok(false);
+        }
+        let state = dict_field!(job, "state");
+        state.hash()?;
+        Ok((state.eq("pending")? || state.eq("running")?)
+            && dict_field!(job, "generation").eq(dict_field!(runtime, "generation"))?
+            && matches_review(job, call, false)?
+            && dict_field!(job, "version").eq(version)?
+            && dict_field!(call, "verification_version").eq(version)?
+            && dict_field!(job, "job_id").is_truthy()?
+            && dict_field!(job, "input_digest").is_truthy()?)
+    } else {
+        let phase = dict_field!(job, "phase");
+        let phase = if let Some(batch) = job.get_item("batch")? {
+            format!("{phase}:{batch}")
+                .into_pyobject(job.py())?
+                .into_any()
+        } else {
+            phase
+        };
+        Ok(text(call, "purpose", "execution")?
+            && !dict_field!(runtime, "runtime_attempt").is_truthy()?
+            && !dict_field!(runtime, "thread_id").is_truthy()?
+            && text(job, "state", "running")?
+            && dict_field!(job, "generation").eq(dict_field!(runtime, "generation"))?
+            && dict_field!(job, "job_id").is_truthy()?
+            && dict_field!(call, "inventory_job_id").eq(dict_field!(job, "job_id"))?
+            && phase.is_truthy()?
+            && dict_field!(call, "inventory_phase").eq(phase)?
+            && dict_field!(job, "request_digest").is_truthy()?
+            && dict_field!(call, "inventory_request_digest")
+                .eq(dict_field!(job, "request_digest"))?)
+    }
+}
+
+#[pyfunction]
+fn settled_checkpoint(call: &Row<'_>, kind: &str, digest: &Value<'_>) -> PyResult<bool> {
+    if !text(call, "state", "completed")? || !flag(call, "model_identity_verified", true)? {
+        return Ok(false);
+    }
+    let Some(raw) = child(call, "reconciled_response")? else {
+        return Ok(false);
+    };
+    let (body, stamp) = match kind {
+        "verification" => (
+            dict_field!(call, "verification_response"),
+            dict_field!(call, "verification_response_digest"),
+        ),
+        "inventory" => (
+            dict_field!(call, "inventory_response"),
+            dict_field!(call, "inventory_response_digest"),
+        ),
+        _ => return Ok(false),
+    };
+    Ok(body.eq(&raw)? && stamp.eq(digest.call1((raw,))?)?)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(original_model_response, m)?)?;
+    m.add_function(wrap_pyfunction!(missing_reconciled_inventory_response, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(settled_checkpoint, m)?)?;
     m.add_function(wrap_pyfunction!(segment_proof_error, m)?)?;
     m.add_function(wrap_pyfunction!(replay_review_call, m)?)?;
     m.add_function(wrap_pyfunction!(unique_unknown_request, m)?)?;

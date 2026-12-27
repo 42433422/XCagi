@@ -180,9 +180,7 @@ def test_missing_usage_is_unknown_and_blocks_next_call(gateway):
     client, store, calls, response, _ = gateway
     response.pop("usage")
     assert post(client).status_code == 502
-    assert store.binding.metadata["model_reconciliation_required"]
-    assert post(client).status_code == 409
-    assert len(calls) == 1
+    provider.assert_replay_blocked(gateway)
     assert ledger.get_model_wallet("71")["balance_units"] == 68
 
 
@@ -246,12 +244,7 @@ def test_rate_limited_model_retries_respect_budget_disconnect_and_billing(
         "app.infrastructure.xiaox.model_gateway._wait_for_model_retry", wait_for_retry
     )
 
-    def handler(request):
-        if len(calls) <= (1 if header else 2):
-            return httpx.Response(429, headers={"Retry-After": header} if header else None)
-        return httpx.Response(200, json=response)
-
-    provider.mock(app, calls, handler)
+    provider.rate_limit(app, calls, response, refusals=1 if header else 2, retry_after=header)
     result = post(client)
     assert result.status_code == status
     # Exercise the shared Tenacity policy: bounded jitter may vary, while the
@@ -353,11 +346,15 @@ def test_local_model_admission_retry_never_reserves_or_dispatches_while_waiting(
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_wait_stops_when_asgi_client_disconnects():
+@pytest.mark.parametrize("delay", [12, 60])
+async def test_rate_limit_wait_stops_when_asgi_client_disconnects(delay):
     async def receive():
         return {"type": "http.disconnect"}
 
-    assert not await _wait_for_model_retry(Request({"type": "http"}, receive=receive), 12)
+    request = Request({"type": "http"}, receive=receive)
+    started = time.monotonic()
+    assert not await _wait_for_model_retry(request, delay)
+    assert time.monotonic() - started < 0.1
 
 
 def test_unknown_usage_is_not_zero():
@@ -779,9 +776,8 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
     row = next(iter(store.binding.metadata["model_requests"].values()))
     if not has_usage:
         assert row["state"] == "unknown"
-        assert store.binding.metadata["model_reconciliation_required"] is True
         assert ledger.get_model_wallet("71")["balance_units"] == 68
-        assert post(client, stream=stream).status_code == 409 and len(calls) == 1
+        provider.assert_replay_blocked(gateway, stream=stream)
         return
 
     assert row["state"] == "failed" and row["usage"]["total_tokens"] == 2000
@@ -844,8 +840,7 @@ def test_unadvertised_native_or_forged_tool_proposals_never_reach_runtime(gatewa
     else:
         assert detail["reason"] == "item_type_not_allowed"
     assert "response_item" not in received.text
-    assert store.binding.metadata["model_reconciliation_required"]
-    assert post(client).status_code == 409
+    provider.assert_replay_blocked(gateway)
 
 
 @pytest.mark.parametrize(
@@ -893,13 +888,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
 def test_real_responses_namespace_and_flat_mcp_call_formats_are_allowed(gateway, name, namespace):
     client, _, _, response, _ = gateway
     response["output"] = [
-        {
-            "type": "function_call",
-            "name": name,
-            "namespace": namespace,
-            "call_id": "request",
-            "arguments": '{"question":"date?"}',
-        }
+        provider.tool_call("request", name, namespace=namespace, arguments='{"question":"date?"}')
     ]
     assert post(client).status_code == 200
 

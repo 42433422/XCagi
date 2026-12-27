@@ -17,6 +17,94 @@ fn object(value: Obj<'_>) -> PyResult<Row<'_>> {
     Ok(value.cast_into::<PyDict>()?)
 }
 
+/// Preserve Python get() on legacy mappings, including errors on damaged
+/// rows. Plain persisted dictionaries use borrowed keys and direct lookup.
+pub(crate) fn read_field<'py>(row: &Obj<'py>, key: &Obj<'py>) -> PyResult<Obj<'py>> {
+    match row.cast::<PyDict>() {
+        Ok(values) => Ok(values
+            .get_item(key)?
+            .unwrap_or_else(|| row.py().None().into_bound(row.py()))),
+        Err(_) => row.call_method1("get", (key,)),
+    }
+}
+
+macro_rules! field {
+    ($row:expr, $name:literal) => {{
+        let row = $row;
+        read_field(row, intern!(row.py(), $name).as_any())
+    }};
+}
+
+/// A host exit never proves a completed native turn. Bind both counters
+/// before inspecting the terminal status or any interrupted items.
+fn current_turn<'py>(metadata: &Row<'py>) -> PyResult<Option<Obj<'py>>> {
+    let prior = dict_field!(metadata, "runtime_attempt");
+    if !prior.is_truthy()? {
+        return Ok(None);
+    }
+    let ledger = dict_field!(metadata, "lifecycle");
+    let turns = if ledger.is_truthy()? {
+        field!(&ledger, "turns")?
+    } else {
+        ledger
+    };
+    let key = field!(&prior, "turn_id")?;
+    if !turns.is_truthy()? {
+        return Ok(None);
+    }
+    let turn = read_field(&turns, &key)?;
+    Ok((turn.is_truthy()?
+        && field!(&turn, "generation")?.eq(field!(&prior, "generation")?)?
+        && field!(&turn, "host_attempt")?.eq(field!(&prior, "host_attempt")?)?)
+    .then_some(turn))
+}
+
+fn ended(row: &Obj<'_>, statuses: &[&str]) -> PyResult<bool> {
+    let status = field!(row, "native_status")?;
+    status.hash()?;
+    Ok(status
+        .extract::<&str>()
+        .is_ok_and(|s| statuses.contains(&s)))
+}
+
+fn missing_items(turn: &Obj<'_>) -> PyResult<bool> {
+    if field!(turn, "native_status")?.eq("completed")? {
+        let items = field!(turn, "items")?;
+        if let Ok(rows) = items.cast::<PyDict>() {
+            for (_, item) in rows.iter() {
+                if !ended(&item, &crate::ITEM_ENDS)? {
+                    return Ok(true);
+                }
+            }
+        } else if items.is_truthy()? {
+            for item in items.call_method0("values")?.try_iter()? {
+                if !ended(&item?, &crate::ITEM_ENDS)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[pyfunction]
+pub(crate) fn native_terminal_observed(metadata: &Row<'_>) -> PyResult<bool> {
+    current_turn(metadata)?.map_or(Ok(false), |t| ended(&t, &crate::TURN_ENDS))
+}
+
+#[pyfunction]
+fn native_item_completion_missing(metadata: &Row<'_>) -> PyResult<bool> {
+    current_turn(metadata)?.map_or(Ok(false), |t| missing_items(&t))
+}
+
+#[pyfunction]
+fn native_attempt_unsettled(metadata: &Row<'_>) -> PyResult<bool> {
+    match current_turn(metadata)? {
+        Some(t) => Ok(!ended(&t, &crate::TURN_ENDS)? || missing_items(&t)?),
+        None => dict_field!(metadata, "runtime_attempt").is_truthy(),
+    }
+}
+
 /// Runs inside the original generation-checked CAS, before a new attempt.
 #[pyfunction]
 fn reserve_turn_retry(metadata: &Row<'_>, evidence: bool) -> PyResult<bool> {
@@ -169,6 +257,9 @@ impl AgentTurn {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(native_terminal_observed, m)?)?;
+    m.add_function(wrap_pyfunction!(native_item_completion_missing, m)?)?;
+    m.add_function(wrap_pyfunction!(native_attempt_unsettled, m)?)?;
     m.add_class::<AgentTurn>()?;
     m.add_function(wrap_pyfunction!(reserve_turn_retry, m)?)
 }

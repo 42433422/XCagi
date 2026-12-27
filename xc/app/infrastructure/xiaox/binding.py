@@ -18,6 +18,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
+from xcagi_core import model_unsettled
+
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import AgentRun, RunEvent, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -433,10 +435,7 @@ class XiaoxBindingStore:
             now = time.time()
             if metadata.get("coordinator_active") and float(metadata.get("expires_at", 0)) > now:
                 raise XiaoxBindingError("binding_conflict", "该任务已有活动的 Xiaox 执行者")
-            if metadata.get("model_reconciliation_required") or any(
-                call.get("state") in {"reserved", "unknown"}
-                for call in (metadata.get("model_requests") or {}).values()
-            ):
+            if model_unsettled(metadata):
                 raise XiaoxBindingError("reconciliation_required", "原模型请求或计量结果尚待核对")
             if "runtime_config" in metadata and metadata["runtime_config"] != config:
                 raise XiaoxBindingError("runtime_changed", "在途任务不能更换运行时或模型配置")

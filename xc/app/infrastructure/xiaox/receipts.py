@@ -12,17 +12,15 @@ from itertools import chain
 from typing import Any
 
 from xcagi_core import (
-    browser_observation_verified,
     child_call_projection,
     child_completion,
-    legacy_http_rejection,
+    child_effects,
     receipt_attempts,
     receipt_disposition,
     receipt_http_failure,
     receipt_index,
     receipt_snapshot_matches,
     rejection_history,
-    settled_attempt,
     verified_receipt_step,
 )
 
@@ -227,12 +225,6 @@ def _attest_attempt(child, step, record, report):
         return False
 
 
-def _settled_call(child: AgentRun, step: Any, record: Any) -> str:
-    return settled_attempt(
-        child, step, record, StepOutputs, _attest_attempt, execution_result_proven_not_executed
-    )
-
-
 def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
     """A revised failure is effect-free only when every original write proves it."""
     return _failure_proof(child, {})
@@ -401,17 +393,13 @@ def _observe_call(store, binding, call, read_child):
     settled: dict[str, str] = {}
     execution = _failure_proof(child, settled)
     steps = {step.step_id: step for step in child.steps}
-    pending_calls = {
-        c.call_id for c in child.tool_calls if _pending_step(child, steps.get(c.step_id), c)
-    } if child.status == "blocked" else set()
-    # The executor commits the raw receipt before QC; the active child still owns verification.
-    unverified_effect = child.status not in ACTIVE_STATES and any(
-        (record.metadata.get("verification_contract") or {}).get("read_only") is not True
-        and record.call_id not in pending_calls
-        and not (settled[record.call_id] if settled else _settled_call(child, steps.get(record.step_id), record))
-        and not legacy_http_rejection(child, steps.get(record.step_id), record, StepOutputs)
-        for record in child.tool_calls
-    )
+    if child.status in ACTIVE_STATES:
+        pending_calls, unverified_effect = set(), False  # The live worker still owns QC.
+    else:
+        pending_calls, unverified_effect = child_effects(
+            child, steps, settled, StepOutputs,
+            (_pending_step, _attest_attempt, execution_result_proven_not_executed),
+        )
     unknown = (
         bool(child.metadata.get("non_retryable"))
         and (child.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
@@ -509,43 +497,14 @@ def _observe_call(store, binding, call, read_child):
         if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
             status = "running"
         result_manifest = confirm(read_current)
-        control_only = (
-            verified
-            and verification.get("status") == "not_required"
-            and any(
-                (record.metadata.get("verification_contract") or {}).get("result_semantics")
-                == "control"
-                for record in latest.values()
-            )
-        )
         from app.domain.autonomy.browser_policy import BROWSER_OBSERVATIONS
 
-        def _step_surface_verified(step: Any, record: Any) -> bool:
-            if record is None:
-                return False
-            report = record.metadata.get("verification")
-            if step.action in BROWSER_OBSERVATIONS:
-                return browser_observation_verified(report, record.output)
-            contract = record.metadata.get("verification_contract")
-            return verification_supports_owned_screen_completion(
-                report, contract, record.output
-            ) or verification_supports_surface_completion(report, contract, record.output)
-
-        # Keep host evidence lazy. A matched scope must not read weaker proofs.
-        surfaces = (
-            (_step_surface_verified(step, latest.get(step.step_id)) for step in completed_steps)
-            if verified and child.metadata.get("subtask_contract") else None
-        )
-        previews = (
-            (record := latest.get(step.step_id)) is not None
-            and verification_supports_preview_observation(
-                record.metadata.get("verification"), record.output
-            )
-            for step in completed_steps
-        )
         status, reconciliation_required, verdict, default_message = receipt_disposition(
             status, status == "completed" and result_manifest["state"] == "unknown",
-            verified, control_only, verification, surfaces, previews,
+            verified, verification, completed_steps, latest,
+            BROWSER_OBSERVATIONS if verified and child.metadata.get("subtask_contract") else None,
+            (verification_supports_owned_screen_completion, verification_supports_surface_completion,
+             verification_supports_preview_observation),
         )
         approval_card = None
         clarification = None

@@ -110,6 +110,11 @@ def test_damaged_history_cannot_supply_a_lost_binding(bridge_setup, damage):
     assert len(reopened.repository.list_recent()) == 2
 
 
+def _plan(metadata, historical):
+    version = metadata["plan_revision"]["history"][0] if historical else metadata
+    return version["plan"]
+
+
 def _revision_pair():
     from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
     from app.infrastructure.xiaox.binding import canonical_digest
@@ -160,10 +165,7 @@ def test_revision_matcher_rejects_damaged_graph_without_changing_original(positi
     child, parent, call = _revision_pair()
     assert revised_receipt_matches(child, call)
     assert not revised_receipt_matches(child, {**call, "fingerprint": "different"})
-    plan = child.metadata["plan"]
-    if position == "original":
-        plan = child.metadata["plan_revision"]["history"][0]["plan"]
-    plan["nodes"] = nodes
+    _plan(child.metadata, position == "original")["nodes"] = nodes
     original = copy.deepcopy((child.metadata, child.steps, parent.metadata))
     context = {"workspace_id": "original"}
     assert revised_receipt_matches(child, call) is False
@@ -231,12 +233,7 @@ def test_revised_receipt_and_workspace_require_readable_original_and_active_plan
     for historical in (True, False):
         for nodes in (1, "a", {"a": {}}, [None], ["a"], [[]], [1], [{"node_id": {}}]):
             damaged = copy.deepcopy(restored)
-            plan = (
-                damaged.metadata["plan_revision"]["history"][0]["plan"]
-                if historical
-                else damaged.metadata["plan"]
-            )
-            plan["nodes"] = nodes
+            _plan(damaged.metadata, historical)["nodes"] = nodes
             snapshot = copy.deepcopy(damaged.metadata)
             context = dict(damaged.metadata["runtime_context"])
             assert not revised_receipt_matches(damaged, call)
@@ -247,10 +244,7 @@ def test_revised_receipt_and_workspace_require_readable_original_and_active_plan
             row = db.get(AgentRunRecord, child.run_id)
             original = row.payload_json
             payload = json.loads(original)
-            metadata = payload["metadata"]
-            if historical:
-                metadata = metadata["plan_revision"]["history"][0]
-            metadata["plan"]["nodes"] = [None]
+            _plan(payload["metadata"], historical)["nodes"] = [None]
             row.payload_json = json.dumps(payload)
         [broken] = reopened.receipt_snapshot(parent.run_id)
         assert broken["receipt"]["error_code"] == "child_history_unreadable"

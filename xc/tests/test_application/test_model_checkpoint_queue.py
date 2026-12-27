@@ -257,3 +257,26 @@ def test_worker_resumes_only_after_original_checkpoint_response(
     assert (
         len([call for call in finished.llm_calls if call.call_id == lost["client_request_id"]]) == 1
     )
+
+
+@pytest.mark.parametrize("broken", ["runtime_attempt", "lifecycle", "progress"])
+def test_malformed_original_evidence_cannot_release_review(broken):
+    from types import SimpleNamespace
+
+    from app.infrastructure.xiaox.model_checkpoint import settled_model_checkpoint
+
+    call = {"purpose": "verification", "gateway_kind": "market", "receipt_endpoint": "fixture"}
+    job = {"batch_checkpoint": {}, "progress": {"batch_id": "batch-0"}}
+    call["verification_batch_id"] = "batch-0"
+    runtime = {"runtime_attempt": {"turn_id": "original"}, "model_requests": {"id": call}}
+    if broken == "progress":
+        runtime.pop("runtime_attempt")
+        job[broken] = "invalid"
+    else:
+        runtime[broken] = "invalid"
+    parent = SimpleNamespace(
+        metadata={"xiaox_runtime": runtime, JOB_KEY: job},
+        final_output={"xiaox_result": {"pending_model_checkpoint": "id"}},
+    )
+    with pytest.raises(AttributeError, match="get"):
+        settled_model_checkpoint(parent, [], "id")

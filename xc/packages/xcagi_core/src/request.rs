@@ -21,7 +21,7 @@ fn tag(item: &Bound<'_, PyDict>, strict: bool) -> PyResult<Option<String>> {
 /// Only original, self-contained tool exchanges can move to another route.
 /// Arguments and output strings are business data, never parsed as provider IDs.
 #[pyfunction]
-fn portable_fallback_body(body: &Bound<'_, PyDict>) -> PyResult<bool> {
+pub(crate) fn portable_fallback_body(body: &Bound<'_, PyDict>) -> PyResult<bool> {
     let py = body.py();
     for key in ["prompt", "conversation", "previous_response_id"] {
         if let Some(value) = body.get_item(key)? {
@@ -333,9 +333,25 @@ fn prepare_request_input<'py>(
 /// Admission and late settlement must agree about every other request.
 #[pyfunction]
 fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
+    unsettled(calls, true)
+}
+
+// Historical read projections tolerate non-record entries. Grant and
+// execution boundaries must continue to surface corrupt request rows.
+#[pyfunction(signature=(metadata, *, strict=true))]
+fn model_unsettled(metadata: &Row<'_>, strict: bool) -> PyResult<bool> {
+    if dict_field!(metadata, "model_reconciliation_required").is_truthy()? {
+        return Ok(true);
+    }
+    let calls = dict_field!(metadata, "model_requests");
+    Ok(calls.is_truthy()? && unsettled(calls.cast()?, strict)?)
+}
+
+fn unsettled(calls: &Row<'_>, strict: bool) -> PyResult<bool> {
     for (_, call) in calls.iter() {
         let state = match call.cast::<PyDict>() {
             Ok(row) => dict_field!(row, "state"),
+            Err(_) if !strict => continue,
             Err(_) => call.call_method1("get", ("state",))?,
         };
         state.hash()?; // Corrupt, unhashable states must still stop admission.
@@ -394,22 +410,55 @@ fn gateway_settlement(
     Ok(Some(terminal))
 }
 
-/// A terminal reread can retain an independent review, never a fresh execution.
+/// Retain only authorized, completed read-only responses. A terminal reread
+/// may fill missing evidence, never replace the original payload or digest.
 #[pyfunction]
-fn model_response_scope(call: &Row<'_>, state: &str) -> PyResult<Option<&'static str>> {
+fn retain_model_response(
+    call: &Row<'_>,
+    state: &str,
+    verification: &Obj<'_>,
+    inventory: &Obj<'_>,
+    digest: &Obj<'_>,
+    error: &Bound<'_, PyType>,
+) -> PyResult<()> {
     if state != "completed" || !text(call, "state", "completed")? {
-        return Ok(None);
+        return Ok(());
     }
-    Ok(if text(call, "purpose", "verification")? {
-        Some("verification")
+    let (key, proof, response) = if text(call, "purpose", "verification")? {
+        (
+            "verification_response",
+            "verification_response_digest",
+            verification,
+        )
     } else if text(call, "purpose", "execution")?
         && dict_field!(call, "inventory_job_id").is_truthy()?
         && flag(call, "model_identity_verified", true)?
     {
-        Some("inventory")
+        ("inventory_response", "inventory_response_digest", inventory)
     } else {
-        None
-    })
+        return Ok(());
+    };
+    if response.is_none() {
+        return Ok(());
+    }
+    let hash = digest.call1((response,))?;
+    let recorded = call.get_item(proof)?;
+    let original = call.get_item(key)?;
+    if matches!(&recorded, Some(v) if !v.eq(&hash)?)
+        || matches!(&original, Some(v) if !digest.call1((v,))?.eq(&hash)?)
+    {
+        return Err(PyErr::from_value(error.call1((
+            format!("{key}_conflict"),
+            "A settled independent review response cannot change",
+        ))?));
+    }
+    if original.is_none() {
+        call.set_item(key, response)?;
+    }
+    if recorded.is_none() {
+        call.set_item(proof, hash)?;
+    }
+    Ok(())
 }
 
 /// Codex retries rate limits under a deadline. XCAGI additionally distinguishes
@@ -448,8 +497,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gateway_terminal, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_settlement, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_rejection, m)?)?;
+    m.add_function(wrap_pyfunction!(model_unsettled, m)?)?;
     m.add_function(wrap_pyfunction!(model_requests_unsettled, m)?)?;
-    m.add_function(wrap_pyfunction!(model_response_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(retain_model_response, m)?)?;
     m.add_function(wrap_pyfunction!(portable_fallback_body, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_request_input, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_provider_request, m)?)
