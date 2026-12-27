@@ -230,6 +230,16 @@ export const authApi = {
     return api.get<ApiResponse<unknown>>('/api/auth/session/validate', {}, { timeoutMs: 30_000, quiet: true, ...options })
   },
 
+  async sendRegisterCode(email: string): Promise<ApiResponse<unknown>> {
+    await primeCsrfCookie()
+    return api.post<ApiResponse<unknown>>('/api/market/send-register-code', { email: email.trim().toLowerCase() }, { timeoutMs: 20_000, retry: false })
+  },
+
+  async register(payload: { username: string; password: string; email: string; verification_code: string }): Promise<Record<string, unknown>> {
+    await primeCsrfCookie()
+    return api.post<Record<string, unknown>>('/api/auth/register', payload, { timeoutMs: 30_000, retry: false })
+  },
+
   async forgotAccount(email: string): Promise<ApiResponse<{ usernames: string[]; found: boolean }>> {
     await primeCsrfCookie()
     return api.post<ApiResponse<{ usernames: string[]; found: boolean }>>('/api/auth/forgot-account', {

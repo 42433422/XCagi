@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { marketRegisterUrl } from '@/constants/loginBranding'
+import { useRoute } from 'vue-router'
 
-const registerUrl = marketRegisterUrl()
+const route = useRoute()
 </script>
 
 <template>
-  <a class="login-account-actions login-account-action" :href="registerUrl" target="_blank" rel="noopener noreferrer">
+  <router-link class="login-account-actions login-account-action" :to="{ path: '/login/register', query: route.query }">
     {{ $t('login.register') }}
-  </a>
+  </router-link>
 </template>
 
 <style scoped>
