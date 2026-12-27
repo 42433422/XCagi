@@ -11,14 +11,13 @@ import math
 import time
 from typing import Any
 
-from xcagi_core import review_checkpoint, review_progress, review_retry
+from xcagi_core import review_checkpoint, review_progress, review_retry, settled_review_available
 
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_admission import (
     review_input_identity as review_input_identity,
 )
 from app.application.agent_runtime.goal_admission import (
-    settled_review_call,
     validate_saved_review_segments,
 )
 from app.application.agent_runtime.verification_budget import (
@@ -329,13 +328,8 @@ def _settled_response_available(job: dict, metadata: dict, batch_id: str | None 
         and (not batch_id or progress.get("batch_id") == batch_id)
     ):
         return True
-    return any(
-        settled_review_call(job, row)
-        and (not batch_id or row.get("verification_batch_id") == batch_id)
-        and isinstance(row.get("verification_response"), dict)
-        and row.get("verification_response_digest")
-        == canonical_digest(row["verification_response"])
-        for row in (metadata.get("model_requests") or {}).values()
+    return settled_review_available(
+        job, metadata.get("model_requests") or {}, batch_id, VERIFIER_VERSION, canonical_digest
     )
 
 

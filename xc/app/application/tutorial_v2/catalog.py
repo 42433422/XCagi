@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from .builders import COURSE_VERSION
-from .course_definitions import COURSES
+from xcagi_core import tutorial_courses
+
+COURSE_VERSION, _catalog = tutorial_courses()
+COURSES = tuple(json.loads(_catalog))
+del _catalog
 
 COURSE_BY_ID = {str(course["id"]): course for course in COURSES}
 

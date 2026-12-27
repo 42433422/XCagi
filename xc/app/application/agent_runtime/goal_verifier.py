@@ -29,6 +29,8 @@ from app.application.agent_runtime.goal_admission import (
     validate_review_segment,
 )
 from app.application.agent_runtime.goal_verification_batches import (
+    _apply_review,
+    _review_report,
     bind_source_batch,
 )
 from app.application.agent_runtime.goal_verification_batches import (
@@ -62,7 +64,6 @@ from app.application.agent_runtime.plan_delivery import (
     verify_plan_capabilities as _verify_plan_capabilities,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import (
-    GOAL_PROTOCOL,
     REPAIRABLE_GOAL_REVIEW_ERRORS,
     canonical_digest,
     goal_answers,
@@ -147,27 +148,14 @@ def _verify_runtime_goal_batch(
         output = plan_delivery.output if plan_delivery else ""
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
     hierarchy = hierarchy_review_state(binding.run.metadata, rows)
-    report: dict[str, Any] = {
-        "protocol": GOAL_PROTOCOL,
-        "verifier_version": VERIFIER_VERSION,
-        "goal_digest": contract["digest"],
-        "evidence_digest": snapshot["digest"],
-        "response_digest": canonical_digest(output),
-        "status": "unavailable",
-        "mode": "business",
-        "accepted": False,
-        "review": None,
-        "feedback": "原任务的完整目标尚未核验，不能报告全部完成。",
-        "error_code": "goal_verification_unavailable",
-        "attempts": [],
-    }
+    report = _review_report(
+        snapshot, hierarchy, VERIFIER_VERSION, "原任务的完整目标尚未核验，不能报告全部完成。"
+    )
 
     def blocked(code: str, feedback: str) -> dict[str, Any]:
         report.update(error_code=code, feedback=feedback)
         return _finish_report(report)
 
-    if hierarchy is not None:
-        report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
     from app.domain.task_lifecycle.goal_review_models import reviews_at_delivery
 
     if not reviews_at_delivery(contract):
@@ -291,7 +279,7 @@ def _verify_runtime_goal_batch(
             previous.get("status") == "needs_work"
             and contract["scope"].get("requested_deliverable") != "action_plan"
             and previous.get("evidence_digest") == snapshot["digest"]
-            and previous.get("response_digest") == canonical_digest(output)
+            and previous.get("response_digest") == snapshot["response_digest"]
             and previous.get("report_digest")
             == canonical_digest(
                 {key: value for key, value in previous.items() if key != "report_digest"}
@@ -304,11 +292,8 @@ def _verify_runtime_goal_batch(
                 output,
                 file_evidence=file_evidence,
             ):
-                invalid = {
-                    key: copy.deepcopy(value)
-                    for key, value in previous.items()
-                    if key != "report_digest"
-                }
+                invalid = copy.deepcopy(previous)
+                invalid.pop("report_digest")
                 invalid.update(
                     status="unavailable",
                     accepted=False,
@@ -333,14 +318,11 @@ def _verify_runtime_goal_batch(
     persisted_deadline = phase_deadline(binding.run, runtime)
     seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time(), 90.0)
     # Verification can outlast a normal tool RPC; the original task still bounds it.
-    request_limit = seconds
     capacity = int(config.context_window) - int(config.auto_compact_token_limit or 0)
     if (
         not math.isfinite(persisted_deadline)
         or not math.isfinite(seconds)
         or seconds <= 0
-        or not math.isfinite(request_limit)
-        or request_limit <= 0
         or capacity <= 0
     ):
         return blocked("goal_verification_budget_exhausted", "目标核验预算不足，原任务未确认完成。")
@@ -574,9 +556,7 @@ def _verify_runtime_goal_batch(
                             }
                         )
                     if client is None:
-                        client = clients.enter_context(
-                            _goal_client(config, min(request_limit, seconds))
-                        )
+                        client = clients.enter_context(_goal_client(config, seconds))
                     stream = client.responses.create(
                         model=config.model,
                         input=cast(ResponseInputParam, messages),
@@ -584,7 +564,7 @@ def _verify_runtime_goal_batch(
                         store=False,
                         stream=True,
                         max_output_tokens=output_budget,
-                        timeout=min(request_limit, remaining),
+                        timeout=min(seconds, remaining),
                         extra_headers={JOB_HEADER: verification_job} if verification_job else None,
                     )
                     raw = terminal_stream_response(stream)
@@ -781,11 +761,6 @@ def _verify_runtime_goal_batch(
                     errors.append(plan_error)
                 else:
                     report["plan_capabilities"] = proofs
-            mode = (
-                "business"
-                if any(goal["kind"] in {"read", "write"} for goal in review["goals"])
-                else "reply"
-            )
             continuity = language_continuity_feedback(contract["request"], output)
             if continuity:
                 # The host rule is authoritative for a hard language constraint;
@@ -798,41 +773,8 @@ def _verify_runtime_goal_batch(
                 ]
                 review["violations"].append(continuity)
             errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers))
-            complete = not (errors or review["violations"] or review["uncovered_sources"])
-            complete = complete and all(goal["status"] != "unmet" for goal in review["goals"])
-            feedback = "\n".join(
-                [*errors, *review["violations"], *review["uncovered_sources"], review["feedback"]]
-            ).strip()
-            report.update(
-                status="verified" if complete else "needs_work",
-                mode=mode,
-                accepted=complete,
-                review=review,
-                feedback=feedback
-                or (
-                    "原始目标已逐项核验。"
-                    if complete
-                    else "原始目标仍有未完成项，请根据已有回执继续。"
-                ),
-                error_code="" if complete else "goal_verification_required",
-            )
-            if (
-                source_batch is None
-                and not complete
-                and not valid_compensation_review(
-                    review,
-                    contract,
-                    snapshot,
-                    output,
-                    file_evidence=file_evidence,
-                )
-            ):
-                # Invalid provenance or evidence is a review defect, never an
-                # instruction to dispatch an invented "missing" operation.
-                report.update(
-                    status="unavailable",
-                    error_code="goal_verification_invalid_gap",
-                )
+            evidence = (contract, snapshot, output, file_evidence) if source_batch is None else None
+            _apply_review(report, review, errors, evidence=evidence)
             return _finish_report(report)
     if format_failure:
         return blocked("goal_verification_format_invalid", "目标核验格式无效，原任务未确认完成。")

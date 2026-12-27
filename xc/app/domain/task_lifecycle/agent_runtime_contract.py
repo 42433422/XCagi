@@ -6,7 +6,7 @@ import copy
 import re
 from typing import Any
 
-from xcagi_core import goal_source_spans, goal_span_errors, review_tally
+from xcagi_core import goal_source_spans, goal_span_errors, review_manifest_match, review_tally
 
 from app.domain.task_lifecycle import goal_review_models as models
 from app.domain.task_lifecycle.goal_file_evidence import _verified_evidence, runtime_file_evidence
@@ -612,6 +612,18 @@ def _missing_attachment_evidence(contract: dict, snapshot: dict) -> bool:
     )
 
 
+def review_result(review, errors):
+    issues = errors + review["violations"] + review["uncovered_sources"]
+    mode, verified, delivered = review_tally(
+        [
+            (g["kind"], g["status"], g["file_basis"], bool(g["planned_calls"] or g["planned_navigation"]))
+            for g in review["goals"]
+        ],
+        not issues,
+    )
+    return mode, verified, delivered, issues
+
+
 def goal_report_coverage(
     contract: Any,
     rows: list[dict[str, Any]],
@@ -690,30 +702,18 @@ def goal_report_coverage(
 
         errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers or ()))
         spans = goal_review_spans(contract, snapshot["answers"])
-        required_spans = [span["span_id"] for span in spans]
         source_proof = report.get("source_coverage")
-        manifest_matches = (
-            isinstance(source_proof, dict)
-            and source_proof.get("manifest_digest") == canonical_digest(spans)
-            and source_proof.get("covered_span_ids") == required_spans
-        )
-        if (reviews_at_delivery(contract) or len(spans) > GOAL_REVIEW_BATCH_SIZE) and (
-            not manifest_matches
-            or source_proof.get("version") != 1
-            or source_proof.get("required_span_ids") != required_spans
-        ):
+        manifest_matches = exact = False
+        if isinstance(source_proof, dict):
+            manifest_matches, exact = review_manifest_match(
+                source_proof, canonical_digest(spans), [span["span_id"] for span in spans]
+            )
+        if (reviews_at_delivery(contract) or len(spans) > GOAL_REVIEW_BATCH_SIZE) and not exact:
             errors.append("大规模目标缺少完整原文覆盖证明")
         if not _plan_proofs_match(review, report.get("plan_capabilities", [])):
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")
         goals = review["goals"]
-        issues = errors + review["violations"] + review["uncovered_sources"]
-        mode, verified, delivered = review_tally(
-            [
-                (g["kind"], g["status"], g["file_basis"], bool(g["planned_calls"] or g["planned_navigation"]))
-                for g in goals
-            ],
-            not issues,
-        )
+        mode, verified, delivered, issues = review_result(review, errors)
         return {
             "completed": delivered and report.get("status") == "verified" and report.get("accepted") is True,
             "required": result["required"] if contract.get("obligations") else len(goals),

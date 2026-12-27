@@ -11,7 +11,12 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
 
-from xcagi_core import InventoryLedger, inventory_request_allowed, review_segment_items
+from xcagi_core import (
+    InventoryLedger,
+    inventory_request_allowed,
+    review_segment_items,
+    segment_proof_error,
+)
 
 from app.application.tool_execution_deadline import (
     check_invocation_deadline,
@@ -997,27 +1002,10 @@ def attribute_segment_review(
 
 
 def merge_review_segments(reviews: list[dict[str, Any]]) -> dict[str, Any]:
-    """Union every judgment; negative findings cannot be overwritten by a later part."""
-    plans = {review.get("plan_content") for review in reviews}
-    if len(plans) != 1:
-        raise ValueError("Segments disagree on the delivery type")
-    dispositions = ["none", "advisory", "blocking"]
-    merged = {
-        "goals": [goal for review in reviews for goal in review["goals"]],
-        "violations": list(
-            dict.fromkeys(item for review in reviews for item in review["violations"])
-        ),
-        "uncovered_sources": list(
-            dict.fromkeys(item for review in reviews for item in review["uncovered_sources"])
-        ),
-        "feedback": "\n".join(review["feedback"] for review in reviews if review["feedback"]),
-        "feedback_disposition": max(
-            (review.get("feedback_disposition") or "none" for review in reviews),
-            key=dispositions.index,
-        ),
-        "plan_content": plans.pop(),
-    }
-    return GoalReview.model_validate(merged).model_dump()
+    """Combine segments without duplicating findings or accepting conflicting delivery types."""
+    from xcagi_core import merge_goal_reviews
+
+    return GoalReview.model_validate(merge_goal_reviews(reviews, True)).model_dump()
 
 
 def restore_review_segments(
@@ -1030,29 +1018,13 @@ def restore_review_segments(
     checkpoint = (binding.run.metadata.get(JOB_KEY) or {}).get("review_segments")
     responses = []
     if checkpoint is not None:
-        if (
-            not isinstance(checkpoint, dict)
-            or set(checkpoint) != {"input", "plan_digest", "responses", "digest"}
-            or checkpoint["input"] != input_identity
-            or checkpoint["plan_digest"] != plan["digest"]
-            or checkpoint["digest"]
-            != canonical_digest(
-                {key: value for key, value in checkpoint.items() if key != "digest"}
-            )
-            or not isinstance(checkpoint["responses"], list)
-            or len(checkpoint["responses"]) > len(plan["groups"])
-            or any(
-                not isinstance(row, dict)
-                or set(row) != {"response", "digest"}
-                or not isinstance(row["response"], dict)
-                or row["digest"] != canonical_digest(row["response"])
-                for row in checkpoint["responses"]
-            )
-        ):
-            raise XiaoxBindingError(
-                "goal_verification_evidence_changed", "分段核验检查点与原目标或原响应不一致。"
-            )
-        validate_saved_review_segments(binding.run.metadata[JOB_KEY], binding.metadata, checkpoint)
+        validate_saved_review_segments(
+            binding.run.metadata[JOB_KEY],
+            binding.metadata,
+            checkpoint,
+            plan=plan,
+            identity=input_identity,
+        )
         responses = copy.deepcopy(checkpoint["responses"])
         if replay and any(row["digest"] == replay["response_digest"] for row in responses):
             replay = None
@@ -1069,62 +1041,55 @@ def restore_review_segments(
     return responses, replay
 
 
-def settled_review_call(job: dict, call: dict) -> bool:
-    """Bind a completed request to the verifier before comparing response bytes."""
-    return (
-        call.get("state") == "completed"
-        and call.get("purpose") == "verification"
-        and call.get("verification_job_id") == job.get("job_id")
-        and call.get("verification_input_digest") == job.get("input_digest")
-        and call.get("verification_version") == VERIFIER_VERSION
-    )
-
-
 def validate_saved_review_segments(
-    job: dict[str, Any], metadata: dict[str, Any], checkpoint: dict[str, Any]
+    job: dict[str, Any],
+    metadata: dict[str, Any],
+    checkpoint: dict[str, Any],
+    *,
+    plan: dict | None = None,
+    identity: dict | None = None,
 ) -> None:
-    """A checksum is not settlement proof: bind every part to one original SQL call."""
+    """Check the envelope once and bind every segment to a distinct original SQL call."""
+    changed = "goal_verification_evidence_changed"
+    invalid = "分段核验检查点不属于原核验任务。"
+    mismatch = "分段核验检查点与原目标或原响应不一致。"
     if (
-        set(checkpoint) != {"input", "plan_digest", "responses", "digest"}
-        or checkpoint["input"] != review_input_identity(job)
+        not isinstance(checkpoint, dict)
+        or set(checkpoint) != {"input", "plan_digest", "responses", "digest"}
+        or not isinstance(checkpoint["responses"], list)
+        or (
+            plan is not None
+            and (
+                checkpoint["input"] != identity
+                or checkpoint["plan_digest"] != plan["digest"]
+                or len(checkpoint["responses"]) > len(plan["groups"])
+            )
+        )
         or checkpoint["digest"]
         != canonical_digest({key: value for key, value in checkpoint.items() if key != "digest"})
-        or not isinstance(checkpoint["responses"], list)
+    ):
+        raise XiaoxBindingError(changed, invalid if plan is None else mismatch)
+    if (
+        checkpoint["input"] != review_input_identity(job)
         or not isinstance(job.get("input_digest"), str)
         or not job["input_digest"]
         or job.get("version") != VERIFIER_VERSION
     ):
-        raise XiaoxBindingError(
-            "goal_verification_evidence_changed", "分段核验检查点不属于原核验任务。"
-        )
-    by_digest: dict[str, list] = {}
-    for request_id, call in (metadata.get("model_requests") or {}).items():
-        if not isinstance(call, dict) or not settled_review_call(job, call):
-            continue
-        key = call.get("verification_response_digest")
-        if isinstance(key, str):
-            by_digest.setdefault(key, []).append((request_id, call.get("verification_response")))
-    seen_calls: set[str] = set()
-    seen_responses: set[str] = set()
-    for row in checkpoint["responses"]:
-        raw = row.get("response") if isinstance(row, dict) else None
-        if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
-            raise XiaoxBindingError(
-                "goal_verification_evidence_changed", "分段核验缺少原响应身份。"
-            )
-        digest = canonical_digest(raw)
-        matches = [key for key, response in by_digest.get(digest, ()) if response == raw]
-        if (
-            row.get("digest") != digest
-            or len(matches) != 1
-            or matches[0] in seen_calls
-            or raw["id"] in seen_responses
-        ):
-            raise XiaoxBindingError(
-                "goal_verification_evidence_changed", "分段核验响应缺少唯一已结算的原请求证明。"
-            )
-        seen_calls.add(matches[0])
-        seen_responses.add(raw["id"])
+        raise XiaoxBindingError(changed, invalid)
+    error = segment_proof_error(
+        job,
+        metadata.get("model_requests") or {},
+        checkpoint["responses"],
+        VERIFIER_VERSION,
+        canonical_digest,
+        plan is not None,
+    )
+    if error:
+        if error == "shape" and plan is not None:
+            raise XiaoxBindingError(changed, mismatch)
+        if error in {"id", "shape"}:
+            raise XiaoxBindingError(changed, "分段核验缺少原响应身份。")
+        raise XiaoxBindingError(changed, "分段核验响应缺少唯一已结算的原请求证明。")
 
 
 def review_segment_progress(

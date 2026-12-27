@@ -10,6 +10,8 @@ import copy
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import merge_goal_reviews, review_manifest_match
+
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
@@ -20,11 +22,16 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
     goal_answers,
     goal_evidence_snapshot,
+    review_result,
     valid_compensation_review,
     validate_goal_review,
     validate_runtime_goal,
 )
-from app.domain.task_lifecycle.agent_runtime_results import hierarchy_review_state, model_unsettled
+from app.domain.task_lifecycle.agent_runtime_results import (
+    hierarchy_incomplete_update,
+    hierarchy_review_state,
+    model_unsettled,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     GOAL_REVIEW_BATCH_SIZE,
     goal_review_spans,
@@ -58,6 +65,61 @@ def bind_source_batch(payload: dict[str, Any], source_batch: list[dict[str, Any]
     span_schema.update(minItems=1, maxItems=1)
     span_schema["items"]["enum"] = [row["span_id"] for row in source_batch]
     schema["$defs"]["GoalAssessment"]["required"].append("source_span_ids")
+
+
+def _review_report(snapshot, hierarchy, version, feedback):
+    report = {
+        "protocol": GOAL_PROTOCOL,
+        "verifier_version": version,
+        "goal_digest": snapshot["goal_digest"],
+        "evidence_digest": snapshot["digest"],
+        "response_digest": snapshot["response_digest"],
+        "status": "unavailable",
+        "mode": "business",
+        "accepted": False,
+        "review": None,
+        "feedback": feedback,
+        "error_code": "goal_verification_unavailable",
+        "attempts": [],
+    }
+    if hierarchy is not None:
+        report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
+    return report
+
+
+def _apply_review(report, review, errors, *, batched=False, evidence=None):
+    mode, _, complete, issues = review_result(review, errors)
+    feedback = "\n".join([*issues, review["feedback"]]).strip()
+    if not feedback:
+        if batched:
+            feedback = "全部原文段及全局业务约束已核验。" if complete else "原目标仍有未完成项。"
+        else:
+            feedback = (
+                "原始目标已逐项核验。" if complete else "原始目标仍有未完成项，请根据已有回执继续。"
+            )
+    report.update(
+        status="verified" if complete else "needs_work",
+        accepted=complete,
+        mode=mode,
+        review=review,
+        feedback=feedback,
+        error_code="" if complete else "goal_verification_required",
+    )
+    if not complete and evidence is not None:
+        contract, snapshot, output, files = evidence
+        if not valid_compensation_review(review, contract, snapshot, output, file_evidence=files):
+            # Invalid evidence can never instruct a new operation.
+            report.update(status="unavailable", error_code="goal_verification_invalid_gap")
+
+
+def _matched_report(report, identity):
+    return (
+        isinstance(report, dict)
+        and review_input_identity(report) == identity
+        and report.get("report_digest")
+        == canonical_digest({key: value for key, value in report.items() if key != "report_digest"})
+        and report.get("status") in {"verified", "needs_work"}
+    )
 
 
 def verify_runtime_goal(
@@ -137,21 +199,15 @@ def verify_runtime_goal(
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
     hierarchy = hierarchy_review_state(binding.run.metadata, rows)
     previous = binding.run.metadata.get("runtime_goal_verification")
-    identity = review_input_identity(
-        {
-            "goal_digest": contract["digest"],
-            "evidence_digest": snapshot["digest"],
-            "response_digest": canonical_digest(output),
-            **(
-                {"hierarchy_digest": hierarchy["hierarchy_digest"]} if hierarchy is not None else {}
-            ),
-        }
+    report = _review_report(
+        snapshot, hierarchy, VERIFIER_VERSION, "原始来源尚未全部核验，原任务保持未完成。"
     )
+    identity = review_input_identity(report)
     # A persisted whole-goal verdict can be reused without spending another
     # batch's calls. Never displace an in-flight checkpoint or replay, and
     # never fall back to an unbatched model request on a cache miss.
-    manifest_digest = canonical_digest(spans)
-    required_spans = [span["span_id"] for span in spans]
+    manifest = canonical_digest(spans)
+    required = [span["span_id"] for span in spans]
     job = binding.run.metadata.get(JOB_KEY) or {}
     if (
         replay_response is None
@@ -161,63 +217,34 @@ def verify_runtime_goal(
         and previous.get("verifier_version") == VERIFIER_VERSION
         and previous.get("status") in {"verified", "needs_work"}
         and previous.get("accepted") is (previous["status"] == "verified")
-        and review_input_identity(previous) == identity
-        and previous.get("report_digest")
-        == canonical_digest({key: value for key, value in previous.items() if key != "report_digest"})
-        and isinstance(proof := previous.get("source_coverage"), dict)
-        and proof.get("version") == 1
-        and proof.get("manifest_digest") == manifest_digest
-        and proof.get("required_span_ids") == required_spans
-        and proof.get("covered_span_ids") == required_spans
+        and _matched_report(previous, identity)
+        and review_manifest_match(previous.get("source_coverage"), manifest, required)[1]
     ):
         cached = _verify_runtime_goal_batch(binding, config, **common, cache_only=True)
         if cached.get("error_code") != "goal_verification_cache_miss":
             return cached
-    report: dict[str, Any] = {
-        "protocol": GOAL_PROTOCOL,
-        "verifier_version": VERIFIER_VERSION,
-        **identity,
-        "status": "unavailable",
-        "mode": "business",
-        "accepted": False,
-        "review": None,
-        "feedback": "原始来源尚未全部核验，原任务保持未完成。",
-        "error_code": "goal_verification_unavailable",
-        "attempts": [],
-    }
     if snapshot["conflicts"] or model_unsettled(binding.metadata):
         report["error_code"] = "goal_evidence_pending"
         return _finish_report(report)
     if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
-        report.update(
-            error_code=hierarchy.get("error_code") or "hierarchy_incomplete",
-            feedback="层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
-            pending_goal_node_ids=[
-                key
-                for key, node in hierarchy.get("nodes", {}).items()
-                if not node.get("child_node_ids") and node.get("state") != "verified"
-            ],
-        )
+        report.update(hierarchy_incomplete_update(hierarchy))
         return _finish_report(report)
     batches = [
         spans[index : index + GOAL_REVIEW_BATCH_SIZE]
         for index in range(0, len(spans), GOAL_REVIEW_BATCH_SIZE)
     ]
+    key = {
+        "version": 1,
+        "input": identity,
+        "manifest_digest": manifest,
+        "batch_count": len(batches),
+    }
     checkpoint = copy.deepcopy(job.get("batch_checkpoint"))
     if checkpoint is None:
-        checkpoint = {
-            "version": 1,
-            "input": identity,
-            "manifest_digest": manifest_digest,
-            "batch_count": len(batches),
-            "reports": [],
-        }
+        checkpoint = {**key, "reports": []}
     if (
         not isinstance(checkpoint, dict)
-        or checkpoint.get("version") != 1
-        or checkpoint.get("input") != identity
-        or checkpoint.get("manifest_digest") != manifest_digest
-        or checkpoint.get("batch_count") != len(batches)
+        or any(checkpoint.get(k) != v for k, v in key.items())
         or not isinstance(checkpoint.get("reports"), list)
         or len(checkpoint["reports"]) > len(batches)
     ):
@@ -232,13 +259,7 @@ def verify_runtime_goal(
             not isinstance(saved, dict)
             or saved.get("batch_id") != f"batch-{index}"
             or saved.get("source_digest") != canonical_digest(batches[index])
-            or not isinstance(saved.get("report"), dict)
-            or review_input_identity(saved["report"]) != identity
-            or saved["report"].get("report_digest")
-            != canonical_digest(
-                {key: value for key, value in saved["report"].items() if key != "report_digest"}
-            )
-            or saved["report"].get("status") not in {"verified", "needs_work"}
+            or not _matched_report(saved.get("report"), identity)
         ):
             report["error_code"] = "goal_verification_evidence_changed"
             return _finish_report(report)
@@ -306,43 +327,15 @@ def verify_runtime_goal(
         progress(
             {"state": "batch_completed", "input": identity, "verifier_version": VERIFIER_VERSION}
         )
-    aggregate: dict[str, Any] = {
-        "goals": [],
-        "violations": [],
-        "uncovered_sources": [],
-        "feedback": "",
-        "feedback_disposition": "none",
-        "plan_content": None,
-    }
-    feedback = []
-    for saved in checkpoint["reports"]:
-        partial = saved["report"]
-        review = copy.deepcopy(partial["review"])
-        aggregate["goals"].extend(review["goals"])
-        aggregate["violations"].extend(review["violations"])
-        aggregate["uncovered_sources"].extend(review["uncovered_sources"])
-        if review["feedback"]:
-            feedback.append(review["feedback"])
-        if review["feedback_disposition"] == "blocking":
-            aggregate["feedback_disposition"] = "blocking"
-        elif (
-            review["feedback_disposition"] == "advisory"
-            and aggregate["feedback_disposition"] == "none"
-        ):
-            aggregate["feedback_disposition"] = "advisory"
-        if review["plan_content"]:
-            if aggregate["plan_content"] not in {None, review["plan_content"]}:
-                aggregate["violations"].append("分批方案交付类型冲突")
-            aggregate["plan_content"] = review["plan_content"]
+    partials = [item["report"] for item in checkpoint["reports"]]
+    for partial in partials:
         if partial.get("plan_capabilities"):
             report.setdefault("plan_capabilities", []).extend(partial["plan_capabilities"])
         if partial.get("plan_delivery"):
             report["plan_delivery"] = partial["plan_delivery"]
-    aggregate["feedback"] = "\n".join(feedback)
     try:
-        file_evidence, _ = live_goal_file_evidence(
-            binding.run, binding.context, contract, snapshot
-        )
+        aggregate = merge_goal_reviews([part["review"] for part in partials], False)
+        file_evidence, _ = live_goal_file_evidence(binding.run, binding.context, contract, snapshot)
         aggregate, errors = validate_goal_review(
             aggregate, contract, snapshot, output, file_evidence=file_evidence
         )
@@ -356,37 +349,16 @@ def verify_runtime_goal(
     ):
         report["error_code"] = "goal_verification_evidence_changed"
         return _finish_report(report)
-    complete = not (errors or aggregate["violations"] or aggregate["uncovered_sources"])
-    complete = complete and all(goal["status"] != "unmet" for goal in aggregate["goals"])
-    covered = {span for goal in aggregate["goals"] for span in goal["source_span_ids"]}
-    report.update(
-        status="verified" if complete else "needs_work",
-        accepted=complete,
-        mode="business"
-        if any(goal["kind"] in {"read", "write"} for goal in aggregate["goals"])
-        else "reply",
-        review=aggregate,
-        error_code="" if complete else "goal_verification_required",
-        feedback="\n".join(
-            [
-                *errors,
-                *aggregate["violations"],
-                *aggregate["uncovered_sources"],
-                aggregate["feedback"],
-            ]
-        ).strip()
-        or ("全部原文段及全局业务约束已核验。" if complete else "原目标仍有未完成项。"),
-        source_coverage={
-            "version": 1,
-            "manifest_digest": manifest_digest,
-            "required_span_ids": required_spans,
-            "covered_span_ids": [span["span_id"] for span in spans if span["span_id"] in covered],
-            "batch_count": len(batches),
-            "semantic_obligations_reviewed_by": "independent_model",
-        },
+    _apply_review(
+        report, aggregate, errors, batched=True, evidence=(contract, snapshot, output, file_evidence)
     )
-    if not complete and not valid_compensation_review(
-        aggregate, contract, snapshot, output, file_evidence=file_evidence
-    ):
-        report.update(status="unavailable", error_code="goal_verification_invalid_gap")
+    covered = {span for goal in aggregate["goals"] for span in goal["source_span_ids"]}
+    report["source_coverage"] = {
+        "version": 1,
+        "manifest_digest": manifest,
+        "required_span_ids": required,
+        "covered_span_ids": [span for span in required if span in covered],
+        "batch_count": len(batches),
+        "semantic_obligations_reviewed_by": "independent_model",
+    }
     return _finish_report(report)

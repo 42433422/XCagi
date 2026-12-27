@@ -684,7 +684,18 @@ def test_expired_worker_lease_cannot_publish_a_late_semantic_verdict(review_task
 
 
 @pytest.mark.parametrize(
-    "defect", [None, "missing", "changed_body", "different_batch", "different_claim"]
+    "defect",
+    [
+        None,
+        "missing",
+        "changed_body",
+        "different_batch",
+        "different_claim",
+        "wrong_version",
+        "unverified_model",
+        "different_purpose",
+        "stale_digest",
+    ],
 )
 def test_receipt_wakeup_consumes_only_the_model_request_that_released_it(defect):
     from types import SimpleNamespace
@@ -737,6 +748,14 @@ def test_receipt_wakeup_consumes_only_the_model_request_that_released_it(defect)
         original["verification_batch_id"] = "batch-1"
     elif defect == "different_claim":
         queued["request_key"] = "different-wakeup"
+    elif defect == "wrong_version":
+        original["verification_version"] = VERIFIER_VERSION - 1
+    elif defect == "unverified_model":
+        original["model_identity_verified"] = 1
+    elif defect == "different_purpose":
+        original["purpose"] = "execution"
+    elif defect == "stale_digest":
+        original["verification_response_digest"] = other["verification_response_digest"]
     if defect:
         with pytest.raises(XiaoxBindingError) as caught:
             verification_replay_response(binding, job, verification_only=True)
