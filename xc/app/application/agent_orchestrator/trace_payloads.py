@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
-from xcagi_core import execution_outcome, trace_status
+from xcagi_core import native_compaction_counts, tool_receipt_state, trace_status
 
 from app.application.agent_orchestrator.run_model_support import normalize_call_status
 from app.domain.task_lifecycle.native_context import request_context_capacity
@@ -17,7 +17,6 @@ from app.domain.task_lifecycle.results import (
     STATE_DIMENSION_PROTOCOL,
     execution_result_envelopes,
     execution_result_error,
-    execution_result_outcome_unknown,
 )
 from app.utils import scalars as _scalars
 
@@ -72,8 +71,7 @@ def _resolved_user_id(*, runtime_context: dict[str, Any] | None, user_id: str | 
 
 
 def _payload_data(payload: dict[str, Any]) -> dict[str, Any]:
-    data = payload.get("data")
-    return data if isinstance(data, dict) else {}
+    return _dict(payload.get("data"))
 
 
 def _payload_status(payload: dict[str, Any]) -> RunStatus:
@@ -112,14 +110,13 @@ def _iter_payload_dicts(payload: dict[str, Any], *, max_depth: int = 3) -> Itera
 
 
 def _attach_run_id(payload: dict[str, Any], run_id: str) -> dict[str, Any]:
-    payload["run_id"] = run_id
-    payload["agent_run_id"] = run_id
+    identity = {"run_id": run_id, "agent_run_id": run_id}
+    payload.update(identity)
     data = payload.get("data")
     if isinstance(data, dict):
-        data["run_id"] = run_id
-        data["agent_run_id"] = run_id
+        data.update(identity)
     else:
-        payload["data"] = {"run_id": run_id, "agent_run_id": run_id}
+        payload["data"] = identity
     return payload
 
 
@@ -221,8 +218,6 @@ def _dict(value: Any) -> dict[str, Any]:
 
 
 def _number(value: Any) -> int | float | None:
-    import math
-
     if type(value) is int:
         return value if value >= 0 else None
     return value if type(value) is float and math.isfinite(value) and value >= 0 else None
@@ -244,14 +239,10 @@ def _digest(value: Any) -> str | None:
 
 
 def _error_code(*values: Any) -> str:
-    return next(
-        (
-            value
-            for value in values
-            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
-        ),
-        "",
-    )
+    for value in values:
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+            return value
+    return ""
 
 
 def _time(value: Any) -> str | None:
@@ -270,18 +261,13 @@ def _time(value: Any) -> str | None:
     return None
 
 
-def _base(run: AgentRun, *, kind: str, call_id: str, request_id: str, metadata: dict) -> dict:
+def _run_identity(run: AgentRun) -> dict:
     from app.application.agent_orchestrator.task_context import ensure_run_trace
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
     context = _dict(run.metadata.get("runtime_context"))
     trace = ensure_run_trace(run, live=False)
-    observation = _dict(metadata.get("observation"))
     return {
-        "protocol": PROTOCOL,
-        "kind": kind,
-        "call_id": call_id,
-        "request_id": request_id,
         "task_id": trace["task_id"],
         "run_id": run.run_id,
         "parent_run_id": str(context.get("parent_run_id") or ""),
@@ -289,62 +275,36 @@ def _base(run: AgentRun, *, kind: str, call_id: str, request_id: str, metadata: 
         "user_id": run.user_id,
         "mod_id": mod_id_of_run(run),
         "trace_id": trace["trace_id"],
+    }
+
+
+def _base(identity: dict, kind: str, call_id: str, request_id: str, metadata: dict) -> dict:
+    observation = _dict(metadata.get("observation"))
+    return {
+        "protocol": PROTOCOL,
+        "kind": kind,
+        "call_id": call_id,
+        "request_id": request_id,
+        **identity,
         "span_id": str(observation.get("span_id") or metadata.get("span_id") or ""),
         "attempt": _count(metadata.get("attempt", metadata.get("attempt_count"))),
         "replay_allowed": False,
     }
 
 
-def _tool_receipt(run: AgentRun, call: ToolCall, report: dict) -> dict:
+def _tool_receipt(identity: dict, call: ToolCall, report: dict) -> dict:
     metadata, output = call.metadata, call.output
     contract = _dict(metadata.get("verification_contract"))
     display_only = metadata.get("source") in {"xiaox_child_receipt", "codex_child_receipt"}
     if display_only:
         report = {}
-    wait_reason, pending, _, reconcile = execution_outcome(
-        execution_result_envelopes(output), check_pending=True
+    state, wait_reason, reconcile = tool_receipt_state(
+        normalize_call_status(call.status), metadata, output,
+        execution_result_envelopes(output),
+        execution_result_envelopes(output, include_execution=True),
     )
-    state = normalize_call_status(call.status)
-    unknown = (
-        execution_result_outcome_unknown(output, include_execution=True)
-        or metadata.get("execution_status") in {"unknown", "timeout"}
-        or state == "unknown"
-        or (
-            state in {"failed", "cancelled"}
-            and output.get("success") is True
-            and not (state == "failed" and metadata.get("execution_status") == "succeeded")
-        )
-    )
-    if unknown:
-        state = "unknown"
-    elif state == "cancelled":
-        state = "cancelled"
-    elif wait_reason:
-        state = (
-            "waiting_user" if wait_reason in {"approval", "input", "authorization"} else "blocked"
-        )
-    elif pending:
-        state = (
-            "pending"
-            if pending in {"queued", "pending", "accepted"}
-            else "blocked"
-            if pending == "blocked"
-            else "running"
-        )
-    elif metadata.get("execution_status") == "succeeded" or output.get("success") is True:
-        state = "completed"
-    elif metadata.get("execution_status") == "cancelled":
-        state = "cancelled"
-    elif metadata.get("execution_status") == "failed" or output.get("success") is False:
-        state = "failed"
     return {
-        **_base(
-            run,
-            kind="tool",
-            call_id=call.call_id,
-            request_id=str(metadata.get("request_id") or ""),
-            metadata=metadata,
-        ),
+        **_base(identity, "tool", call.call_id, str(metadata.get("request_id") or ""), metadata),
         "step_id": call.step_id,
         "logical_call_id": str(metadata.get("idempotency_key") or call.call_id),
         "target": {
@@ -362,7 +322,7 @@ def _tool_receipt(run: AgentRun, call: ToolCall, report: dict) -> dict:
             "accepted": report.get("accepted") is True,
             "report_sha256": str(report.get("report_sha256") or ""),
         },
-        "reconciliation_required": unknown or reconcile,
+        "reconciliation_required": reconcile,
         "usage": {**dict.fromkeys(_TOKEN_FIELDS), "cost_units": _number(call.cost_units)},
         "timing": {
             "started_at": _time(call.started_at),
@@ -391,55 +351,44 @@ def _tool_receipt(run: AgentRun, call: ToolCall, report: dict) -> dict:
 
 
 def _model_receipt(
-    run: AgentRun, request_id: str, request: dict | None, call: LLMCall | None
+    identity: dict, request_id: str, request: dict | None, call: LLMCall | None
 ) -> dict:
     metadata = request if request is not None else _dict(call.metadata if call else None)
     raw_trace = _dict(metadata.get("raw_trace"))
     state = request.get("state") if request is not None else call.status if call else None
     status = normalize_call_status("running" if state == "reserved" else state)
-    usage = (
-        _dict(request.get("usage"))
-        if request is not None
-        else _dict(raw_trace.get("usage")) or raw_trace
-    )
-    usage = {
-        "prompt_tokens": usage.get(
-            "prompt_tokens", usage.get("promptTokens", usage.get("input_tokens"))
-        ),
-        "completion_tokens": usage.get(
-            "completion_tokens", usage.get("completionTokens", usage.get("output_tokens"))
-        ),
-        "total_tokens": usage.get("total_tokens", usage.get("totalTokens")),
-    }
-    # Dataclass defaults cannot establish that an unmetered request consumed zero.
-    if (
-        request is None
-        and call
-        and not raw_trace
-        and (
-            any(getattr(call, key) for key in _TOKEN_FIELDS)
-            or metadata.get("usage_key")
-            or metadata.get("usage_ledger")
-        )
+    # A zero-valued dataclass alone is not metering evidence.
+    ledger = _dict(metadata.get("usage_ledger"))
+    if request is not None:
+        usage = _dict(request.get("usage"))
+    elif call and not raw_trace and (
+        metadata.get("usage_key") or metadata.get("usage_ledger")
+        or any(getattr(call, key) for key in _TOKEN_FIELDS)
     ):
         usage = {key: getattr(call, key) for key in _TOKEN_FIELDS}
-    known_usage = any(_count(usage.get(key)) is not None for key in _TOKEN_FIELDS)
+    else:
+        usage = _dict(raw_trace.get("usage")) or raw_trace
+    tokens = {
+        "prompt_tokens": _count(
+            usage.get("prompt_tokens", usage.get("promptTokens", usage.get("input_tokens")))
+        ),
+        "completion_tokens": _count(
+            usage.get("completion_tokens", usage.get("completionTokens", usage.get("output_tokens")))
+        ),
+        "total_tokens": _count(usage.get("total_tokens", usage.get("totalTokens"))),
+    }
+    cost = metadata.get("cost_units")
+    if request is None and call:
+        metered = ledger or call.cost_units or any(v is not None for v in tokens.values())
+        fallback = call.cost_units if metered else None
+        cost = raw_trace.get("cost_units", raw_trace.get("costUnits", fallback))
     call_id = call.call_id if call else request_id
     diagnostic = _dict(metadata.get("diagnostic"))
-    ledger = _dict(metadata.get("usage_ledger"))
-    cost = (
-        metadata.get("cost_units")
-        if request is not None
-        else raw_trace.get(
-            "cost_units",
-            raw_trace.get(
-                "costUnits",
-                call.cost_units if call and (known_usage or ledger or call.cost_units) else None,
-            ),
-        )
-    )
+    latency = call.latency_ms if call and call.latency_ms else None
+    latency = raw_trace.get("latency_ms", raw_trace.get("latencyMs", latency))
+    latency = _dict(metadata.get("observation")).get("duration_ms", latency)
     return {
-        **_base(run, kind="model", call_id=call_id, request_id=request_id, metadata=metadata),
+        **_base(identity, "model", call_id, request_id, metadata),
         "step_id": str(metadata.get("step_id") or raw_trace.get("step_id") or ""),
         "logical_call_id": str(
             metadata.get("request_group") or raw_trace.get("request_group") or call_id
@@ -470,7 +419,7 @@ def _model_receipt(
         "verification": {"status": "not_applicable", "accepted": False, "report_sha256": ""},
         "reconciliation_required": status == "unknown",
         "usage": {
-            **{key: _count(usage.get(key)) for key in _TOKEN_FIELDS},
+            **tokens,
             "cost_units": _count(cost),
             "billing_status": str(call.billing_status if call else ""),
             "billing_source": str(call.billing_source if call else ""),
@@ -480,20 +429,7 @@ def _model_receipt(
             "started_at": _time(metadata.get("started_at") or raw_trace.get("started_at")),
             "recorded_at": _time(call.created_at) if call else None,
             "finished_at": _time(metadata.get("finished_at")),
-            "duration_ms": _number(
-                metadata.get(
-                    "duration_ms",
-                    _dict(metadata.get("observation")).get(
-                        "duration_ms",
-                        raw_trace.get(
-                            "latency_ms",
-                            raw_trace.get(
-                                "latencyMs", call.latency_ms if call and call.latency_ms else None
-                            ),
-                        ),
-                    ),
-                )
-            ),
+            "duration_ms": _number(metadata.get("duration_ms", latency)),
         },
         "evidence": {
             "source": "agent_runs.metadata.xiaox_runtime.model_requests"
@@ -512,70 +448,65 @@ def project_call_receipts(run: AgentRun) -> list[dict[str, Any]]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
 
     reports = {row["step_id"]: row for row in summarize_verification(run)["steps"]}
-    latest = {call.step_id: call.call_id for call in run.tool_calls}
-    receipts = [
-        _tool_receipt(
-            run, call, reports.get(call.step_id, {}) if latest[call.step_id] == call.call_id else {}
-        )
-        for call in run.tool_calls
-    ]
-    models = {call.call_id: call for call in run.llm_calls}
     requests = _dict(_dict(run.metadata.get("xiaox_runtime")).get("model_requests"))
+    if not (run.tool_calls or run.llm_calls or requests):
+        return []
+    identity = _run_identity(run)
+    latest = {call.step_id: call.call_id for call in run.tool_calls}
+    receipts = []
+    for call in run.tool_calls:
+        report = reports.get(call.step_id, {}) if latest[call.step_id] == call.call_id else {}
+        receipts.append(_tool_receipt(identity, call, report))
+    models = {call.call_id: call for call in run.llm_calls}
     aliases: dict[str, list[str]] = {}
-    targets: dict[str, set[str]] = {}
+    request_ids = {}
+    ambiguous = set()
     for call in models.values():
+        key = call.call_id
         trace = _dict(call.metadata.get("raw_trace"))
-        request_id = str(call.metadata.get("request_id") or trace.get("request_id") or "")
-        targets[call.call_id] = {key for key in (call.call_id, request_id) if key in requests}
-        for key in targets[call.call_id]:
-            aliases.setdefault(key, []).append(call.call_id)
-    consumed: set[str] = set()
-    conflicted: set[str] = set()
-    for request_id, request in requests.items():
-        if isinstance(request, dict):
-            candidates = aliases.get(str(request_id), [])
-            conflict = len(candidates) > 1 or any(len(targets[key]) > 1 for key in candidates)
-            bound = models[candidates[0]] if len(candidates) == 1 and not conflict else None
-            if bound:
-                consumed.add(bound.call_id)
-            receipt = _model_receipt(run, str(request_id), request, bound)
-            if conflict:
-                conflicted.update(candidates)
-                receipt["execution"].update(
-                    status="unknown", error_code="model_receipt_identity_conflict"
-                )
-                receipt["reconciliation_required"] = True
-                receipt["evidence"]["conflicting_call_ids"] = candidates
-            receipts.append(receipt)
-    for call in models.values():
-        if call.call_id in consumed:
+        request_ids[key] = str(call.metadata.get("request_id") or trace.get("request_id") or "")
+        matches = {candidate for candidate in (key, request_ids[key]) if candidate in requests}
+        if len(matches) > 1:
+            ambiguous.add(key)
+        for candidate in matches:
+            aliases.setdefault(candidate, []).append(key)
+
+    def append(request_id, request, call, conflict):
+        row = _model_receipt(identity, request_id, request, call)
+        if conflict:
+            row["execution"].update(status="unknown", error_code="model_receipt_identity_conflict")
+            row["reconciliation_required"] = True
+            if request is not None:
+                row["evidence"]["conflicting_call_ids"] = conflict
+        receipts.append(row)
+
+    conflicted = set()
+    for key, request in requests.items():
+        if not isinstance(request, dict):
             continue
-        trace = _dict(call.metadata.get("raw_trace"))
-        request_id = str(call.metadata.get("request_id") or trace.get("request_id") or "")
-        receipt = _model_receipt(run, request_id, None, call)
-        if call.call_id in conflicted:
-            receipt["execution"].update(
-                status="unknown", error_code="model_receipt_identity_conflict"
-            )
-            receipt["reconciliation_required"] = True
-        receipts.append(receipt)
+        candidates = aliases.get(str(key), [])
+        if len(candidates) == 1 and candidates[0] not in ambiguous:
+            append(str(key), request, models[candidates[0]], None)
+            request_ids.pop(candidates[0], None)
+        else:
+            conflicted.update(candidates)
+            append(str(key), request, None, candidates)
+    for key, request_id in request_ids.items():
+        append(request_id, None, models[key], key in conflicted)
     return receipts
 
 
 def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
     """Read public model facts from original requests; never meter this view again."""
     requests = _dict(_dict(run.metadata.get("xiaox_runtime")).get("model_requests"))
-    calls = {call.call_id: call for call in run.llm_calls}
-    execution = [
-        (key, value)
-        for key, value in requests.items()
-        if isinstance(value, dict) and value.get("purpose", "execution") == "execution"
-    ]
-    # JSON object key order is not an execution fact. Preserve legacy ordering
-    # only when the original request has no admission timestamp.
-    execution.sort(key=lambda row: _number(row[1].get("started_at")) or 0)
-    request_id, request = execution[-1] if execution else ("", {})
-    call = calls.get(request_id)
+    # Prefer the latest admission, retaining last-insertion order for ties.
+    request_id, request = max(
+        ((key, row) for key, row in reversed(requests.items())
+         if isinstance(row, dict) and row.get("purpose", "execution") == "execution"),
+        key=lambda pair: _number(pair[1].get("started_at")) or 0,
+        default=("", {}),
+    )
+    call = {call.call_id: call for call in run.llm_calls}.get(request_id)
     verified = request.get("model_identity_verified") is True
     provider = str(request.get("provider_id") or "")
     model = str(request.get("observed_model") or "") if verified else ""
@@ -600,46 +531,7 @@ def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
         **{key: _count(usage.get(key)) for key in _TOKEN_FIELDS},
         "cost_units": _count(request.get("cost_units")),
     }
-    # Native lifecycle has already fenced duplicate/late items. Project both
-    # phases: a statusless compaction that started without its completion remains
-    # unconfirmed even when the containing turn failed or was interrupted.
-    def has_native_identity(data: dict[str, Any], *keys: str) -> bool:
-        return all(isinstance(data.get(key), str) and data[key].strip() for key in keys)
-
-    compact = [
-        row
-        for row in run.events
-        if row.event_type in {"runtime.xiaox.item.started", "runtime.xiaox.item.completed"}
-        and row.data.get("protocol") == "xiaox.lifecycle.v1"
-        and row.data.get("item_type") == "contextCompaction"
-        and has_native_identity(row.data, "thread_id", "turn_id", "item_id")
-    ]
-    seen = {
-        (row.data.get("thread_id"), row.data.get("turn_id"), row.data.get("item_id"))
-        for row in compact
-    }
-    completed = {
-        (row.data.get("thread_id"), row.data.get("turn_id"), row.data.get("item_id"))
-        for row in compact
-        if row.event_type == "runtime.xiaox.item.completed"
-        and row.data.get("status") == "completed"
-    }
-    completed.update(
-        (row.data["thread_id"], row.data["turn_id"], row.data["item_id"])
-        for row in run.events
-        if row.event_type == "runtime.xiaox.recovery_compaction.completed"
-        and row.data.get("protocol") == "xiaox.lifecycle.v1"
-        and has_native_identity(row.data, "thread_id", "turn_id", "item_id")
-    )
-    incomplete = seen - completed
-    interrupted_turns = {
-        (row.data.get("thread_id"), row.data.get("turn_id"))
-        for row in run.events
-        if row.event_type == "runtime.xiaox.turn.completed"
-        and row.data.get("protocol") == "xiaox.lifecycle.v1"
-        and row.data.get("status") == "interrupted"
-        and has_native_identity(row.data, "thread_id", "turn_id")
-    }
+    completed, incomplete, interrupted = native_compaction_counts(run.events)
     return {
         "provider": provider,
         "model": model,
@@ -647,9 +539,9 @@ def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
         "context_capacity": request_context_capacity(request_id, request),
         "context_compression": {
             "source": "agent_runs.native_lifecycle",
-            "completed_count": len(completed),
-            "incomplete_count": len(incomplete),
-            "interrupted_count": sum(identity[:2] in interrupted_turns for identity in incomplete),
+            "completed_count": completed,
+            "incomplete_count": incomplete,
+            "interrupted_count": interrupted,
             # The SDK item attests neither its own failure nor before/after savings.
             # A failed containing turn is not proof that the compaction itself failed.
             "failed_count": None,

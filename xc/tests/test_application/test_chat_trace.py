@@ -13,19 +13,20 @@ from app.application.agent_orchestrator.trace_model_usage import (
     _llm_call_from_trace,
     _record_llm_usage_entry,
 )
+from app.application.dataset_rag_app_service import reset_dataset_rag_app_service_for_tests
 from app.infrastructure.billing import model_usage
 
 
-def _shared_setup_attach_chat_trace_run_0(payload, case_value_1):
-    result = attach_chat_trace_run(
-        payload,
-        message=case_value_1,
-        runtime_context={"workspace": "demo"},
-        user_id="u1",
-        source="desktop",
-        channel="compat_chat",
+def _attach(repo, payload, **kwargs):
+    with patch("app.application.agent_orchestrator.chat_trace.get_agent_run_repository", return_value=repo):
+        return attach_chat_trace_run(payload, **kwargs)
+
+
+def _desktop(repo, payload, message, **context):
+    return _attach(
+        repo, payload, message=message, runtime_context={"workspace": "demo", **context},
+        user_id="u1", source="desktop", channel="compat_chat",
     )
-    return result
 
 
 def _assert_initial_audit_links_previous_event(run):
@@ -50,11 +51,7 @@ def test_attach_chat_trace_run_persists_completed_run() -> None:
     repo = InMemoryAgentRunRepository()
     payload = {"success": True, "response": "done", "data": {"text": "done"}}
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="查库存")
+    result = _desktop(repo, payload, "查库存")
 
     run_id = result["run_id"]
     assert result["data"]["run_id"] == run_id
@@ -79,19 +76,16 @@ def test_attach_chat_trace_run_accepts_explicit_intent() -> None:
     repo = InMemoryAgentRunRepository()
     payload = {"success": True, "response": "done", "data": {"text": "done"}}
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(
-            payload,
-            message="导入数据库",
-            runtime_context={"workflow_trace_mode": "deterministic_shortcut"},
-            user_id="u1",
-            source="pro",
-            channel="deterministic_workflow",
-            intent="excel_import_to_db",
-        )
+    result = _attach(
+        repo,
+        payload,
+        message="导入数据库",
+        runtime_context={"workflow_trace_mode": "deterministic_shortcut"},
+        user_id="u1",
+        source="pro",
+        channel="deterministic_workflow",
+        intent="excel_import_to_db",
+    )
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -101,8 +95,6 @@ def test_attach_chat_trace_run_accepts_explicit_intent() -> None:
 
 
 def test_chat_payload_uses_same_readonly_legacy_trace_as_run_view(monkeypatch) -> None:
-    from app.application.agent_orchestrator.run_models import AgentRun
-
     run = AgentRun(
         user_id="u1",
         message="legacy",
@@ -123,10 +115,8 @@ def test_chat_payload_uses_same_readonly_legacy_trace_as_run_view(monkeypatch) -
     assert run.metadata == original
 
 
-def test_attach_chat_trace_run_records_llm_calls(tmp_path, monkeypatch) -> None:
+def test_attach_chat_trace_run_records_llm_calls() -> None:
     repo = InMemoryAgentRunRepository()
-    ledger_path = tmp_path / "model_usage_ledger.json"
-    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(ledger_path))
     trace = {
         "provider_id": "openai_compatible",
         "provider": "xcauto",
@@ -146,11 +136,7 @@ def test_attach_chat_trace_run_records_llm_calls(tmp_path, monkeypatch) -> None:
         "_xcagi_trace": trace,
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="普通问答")
+    result = _desktop(repo, payload, "普通问答")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -190,13 +176,7 @@ def test_attach_chat_trace_run_records_llm_calls(tmp_path, monkeypatch) -> None:
     assert ledger["entries"][0]["model"] == "xcauto-account"
 
 
-def test_attach_chat_trace_run_debits_local_model_wallet(tmp_path, monkeypatch) -> None:
-    repo = InMemoryAgentRunRepository()
-    ledger_path = tmp_path / "model_usage_ledger.json"
-    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(ledger_path))
-    from app.infrastructure.billing.model_usage import get_model_wallet, set_model_wallet_balance
-
-    set_model_wallet_balance("u1", 2, reason="test")
+def _metered_reply():
     trace = {
         "provider_id": "openai_compatible",
         "provider": "xcauto",
@@ -206,13 +186,17 @@ def test_attach_chat_trace_run_debits_local_model_wallet(tmp_path, monkeypatch) 
         "billing_status": "metered",
         "billing_source": "estimated_token_units",
     }
-    payload = {"success": True, "response": "done", "data": {"llm_trace": trace}}
+    return {"success": True, "response": "done", "data": {"llm_trace": trace}}
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="普通问答")
+
+def test_attach_chat_trace_run_debits_local_model_wallet() -> None:
+    repo = InMemoryAgentRunRepository()
+    from app.infrastructure.billing.model_usage import get_model_wallet, set_model_wallet_balance
+
+    set_model_wallet_balance("u1", 2, reason="test")
+    payload = _metered_reply()
+
+    result = _desktop(repo, payload, "普通问答")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -225,27 +209,12 @@ def test_attach_chat_trace_run_debits_local_model_wallet(tmp_path, monkeypatch) 
     assert get_model_wallet("u1")["balance_units"] == 1
 
 
-def test_attach_chat_trace_run_fails_when_model_wallet_insufficient(tmp_path, monkeypatch) -> None:
+def test_attach_chat_trace_run_fails_when_model_wallet_insufficient(monkeypatch) -> None:
     repo = InMemoryAgentRunRepository()
-    ledger_path = tmp_path / "model_usage_ledger.json"
-    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(ledger_path))
     monkeypatch.setenv("MODEL_USAGE_WALLET_REQUIRED", "1")
-    trace = {
-        "provider_id": "openai_compatible",
-        "provider": "xcauto",
-        "model": "xcauto-account",
-        "total_tokens": 5,
-        "cost_units": 1,
-        "billing_status": "metered",
-        "billing_source": "estimated_token_units",
-    }
-    payload = {"success": True, "response": "done", "data": {"llm_trace": trace}}
+    payload = _metered_reply()
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="普通问答")
+    result = _desktop(repo, payload, "普通问答")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -285,11 +254,7 @@ def test_attach_chat_trace_run_records_rag_retrieval() -> None:
         },
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="合同付款条款是什么")
+    result = _desktop(repo, payload, "合同付款条款是什么")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -330,10 +295,7 @@ def test_chat_trace_records_empty_and_failed_retrieval(succeeded) -> None:
             "message": "" if succeeded else "retrieval provider unavailable",
         },
     }
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository", return_value=repo
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="fruit")
+    result = _desktop(repo, payload, "fruit")
     run = repo.get(result["run_id"])
     assert run is not None and len(run.retrieval_calls) == 1
     call = run.retrieval_calls[0]
@@ -352,10 +314,7 @@ def test_chat_trace_records_empty_and_failed_retrieval(succeeded) -> None:
 @pytest.mark.parametrize("data", [{"rag_enabled": True}, {"rag_enabled": False, "chunks": []}])
 def test_chat_trace_does_not_invent_retrieval_from_configuration(data) -> None:
     repo = InMemoryAgentRunRepository()
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository", return_value=repo
-    ):
-        result = _shared_setup_attach_chat_trace_run_0({"success": True, "data": data}, "fruit")
+    result = _desktop(repo, {"success": True, "data": data}, "fruit")
     assert repo.get(result["run_id"]).retrieval_calls == []
 
 
@@ -379,11 +338,7 @@ def test_attach_chat_trace_run_records_user_memory_reference() -> None:
         },
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="按上次客户偏好查询")
+    result = _desktop(repo, payload, "按上次客户偏好查询")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -407,11 +362,7 @@ def test_attach_chat_trace_run_records_user_memory_reference() -> None:
     _assert_initial_audit_links_previous_event(run)
 
 
-def test_attach_chat_trace_run_records_ocr_artifact(tmp_path, monkeypatch) -> None:
-    from app.application.dataset_rag_app_service import (
-        reset_dataset_rag_app_service_for_tests,
-    )
-
+def _display_only_service(tmp_path, monkeypatch):
     monkeypatch.setenv("DATASET_RAG_STORE_PATH", str(tmp_path / "dataset_store.json"))
     reset_dataset_rag_app_service_for_tests()
     service = Mock()
@@ -419,6 +370,11 @@ def test_attach_chat_trace_run_records_ocr_artifact(tmp_path, monkeypatch) -> No
     monkeypatch.setattr(
         "app.application.dataset_rag_app_service.get_dataset_rag_app_service", lambda: service
     )
+    return service
+
+
+def test_attach_chat_trace_run_records_ocr_artifact(tmp_path, monkeypatch) -> None:
+    service = _display_only_service(tmp_path, monkeypatch)
     repo = InMemoryAgentRunRepository()
     payload = {
         "success": True,
@@ -438,18 +394,7 @@ def test_attach_chat_trace_run_records_ocr_artifact(tmp_path, monkeypatch) -> No
         },
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(
-            payload,
-            message="识别这张产品图",
-            runtime_context={"workspace": "demo"},
-            user_id="u1",
-            source="desktop",
-            channel="compat_chat",
-        )
+    result = _desktop(repo, payload, "识别这张产品图")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -478,19 +423,10 @@ def test_attach_chat_trace_run_records_ocr_artifact(tmp_path, monkeypatch) -> No
 def test_attach_chat_trace_run_displays_pdf_without_implicit_ingestion(
     tmp_path, monkeypatch
 ) -> None:
-    from app.application.dataset_rag_app_service import (
-        reset_dataset_rag_app_service_for_tests,
-    )
     from evals.run_agent_eval import _minimal_pdf_bytes
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DATASET_RAG_STORE_PATH", str(tmp_path / "dataset_store.json"))
-    reset_dataset_rag_app_service_for_tests()
-    service = Mock()
-    service.ingest_document.side_effect = AssertionError("trace is display-only")
-    monkeypatch.setattr(
-        "app.application.dataset_rag_app_service.get_dataset_rag_app_service", lambda: service
-    )
+    service = _display_only_service(tmp_path, monkeypatch)
     repo = InMemoryAgentRunRepository()
     pdf_path = tmp_path / "xcauto_policy.pdf"
     pdf_path.write_bytes(
@@ -516,18 +452,7 @@ def test_attach_chat_trace_run_displays_pdf_without_implicit_ingestion(
         },
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(
-            payload,
-            message="解析并加入知识库",
-            runtime_context={"workspace": "demo", "dataset_id": "platform-docs"},
-            user_id="u1",
-            source="desktop",
-            channel="compat_chat",
-        )
+    result = _desktop(repo, payload, "解析并加入知识库", dataset_id="platform-docs")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -547,18 +472,8 @@ def test_attach_chat_trace_run_displays_office_without_implicit_ingestion(
 ) -> None:
     from docx import Document
 
-    from app.application.dataset_rag_app_service import (
-        reset_dataset_rag_app_service_for_tests,
-    )
-
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DATASET_RAG_STORE_PATH", str(tmp_path / "dataset_store.json"))
-    reset_dataset_rag_app_service_for_tests()
-    service = Mock()
-    service.ingest_document.side_effect = AssertionError("trace is display-only")
-    monkeypatch.setattr(
-        "app.application.dataset_rag_app_service.get_dataset_rag_app_service", lambda: service
-    )
+    service = _display_only_service(tmp_path, monkeypatch)
     repo = InMemoryAgentRunRepository()
     docx_path = tmp_path / "platform_notes.docx"
     doc = Document()
@@ -582,18 +497,7 @@ def test_attach_chat_trace_run_displays_office_without_implicit_ingestion(
         },
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(
-            payload,
-            message="解析 Office 并加入知识库",
-            runtime_context={"workspace": "demo", "dataset_id": "office-docs"},
-            user_id="u1",
-            source="desktop",
-            channel="compat_chat",
-        )
+    result = _desktop(repo, payload, "解析 Office 并加入知识库", dataset_id="office-docs")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -620,11 +524,7 @@ def test_attach_chat_trace_run_records_generated_office_artifact() -> None:
         },
     }
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = _shared_setup_attach_chat_trace_run_0(payload, case_value_1="生成合同")
+    result = _desktop(repo, payload, "生成合同")
 
     run = repo.get(result["run_id"])
     assert run is not None
@@ -654,11 +554,7 @@ def test_attach_chat_trace_run_preserves_authorization_wait() -> None:
         "message": "需要授权",
         "data": {"requires_token": True},
     }
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(payload, message="读取业务数据", runtime_context={})
+    result = _attach(repo, payload, message="读取业务数据", runtime_context={})
 
     run = repo.get(result["run_id"])
     assert run is not None and run.status == "waiting_user"
@@ -686,11 +582,7 @@ def test_attach_chat_trace_run_preserves_authorization_wait() -> None:
 )
 def test_attach_chat_trace_run_rejects_unplanned_tool_payloads(payload) -> None:
     repo = InMemoryAgentRunRepository()
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(payload, message="查产品", runtime_context={}, user_id="u1")
+    result = _attach(repo, payload, message="查产品", runtime_context={}, user_id="u1")
 
     assert result["success"] is False
     assert result["execution_state"] == "failed"
@@ -710,11 +602,7 @@ def test_attach_chat_trace_run_skips_existing_run_id() -> None:
     repo = InMemoryAgentRunRepository()
     payload = {"success": True, "run_id": "run_existing", "data": {"text": "ok"}}
 
-    with patch(
-        "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-        return_value=repo,
-    ):
-        result = attach_chat_trace_run(payload, message="hello", runtime_context={})
+    result = _attach(repo, payload, message="hello", runtime_context={})
 
     assert result["run_id"] == "run_existing"
     assert repo.list_recent() == []

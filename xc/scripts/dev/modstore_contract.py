@@ -22,8 +22,8 @@ def contract_root() -> Path:
 
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
-    # 6ff6e5adb9 formats three server files without changing their ASTs from 6913b1f803.
-    "modstore_server": "b62939020b7d751b00e00d7b1d741e6f73079f7e",
+    # Trial manifest read once and checkout URL return type aligned with the implementation.
+    "modstore_server": "f2e093954ae6eff680256121f2795558f24266be",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

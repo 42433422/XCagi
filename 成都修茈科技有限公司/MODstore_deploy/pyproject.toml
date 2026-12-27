@@ -107,6 +107,7 @@ dev = [
   "isort==6.1.0",
   "jsonschema==4.26.0",
   "types-jsonschema==4.26.0.20261006",
+  "types-lxml==2026.2.16",
   # 工具精确固定；升级必须同时验证格式和类型检查。
   "mypy==2.4.1",
   "openpyxl>=3.1",

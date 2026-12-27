@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from xcagi_core import AgentTurn, reserve_turn_retry
+from xcagi_core import AgentTurn, project_runtime_stop, reserve_turn_retry
 
 from app.application.agent_orchestrator import run_events, run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
@@ -598,88 +598,9 @@ async def run_xiaox_agent(
                     error="原任务已达到核验恢复次数上限，原模型计量仍需核对。",
                     output="原任务已达到核验恢复次数上限，原模型计量仍需核对。",
                 )
-            if pending_model:
-                status = "blocked"
-                result.update(
-                    execution_state="blocked",
-                    exit_status="model_receipt_pending",
-                    error_code="model_receipt_pending",
-                    pending_model_checkpoint=pending_model,
-                    reconciliation_required=False,
-                    needs_verification=False,
-                    retryable=False,
-                    resume_required=False,
-                    runtime_completed=False,
-                    error="等待原模型请求的终态与计量回执。",
-                    output="等待原模型请求的终态与计量回执。",
-                )
-            if discovery_stopped and not pending_model and result.get("reconciliation_required"):
-                # Preserve the missing native receipt and the independent stop reason.
-                result["error"] = result["output"] = (
-                    "工具调用未取得进展，已停止。本轮未发起业务写入，模型结束回执尚未收到。"
-                )
-            if budget_stop:
-                result["planning_stop_reason"] = budget_stop
-            if (
-                budget_stop
-                and not pending_model
-                and not result.get("reconciliation_required")
-                and status not in {"running", "waiting_user"}
-            ):
-                # Planning stops preserve unknown effects and active or waiting children.
-                message = {
-                    "model_call_budget_exhausted": "本轮模型调用次数已达上限，任务未完成。",
-                    "tool_call_budget_exhausted": "本轮工具调用次数已达上限，任务未完成。",
-                    "tool_loop_detected": "工具调用重复且结果无进展，任务已停止。",
-                }[budget_stop]
-                status = "failed"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    runtime_completed=False,
-                    exit_status=budget_stop,
-                    execution_state="failed",
-                    error=message + "已确认的业务回执与产物保留待核对。",
-                    output=message,
-                    error_code=budget_stop,
-                )
-            if runtime_status in {"cancelled", "paused"}:
-                status = "cancelled" if runtime_status == "cancelled" else "paused"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    exit_status=status,
-                    execution_state=status,
-                    runtime_completed=False,
-                )
-            elif (
-                str(result.get("error_code") or "").startswith("react_")
-                and not result.get("reconciliation_required")
-                and status not in {"running", "waiting_user"}
-            ):
-                status = "blocked"
-                message = str(result.get("error") or "原任务恢复未完成，执行回执已保留")
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    runtime_completed=False,
-                    exit_status=result["error_code"],
-                    execution_state="blocked",
-                    output=message,
-                    retryable=False,
-                )
-            elif result.get("error_code") == "goal_verification_invalid_gap":
-                status = "blocked"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    exit_status="goal_verification_invalid_gap",
-                    execution_state="blocked",
-                    retryable=False,
-                )
+            status = project_runtime_stop(
+                result, status, runtime_status, budget_stop, pending_model, discovery_stopped
+            )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
                 nonlocal status

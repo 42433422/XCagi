@@ -5,14 +5,121 @@ use crate::verification::{
 };
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySet, PyString};
 use pyo3::{intern, prelude::*};
+use regex::Regex;
+use std::sync::LazyLock;
 type Value<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 
+// The host checks the frozen contract first. A literal roster constrains
+// the order and fields of an already authorized read, never its scope.
+const COUNT: &str = r"(?:请)?只(?:报|要|给|返回|告诉我)(?P<matched>已匹配)?(?:总数|数量|个数)";
+
+fn exact(pattern: &str) -> Regex {
+    let body = pattern.replace(r"\s", r"[\s\x1c-\x1f]");
+    Regex::new(&format!(r"\A(?:{body})\z")).expect("literal receipt grammar")
+}
+
+fn trim(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
 #[pyfunction]
+fn receipt_roster<'a>(text: &'a str, kind: &str) -> (&'a str, Vec<&'a str>) {
+    static PRODUCT: LazyLock<Regex> = LazyLock::new(|| {
+        exact(concat!(
+            r"(?s)(?:请|帮我|请帮我)?(?:按(?:以下|下列|这些)?(?:产品|商品)?型号的(?:给定|原)?顺序(?:查询|核对)(?:产品|商品)档案",
+            r"|(?:按(?:给定|原|名单)?顺序|依次|逐一)(?:查询|核对|列出)(?:以下|下列|这些)?(?:产品|商品)?型号的(?:产品|商品)?档案)",
+            r"(?:[，, ]?(?:并)?(?:标出|指出|注明)(?:未找到|未匹配|缺失)的型号)?[。:：\n]\s*(?P<names>.+?)\s*[。]?"
+        ))
+    });
+    static CONTACT: LazyLock<Regex> = LazyLock::new(|| {
+        exact(concat!(
+            r"(?s)(?:请|帮我|请帮我)?(?:按(?:原|名单|原名单)?顺序|依次|逐个|逐一|分别)?(?:列出|返回|给出)",
+            r"(?:以下|下列|这些|每个|每位)?客户(?:的)?(?:(?:名称|姓名|档案|全名)(?:和|与|、))?",
+            r"(?:联系)?(?:电话|电话号码|手机号)\s*[：:]\s*(?P<names>.+)"
+        ))
+    });
+    static TOTAL: LazyLock<Regex> =
+        LazyLock::new(|| exact(&format!(r"(?s)(?P<count>{COUNT})\s*[：:]\s*(?P<names>.+)")));
+    static MODEL: LazyLock<Regex> = LazyLock::new(|| exact(r"[a-zA-Z0-9_./%+*-]{1,255}"));
+    let pattern = match kind {
+        "products" => &PRODUCT,
+        "contacts" => &CONTACT,
+        "count" => &TOTAL,
+        _ => return ("", vec![]),
+    };
+    let Some(matched) = pattern.captures(trim(text)) else {
+        return ("", vec![]);
+    };
+    if kind == "count" && matched.name("matched").is_none() {
+        return ("", vec![]);
+    }
+    let count = matched.name("count").map_or("", |m| m.as_str());
+    let list = matched.name("names").expect("roster names").as_str();
+    let products = kind == "products";
+    let delimiters = |c| matches!(c, '、' | '\n') || products && matches!(c, ',' | '，');
+    let mut keys: Vec<_> = list.split(delimiters).map(trim).collect();
+    let mut seen = std::collections::HashSet::new();
+    let invalid = |key: &&str| {
+        key.is_empty()
+            || products && (!MODEL.is_match(key) || !seen.insert(key.to_ascii_lowercase()))
+    };
+    if keys.len() < 2 || keys.iter().any(invalid) {
+        keys.clear();
+    }
+    (count, keys)
+}
+
+#[pyfunction]
+fn receipt_count(answer: &str, output: &str, count: usize, products: bool) -> Option<bool> {
+    static PRODUCT: LazyLock<Regex> = LazyLock::new(|| exact(&format!(r"{COUNT}[。.]?")));
+    static CONTACT: LazyLock<Regex> = LazyLock::new(|| exact(&format!(r"{COUNT}(?:[，,。 ].*)?")));
+    static VALUE: LazyLock<Regex> =
+        LazyLock::new(|| exact(r"(?:共|已匹配)?\s*([0-9]+)\s*([人家位个条款]?)[。.]?"));
+    let (request, units) = if products {
+        (&PRODUCT, "个条款")
+    } else {
+        (&CONTACT, "人家位个条")
+    };
+    request.find(answer)?;
+    Some(
+        VALUE
+            .captures(trim(output))
+            .is_some_and(|m| m[1] == count.to_string() && units.contains(&m[2])),
+    )
+}
+
+#[pyfunction]
+fn employee_brief(message: &str) -> Option<(&str, String)> {
+    static RELAY: LazyLock<Regex> = LazyLock::new(|| {
+        exact(concat!(
+            r"(?:请)?(?:实际)?(?:调用|委派|让)\s*([^，,。！？\n]{1,100}?)(?:本人)?",
+            r"((?:一次)?完成[^，,。！？\n]+)?(?:[，,]完整转交以下([^，,。！？\n]+))?",
+            r"[，,](?:返回员工完整答案[，,]不代答|原样转交员工(?:答复|回复|答案))"
+        ))
+    });
+    let (instruction, body) = message.split_once('。')?;
+    let matched = RELAY.captures(instruction)?;
+    if trim(body).is_empty() {
+        return None;
+    }
+    let brief = matched
+        .iter()
+        .skip(2)
+        .flatten()
+        .map(|part| trim(part.as_str()))
+        .chain([trim(body)])
+        .collect::<Vec<_>>()
+        .join("。");
+    Some((trim(matched.get(1)?.as_str()), brief))
+}
+
+#[pyfunction(signature=(row,receipt,complete,steps=None))]
 fn receipt_agreement<'py>(
     row: &Dict<'py>,
     receipt: &Dict<'py>,
     complete: bool,
+    steps: Option<&Value<'py>>,
 ) -> PyResult<Option<Value<'py>>> {
     let py = row.py();
     let state = dict_field!(row, "state");
@@ -44,7 +151,15 @@ fn receipt_agreement<'py>(
         state.extract::<&str>(),
         Ok("" | "claimed" | "unknown" | "interrupted" | "partial" | "timed_out")
     );
-    Ok((!pending && state.eq(status.str()?.call_method0(intern!(py, "strip"))?)?).then_some(state))
+    if pending || !state.eq(status.str()?.call_method0(intern!(py, "strip"))?)? {
+        return Ok(None);
+    }
+    if let Some(steps) = steps {
+        if unknown_output(receipt.as_any(), steps)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(state))
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -1025,6 +1140,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(receipt_identity_matches, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_disposition, m)?)?;
     m.add_function(wrap_pyfunction!(browser_observation_verified, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_roster, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_count, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_brief, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_agreement, m)?)?;
     m.add_function(wrap_pyfunction!(verified_files, m)?)
 }

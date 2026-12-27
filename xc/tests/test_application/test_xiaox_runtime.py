@@ -44,9 +44,11 @@ def _assert_recall_blocked(store, reason):
     }
 
 
-def _reply_turn(invoke, text):
-    store = Store(goal_kind="reply")
-    transport = Transport(store, completed(text))
+def _reply_turn(setup_runtime, text=None, *, store=None):
+    invoke, _ = setup_runtime
+    if store is None:
+        store = Store(goal_kind="reply")
+    transport = Transport(store, completed(text) if text is not None else None)
     result = asyncio.run(invoke(store, transport, completion_mode="reply"))
     return store, transport, result
 
@@ -55,7 +57,6 @@ def _reply_turn(invoke, text):
 def test_native_run_automatically_recalls_scoped_patterns_without_granting_authority(
     setup_runtime, monkeypatch, unavailable
 ):
-    invoke, _ = setup_runtime
     captured = []
 
     def recall(**kwargs):
@@ -67,7 +68,7 @@ def test_native_run_automatically_recalls_scoped_patterns_without_granting_autho
     # This case controls a fast catalog; slow catalog readback is tested below.
     actions = [SimpleNamespace(tool_id="sales", action="query")]
     _recall_sources(monkeypatch, recall, lambda *_: iter(actions))
-    store, transport, result = _reply_turn(invoke, "原任务回复")
+    store, transport, result = _reply_turn(setup_runtime, "原任务回复")
     assert result["ok"]
     assert len(transport.inputs) == len(captured) == 1
     assert captured[0]["identity"]["user_id"] == store.run.user_id
@@ -92,7 +93,7 @@ def test_native_run_automatically_recalls_scoped_patterns_without_granting_autho
 def test_optional_recall_timeout_preserves_original_deadline_and_sdk_turn(
     setup_runtime, monkeypatch, slow_stage
 ):
-    invoke, config = setup_runtime
+    _, config = setup_runtime
     object.__setattr__(config, "turn_timeout_seconds", 1.0)
     slots = threading.BoundedSemaphore(2)
     monkeypatch.setattr(hierarchy, "_EXPERIENCE_SLOTS", slots)
@@ -119,7 +120,7 @@ def test_optional_recall_timeout_preserves_original_deadline_and_sdk_turn(
 
     _recall_sources(monkeypatch, recall, visible_actions)
     try:
-        store, transport, result = _reply_turn(invoke, "继续执行原任务")
+        store, transport, result = _reply_turn(setup_runtime, "继续执行原任务")
         assert started.is_set() and not release.is_set()
         assert result["ok"] and len(transport.inputs) == 1
         _assert_recall_blocked(store, "recall_timeout")
@@ -177,12 +178,11 @@ def test_optional_recall_capacity_stays_occupied_until_real_readers_finish(monke
 
 
 def test_optional_recall_saturation_still_runs_sdk(setup_runtime, monkeypatch):
-    invoke, _ = setup_runtime
     slots = threading.BoundedSemaphore(2)
     monkeypatch.setattr(hierarchy, "_EXPERIENCE_SLOTS", slots)
     assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
     try:
-        store, transport, result = _reply_turn(invoke, "目录繁忙时仍处理原任务")
+        store, transport, result = _reply_turn(setup_runtime, "目录繁忙时仍处理原任务")
     finally:
         slots.release()
         slots.release()
@@ -194,7 +194,6 @@ def test_optional_recall_saturation_still_runs_sdk(setup_runtime, monkeypatch):
 def test_optional_recall_programming_error_is_observable_without_failing_sdk(
     setup_runtime, monkeypatch, caplog, broken_logging
 ):
-    invoke, _ = setup_runtime
     observed_errors = []
 
     def broken_recall(**_):
@@ -208,7 +207,7 @@ def test_optional_recall_programming_error_is_observable_without_failing_sdk(
     if broken_logging:
         monkeypatch.setattr(hierarchy.logger, "error", unavailable_logger)
     with caplog.at_level(logging.ERROR, logger=hierarchy.__name__):
-        store, transport, result = _reply_turn(invoke, "可选诊断异常时仍处理原任务")
+        store, transport, result = _reply_turn(setup_runtime, "可选诊断异常时仍处理原任务")
     assert result["ok"] and len(transport.inputs) == 1
     _assert_recall_blocked(store, "TypeError")
     if not broken_logging:
@@ -321,7 +320,6 @@ def _reply_store(*, message=None, context_evidence=None, **metadata):
 
 @pytest.mark.parametrize("history_revision", [3, 2])
 def test_native_history_requires_frozen_sql_snapshot(setup_runtime, history_revision):
-    invoke, _ = setup_runtime
     summary = {"role": "user", "content": "retained summary evidence"}
     prior = [
         {"role": "user", "content": "prior user preference"},
@@ -339,8 +337,7 @@ def test_native_history_requires_frozen_sql_snapshot(setup_runtime, history_revi
             "_chat_history_messages": history,
         },
     )
-    transport = Transport(store)
-    result = asyncio.run(invoke(store, transport, completion_mode="reply"))
+    _, transport, result = _reply_turn(setup_runtime, store=store)
     assert result["ok"] is True
     native = history_revision == 3
     assert transport.initial_history == (prior if native else [])
@@ -355,11 +352,9 @@ def test_missing_runtime_component_is_identified_before_model_start(setup_runtim
         raise ImportError("private installation path", name="internal_component")
 
     monkeypatch.setattr(goal_admission, "prepare_runtime_goal", unavailable)
-    invoke, _ = setup_runtime
     store = Store(goal_kind="reply", rows=[])
     del store.run.metadata["runtime_goal_contract"], store.run.metadata["runtime_goal_digest"]
-    transport = Transport(store)
-    result = asyncio.run(invoke(store, transport, completion_mode="reply"))
+    _, transport, result = _reply_turn(setup_runtime, store=store)
     assert result["failure_kind"] == "runtime_component_unavailable"
     assert "private installation path" not in result["failure_reason"]
     assert not transport.started and not result["ok"]
@@ -388,8 +383,7 @@ def test_model_call_budget_exhaustion_is_a_distinguishable_stop_reason(setup_run
 
 
 def test_reply_is_completed_without_claiming_business_success(setup_runtime):
-    invoke, _ = setup_runtime
-    store, transport, result = _reply_turn(invoke, "收到")
+    store, transport, result = _reply_turn(setup_runtime, "收到")
     assert result["ok"] is True and result["business_completed"] is False
     assert result["output"] == "收到"
     assert store.run.status == "completed"
@@ -522,8 +516,7 @@ def test_model_completion_without_receipt_cannot_complete_business(setup_runtime
 
 @pytest.mark.parametrize("text", ["", "   \n"])
 def test_empty_model_turn_is_not_a_completed_reply(setup_runtime, text):
-    invoke, _ = setup_runtime
-    store, _, result = _reply_turn(invoke, text)
+    store, _, result = _reply_turn(setup_runtime, text)
     assert result["ok"] is False and result["reply_completed"] is False
     assert result["exit_status"] == "goal_verification_invalid_gap"
     assert store.run.status == "blocked"
@@ -842,6 +835,7 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
 def test_verified_employee_relay_finishes_without_another_native_turn(setup_runtime):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.runtime_receipts import verified_employee_reply
+    from tests.test_application.test_xiaox_runtime_completion import _invoke_receipt_basis
 
     _, config = setup_runtime
     row = receipt()
@@ -879,11 +873,8 @@ def test_verified_employee_relay_finishes_without_another_native_turn(setup_runt
     request["digest"] = "stale"
     assert not verified_employee_reply(run, [row])
     request["digest"] = canonical_digest([row])
-    result = asyncio.run(runtime.run_xiaox_agent(
-        run_id=run.run_id, task=run.message, system_prompt="员工说明", config=config,
-        binding_store=store, transport_factory=lambda *_: pytest.fail("重复调用模型"),
-        completion_mode="auto", runtime_config={"provider_id": "qualified-provider",
-            "route_identity": "route-v1", "completion_basis": "receipts"},
+    result = asyncio.run(_invoke_receipt_basis(
+        config, store, lambda *_: pytest.fail("重复调用模型"), prompt="员工说明"
     ))
     assert result["ok"] and result["output"] == answer["output"], result
     assert store.run.status == store.run.tool_calls[0].status == "completed"

@@ -91,19 +91,6 @@ def revised_reader_calls(
     ]
 
 
-def runtime_budget_stop_reason(metadata: dict[str, Any]) -> str:
-    """Keep durable planning stops distinct from business verification failures."""
-    for key in ("tool_call_limit", "model_call_limit"):
-        reason = ((metadata or {}).get(key) or {}).get("reason")
-        if reason in {
-            "model_call_budget_exhausted",
-            "tool_call_budget_exhausted",
-            "tool_loop_detected",
-        }:
-            return str(reason)
-    return ""
-
-
 def write_goal_unmet(review: dict[str, Any]) -> bool:
     goals = ((review.get("review") or {}).get("goals")) or []
     return any(

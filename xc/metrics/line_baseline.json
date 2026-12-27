@@ -1,5 +1,5 @@
 {
-  "lines": 3120582,
+  "lines": 3120537,
   "updated": "2026-12-27",
-  "note": "Unify tool settlement, turn context, lease and wallet recovery in the XCAGI Rust core"
+  "note": "Consolidate runtime completion, step evidence and recovery strategy qualification"
 }

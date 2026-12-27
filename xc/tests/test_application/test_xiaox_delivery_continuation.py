@@ -8,7 +8,13 @@ import copy
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_runtime import gateway
+from app.application.ai_chat.queued_chat_delivery import (
+    queued_delivery_result,
+    queued_delivery_status,
+)
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 from tests.fixtures.backend_ci_isolation import conversation_storage as conversation_storage
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
@@ -25,6 +31,17 @@ from tests.test_application.test_xiaox_chat_delivery import (
 )
 
 
+def _answer_waiting(waiting, context):
+    return gateway.run_runtime_task(
+        run_id=waiting.run_id,
+        task="请按可售数量口径解释。",
+        system_prompt="回答问题",
+        runtime_context=context,
+        completion_mode="reply",
+        answer_to_waiting_input=True,
+    )
+
+
 @pytest.mark.parametrize("lose_delivery_ack", [False, True])
 def test_sync_clarification_result_requires_its_own_committed_delivery(
     dynamic_chat_runtime, monkeypatch, lose_delivery_ack, pre_receipt
@@ -36,10 +53,8 @@ def test_sync_clarification_result_requires_its_own_committed_delivery(
         persist_chat_turn,
         reconcile_queued_chat_reply,
     )
-    from app.application.ai_chat.queued_chat_delivery import queued_delivery_status
     from app.db.models import AIConversation
     from app.domain.shared_services.conversation_service import ConversationService
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 
     state = dynamic_chat_runtime
 
@@ -87,14 +102,7 @@ def test_sync_clarification_result_requires_its_own_committed_delivery(
         "turn_id": "synchronous-clarification-answer",
         "runtime_current_request_key": original_queue["request_key"],
     }
-    result = gateway.run_runtime_task(
-        run_id=waiting.run_id,
-        task="请按可售数量口径解释。",
-        system_prompt="回答问题",
-        runtime_context=answer_context,
-        completion_mode="reply",
-        answer_to_waiting_input=True,
-    )
+    result = _answer_waiting(waiting, answer_context)
     completed = state.repository.get(waiting.run_id)
     assert result["ok"] is True and result["run_id"] == waiting.run_id, result
     assert completed.status == "completed"
@@ -202,7 +210,6 @@ def test_sync_clarification_result_requires_its_own_committed_delivery(
 
 
 def test_ordinary_save_cannot_inject_or_erase_current_request_identity():
-    from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 
     repository = InMemoryAgentRunRepository()
@@ -221,7 +228,6 @@ def test_ordinary_save_cannot_inject_or_erase_current_request_identity():
 def test_control_after_answer_commit_prevents_synchronous_continuation(
     dynamic_chat_runtime, monkeypatch, control
 ):
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
     state = dynamic_chat_runtime
@@ -246,14 +252,7 @@ def test_control_after_answer_commit_prevents_synchronous_continuation(
         return binding
 
     monkeypatch.setattr(XiaoxBindingStore, "update", update_then_control)
-    result = gateway.run_runtime_task(
-        run_id=waiting.run_id,
-        task="请按可售数量口径解释。",
-        system_prompt="回答问题",
-        runtime_context={**context, "turn_id": f"answer-before-{control}"},
-        completion_mode="reply",
-        answer_to_waiting_input=True,
-    )
+    result = _answer_waiting(waiting, {**context, "turn_id": f"answer-before-{control}"})
     stopped = state.repository.get(waiting.run_id)
     assert len(commands) == 1 and goal_answers(stopped)
     assert (
@@ -297,38 +296,45 @@ def test_answer_cannot_bypass_an_original_unsettled_receipt(setup_runtime, pendi
     assert not any(event.event_type == "runtime.continuation.queued" for event in store.run.events)
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_same_text_repair_requires_current_complete_public_result(changed):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.ai_chat.queued_chat_delivery import queued_delivery_result
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-    run = AgentRun("owner", "original task", status="completed")
+def _returned_turn(message, previous, output, *, child=False):
+    run = AgentRun("owner", message, status="completed")
     original_key = canonical_digest({"turn_id": "original", "owner": run.user_id})
-    repair_key = canonical_digest({"turn_id": "repair", "owner": run.user_id})
-    original = {"run_id": run.run_id, "ok": False, "execution_state": "blocked"}
-    repair = {
+    original = {"run_id": run.run_id, "ok": False, "execution_state": previous}
+    current = {
         "run_id": run.run_id,
         "ok": True,
         "execution_state": "completed",
-        "output": "same text",
+        "output": output,
         "business_completed": True,
     }
-    run.final_output["xiaox_result"] = {**repair, "business_completed": not changed}
+    if child:
+        key = "receipt_" + "a" * 64
+        source = {"source": "verified_child_receipts"}
+        message += "\n\n【子任务最新回执】\n- generate_office_document / execute：completed"
+    else:
+        source = {"turn_id": "repair"}
+        key = canonical_digest({**source, "owner": run.user_id})
     run.metadata.update(
         _xiaox_input_data={},
-        runtime_current_request_key=repair_key,
+        runtime_current_request_key=key,
         _xiaox_queued_request={
-            "request_key": repair_key,
-            "task": run.message,
+            "request_key": key,
+            "task": message,
             "input_data": {},
             "answer_to_waiting_input": False,
         },
         runtime_requests={
             original_key: {"turn_id": "original", "state": "returned", "result": original},
-            repair_key: {"turn_id": "repair", "state": "returned", "result": repair},
+            key: {**source, "state": "returned", "result": current},
         },
     )
+    return run, original_key, original, key, current
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_same_text_repair_requires_current_complete_public_result(changed):
+    run, _, original, _, repair = _returned_turn("original task", "blocked", "same text")
+    run.final_output["xiaox_result"] = {**repair, "business_completed": not changed}
     assert queued_delivery_result(run, "original") == (
         (original, False) if changed else (repair, True)
     )
@@ -336,43 +342,10 @@ def test_same_text_repair_requires_current_complete_public_result(changed):
 
 @pytest.mark.parametrize("delivery_state", ["pending", "failed", "delivered"])
 def test_verified_child_receipt_continuation_repairs_original_turn(delivery_state, monkeypatch):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.ai_chat.queued_chat_delivery import (
-        queued_delivery_result,
-        queued_delivery_status,
+    run, original_key, original, continuation_key, completion = _returned_turn(
+        "生成一份今日经营分析 Word 报告", "waiting_user", "报告已生成，下载链接见附件。", child=True
     )
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-    run = AgentRun("owner", "生成一份今日经营分析 Word 报告", status="completed")
-    original_key = canonical_digest({"turn_id": "original", "owner": run.user_id})
-    continuation_key = "receipt_" + "a" * 64
-    original = {"run_id": run.run_id, "ok": False, "execution_state": "waiting_user"}
-    completion = {
-        "run_id": run.run_id,
-        "ok": True,
-        "execution_state": "completed",
-        "output": "报告已生成，下载链接见附件。",
-        "business_completed": True,
-    }
     run.final_output["xiaox_result"] = completion
-    run.metadata.update(
-        _xiaox_input_data={},
-        runtime_current_request_key=continuation_key,
-        _xiaox_queued_request={
-            "request_key": continuation_key,
-            "task": run.message + "\n\n【子任务最新回执】\n- generate_office_document / execute：completed",
-            "input_data": {},
-            "answer_to_waiting_input": False,
-        },
-        runtime_requests={
-            original_key: {"turn_id": "original", "state": "returned", "result": original},
-            continuation_key: {
-                "source": "verified_child_receipts",
-                "state": "returned",
-                "result": completion,
-            },
-        },
-    )
     assert queued_delivery_result(run, "original") == (completion, True)
     unrelated = copy.deepcopy(run)
     unrelated.metadata["_xiaox_queued_request"]["task"] = "另一项无关任务"
@@ -473,7 +446,6 @@ def test_verified_child_receipt_continuation_repairs_original_turn(delivery_stat
     ],
 )
 def test_delivery_scope_projection_preserves_saved_identity(context, expected_session):
-    from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.ai_chat.chat_delivery_validation import _delivery_scope
     from app.application.ai_chat.queued_chat_delivery import _delivery_scope as delivery_scope
 
@@ -498,9 +470,9 @@ def test_delivery_scope_projection_preserves_saved_identity(context, expected_se
 
 @pytest.mark.parametrize("corrected", [True, False])
 def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime, corrected):
-    from app.application.agent_runtime import xiaox_runtime as runtime
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
     from app.domain.task_lifecycle.runtime_receipts import employee_numeric_conflicts
+    from tests.test_application.test_xiaox_runtime_completion import _invoke_receipt_basis
 
     _, config = setup_runtime
     monthly = "|月份|应有期末|\n|---|---|\n" + "".join(f"|{n}月|{n * 100}|\n" for n in range(1, 13))
@@ -522,11 +494,7 @@ def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime,
     goal = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
     transport = Answers(store)
-    result = asyncio.run(runtime.run_xiaox_agent(
-        run_id=run.run_id, task=run.message, system_prompt="复核报表", config=config,
-        binding_store=store, transport_factory=transport.factory, completion_mode="auto",
-        runtime_config={"provider_id": "qualified-provider", "route_identity": "route-v1", "completion_basis": "receipts"},
-    ))
+    result = asyncio.run(_invoke_receipt_basis(config, store, transport.factory, prompt="复核报表"))
     assert len(transport.inputs) == 2 and "numeric_conflict" in transport.inputs[1]
     assert result["ok"] is corrected and bad not in result["output"]
     if corrected:

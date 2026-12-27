@@ -176,11 +176,8 @@ def test_tool_transport_completion_cannot_override_original_outcome(output, stat
 
 @pytest.mark.parametrize("keys", [("request-a", "request-b"), ("request-b", "request-a")])
 def test_conflicting_call_and_request_identity_cannot_bind_or_crash(keys):
-    run = _run()
+    run = _requested_models({key: {"state": "completed", "model": "m"} for key in keys})
     run.llm_calls = [LLMCall(call_id="request-a", model="m", metadata={"request_id": "request-b"})]
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {key: {"state": "completed", "model": "m"} for key in keys}
-    }
     original = copy.deepcopy(run.to_dict())
     rows = project_call_receipts(run)
     assert len(rows) == 3
@@ -423,7 +420,17 @@ def compaction_event(cli_protocol):
     run = _run()
     metadata = {"generation": 1, "thread_id": "thread"}
     run.metadata["xiaox_runtime"] = metadata
-    return run, metadata, {"thread_id": "thread", "turn_id": "turn", "payload": {"item": item}}
+
+    def apply(method, **payload):
+        from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
+
+        event = {
+            "thread_id": "thread", "turn_id": "turn",
+            "method": method, "payload": payload or {"item": item},
+        }
+        reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+
+    return run, metadata, apply
 
 
 def _check_compression(run, *, completed, incomplete, interrupted):
@@ -442,44 +449,26 @@ def _check_compression(run, *, completed, incomplete, interrupted):
 def test_compression_counts_native_statusless_items_without_inventing_tokens_or_model_calls(
     compaction_event,
 ):
-    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
+    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged
 
-    run, metadata, event = compaction_event
-    event["method"] = "item/completed"
-    reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+    run, _, apply = compaction_event
+    apply("item/completed")
     with pytest.raises(RuntimeEventUnchanged):
-        reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+        apply("item/completed")
     _check_compression(run, completed=1, incomplete=0, interrupted=0)
     assert run.llm_calls == []
 
 
 @pytest.mark.parametrize("turn_state", [None, "failed", "interrupted", "completed"])
 def test_started_compaction_without_completion_keeps_its_unknown_outcome(turn_state, compaction_event):
-    from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
-
-    run, metadata, event = compaction_event
-    reduce_runtime_event(
-        run, metadata, {**event, "method": "item/started"}, generation=1, host_attempt=1
-    )
+    run, metadata, apply = compaction_event
+    apply("item/started")
     if turn_state:
-        reduce_runtime_event(
-            run,
-            metadata,
-            {
-                "thread_id": "thread",
-                "turn_id": "turn",
-                "method": "turn/completed",
-                "payload": {"turn": {"id": "turn", "status": turn_state}},
-            },
-            generation=1,
-            host_attempt=1,
-        )
+        apply("turn/completed", turn={"id": "turn", "status": turn_state})
     _check_compression(run, completed=0, incomplete=1, interrupted=int(turn_state == "interrupted"))
     # A late original item receipt resolves only this compaction observation;
     # an interrupted or failed parent turn remains in its original state.
-    reduce_runtime_event(
-        run, metadata, {**event, "method": "item/completed"}, generation=1, host_attempt=1
-    )
+    apply("item/completed")
     _check_compression(run, completed=1, incomplete=0, interrupted=0)
     assert metadata["lifecycle"]["turns"]["turn"]["state"] == (turn_state or "running")
     assert run.llm_calls == []

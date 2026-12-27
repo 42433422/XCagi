@@ -600,14 +600,14 @@ class _EvidenceTransport(Transport):
             yield item
 
 
-def _invoke_receipt_basis(config, store, transport):
+def _invoke_receipt_basis(config, store, factory, *, prompt="可信员工说明"):
     return runtime.run_xiaox_agent(
         run_id=store.run.run_id,
         task=store.run.message,
-        system_prompt="可信员工说明",
+        system_prompt=prompt,
         config=config,
         binding_store=store,
-        transport_factory=transport.factory,
+        transport_factory=factory,
         completion_mode="auto",
         runtime_config={
             "provider_id": "qualified-provider",
@@ -620,7 +620,7 @@ def _invoke_receipt_basis(config, store, transport):
 def _run_receipt_task(setup_runtime, store, events=None, **opts):
     _, config = setup_runtime
     stream = Transport(store, events) if events is not None else _EvidenceTransport(store, **opts)
-    return asyncio.run(_invoke_receipt_basis(config, store, stream)), stream
+    return asyncio.run(_invoke_receipt_basis(config, store, stream.factory)), stream
 
 
 @pytest.mark.parametrize("text", ["", "   \n", None, "查询到 3 条销售记录。"])

@@ -19,8 +19,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_evidence_snapshot,
 )
 from app.domain.task_lifecycle.results import (
+    StepOutputs,
     execution_result_error,
-    execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     navigation_read,
     verification_supports_business_completion,
@@ -57,9 +57,9 @@ def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, s
 
 def _state(row, receipt, complete=False):
     # A late success cannot release an uncertain or superseded attempt.
-    if not isinstance(receipt, dict) or not (state := receipt_agreement(row, receipt, complete)):
+    if not isinstance(receipt, dict):
         return "unknown"
-    return "unknown" if execution_result_outcome_unknown(receipt, include_execution=True) else state
+    return receipt_agreement(row, receipt, complete, StepOutputs) or "unknown"
 
 
 def receipt_state(row: dict[str, Any]) -> str:
@@ -99,7 +99,6 @@ def receipt_read_complete(row: dict[str, Any], *, peers=()) -> bool:
     return bool(receipt) and verification_supports_business_completion(receipt.get("verification"))
 
 
-_COUNT_REQUEST = r"(?:请)?只(?:报|要|给|返回|告诉我)(?P<matched>已匹配)?(?:总数|数量|个数)"
 PRODUCT_FIELDS = ("model_number", "name", "specification", "unit", "price")
 PRODUCT_FIELDS_SET = frozenset(PRODUCT_FIELDS)
 PRODUCT_COLUMNS = json.dumps({"receipt_columns": PRODUCT_FIELDS}, separators=(",", ":"))
@@ -111,26 +110,12 @@ def product_order(contract: dict) -> list[str]:
     scope = contract.get("scope") or {}
     if request.get("input_data") or request.get("context_evidence") or scope.get("requested_deliverable"):
         return []
-    match = re.fullmatch(
-        r"(?:请|帮我|请帮我)?(?:按(?:以下|下列|这些)?(?:产品|商品)?型号的(?:给定|原)?顺序(?:查询|核对)(?:产品|商品)档案"
-        r"|(?:按(?:给定|原|名单)?顺序|依次|逐一)(?:查询|核对|列出)(?:以下|下列|这些)?(?:产品|商品)?型号的(?:产品|商品)?档案)"
-        r"(?:[，, ]?(?:并)?(?:标出|指出|注明)(?:未找到|未匹配|缺失)的型号)?[。:：\n]\s*(.+?)\s*[。]?",
-        (request.get("text") or "").strip(), re.S,
-    )
-    if not match:
-        return []
-    keys = [k.strip() for k in re.split(r"[、,，\n]", match[1])]
-    if len(keys) < 2 or len({k.lower() for k in keys}) != len(keys):
-        return []
-    return keys if all(re.fullmatch(r"[a-zA-Z0-9_./%+*-]{1,255}", k) for k in keys) else []
+    return xcagi_core.receipt_roster(request.get("text") or "", "products")[1]
 
 
 def _count_reply(answer, output, count, *, products=False):
-    suffix = r"[。.]?" if products else r"(?:[，,。 ].*)?"
-    units = "个|条|款" if products else "人|家|位|个|条"
-    if re.fullmatch(_COUNT_REQUEST + suffix, answer):
-        return output if re.fullmatch(rf"(?:共|已匹配)?\s*{count}\s*(?:{units})?[。.]?", output.strip()) else ""
-    return None
+    matches = xcagi_core.receipt_count(answer, output, count, products)
+    return None if matches is None else output if matches else ""
 
 
 def product_records(params, call):
@@ -333,17 +318,7 @@ def employee_relay_request(run) -> tuple[str, str] | None:
         or scope.get("plan_delivery_version") or meta.get("subtask_contract")
     ):
         return None
-    instruction, _, body = run.message.partition("。")
-    match = re.fullmatch(
-        r"(?:请)?(?:实际)?(?:调用|委派|让)\s*([^，,。！？\n]{1,100}?)(?:本人)?"
-        r"((?:一次)?完成[^，,。！？\n]+)?(?:[，,]完整转交以下([^，,。！？\n]+))?"
-        r"[，,](?:返回员工完整答案[，,]不代答|原样转交员工(?:答复|回复|答案))",
-        instruction,
-    )
-    if not match or not body.strip():
-        return None
-    brief = "。".join(part.strip() for part in (*match.groups()[1:], body) if part)
-    return match[1].strip(), brief
+    return xcagi_core.employee_brief(run.message)
 
 
 def verified_employee_reply(run, rows) -> str:
@@ -410,27 +385,16 @@ def ordered_reply(contract, rows, output="", answers=(), *, marker=None):
 def count_roster(contract):
     """The receipt determines the entity. A count never requests a table."""
     text = (contract.get("request") or {}).get("text") or ""
-    match = re.fullmatch(rf"({_COUNT_REQUEST})\s*[：:]\s*(?P<names>.+)", text.strip(), re.S)
-    return (match[1], _roster_names(match["names"])) if match and match["matched"] else ("", [])
+    return xcagi_core.receipt_roster(text, "count")
 
 
 CONTACT_COLUMNS = '{"receipt_columns":["customer_name","contact_phone"]}'
 
 
-def _roster_names(text):
-    names = [part.strip() for part in re.split(r"[、\n]", text)]
-    return names if len(names) > 1 and all(names) else []
-
-
 def contact_order(contract: dict) -> list[str]:
     """Only a literal, ordered roster specifies both the requested fields and the row set."""
     text = (contract.get("request") or {}).get("text") or ""
-    match = re.fullmatch(
-        r"(?:请|帮我|请帮我)?(?:按(?:原|名单|原名单)?顺序|依次|逐个|逐一|分别)?(?:列出|返回|给出)"
-        r"(?:以下|下列|这些|每个|每位)?客户(?:的)?(?:(?:名称|姓名|档案|全名)(?:和|与|、))?"
-        r"(?:联系)?(?:电话|电话号码|手机号)\s*[：:]\s*(.+)", text.strip(), re.S,
-    )
-    return _roster_names(match[1]) if match else []
+    return xcagi_core.receipt_roster(text, "contacts")[1]
 
 
 def _customer_read(row):

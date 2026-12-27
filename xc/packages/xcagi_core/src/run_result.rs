@@ -5,6 +5,8 @@ use pyo3::{
     types::{PyDict, PyFrozenSet, PyList},
 };
 
+mod publication;
+
 const WAITING: &[&str] = &[
     "waiting_user",
     "waiting_approval",
@@ -154,6 +156,7 @@ fn runtime_goal_status(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    publication::register(m)?;
     m.add("WAITING_STATES", PyFrozenSet::new(m.py(), WAITING)?)?;
     m.add("ACTIVE_STATES", PyFrozenSet::new(m.py(), ACTIVE)?)?;
     m.add_function(wrap_pyfunction!(runtime_receipt_status, m)?)?;
