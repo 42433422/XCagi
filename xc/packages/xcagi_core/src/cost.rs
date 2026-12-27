@@ -277,23 +277,8 @@ fn posted<'p>(row: &Row<'p>, name: &str) -> PyResult<Obj<'p>> {
     }
 }
 
-// A late provider settlement may fill an earlier observation. Recompute the
-// display totals from the deduplicated original calls, never from event count.
-#[pyfunction]
-fn recorded_llm_usage<'p>(call: &Obj<'p>) -> PyResult<Option<Row<'p>>> {
-    let py = call.py();
-    let Some(row) = child(
-        call.getattr(intern!(py, "metadata"))?.cast()?,
-        "usage_ledger",
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok((dict_field!(&row, "status").eq(intern!(py, "recorded"))?
-        && dict_field!(&row, "usage_id").is_truthy()?
-        && dict_field!(&row, "usage_key").is_truthy()?)
-    .then_some(row))
-}
+mod observations;
+use observations::*;
 
 #[pyfunction]
 fn refresh_ai_cost(meta: &Row<'_>) -> PyResult<()> {
@@ -465,6 +450,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(child_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(refresh_ai_cost, m)?)?;
     m.add_function(wrap_pyfunction!(refresh_llm_totals, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_llm_call, m)?)?;
+    m.add_function(wrap_pyfunction!(preserve_llm_receipts, m)?)?;
     m.add_function(wrap_pyfunction!(recorded_llm_usage, m)?)?;
     m.add_function(wrap_pyfunction!(settle_child_cost, m)?)?;
     m.add_function(wrap_pyfunction!(parent_headroom, m)?)?;

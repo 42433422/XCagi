@@ -75,10 +75,6 @@ def _iter_llm_trace_payloads(
             yield trace
 
 
-def _llm_call_signature(call: LLMCall) -> tuple[Any, ...]:
-    return (call.call_id,)
-
-
 def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
 
@@ -127,22 +123,8 @@ def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
     )
     request_id = str(trace.get("request_id") or trace.get("requestId") or "").strip()
     call_id = str(trace.get("call_id") or trace.get("callId") or request_id or "").strip()
-    if not any(
-        (
-            provider_id,
-            provider,
-            model,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            error,
-            call_id,
-        )
-    ):
+    if not any((provider_id, provider, model, prompt_tokens, completion_tokens, total_tokens, error, call_id)):
         return None
-    kwargs: dict[str, Any] = {}
-    if call_id:
-        kwargs["call_id"] = call_id
     return LLMCall(
         provider_id=provider_id,
         provider=provider,
@@ -174,17 +156,17 @@ def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
                 if key in trace
             },
         },
-        **kwargs,
+        **({"call_id": call_id} if call_id else {}),
     )
 
 
 def _extract_llm_calls(payload: dict[str, Any]) -> list[LLMCall]:
-    calls: dict[tuple[Any, ...], LLMCall] = {}
+    calls: dict[str, LLMCall] = {}
     for trace in _iter_llm_trace_payloads(payload):
         call = _llm_call_from_trace(trace)
         if call is None:
             continue
-        signature = _llm_call_signature(call)
+        signature = call.call_id
         previous = calls.get(signature)
         calls[signature] = merge_llm_call(previous, call) if previous is not None else call
     return list(calls.values())
@@ -302,9 +284,9 @@ class ModelUsageRecorder:
         self.refresh_budget(run)
 
     def append(self, run: AgentRun, calls: list[LLMCall]) -> None:
-        existing = {_llm_call_signature(call): index for index, call in enumerate(run.llm_calls)}
+        existing = {call.call_id: index for index, call in enumerate(run.llm_calls)}
         for call in calls:
-            signature = _llm_call_signature(call)
+            signature = call.call_id
             if signature in existing:
                 index = existing[signature]
                 previous = run.llm_calls[index]

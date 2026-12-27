@@ -166,6 +166,10 @@ class _RuntimeClient:
     def _read(self, stream):
         try:
             for line in stream:
+                # Teardown detaches the process before waking waiters. A final
+                # buffered line no longer belongs to a live router.
+                if self._proc is None:
+                    break
                 reply = self._router.route(line)
                 if reply is not None:
                     self._write(reply)

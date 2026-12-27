@@ -9,6 +9,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from xcagi_core import RecordLayout, request_merge_allowed
+from xcagi_core import merge_llm_call as merge_llm_call
 from xcagi_core import recorded_llm_usage as recorded_llm_usage
 from xcagi_core import refresh_llm_totals as refresh_llm_totals
 
@@ -17,7 +18,7 @@ from app.utils.scalars import coerce_int as coerce_int
 from app.utils.time import utc_now_iso as utc_now_iso
 
 if TYPE_CHECKING:
-    from app.application.agent_orchestrator.run_models import AgentRun, LLMCall
+    from app.application.agent_orchestrator.run_models import AgentRun
 
 CallStatus = Literal[
     "pending", "running", "completed", "failed", "unknown", "cancelled", "waiting_user", "blocked"
@@ -168,79 +169,6 @@ def project_llm_totals(run: AgentRun, output: dict, *, retained: dict | None = N
     for key in ("llm_token_total", "llm_cost_units_total", "ai_cost_units_total"):
         if retained is None or key in output or key in retained:
             output[key] = run.metadata.get(key, 0)
-
-
-def merge_llm_call(previous: LLMCall, incoming: LLMCall) -> LLMCall:
-    """Reconcile one physical request without replacing settled execution/accounting."""
-    if previous.call_id != incoming.call_id:
-        raise ValueError("model receipt identity cannot change")
-    for field in ("provider_id", "provider", "model"):
-        before, after = getattr(previous, field), getattr(incoming, field)
-        if before and after and before != after:
-            raise ValueError("model receipt identity cannot change")
-    for key in ("request_id", "request_group", "attempt", "route_identity", "usage_key", "source"):
-        if (
-            key in previous.metadata
-            and key in incoming.metadata
-            and previous.metadata[key] != incoming.metadata[key]
-        ):
-            raise ValueError("model receipt identity cannot change")
-    old_usage, usage = previous.metadata.get("usage_ledger"), incoming.metadata.get("usage_ledger")
-    if (
-        isinstance(old_usage, dict)
-        and old_usage.get("status") == "recorded"
-        and isinstance(usage, dict)
-        and usage.get("status") == "recorded"
-        and (
-            any(
-                old_usage.get(key) and key in usage and old_usage[key] != usage[key]
-                for key in ("usage_id", "usage_key")
-            )
-            or int(old_usage.get("cost_units", previous.cost_units) or 0)
-            != int(usage.get("cost_units", incoming.cost_units) or 0)
-        )
-    ):
-        raise ValueError("persisted model usage receipt cannot change")
-    old_ledger, ledger = recorded_llm_usage(previous), recorded_llm_usage(incoming)
-    if previous.status in _TERMINAL:
-        if incoming.status not in _TERMINAL:
-            return previous
-        if any(
-            getattr(previous, field) != getattr(incoming, field)
-            for field in (
-                "status",
-                "prompt_tokens",
-                "completion_tokens",
-                "total_tokens",
-                "cost_units",
-                "error",
-            )
-        ):
-            raise ValueError("terminal model call receipt cannot change")
-        if old_ledger is None and ledger is not None:
-            # Settlement may arrive after the completed observation was saved.
-            # Retain the first observation and accept only its accounting fields.
-            merged = copy.deepcopy(previous)
-            merged.billing_status, merged.billing_source = (
-                incoming.billing_status,
-                incoming.billing_source,
-            )
-            merged.metadata["usage_ledger"] = copy.deepcopy(ledger)
-            if "wallet_debit" in incoming.metadata:
-                merged.metadata["wallet_debit"] = copy.deepcopy(incoming.metadata["wallet_debit"])
-            return merged
-        return previous
-    if (previous.status == "unknown" and incoming.status not in _TERMINAL) or (
-        previous.status == "running" and incoming.status == "pending"
-    ):
-        return previous
-    merged = copy.deepcopy(incoming)
-    merged.created_at = previous.created_at
-    for field in ("provider_id", "provider", "model"):
-        if not getattr(merged, field):
-            setattr(merged, field, getattr(previous, field))
-    merged.metadata = {**copy.deepcopy(previous.metadata), **copy.deepcopy(incoming.metadata)}
-    return merged
 
 
 def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_swap: bool) -> None:

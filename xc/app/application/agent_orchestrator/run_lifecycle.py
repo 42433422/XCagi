@@ -8,9 +8,8 @@ from xcagi_core import (
     can_replay_interrupted_read as can_replay_interrupted_read,
 )
 from xcagi_core import (
-    continuation_allowed,
-    plan_approvals,
-    plan_bindings,
+    continuation_blocked,
+    continuation_steps,
     same_planned_call,
 )
 
@@ -23,14 +22,12 @@ from app.application.agent_orchestrator.run_models import (
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, legacy_transition_allowed
 from app.domain.task_lifecycle.failure_protocol import recovery_decision
-from app.domain.task_lifecycle.results import (
-    execution_result_error,
-    execution_result_requires_reconciliation,
-)
+from app.domain.task_lifecycle.results import execution_result_envelopes
 
 _CANCEL_PROPAGATION_KEY = "cancel_propagation"
 _CANCEL_PROPAGATION_BATCH = 64
 _CANCEL_PROPAGATION_DEPTH = 64
+_PAUSABLE_WAITS = {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
 
 
 def reconcile_cancelled_subtasks(
@@ -84,25 +81,12 @@ def reconcile_cancelled_subtasks(
                 newer.command_id > Command.command_id,
             ),
         )
-        newer_any = (
-            db.query(newer.command_id)
-            .filter(newer.run_id == Command.run_id, newer_than_command)
-            .exists()
-        )
-        newer_cancel = (
-            db.query(newer.command_id)
-            .filter(
-                newer.run_id == Command.run_id,
-                newer.action == "cancel",
-                newer.status.in_(("requested", "applied")),
-                newer_than_command,
-            )
-            .exists()
-        )
+        later = db.query(newer.command_id).filter(newer.run_id == Command.run_id, newer_than_command)
+        later_cancel = later.filter(newer.action == "cancel", newer.status.in_(("requested", "applied")))
         query = query.filter(
             case(
-                (AgentRunRecord.status == "cancelled", ~newer_cancel),
-                else_=~newer_any,
+                (AgentRunRecord.status == "cancelled", ~later_cancel.exists()),
+                else_=~later.exists(),
             )
         )
         if cursor.get("created_at") and cursor.get("command_id"):
@@ -143,43 +127,14 @@ def reconcile_cancelled_subtasks(
     return handled
 
 
-def _compensation_blocks_continuation(run: AgentRun) -> bool:
-    """Current access or a missing receipt cannot undo a past compensation fact."""
-    history = run.metadata.get("compensation_results") or []
-    failure = run.metadata.get("compensation_failure") or {}
-    if not isinstance(history, list) or any(
-        not isinstance(row, dict) or not isinstance(row.get("node_id"), str) for row in history
-    ):
-        return True
-    if any(row.get("success") is True for row in history):
-        return True
-    if failure and (
-        not isinstance(failure, dict)
-        or recovery_decision(failure)["recovery_action"] in {"reconcile", "resume"}
-    ):
-        return True
-    latest = {row["node_id"]: row for row in history}
-    return any(
-        not row.get("outcome")
-        or recovery_decision(row)["recovery_action"] in {"reconcile", "resume"}
-        for row in latest.values()
-    )
-
-
 def requires_retry_reconciliation(run: AgentRun, *, respect_retry_policy: bool = True) -> bool:
     from app.application.agent_orchestrator.result_verification import verification_blocked
     from app.application.agent_orchestrator.run_model_support import read_result_history
 
-    recovery = run.metadata.get("recovery")
     return (
         read_result_history(run) is None
         or verification_blocked(run)
-        or bool(run.metadata.get("compensated_node_ids"))
-        or _compensation_blocks_continuation(run)
-        or (respect_retry_policy and bool(run.metadata.get("non_retryable")))
-        or (
-            isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-        )
+        or continuation_blocked(run.metadata, respect_retry_policy, recovery_decision)
     )
 
 
@@ -368,35 +323,15 @@ def safe_continuation_error(
     plan = plan_from_dict(run.metadata.get("plan"))
     if plan is None or not plan.nodes or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
         return "持久化计划缺失或无效，不能自动恢复"
-    steps = plan_bindings(plan.nodes, run.steps)
-    if steps is None:
-        return "计划与执行步骤不一致，不能恢复"
-    approval_ids = plan_approvals(plan.metadata, steps)
-    if approval_ids is None:
-        return "持久化审批节点清单无效，不能恢复"
-    verified_frontier = verified_execution_frontier(run)
-    for node in plan.nodes:
-        step = steps[node.node_id]
-        from app.application.agent_orchestrator.result_verification import verified_step_output
+    from app.application.agent_orchestrator.result_verification import verified_step_output
 
-        observed = verified_step_output(run, step) if step.status == "completed" else step.output
-        if execution_result_requires_reconciliation(observed):
-            return "步骤执行结果尚需人工核对，不能恢复执行"
-        if not same_planned_call(node, step):
-            return "原计划与执行步骤已变化，不能恢复"
-        if step.status == "completed":
-            if observed.get("success") is not True or execution_result_error(observed):
-                return "已完成步骤缺少成功回执，需要人工核对"
-            continue
-        if step.status == "skipped":
-            continue
-        spec = get_tool_action_spec(step.tool_id, step.action)
-        if not continuation_allowed(
-            node, step, spec, approval_ids, verified_frontier,
-            approved_unsubmitted_step_id, elt_checkpoint_step_id,
-        ):
-            return "剩余步骤需要审批或结果核对，请通过原任务审批流程处理"
-    return ""
+    return continuation_steps(
+        run,
+        plan,
+        approved_unsubmitted_step_id,
+        elt_checkpoint_step_id,
+        (verified_execution_frontier, verified_step_output, execution_result_envelopes, get_tool_action_spec),
+    )
 
 
 def prepare_safe_continuation(
@@ -448,10 +383,9 @@ def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
     """Dedicated terminal-to-queued transition; ordinary saves remain monotonic."""
     if previous.status not in {"failed", "blocked"} or run.status != "queued":
         raise ValueError("任务状态不允许安全续跑")
-    if error := safe_continuation_error(previous):
-        raise ValueError(error)
-    if error := safe_continuation_error(run):
-        raise ValueError(error)
+    for snapshot in (previous, run):
+        if error := safe_continuation_error(snapshot):
+            raise ValueError(error)
     if (run.run_id, run.user_id, run.created_at, run.metadata.get("plan")) != (
         previous.run_id,
         previous.user_id,
@@ -460,13 +394,10 @@ def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
     ):
         raise ValueError("续跑不能更改原任务或计划")
     candidate = {s.step_id: s for s in run.steps}
-    if (
-        len(candidate) != len(run.steps)
-        or len(candidate) != len(previous.steps)
-        or candidate.keys() != {step.step_id for step in previous.steps}
-    ):
-        raise ValueError("续跑不能重置已完成步骤的回执")
-    if any(
+    if not (
+        len(candidate) == len(run.steps) == len(previous.steps)
+        and candidate.keys() == {step.step_id for step in previous.steps}
+    ) or any(
         not same_planned_call(step, current := candidate[step.step_id])
         or (step.node_id, step.risk, step.idempotent) != (current.node_id, current.risk, current.idempotent)
         or (step.status in {"completed", "skipped"} and current.to_dict() != step.to_dict())
@@ -477,9 +408,18 @@ def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
 
 def resumed_run_status(run: AgentRun) -> RunStatus:
     saved = (run.metadata.get("control") or {}).get("resume_status")
-    if saved in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}:
+    if saved in _PAUSABLE_WAITS:
         return cast("RunStatus", saved)
     return "waiting_user" if any(step.status == "waiting_user" for step in run.steps) else "queued"
+
+
+def _matches_control(command: Any, action: str, command_id: str | None = None) -> bool:
+    return (
+        command is not None
+        and (command_id is None or command.command_id == command_id)
+        and command.action == action
+        and command.status in {"requested", "applied"}
+    )
 
 
 class RunLifecycleMixin(DurableExecutionLeaseMixin):
@@ -494,8 +434,6 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         self, expected: AgentRun, control: str, *, requested_by: str, command_id: str
     ) -> AgentRun | None:
         """Rebase control changes on the latest same-generation audit snapshot."""
-        import copy
-
         from app.application.agent_orchestrator.run_sql_repository import same_run_generation
         from app.application.agent_orchestrator.task_execution_models import (
             ExecutionControlConflict,
@@ -508,12 +446,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             if not same_run_generation(previous, expected):
                 return cast("AgentRun", previous)
             command = self._repo.latest_task_control(expected.run_id)
-            if (
-                command is None
-                or command.command_id != command_id
-                or command.action != control
-                or command.status not in {"requested", "applied"}
-            ):
+            if not _matches_control(command, control, command_id):
                 return cast("AgentRun", previous)
             if previous.status in AGENT_TERMINAL_STATES or not legacy_transition_allowed(
                 "agent", previous.status, "paused" if control == "pause" else "cancelled"
@@ -523,10 +456,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             self._mark_controlled(run, control, requested_by=requested_by, command_id=command_id)
             if control == "pause":
                 run.metadata["control"]["resume_status"] = (
-                    previous.status
-                    if previous.status
-                    in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
-                    else "running"
+                    previous.status if previous.status in _PAUSABLE_WAITS else "running"
                 )
             try:
                 saved = self._repo.save_control_if_unchanged(run, previous)
@@ -551,37 +481,12 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         if not legacy_transition_allowed("agent", run.status, "paused"):
             return cast("AgentRun | None", run)
         command = self._repo.request_task_control(run_id, "pause", requested_by=requested_by)
-        execution = run.metadata.get("execution")
-        execution_active = isinstance(execution, dict) and execution.get("state") == "active"
-        if execution_active:
-            run.metadata["control_request"] = {
-                "action": "pause",
-                "status": "requested",
-                "requested_by": requested_by,
-                "command_id": command.command_id,
-            }
-            return cast("AgentRun | None", run)
-        stored = self._persist_control(
-            run, "pause", requested_by=requested_by, command_id=command.command_id
-        )
-        if (
-            stored is None
-            or (stored.metadata.get("control") or {}).get("command_id") != command.command_id
-        ):
-            self._repo.mark_task_control(command.command_id, "rejected", applied_at=utc_now_iso())
-        return cast("AgentRun | None", stored)
+        return self._request_or_apply_control(run, "pause", command.command_id, requested_by)
 
     def cancel_run(self, run_id: str, *, requested_by: str = "") -> AgentRun | None:
         result = self._cancel_run_only(run_id, requested_by=requested_by)
         command = self._repo.latest_task_control(run_id) if result is not None else None
-        if result is not None and (
-            result.status == "cancelled"
-            or (
-                command is not None
-                and command.action == "cancel"
-                and command.status in {"requested", "applied"}
-            )
-        ):
+        if result is not None and (result.status == "cancelled" or _matches_control(command, "cancel")):
             self._cancel_bound_children(run_id, requested_by=requested_by)
         return result
 
@@ -607,13 +512,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             self._repo, "latest_cancel_propagation_control", self._repo.latest_task_control
         )
         command = control_reader(run_id)
-        if (
-            command is None
-            or command.action != "cancel"
-            or command.status not in {"requested", "applied"}
-            or command_id
-            and command.command_id != command_id
-        ):
+        if not _matches_control(command, "cancel", command_id or None):
             return
         progress = command.metadata.get(_CANCEL_PROPAGATION_KEY)
         if progress is None:
@@ -715,32 +614,17 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                 {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
             )
             run_record = db.get(AgentRunRecord, command.run_id)
-            latest = (
-                db.query(AgentTaskCommandRecord)
-                .filter_by(run_id=command.run_id)
-                .order_by(
-                    AgentTaskCommandRecord.created_at.desc(),
-                    AgentTaskCommandRecord.command_id.desc(),
-                )
-                .first()
-            )
+            candidates = db.query(AgentTaskCommandRecord).filter_by(run_id=command.run_id)
             if run_record is not None and run_record.status == "cancelled":
-                latest = (
-                    db.query(AgentTaskCommandRecord)
-                    .filter_by(run_id=command.run_id, action="cancel")
-                    .filter(AgentTaskCommandRecord.status.in_(("requested", "applied")))
-                    .order_by(
-                        AgentTaskCommandRecord.created_at.desc(),
-                        AgentTaskCommandRecord.command_id.desc(),
-                    )
-                    .first()
+                candidates = candidates.filter_by(action="cancel").filter(
+                    AgentTaskCommandRecord.status.in_(("requested", "applied"))
                 )
-            if (
-                latest is None
-                or latest.command_id != command.command_id
-                or latest.action != "cancel"
-                or latest.status not in {"requested", "applied"}
-                or json.loads(latest.metadata_json or "{}") != command.metadata
+            latest = candidates.order_by(
+                AgentTaskCommandRecord.created_at.desc(),
+                AgentTaskCommandRecord.command_id.desc(),
+            ).first()
+            if not _matches_control(latest, "cancel", command.command_id) or (
+                json.loads(latest.metadata_json or "{}") != command.metadata
             ):
                 return False
             metadata = copy.deepcopy(command.metadata)
@@ -764,12 +648,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         ):
             return cast("AgentRun | None", run)
         command = self._repo.latest_task_control(run_id)
-        if command_id and (
-            command is None
-            or command.command_id != command_id
-            or command.action != "cancel"
-            or command.status not in {"requested", "applied"}
-        ):
+        if command_id and not _matches_control(command, "cancel", command_id):
             return cast("AgentRun | None", run)
         if run.status == "cancelled":
             # A crash can leave the original run committed before its queue and command.
@@ -784,40 +663,34 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                     command.command_id, "applied", applied_at=utc_now_iso()
                 )
             return cast("AgentRun | None", run)
-        if (
-            command is None
-            or command.action != "cancel"
-            or command.status not in {"requested", "applied"}
-        ):
+        if not _matches_control(command, "cancel"):
             command = self._repo.request_task_control(run_id, "cancel", requested_by=requested_by)
+        return self._request_or_apply_control(run, "cancel", command.command_id, requested_by)
+
+    def _request_or_apply_control(
+        self, run: AgentRun, action: str, command_id: str, requested_by: str
+    ) -> AgentRun | None:
         execution = run.metadata.get("execution")
-        execution_active = isinstance(execution, dict) and execution.get("state") == "active"
-        if execution_active:
+        if isinstance(execution, dict) and execution.get("state") == "active":
             run.metadata["control_request"] = {
-                "action": "cancel",
+                "action": action,
                 "status": "requested",
                 "requested_by": requested_by,
-                "command_id": command.command_id,
+                "command_id": command_id,
             }
-            return cast("AgentRun | None", run)
-        stored = self._persist_control(
-            run, "cancel", requested_by=requested_by, command_id=command.command_id
-        )
-        latest = self._repo.latest_task_control(run_id)
-        if (
-            latest is not None
-            and latest.command_id == command.command_id
-            and latest.status == "requested"
-        ):
+            return run
+        stored = self._persist_control(run, action, requested_by=requested_by, command_id=command_id)
+        if action == "pause":
+            if stored is None or (stored.metadata.get("control") or {}).get("command_id") != command_id:
+                self._repo.mark_task_control(command_id, "rejected", applied_at=utc_now_iso())
+            return stored
+        latest = self._repo.latest_task_control(run.run_id)
+        if latest is not None and latest.command_id == command_id and latest.status == "requested":
+            applied = stored is not None and (stored.metadata.get("control") or {}).get("state") == "cancelled"
             self._repo.mark_task_control(
-                command.command_id,
-                "applied"
-                if stored is not None
-                and (stored.metadata.get("control") or {}).get("state") == "cancelled"
-                else "rejected",
-                applied_at=utc_now_iso(),
+                command_id, "applied" if applied else "rejected", applied_at=utc_now_iso()
             )
-        return cast("AgentRun | None", stored)
+        return stored
 
     def resume_run(
         self,
@@ -931,13 +804,12 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             except LegacyTransitionError as exc:
                 raise ApprovalGrantError(str(exc)) from exc
             return cast("AgentRun | None", self._repo.get(run_id))
-        if not self._repo.save_if_unchanged(run, previous):
-            self._repo.mark_task_control(command.command_id, "rejected", applied_at=utc_now_iso())
-            return cast("AgentRun | None", self._repo.get(run_id))
-        self._repo.mark_task_control(command.command_id, "applied", applied_at=utc_now_iso())
-        if run.status != "queued":
-            return cast("AgentRun | None", self._repo.get(run_id))
-        self._execute_with_durable_lease(run, runtime_context=context)
+        saved = self._repo.save_if_unchanged(run, previous)
+        self._repo.mark_task_control(
+            command.command_id, "applied" if saved else "rejected", applied_at=utc_now_iso()
+        )
+        if saved and run.status == "queued":
+            self._execute_with_durable_lease(run, runtime_context=context)
         return cast("AgentRun | None", self._repo.get(run_id))
 
     def retry_run(
@@ -1028,13 +900,9 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         )
         if stored is None:
             return False
-        import copy
-
         run.__dict__.update(copy.deepcopy(stored.__dict__))
         control = run.metadata.get("control") or {}
-        applied = control.get("command_id") == command.command_id and run.status == (
-            "cancelled" if command.action == "cancel" else "paused"
-        )
+        applied = control.get("command_id") == command.command_id and run.status == target
         if command.status == "requested" and (not applied or command.action == "cancel"):
             self._repo.mark_task_control(
                 command.command_id, "applied" if applied else "rejected", applied_at=utc_now_iso()
@@ -1098,11 +966,14 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                 if requires_retry_reconciliation(run)
                 else "run cancelled"
             )
-            run.metadata["control"] = {
-                "state": "cancelled",
-                "requested_by": requested_by,
-                "command_id": command_id,
-            }
+        else:
+            run.status = "paused"
+        run.metadata["control"] = {
+            "state": run.status,
+            "requested_by": requested_by,
+            "command_id": command_id,
+        }
+        if control == "cancel":
             run.final_output = {
                 **dict(run.final_output or {}),
                 "cancelled": True,
@@ -1110,28 +981,21 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                     step.step_id for step in run.steps if step.status == "completed"
                 ],
             }
-            if not any(event.event_type == "run.cancelled" for event in run.events):
-                run.add_event(
-                    "run.cancelled",
-                    "Agent run 已取消",
-                    {
-                        "requested_by": requested_by,
-                        "execution_status": "cancelled",
-                        "task_id": str(
-                            (run.metadata.get("runtime_context") or {}).get("task_id") or run.run_id
-                        ),
-                        "tenant_id": str(
-                            (run.metadata.get("runtime_context") or {}).get("tenant_id") or ""
-                        ),
-                        "trace_id": run.run_id,
-                    },
-                )
+        event_type = f"run.{run.status}"
+        if any(event.event_type == event_type for event in run.events):
             return
-        run.status = "paused"
-        run.metadata["control"] = {
-            "state": "paused",
-            "requested_by": requested_by,
-            "command_id": command_id,
-        }
-        if not any(event.event_type == "run.paused" for event in run.events):
-            run.add_event("run.paused", "Agent run 已暂停", {"requested_by": requested_by})
+        if control == "cancel":
+            context = run.metadata.get("runtime_context") or {}
+            run.add_event(
+                event_type,
+                "Agent run 已取消",
+                {
+                    "requested_by": requested_by,
+                    "execution_status": "cancelled",
+                    "task_id": str(context.get("task_id") or run.run_id),
+                    "tenant_id": str(context.get("tenant_id") or ""),
+                    "trace_id": run.run_id,
+                },
+            )
+        else:
+            run.add_event(event_type, "Agent run 已暂停", {"requested_by": requested_by})

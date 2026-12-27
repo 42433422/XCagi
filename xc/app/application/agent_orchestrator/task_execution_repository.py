@@ -14,7 +14,6 @@ from weakref import WeakSet
 from xcagi_core import dispatch_candidates
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
-from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
@@ -25,8 +24,10 @@ from app.application.agent_orchestrator.task_execution_models import (
     approval_timeout_fields,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    claim_enqueue_key,
     claim_fields,
     enqueue_fields,
+    execution_identity,
     execution_update,
     lease_fields,
     owns_lease,
@@ -110,25 +111,12 @@ class InMemoryTaskExecutionRepository:
         with self._lock:
             row = self._rows.get(run.run_id)
             require_execution_identity(run, row)
-            if idempotency_key:
-                prior = self._book.claim_key(
-                    "agent",
-                    tenant_id_of_run(run),
-                    idempotency_key,
-                    fingerprint or run.message,
-                    run.run_id,
-                )
-                if prior and prior in self._rows:
-                    return copy.deepcopy(self._rows[prior])
+            prior = claim_enqueue_key(self._book, run, idempotency_key, fingerprint)
+            if prior and prior in self._rows:
+                return copy.deepcopy(self._rows[prior])
             previous = row.state if row is not None else "created"
             if row is None:
-                row = AgentTaskExecution(
-                    run_id=run.run_id,
-                    task_id=task_id_of_run(run),
-                    user_id=run.user_id,
-                    tenant_id=tenant_id_of_run(run),
-                    created_at=now,
-                )
+                row = AgentTaskExecution(**execution_identity(run), created_at=now)
             from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
 
             recovery = run.metadata.get("recovery") or {}

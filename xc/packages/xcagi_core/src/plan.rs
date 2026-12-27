@@ -264,7 +264,7 @@ pub(crate) fn plan_bindings<'py>(
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature=(metadata, steps=None))]
-fn plan_approvals<'py>(
+pub(crate) fn plan_approvals<'py>(
     metadata: &Bound<'py, PyDict>,
     steps: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Option<Bound<'py, PySet>>> {
@@ -308,7 +308,7 @@ pub(crate) fn can_replay_interrupted_read(
 /// successor can only re-enter its own approval flow. It inherits no grant.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn continuation_allowed(
+pub(crate) fn continuation_allowed(
     node: &Bound<'_, PyAny>,
     step: &Bound<'_, PyAny>,
     spec: &Bound<'_, PyAny>,

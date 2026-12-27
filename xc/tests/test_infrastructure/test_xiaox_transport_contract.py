@@ -21,6 +21,26 @@ from app.infrastructure.xiaox.launcher import launch_arguments, runtime_environm
 from tests.fixtures.xiaox_posix_runtime import fake_runtime as fake_runtime
 
 
+@pytest.mark.parametrize("closed", [True, False])
+def test_reader_only_routes_frames_from_live_processes(monkeypatch, caplog, closed):
+    from app.infrastructure.xiaox import transport
+
+    client = transport._RuntimeClient()
+    client._proc = SimpleNamespace(poll=lambda: 0, stdin=None, stdout=None, stderr=None)
+    monkeypatch.setattr(transport, "stop_owned_posix_group", lambda _: False)
+    _, waiter = client._router.reserve("turn/start")
+
+    def frames():
+        if closed:
+            transport._close_runtime_client(client)
+        yield b"malformed"
+
+    client._read(frames())
+    with pytest.raises(ConnectionError):
+        waiter.receive()
+    assert ("Runtime reader stopped" in caplog.text) is (not closed)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> XiaoxTransportConfig:
     return XiaoxTransportConfig(

@@ -18,7 +18,6 @@ from app.application.agent_orchestrator.queue_claim_filters import (
     unleased_queue_row,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
-from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionControlConflict,
@@ -28,10 +27,12 @@ from app.application.agent_orchestrator.task_execution_models import (
     approval_timeout_fields,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    claim_enqueue_key,
     claim_fields,
     dispatched_run_state,
     enqueue_fields,
     ensure_execution_schema,
+    execution_identity,
     execution_update,
     lease_fields,
     owns_lease,
@@ -44,7 +45,6 @@ from app.application.agent_orchestrator.task_execution_models import (
     same_execution_run,
     valid_claim,
 )
-from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
@@ -90,10 +90,19 @@ def _owned_claim(query: Any, owner: str, count: int | None) -> Any:
     )
 
 
+def _locked_receipt(db: Session, row: AgentTaskExecutionRecord, *, skip_locked: bool = False) -> Any:
+    from app.db.models.task_lifecycle import TaskLifecycleRecord
+
+    return (
+        db.query(TaskLifecycleRecord.body_json)
+        .filter_by(module="agent", tenant_id=str(row.tenant_id or ""), task_id=row.run_id)
+        .with_for_update(skip_locked=skip_locked)
+    )
+
+
 def _available_claims(db: Session, query: Any) -> Iterator[tuple[AgentTaskExecutionRecord, Any]]:
     """Count readable candidates only. Bound extra work on a contended poll."""
     from app.db.models.agent import AgentTaskExecutionRecord
-    from app.db.models.task_lifecycle import TaskLifecycleRecord
 
     rows = query.with_for_update(of=AgentTaskExecutionRecord, skip_locked=True).yield_per(1)
     deadline = monotonic() + _BUSY_SCAN_SECONDS
@@ -101,16 +110,7 @@ def _available_claims(db: Session, query: Any) -> Iterator[tuple[AgentTaskExecut
     for scanned, (candidate, payload) in enumerate(rows, start=1):
         if payload is not None:
             # PostgreSQL cannot lock the nullable side of the outer join.
-            history = (
-                db.query(TaskLifecycleRecord.body_json)
-                .filter_by(
-                    module="agent",
-                    tenant_id=str(candidate.tenant_id or ""),
-                    task_id=candidate.run_id,
-                )
-                .with_for_update(skip_locked=True)
-                .one_or_none()
-            )
+            history = _locked_receipt(db, candidate, skip_locked=True).one_or_none()
             if history is None:
                 if scanned >= _CLAIM_WINDOW and monotonic() >= deadline:
                     return
@@ -436,16 +436,8 @@ class SQLAlchemyTaskExecutionRepository:
         idempotency_key: str = "",
         fingerprint: str = "",
     ) -> AgentTaskExecution:
-        prior = ""
         with self.transaction() as db:
-            if idempotency_key:
-                prior = SessionBook(db).claim_key(
-                    "agent",
-                    tenant_id_of_run(run),
-                    idempotency_key,
-                    fingerprint or run.message,
-                    run.run_id,
-                )
+            prior = claim_enqueue_key(SessionBook(db), run, idempotency_key, fingerprint)
             if not prior:
                 self.enqueue_in_session(db, run, requested_by=requested_by, priority=priority)
         return cast(AgentTaskExecution, self.get(prior or run.run_id))
@@ -474,10 +466,7 @@ class SQLAlchemyTaskExecutionRepository:
         previous = str(record.state) if record is not None else "created"
         if record is None:
             record = AgentTaskExecutionRecord(
-                run_id=run.run_id,
-                task_id=task_id_of_run(run),
-                user_id=run.user_id,
-                tenant_id=tenant_id_of_run(run),
+                **execution_identity(run),
                 created_at=now,
                 **enqueue_fields(now, priority, requested_by),
             )
@@ -996,11 +985,9 @@ class SQLAlchemyTaskExecutionRepository:
                 rng=self._rng,
                 approver=approver,
             )
-            query = db.query(AgentTaskExecutionRecord).filter(
-                AgentTaskExecutionRecord.run_id == str(run_id or ""),
-                AgentTaskExecutionRecord.state == existing.state,
-                AgentTaskExecutionRecord.execution_count == existing.execution_count,
-                AgentTaskExecutionRecord.updated_at == existing.updated_at,
+            query = db.query(AgentTaskExecutionRecord).filter_by(
+                run_id=str(run_id or ""), state=existing.state,
+                execution_count=existing.execution_count, updated_at=existing.updated_at,
             )
             if approval_actor is not None:
                 query = query.filter(intact_approval(db))
@@ -1041,7 +1028,6 @@ class SQLAlchemyTaskExecutionRepository:
             return False
         with self.transaction() as db:
             from app.db.models.agent import AgentTaskExecutionRecord
-            from app.db.models.task_lifecycle import TaskLifecycleRecord
 
             # Verify ownership before reading history. Waiting for either row
             # consumes the lease; fence the effect with a fresh clock afterwards.
@@ -1058,15 +1044,7 @@ class SQLAlchemyTaskExecutionRepository:
             ):
                 return False
             book = SessionBook(db)
-            payload = (
-                db.query(TaskLifecycleRecord.body_json)
-                .filter_by(
-                    module="agent", tenant_id=str(record.tenant_id or ""), task_id=record.run_id
-                )
-                .with_for_update()
-                .scalar()
-            )
-            body = book.decode_body(payload)
+            body = book.decode_body(_locked_receipt(db, record).scalar())
             now = utc_now_iso()
             if (
                 query.filter(AgentTaskExecutionRecord.lease_expires_at > now).update(

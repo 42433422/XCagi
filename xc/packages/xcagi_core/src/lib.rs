@@ -31,6 +31,8 @@ mod condense;
 mod configuration;
 #[cfg(feature = "python")]
 mod context;
+#[cfg(feature = "python")]
+mod continuation;
 pub mod contract_samples;
 #[cfg(feature = "python")]
 mod cost;
@@ -101,6 +103,8 @@ mod provider;
 mod quality;
 pub mod queue;
 #[cfg(feature = "python")]
+mod queue_state;
+#[cfg(feature = "python")]
 mod recall;
 #[cfg(feature = "python")]
 mod record;
@@ -127,6 +131,8 @@ pub mod schedule;
 mod schema;
 #[cfg(feature = "python")]
 mod selection;
+#[cfg(feature = "python")]
+mod stale;
 mod stream;
 pub mod stuck;
 #[cfg(feature = "python")]
@@ -304,6 +310,9 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     reverify::register(m)?;
     development::register(m)?;
     cost::register(m)?;
+    continuation::register(m)?;
+    queue_state::register(m)?;
+    stale::register(m)?;
     failure::register(m)?;
     surface::register(m)?;
     audit::register(m)?;

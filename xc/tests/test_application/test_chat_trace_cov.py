@@ -106,62 +106,40 @@ class TestTraceSafeValue:
         assert result["outer"]["inner"] == "value"
 
 
-class TestResolvedUserId:
-    def test_uses_explicit_user_id(self):
-        result = ct._resolved_user_id(runtime_context=None, user_id="u123")
-        assert result == "u123"
-
-    def test_falls_back_to_context_user_id(self):
-        result = ct._resolved_user_id(runtime_context={"user_id": "ctx_u"}, user_id=None)
-        assert result == "ctx_u"
-
-    def test_falls_back_to_userId(self):
-        result = ct._resolved_user_id(runtime_context={"userId": "U456"}, user_id=None)
-        assert result == "U456"
-
-    def test_falls_back_to_uid(self):
-        result = ct._resolved_user_id(runtime_context={"uid": "uid789"}, user_id=None)
-        assert result == "uid789"
-
-    def test_falls_back_to_username(self):
-        result = ct._resolved_user_id(runtime_context={"username": "alice"}, user_id=None)
-        assert result == "alice"
-
-    def test_returns_anonymous_when_all_empty(self):
-        result = ct._resolved_user_id(runtime_context={}, user_id=None)
-        assert result == "anonymous"
-
-    def test_explicit_user_id_wins_over_context(self):
-        result = ct._resolved_user_id(runtime_context={"user_id": "ctx"}, user_id="explicit")
-        assert result == "explicit"
+@pytest.mark.parametrize(
+    "context, explicit, expected",
+    [
+        (None, "u123", "u123"),
+        ({"user_id": "ctx_u"}, None, "ctx_u"),
+        ({"userId": "U456"}, None, "U456"),
+        ({"uid": "uid789"}, None, "uid789"),
+        ({"username": "alice"}, None, "alice"),
+        ({}, None, "anonymous"),
+        ({"user_id": "ctx"}, "explicit", "explicit"),
+    ],
+)
+def test_trace_owner(context, explicit, expected):
+    assert ct._resolved_user_id(runtime_context=context, user_id=explicit) == expected
 
 
-class TestPayloadStatus:
-    def test_requires_token_returns_waiting_user(self):
-        assert ct._payload_status({"requires_token": True}) == "waiting_user"
-
-    def test_data_requires_token_returns_waiting_user(self):
-        assert ct._payload_status({"data": {"requires_token": True}}) == "waiting_user"
-
-    def test_success_false_returns_failed(self):
-        assert ct._payload_status({"success": False}) == "failed"
-
-    def test_default_returns_completed(self):
-        assert ct._payload_status({"success": True}) == "completed"
+@pytest.mark.parametrize("payload, expected", [
+    ({"requires_token": True}, "waiting_user"),
+    ({"data": {"requires_token": True}}, "waiting_user"),
+    ({"success": False}, "failed"),
+    ({"success": True}, "completed"),
+])
+def test_payload_status(payload, expected):
+    assert ct._payload_status(payload) == expected
 
 
-class TestPayloadErrorMessage:
-    def test_uses_message_field(self):
-        assert ct._payload_error_message({"message": "oops"}) == "oops"
-
-    def test_falls_back_to_error_field(self):
-        assert ct._payload_error_message({"error": "crash"}) == "crash"
-
-    def test_falls_back_to_data_message(self):
-        assert ct._payload_error_message({"data": {"message": "nested"}}) == "nested"
-
-    def test_falls_back_to_default(self):
-        assert ct._payload_error_message({}) == "Chat run failed"
+@pytest.mark.parametrize("payload, expected", [
+    ({"message": "oops"}, "oops"),
+    ({"error": "crash"}, "crash"),
+    ({"data": {"message": "nested"}}, "nested"),
+    ({}, "Chat run failed"),
+])
+def test_payload_error(payload, expected):
+    assert ct._payload_error_message(payload) == expected
 
 
 class TestIterPayloadDicts:
@@ -190,24 +168,14 @@ class TestIterPayloadDicts:
         assert len(items) > 0
 
 
-class TestCoerceHelpers:
-    def test_int_valid(self):
-        assert ct._coerce_trace_int("5") == 5
+@pytest.mark.parametrize("value, expected", [("5", 5), ("bad", 0), (None, 0)])
+def test_trace_int(value, expected):
+    assert ct._coerce_trace_int(value) == expected
 
-    def test_int_bad_value(self):
-        assert ct._coerce_trace_int("bad") == 0
 
-    def test_int_none(self):
-        assert ct._coerce_trace_int(None) == 0
-
-    def test_float_valid(self):
-        assert ct._coerce_trace_float("3.5") == 3.5
-
-    def test_float_bad_value(self):
-        assert ct._coerce_trace_float("bad") == 0.0
-
-    def test_float_none(self):
-        assert ct._coerce_trace_float(None) == 0.0
+@pytest.mark.parametrize("value, expected", [("3.5", 3.5), ("bad", 0.0), (None, 0.0)])
+def test_trace_float(value, expected):
+    assert ct._coerce_trace_float(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -618,10 +586,6 @@ class TestArtifactFromExcelAnalysisPayload:
         assert len(result.fields) == 2
 
 
-# ===========================================================================
-# ===========================================================================
-
-
 class TestAttachRunId:
     def test_attaches_run_id_to_root(self):
         payload = {"success": True}
@@ -746,14 +710,6 @@ class TestCreateChatTraceRun:
         ):
             run = ct.create_chat_trace_run(payload, message="search query", user_id="u3")
         assert run.status == "completed"
-
-
-# ===========================================================================
-# ===========================================================================
-
-
-# ===========================================================================
-# ===========================================================================
 
 
 class TestHasUserMemoryMarker:

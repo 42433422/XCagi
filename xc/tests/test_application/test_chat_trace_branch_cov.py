@@ -479,53 +479,22 @@ class TestIterExplicitArtifactPayloadsBranches:
         assert len(results) == 0
 
 
-class TestCoerceTraceInt:
-    def test_none_returns_zero(self):
-        assert ct._coerce_trace_int(None) == 0
-
-    def test_int_returns_int(self):
-        assert ct._coerce_trace_int(42) == 42
-
-    def test_string_number_returns_int(self):
-        assert ct._coerce_trace_int("42") == 42
-
-    def test_invalid_string_returns_zero(self):
-        assert ct._coerce_trace_int("abc") == 0
-
-    def test_float_returns_int(self):
-        assert ct._coerce_trace_int(3.7) == 3
-
-    def test_empty_string_returns_zero(self):
-        assert ct._coerce_trace_int("") == 0
+@pytest.mark.parametrize("value, expected", [
+    (None, 0), (42, 42), ("42", 42), ("abc", 0), (3.7, 3), ("", 0),
+])
+def test_trace_int_conversion(value, expected):
+    assert ct._coerce_trace_int(value) == expected
 
 
-class TestCoerceTraceFloat:
-    def test_none_returns_zero(self):
-        assert ct._coerce_trace_float(None) == 0.0
-
-    def test_float_returns_float(self):
-        assert ct._coerce_trace_float(3.14) == 3.14
-
-    def test_string_number_returns_float(self):
-        assert ct._coerce_trace_float("2.5") == 2.5
-
-    def test_invalid_string_returns_zero(self):
-        assert ct._coerce_trace_float("abc") == 0.0
-
-    def test_int_returns_float(self):
-        assert ct._coerce_trace_float(5) == 5.0
+@pytest.mark.parametrize("value, expected", [
+    (None, 0.0), (3.14, 3.14), ("2.5", 2.5), ("abc", 0.0), (5, 5.0),
+])
+def test_trace_float_conversion(value, expected):
+    assert ct._coerce_trace_float(value) == expected
 
 
-class TestPayloadData:
-    def test_dict_data_returned(self):
-        assert ct._payload_data({"data": {"key": "val"}}) == {"key": "val"}
-
-    def test_non_dict_data_returns_empty(self):
-        assert ct._payload_data({"data": "str"}) == {}
-
-    def test_missing_data_returns_empty(self):
-        assert ct._payload_data({}) == {}
-
-
-# ===========================================================================
-# ===========================================================================
+@pytest.mark.parametrize("payload, expected", [
+    ({"data": {"key": "val"}}, {"key": "val"}), ({"data": "str"}, {}), ({}, {}),
+])
+def test_nested_trace_data(payload, expected):
+    assert ct._payload_data(payload) == expected

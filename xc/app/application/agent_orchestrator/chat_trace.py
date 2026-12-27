@@ -45,7 +45,6 @@ from .trace_model_usage import ModelUsageRecorder
 from .trace_model_usage import _extract_llm_calls as _extract_llm_calls
 from .trace_model_usage import _iter_llm_trace_payloads as _iter_llm_trace_payloads
 from .trace_model_usage import _llm_call_from_trace as _llm_call_from_trace
-from .trace_model_usage import _llm_call_signature as _llm_call_signature
 from .trace_model_usage import _record_llm_usage_entry as _record_llm_usage_entry
 from .trace_payloads import _MAX_TRACE_DICT_ITEMS as _MAX_TRACE_DICT_ITEMS
 from .trace_payloads import _MAX_TRACE_LIST_ITEMS as _MAX_TRACE_LIST_ITEMS

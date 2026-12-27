@@ -122,3 +122,39 @@ mod python {
         m.add_function(wrap_pyfunction!(project_native_receipt, m)?)
     }
 }
+
+/// A terminal provider observation is final. A later accounting receipt may
+/// complete its ledger, but it cannot describe another execution.
+#[derive(Debug, PartialEq)]
+pub enum Observation {
+    Keep,
+    VerifySettlement,
+    Advance,
+}
+
+pub(crate) fn terminal_model_state(s: &str) -> bool {
+    matches!(s, "completed" | "failed" | "cancelled")
+}
+
+pub fn model_observation(before: &str, after: &str) -> Observation {
+    use terminal_model_state as terminal;
+    match (before, after) {
+        (a, b) if terminal(a) && terminal(b) => Observation::VerifySettlement,
+        (a, _) if terminal(a) => Observation::Keep,
+        ("unknown", b) if !terminal(b) => Observation::Keep,
+        ("running", "pending") => Observation::Keep,
+        _ => Observation::Advance,
+    }
+}
+
+#[test]
+fn durable_model_calls_do_not_reopen() {
+    use Observation::*;
+    for state in ["completed", "failed", "cancelled"] {
+        assert_eq!(model_observation(state, "pending"), Keep);
+        assert_eq!(model_observation(state, "completed"), VerifySettlement);
+        assert_eq!(model_observation("unknown", state), Advance);
+    }
+    assert_eq!(model_observation("unknown", "running"), Keep);
+    assert_eq!(model_observation("running", "pending"), Keep);
+}

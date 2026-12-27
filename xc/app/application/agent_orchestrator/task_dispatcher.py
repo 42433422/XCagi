@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import Callable
@@ -195,7 +196,7 @@ class AgentTaskDispatcher:
         self._coordinator: threading.Thread | None = None
         self._restart_requested = False
         self._outcome_workers: dict[str, _RecoveryObserver] = {}
-        self._deferred_handoffs: dict[str, str] = {}
+        self._deferred_handoffs: OrderedDict[str, str] = OrderedDict()
         self._startup_handoff_cutoff: str | None = None
         self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
         self._diagnostic_worker: threading.Thread | None = None
@@ -556,8 +557,7 @@ class AgentTaskDispatcher:
                 if self._deferred_handoffs.get(run_id) != witness:
                     continue
                 # Rotate before the DB read so an outage on one row cannot monopolize a batch.
-                del self._deferred_handoffs[run_id]
-                self._deferred_handoffs[run_id] = witness
+                self._deferred_handoffs.move_to_end(run_id)
             pending: dict[str, str] = {}
             reconcile_stale_running_runs(
                 repository=repository,

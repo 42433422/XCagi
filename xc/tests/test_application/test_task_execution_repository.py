@@ -42,6 +42,18 @@ def _claimed(queue, message, owner="worker"):
     return run, claim
 
 
+def _finish(queue, run, claim, owner, state, *, error_code=""):
+    return queue.finish(
+        run.run_id, owner, state, execution_count=claim.execution_count, error_code=error_code
+    )
+
+
+def _mark_effect(queue, run, claim, owner, effect):
+    return queue.mark_open_effect(
+        run.run_id, effect, owner_id=owner, execution_count=claim.execution_count
+    )
+
+
 @pytest.mark.parametrize(
     "state,repeated",
     [
@@ -65,21 +77,10 @@ def test_repeated_queue_state_preserves_lease_receipts_and_history(
     queue = lifecycle_queue
     run, claimed = _claimed(queue, "repeat the original observation")
     if state in {"running", "unknown"}:
-        assert queue.mark_open_effect(
-            run.run_id,
-            "original-effect",
-            owner_id="worker",
-            execution_count=claimed.execution_count,
-        )
+        assert _mark_effect(queue, run, claimed, "worker", "original-effect")
     if state != "running":
         assert (
-            queue.finish(
-                run.run_id,
-                "worker",
-                state,
-                execution_count=claimed.execution_count,
-                error_code="permission_denied",
-            )
+            _finish(queue, run, claimed, "worker", state, error_code="permission_denied")
             is not None
         )
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
@@ -96,13 +97,7 @@ def test_normalized_retry_waits_for_its_persisted_deadline(lifecycle_queue):
     queue = lifecycle_queue
     run, first = _claimed(queue, "retry temporary failure")
 
-    retry = queue.finish(
-        run.run_id,
-        "worker",
-        " FAILED ",
-        execution_count=first.execution_count,
-        error_code="timeout",
-    )
+    retry = _finish(queue, run, first, "worker", " FAILED ", error_code="timeout")
     assert retry is not None and retry.state == "queued"
     stored = queue.get(run.run_id)
     assert stored is not None and stored.available_at == retry.available_at
@@ -126,20 +121,11 @@ def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queu
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
     for owner, generation in [("stale-worker", claimed.execution_count), ("worker", 99)]:
         assert queue.finish(run.run_id, owner, "claimed", execution_count=generation) is None
-    unchanged = queue.finish(
-        run.run_id,
-        "worker",
-        "claimed",
-        execution_count=claimed.execution_count,
-        error_code="timeout",
-    )
+    unchanged = _finish(queue, run, claimed, "worker", "claimed", error_code="timeout")
     assert unchanged is not None and unchanged.to_dict() == before
     expired = (datetime.fromisoformat(claimed.lease_expires_at) + timedelta(seconds=1)).isoformat()
     _freeze_lease_clock(monkeypatch, expired)
-    assert (
-        queue.finish(run.run_id, "worker", "running", execution_count=claimed.execution_count)
-        is None
-    )
+    assert _finish(queue, run, claimed, "worker", "running") is None
     assert queue.get(run.run_id).to_dict() == before
     assert queue.lifecycle(run.run_id) == history
 
@@ -159,7 +145,7 @@ def test_repeated_approval_request_keeps_original_approver_and_deadline(lifecycl
 def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(lifecycle_queue, state):
     repo = lifecycle_queue
     run, claimed = _claimed(repo, "original task")
-    waiting = repo.finish(run.run_id, "worker", state, execution_count=claimed.execution_count)
+    waiting = _finish(repo, run, claimed, "worker", state)
     assert waiting is not None and waiting.state == state
     assert not waiting.finished_at
     assert repo.resolve_approval(run.run_id, "approve", "owner") is None
@@ -175,18 +161,10 @@ def test_lost_completion_is_unknown_and_cannot_be_approved_or_requeued(lifecycle
 
     repo = lifecycle_queue
     run, claim = _claimed(repo, "write once")
-    repo.mark_open_effect(
-        run.run_id, "original-write", execution_count=claim.execution_count, owner_id="worker"
-    )
+    _mark_effect(repo, run, claim, "worker", "original-write")
     run.status = run_state
     state, code = dispatched_run_state(run)
-    uncertain = repo.finish(
-        run.run_id,
-        "worker",
-        state,
-        error_code=code or "timeout",
-        execution_count=claim.execution_count,
-    )
+    uncertain = _finish(repo, run, claim, "worker", state, error_code=code or "timeout")
     assert uncertain is not None and uncertain.state == "unknown"
     assert uncertain.last_error_code == "needs_verification"
     assert not uncertain.finished_at
@@ -204,19 +182,10 @@ def test_lost_completion_is_unknown_and_cannot_be_approved_or_requeued(lifecycle
 def test_unconfirmed_effect_stays_unknown_on_interruption(lifecycle_queue, interrupted_state):
     repo = lifecycle_queue
     run, claim = _claimed(repo, "external write with missing receipt", "original-worker")
-    assert repo.mark_open_effect(
-        run.run_id,
-        "external-write",
-        owner_id="original-worker",
-        execution_count=claim.execution_count,
-    )
+    assert _mark_effect(repo, run, claim, "original-worker", "external-write")
 
-    interrupted = repo.finish(
-        run.run_id,
-        "original-worker",
-        interrupted_state,
-        error_code="timeout",
-        execution_count=claim.execution_count,
+    interrupted = _finish(
+        repo, run, claim, "original-worker", interrupted_state, error_code="timeout"
     )
     assert interrupted is not None
     assert (interrupted.state, interrupted.last_error_code) == ("unknown", "needs_verification")
@@ -224,12 +193,7 @@ def test_unconfirmed_effect_stays_unknown_on_interruption(lifecycle_queue, inter
     assert repo.lifecycle(run.run_id)["effects"] == ["external-write"]
     assert repo.enqueue(run).state == "unknown"
     assert repo.claim("replacement-worker", lease_seconds=30) is None
-    assert (
-        repo.finish(
-            run.run_id, "original-worker", "completed", execution_count=claim.execution_count
-        )
-        is None
-    )
+    assert _finish(repo, run, claim, "original-worker", "completed") is None
     assert repo.transition(run.run_id, "completed") is None
 
 
@@ -240,16 +204,10 @@ def test_missing_receipt_survives_sql_restart_and_duplicate_submission(tmp_path)
     run = AgentRun(user_id="owner", message="external write", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "tenant-a"}
     original.enqueue(run, idempotency_key="request-1", fingerprint="same-body")
-    assert (claim := original.claim("first-worker", lease_seconds=30)) is not None
-    assert original.mark_open_effect(
-        run.run_id, "business-write", owner_id="first-worker", execution_count=claim.execution_count
-    )
-    assert (
-        original.finish(
-            run.run_id, "first-worker", "timed_out", execution_count=claim.execution_count
-        ).state
-        == "unknown"
-    )
+    claim = original.claim("first-worker", lease_seconds=30)
+    assert claim is not None
+    assert _mark_effect(original, run, claim, "first-worker", "business-write")
+    assert _finish(original, run, claim, "first-worker", "timed_out").state == "unknown"
     engine.dispose()
 
     recovered_engine = create_engine(f"sqlite:///{db_path}")
@@ -262,12 +220,7 @@ def test_missing_receipt_survives_sql_restart_and_duplicate_submission(tmp_path)
     assert (result.run_id, result.state) == (run.run_id, "unknown")
     assert recovered.lifecycle(run.run_id)["effects"] == ["business-write"]
     assert recovered.claim("second-worker", lease_seconds=30) is None
-    assert (
-        recovered.finish(
-            run.run_id, "first-worker", "completed", execution_count=claim.execution_count
-        )
-        is None
-    )
+    assert _finish(recovered, run, claim, "first-worker", "completed") is None
     recovered_engine.dispose()
 
 
@@ -319,17 +272,9 @@ def test_raw_success_without_independent_receipt_never_clears_open_effect(
 def test_stale_worker_cannot_clear_effects_or_append_lifecycle_history(lifecycle_queue):
     repo = lifecycle_queue
     run, claim = _claimed(repo, "late receipt", "current-worker")
-    repo.mark_open_effect(
-        run.run_id,
-        "original-write",
-        execution_count=claim.execution_count,
-        owner_id="current-worker",
-    )
+    _mark_effect(repo, run, claim, "current-worker", "original-write")
     before = repo.lifecycle(run.run_id)
-    assert (
-        repo.finish(run.run_id, "stale-worker", "completed", execution_count=claim.execution_count)
-        is None
-    )
+    assert _finish(repo, run, claim, "stale-worker", "completed") is None
     assert repo.lifecycle(run.run_id) == before
     assert repo.get(run.run_id).lease_owner == "current-worker"
 
@@ -352,15 +297,7 @@ def test_stale_worker_cannot_open_effect_or_poison_current_claim(lifecycle_queue
     before = repo.lifecycle(run.run_id)
     _assert_stale_effect(repo, run, "stale-worker", claim, "must-not-write")
     assert repo.lifecycle(run.run_id) == before
-    assert (
-        repo.mark_open_effect(
-            run.run_id,
-            "owned-write",
-            owner_id="current-worker",
-            execution_count=claim.execution_count,
-        )
-        is True
-    )
+    assert _mark_effect(repo, run, claim, "current-worker", "owned-write") is True
     assert repo.lifecycle(run.run_id)["effects"] == ["owned-write"]
 
 
@@ -385,27 +322,15 @@ def test_reused_owner_cannot_publish_from_an_older_claim(lifecycle_queue, monkey
     assert not queue.heartbeat(
         run.run_id, first.lease_owner, execution_count=first.execution_count, lease_seconds=600
     )
-    assert not queue.mark_open_effect(
-        run.run_id, "old-effect", owner_id=first.lease_owner, execution_count=first.execution_count
-    )
-    assert (
-        queue.finish(
-            run.run_id, first.lease_owner, "succeeded", execution_count=first.execution_count
-        )
-        is None
-    )
+    assert not _mark_effect(queue, run, first, first.lease_owner, "old-effect")
+    assert _finish(queue, run, first, first.lease_owner, "succeeded") is None
     _assert_stale_effect(queue, run, first.lease_owner, first, "old-tool-dispatch")
     assert queue.get(run.run_id).to_dict() == before
     assert queue.lifecycle(run.run_id) == history
     assert queue.heartbeat(
         run.run_id, second.lease_owner, execution_count=second.execution_count, lease_seconds=600
     )
-    assert (
-        queue.finish(
-            run.run_id, second.lease_owner, "succeeded", execution_count=second.execution_count
-        ).state
-        == "succeeded"
-    )
+    assert _finish(queue, run, second, second.lease_owner, "succeeded").state == "succeeded"
 
 
 @pytest.mark.parametrize("generation", [None, 0, -1, True, "1"])
@@ -463,12 +388,7 @@ def test_sql_queue_claim_is_atomic_renewable_and_recoverable(tmp_path) -> None:
         )
         is True
     )
-    assert (
-        second.finish(
-            run.run_id, "wrong-worker", "completed", execution_count=claimed.execution_count
-        )
-        is None
-    )
+    assert _finish(second, run, claimed, "wrong-worker", "completed") is None
 
     recovered = second.claim(
         "worker-2",
@@ -480,9 +400,7 @@ def test_sql_queue_claim_is_atomic_renewable_and_recoverable(tmp_path) -> None:
     assert recovered.execution_count == 2
     assert recovered.recovery_count == 1
 
-    completed = first.finish(
-        run.run_id, "worker-2", "completed", execution_count=recovered.execution_count
-    )
+    completed = _finish(first, run, recovered, "worker-2", "completed")
     assert completed is not None
     assert completed.state == "succeeded"
     assert completed.tenant_id == "tenant-a"
@@ -770,24 +688,13 @@ def test_expired_owner_cannot_renew_or_finish_before_replacement(tmp_path, monke
     assert not repository.heartbeat(
         run.run_id, "old", lease_seconds=60, execution_count=claimed.execution_count
     )
-    assert (
-        repository.finish(run.run_id, "old", "completed", execution_count=claimed.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claimed, "old", "completed") is None
     assert repository.get(run.run_id).state == "running"
     replacement = repository.claim("new", lease_seconds=60)
     assert replacement and replacement.lease_owner == "new"
-    assert (
-        repository.finish(run.run_id, "old", "failed", execution_count=claimed.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claimed, "old", "failed") is None
     assert repository.get(run.run_id).lease_owner == "new"
-    assert (
-        repository.finish(
-            run.run_id, "new", "completed", execution_count=replacement.execution_count
-        ).state
-        == "succeeded"
-    )
+    assert _finish(repository, run, replacement, "new", "completed").state == "succeeded"
     engine.dispose()
 
 
@@ -802,30 +709,21 @@ def test_rejected_worker_finish_preserves_recovery_evidence(tmp_path, monkeypatc
     SQLAlchemyAgentRunRepository(session_factory=factory).save(run)
     queued = repository.enqueue(run)
     now = datetime.fromisoformat(queued.available_at.replace("Z", "+00:00"))
-    assert (claim := repository.claim("old", lease_seconds=10, now=now.isoformat())) is not None
+    claim = repository.claim("old", lease_seconds=10, now=now.isoformat())
+    assert claim is not None
     expired = (now + timedelta(seconds=10)).isoformat()
     monkeypatch.setattr(sql_repo, "utc_now_iso", lambda: expired)
 
     # An expired callback must not publish a transition even before replacement.
     before = repository.lifecycle(run.run_id)
-    assert (
-        repository.finish(run.run_id, "old", "completed", execution_count=claim.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claim, "old", "completed") is None
     assert repository.lifecycle(run.run_id) == before
 
-    assert (replacement_claim := repository.claim("replacement", lease_seconds=60)) is not None
-    repository.mark_open_effect(
-        run.run_id,
-        "unconfirmed-business-write",
-        execution_count=replacement_claim.execution_count,
-        owner_id="replacement",
-    )
+    replacement_claim = repository.claim("replacement", lease_seconds=60)
+    assert replacement_claim is not None
+    _mark_effect(repository, run, replacement_claim, "replacement", "unconfirmed-business-write")
     before = repository.lifecycle(run.run_id)
-    assert (
-        repository.finish(run.run_id, "old", "completed", execution_count=claim.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claim, "old", "completed") is None
     assert repository.lifecycle(run.run_id) == before
     assert repository.get(run.run_id).lease_owner == "replacement"
     # Losing the new worker must still require reconciliation, never a new call.
@@ -927,9 +825,7 @@ def test_duplicate_enqueue_preserves_live_claim(lifecycle_queue, requested_by, p
     queue.enqueue(run, requested_by="original", priority=100)
     claim = queue.claim("worker", lease_seconds=60)
     assert claim is not None
-    assert queue.mark_open_effect(
-        run.run_id, "original-effect", owner_id="worker", execution_count=claim.execution_count
-    )
+    assert _mark_effect(queue, run, claim, "worker", "original-effect")
     before = queue.get(run.run_id).to_dict()
     history = queue.lifecycle(run.run_id)
     assert queue.enqueue(run, requested_by=requested_by, priority=priority).to_dict() == before

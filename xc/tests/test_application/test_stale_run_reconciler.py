@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import types
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -16,6 +17,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator import AgentRun, SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
 from app.application.agent_orchestrator.run_repository import (
     set_agent_run_repository_for_tests,
 )
@@ -70,6 +72,16 @@ def _make_repo(tmp_path, name: str):
     return engine, factory, SQLAlchemyAgentRunRepository(session_factory=factory)
 
 
+@contextmanager
+def _active_repo(engine, repo):
+    try:
+        set_agent_run_repository_for_tests(repo)
+        yield
+    finally:
+        set_agent_run_repository_for_tests(None)
+        engine.dispose()
+
+
 @pytest.fixture
 def safe_checkpoint(tmp_path, monkeypatch):
     from app.application.agent_orchestrator import AgentOrchestrator
@@ -112,12 +124,8 @@ def safe_checkpoint(tmp_path, monkeypatch):
     with factory.begin() as db:
         db.get(AgentTaskExecutionRecord, run.run_id).lease_expires_at = _iso(-300)
     _backdate_run(factory, run.run_id, status="running", updated_at=_iso(-300))
-    set_agent_run_repository_for_tests(repo)
-    try:
+    with _active_repo(engine, repo):
         yield types.SimpleNamespace(repo=repo, queue=queue, factory=factory, run_id=run.run_id)
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_safe_checkpoint_validates_original_lease_before_requeue(safe_checkpoint, monkeypatch):
@@ -228,8 +236,7 @@ def test_interrupted_running_run_and_task_are_converged(tmp_path, monkeypatch) -
         run_terminal_metrics, "observe_run_terminal", lambda **kw: terminal.append(kw)
     )
     engine, factory, repo = _make_repo(tmp_path, "stale.db")
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         run = AgentRun(
             user_id="u1",
             message="给 R2验收客户有限公司 生成送货单",
@@ -265,15 +272,11 @@ def test_interrupted_running_run_and_task_are_converged(tmp_path, monkeypatch) -
         assert task is not None
         assert task.status == "failed"
         assert task.attention_state == "failed"
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_restore_keeps_completed_backup_receipt_and_later_tasks(tmp_path, monkeypatch):
     import sqlite3
 
-    from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
     from app.domain.shared_services.database_service import DatabaseService
 
     engine, factory, repo = _make_repo(tmp_path, "restore-audit.db")
@@ -281,8 +284,7 @@ def test_restore_keeps_completed_backup_receipt_and_later_tasks(tmp_path, monkey
     live = tmp_path / "restore-audit.db"
     monkeypatch.setattr(service, "_get_db_path", lambda: str(live))
     monkeypatch.setattr(service, "_get_backup_dir", lambda: str(tmp_path))
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         with engine.begin() as db:
             db.exec_driver_sql("pragma journal_mode=wal")
             db.exec_driver_sql("create table restore_probe(price real)")
@@ -332,21 +334,16 @@ def test_restore_keeps_completed_backup_receipt_and_later_tasks(tmp_path, monkey
         with sqlite3.connect(live) as reopened:
             assert reopened.execute("select price from restore_probe").fetchone()[0] == 12.5
             assert reopened.execute("pragma integrity_check").fetchone()[0] == "ok"
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_recoverable_queue_and_live_lease_are_left_alone(tmp_path) -> None:
     engine, factory, repo = _make_repo(tmp_path, "keep.db")
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         queued = AgentRun(user_id="u1", message="排队中的任务", status="queued")
         repo.save(queued)
         _backdate_run(factory, queued.run_id, status="queued", updated_at=_iso(-600))
 
         leased = AgentRun(user_id="u1", message="租约仍有效", status="running")
-        from app.application.agent_orchestrator.run_models import AgentStep
 
         leased.steps = [AgentStep("write", "sales", "quote", status="running")]
         repo.save(leased)
@@ -363,9 +360,6 @@ def test_recoverable_queue_and_live_lease_are_left_alone(tmp_path) -> None:
         assert repo.get(leased.run_id).status == "running"
         assert "non_retryable" not in repo.get(leased.run_id).metadata
         assert repo.get(fresh.run_id).status == "running"
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 @pytest.mark.parametrize("runtime_type", ["", "xiaox"])
@@ -375,9 +369,7 @@ def test_desktop_restart_interrupts_fresh_lease_without_reclaim(
     """桌面进程重启不得把仍标着有效租约的在途任务自动重放。"""
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
     engine, factory, repo = _make_repo(tmp_path, "desktop-restart.db")
-    try:
-        set_agent_run_repository_for_tests(repo)
-        from app.application.agent_orchestrator.run_models import AgentStep
+    with _active_repo(engine, repo):
 
         run = AgentRun(user_id="u1", message="生成送货单", status="running")
         run.metadata["runtime_type"] = runtime_type
@@ -402,9 +394,6 @@ def test_desktop_restart_interrupts_fresh_lease_without_reclaim(
         assert parked.state == "unknown"
         assert parked.last_error_code == "needs_verification"
         assert parked.recovery_count == 0
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_desktop_restart_preserves_xiaox_parent_parked_on_child_receipt(
@@ -435,8 +424,7 @@ def test_desktop_restart_preserves_xiaox_parent_parked_on_child_receipt(
 @pytest.mark.parametrize("new_status", ["running", "waiting_user", "paused"])
 def test_old_attempt_reconciliation_preserves_current_task_projection(tmp_path, new_status):
     engine, factory, repo = _make_repo(tmp_path, "old-attempt.db")
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         old = AgentRun(user_id="owner", message="original attempt", status="running")
         old.metadata["task_context"] = {"task_id": "same-task", "attempt": 1}
         old.add_event("run.created", "original attempt")
@@ -451,9 +439,6 @@ def test_old_attempt_reconciliation_preserves_current_task_projection(tmp_path, 
         assert repo.get(old.run_id).status == "failed"
         assert repo.get(current.run_id).status == new_status
         assert repo.get_task(user_id="owner", task_id="same-task", tenant_id="").to_dict() == before
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_restart_event_and_task_commit_atomically_and_survive_reopen(tmp_path, monkeypatch):
@@ -461,8 +446,7 @@ def test_restart_event_and_task_commit_atomically_and_survive_reopen(tmp_path, m
 
     path = tmp_path / "restart-event.db"
     engine, factory, repo = _make_repo(tmp_path, path.name)
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         run = AgentRun(user_id="owner", message="interrupted before planning", status="running")
         run.add_event("run.created", "original request")
         repo.save(run)
@@ -509,9 +493,6 @@ def test_restart_event_and_task_commit_atomically_and_survive_reopen(tmp_path, m
             "failed",
         )
         assert interruption.data["reconciled_at"] == stored.metadata["interrupted"]["reconciled_at"]
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_long_xiaox_child_wait_is_not_an_expired_human_approval(tmp_path):
@@ -620,11 +601,9 @@ def test_reconcile_failure_does_not_block_dispatcher_start(monkeypatch) -> None:
 def test_startup_recovery_requires_both_persisted_and_current_replay_safety(
     tmp_path, tool, action, persisted_idempotent, step_status, trace_mode, unsafe
 ):
-    from app.application.agent_orchestrator.run_models import AgentStep
 
     engine, factory, repo = _make_repo(tmp_path, "replay-safety.db")
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         step = AgentStep(
             "original",
             tool,
@@ -661,9 +640,6 @@ def test_startup_recovery_requires_both_persisted_and_current_replay_safety(
             )
         else:
             assert "recovery" not in stored["metadata"]
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 @pytest.mark.parametrize("previous_recovery", [None, {"state": "waiting", "original": "keep"}])
@@ -672,7 +648,6 @@ def test_committed_write_process_exit_startup_dispatch_and_retry_never_reexecute
 ):
     monkeypatch.delenv("XCAGI_DESKTOP_MODE", raising=False)
     from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
 
     path = tmp_path / "crashed-writer.db"
     engine, factory, repo = _make_repo(tmp_path, path.name)
@@ -785,8 +760,7 @@ def test_safe_old_attempt_cannot_requeue_beside_the_current_task_worker(tmp_path
 
     engine, factory, repo = _make_repo(tmp_path, "superseded-safe-attempt.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         plan = PlanGraph(
             plan_id="original-safe-plan",
             intent="query",
@@ -835,9 +809,6 @@ def test_safe_old_attempt_cannot_requeue_beside_the_current_task_worker(tmp_path
         assert not any(
             event.event_type == "run.continuation_queued" for event in repo.get(old.run_id).events
         )
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_expiry_snapshot_cannot_overwrite_a_concurrent_approval_and_claim(tmp_path, monkeypatch):

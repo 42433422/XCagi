@@ -44,6 +44,38 @@ def _memory_dispatcher(**options):
     )
 
 
+def _claim_dispatcher(monkeypatch, repository, queue, **options):
+    dispatcher = AgentTaskDispatcher(run_repository=repository, execution_repository=queue, **options)
+    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
+    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
+    return dispatcher
+
+
+def _plan_dispatcher(repository, queue, executor_factory, *, workers):
+    return AgentTaskDispatcher(
+        execution_repository=queue,
+        run_repository=repository,
+        max_workers=workers,
+        poll_seconds=0.02,
+        orchestrator_factory=lambda repo: scenarios._orchestrator_factory(repo, executor_factory()),
+    )
+
+
+def _running_read(actor, name):
+    run = _queued_run(actor, name)
+    run.status = run.steps[0].status = "running"
+    run.tool_calls.append(
+        ToolCall(
+            step_id=run.steps[0].step_id,
+            node_id="query",
+            tool_id="business_db",
+            action="read",
+            status="running",
+        )
+    )
+    return run
+
+
 def test_dispatcher_rejects_missing_persisted_plan(actor):
     repository = InMemoryAgentRunRepository()
     executor = _ConcurrentExecutor()
@@ -525,13 +557,7 @@ def test_dispatcher_runs_two_tasks_concurrently_with_stable_idempotency_keys(act
     for run in runs:
         run_repository.save(run)
         queue.enqueue(run, requested_by=str(actor.user_id))
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=queue,
-        run_repository=run_repository,
-        max_workers=2,
-        poll_seconds=0.02,
-        orchestrator_factory=lambda repository: scenarios._orchestrator_factory(repository, executor),
-    )
+    dispatcher = _plan_dispatcher(run_repository, queue, lambda: executor, workers=2)
 
     dispatcher.start()
     try:
@@ -565,18 +591,7 @@ def test_expired_idempotent_step_recovers_but_non_idempotent_step_fails_closed(a
     executor = _ConcurrentExecutor()
     executor.release.set()
 
-    idempotent = _queued_run(actor, "recoverable")
-    idempotent.status = "running"
-    idempotent.steps[0].status = "running"
-    idempotent.tool_calls.append(
-        ToolCall(
-            step_id=idempotent.steps[0].step_id,
-            node_id="query",
-            tool_id="business_db",
-            action="read",
-            status="running",
-        )
-    )
+    idempotent = _running_read(actor, "recoverable")
     repository.save(idempotent)
     recovered = scenarios._orchestrator_factory(repository, executor).execute_dispatched_run(
         idempotent.run_id,
@@ -648,32 +663,12 @@ def test_dispatcher_restart_claims_expired_lease_and_completes_idempotent_task(a
     queue = InMemoryTaskExecutionRepository()
     executor = _ConcurrentExecutor()
     executor.release.set()
-    run = _queued_run(actor, "restart-recovery")
-    run.status = "running"
-    run.steps[0].status = "running"
-    run.tool_calls.append(
-        ToolCall(
-            step_id=run.steps[0].step_id,
-            node_id="query",
-            tool_id="business_db",
-            action="read",
-            status="running",
-        )
-    )
+    run = _running_read(actor, "restart-recovery")
     repository.save(run)
     queue.enqueue(run, requested_by=str(actor.user_id))
     assert queue.claim("stopped-process", lease_seconds=0.01) is not None
     time.sleep(1.05)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=queue,
-        run_repository=repository,
-        max_workers=1,
-        poll_seconds=0.02,
-        orchestrator_factory=lambda run_repository: scenarios._orchestrator_factory(
-            run_repository,
-            executor,
-        ),
-    )
+    dispatcher = _plan_dispatcher(repository, queue, lambda: executor, workers=1)
 
     dispatcher.start()
     try:
@@ -710,13 +705,7 @@ def test_timeout_unknown_releases_worker_slot_and_prevents_repair_replay(monkeyp
         run.metadata["repair_overrides"] = {"query": {"retry": True, "max_attempts": 3}}
         repository.save(run)
         queue.enqueue(run)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=queue,
-        run_repository=repository,
-        max_workers=1,
-        poll_seconds=0.02,
-        orchestrator_factory=lambda repo: scenarios._orchestrator_factory(repo, DeadlineExecutor()),
-    )
+    dispatcher = _plan_dispatcher(repository, queue, DeadlineExecutor, workers=1)
     dispatcher.start()
     try:
         assert scenarios._wait_until(
@@ -882,11 +871,7 @@ def test_worker_start_failure_leaves_fenced_claim_recoverable_and_peers_availabl
     second = repository.save(AgentRun("u", "second"))
     queue.enqueue(first, priority=1)
     queue.enqueue(second, priority=2)
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=queue, run_repository=repository, max_workers=1
-    )
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
+    dispatcher = _claim_dispatcher(monkeypatch, repository, queue, max_workers=1)
     entered, release = threading.Event(), threading.Event()
     executed = []
     original_start = threading.Thread.start
@@ -931,9 +916,7 @@ def test_worker_start_failure_leaves_fenced_claim_recoverable_and_peers_availabl
 @pytest.mark.parametrize("cancel_restart", [False, True])
 def test_restart_during_drain_preserves_old_stop_and_latest_intent(monkeypatch, cancel_restart):
     repository, queue = InMemoryAgentRunRepository(), InMemoryTaskExecutionRepository()
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=queue, run_repository=repository, max_workers=1, poll_seconds=0.02
-    )
+    dispatcher = _claim_dispatcher(monkeypatch, repository, queue, max_workers=1, poll_seconds=0.02)
     first = repository.save(AgentRun("u", "first"))
     second = repository.save(AgentRun("u", "second"))
     queue.enqueue(first)
@@ -949,8 +932,6 @@ def test_restart_during_drain_preserves_old_stop_and_latest_intent(monkeypatch, 
         if claim.run_id == second.run_id:
             resumed.set()
 
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
     monkeypatch.setattr(dispatcher, "_execute_claim", execute)
     try:
         dispatcher.start()
@@ -985,16 +966,9 @@ def test_stop_drains_original_worker_lease_without_claiming_new_work(monkeypatch
     run = repository.save(AgentRun("u", "original"))
     queue.enqueue(run)
     entered, release, renewed = (threading.Event() for _ in range(3))
-    dispatcher = AgentTaskDispatcher(
-        execution_repository=queue,
-        run_repository=repository,
-        max_workers=1,
-        poll_seconds=0.02,
-        lease_seconds=3,
-        heartbeat_seconds=0.5,
+    dispatcher = _claim_dispatcher(
+        monkeypatch, repository, queue, max_workers=1, poll_seconds=0.02, lease_seconds=3, heartbeat_seconds=0.5
     )
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
 
     def execute(*_):
         entered.set()
@@ -1041,12 +1015,8 @@ def test_worker_heartbeat_fault_isolated_to_original_claim(
 
     runs = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
     queue = sql_queue.SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
-    dispatcher = AgentTaskDispatcher(
-        run_repository=runs,
-        execution_repository=queue,
-        max_workers=2,
-        lease_seconds=4,
-        heartbeat_seconds=2,
+    dispatcher = _claim_dispatcher(
+        monkeypatch, runs, queue, max_workers=2, lease_seconds=4, heartbeat_seconds=2
     )
     origin = datetime.now(UTC)
     elapsed = 0.0
@@ -1062,8 +1032,6 @@ def test_worker_heartbeat_fault_isolated_to_original_claim(
     queue.enqueue(healthy, priority=2)
     release = threading.Event()
     monkeypatch.setattr(dispatcher, "_execute_claim", lambda *_: release.wait(30))
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
     renew = queue.heartbeat
     attempts = []
 
@@ -1139,11 +1107,7 @@ def test_dispatcher_retries_pool_timeout_without_duplicate_claim(
     queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
     run = runs.save(AgentRun("worker-test", "pool timeout during admission"))
     queue.enqueue(run)
-    dispatcher = AgentTaskDispatcher(
-        run_repository=runs, execution_repository=queue, max_workers=1, poll_seconds=0.02
-    )
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
+    dispatcher = _claim_dispatcher(monkeypatch, runs, queue, max_workers=1, poll_seconds=0.02)
     target, name = (
         (queue, "claim")
         if fault_site == "claim"
@@ -1185,11 +1149,7 @@ def test_fast_backlog_yields_to_coordinator_between_bounded_admission_sweeps(mon
     runs = [repository.save(AgentRun("u", f"fast-{index}")) for index in range(5)]
     for index, run in enumerate(runs):
         queue.enqueue(run, priority=index)
-    dispatcher = AgentTaskDispatcher(
-        run_repository=repository, execution_repository=queue, max_workers=2
-    )
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
+    dispatcher = _claim_dispatcher(monkeypatch, repository, queue, max_workers=2)
     delivered = []
 
     def immediate_execute(execution, owner):

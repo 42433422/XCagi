@@ -1,5 +1,5 @@
 {
-  "lines": 3120764,
+  "lines": 3120699,
   "updated": "2026-12-27",
-  "note": "Consolidate history boundaries, dialogue receipts and long-term memory in Rust"
+  "note": "Consolidate durable model observations, task recovery and queue transitions"
 }
