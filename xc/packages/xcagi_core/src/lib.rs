@@ -4,6 +4,7 @@
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+pub mod actionable;
 pub mod admission;
 pub mod attention;
 pub mod breaker;
@@ -15,6 +16,8 @@ pub mod employee;
 #[cfg(feature = "python")]
 mod evolution;
 pub mod execution;
+#[cfg(feature = "python")]
+mod hierarchy;
 pub mod input_schemas;
 pub mod lifecycle;
 pub mod mcp;
@@ -33,16 +36,26 @@ mod relations;
 pub mod repair;
 #[cfg(feature = "python")]
 mod request;
+#[cfg(feature = "python")]
+mod runtime_receipts;
 pub mod schedule;
 mod schema;
+#[cfg(feature = "python")]
+mod selection;
 mod stream;
 pub mod stuck;
 pub mod task;
 pub mod time_budget;
 #[cfg(feature = "python")]
 mod traffic;
+#[cfg(feature = "python")]
+mod verification;
 pub mod workbook;
 pub use stream::delta_channel;
+
+fn digest_text(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
 
 // Codex app-server-protocol v2/{turn,item}.rs. Only statusless variants
 // may derive their status from the authenticated notification.
@@ -201,6 +214,11 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     context::register(m)?;
     request::register(m)?;
     model_tools::register(m)?;
+    m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
+    m.add_class::<hierarchy::GoalTree>()?;
+    runtime_receipts::register(m)?;
+    selection::register(m)?;
+    verification::register(m)?;
     workbook::register(m)?;
     input_schemas::register(m)?;
     mcp::register(m)?;

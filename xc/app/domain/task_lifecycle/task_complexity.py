@@ -8,10 +8,10 @@ No model invocation, dispatch, persistence or business callback occurs here.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from xcagi_core import dependency_order
 
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -158,10 +158,8 @@ class ComplexityAssessment(_StrictModel):
         dependencies: dict[str, set[str]] = {identity: set() for identity in declared}
         for edge in edges:
             dependencies[edge.after].add(edge.before)
-        try:
-            TopologicalSorter(dependencies).prepare()
-        except CycleError as exc:
-            raise ValueError("conflicting cyclic goal dependencies") from exc
+        if dependency_order(dependencies) is None:
+            raise ValueError("conflicting cyclic goal dependencies")
         if len(set(self.required_tools)) != len(self.required_tools):
             raise ValueError("duplicate required capability")
         if self.persistent_goal.requested and not self.persistent_goal.evidence:

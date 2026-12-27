@@ -12,7 +12,6 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Any, Literal, Self
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError
@@ -20,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from referencing import Registry, Resource
 from referencing.exceptions import CannotDetermineSpecification, Unresolvable
 from referencing.jsonschema import DRAFT202012
+from xcagi_core import dependency_order
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -469,10 +469,8 @@ def validate_contract_set(
         if set(value.dependency_task_ids) - ids - known:
             raise SubtaskContractError("contract_dependency_missing", "子任务依赖缺失")
         graph[value.task_id] = set(value.dependency_task_ids) & ids
-    try:
-        tuple(TopologicalSorter(graph).static_order())
-    except CycleError as exc:
-        raise SubtaskContractError("contract_dependency_cycle", "子任务依赖存在循环") from exc
+    if dependency_order(graph) is None:
+        raise SubtaskContractError("contract_dependency_cycle", "子任务依赖存在循环")
     if parent_budget is not None:
         try:
             parent = SubtaskBudget.model_validate(parent_budget)

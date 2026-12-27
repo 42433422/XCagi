@@ -5,6 +5,10 @@ use pyo3::prelude::*;
 use serde_json::{json, Value};
 
 fn tool(description: &str, required: Option<&[&str]>, fields: Value) -> Value {
+    json!({"description":description,"inputSchema":input(required,fields,true)})
+}
+
+fn input(required: Option<&[&str]>, fields: Value, closed: bool) -> Value {
     // Preserve MCP property order and distinguish absent required from an empty list.
     let mut schema = object(&[], fields);
     if let Value::Object(map) = &mut schema {
@@ -13,8 +17,10 @@ fn tool(description: &str, required: Option<&[&str]>, fields: Value) -> Value {
     if let Some(keys) = required {
         schema["required"] = json!(keys);
     }
-    schema["additionalProperties"] = json!(false);
-    json!({"description":description,"inputSchema":schema})
+    if closed {
+        schema["additionalProperties"] = json!(false);
+    }
+    schema
 }
 
 pub fn catalog() -> Value {
@@ -69,6 +75,170 @@ pub fn catalog() -> Value {
     })
 }
 
+// The catalog fixes the screen action's class alongside its input. Adding
+// a general MCP tool never implicitly opts it into screen control.
+enum Access {
+    General,
+    Read,
+    Write,
+}
+
+pub struct ScreenCatalog {
+    pub tools: String,
+    pub reads: Vec<&'static str>,
+    writes: Vec<&'static str>,
+}
+
+pub static SCREEN: std::sync::LazyLock<ScreenCatalog> = std::sync::LazyLock::new(|| {
+    use Access::*;
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    let mut spec = |access,
+                    name: &'static str,
+                    description: &str,
+                    required: Option<&[&str]>,
+                    closed,
+                    fields| {
+        match access {
+            Read => reads.push(name),
+            Write => writes.push(name),
+            General => {}
+        }
+        json!({"name":name,"description":description,"inputSchema":input(required,fields,closed)})
+    };
+    let upload = json!({"type":"array","items":{
+        "type":"object","properties":{
+            "name":{"type":"string"},
+            "url":{"type":"string","description":"同源 /api/agent/runs/{run_id}/artifacts/{artifact_id}，不接受查询或片段"},
+            "base64":{"type":"string","description":"文件内容的 base64"},
+            "text":{"type":"string","description":"纯文本内容"},
+            "type":{"type":"string","description":"MIME 类型"}
+        },"required":["name"]}});
+    let tools = json!([
+        spec(General, "api_catalog", "查询当前账号真正可用的能力、工具与员工，读取唯一 ToolSpec 能力目录。",
+            None, true, json!({})),
+        spec(General, "knowledge_search", "在 AIOPEN 系统地图中检索业务能力：按关键字返回匹配的 operation、风险等级、scope 与使用时机。替代一次性拉取全量目录。",
+            Some(&["query"]), false, json!({
+            "query": {"type": "string","description": "自然语言或关键字，如「创建订单」"},
+            "domain": {"type": "string","description": "可选：限定业务域，如 products / orders"},
+            "limit": {"type": "integer","description": "返回条数，默认 10，最大 50"}
+        })),
+        spec(General, "operation_describe", "读取单个 operation 的完整语义卡片：方法、路径、风险、scope 与使用时机、副作用、示例。",
+            Some(&["operation_id"]), false, json!({
+            "operation_id": {"type": "string","description": "来自 knowledge_search 的 operation_id"}
+        })),
+        spec(General, "operation_call", "按 capability.<tool_id>.<action> 执行当前账号可用的业务能力，params 必须满足目录 input_schema。写操作需要稳定 request_id；审批、权限和幂等由原 AgentTask 执行链统一校验，等待审批或结果未知时只查询原 run_id，不要换号重发。",
+            Some(&["operation_id"]), false, json!({
+            "operation_id": {"type": "string","description": "来自 knowledge_search / operation_describe 的 operation_id"},
+            "params": {"type": "object","description": "路径参数与查询参数，键名与 operation 卡片一致"},
+            "request_id": {"type": "string","description": "写操作的稳定请求号，重试沿用原值"}
+        })),
+        spec(General, "chat", "向小C提交带稳定 request_id 的目标；使用当前账号能力规划，返回原任务状态、审批与核验回执。",
+            Some(&["message", "request_id"]), false, json!({
+            "message": {"type": "string","description": "要发送的消息"},
+            "request_id": {"type": "string","description": "同一意图重试保持原请求号"}
+        })),
+        spec(General, "capability_loop", "只读闭环自检：账号能力发现 → 受控只读执行 → 原任务核验回执；不通过自检发起业务写入或付费对话。",
+            None, true, json!({
+            "operation_id": {"type": "string","description": "可选：当前账号可用的只读 capability ID"},
+            "params": "object",
+            "request_id": "string"
+        })),
+        spec(Read, "ui_sessions", "列出当前在线的虚拟光标 screen 会话（XCAGI 前端开启远程操控后出现）。",
+            None, true, json!({})),
+        spec(Read, "ui_snapshot", "采集当前页面的可访问性树快照：每个可见可交互节点分配本次快照内稳定的 ref，并给出角色、可访问名称、状态与位置；selector 仅作兼容回退。后续 ui_click / ui_type / ui_select / ui_upload / ui_verify 优先使用 ref。",
+            None, false, json!({
+            "session_id": {"type": "string","description": "目标会话，缺省取第一个在线会话"}
+        })),
+        spec(Write, "ui_navigate", "让 XCAGI 前端跳转到指定路由路径（虚拟光标会话内 router.push）。",
+            Some(&["path"]), false, json!({
+            "path": {"type": "string","description": "前端路由路径，如 /products"},
+            "session_id": "string"
+        })),
+        spec(Write, "ui_click", "虚拟光标移动到指定元素并真实点击（带可视化动画）。优先使用 ui_snapshot 的 ref。",
+            None, false, json!({
+            "ref": {"type": "string","description": "来自 ui_snapshot 的节点 ref"},
+            "selector": {"type": "string","description": "兼容回退：CSS 选择器（来自 ui_snapshot）"},
+            "text": {"type": "string","description": "可选：按可见文本匹配元素（ref/selector 缺省时使用）"},
+            "session_id": "string"
+        })),
+        spec(Write, "ui_type", "在指定输入框中输入文本（聚焦 + 写值 + 派发 input/change 事件）。优先使用 ref。",
+            Some(&["text"]), false, json!({
+            "ref": {"type": "string","description": "来自 ui_snapshot 的输入节点 ref"},
+            "selector": {"type": "string","description": "兼容回退：输入框 CSS 选择器"},
+            "text": {"type": "string","description": "要输入的文本"},
+            "session_id": "string"
+        })),
+        spec(Write, "ui_select", "选择下拉项：原生 select 直接按 value 选中；自定义下拉先点开再按可见文本匹配 option。value/values/label 至少提供一个。",
+            None, false, json!({
+            "ref": {"type": "string","description": "来自 ui_snapshot 的下拉节点 ref"},
+            "selector": {"type": "string","description": "兼容回退：CSS 选择器"},
+            "value": {"type": "string","description": "单个选项值"},
+            "values": {"type": "array","items": {"type": "string"},"description": "多选值（原生 multiple select）"},
+            "label": {"type": "string","description": "自定义下拉的可见文本"},
+            "session_id": "string"
+        })),
+        spec(Write, "ui_upload", "向文件输入框投放文件：files 每项提供 name 以及 url（同源 Agent 文件产物）或 base64/text 内容，必要时带 type。会派发 input/change 事件。",
+            Some(&["files"]), false, json!({
+            "ref": {"type": "string","description": "来自 ui_snapshot 的 file input ref"},
+            "selector": {"type": "string","description": "兼容回退：CSS 选择器"},
+            "files": upload,
+            "session_id": "string"
+        })),
+        spec(Read, "ui_wait", "等待页面条件成立（轮询）：元素出现（ref/selector）、页面文本出现、URL 包含、或元素消失（gone_ref/gone_selector）。超时返回 success=false 并说明未满足项。",
+            None, false, json!({
+            "ref": {"type": "string","description": "等待该节点出现"},
+            "selector": {"type": "string","description": "等待该选择器出现"},
+            "text": {"type": "string","description": "等待页面可见文本出现"},
+            "url_contains": {"type": "string","description": "等待 URL 包含该片段"},
+            "gone_ref": {"type": "string","description": "等待该节点消失"},
+            "gone_selector": {"type": "string","description": "等待该选择器消失"},
+            "timeout_ms": {"type": "integer","description": "超时毫秒，默认 5000，最大 15000"},
+            "session_id": "string"
+        })),
+        spec(Read, "ui_verify", "校验页面状态并返回逐项结论：元素存在、可见文本包含、输入值等于、URL 包含。任一失败即 success=false，便于 Agent 判断操作是否生效。",
+            None, false, json!({
+            "ref": {"type": "string","description": "待校验节点 ref"},
+            "selector": {"type": "string","description": "待校验节点 CSS 选择器"},
+            "text": {"type": "string","description": "页面可见文本应包含的内容"},
+            "value": {"type": "string","description": "ref/selector 指向控件的值应等于"},
+            "url_contains": {"type": "string","description": "URL 应包含的片段"},
+            "session_id": "string"
+        })),
+        spec(Read, "ui_screenshot", "截取当前页面（或 ref/selector 指定区域）为图片，返回 data_url 与尺寸；基于 DOM 重绘，不含跨域 iframe 与视频画面。",
+            None, false, json!({
+            "ref": {"type": "string","description": "可选：只截取该节点"},
+            "selector": {"type": "string","description": "可选：只截取该选择器"},
+            "max_width": {"type": "integer","description": "最大像素宽度，默认 1280，超出会等比缩小"},
+            "session_id": "string"
+        })),
+        spec(Write, "ui_scroll", "滚动页面或将指定元素滚动到可见区域。优先使用 ref。",
+            None, false, json!({
+            "ref": {"type": "string","description": "来自 ui_snapshot 的节点 ref"},
+            "selector": {"type": "string","description": "兼容回退：滚动到该元素"},
+            "delta_y": {"type": "number","description": "可选：垂直滚动像素（正值向下）"},
+            "session_id": "string"
+        })),
+    ]);
+    ScreenCatalog {
+        tools: tools.to_string(),
+        reads,
+        writes,
+    }
+});
+
+pub fn screen_write(action: &str) -> bool {
+    SCREEN.writes.contains(&action)
+}
+
+#[test]
+fn screen_roles_are_disjoint() {
+    let catalog: Value = serde_json::from_str(&SCREEN.tools).unwrap();
+    assert_eq!(catalog.as_array().unwrap().len(), 17);
+    assert_eq!((SCREEN.reads.len(), SCREEN.writes.len()), (5, 6));
+    assert!(SCREEN.reads.iter().all(|a| !screen_write(a)));
+    assert!(screen_write("ui_click") && !screen_write("operation_call"));
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[pyfunction]
@@ -77,5 +247,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             std::sync::LazyLock::new(|| catalog().to_string());
         &SCHEMAS
     }
+    use pyo3::types::PyFrozenSet;
+    m.add("AIOPEN_TOOLS", SCREEN.tools.as_str())?;
+    m.add("SCREEN_READS", PyFrozenSet::new(m.py(), &SCREEN.reads)?)?;
+    m.add("SCREEN_WRITES", PyFrozenSet::new(m.py(), &SCREEN.writes)?)?;
     m.add_function(wrap_pyfunction!(mcp_schemas, m)?)
 }

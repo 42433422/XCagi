@@ -11,12 +11,11 @@ from urllib.parse import urlsplit
 
 import httpx
 from jsonschema import Draft202012Validator
+from xcagi_core import SCREEN_READS as _READS
 
 from app.application.tools.surface_authority import require_surface_authority
 from app.domain.aiopen.principal import ScreenPrincipal
 from app.utils.operational_errors import RECOVERABLE_ERRORS
-
-_READS = frozenset({"ui_sessions", "ui_snapshot", "ui_wait", "ui_verify", "ui_screenshot"})
 
 
 def supports_aiopen_step(action: str) -> bool:

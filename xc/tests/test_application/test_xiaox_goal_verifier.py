@@ -367,7 +367,17 @@ def test_unsettled_model_charge_cannot_be_overridden_by_review(verifier):
     verifier.run.metadata["xiaox_runtime"]["model_requests"] = {"pending": {"state": "unknown"}}
     report = verifier.verify()
     assert not verifier.requests
-    assert verifier.classify(report)[1]["exit_status"] == "unknown"
+    # e3950725ab keeps confirmed child work separate from unsettled model usage.
+    state, result = verifier.classify(report)
+    assert state == "blocked" and result["exit_status"] == "partial"
+    assert result["verified_operations"] and result["model_reconciliation_required"]
+    assert result["reconciliation_required"] and not result["retryable"]
+    assert not result["runtime_completed"]
+
+    verifier.rows[0].pop("fingerprint")
+    state, result = verifier.classify(report)
+    assert state == "blocked" and result["exit_status"] == "unknown"
+    assert result["reconciliation_required"] and not result["retryable"]
 
 
 def test_conflicting_aliases_are_not_multiple_goal_proof(verifier):

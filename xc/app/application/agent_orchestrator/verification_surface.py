@@ -13,6 +13,8 @@ import time
 from dataclasses import asdict
 from typing import Any
 
+from xcagi_core import SCREEN_WRITES as _SCREEN_WRITES
+
 from app.application.agent_orchestrator.verification_readback import _report
 from app.domain.autonomy.browser_policy import BROWSER_ACTIONS, BROWSER_OBSERVATIONS
 from app.domain.browser_receipt import assertion_value, evidence_hash
@@ -24,9 +26,7 @@ _NATIVE = frozenset(
 )
 _PROFILE_ACTIONS = frozenset({"list", "app_status", "open_app"})
 _MAX_BYTES = 25 * 1024 * 1024
-_SCREEN_WRITES = frozenset(
-    {"ui_navigate", "ui_click", "ui_type", "ui_select", "ui_upload", "ui_scroll"}
-)
+
 
 
 def supports_surface_verification(tool_id: str, action: str) -> bool:

@@ -111,7 +111,7 @@ fn request_context_capacity<'py>(
     let route = raw
         .extract::<&str>()
         .ok()
-        .filter(|id| id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        .filter(|id| crate::digest_text(id));
     let window = if route.is_some() {
         count(field!(request, "_context_window"), 1)?
     } else {

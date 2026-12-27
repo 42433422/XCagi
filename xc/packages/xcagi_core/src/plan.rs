@@ -194,8 +194,34 @@ fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResu
     Ok(true)
 }
 
+/// Dependencies have already been scoped by the host. Return None on a
+/// missing edge or cycle. Callers retain their own rejection codes.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn dependency_order<'py>(nodes: &Bound<'py, PyDict>) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+    let ids: Vec<_> = nodes.keys().iter().collect();
+    let positions = PyDict::new(nodes.py());
+    for (i, key) in ids.iter().enumerate() {
+        positions.set_item(key, i)?;
+    }
+    let mut graph = PlanGraph::new(ids.len());
+    for (i, (_, deps)) in nodes.iter().enumerate() {
+        for dep in deps.try_iter()? {
+            let Some(parent) = positions.get_item(dep?)? else {
+                return Ok(None);
+            };
+            graph.depend(i, parent.extract()?);
+        }
+    }
+    Ok(graph
+        .order()
+        .ok()
+        .map(|order| order.into_iter().map(|i| ids[i].clone()).collect()))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
     m.add_function(wrap_pyfunction!(plan_order, m)?)
 }
