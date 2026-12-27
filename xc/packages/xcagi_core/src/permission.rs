@@ -663,7 +663,9 @@ pub fn tool_permission(tool_id: &str, action: &str) -> String {
 // transport failures. Only explicit backoff signals allow a tool retry.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn tool_http_error(code: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Option<(&'static str, bool)>> {
+pub(crate) fn tool_http_error(
+    code: &Bound<'_, pyo3::types::PyInt>,
+) -> PyResult<Option<(&'static str, bool)>> {
     if code.lt(400)? {
         return Ok(None);
     }

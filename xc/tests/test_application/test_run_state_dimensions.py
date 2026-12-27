@@ -9,7 +9,10 @@ import pytest
 from app.application.agent_orchestrator.result_verification import verify_step_result
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+from app.application.agent_orchestrator.run_state_dimensions import (
+    _raw_execution,
+    run_state_dimensions,
+)
 from app.application.agent_runtime.chat import runtime_chat_payload
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -54,32 +57,22 @@ def test_model_metering_unknown_does_not_change_settled_tool_execution(monkeypat
     assert run.metadata["non_retryable"] is True
 
 
-def test_explicit_blocked_execution_receipt_is_not_overwritten_by_native_failure():
+@pytest.mark.parametrize(
+    "error_code,expected",
+    [("runtime_qualification_required", "blocked"), ("goal_verification_invalid_gap", "failed")],
+)
+def test_blocked_receipt_priority_over_native_failure(error_code, expected):
     run = AgentRun("owner", "original request", status="blocked")
     run.metadata["runtime_type"] = "xiaox"
     run.metadata["xiaox_runtime"] = {"runtime_status": "failed", "coordinator_active": False}
     run.final_output["xiaox_result"] = {
         "ok": False,
         "execution_state": "blocked",
-        "error_code": "runtime_qualification_required",
+        "error_code": error_code,
         "tool_calls": [],
         "business_receipts": [],
     }
-    assert run_state_dimensions(run)["execution_status"] == "blocked"
-
-
-def test_other_blocked_receipt_keeps_existing_projection_priority():
-    run = AgentRun("owner", "original request", status="blocked")
-    run.metadata["runtime_type"] = "xiaox"
-    run.metadata["xiaox_runtime"] = {"runtime_status": "failed", "coordinator_active": False}
-    run.final_output["xiaox_result"] = {
-        "ok": False,
-        "execution_state": "blocked",
-        "error_code": "goal_verification_invalid_gap",
-        "tool_calls": [],
-        "business_receipts": [],
-    }
-    assert run_state_dimensions(run)["execution_status"] == "failed"
+    assert run_state_dimensions(run)["execution_status"] == expected
 
 
 def test_original_unknown_write_cannot_become_a_confirmed_execution(monkeypatch):
@@ -303,15 +296,11 @@ def test_delivery_projection_does_not_rewrite_the_goal_evidence_digest(review_ta
 
 @pytest.mark.parametrize("flag", ["ok", "success"])
 def test_nested_executor_failure_cannot_be_hidden_by_transport_success(flag):
-    from app.application.agent_orchestrator.run_state_dimensions import _raw_execution
-
     assert _raw_execution({"success": True, "result": {flag: False}}) == "failed"
     assert _raw_execution({"status": "completed", "output": {flag: False}}) == "failed"
 
 
 def test_admission_without_completion_cannot_be_projected_as_completed_execution():
-    from app.application.agent_orchestrator.run_state_dimensions import _raw_execution
-
     assert _raw_execution({"success": True, "execution_accepted": True}) == "queued"
     assert (
         _raw_execution({"success": True, "execution_accepted": True, "status": "completed"})

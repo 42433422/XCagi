@@ -1,5 +1,5 @@
 {
-  "lines": 3121105,
+  "lines": 3121089,
   "updated": "2026-12-27",
-  "note": "Unify qualification, route retries, checkpoint recovery and child evidence in Rust and deduplicate SQL test setup"
+  "note": "Unify recovery, child scope and surface evidence and deduplicate compensation and delivery test setup"
 }

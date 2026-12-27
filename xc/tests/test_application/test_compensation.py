@@ -109,6 +109,35 @@ def _verified_compensation(run, tool_id, action, params):
     return {"success": True, "compensation_step_id": step.step_id}
 
 
+def _created_product(node_id: str = "n1", **fields) -> AgentStep:
+    return AgentStep(
+        node_id=node_id, tool_id="products", action="create", status="completed", **fields
+    )
+
+
+def _product_pair() -> AgentRun:
+    return _run(*(_created_product(f"source-{n}", output={"id": n}) for n in (7, 8)))
+
+
+def _declare_undo(monkeypatch, undo: str, **fields):
+    monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda tool_id, action: {"tool_id": tool_id, "action": undo, **copy.deepcopy(fields)},
+    )
+
+
+def _record_compensations(run, context):
+    calls = []
+
+    def execute(tool_id, action, params, source_step_id):
+        calls.append((tool_id, action, params))
+        return _verified_compensation(run, tool_id, action, params)
+
+    executed = run_compensations(run, plan=_plan(), execute=execute, runtime_context=context)
+    return executed, calls
+
+
 def _plan(metadata: dict | None = None) -> PlanGraph:
     return PlanGraph(plan_id="p1", intent="demo", metadata=dict(metadata or {}))
 
@@ -130,7 +159,7 @@ def test_plan_metadata_can_opt_out() -> None:
 
 def test_server_switch_off_skips_execution(monkeypatch) -> None:
     monkeypatch.setenv("XCAGI_COMPENSATION", "off")
-    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    run = _run(_created_product())
     calls: list[tuple] = []
 
     executed = run_compensations(
@@ -147,31 +176,15 @@ def test_server_switch_off_skips_execution(monkeypatch) -> None:
 def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
     monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
     specs = {
-        ("products", "create"): {
-            "compensate": {"tool_id": "products", "action": "delete", "params_from": {"id": "id"}}
-        },
-        ("customers", "update"): {
-            "compensate": {"tool_id": "customers", "action": "restore", "params": {}}
-        },
+        ("products", "create"): {"tool_id": "products", "action": "delete", "params_from": {"id": "id"}},
+        ("customers", "update"): {"tool_id": "customers", "action": "restore", "params": {}},
     }
-
-    class Guard:
-        def get_action_spec(self, tool_id, action):
-            return specs.get((tool_id, action))
-
     monkeypatch.setattr(
         "app.application.agent_orchestrator.compensation._spec_for",
-        lambda tool_id, action: (Guard().get_action_spec(tool_id, action) or {}).get("compensate"),
+        lambda tool_id, action: specs.get((tool_id, action)),
     )
     run = _run(
-        AgentStep(
-            node_id="n1",
-            tool_id="products",
-            action="create",
-            params={"id": 11},
-            idempotent=False,
-            status="completed",
-        ),
+        _created_product(params={"id": 11}, idempotent=False),
         AgentStep(
             node_id="n2",
             tool_id="customers",
@@ -188,17 +201,7 @@ def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
             status="completed",
         ),
     )
-    calls: list[tuple] = []
-
-    executed = run_compensations(
-        run,
-        plan=_plan(),
-        execute=lambda tool_id, action, params, source_step_id: (
-            calls.append((tool_id, action, params))
-            or _verified_compensation(run, tool_id, action, params)
-        ),
-        runtime_context={"tenant_id": "2"},
-    )
+    executed, calls = _record_compensations(run, {"tenant_id": "2"})
 
     assert [item["node_id"] for item in executed] == ["n2", "n1"]
     assert [(call[0], call[1]) for call in calls] == [
@@ -211,22 +214,7 @@ def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
 
 
 def test_output_params_prefer_first_non_empty_path(monkeypatch) -> None:
-    monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
-
-    class Guard:
-        def get_action_spec(self, tool_id, action):
-            return {
-                "compensate": {
-                    "tool_id": tool_id,
-                    "action": "delete",
-                    "params_from_output": {"id": ["id", "data.id"]},
-                }
-            }
-
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for",
-        lambda tool_id, action: (Guard().get_action_spec(tool_id, action) or {}).get("compensate"),
-    )
+    _declare_undo(monkeypatch, "delete", params_from_output={"id": ["id", "data.id"]})
     run = _run(
         AgentStep(
             node_id="n1",
@@ -236,67 +224,24 @@ def test_output_params_prefer_first_non_empty_path(monkeypatch) -> None:
             output={"success": True, "data": {"id": 31}},
         )
     )
-    calls: list[tuple] = []
-
-    run_compensations(
-        run,
-        plan=_plan(),
-        execute=lambda tool_id, action, params, source_step_id: (
-            calls.append((tool_id, action, params))
-            or _verified_compensation(run, tool_id, action, params)
-        ),
-        runtime_context={},
-    )
+    _, calls = _record_compensations(run, {})
 
     assert calls == [("customers", "delete", {"id": 31, "_runtime_context": {}})]
 
 
 def test_missing_output_id_keeps_declared_params(monkeypatch) -> None:
-    monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
-
-    class Guard:
-        def get_action_spec(self, tool_id, action):
-            return {
-                "compensate": {
-                    "tool_id": tool_id,
-                    "action": "delete",
-                    "params": {"force": False},
-                    "params_from_output": {"id": ["data.id"]},
-                }
-            }
-
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for",
-        lambda tool_id, action: (Guard().get_action_spec(tool_id, action) or {}).get("compensate"),
+    _declare_undo(
+        monkeypatch, "delete", params={"force": False}, params_from_output={"id": ["data.id"]}
     )
-    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
-    calls: list[tuple] = []
-
-    run_compensations(
-        run,
-        plan=_plan(),
-        execute=lambda tool_id, action, params, source_step_id: (
-            calls.append((tool_id, action, params))
-            or _verified_compensation(run, tool_id, action, params)
-        ),
-        runtime_context={},
-    )
+    run = _run(_created_product())
+    _, calls = _record_compensations(run, {})
 
     assert calls == [("products", "delete", {"force": False, "_runtime_context": {}})]
 
 
 def test_compensation_failure_is_recorded_without_raising(monkeypatch) -> None:
-    monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
-
-    class Guard:
-        def get_action_spec(self, tool_id, action):
-            return {"compensate": {"tool_id": tool_id, "action": "undo"}}
-
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for",
-        lambda tool_id, action: (Guard().get_action_spec(tool_id, action) or {}).get("compensate"),
-    )
-    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    _declare_undo(monkeypatch, "undo")
+    run = _run(_created_product())
 
     def broken(tool_id, action, params, source_step_id):
         raise OSError("database unavailable")
@@ -310,17 +255,8 @@ def test_compensation_failure_is_recorded_without_raising(monkeypatch) -> None:
 
 
 def test_compensations_are_not_repeated(monkeypatch) -> None:
-    monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
-
-    class Guard:
-        def get_action_spec(self, tool_id, action):
-            return {"compensate": {"tool_id": tool_id, "action": "undo"}}
-
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for",
-        lambda tool_id, action: (Guard().get_action_spec(tool_id, action) or {}).get("compensate"),
-    )
-    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    _declare_undo(monkeypatch, "undo")
+    run = _run(_created_product())
     calls: list[tuple] = []
     execute = lambda tool_id, action, params, source_step_id: (
         calls.append((tool_id, action)) or _verified_compensation(run, tool_id, action, params)
@@ -463,9 +399,7 @@ def test_compensation_reconciliation_cannot_dispatch_without_original_receipt():
 
 @pytest.mark.parametrize("forged_source", [False, True])
 def test_raw_or_wrong_step_success_never_proves_compensation(forged_source):
-    source = AgentStep(
-        node_id="source", tool_id="products", action="create", status="completed", output={"id": 7}
-    )
+    source = _created_product("source", output={"id": 7})
     run = _run(source)
     calls = []
 
@@ -482,15 +416,7 @@ def test_raw_or_wrong_step_success_never_proves_compensation(forged_source):
 
 
 def test_not_started_approval_can_be_readmitted_without_erasing_history():
-    run = _run(
-        AgentStep(
-            node_id="source",
-            tool_id="products",
-            action="create",
-            status="completed",
-            output={"id": 7},
-        )
-    )
+    run = _run(_created_product("source", output={"id": 7}))
     calls = []
 
     def execute(tool_id, action, params, source_step_id):
@@ -516,18 +442,7 @@ def test_not_started_approval_can_be_readmitted_without_erasing_history():
 
 
 def test_unknown_compensation_blocks_predecessor_and_never_exposes_exception(caplog):
-    run = _run(
-        *(
-            AgentStep(
-                node_id=f"source-{n}",
-                tool_id="products",
-                action="create",
-                status="completed",
-                output={"id": n},
-            )
-            for n in (7, 8)
-        )
-    )
+    run = _product_pair()
     calls = []
 
     def execute(*args):
@@ -544,18 +459,7 @@ def test_unknown_compensation_blocks_predecessor_and_never_exposes_exception(cap
 
 
 def test_pending_approval_blocks_earlier_undo():
-    run = _run(
-        *(
-            AgentStep(
-                node_id=f"source-{n}",
-                tool_id="products",
-                action="create",
-                status="completed",
-                output={"id": n},
-            )
-            for n in (7, 8)
-        )
-    )
+    run = _product_pair()
     calls = []
 
     def execute(tool_id, action, params, source_step_id):
@@ -595,15 +499,7 @@ def test_legacy_raw_success_without_any_verification_contract_never_completes():
 
 
 def test_unverified_original_completed_step_never_authorizes_undo():
-    run = _run(
-        AgentStep(
-            node_id="source",
-            tool_id="products",
-            action="create",
-            status="completed",
-            output={"id": 7},
-        )
-    )
+    run = _run(_created_product("source", output={"id": 7}))
     run.tool_calls.clear()
     results = run_compensations(
         run,
@@ -617,9 +513,7 @@ def test_unverified_original_completed_step_never_authorizes_undo():
 
 
 def test_original_unknown_blocks_undo_but_known_failure_is_not_unknown():
-    source = AgentStep(
-        node_id="source", tool_id="products", action="create", status="completed", output={"id": 7}
-    )
+    source = _created_product("source", output={"id": 7})
     failed = AgentStep(
         node_id="failed",
         tool_id="products",
@@ -649,7 +543,7 @@ def test_original_unknown_blocks_undo_but_known_failure_is_not_unknown():
 
 
 def test_registry_failure_remains_visible_and_unstarted(monkeypatch, caplog):
-    run = _run(AgentStep(node_id="source", tool_id="products", action="create", status="completed"))
+    run = _run(_created_product("source"))
 
     def unavailable(*args):
         raise OSError("private-registry-secret")
@@ -667,9 +561,7 @@ def test_registry_failure_remains_visible_and_unstarted(monkeypatch, caplog):
 
 
 def test_wrong_persisted_step_binding_never_becomes_compensated():
-    source = AgentStep(
-        node_id="source", tool_id="products", action="create", status="completed", output={"id": 7}
-    )
+    source = _created_product("source", output={"id": 7})
     run = _run(source)
     run.metadata.update(
         compensated_node_ids=["source"],
@@ -702,15 +594,7 @@ def test_sql_reopen_preserves_legacy_compensation_fence(tmp_path, missing_source
     url = f"sqlite:///{tmp_path / 'legacy-compensation.sqlite'}"
     engine = create_engine(url)
     repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
-    run = _run(
-        AgentStep(
-            node_id="source",
-            tool_id="products",
-            action="create",
-            status="completed",
-            output={"id": 7},
-        )
-    )
+    run = _run(_created_product("source", output={"id": 7}))
     run.metadata["compensated_node_ids"] = ["source"]
     if missing_source:
         run.steps.clear()
@@ -739,18 +623,7 @@ def test_sql_reopen_preserves_legacy_compensation_fence(tmp_path, missing_source
 def test_interrupted_recheck_never_drops_other_legacy_compensations():
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 
-    run = _run(
-        *(
-            AgentStep(
-                node_id=f"source-{n}",
-                tool_id="products",
-                action="create",
-                status="completed",
-                output={"id": n},
-            )
-            for n in (7, 8)
-        )
-    )
+    run = _product_pair()
     run.metadata["compensated_node_ids"] = ["source-7", "source-8"]
     saved = []
 
@@ -777,15 +650,7 @@ def test_interrupted_recheck_never_drops_other_legacy_compensations():
 def test_revoked_access_cannot_erase_an_already_verified_compensation():
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 
-    run = _run(
-        AgentStep(
-            node_id="source",
-            tool_id="products",
-            action="create",
-            status="completed",
-            output={"id": 7},
-        )
-    )
+    run = _run(_created_product("source", output={"id": 7}))
     run_compensations(
         run,
         plan=_plan(),
@@ -823,15 +688,7 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(
         RunRepair, "can_auto_execute", lambda step, context: step.action == "delete"
     )
     service._step_cost_units = lambda step: 0
-    run = _run(
-        AgentStep(
-            node_id="source",
-            tool_id="products",
-            action="create",
-            status="completed",
-            output={"id": 7},
-        )
-    )
+    run = _run(_created_product("source", output={"id": 7}))
     service._repo.save(run)
     dispatches = []
     readback_status = ["inconclusive"]
@@ -1145,7 +1002,6 @@ def test_nonfailed_parent_cannot_authorize_new_compensation(status):
 
 @pytest.mark.parametrize("loss", ["missing", "cas", "dispatch"])
 def test_failure_compensation_never_saves_after_losing_original_parent(monkeypatch, loss):
-    from app.application.agent_orchestrator.compensation import apply_failure_compensations
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
     monkeypatch.setattr(
@@ -1153,15 +1009,7 @@ def test_failure_compensation_never_saves_after_losing_original_parent(monkeypat
         lambda *a: {"tool_id": "products", "action": "query"},
     )
     service = _orchestrator_for_compensation()
-    run = _run(
-        AgentStep(
-            node_id="original",
-            tool_id="products",
-            action="create",
-            status="completed",
-            idempotent=False,
-        )
-    )
+    run = _run(_created_product("original", idempotent=False))
     run.error = "original failure"
     original_calls = copy.deepcopy(run.tool_calls)
     if loss != "missing":
@@ -1210,7 +1058,7 @@ def test_failed_attempt_is_not_compensated_and_prior_results_are_preserved(monke
         lambda *a: {"tool_id": "products", "action": "delete"},
     )
     run = _run(
-        AgentStep(node_id="n2", tool_id="products", action="create", status="completed"),
+        _created_product("n2"),
         metadata={
             "compensated_node_ids": ["n1"],
             "compensation_results": [{"node_id": "n1", "success": True}],
@@ -1236,7 +1084,7 @@ def test_pending_success_flag_does_not_claim_compensation(monkeypatch):
     monkeypatch.setattr(
         "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "delete"}
     )
-    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    run = _run(_created_product())
     result = run_compensations(
         run,
         plan=_plan(),
@@ -1252,7 +1100,7 @@ def test_unidentified_compensation_outcome_never_replays(monkeypatch, unknown):
     monkeypatch.setattr(
         "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "delete"}
     )
-    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    run = _run(_created_product())
     calls = []
 
     def execute(*args):
@@ -1275,7 +1123,6 @@ def test_unidentified_compensation_outcome_never_replays(monkeypatch, unknown):
 def test_compensation_identity_is_per_original_step_and_never_undoes_its_own_steps(
     monkeypatch, independently_verified
 ):
-    from app.application.agent_orchestrator.compensation import apply_failure_compensations
 
     monkeypatch.setattr(
         "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "query"}
@@ -1291,12 +1138,7 @@ def test_compensation_identity_is_per_original_step_and_never_undoes_its_own_ste
             _seal_receipt(run, step)
 
     service._execute_step = execute
-    run = _run(
-        *(
-            AgentStep(node_id=node, tool_id="products", action="create", status="completed")
-            for node in ("n1", "n2")
-        )
-    )
+    run = _run(_created_product(), _created_product("n2"))
     run.status, run.error = "failed", "original failure"
     service._repo.save(run)
     for _ in range(2):
@@ -1339,7 +1181,6 @@ def test_legacy_compensation_identity_is_not_replayed_when_source_binding_is_add
 
 @pytest.fixture
 def changing_compensation_registry(monkeypatch):
-    from app.application.agent_orchestrator.compensation import apply_failure_compensations
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 
     version, permission, calls = [1], [True], []
@@ -1369,15 +1210,7 @@ def changing_compensation_registry(monkeypatch):
         _step_cost_units=lambda step: 0,
         _execute_step=execute,
     )
-    run = _run(
-        AgentStep(
-            node_id="original",
-            tool_id="products",
-            action="create",
-            status="completed",
-            idempotent=False,
-        )
-    )
+    run = _run(_created_product("original", idempotent=False))
     run.status = "failed"
     service._repo.save(run)
 

@@ -143,6 +143,12 @@ macro_rules! attr {
     };
 }
 
+pub(crate) use attr;
+
+pub(crate) fn clarification(step: &Value<'_>) -> PyResult<bool> {
+    Ok(attr!(step, "tool_id").eq("clarify")? && attr!(step, "action").eq("ask")?)
+}
+
 // Retain legacy mapping semantics but keep SQL-decoded dicts on the native path.
 fn field<'py>(row: &Value<'py>, key: &Bound<'py, PyString>) -> PyResult<Value<'py>> {
     let py = row.py();
@@ -740,7 +746,7 @@ fn child_completion(
 
 // Read the original executor calls before any verifier-redacted phase.
 // A child without a receipt still contributes an unknown outcome.
-fn mapping<'py>(row: &Dict<'py>, key: &str) -> PyResult<Dict<'py>> {
+pub(crate) fn mapping<'py>(row: &Dict<'py>, key: &str) -> PyResult<Dict<'py>> {
     Ok(child(row, key)?.unwrap_or_else(|| PyDict::new(row.py())))
 }
 
@@ -802,9 +808,7 @@ fn local_phases(
     for step in attr!(run, "steps").try_iter()? {
         let step = step?;
         let status = attr!(step, "status");
-        if status.eq("skipped")?
-            || (attr!(step, "tool_id").eq("clarify")? && attr!(step, "action").eq("ask")?)
-        {
+        if status.eq("skipped")? || clarification(&step)? {
             continue;
         }
         let id = attr!(step, "step_id");

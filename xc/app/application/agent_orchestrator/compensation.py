@@ -212,6 +212,7 @@ def run_compensations(
                 else "compensation_contract_unavailable",
                 **failure_details(exc, read_only=False, dispatched=dispatched),
             }
+        decision = recovery_decision(result)
         record.update(
             success=result.get("success") is True,
             error_code=str(result.get("error_code") or ""),
@@ -223,8 +224,8 @@ def run_compensations(
             verification_report_sha256=str(
                 (result.get("verification") or {}).get("report_sha256") or ""
             ),
-            outcome_unknown=recovery_decision(result)["outcome"] == "unknown",
-            **recovery_decision(result),
+            outcome_unknown=decision["outcome"] == "unknown",
+            **decision,
         )
         if record["success"]:
             done.append(step.node_id)
@@ -260,20 +261,19 @@ def _unverified_compensation() -> dict[str, Any]:
 def _original_unsettled(run: AgentRun) -> bool:
     from app.application.agent_orchestrator.result_verification import verification_blocked
 
-    receipts = [step.output for step in run.steps if step.output]
-    settled_failure = any(
-        output.get("success") is False
-        and recovery_decision(output)["recovery_action"] in {"stop", "repair", "retry"}
-        for output in receipts
-    )
+    settled_failure = False
+    for step in run.steps:
+        if not step.output:
+            continue
+        action = recovery_decision(step.output)["recovery_action"]
+        if action in {"reconcile", "resume"}:
+            return True
+        if step.output.get("success") is False and action in {"stop", "repair", "retry"}:
+            settled_failure = True
     return bool(
         run.status in {"unknown", "cancelled", "rejected", "timed_out"}
         or verification_blocked(run)
         or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-        or any(
-            recovery_decision(output)["recovery_action"] in {"reconcile", "resume"}
-            for output in receipts
-        )
         or (run.metadata.get("non_retryable") and not settled_failure)
     )
 

@@ -61,6 +61,7 @@ pub struct Outcome {
     waits: [bool; WAIT.len()],
     active: [bool; ACTIVE.len()],
     unknown: bool,
+    pub(crate) cancelled: bool,
     accepted: bool,
     effect: Option<&'static str>,
 }
@@ -71,6 +72,7 @@ impl Outcome {
     }
 
     fn observe_state(&mut self, state: &str) {
+        self.cancelled |= matches!(state, "cancelled" | "canceled" | "rejected" | "expired");
         self.unknown |= UNKNOWN.contains(&state);
         if let Some(i) = WAIT.iter().position(|(_, states)| states.contains(&state)) {
             self.waits[i] = true;
@@ -109,7 +111,8 @@ impl Outcome {
 
 #[cfg(feature = "python")]
 pub(crate) use python::{
-    execution_outcome, execution_phase, legacy_rejection, register, result_error,
+    execution_outcome, execution_phase, execution_wait_flags, legacy_rejection, message, register,
+    result_error, scan, step_approval,
 };
 
 #[cfg(feature = "python")]
@@ -288,7 +291,7 @@ mod python {
     // ThreadActiveFlag distinguishes pending input from approval. XCAGI also
     // requires the host to check a preview against the actual step and call.
     #[pyfunction]
-    fn step_approval(rows: &Bound<'_, PyAny>) -> PyResult<&'static str> {
+    pub(crate) fn step_approval(rows: &Bound<'_, PyAny>) -> PyResult<&'static str> {
         let (mut decision, mut pending) = (false, false);
         for row in rows.try_iter()? {
             let row = row?.cast_into::<PyDict>()?;
@@ -311,7 +314,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn execution_wait_flags(rows: &Bound<'_, PyAny>) -> PyResult<(bool, bool)> {
+    pub(crate) fn execution_wait_flags(rows: &Bound<'_, PyAny>) -> PyResult<(bool, bool)> {
         let (mut auth, mut input) = (false, false);
         for item in rows.try_iter()? {
             let row = item?.cast_into::<PyDict>()?;
@@ -341,6 +344,21 @@ mod python {
         check_pending: bool,
         stop_on_unknown: bool,
     ) -> PyResult<(&'static str, &'static str, bool, bool)> {
+        let (facts, pending_error) = scan(rows, check_pending, stop_on_unknown)?;
+        let result = facts.project();
+        if !facts.unknown && result.0.is_empty() {
+            if let Some(err) = pending_error {
+                return Err(err);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn scan(
+        rows: &Bound<'_, PyAny>,
+        check_pending: bool,
+        stop_on_unknown: bool,
+    ) -> PyResult<(Outcome, Option<PyErr>)> {
         let py = rows.py();
         let mut facts = Outcome::default();
         let mut pending_error = None;
@@ -380,13 +398,7 @@ mod python {
                 }
             }
         }
-        let result = facts.project();
-        if !facts.unknown && result.0.is_empty() {
-            if let Some(err) = pending_error {
-                return Err(err);
-            }
-        }
-        Ok(result)
+        Ok((facts, pending_error))
     }
 
     fn unfinished() -> impl Iterator<Item = &'static str> {
@@ -397,7 +409,11 @@ mod python {
             .chain(["failed", "cancelled", "canceled", "rejected", "expired"])
     }
 
-    fn message(row: &Bound<'_, PyDict>, keys: &[&str], default: &str) -> PyResult<String> {
+    pub(crate) fn message(
+        row: &Bound<'_, PyDict>,
+        keys: &[&str],
+        default: &str,
+    ) -> PyResult<String> {
         for key in keys {
             if let Some(value) = row.get_item(key)? {
                 if value.is_truthy()? {

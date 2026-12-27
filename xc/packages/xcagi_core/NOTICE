@@ -1,6 +1,9 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI compared retry and approval policy in protocol/src/error.rs and
+core/src/tools/orchestrator.rs with core/src/tools/{context,handlers/mcp}.rs.
+Recovery also checks original effects, child scope and independent readback.
 XCAGI adapted provider checks, retry limits and recovery boundaries from
 config/src/config_toml.rs, model-provider-info/src/lib.rs, codex-client/src/retry.rs,
 core/src/tools/parallel.rs and core/src/session/rollout_reconstruction.rs.

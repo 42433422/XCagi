@@ -20,6 +20,8 @@ mod agent_turn;
 #[cfg(feature = "python")]
 mod arguments;
 pub mod attention;
+#[cfg(feature = "python")]
+mod audit;
 pub mod breaker;
 #[cfg(feature = "python")]
 mod complexity;
@@ -28,6 +30,8 @@ mod configuration;
 #[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
+#[cfg(feature = "python")]
+mod dimensions;
 #[cfg(feature = "python")]
 mod discovery;
 pub mod dispatch;
@@ -46,6 +50,8 @@ mod evolution;
 pub mod execution;
 #[cfg(feature = "python")]
 mod executor;
+#[cfg(feature = "python")]
+mod failure;
 #[cfg(feature = "python")]
 mod feedback;
 #[cfg(feature = "python")]
@@ -107,6 +113,8 @@ mod stream;
 pub mod stuck;
 #[cfg(feature = "python")]
 mod subtasks;
+#[cfg(feature = "python")]
+mod surface;
 pub mod task;
 pub mod time_budget;
 #[cfg(feature = "python")]
@@ -274,6 +282,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     lifecycle::register(m)?;
     agent_turn::register(m)?;
+    failure::register(m)?;
+    surface::register(m)?;
+    audit::register(m)?;
+    dimensions::register(m)?;
     progress::register(m)?;
     run_result::register(m)?;
     arguments::register(m)?;

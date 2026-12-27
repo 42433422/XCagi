@@ -103,29 +103,37 @@ def verify(item):
     return verify_step_result(run=item.run, step=item.step, call=item.call, context=item.context)
 
 
-def native_browser(item, tmp_path, *, actual="Saved #42", binding=True):
+def native_browser(item, tmp_path, *, actual="Saved #42", binding=True, downloads=()):
     plan = BrowserExecute.model_validate(item.step.params).model_dump(exclude_none=True)
-    content = b"requested artifact bytes\n"
-    download = tmp_path / "download.txt"
-    download.write_bytes(content)
-    import hashlib
+    content = b"same report" if downloads else b"requested artifact bytes\n"
+    digest = hashlib.sha256(content).hexdigest()
+    artifacts = []
+    for index, name in enumerate(downloads or (None,)):
+        path = tmp_path / (f"download-{index}.txt" if name else "download.txt")
+        path.write_bytes(content)
+        artifact = {
+            "name": path.name,
+            "path": str(path),
+            "size": len(content),
+            "sha256": digest,
+        }
+        if name:
+            artifact["download"] = {"step_index": index, "tab": "main", "display_name": name}
+        artifacts.append(artifact)
 
     output = {
         "success": True,
         "verified": True,
         "outcome": "succeeded",
         "run_id": item.run.run_id,
-        "steps": [{"index": 0, "action": "click", "status": "completed", "verification": []}],
-        "verification": [observed_assertion(plan["verify"][0], actual)],
-        "artifacts": [
-            {
-                "name": download.name,
-                "path": str(download),
-                "size": len(content),
-                "sha256": hashlib.sha256(content).hexdigest(),
-            }
+        "steps": [
+            {"index": i, "action": step["action"], "status": "completed", "verification": []}
+            for i, step in enumerate(plan["steps"])
         ],
+        "verification": [observed_assertion(plan["verify"][0], actual)],
+        "artifacts": artifacts,
     }
+    expected = {i: step.get("tab", "main") for i, step in enumerate(plan["steps"])}
     _persist_artifacts(
         output,
         tmp_path,
@@ -133,8 +141,10 @@ def native_browser(item, tmp_path, *, actual="Saved #42", binding=True):
         int(item.context["user_id"]),
         str(item.context["tenant_id"]),
         execution_surface_binding(item.run, item.step.params, item.context) if binding else {},
+        expected_download_steps=expected if downloads else None,
     )
     complete(item, output)
+    return output
 
 
 @pytest.mark.parametrize(
@@ -175,53 +185,16 @@ def test_download_events_share_content_but_keep_original_step_binding(owner, tmp
             "verify": [{"kind": "text", "locator": {"selector": "#result"}, "expected": "ok"}],
         },
     )
-    plan = BrowserExecute.model_validate(item.step.params).model_dump(exclude_none=True)
-    content = b"same report"
-    digest = hashlib.sha256(content).hexdigest()
-    artifacts = []
-    for index, name in enumerate(("A.txt", "B.txt")):
-        path = tmp_path / f"download-{index}.txt"
-        path.write_bytes(content)
-        artifacts.append(
-            {
-                "name": path.name,
-                "path": str(path),
-                "size": len(content),
-                "sha256": digest,
-                "download": {"step_index": index, "tab": "main", "display_name": name},
-            }
-        )
-    output = {
-        "success": True,
-        "verified": True,
-        "outcome": "succeeded",
-        "run_id": item.run.run_id,
-        "steps": [
-            {"index": i, "action": "download", "status": "completed", "verification": []}
-            for i in range(2)
-        ],
-        "verification": [observed_assertion(plan["verify"][0], "ok")],
-        "artifacts": artifacts,
-    }
-    _persist_artifacts(
-        output,
-        tmp_path,
-        item.run.run_id,
-        int(item.context["user_id"]),
-        str(item.context["tenant_id"]),
-        execution_surface_binding(item.run, item.step.params, item.context),
-        expected_download_steps={i: step.get("tab", "main") for i, step in enumerate(plan["steps"])},
-    )
+    output = native_browser(item, tmp_path, actual="ok", downloads=("A.txt", "B.txt"))
     first, second = output["downloads"]
     file, receipt = output["artifacts"]
     assert first["artifact_id"] == second["artifact_id"] == file["artifact_id"]
     assert [first["step_index"], second["step_index"]] == [0, 1]
     assert [first["display_name"], second["display_name"]] == ["A.txt", "B.txt"]
-    assert artifact_path(item.run.run_id, file["artifact_id"]).read_bytes() == content
+    assert artifact_path(item.run.run_id, file["artifact_id"]).read_bytes() == b"same report"
     saved = json.loads(artifact_path(item.run.run_id, receipt["artifact_id"]).read_bytes())
     assert saved["downloads"] == output["downloads"]
     assert saved["binding"]["call_id"] == item.call.call_id
-    complete(item, output)
     assert verify(item)["status"] == "verified"
     item.call.output["downloads"][0]["display_name"] = "different.txt"
     assert verify(item)["status"] != "verified"
@@ -391,6 +364,23 @@ def mcp_navigation(owner, mcp_config):
     return item
 
 
+def verify_browser_read(item, monkeypatch, observed, change):
+    probes = []
+
+    def read(run, step, call, context, config):
+        probes.append((run.run_id, step.step_id, call.call_id))
+        assert context == item.context and config.name == "browser"
+        return copy.deepcopy(observed)
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.browser_tool_process.read_browser_snapshot", read
+    )
+    report = verify(item)
+    assert report["accepted"] is (change == "none"), report
+    assert probes == [(item.run.run_id, item.step.step_id, item.call.call_id)]
+    return report
+
+
 @pytest.mark.parametrize(
     "change", ["none", "different_session", "different_url", "lost", "stale", "code_echo"]
 )
@@ -417,18 +407,7 @@ def test_mcp_postcondition_uses_new_same_session_snapshot(mcp_navigation, monkey
         observed["content"] = (
             "### Ran Playwright code\n```js\n### Page\n- Page URL: https://example.test/\n```\n### Snapshot\n```yaml\n- generic Pending\n```"
         )
-    calls = []
-
-    def probe(run, step, call, context, config):
-        calls.append((run.run_id, step.step_id, call.call_id))
-        return copy.deepcopy(observed)
-
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.browser_tool_process.read_browser_snapshot", probe
-    )
-    report = verify(item)
-    assert report["accepted"] is (change == "none"), report
-    assert calls == [(item.run.run_id, item.step.step_id, item.call.call_id)]
+    report = verify_browser_read(item, monkeypatch, observed, change)
     expected_code = {
         "none": "result_verified",
         "different_session": "result_surface_readback_unavailable",
@@ -491,18 +470,47 @@ def test_aiopen_readback_only_verifies_current_owned_field(owner, monkeypatch, c
     assert "new value" not in str(report["checks"])
 
 
-def test_missing_browser_worker_is_not_recreated_for_verification(mcp_navigation, monkeypatch):
+def assert_worker_not_recreated(item, monkeypatch):
     from app.application.agent_orchestrator import browser_tool_process as processes
 
-    item = mcp_navigation
-    complete(item, {"success": True, "server": "browser", "session_id": "lost-generation"})
     monkeypatch.setattr(processes, "_WORKERS", {})
     monkeypatch.setattr(
         processes,
         "_BrowserWorker",
         lambda *_a: pytest.fail("readback created a replacement browser"),
     )
-    assert verify(item)["code"] == "result_surface_readback_unavailable"
+    report = verify(item)
+    assert report["accepted"] is False
+    assert report["code"] == "result_surface_readback_unavailable"
+
+
+def test_missing_browser_worker_is_not_recreated_for_verification(mcp_navigation, monkeypatch):
+    complete(mcp_navigation, {"success": True, "server": "browser", "session_id": "lost-generation"})
+    assert_worker_not_recreated(mcp_navigation, monkeypatch)
+
+
+def saved_worker(item, monkeypatch, session):
+    from app.application.agent_orchestrator import run_repository
+    from app.application.agent_orchestrator.browser_tool_process import _BrowserReadbackExecutor
+    from app.application.tools.mcp import registry
+
+    repository = run_repository.InMemoryAgentRunRepository()
+    repository.save(item.run)
+    monkeypatch.setattr(run_repository, "get_agent_run_repository", lambda: repository)
+    request = {
+        "call_id": item.call.call_id,
+        "contract_sha256": item.call.metadata["verification_contract"]["contract_sha256"],
+        "session_id": session,
+    }
+    reads = []
+
+    def read(tool, action, params, *, runtime_context):
+        reads.append((tool, action, params))
+        assert runtime_context["node_outputs"][item.step.node_id]["session_id"] == session
+        return {"success": True, "session_id": session, "content": "actual observation"}
+
+    monkeypatch.setattr(registry, "call_mcp_tool", read)
+    return _BrowserReadbackExecutor(), request, reads
 
 
 @pytest.mark.parametrize(
@@ -511,23 +519,9 @@ def test_missing_browser_worker_is_not_recreated_for_verification(mcp_navigation
 def test_existing_worker_read_port_accepts_only_original_contract(
     mcp_navigation, monkeypatch, change
 ):
-    from app.application.agent_orchestrator.browser_tool_process import _BrowserReadbackExecutor
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.tools.mcp import registry
-
     item = mcp_navigation
     complete(item, {"success": True, "server": "browser", "session_id": "generation-1"})
-    repository = InMemoryAgentRunRepository()
-    repository.save(item.run)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: repository,
-    )
-    request = {
-        "call_id": item.call.call_id,
-        "contract_sha256": item.call.metadata["verification_contract"]["contract_sha256"],
-        "session_id": "generation-1",
-    }
+    worker, request, reads = saved_worker(item, monkeypatch, "generation-1")
     if change == "wrong_call":
         request["call_id"] = "other-call"
     if change == "wrong_contract":
@@ -536,17 +530,8 @@ def test_existing_worker_read_port_accepts_only_original_contract(
         request["session_id"] = "other-generation"
     if change == "changed_params":
         item.step.params["url"] = "https://example.test/foreign"
-    reads = []
-
-    def read(tool, action, params, *, runtime_context):
-        reads.append((tool, action, params))
-        assert runtime_context["node_outputs"][item.step.node_id]["session_id"] == "generation-1"
-        return {"success": True, "session_id": "generation-1", "content": "actual observation"}
-
-    monkeypatch.setattr(registry, "call_mcp_tool", read)
-    result = _BrowserReadbackExecutor().execute(
-        item.step, runtime_context={**item.context, "_surface_readback": request}
-    )
+    context = {**item.context, "_surface_readback": request}
+    result = worker.execute(item.step, runtime_context=context)
     assert result["success"] is (change == "none")
     assert reads == ([("mcp__browser", "browser_snapshot", {})] if change == "none" else [])
 
@@ -563,10 +548,7 @@ def test_existing_worker_read_port_accepts_only_original_contract(
 def test_worker_uses_persisted_scope_only_for_read_only_observations(
     owner, mcp_config, monkeypatch, mode, expected
 ):
-    from app.application.agent_orchestrator.browser_tool_process import _BrowserReadbackExecutor
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.application.tools.mcp import registry
 
     args = {"target": "e9", "depth": 1, "boxes": True}
     if mode == "forbidden_file":
@@ -581,23 +563,12 @@ def test_worker_uses_persisted_scope_only_for_read_only_observations(
     complete(item, {"success": True, "session_id": "original"})
     if mode == "modified_original":
         item.call.params["target"] = item.step.params["target"] = "e99"
-    repository = InMemoryAgentRunRepository()
-    repository.save(item.run)
-    monkeypatch.setattr("app.application.agent_orchestrator.run_repository.get_agent_run_repository", lambda: repository)
-    reads = []
-    def read(tool, action, params, *, runtime_context):
-        reads.append(params)
-        return {"success": True, "session_id": "original"}
-
-    monkeypatch.setattr(registry, "call_mcp_tool", read)
-    context = {**item.context, "_surface_readback": {
-        "call_id": item.call.call_id, "session_id": "original",
-        "contract_sha256": item.call.metadata["verification_contract"]["contract_sha256"],
-        "original_observation": mode != "write_precondition", "params": {"target": "untrusted"},
-    }}
-    result = _BrowserReadbackExecutor().execute(item.step, runtime_context=context)
+    worker, request, reads = saved_worker(item, monkeypatch, "original")
+    request.update(original_observation=mode != "write_precondition", params={"target": "untrusted"})
+    context = {**item.context, "_surface_readback": request}
+    result = worker.execute(item.step, runtime_context=context)
     assert result["success"] is (expected is not None)
-    assert reads == ([] if expected is None else [expected])
+    assert reads == ([] if expected is None else [("mcp__browser", "browser_snapshot", expected)])
 
 
 def test_current_permission_loss_never_invokes_surface_probe(mcp_navigation, monkeypatch):
@@ -701,19 +672,7 @@ def test_mcp_snapshot_requires_complete_independent_observation(mcp_snapshot, mo
     if change == "lost":
         observed = {"success": False, "error_code": "mcp_session_lost"}
     original = copy.deepcopy(item.call.output)
-    probes = []
-
-    def read(run, step, call, context, config):
-        probes.append((run.run_id, step.step_id, call.call_id))
-        assert context == item.context and config.name == "browser"
-        return copy.deepcopy(observed)
-
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.browser_tool_process.read_browser_snapshot", read
-    )
-    report = verify(item)
-    assert report["accepted"] is (change == "none"), report
-    assert probes == [(item.run.run_id, item.step.step_id, item.call.call_id)]
+    report = verify_browser_read(item, monkeypatch, observed, change)
     assert item.call.output == original
     if change == "none":
         assert report["status"] == "verified"
@@ -757,14 +716,4 @@ def test_mcp_snapshot_changed_authority_never_reads(mcp_snapshot, owner, monkeyp
 
 
 def test_mcp_snapshot_missing_worker_cannot_start_a_replacement(mcp_snapshot, monkeypatch):
-    from app.application.agent_orchestrator import browser_tool_process as processes
-
-    monkeypatch.setattr(processes, "_WORKERS", {})
-    monkeypatch.setattr(
-        processes,
-        "_BrowserWorker",
-        lambda *_a: pytest.fail("observation readback created a replacement browser"),
-    )
-    report = verify(mcp_snapshot)
-    assert report["accepted"] is False
-    assert report["code"] == "result_surface_readback_unavailable"
+    assert_worker_not_recreated(mcp_snapshot, monkeypatch)
