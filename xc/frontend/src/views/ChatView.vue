@@ -9,14 +9,13 @@
     <div class="chat-header-actions">
       <ChatQuickActions :buttons="visibleQuickButtons" @quick="sendQuick" />
       <button
-        v-if="!isTaskPaneResizable"
         type="button"
         class="quick-btn chat-panel-toggle"
         data-tutorial-id="chat-side-panel-toggle"
-        aria-haspopup="dialog"
+        :aria-haspopup="!isTaskPaneResizable ? 'dialog' : undefined"
         aria-controls="chat-side-panel"
-        :aria-expanded="mobileChatPanelOpen"
-        @click="mobileChatPanelOpen = true"
+        :aria-expanded="isTaskPaneResizable ? desktopSidePanelVisible : mobileChatPanelOpen"
+        @click="toggleSidePanel"
       >{{ $t('chat.taskTab') }} / {{ $t('chat.conversationTab') }}</button>
     </div>
     <div v-if="cacheError" class="chat-cache-warning chat-composer-status chat-composer-status--error" role="alert">
@@ -59,7 +58,7 @@
         @approval-cancel="cancelWorkflowFromCard"
         @approve-run="approveRunFromChat"
       />
-      <div v-if="isTaskPaneResizable" class="chat-pane-handle-slot">
+      <div v-if="isTaskPaneResizable && desktopSidePanelVisible" class="chat-pane-handle-slot">
         <PaneResizeHandle
           orientation="vertical"
           label="调整任务面板宽度"
@@ -68,6 +67,7 @@
         />
       </div>
       <ChatSidePanel
+        v-if="!isTaskPaneResizable || desktopSidePanelVisible"
         v-model:open="mobileChatPanelOpen"
         :compact="!isTaskPaneResizable"
         :current-task="currentTask"
@@ -602,6 +602,24 @@ const {
     loadSession,
     taskSummaries: storeToRefs(taskCenterStore).tasks,
   })
+
+// 桌面端无任务时不默认展开右侧空白面板；用户手动切换优先，新任务到达自动展开避免漏审批。
+const desktopPanelOverride = ref<boolean | null>(null)
+const hasPanelTasks = computed(() => (visibleTaskList.value?.length || 0) > 0 || Boolean(currentTask.value))
+const desktopSidePanelVisible = computed(() => desktopPanelOverride.value ?? hasPanelTasks.value)
+function toggleSidePanel() {
+  if (isTaskPaneResizable.value) {
+    desktopPanelOverride.value = !desktopSidePanelVisible.value
+  } else {
+    mobileChatPanelOpen.value = true
+  }
+}
+watch(hasPanelTasks, (now, prev) => {
+  if (now && !prev && desktopPanelOverride.value === false) desktopPanelOverride.value = null
+})
+watch(currentSessionId, () => {
+  desktopPanelOverride.value = null
+})
 
 // A historical task may predate the current conversation scope (or its messages
 // may be unavailable). Keep its real failure/output visible instead of falling
