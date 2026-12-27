@@ -1,5 +1,5 @@
 {
-  "lines": 3122473,
+  "lines": 3122469,
   "updated": "2026-12-27",
-  "note": "Fold receipt traversal, clarification, approval and readback into xcagi_core"
+  "note": "Distinguish legacy file review from direct reply receipts"
 }
