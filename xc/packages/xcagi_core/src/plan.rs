@@ -32,12 +32,12 @@ impl PlanGraph {
     }
 
     pub fn order(self) -> Result<Vec<usize>, Vec<usize>> {
-        self.traverse(None)
+        self.traverse(None).map(|(order, _)| order)
     }
 
     /// Kahn traversal. Plans use declaration order within each layer. Mods
     /// activate by configured priority and authorize in graphlib FIFO order.
-    fn traverse(mut self, activation: Option<bool>) -> Result<Vec<usize>, Vec<usize>> {
+    fn traverse(mut self, activation: Option<bool>) -> Result<(Vec<usize>, usize), Vec<usize>> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mut ready = BinaryHeap::new();
         let mut order = Vec::with_capacity(self.edges.len());
@@ -65,7 +65,9 @@ impl PlanGraph {
                 }
             }
         }
+        let mut layers = 0;
         while let Some(Reverse((depth, _, id))) = ready.pop() {
+            layers = depth + 1;
             order.push(id);
             for &child in &self.edges[id] {
                 self.waiting[child] -= 1;
@@ -75,7 +77,7 @@ impl PlanGraph {
             }
         }
         if activation == Some(true) || order.len() == self.edges.len() {
-            Ok(order)
+            Ok((order, layers))
         } else {
             Err(cycle(&self.edges, self.discovery))
         }
@@ -121,6 +123,13 @@ fn cycle(edges: &[Vec<usize>], discovery: Vec<usize>) -> Vec<usize> {
 #[cfg(feature = "python")]
 #[pyfunction]
 fn plan_order(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>)> {
+    let (order, error, _, _) = plan_profile(nodes)?;
+    Ok((order, error))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>, usize, usize)> {
     let py = nodes.py();
     let nodes = nodes.try_iter()?.collect::<PyResult<Vec<_>>>()?;
     let ids = nodes
@@ -133,7 +142,7 @@ fn plan_order(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>)
         positions.set_item(id, i)?;
         incoming.push(PySet::empty(py)?);
     }
-    let invalid = |msg| Ok((Vec::new(), Some(msg)));
+    let invalid = |msg| Ok((Vec::new(), Some(msg), 0, 0));
     if positions.len() != nodes.len() {
         return invalid("node_id 不能重复".to_owned());
     }
@@ -190,8 +199,9 @@ fn plan_order(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>)
             graph.depend(i, positions.as_any().get_item(parent)?.extract()?);
         }
     }
-    let route = match graph.order() {
-        Ok(order) => return Ok((order, None)),
+    let edges = graph.waiting.iter().sum();
+    let route = match graph.traverse(None) {
+        Ok((order, layers)) => return Ok((order, None, edges, layers)),
         Err(path) => path.iter().map(|&i| &ids[i]).collect::<Vec<_>>(),
     };
     let path = PyString::new(py, " -> ").call_method1("join", (route,))?;
@@ -285,7 +295,7 @@ fn dependency_order<'py>(
             .collect::<Vec<_>>()
     };
     match graph.traverse(mod_activation) {
-        Ok(order) => Ok(Some(project(order))),
+        Ok((order, _)) => Ok(Some(project(order))),
         Err(path) if mod_activation.is_some() => {
             let error = nodes.py().import("graphlib")?.getattr("CycleError")?;
             Err(PyErr::from_value(
@@ -453,6 +463,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clarification_target, m)?)?;
     m.add_function(wrap_pyfunction!(clarification_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(clarification_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_profile, m)?)?;
     m.add_function(wrap_pyfunction!(plan_order, m)?)
 }
 

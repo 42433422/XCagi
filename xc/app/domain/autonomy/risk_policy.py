@@ -6,7 +6,7 @@ import copy
 import json
 import os
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, TypeVar
 
 import yaml
 
@@ -61,17 +61,17 @@ _REQUIRED_ACTION_CLASSES = frozenset(
         "delete.batch",
     }
 )
-_HIGH_RISK_HANDLERS = frozenset({"shell_exec", "ssh_exec", "vibe_edit", "vibe_heal", "vibe_code"})
-_MEDIUM_RISK_HANDLERS = frozenset(
-    {"agent", "doc_sync", "openapi_tool", "fhd_business", "http_request", "webhook"}
-)
 _CODE_WRITE_TOOL_NAMES = frozenset({"patch_file", "write_file"})
+_WRITE_TOOLS = _CODE_WRITE_TOOL_NAMES | {"import_excel_to_database", "products_bulk_import"}
 _ACTION_ALIASES = {
     "rollback_version": "rollback_release",
     "rollback_to_last_tarball": "rollback_to_last_tarball",
     "restart_backend": "restart_service",
     "repair_config": "freeze_manifest",
 }
+
+
+_Policy = TypeVar("_Policy", MediumRiskPolicy, HighRiskPolicy)
 
 
 class RiskPolicyCatalog:
@@ -93,8 +93,8 @@ class RiskPolicyCatalog:
         ).expanduser()
         self.registry = self._load_registry()
         self.boundaries, self.veto_boundaries = self._load_boundaries()
-        self.medium_risk_policy = self._resolve_medium_policy()
-        self.high_risk_policy = self._resolve_high_policy()
+        self.medium_risk_policy = self._resolve_policy("medium_risk_policy", MediumRiskPolicy)
+        self.high_risk_policy = self._resolve_policy("high_risk_policy", HighRiskPolicy)
 
     def _load_registry(self) -> dict[str, Any]:
         if not self.registry_path.is_file():
@@ -163,27 +163,12 @@ class RiskPolicyCatalog:
             raise ValueError(f"autonomy boundaries contain unregistered actions: {sorted(unknown)}")
         return prohibited, requires_veto
 
-    def _resolve_medium_policy(self) -> MediumRiskPolicy:
-        raw = (
-            os.environ.get("XCAGI_AUTONOMY_MEDIUM_RISK_POLICY")
-            or self.registry.get("medium_risk_policy")
-            or MediumRiskPolicy.REQUIRE_HUMAN.value
-        )
+    def _resolve_policy(self, key: str, policy: type[_Policy]) -> _Policy:
+        raw = os.environ.get(f"XCAGI_AUTONOMY_{key.upper()}") or self.registry.get(key)
         try:
-            return MediumRiskPolicy(str(raw).strip().lower())
+            return policy(str(raw).strip().lower())
         except ValueError:
-            return MediumRiskPolicy.REQUIRE_HUMAN
-
-    def _resolve_high_policy(self) -> HighRiskPolicy:
-        raw = (
-            os.environ.get("XCAGI_AUTONOMY_HIGH_RISK_POLICY")
-            or self.registry.get("high_risk_policy")
-            or HighRiskPolicy.REQUIRE_HUMAN.value
-        )
-        try:
-            return HighRiskPolicy(str(raw).strip().lower())
-        except ValueError:
-            return HighRiskPolicy.REQUIRE_HUMAN
+            return policy.REQUIRE_HUMAN
 
     def canonical_action(self, action: str) -> str:
         return _ACTION_ALIASES.get(action, action)
@@ -272,9 +257,7 @@ class RiskPolicyCatalog:
 
     def requires_write_approval(self, tool_id: str, operation: str = "execute") -> bool:
         tid = str(tool_id or "").strip()
-        if tid in {"import_excel_to_database", "products_bulk_import"} | set(
-            _CODE_WRITE_TOOL_NAMES
-        ):
+        if tid in _WRITE_TOOLS:
             return True
         spec = self.get_action_spec(tid, operation)
         return bool((spec or {}).get("requires_write_approval"))
@@ -287,7 +270,7 @@ class RiskPolicyCatalog:
         return isinstance(class_spec, dict) and class_spec.get("requires_write_approval") is True
 
     def list_write_tools(self) -> frozenset[str]:
-        result = {"import_excel_to_database", "products_bulk_import", *_CODE_WRITE_TOOL_NAMES}
+        result = set(_WRITE_TOOLS)
         for tool_id, tool in (self.registry.get("tools") or {}).items():
             if not isinstance(tool, dict):
                 continue
@@ -322,8 +305,6 @@ class RiskPolicyCatalog:
             "suppress_change_requests",
             "suppress_lifecycle_events",
         )
-        if not isinstance(work_contract, dict):
-            work_contract = {}
         read_only_burn_in = (
             str(work_contract.get("risk_level") or "").strip().lower()
             in {"low", "read_only", "readonly"}
@@ -331,47 +312,20 @@ class RiskPolicyCatalog:
                 value is True or str(value or "").strip().lower() in truthy
                 for value in (request.get(name) for name in required_read_only_flags)
             )
-            and set(handler_list).issubset({"agent", "llm_md", "echo", "specialized"})
-            and "agent" in handler_list
         )
-        inferred = (
-            RiskLevel.LOW
-            if read_only_burn_in
-            else RiskLevel.HIGH
-            if any(item in _HIGH_RISK_HANDLERS for item in handler_list)
-            else RiskLevel.MEDIUM
-            if any(item in _MEDIUM_RISK_HANDLERS for item in handler_list)
-            else RiskLevel.LOW
+        import xcagi_core
+
+        tool = str(request.get("tool") or "").strip()
+        level, reason = xcagi_core.employee_risk(
+            declared, handler_list, read_only_burn_in, tool if tool in _CODE_WRITE_TOOL_NAMES else ""
         )
-        declared_level = parse_risk_level(declared, default=RiskLevel.LOW)
-        declared_valid = declared in {item.value for item in RiskLevel}
-        order = {
-            RiskLevel.LOW: 0,
-            RiskLevel.MEDIUM: 1,
-            RiskLevel.HIGH: 2,
-            RiskLevel.BLOCKED: 3,
-        }
-        level = (
-            declared_level
-            if declared_valid and order[declared_level] >= order[inferred]
-            else inferred
-        )
-        reason = (
-            "strict read-only burn-in contract"
-            if read_only_burn_in and level == RiskLevel.LOW
-            else f"manifest declared risk_level={declared_level.value}"
-            if declared_valid and level == declared_level
-            else f"handlers inferred risk_level={inferred.value}"
-        )
-        tool_name = str((payload or {}).get("tool") or "").strip()
-        if tool_name in _CODE_WRITE_TOOL_NAMES:
-            return RiskLevel.HIGH, f"code-write tool {tool_name} forces high risk"
-        return level, reason
+        return RiskLevel(level), reason
 
     def resolve_spec(self, action: str, tool_id: str, operation: str) -> dict[str, Any] | None:
         raw = self.autonomous_action_spec(action)
-        if raw is not None:
-            return raw
+        return raw if raw is not None else self.resolve_tool_spec(action, tool_id, operation)
+
+    def resolve_tool_spec(self, action: str, tool_id: str, operation: str) -> dict[str, Any] | None:
         if tool_id and operation:
             return self.get_action_spec(tool_id, operation)
         if "." in action:

@@ -7,11 +7,13 @@ No model invocation, dispatch, persistence or business callback occurs here.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from xcagi_core import dependency_order
+from xcagi_core import COMPLEXITY_STRATEGIES as STRATEGIES
+from xcagi_core import complexity_advice, complexity_budget, dependency_order
 
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -21,28 +23,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 
 TASK_COMPLEXITY_PROTOCOL = "xcmax.task-complexity.v1"
 POLICY_VERSION = "001.1"
-DIMENSIONS = (
-    "goal",
-    "semantic",
-    "planning",
-    "dependency",
-    "data",
-    "tool",
-    "domain",
-    "collaboration",
-    "time",
-    "resource",
-    "risk",
-    "uncertainty",
-)
-STRATEGIES = (
-    "direct_answer",
-    "single_tool",
-    "single_agent",
-    "plan_graph",
-    "multi_agent",
-    "persistent_goal",
-)
+_LEVELS = tuple(f"C{i}" for i in range(len(STRATEGIES)))
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
 Identity = Annotated[str, Field(min_length=1, max_length=160)]
 Probability = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
@@ -73,6 +54,9 @@ class ComplexityDimensions(_StrictModel):
     resource: ComplexityDimension
     risk: ComplexityDimension
     uncertainty: ComplexityDimension
+
+
+DIMENSIONS = tuple(ComplexityDimensions.model_fields)
 
 
 class SourceConstraint(_StrictModel):
@@ -148,16 +132,14 @@ class ComplexityAssessment(_StrictModel):
         declared = explicit | {item.goal_id for item in self.implicit_prerequisites}
         if any(set(conflict.goal_ids) - declared for conflict in self.conflicts):
             raise ValueError("unknown conflict goal")
-        edges = [
-            edge
-            for edge in self.dependency_edges
-            if edge.before in declared and edge.after in declared and edge.before != edge.after
-        ]
+        dependencies: dict[str, set[str]] = {identity: set() for identity in declared}
+        edges = []
+        for edge in self.dependency_edges:
+            if edge.before in declared and edge.after in declared and edge.before != edge.after:
+                edges.append(edge)
+                dependencies[edge.after].add(edge.before)
         if len(edges) != len(self.dependency_edges):
             self.dependency_edges = edges
-        dependencies: dict[str, set[str]] = {identity: set() for identity in declared}
-        for edge in edges:
-            dependencies[edge.after].add(edge.before)
         if dependency_order(dependencies) is None:
             raise ValueError("conflicting cyclic goal dependencies")
         if len(set(self.required_tools)) != len(self.required_tools):
@@ -204,63 +186,26 @@ def _resource_check(
     estimate: ResourceEstimate | None, host: HostComplexityFacts
 ) -> tuple[dict, list[str]]:
     values = estimate.model_dump(mode="json") if estimate is not None else {}
-    tokens = (
-        values["input_tokens"] + values["output_tokens"]
-        if values.get("input_tokens") is not None and values.get("output_tokens") is not None
-        else None
-    )
-    checks = {
-        "context_tokens": (tokens, host.max_context_tokens),
-        "output_tokens": (values.get("output_tokens"), host.max_output_tokens),
-        "tokens": (tokens, host.remaining_tokens),
-        "cost_units": (values.get("cost_units"), host.remaining_cost_units),
-        "active_seconds": (values.get("compute_seconds"), host.remaining_active_seconds),
-    }
-    reasons = [
-        f"estimated_{name}_exceeds_original_limit"
-        for name, (amount, limit) in checks.items()
-        if amount is not None and limit is not None and amount > limit
+    inputs, outputs = values.get("input_tokens"), values.get("output_tokens")
+    tokens = inputs + outputs if inputs is not None and outputs is not None else None
+    checks = [
+        ("context_tokens", tokens, host.max_context_tokens),
+        ("output_tokens", outputs, host.max_output_tokens),
+        ("tokens", tokens, host.remaining_tokens),
+        ("cost_units", values.get("cost_units"), host.remaining_cost_units),
+        ("active_seconds", values.get("compute_seconds"), host.remaining_active_seconds),
     ]
-    unknown = (
-        estimate is None
-        or estimate.confidence < 0.6
-        or any(
-            values.get(key) is None
-            for key in (
-                "input_tokens",
-                "output_tokens",
-                "tool_calls",
-                "compute_seconds",
-                "cost_units",
-            )
-        )
-        or any(amount is None or limit is None for amount, limit in checks.values())
-    )
+    reliable = bool(estimate and estimate.confidence >= 0.6 and estimate.tool_calls is not None)
+    status, states, reasons = complexity_budget(checks, reliable)
     return {
-        "kind": "estimate",
-        "estimate": values or None,
-        "budget_status": "exceeded" if reasons else "unknown" if unknown else "within_known_limits",
-        "limits": {
-            key: getattr(host, key)
-            for key in (
-                "remaining_tokens",
-                "remaining_cost_units",
-                "max_context_tokens",
-                "max_output_tokens",
-                "remaining_active_seconds",
-            )
-        },
+        "kind": "estimate", "estimate": values or None, "budget_status": status,
+        "limits": {key: getattr(host, key) for key in (
+            "remaining_tokens", "remaining_cost_units", "max_context_tokens",
+            "max_output_tokens", "remaining_active_seconds",
+        )},
         "checks": {
-            name: {
-                "estimate": amount,
-                "limit": limit,
-                "status": "unknown"
-                if amount is None or limit is None
-                else "exceeded"
-                if amount > limit
-                else "within_limit",
-            }
-            for name, (amount, limit) in checks.items()
+            name: {"estimate": amount, "limit": limit, "status": state}
+            for (name, amount, limit), state in zip(checks, states, strict=True)
         },
     }, reasons
 
@@ -279,9 +224,8 @@ def validated_complexity_level(assessment: Any) -> int | None:
         or not run_id.strip()
         or len(run_id) > 160
         or not isinstance(digest, str)
-        or len(digest) != 64
-        or any(char not in "0123456789abcdef" for char in digest)
-        or level not in tuple(f"C{index}" for index in range(6))
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+        or level not in _LEVELS
         or assessment.get("minimum_level") != level
         or isinstance(confidence, bool)
         or not isinstance(confidence, (int, float))
@@ -291,16 +235,18 @@ def validated_complexity_level(assessment: Any) -> int | None:
     return int(level[1])
 
 
-def _previous_level(previous: dict[str, Any] | None, contract: dict[str, Any]) -> int | None:
+def _previous_level(previous: dict[str, Any] | None, contract: dict[str, Any]) -> tuple[int | None, str]:
     if not previous:
-        return None
+        return None, "C2"
     level = previous.get("level") or previous.get("minimum_level")
-    if level not in tuple(f"C{index}" for index in range(6)):
+    if level not in _LEVELS:
         raise ValueError("previous_assessment_level_invalid")
+    number = _LEVELS.index(level)
+    floor = _LEVELS[max(2, number)]
     if previous.get("source") == "awaiting_sdk_semantics" and previous.get("level") is None:
         # Goal inventory freezes further obligations after this placeholder was
         # created, changing the contract digest. It is not an observed assessment.
-        return None
+        return None, floor
     if (
         previous.get("protocol") != TASK_COMPLEXITY_PROTOCOL
         or previous.get("goal_digest") != contract["digest"]
@@ -308,82 +254,7 @@ def _previous_level(previous: dict[str, Any] | None, contract: dict[str, Any]) -
     ):
         raise ValueError("previous_assessment_identity_mismatch")
     # An unknown report's conservative floor is not an observed prior level.
-    return int(level[1]) if previous.get("level") is not None else None
-
-
-def _source_errors(
-    assessment: ComplexityAssessment,
-    contract: dict[str, Any],
-    answers: Sequence[dict[str, Any]],
-) -> list[str]:
-    sources = goal_source_catalogue(contract, answers)
-    errors = []
-    for item in [
-        *assessment.explicit_goals,
-        *assessment.constraints,
-        *assessment.implicit_prerequisites,
-    ]:
-        if item.source_excerpt not in sources.get(item.source_id, {}).get("text", ""):
-            errors.append("source_excerpt_not_in_original_goal")
-    if assessment.intent in {"execution", "persistent_goal"} and any(
-        item.source_id.startswith("history:")
-        for item in [*assessment.explicit_goals, *assessment.implicit_prerequisites]
-    ):
-        errors.append("historical_context_cannot_authorize_new_actions")
-    if not any(goal.source_id == "request" for goal in assessment.explicit_goals):
-        errors.append("original_request_not_represented")
-    # Historical text may resolve references; it cannot create a fresh open goal.
-    current = [source["text"] for key, source in sources.items() if not key.startswith("history:")]
-    if assessment.persistent_goal.requested and any(
-        not any(quote in text for text in current) for quote in assessment.persistent_goal.evidence
-    ):
-        errors.append("persistent_goal_not_in_current_authority")
-    if assessment.intent == "persistent_goal" and not assessment.persistent_goal.requested:
-        errors.append("persistent_goal_evidence_missing")
-    if assessment.intent != "persistent_goal" and assessment.persistent_goal.requested:
-        errors.append("persistent_goal_intent_conflict")
-    return list(dict.fromkeys(errors))
-
-
-def _classify(assessment: ComplexityAssessment, facts: HostComplexityFacts, plan_only: bool) -> int:
-    scores = {key: item.score or 0 for key, item in assessment.dimensions}
-    # Pure consultation/text-plan output uses the original SDK response. Message
-    # length, history count, semantic difficulty and risk never create a workflow.
-    data_work = (
-        facts.data_sources > 1 or len(set(facts.data_formats)) > 1 or facts.data_bytes > 10_000_000
-    )
-    if (
-        not assessment.required_tools
-        and not facts.observed_tool_calls
-        and not data_work
-        and (assessment.intent == "consultation" or plan_only)
-    ):
-        return 0
-    if assessment.intent == "persistent_goal" and assessment.persistent_goal.requested:
-        return 5
-    if scores["domain"] >= 3 and scores["collaboration"] >= 3:
-        return 4
-    if (
-        facts.plan_edges > 1
-        or facts.critical_path > 2
-        or len(assessment.dependency_edges) > 1
-        or scores["dependency"] >= 3
-        or scores["planning"] >= 4
-    ):
-        return 3
-    if (
-        facts.observed_tool_calls > 1
-        or facts.plan_nodes > 1
-        or len(assessment.required_tools) > 1
-        or len(assessment.explicit_goals) > 1
-        or assessment.implicit_prerequisites
-        or assessment.dependency_edges
-        or facts.external_wait
-        or data_work
-        or any(scores[key] >= 2 for key in DIMENSIONS if key != "risk")
-    ):
-        return 2
-    return 1 if assessment.intent == "execution" or assessment.required_tools else 0
+    return (number if previous.get("level") is not None else None), floor
 
 
 def evaluate_complexity(
@@ -420,37 +291,25 @@ def evaluate_complexity(
         "assessment": None,
         "assessment_digest": None,
         "resources": {
-            "kind": "estimate",
-            "estimate": None,
-            "budget_status": "unknown",
-            "limits": {},
-            "checks": {},
+            "kind": "estimate", "estimate": None, "budget_status": "unknown", "limits": {}, "checks": {},
         },
         "evidence_digest": canonical_digest({"goal": goal["digest"], "answers": answers}),
     }
+    host = None
     try:
-        host = (
-            facts
-            if isinstance(facts, HostComplexityFacts)
-            else HostComplexityFacts.model_validate(facts or {})
-        )
-        result["resources"], _ = _resource_check(None, host)
-        old_level = _previous_level(previous, goal)
-        if previous:
-            minimum = previous.get("level") or previous["minimum_level"]
-            result["minimum_level"] = f"C{max(2, int(minimum[1]))}"
+        host = HostComplexityFacts.model_validate(facts or {})
+        old_level, result["minimum_level"] = _previous_level(previous, goal)
         result["evidence_digest"] = canonical_digest(
-            {
-                "goal": goal["digest"],
-                "answers": answers,
-                "host": host.model_dump(mode="json"),
-            }
+            {"goal": goal["digest"], "answers": answers, "host": host.model_dump(mode="json")}
         )
         if not host.model_available:
+            result["resources"], _ = _resource_check(None, host)
             result["reasons"] = ["semantic_model_unavailable"]
             return result
         assessment = ComplexityAssessment.model_validate(raw)
     except (ValidationError, TypeError, ValueError) as exc:
+        if host is not None:
+            result["resources"], _ = _resource_check(None, host)
         if isinstance(exc, ValidationError):
             details = [
                 f"{'.'.join(str(part) for part in item.get('loc', ())[:6]) or 'assessment'}: "
@@ -462,111 +321,39 @@ def evaluate_complexity(
         result["reasons"] = ["invalid_assessment_or_host_facts", *details]
         return result
     report = assessment.model_dump(mode="json")
-    result.update(
-        assessment=report,
-        assessment_digest=canonical_digest(report),
-        constraints=report["constraints"],
-    )
+    result.update(assessment=report, assessment_digest=canonical_digest(report), constraints=report["constraints"])
     result["resources"], resource_errors = _resource_check(assessment.resources, host)
     risk = assessment.dimensions.risk
     result["risks"].update(model_score=risk.score, model_confidence=risk.confidence)
-    ranked_risk = {"low": 0, "medium": 1, "high": 2, "critical": 3, "unknown": 4}
-    required_risks = [host.tool_risks.get(tool, "unknown") for tool in assessment.required_tools]
-    result["risks"].update(
-        host_risk=max(required_risks, key=ranked_risk.__getitem__)
-        if required_risks
-        else "not_applicable",
-        irrevocable_tools=sorted(set(assessment.required_tools) & set(host.irrevocable_tools)),
-        non_idempotent_tools=sorted(
-            set(assessment.required_tools) & set(host.non_idempotent_tools)
-        ),
-        unknown_reversibility_tools=sorted(
-            set(assessment.required_tools) & set(host.unknown_reversibility_tools)
-        ),
-    )
-    minimum_risk = {"low": 0, "medium": 1, "high": 3, "critical": 5, "unknown": 0}
+    required = set(assessment.required_tools)
+    scores = {"low": 0, "medium": 1, "high": 3, "critical": 5, "unknown": 0}
+    risks = [host.tool_risks.get(tool, "unknown") for tool in required]
+    result["risks"]["host_risk"] = max(risks, key=tuple(scores).index, default="not_applicable")
+    for name in ("irrevocable_tools", "non_idempotent_tools", "unknown_reversibility_tools"):
+        result["risks"][name] = sorted(required.intersection(getattr(host, name)))
     result["risks"].update(
         minimum_score=max(
-            risk.score or 0,
-            *(minimum_risk[value] for value in required_risks),
+            risk.score or 0, *(scores[value] for value in risks),
             5 if result["risks"]["irrevocable_tools"] else 0,
         ),
-        unknown=risk.score is None
-        or "unknown" in required_risks
-        or bool(result["risks"]["unknown_reversibility_tools"]),
+        unknown=risk.score is None or "unknown" in risks or bool(result["risks"]["unknown_reversibility_tools"]),
     )
-    errors = _source_errors(assessment, goal, answers)
-    dimensions = [item for key, item in assessment.dimensions if key != "risk"]
-    confidence = min(assessment.confidence, *(item.confidence for item in dimensions))
-    result["confidence"] = confidence
-    if (
-        errors
-        or any(item.score is None for item in dimensions)
-        or confidence < 0.6
-        or not host.data_coverage_complete
-    ):
-        result["reasons"] = [
-            *(errors or ["complexity_evidence_incomplete_or_low_confidence"]),
-            *resource_errors,
-        ]
-        if resource_errors:
-            result["status"] = "blocked"
-        return result
-    plan_only = goal["scope"].get("requested_deliverable") == "action_plan"
-    level = _classify(assessment, host, plan_only)
-    reasons = ["source_bound_sdk_assessment"]
-    if old_level is not None and level < old_level:
-        if host.unknown_effects or host.completed_tool_calls:
-            level = old_level
-            reasons.append("progress_or_unknown_effects_prevent_downgrade")
-        else:
-            reasons.append("reassessment_reduces_unneeded_orchestration")
-    elif old_level is not None and level > old_level:
-        reasons.append("new_evidence_raises_complexity")
-    strategy, status = STRATEGIES[level], "assessed"
-    if plan_only:
-        strategy = "single_agent" if assessment.required_tools else "direct_answer"
-        reasons.append("plan_deliverable_does_not_authorize_execution")
-    preferred = strategy
-    missing = set(assessment.required_tools) - set(host.available_tools)
-    if assessment.conflicts:
-        strategy, status = "safe_pause", "blocked"
-        reasons.append("conflicting_goal_constraints")
-    elif host.unknown_effects:
-        strategy, status = "safe_pause", "blocked"
-        reasons.append("reconcile_existing_effects_before_strategy_change")
-    elif host.remaining_tokens == 0:
-        strategy, status = "safe_pause", "blocked"
-        reasons.append("original_budget_exhausted")
-    elif missing and host.catalogue_complete:
-        strategy, status = "safe_pause", "blocked"
-        reasons.append("required_capabilities_unavailable")
-        reasons.append(f"unavailable_required_tools={','.join(sorted(missing)[:10])}")
-    elif missing:
-        strategy, status = "single_agent", "degraded"
-        reasons.append("discover_capabilities_before_execution")
-    elif strategy == "persistent_goal" and not host.can_persist_goal:
-        strategy, status = "safe_pause", "blocked"
-        reasons.append("persistent_goal_binding_required")
-    elif strategy == "plan_graph" and not host.can_plan_graph:
-        strategy, status = "safe_pause", "blocked"
-        reasons.append("existing_plan_graph_unavailable")
-    elif strategy == "multi_agent" and not (
-        host.can_delegate
-        and assessment.collaboration.needed
-        and assessment.collaboration.benefit > assessment.collaboration.cost
-    ):
-        strategy, status = "single_agent", "degraded"
-        reasons.append("delegation_capability_or_positive_benefit_missing")
-    if resource_errors:
-        strategy, status = "safe_pause", "blocked"
-        reasons.extend(resource_errors)
+    sources = goal_source_catalogue(goal, answers)
+    confidence, level, (strategy, preferred, status), reasons = complexity_advice(
+        assessment,
+        host,
+        {k: (v.score, v.confidence) for k, v in assessment.dimensions if k != "risk"},
+        {key: value["text"] for key, value in sources.items()},
+        (
+            goal["scope"].get("requested_deliverable") == "action_plan",
+            len(assessment.dependency_edges), bool(assessment.conflicts), old_level,
+        ),
+        resource_errors,
+    )
+    if level is not None:
+        result["level"] = result["minimum_level"] = _LEVELS[level]
     result.update(
-        level=f"C{level}",
-        minimum_level=f"C{level}",
-        strategy=strategy,
-        preferred_strategy=preferred,
-        status=status,
-        reasons=reasons,
+        confidence=confidence, strategy=strategy, preferred_strategy=preferred,
+        status=status, reasons=reasons,
     )
     return result

@@ -90,6 +90,7 @@ shutil.copytree(sys.argv[1], sys.argv[2])
         put(source / "xc/config" / filename, "{}")
     for name in ("retort_engine/__init__.py", "LICENSE", "PROVENANCE.md", "pyproject.toml"):
         put(source / "xc/packages/retort_engine" / name, "engine")
+    put(source / "xc/packages/xcagi_core/Cargo.lock", "pinned")
     api = deploy / "modstore_server/api.py"
     put(api, "old-code")
     git(source, "add", ".")
@@ -126,7 +127,7 @@ esac
         """#!/bin/sh
 echo "pip $*" >> "$TEST_CALLS"
 case "$3" in
-  --no-deps) test -f "$5/retort_engine/__init__.py" && test "$FAULT" != engine ;;
+  --no-deps) test -f "$5/retort_engine/__init__.py" && test -f "$6/Cargo.lock" && test "$FAULT" != engine ;;
   -U) test "$FAULT" != upgrade ;;
   -e) test "$FAULT" != install ;;
   *) exit 9 ;;

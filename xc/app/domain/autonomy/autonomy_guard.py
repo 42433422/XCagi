@@ -51,7 +51,7 @@ class AutonomyGuard:
         self._boundaries = self._policy.boundaries
         self._veto_boundaries = self._policy.veto_boundaries
         self.medium_risk_policy = self._policy.medium_risk_policy
-        self.high_risk_policy = self._policy.high_risk_policy
+        self.high_risk_policy: HighRiskPolicy = self._policy.high_risk_policy
         self._audit_sink = audit_sink
         self._record_config_state()
 
@@ -205,194 +205,107 @@ class AutonomyGuard:
                 action_name, prohibited_reason, action_id=resolved_action_id
             )
 
-        autonomous_spec = self._policy.autonomous_action_spec(action_name)
-        spec = self._resolve_spec(action_name, tool_id, operation)
+        autonomous = self._policy.autonomous_action_spec(action_name)
+        spec = autonomous if autonomous is not None else self._policy.resolve_tool_spec(
+            action_name, tool_id, operation
+        )
+        approver = ""
         if spec is None and explicit_level is None:
-            return self._decision(
-                action=action_name,
-                action_id=resolved_action_id,
-                risk=RiskLevel.BLOCKED,
-                decision="blocked",
-                allowed=False,
-                requires_confirmation=False,
-                reason="unregistered autonomous action; fail-closed",
-                rollback_path="not_registered",
-                source=source,
-                context=ctx,
+            risk, decision = RiskLevel.BLOCKED, "blocked"
+            reason, rollback_path = "unregistered autonomous action; fail-closed", "not_registered"
+        else:
+            import xcagi_core
+
+            spec = spec or {}
+            base = parse_risk_level(spec.get("risk"), default=explicit_level or RiskLevel.BLOCKED)
+            rollback_path = str(spec.get("rollback_path") or metadata.get("rollback_path") or "")
+            veto = self._veto_boundaries.get(action_name)
+            # Explicit caller escalation must not manufacture a registry opt-in.
+            release = (
+                action_name == "apply_release_to_cvm"
+                and autonomous is not None
+                and base == RiskLevel.HIGH
+                and autonomous.get("allow_auto_execute") is True
             )
 
-        risk = parse_risk_level(
-            (spec or {}).get("risk"), default=explicit_level or RiskLevel.BLOCKED
-        )
-        registry_risk = (
-            parse_risk_level(autonomous_spec.get("risk"), default=risk)
-            if isinstance(autonomous_spec, dict)
-            else None
-        )
-        if explicit_level is not None:
-            rank = {
-                RiskLevel.LOW: 0,
-                RiskLevel.MEDIUM: 1,
-                RiskLevel.HIGH: 2,
-                RiskLevel.BLOCKED: 3,
-            }
-            if rank[explicit_level] > rank[risk]:
-                risk = explicit_level
-        rollback_path = str(
-            (spec or {}).get("rollback_path") or metadata.get("rollback_path") or ""
-        )
-        default_auto = (
-            risk in {RiskLevel.LOW, RiskLevel.MEDIUM}
-            if isinstance(autonomous_spec, dict)
-            else risk == RiskLevel.LOW
-        )
-        allow_auto = bool((spec or {}).get("allow_auto_execute", default_auto))
-        veto_reason = self._veto_boundaries.get(action_name)
-        if veto_reason:
-            approved, approver = human_approval_evidence(ctx)
-            if approved:
-                return self._decision(
-                    action=action_name,
-                    action_id=resolved_action_id,
-                    risk=risk,
-                    decision="approved",
-                    allowed=True,
-                    requires_confirmation=False,
-                    reason=f"requires_veto accepted by human ({approver}): {veto_reason}",
-                    rollback_path=rollback_path,
-                    source=source,
-                    context=ctx,
-                    approver=approver,
-                )
-            return self._decision(
-                action=action_name,
-                action_id=resolved_action_id,
-                risk=risk,
-                decision="require_human",
-                allowed=False,
-                requires_confirmation=True,
-                reason=f"requires_veto boundary: {veto_reason}",
-                rollback_path=rollback_path,
-                source=source,
-                context=ctx,
-            )
-        if risk == RiskLevel.BLOCKED:
-            return self._decision(
-                action=action_name,
-                action_id=resolved_action_id,
-                risk=risk,
-                decision="blocked",
-                allowed=False,
-                requires_confirmation=False,
-                reason="BLOCKED actions can never execute autonomously",
-                rollback_path=rollback_path,
-                source=source,
-                context=ctx,
-            )
-
-        automatic_reason = ""
-        automatic_decision = "auto_approve"
-        if risk == RiskLevel.LOW and allow_auto:
-            automatic_decision = "allow"
-            automatic_reason = "LOW risk action is registered for automatic execution"
-        elif (
-            risk == RiskLevel.MEDIUM and (
-                session_scope == "primary_admin"
-                or (session_scope == "enterprise_owner" and (spec or {}).get("data_scope") in {"owner", "tenant"})
-            )
-            and source == "agent_orchestrator.chat_auto_approval"
-            and spec and spec.get("allow_auto_execute") is not False
-            and not spec.get("approval") and not self._policy.requires_write_approval_for_spec(spec)
-            and not self._policy.requires_write_approval(tool_id, operation)
-            and (autonomous_spec or {}).get("allow_auto_execute") is not False
-        ):
-            automatic_reason = f"{session_scope}: 本轮授权优先于默认中风险审批偏好"
-        elif risk == RiskLevel.MEDIUM and allow_auto:
-            if self.medium_risk_policy == MediumRiskPolicy.AUTO_APPROVE:
-                automatic_reason = "medium_risk_policy=auto_approve"
-            elif self.medium_risk_policy == MediumRiskPolicy.COOLDOWN_60MIN:
-                if self._cooldown_active(action_name):
-                    return self._decision(
-                        action=action_name,
-                        action_id=resolved_action_id,
-                        risk=risk,
-                        decision="cooldown",
-                        allowed=False,
-                        requires_confirmation=True,
-                        reason="medium_risk_policy=cooldown_60min; repeat requires human approval",
-                        rollback_path=rollback_path,
-                        source=source,
-                        context=ctx,
+            def session_authorized() -> bool:
+                # Authority comes from the host, never from model arguments.
+                if session_scope == "desktop_session":
+                    return (
+                        source == "agent_orchestrator.chat_auto_approval"
+                        and spec.get("approval") == session_scope
+                        and spec.get("allow_auto_execute") is not False
                     )
-                automatic_reason = "medium_risk_policy=cooldown_60min; first action in window"
-        elif (
-            risk == RiskLevel.HIGH and source == "agent_orchestrator.chat_auto_approval"
-            and session_scope == "desktop_session" and (spec or {}).get("approval") == session_scope
-            and (spec or {}).get("allow_auto_execute") is not False
-        ):
-            # Native approval is evaluated by the host, never taken from model arguments.
-            automatic_reason = "desktop_session: 本机授权与当前全权限自动会话匹配"
-        elif (
-            risk == RiskLevel.HIGH
-            and action_name == "apply_release_to_cvm"
-            and registry_risk == RiskLevel.HIGH
-            and isinstance(autonomous_spec, dict)
-            and autonomous_spec.get("allow_auto_execute") is True
-            and allow_auto
-            and self.high_risk_policy == HighRiskPolicy.AUTO_APPROVE
-        ):
-            # Explicit caller escalation is not registry authorization. Only a
-            # HIGH action opted in through both flags may use this policy.
-            automatic_reason = "high_risk_policy=auto_approve"
-        if automatic_reason:
-            return self._decision(
-                action=action_name,
-                action_id=resolved_action_id,
-                risk=risk,
-                decision=automatic_decision,
-                allowed=True,
-                requires_confirmation=False,
-                reason=automatic_reason,
-                rollback_path=rollback_path,
-                source=source,
-                context=ctx,
-            )
+                return bool(
+                    (
+                        session_scope != "enterprise_owner"
+                        or spec.get("data_scope") in {"owner", "tenant"}
+                    )
+                    and source == "agent_orchestrator.chat_auto_approval"
+                    and spec
+                    and spec.get("allow_auto_execute") is not False
+                    and not spec.get("approval")
+                    and not self._policy.requires_write_approval_for_spec(spec)
+                    and not self._policy.requires_write_approval(tool_id, operation)
+                    and (autonomous or {}).get("allow_auto_execute") is not False
+                )
 
-        # Compatibility approval evidence only applies when the registry/policy
-        # did not already authorize automatic execution. Registered automatic
-        # actions must remain observable as auto decisions, never as a forged
-        # or synthetic human approval.
-        approved, approver = approval_evidence(ctx, risk)
-        if approved:
-            return self._decision(
-                action=action_name,
-                action_id=resolved_action_id,
-                risk=risk,
-                decision="approved",
-                allowed=True,
-                requires_confirmation=False,
-                reason=f"risk accepted by human approval ({approver})",
-                rollback_path=rollback_path,
-                source=source,
-                context=ctx,
-                approver=approver,
+            level, decision, reason = xcagi_core.autonomy_requirement(
+                (base, explicit_level or ""),
+                bool(veto),
+                bool(spec["allow_auto_execute"]) if "allow_auto_execute" in spec else None,
+                (autonomous is not None, release),
+                (self.medium_risk_policy, self.high_risk_policy),
+                (session_scope if isinstance(session_scope, str) else "", session_authorized),
+                lambda: self._cooldown_active(action_name),
             )
+            risk = base if level == base else RiskLevel(level)
+            if decision == "session":
+                decision = "auto_approve"
+                reason = f"{session_scope}: {reason}"
+            elif decision == "veto":
+                approved, approver = human_approval_evidence(ctx)
+                decision = "approved" if approved else "require_human"
+                reason = (
+                    f"requires_veto accepted by human ({approver}): {veto}"
+                    if approved
+                    else f"requires_veto boundary: {veto}"
+                )
+            elif decision == "require_human":
+                # Legacy medium evidence is never valid for a veto or an automatic action.
+                approved, approver = approval_evidence(ctx, risk)
+                if approved:
+                    decision = "approved"
+                    reason = f"risk accepted by human approval ({approver})"
+                elif risk == RiskLevel.MEDIUM:
+                    reason = f"medium_risk_policy={self.medium_risk_policy.value}"
+                else:
+                    reason = f"{risk.name} risk requires human approval"
 
-        return self._decision(
+        allowed = decision in {"allow", "auto_approve", "approved"}
+        policy = self._audit_decision(
             action=action_name,
             action_id=resolved_action_id,
             risk=risk,
-            decision="require_human",
-            allowed=False,
-            requires_confirmation=True,
-            reason=(
-                f"medium_risk_policy={self.medium_risk_policy.value}"
-                if risk == RiskLevel.MEDIUM
-                else f"{risk.name} risk requires human approval"
-            ),
+            decision=decision,
+            outcome="allowed" if allowed else "not_executed",
+            reason=reason,
             rollback_path=rollback_path,
             source=source,
             context=ctx,
+            approver=approver,
+        )
+        return RiskDecision(
+            requires_confirmation=decision in {"require_human", "cooldown"},
+            reason=reason,
+            allowed=allowed,
+            risk_level=risk,
+            decision=decision,
+            action=action_name,
+            action_id=resolved_action_id,
+            rollback_path=rollback_path,
+            policy=policy,
+            approver=approver,
         )
 
     def _normalize_action(
@@ -421,9 +334,6 @@ class AutonomyGuard:
         }
         return name or "unknown", explicit, "", "", metadata
 
-    def _resolve_spec(self, action: str, tool_id: str, operation: str) -> dict[str, Any] | None:
-        return self._policy.resolve_spec(action, tool_id, operation)
-
     def _rollback_path(self, action: str) -> str:
         return self._policy.rollback_path(action)
 
@@ -442,48 +352,6 @@ class AutonomyGuard:
         except ValueError:
             return False
         return datetime.now(UTC) - ts < timedelta(minutes=60)
-
-    def _decision(
-        self,
-        *,
-        action: str,
-        action_id: str,
-        risk: RiskLevel,
-        decision: str,
-        allowed: bool,
-        requires_confirmation: bool,
-        reason: str,
-        rollback_path: str,
-        source: str,
-        context: dict[str, Any],
-        approver: str = "",
-    ) -> RiskDecision:
-        self._audit_decision(
-            action=action,
-            action_id=action_id,
-            risk=risk,
-            decision=decision,
-            outcome="allowed" if allowed else "not_executed",
-            reason=reason,
-            rollback_path=rollback_path,
-            source=source,
-            context=context,
-            approver=approver,
-        )
-        return RiskDecision(
-            requires_confirmation=requires_confirmation,
-            reason=reason,
-            blocking_nodes=[],
-            allowed=allowed,
-            risk_level=risk,
-            decision=decision,
-            action=action,
-            action_id=action_id,
-            rollback_path=rollback_path,
-            policy=self._policy_label(risk),
-            approver=approver,
-            prohibited=decision == "prohibited",
-        )
 
     def _policy_label(self, risk: RiskLevel) -> str:
         if risk == RiskLevel.MEDIUM:
@@ -505,7 +373,8 @@ class AutonomyGuard:
         source: str,
         context: dict[str, Any],
         approver: str = "",
-    ) -> None:
+    ) -> str:
+        policy = self._policy_label(risk)
         safe_metadata = {
             "reason": reason,
             "approval_id": str(context.get("approval_id") or "") or None,
@@ -521,12 +390,13 @@ class AutonomyGuard:
                 "timestamp": datetime.now(UTC).isoformat(),
                 "outcome": outcome,
                 "event_type": "decision",
-                "policy": self._policy_label(risk) or None,
+                "policy": policy or None,
                 "rollback_path": rollback_path,
                 "source": source,
                 "metadata": safe_metadata,
             }
         )
+        return policy
 
 
 _GUARD: AutonomyGuard | None = None

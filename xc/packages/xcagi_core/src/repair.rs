@@ -38,8 +38,7 @@ pub fn approved_risk(
     desktop: bool,
     continuation: bool,
 ) -> bool {
-    let levels = ["low", "medium", "high", "blocked"];
-    let rank = |risk: &str| levels.iter().position(|&level| level == risk);
+    use crate::risk::rank;
     allowed
         && !confirmation
         && decision != "blocked"

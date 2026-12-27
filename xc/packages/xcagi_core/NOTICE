@@ -10,6 +10,9 @@ XCAGI compares tool admission and retry against core/src/tools/{approvals,orches
 waits against app-server/src/thread_status.rs and v2 ThreadActiveFlag,
 clarifications against core/src/tools/handlers/request_user_input.rs and lifecycle handling against app-server-protocol/src/protocol/thread_history.rs,
 request usage against protocol/src/protocol.rs and MCP input envelopes against tools/src/mcp_tool.rs.
+XCAGI adopts the embedded catalog pattern of core/src/mcp_tool_approval_templates.rs.
+Risk, budget, review and evaluation policies were compared with core/src/tools/sandboxing.rs,
+core/src/session/context_window.rs, state/src/runtime/memories.rs and ext/goal/src/metrics.rs.
 
 NeuroBus uses the cache pattern in utils/cache/src/lib.rs and the retry policy above.
 XCAGI compared core/src/context_manager/history.rs and feedback/src/guardian.rs

@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import WorkflowSchedule, plan_order
+from xcagi_core import WorkflowSchedule, plan_profile
 
 from app.domain.task_lifecycle.tool_schema_values import type_matches
 
@@ -301,13 +301,18 @@ def database_restore_error(plan: PlanGraph) -> str | None:
     return None
 
 
-def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
+def plan_graph_profile(plan: PlanGraph) -> tuple[list[int], str | None, int, int]:
+    """Validate once and report order, error, distinct edges and critical path length."""
     for field_name in ("plan_id", "intent", "nodes"):
         if not getattr(plan, field_name):
-            return [], f"{field_name} 不能为空"
+            return [], f"{field_name} 不能为空", 0, 0
     if error := database_restore_error(plan):
-        return [], error
-    return plan_order(plan.nodes)
+        return [], error, 0, 0
+    return plan_profile(plan.nodes)
+
+
+def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
+    return plan_graph_profile(plan)[:2]
 
 
 def workflow_schedule(
