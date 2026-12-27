@@ -74,10 +74,7 @@ class RunEvent:
 
 
 _RUNEVENT = record_layout(RunEvent, "event_id")
-
-
-def run_event_from_dict(data: dict[str, Any]) -> RunEvent:
-    return _RUNEVENT.restore(data)
+run_event_from_dict = _RUNEVENT.restore
 
 
 def sequence_run_events(run: AgentRun) -> None:

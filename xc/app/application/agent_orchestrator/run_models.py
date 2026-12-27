@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.application.agent_orchestrator.business_harness import harness_event_context
-from app.application.agent_orchestrator.run_events import RunEvent, run_event_from_dict
+from app.application.agent_orchestrator.run_events import _RUNEVENT, RunEvent
+from app.application.agent_orchestrator.run_events import run_event_from_dict as run_event_from_dict
 from app.application.agent_orchestrator.run_model_support import (
     CallStatus,
     new_id,
@@ -89,10 +90,7 @@ _AGENTSTEP = record_layout(AgentStep,
     "step_id", status=("raw", "pending"), depends_on=("list", list),
     observations=("objects", None), repair_history=("objects", None),
 )
-
-
-def agent_step_from_dict(data: dict[str, Any]) -> AgentStep:
-    return _AGENTSTEP.restore(data)
+agent_step_from_dict = _AGENTSTEP.restore
 
 
 @dataclass
@@ -118,10 +116,7 @@ class ToolCall:
 
 
 _TOOLCALL = record_layout(ToolCall, "call_id", status=("status", (normalize_call_status, "running")))
-
-
-def tool_call_from_dict(data: dict[str, Any]) -> ToolCall:
-    return _TOOLCALL.restore(data)
+tool_call_from_dict = _TOOLCALL.restore
 
 
 @dataclass
@@ -151,10 +146,7 @@ _LLMCALL = record_layout(LLMCall,
     latency_ms=("convert", _coerce_float),
     **dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens", "cost_units"), ("convert", _coerce_int)),
 )
-
-
-def llm_call_from_dict(data: dict[str, Any]) -> LLMCall:
-    return _LLMCALL.restore(data)
+llm_call_from_dict = _LLMCALL.restore
 
 
 @dataclass
@@ -178,10 +170,7 @@ class RetrievalCall:
 _RETRIEVALCALL = record_layout(RetrievalCall,
     "call_id", top_k=("convert", _coerce_int), status=("result", "completed"),
 )
-
-
-def retrieval_call_from_dict(data: dict[str, Any]) -> RetrievalCall:
-    return _RETRIEVALCALL.restore(data)
+retrieval_call_from_dict = _RETRIEVALCALL.restore
 
 
 @dataclass
@@ -204,10 +193,7 @@ class MemoryReference:
 _MEMORYREFERENCE = record_layout(MemoryReference,
     "reference_id", memory_type=("type", "user_memory"), status=("result", "completed"),
 )
-
-
-def memory_reference_from_dict(data: dict[str, Any]) -> MemoryReference:
-    return _MEMORYREFERENCE.restore(data)
+memory_reference_from_dict = _MEMORYREFERENCE.restore
 
 
 @dataclass
@@ -229,10 +215,7 @@ class AgentArtifact:
 
 
 _AGENTARTIFACT = record_layout(AgentArtifact, "artifact_id", artifact_type=("type", ""), uri=("file_path", ""))
-
-
-def artifact_from_dict(data: dict[str, Any]) -> AgentArtifact:
-    return _AGENTARTIFACT.restore(data)
+artifact_from_dict = _AGENTARTIFACT.restore
 
 
 @dataclass
@@ -342,20 +325,7 @@ class AgentRun:
             "message": self.message,
             "status": self.status,
             **run_state_dimensions(self),
-            "plan_id": self.plan_id,
-            "intent": self.intent,
-            "steps": [step.to_dict() for step in self.steps],
-            "tool_calls": [call.to_dict() for call in self.tool_calls],
-            "llm_calls": [call.to_dict() for call in self.llm_calls],
-            "retrieval_calls": [call.to_dict() for call in self.retrieval_calls],
-            "memory_references": [reference.to_dict() for reference in self.memory_references],
-            "artifacts": [artifact.to_dict() for artifact in self.artifacts],
-            "events": [event.to_dict() for event in self.events],
-            "final_output": self.final_output,
-            "error": self.error,
-            "metadata": self.metadata,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
+            **_AGENTRUN.dump(self),
         }
 
 
@@ -372,13 +342,12 @@ def active_plan_steps(run: AgentRun, *, include_compensations: bool = False) -> 
 
 # Public state dimensions are derived from receipts and cannot be restored as authority.
 _AGENTRUN = record_layout(AgentRun,
-    status=("raw", "queued"), steps=("children", agent_step_from_dict),
-    tool_calls=("children", tool_call_from_dict), llm_calls=("children", llm_call_from_dict),
-    retrieval_calls=("children", retrieval_call_from_dict),
-    memory_references=("children", memory_reference_from_dict),
-    artifacts=("children", artifact_from_dict), events=("children", run_event_from_dict),
+    ("plan_id", "intent", "steps", "tool_calls", "llm_calls", "retrieval_calls", "memory_references",
+     "artifacts", "events", "final_output", "error", "metadata", "created_at", "updated_at"),
+    status=("raw", "queued"), steps=("children", _AGENTSTEP),
+    tool_calls=("children", _TOOLCALL), llm_calls=("children", _LLMCALL),
+    retrieval_calls=("children", _RETRIEVALCALL),
+    memory_references=("children", _MEMORYREFERENCE),
+    artifacts=("children", _AGENTARTIFACT), events=("children", _RUNEVENT),
 )
-
-
-def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
-    return _AGENTRUN.restore(data)
+agent_run_from_dict = _AGENTRUN.restore

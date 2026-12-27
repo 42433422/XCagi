@@ -142,27 +142,14 @@ class AgentTask:
                 updated_at=self.updated_at,
             )
         return {
-            "task_id": self.task_id,
-            "user_id": self.user_id,
-            "tenant_id": self.tenant_id,
-            "title": self.title,
-            "source": self.source,
-            "task_type": self.task_type,
-            "status": self.status,
+            **_TASK_ID.dump(self),
             "state_protocol": STATE_DIMENSION_PROTOCOL,
             **dimensions,
             "attention_state": attention,
             "result_read_version": self.result_read_version(),
             "unread_count": int(attention == "result_unread"),
             "approval_required": dimensions["approval_status"] == "pending",
-            "active_run_id": self.active_run_id,
-            "root_run_id": self.root_run_id,
-            "conversation_id": self.conversation_id,
-            "workspace_id": self.workspace_id,
-            "workspace_path": self.workspace_path,
-            "workspace_isolation": self.workspace_isolation,
-            "attempt": self.attempt,
-            "run_count": self.run_count,
+            **_AGENTTASK.dump(self),
             "progress": progress,
             "archived_at": self.archived_at,
             "metadata": self.metadata,
@@ -184,17 +171,7 @@ class TaskControlCommand:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "command_id": self.command_id,
-            "task_id": self.task_id,
-            "run_id": self.run_id,
-            "action": self.action,
-            "status": self.status,
-            "requested_by": self.requested_by,
-            "metadata": self.metadata,
-            "created_at": self.created_at,
-            "applied_at": self.applied_at,
-        }
+        return _TASKCONTROLCOMMAND.dump(self)
 
 
 def run_outcome_uncertain(run: AgentRun) -> bool:
@@ -411,18 +388,18 @@ def acknowledge_task_projection(
     return saved
 
 
-_AGENTTASK = record_layout(AgentTask)
+_TASK_ID = record_layout(AgentTask, ("task_id", "user_id", "tenant_id", "title", "source", "task_type", "status"))
+_AGENTTASK = record_layout(AgentTask, (
+    "active_run_id", "root_run_id", "conversation_id", "workspace_id", "workspace_path",
+    "workspace_isolation", "attempt", "run_count",
+))
+agent_task_from_dict = _AGENTTASK.restore
 
 
-def agent_task_from_dict(data: dict[str, Any]) -> AgentTask:
-    return _AGENTTASK.restore(data)
-
-
-_TASKCONTROLCOMMAND = record_layout(TaskControlCommand, action=("", "pause"))
-
-
-def task_control_from_dict(data: dict[str, Any]) -> TaskControlCommand:
-    return _TASKCONTROLCOMMAND.restore(data)
+_TASKCONTROLCOMMAND = record_layout(TaskControlCommand, (
+    "command_id", "task_id", "run_id", "action", "status", "requested_by", "metadata", "created_at", "applied_at",
+), action=("", "pause"))
+task_control_from_dict = _TASKCONTROLCOMMAND.restore
 
 
 __all__ = [

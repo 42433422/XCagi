@@ -196,7 +196,115 @@ fn receipt_disposition<'py>(
     Ok((state.into(), reconcile, fields, message))
 }
 
+// Alias creation checks exact types. The later CAS compares values, as the
+// original store does, against the same set of immutable call fields.
+#[pyfunction]
+fn receipt_identity_matches(
+    current: &Dict<'_>,
+    original: &Dict<'_>,
+    strict: bool,
+) -> PyResult<bool> {
+    macro_rules! compare {
+        ($($key:literal),*) => {$({
+            let a = dict_field!(current, $key);
+            let b = dict_field!(original, $key);
+            if a.ne(&b)? || (strict && !a.get_type().is(b.get_type())) {
+                return Ok(false);
+            }
+        })*};
+    }
+    compare!("child_task_id", "child_run_id", "fingerprint");
+    compare!("tool_id", "action", "params", "generation");
+    compare!(
+        "goal_node_id",
+        "hierarchy_plan_version",
+        "hierarchy_parent_node_id"
+    );
+    compare!("narrowed_allowed_actions", "draft_scope", "context_keys");
+    Ok(true)
+}
+
+#[pyfunction]
+fn child_call_projection<'py>(
+    raw: &Dict<'py>,
+    child_id: &Value<'py>,
+    prior: Option<&Value<'py>>,
+) -> PyResult<Option<Dict<'py>>> {
+    let py = raw.py();
+    let id = raw.as_any().get_item(intern!(py, "call_id"))?;
+    if let Some(prior) = prior {
+        let before = prior.getattr("status")?;
+        before.hash()?;
+        if !matches!(
+            before.extract::<&str>(),
+            Ok("pending" | "running" | "waiting_user")
+        ) {
+            return Ok(None);
+        }
+        let after = dict_field!(raw, "status");
+        after.hash()?;
+        if !matches!(
+            after.extract::<&str>(),
+            Ok("completed" | "failed" | "cancelled" | "blocked" | "unknown")
+        ) {
+            return Ok(None);
+        }
+        let meta = prior.getattr("metadata")?.cast_into::<PyDict>()?;
+        if !text(&meta, "source", "xiaox_child_receipt")?
+            || dict_field!(&meta, "child_run_id").ne(child_id)?
+            || dict_field!(&meta, "child_call_id").ne(&id)?
+        {
+            return Ok(None);
+        }
+        for key in ["tool_id", "action", "step_id", "node_id"] {
+            let next = raw
+                .get_item(key)?
+                .unwrap_or_else(|| py.None().into_bound(py));
+            if prior.getattr(key)?.ne(next)? {
+                return Ok(None);
+            }
+        }
+    }
+    // The original child owns verification. Only digest links enter the display copy.
+    let mut meta = dict_field!(raw, "metadata");
+    if !meta.is_truthy()? {
+        meta = PyDict::new(py).into_any();
+    }
+    let public = PyDict::new(py);
+    for item in meta.call_method0(intern!(py, "items"))?.try_iter()? {
+        let (key, value) = item?.extract::<(Value<'_>, Value<'_>)>()?;
+        let private = key.call_method1(intern!(py, "startswith"), ("verification",))?;
+        if !private.is_truthy()? {
+            public.set_item(key, value)?;
+        }
+    }
+    let proof = PyDict::new(py);
+    let get = intern!(py, "get");
+    let digest = |name: &str, key: &str| -> PyResult<()> {
+        let row = meta.call_method1(get, (name,))?;
+        let value = if row.is_truthy()? {
+            row.call_method1(get, (key,))?
+        } else {
+            py.None().into_bound(py)
+        };
+        proof.set_item(key, value)
+    };
+    digest("verification_contract", "contract_sha256")?;
+    proof.set_item(
+        "output_sha256",
+        meta.call_method1(get, ("verification_output_sha256",))?,
+    )?;
+    digest("verification", "report_sha256")?;
+    public.set_item("source", "xiaox_child_receipt")?;
+    public.set_item("child_run_id", child_id)?;
+    public.set_item("child_call_id", id)?;
+    public.set_item("child_verification", proof)?;
+    Ok(Some(public))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(child_call_projection, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_identity_matches, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_disposition, m)?)?;
     m.add_function(wrap_pyfunction!(browser_observation_verified, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_agreement, m)?)?;

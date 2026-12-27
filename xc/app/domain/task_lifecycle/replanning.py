@@ -12,6 +12,8 @@ import math
 from datetime import UTC, datetime
 from typing import Any
 
+from xcagi_core import event_delta
+
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
 from app.domain.task_lifecycle.hierarchy import MAX_DEPTH, MAX_NODES, MAX_REVISIONS
@@ -311,13 +313,10 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     elif pin is not None:
         validate_replanning_critic_pin(pin)
         if old_pin is None:
-            old_events = {event.event_id for event in previous.events} if previous else set()
             events = [
                 event
-                for event in run.events
-                if event.event_id not in old_events
-                and event.event_type == "runtime.replanning_critic.pinned"
-                and event.data.get("pin_sha256") == pin["sha256"]
+                for event in event_delta(previous, run, "runtime.replanning_critic.pinned")
+                if event.data.get("pin_sha256") == pin["sha256"]
             ]
             if (
                 previous is None
@@ -336,12 +335,7 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     if not isinstance(incoming, list) or incoming[: len(old)] != old or len(incoming) < len(old):
         raise ValueError("original replanning decisions cannot change")
     new = incoming[len(old) :]
-    old_events = {event.event_id for event in previous.events} if previous else set()
-    revisions = [
-        event
-        for event in run.events
-        if event.event_type == "runtime.hierarchy.revised" and event.event_id not in old_events
-    ]
+    revisions = event_delta(previous, run, "runtime.hierarchy.revised")
     if not new:
         if revisions:
             raise ValueError("new hierarchy revision requires frozen replanning evidence")
@@ -422,13 +416,10 @@ def _preserve_policy(run: Any, previous: Any, *, cas: bool) -> None:
         prior_runtime = (previous.metadata.get("xiaox_runtime") or {}) if previous else {}
         if previous is None or prior_runtime.get("thread_id") or prior_runtime.get("calls"):
             raise ValueError("planning policy must be frozen before execution")
-        old_events = {event.event_id for event in previous.events}
         matching = [
             event
-            for event in run.events
-            if event.event_id not in old_events
-            and event.event_type == "runtime.planning_policy.bound"
-            and event.data.get("policy_sha256") == incoming["sha256"]
+            for event in event_delta(previous, run, "runtime.planning_policy.bound")
+            if event.data.get("policy_sha256") == incoming["sha256"]
         ]
         if len(matching) != 1:
             raise ValueError("planning policy requires the original host event")

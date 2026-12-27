@@ -30,7 +30,7 @@ def normalize_call_status(value: Any, *, default: str = "unknown") -> CallStatus
     return cast("CallStatus", status if status in CALL_STATUSES else "unknown")
 
 
-def record_layout(model, first="", **overrides):
+def record_layout(model, first=(), **overrides):
     """Bind constructor defaults once. Only declared persisted fields cross the boundary."""
     columns = []
     for item in fields(model):
@@ -51,9 +51,12 @@ def record_layout(model, first="", **overrides):
             rule = ""
         columns.append((key, rule, default))
     keys = {key for key, _, _ in columns}
-    if (first and first not in keys) or overrides.keys() - keys:
+    # An explicit field order lets the host insert computed state between persisted groups.
+    projection = first
+    if isinstance(first, str):
+        projection = [first, *(key for key, _, _ in columns if key != first)] if first else []
+    if set(projection) - keys or overrides.keys() - keys:
         raise TypeError(f"unknown persisted field on {model.__name__}")
-    projection = [first, *(key for key, _, _ in columns if key != first)] if first else []
     return RecordLayout(model, columns, projection)
 
 

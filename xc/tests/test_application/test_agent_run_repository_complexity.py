@@ -1,23 +1,12 @@
 from __future__ import annotations
 
 import copy
-import threading
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.application.agent_orchestrator import (
-    AgentArtifact,
-    AgentRun,
-    AgentStep,
-    LLMCall,
-    MemoryReference,
-    RetrievalCall,
-    SQLAlchemyAgentRunRepository,
-    ToolCall,
-)
+from app.application.agent_orchestrator import AgentRun, SQLAlchemyAgentRunRepository
 
 
 @pytest.fixture
@@ -220,6 +209,19 @@ def test_complexity_reassessment_marker_and_feedback_survive_stale_save(complexi
         assert restored.metadata[key] == expected[key]
 
 
-def test_retry_reuses_saved_chat_plan_without_another_model_request(monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator, InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+def test_stale_event_keeps_original_assessment_and_gets_next_sql_slot(complexity_repository):
+    repo, identity = complexity_repository
+    stale = repo.get(identity)
+    current = _complexity_candidate(stale)
+    delayed = stale.add_event("runtime.note", data={"note": "late"})
+    delayed.sequence = len(stale.events)
+    assert repo.save_if_unchanged(current, repo.get(identity))
+    committed = repo.get(identity)
+    assert committed.events[-1].event_type == "runtime.complexity.assessed"
+    assert delayed.sequence == committed.events[-1].sequence
+    repo.save(stale)
+    restored = repo.get(identity)
+    assert restored.events[:-1] == committed.events
+    assert restored.events[-1].event_id == delayed.event_id
+    assert restored.events[-1].sequence == len(restored.events)
+    assert restored.metadata["task_complexity"] == committed.metadata["task_complexity"]

@@ -43,3 +43,65 @@ pub fn tool_settlement(
         _ => "preserve",
     }
 }
+
+/// A receipt can be acknowledged before verification. A user decision parks
+/// the step without rewriting the successful call that produced the question.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn step_disposition(
+    unknown: bool,
+    success: bool,
+    pending: bool,
+    code: &str,
+    question: bool,
+) -> (&'static str, &'static str, &'static str) {
+    let execution = match code {
+        _ if unknown => "unknown",
+        _ if success => "succeeded",
+        _ if pending => "accepted",
+        "tool_timeout_unknown" => "timeout",
+        "tool_cancelled" => "cancelled",
+        _ => "failed",
+    };
+    let call = if success || pending {
+        "completed"
+    } else {
+        "failed"
+    };
+    (
+        execution,
+        call,
+        if success && question {
+            "waiting_user"
+        } else {
+            call
+        },
+    )
+}
+
+/// The ledger owner, source identity and independent readback are checked by
+/// the host. Only the three exact terminal price receipts can reach readback.
+#[cfg(feature = "python")]
+#[pyo3::pyfunction]
+pub fn catalog_receipt_matches(row: &crate::verification::Row<'_>) -> pyo3::PyResult<bool> {
+    use crate::verification::{flag, nonempty, text};
+    use pyo3::{prelude::*, types::PyBool};
+    let current = text(row, "outcome", "success")?;
+    let saved = current || text(row, "outcome", "historical_saved")?;
+    let fresh = dict_field!(row, "fresh_save");
+    Ok((saved || text(row, "outcome", "rejected_no_effect")?)
+        && text(
+            row,
+            "operation_outcome",
+            if saved { "saved" } else { "rejected_no_effect" },
+        )?
+        && flag(row, "success", current)?
+        && flag(row, "historical_effect_verified", saved)?
+        && flag(row, "current_matches", current)?
+        && fresh.is_exact_instance_of::<PyBool>()
+        && (current || !fresh.is_truthy()?)
+        && flag(row, "retryable", false)?
+        && nonempty(row, &["message"])?
+        && !dict_field!(row, "reconciliation_required").is_truthy()?
+        && !dict_field!(row, "error").is_truthy()?
+        && !dict_field!(row, "error_code").is_truthy()?)
+}

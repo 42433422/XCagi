@@ -22,6 +22,9 @@ XCAGI compared core/src/tools/handlers/plan.rs, memories/write/src/start.rs and
 core-plugins/src/loader.rs. Plan events inform local scoring, recovery samples
 exclude the training family, and Mod precedence respects dependency activation.
 
+Compared history/src/reconciled_retained_context.rs, rollout/src/ordinal.rs
+and thread-store/src/local/thread_history.rs for identity and append order.
+XCAGI retains SQL-owned ordinals, versioned decisions and child verification.
 Compared history/src/lib.rs (RolloutLine, RolloutItem) and app-server-protocol
 v2/thread_data.rs with XCAGI run records. Preserve absent ordinals, durable
 receipt identity and host approval checks. Compared codex-client/src/retry.rs,

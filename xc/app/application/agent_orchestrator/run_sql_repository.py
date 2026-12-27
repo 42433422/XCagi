@@ -17,9 +17,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from xcagi_core import event_delta, merge_run_events
 
 from app.application.agent_orchestrator import run_terminal_metrics
-from app.application.agent_orchestrator.run_events import events_after, notify_control, sequence_run_events
+from app.application.agent_orchestrator.run_events import (
+    events_after,
+    notify_control,
+    sequence_run_events,
+)
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     LLMCall,
@@ -343,19 +348,8 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
     key, event_type = "runtime_hierarchy", "runtime.hierarchy.revised"
     prior = previous.metadata.get(key) if previous else None
     current = run.metadata.get(key)
-    old_events = {
-        event.event_id: event
-        for event in (previous.events if previous else [])
-        if event.event_type == event_type
-    }
-    incoming = [event for event in run.events if event.event_type == event_type]
     owner_key, owner_event = "runtime_hierarchy_owner_run_id", "runtime.hierarchy.owner"
     old_owner = previous.metadata.get(owner_key) if previous else None
-    owner_events = {
-        event.event_id: event
-        for event in (previous.events if previous else [])
-        if event.event_type == owner_event
-    }
     if not cas:
         if old_owner is None:
             run.metadata.pop(owner_key, None)
@@ -372,25 +366,21 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
             runtime = run.metadata.setdefault("xiaox_runtime", {})
             runtime["calls"] = copy.deepcopy(previous_runtime.get("calls") or {})
             run.metadata["reserved_cost_units"] = previous.metadata.get("reserved_cost_units", 0)
+        protected = (event_type, owner_event)
+        original = {
+            (row.event_type, row.event_id)
+            for row in (previous.events if previous else ())
+            if row.event_type in protected
+        }
         run.events = [
-            event
-            for event in run.events
-            if (event.event_type != event_type or event.event_id in old_events)
-            and (event.event_type != owner_event or event.event_id in owner_events)
+            row for row in run.events
+            if row.event_type not in protected or (row.event_type, row.event_id) in original
         ]
         return
     new_owner = run.metadata.get(owner_key)
-    new_owner_events = [
-        event
-        for event in run.events
-        if event.event_type == owner_event and event.event_id not in owner_events
-    ]
-    for event in run.events:
-        if (
-            event.event_id in owner_events
-            and event.to_dict() != owner_events[event.event_id].to_dict()
-        ):
-            raise ValueError("persisted hierarchy owner event cannot change")
+    new_owner_events = event_delta(
+        previous, run, owner_event, changed="persisted hierarchy owner event cannot change"
+    )
     if old_owner is not None and new_owner != old_owner:
         raise ValueError("original hierarchy owner cannot change")
     if new_owner != old_owner:
@@ -401,10 +391,9 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
             raise ValueError("hierarchy owner requires original root SQL event")
     elif new_owner_events:
         raise ValueError("duplicate hierarchy owner event")
-    for event in incoming:
-        if event.event_id in old_events and event.to_dict() != old_events[event.event_id].to_dict():
-            raise ValueError("persisted hierarchy revision cannot change")
-    new_events = [event for event in incoming if event.event_id not in old_events]
+    new_events = event_delta(
+        previous, run, event_type, changed="persisted hierarchy revision cannot change"
+    )
     if previous and prior:
         calls = (run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
         for call_id, original in (
@@ -484,19 +473,9 @@ def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -
         "task_complexity_feedback",
         "task_complexity_reassessment",
     )
-    old_events = {
-        event.event_id: event
-        for event in previous.events
-        if event.event_type.startswith("runtime.complexity.")
-    }
-    incoming_events = [
-        event for event in run.events if event.event_type.startswith("runtime.complexity.")
-    ]
-    for event in run.events:
-        prior = old_events.get(event.event_id)
-        if prior is not None and event.to_dict() != prior.to_dict():
-            raise ValueError("task complexity history cannot change")
-    added = [event for event in incoming_events if event.event_id not in old_events]
+    added = event_delta(
+        previous, run, "runtime.complexity.", prefix=True, changed="task complexity history cannot change"
+    )
     if not cas:
         if added:
             raise ValueError("task complexity observations require the original run CAS")
@@ -851,15 +830,7 @@ def preserve_run_evidence(
             combined[key] = replacement
         combined.update(incoming)
         setattr(run, field, list(combined.values()))
-    events = {event.event_id: copy.deepcopy(event) for event in previous.events}
-    for event in run.events:
-        if event.event_id not in events:
-            # Only the locked SQL history assigns committed order. A new
-            # local event may carry a provisional sequence from a failed
-            # transaction or a stale concurrent snapshot; it has no SQL slot.
-            event.sequence = 0
-            events[event.event_id] = event
-    run.events = list(events.values())
+    run.events = merge_run_events(previous.events, run.events, copy.deepcopy)
     if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
         (previous.status in terminal and run.status != previous.status)
         or (previous.status == "unknown" and run.status != previous.status)

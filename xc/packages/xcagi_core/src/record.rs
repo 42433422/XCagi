@@ -7,6 +7,7 @@ use pyo3::{
 };
 
 type Obj<'py> = Bound<'py, PyAny>;
+type Projection = (Py<PyString>, bool, Option<Py<RecordLayout>>);
 type Column = (Py<PyString>, String, Py<PyAny>);
 
 /// The host binds dataclass defaults and legacy converters once, never
@@ -15,7 +16,7 @@ type Column = (Py<PyString>, String, Py<PyAny>);
 pub(crate) struct RecordLayout {
     model: Py<PyAny>,
     columns: Vec<Column>,
-    projection: Vec<(Py<PyString>, bool)>,
+    projection: Vec<Projection>,
 }
 
 #[pymethods]
@@ -26,26 +27,47 @@ impl RecordLayout {
         model: Py<PyAny>,
         columns: Vec<Column>,
         projection: Vec<Py<PyString>>,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        let nested = PyDict::new(py);
+        for (name, rule, layout) in &columns {
+            if rule == "children" && layout.bind(py).is_instance_of::<RecordLayout>() {
+                nested.set_item(name, layout)?;
+            }
+        }
+        let mut fields = Vec::with_capacity(projection.len());
+        for key in projection {
+            let optional = key.bind(py) == "sequence";
+            let children = nested
+                .get_item(&key)?
+                .map(|v| v.cast_into::<RecordLayout>().map(Bound::unbind))
+                .transpose()?;
+            fields.push((key, optional, children));
+        }
+        Ok(Self {
             model,
             columns,
-            projection: projection
-                .into_iter()
-                .map(|key| {
-                    let optional = key.bind(py) == "sequence";
-                    (key, optional)
-                })
-                .collect(),
-        }
+            projection: fields,
+        })
     }
     fn dump<'py>(&self, record: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
         let py = record.py();
         let row = PyDict::new(py);
-        for (name, optional) in &self.projection {
+        for (name, optional, children) in &self.projection {
             let key = name.bind(py);
             let value = record.getattr(key)?;
-            if !optional || value.is_truthy()? {
+            if let Some(layout) = children {
+                let layout = layout.get();
+                let items = PyList::empty(py);
+                for child in value.try_iter()? {
+                    let child = child?;
+                    if child.get_type().is(layout.model.bind(py)) {
+                        items.append(layout.dump(&child)?)?;
+                    } else {
+                        items.append(child.call_method0(intern!(py, "to_dict"))?)?;
+                    }
+                }
+                row.set_item(key, items)?;
+            } else if !optional || value.is_truthy()? {
                 row.set_item(key, value)?;
             }
         }
@@ -96,9 +118,14 @@ impl RecordLayout {
                     if (rule != "rows" || value.is_instance_of::<PyList>()) && value.is_truthy()? {
                         for child in value.try_iter()? {
                             let child = child?;
-                            if child.is_instance_of::<PyDict>() {
+                            if let Ok(row) = child.cast::<PyDict>() {
                                 if rule == "children" {
-                                    dest.append(fallback.call1((child,))?)?;
+                                    if let Ok(layout) = fallback.cast::<RecordLayout>() {
+                                        dest.append(layout.get().restore(row)?)?;
+                                    } else {
+                                        // Older bindings supply the declared converter directly.
+                                        dest.append(fallback.call1((row,))?)?;
+                                    }
                                 } else {
                                     dest.append(child)?;
                                 }

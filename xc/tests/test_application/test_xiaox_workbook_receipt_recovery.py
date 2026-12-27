@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -445,6 +446,15 @@ def test_real_calc_is_used_by_existing_approved_writer_and_qc(workbook_runtime, 
     assert pending["pending_approval"] is True, pending
     child = state.approve(pending)
     receipt = state.store.receipt_snapshot(state.parent.run_id)[0]["receipt"]
+    if sys.platform != "linux":
+        # Without a resource boundary the original write survives, but remains unverified.
+        [call] = child.tool_calls
+        proof = call.metadata["verification"]
+        assert child.status == "blocked" and receipt["verified"] is False
+        assert call.output["success"] is True and proof["accepted"] is False
+        assert proof["code"] == "formula_recalculation_resource_limits_unavailable"
+        assert state.workspace_copy.read_bytes() == state.original
+        pytest.skip("Verified original write remains blocked without Linux prlimit, numerical QC untested")
     assert child.status == "completed" and receipt["verified"] is True, json.dumps(
         {
             "error": child.error,
