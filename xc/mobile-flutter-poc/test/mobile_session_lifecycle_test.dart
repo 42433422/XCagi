@@ -49,6 +49,46 @@ Future<({MobileApiClient api, HttpServer server, MobileSessionStore store})>
 }
 
 void main() {
+  test('late speech bytes from a previous account cannot play in the next session', () async {
+    final fixture = await _fixture();
+    final subscription = fixture.server.listen((request) async {
+      await _login(fixture.api, 'B');
+      request.response.headers.set('Content-Type', 'audio/wav');
+      request.response.headers.set('X-TTS-Provider', 'mimo');
+      request.response.add([1, 2, 3]);
+      await request.response.close();
+    });
+    addTearDown(subscription.cancel);
+    final cancel = Completer<void>();
+    await expectLater(fixture.api.speechAudio('你好', cancel.future), throwsStateError);
+    cancel.complete();
+    expect((await fixture.api.loadSession()).username, 'account-B');
+  });
+
+  test('desktop TTS uses the active FHD session, voice and rate and accepts only MiMo audio', () async {
+    final fixture = await _fixture();
+    var provider = 'mimo';
+    final subscription = fixture.server.listen((request) async {
+      expect(request.uri.path, '/api/tts/audio');
+      expect(request.method, 'GET');
+      expect(request.headers.value('Authorization'), 'Bearer access-A');
+      expect(request.headers.value('X-Session-ID'), 'session-A');
+      expect(request.uri.queryParameters, {'text': '你好', 'voice': 'zh-CN-XiaoxiaoNeural', 'rate': '+15%'});
+      request.response.headers.set('Content-Type', 'audio/wav');
+      request.response.headers.set('X-TTS-Provider', provider);
+      request.response.add([1, 2, 3]);
+      await request.response.close();
+    });
+    addTearDown(subscription.cancel);
+    final cancel = Completer<void>();
+    final clip = await fixture.api.speechAudio('你好', cancel.future);
+    expect(clip.bytes, [1, 2, 3]);
+    expect(clip.mime, 'audio/wav');
+    provider = 'edge';
+    await expectLater(fixture.api.speechAudio('你好', cancel.future), throwsA(isA<MobileApiException>()));
+    cancel.complete();
+  });
+
   test('native registration sends no old credentials and persists the new enterprise session', () async {
     final fixture = await _fixture(localMarket: true);
     final repository = MobileRepository(client: fixture.api);

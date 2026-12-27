@@ -47,9 +47,12 @@ async function runner(t, show = async () => {}, auth = {}, speech = {}) {
       GrantStatus: { PERMISSION_GRANTED: 0 },
       createAtManager: () => speech.permissions,
     } },
+    '@kit.MediaKit': { media: { createAVPlayer: speech.createAVPlayer } },
     '@kit.CoreSpeechKit': { speechRecognizer: { createEngine: speech.createEngine } },
     '@kit.ArkTS': { url: { URL: { parseURL: value => new URL(value) } } },
-    '@kit.CoreFileKit': { fileIo: { lstatSync: fs.lstatSync }, fileUri: { getUriFromPath: value => pathToFileURL(value).href } },
+    '@kit.CoreFileKit': { fileIo: { lstatSync: fs.lstatSync, OpenMode: { READ_ONLY: 'r' },
+      openSync: (name, mode) => ({ fd: fs.openSync(name, mode) }),
+      closeSync: file => fs.closeSync(file.fd) }, fileUri: { getUriFromPath: value => pathToFileURL(value).href } },
     '@kit.ArkData': { uniformTypeDescriptor: {
       UniformDataType: { FILE: 'general.file' },
       getUniformDataTypeByFilenameExtension: extension => `file${extension}`,
@@ -370,4 +373,35 @@ test('devices without the offline recognition kit skip the microphone permission
   r.ability.onCreate({}, {});
   assert.equal(await r.call(speechChannel, 'initialize'), false);
   assert.deepEqual(f.ops, []);
+});
+
+test('desktop audio uses AVPlayer only for own clips and releases on background', async t => {
+  const events = {};
+  const calls = [];
+  const player = {
+    on: (name, callback) => { events[name] = callback; },
+    prepare: async () => calls.push('prepare'),
+    play: async () => calls.push('play'),
+    release: async () => calls.push('release'),
+  };
+  const r = await runner(t, undefined, {}, {createAVPlayer: async () => player});
+  r.ability.onCreate({}, {});
+  const dir = fs.mkdtempSync(path.join(r.cacheDir, 'xc-speech-'));
+  const clip = path.join(dir, 'reply.wav');
+  fs.writeFileSync(clip, 'sample');
+  const play = name => r.call('xcagi/speech_audio', 'play', {path: name});
+  await assert.rejects(play(r.file));
+  for (const end of ['completed', 'background']) {
+    const pending = play(clip);
+    await new Promise(resolve => setImmediate(resolve));
+    events.stateChange('initialized');
+    events.stateChange('prepared');
+    if (end === 'completed') events.stateChange(end);
+    else r.ability.onBackground();
+    await pending;
+    events.stateChange('prepared');
+  }
+  assert.deepEqual(calls, ['prepare', 'play', 'release', 'prepare', 'play', 'release']);
+  r.ability.cleanUpFlutterEngine(r.engine);
+  assert.equal(r.channels.get('xcagi/speech_audio').handler, null);
 });

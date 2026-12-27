@@ -5,7 +5,6 @@ import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../data/mobile_repository.dart';
-import '../voice/speech_output.dart';
 import '../../models/conversation.dart';
 import '../../platform/speech_recognition_support.dart';
 import '../../policy/avatar_policy.dart';
@@ -74,7 +73,7 @@ enum _CallStage { connecting, listening, thinking, speaking, muted, ended }
 ///
 /// 交互取自成熟语音代理的「半双工轮次」做法（Pipecat 的
 /// transport → VAD → STT → LLM → TTS 管线），在本机简化实现：
-/// 系统语音识别出完整一句话后提交现有对话接口，再把回复交给系统 TTS 朗读。
+/// 系统语音识别出完整一句话后提交现有对话接口，再用桌面端的 MiMo 接口合成并播放回复。
 class VoiceCallScreen extends StatefulWidget {
   const VoiceCallScreen({
     super.key,
@@ -99,7 +98,7 @@ class VoiceCallScreen extends StatefulWidget {
 class _VoiceCallScreenState extends State<VoiceCallScreen>
     with WidgetsBindingObserver {
   late final _speech = widget.speech ?? SpeechToText();
-  final _tts = SpeechOutput();
+  late final _tts = widget.repository.createSpeechOutput();
   late final _generation = widget.repository.client.authGeneration;
   late final StreamSubscription<Object?> _account;
   Timer? _ticker, _restart, _watchdog;
@@ -302,7 +301,7 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
           onStart: () => setState(() => _stage = _CallStage.speaking));
     } catch (_) {
       if (playing()) {
-        setState(() => _errorText = '系统朗读不可用，请查看字幕并检查中文语音设置');
+        setState(() => _errorText = '平台语音暂不可用，请查看字幕');
         await _quiet(_tts.stop);
       }
     } finally {

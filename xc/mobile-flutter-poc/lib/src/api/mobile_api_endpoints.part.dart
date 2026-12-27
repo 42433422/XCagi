@@ -1,6 +1,7 @@
 part of 'mobile_api.dart';
 
 class XcagiMobileEndpoints {
+  static const speechAudio = 'api/tts/audio';
   static const rootHealth = 'api/health';
   static const base = 'api/mobile/v1';
   static const health = '$base/health';

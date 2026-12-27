@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../data/mobile_repository.dart';
-import 'speech_output.dart';
+import '../../platform/speech_output.dart';
 
 typedef SpokenReply = ({String id, String text});
 
@@ -13,7 +13,7 @@ mixin ReplyReadout<T extends StatefulWidget> on State<T> {
   static const _key = 'chat.auto_read_replies';
   static final _enabled = ValueNotifier(true);
   final _speaking = ValueNotifier<String?>(null);
-  final _voice = SpeechOutput();
+  SpeechOutput? _voice;
   late final _settings = _restore();
   late final AppLifecycleListener _lifecycle;
   StreamSubscription<Object?>? _account;
@@ -24,6 +24,7 @@ mixin ReplyReadout<T extends StatefulWidget> on State<T> {
   bool get _available => mounted && _visible && _foreground && _authorized;
 
   void bindReadout(MobileRepository? repo) {
+    _voice = repo?.createSpeechOutput();
     final generation = repo?.client.authGeneration;
     _account = repo?.client.sessionChanges.listen((_) {
       if (generation != repo.client.authGeneration) {
@@ -78,8 +79,9 @@ mixin ReplyReadout<T extends StatefulWidget> on State<T> {
     _interrupt = null;
     interrupt.complete();
     _speaking.value = null;
-    return _silence = _voice.stop().catchError((Object _) {
-      if (_available) _notice('系统未能停止朗读，请检查语音设置');
+    return _silence =
+        (_voice?.stop() ?? Future<void>.value()).catchError((Object _) {
+      if (_available) _notice('未能停止播放，请重试');
     });
   }
 
@@ -107,12 +109,14 @@ mixin ReplyReadout<T extends StatefulWidget> on State<T> {
       for (final reply in replies) {
         if (!current()) return;
         _speaking.value = reply.id;
-        await _voice.read(reply.text, current, interrupt.future);
+        final voice = _voice;
+        if (voice == null) throw StateError('登录后才能朗读');
+        await voice.read(reply.text, current, interrupt.future);
       }
     } catch (_) {
       if (current()) {
         _stopAudio();
-        _notice('无法朗读，请检查系统中文语音设置');
+        _notice('平台语音暂不可用，请稍后重试');
       }
     } finally {
       if (current()) {
@@ -156,9 +160,8 @@ mixin ReplyReadout<T extends StatefulWidget> on State<T> {
           valueListenable: _speaking,
           builder: (context, active, _) => IconButton(
                 tooltip: active == id ? '停止朗读' : '朗读回复',
-                onPressed: () => active == id
-                    ? _stopAudio()
-                    : _play([(id: id, text: text)]),
+                onPressed: () =>
+                    active == id ? _stopAudio() : _play([(id: id, text: text)]),
                 icon: Icon(
                     active == id
                         ? Icons.stop_circle_outlined

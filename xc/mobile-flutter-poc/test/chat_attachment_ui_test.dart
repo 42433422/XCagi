@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show MethodCall, MethodChannel, StandardMethodCodec;
+import 'fixtures/speech_probe.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
@@ -56,6 +56,9 @@ class _Api extends MobileApiClient {
 
 class _Repository extends MobileRepository {
   _Repository(_Api api) : super(client: api);
+  final speech = SpeechProbe();
+  @override
+  SpeechOutput createSpeechOutput() => speech.output();
 
   // These widget tests exercise tool admission, not the native SQLite
   // executor. Avoid opening a platform isolate in the fake-async zone.
@@ -152,30 +155,9 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       const key = 'chat.auto_read_replies';
       SharedPreferences.setMockInitialValues({if (muted) key: false});
-      final spoken = <String>[];
-      var stops = 0;
-      String? voice;
-      final playing = Completer<int>();
-      const channel = MethodChannel('flutter_tts');
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        if (call.method == 'getVoices') {
-          return [
-            {'locale': 'zh-CN', 'name': 'online', 'network_required': '1'},
-            {'locale': 'zh-CN', 'name': 'local', 'network_required': '0'},
-          ];
-        }
-        if (call.method == 'setVoice') voice = call.arguments['name'];
-        if (call.method == 'stop') stops++;
-        if (call.method == 'speak') {
-          spoken.add(call.arguments as String);
-          return playing.future;
-        }
-        return 1;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-
       final repo = _Repository(_Api())..streamed = Completer<String>();
+      final spoken = repo.speech.played;
+      final playing = repo.speech.gate = Completer<void>();
       await tester.pumpWidget(MaterialApp(
         theme: AppTheme.light(),
         home: ChatScreen(
@@ -203,31 +185,26 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(spoken, ['完成来源']);
-      expect(voice, 'local');
+      expect(repo.speech.requested, ['完成来源']);
       expect(find.byTooltip('停止朗读'), findsOneWidget);
       await tester.tap(find.byTooltip(muted ? '停止朗读' : '关闭自动朗读'));
       await tester.pumpAndSettle();
-      expect(stops, 1);
+      expect(repo.speech.ended, 1);
       expect(find.byTooltip('开启自动朗读'), findsOneWidget);
       expect((await SharedPreferences.getInstance()).getBool(key), isFalse);
       await tester.tap(find.byTooltip('朗读回复'));
       await tester.pumpAndSettle();
       expect(spoken, ['完成来源', '完成来源']);
       if (muted) {
-        await messenger.handlePlatformMessage(
-          channel.name,
-          const StandardMethodCodec().encodeMethodCall(
-            const MethodCall('speak.onError', 'Error from TextToSpeech (speak) - -7')),
-          (_) {},
-        );
-        await tester.pump();
-        expect(find.text('无法朗读，请检查系统中文语音设置'), findsOneWidget);
+        playing.completeError(StateError('playback failed'));
+        await tester.pumpAndSettle();
+        expect(find.text('平台语音暂不可用，请稍后重试'), findsOneWidget);
       } else {
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       }
       await tester.pump();
-      expect(stops, 2);
-      playing.complete(1);
+      expect(repo.speech.ended, 2);
+      if (!playing.isCompleted) playing.complete();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(spoken.length, 2);
