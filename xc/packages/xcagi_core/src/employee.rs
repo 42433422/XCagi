@@ -110,7 +110,7 @@ pub(crate) const ID_KEYS: [&str; 4] = ["employee_id", "pack_id", "tool_name", "i
 
 #[cfg(feature = "python")]
 #[pyfunction]
-fn requested_employee<'py>(params: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn requested_employee<'py>(params: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
     for key in ID_KEYS {
         if let Some(v) = params.get_item(key)? {
             if v.is_truthy()? {

@@ -28,6 +28,24 @@ def _complete_review():
     return review(goal(), goal("再查询second", goal_id="second"))
 
 
+def _duplicate_id_review():
+    rejected = _complete_review()
+    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
+    return rejected
+
+
+def _verify_repair(verifier, original, replacement):
+    verifier.replies = [response(original), response(replacement)]
+    return verifier.verify()
+
+
+def _verify_with_reservation(verifier, **options):
+    return verify_runtime_goal(
+        XiaoxBinding(verifier.run), verifier.config,
+        rows=verifier.rows, output=verifier.output, **options,
+    )
+
+
 @pytest.mark.parametrize("defect", ["duplicate_id", "unknown_source", "wrong_quote"])
 def test_provenance_repair_only_rechecks_the_same_candidate(verifier, defect):
     corrected = _complete_review()
@@ -42,9 +60,7 @@ def test_provenance_repair_only_rechecks_the_same_candidate(verifier, defect):
     original_rows = copy.deepcopy(verifier.rows)
     original_contract = copy.deepcopy(verifier.run.metadata["runtime_goal_contract"])
     original_output = verifier.output
-    verifier.replies = [response(rejected), response(corrected)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, corrected)
 
     assert report["accepted"] and verifier.classify(report)[0] == "completed"
     assert [attempt["state"] for attempt in report["attempts"]] == [
@@ -81,9 +97,7 @@ def test_repaired_report_retains_unmet_goal_and_every_gap(verifier):
     corrected["uncovered_sources"] = ["尚未核对 second 的完整内容"]
     rejected = copy.deepcopy(corrected)
     rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
-    verifier.replies = [response(rejected), response(corrected)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, corrected)
 
     assert report["status"] == "needs_work" and not report["accepted"]
     assert len(verifier.requests) == 2
@@ -126,9 +140,7 @@ def test_repair_cannot_change_substantive_judgments(verifier, mutation):
         changed["uncovered_sources"] = []
     else:
         changed["feedback"] = "现在已经全部正确"
-    verifier.replies = [response(rejected), response(changed)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, changed)
 
     assert len(verifier.requests) == 2
     assert report["status"] == "unavailable" and not report["accepted"]
@@ -141,9 +153,7 @@ def test_invalid_source_is_bounded_and_never_requests_task_compensation(verifier
     rejected = _complete_review()
     rejected["goals"][1]["source"] = "来源中没有的文字"
     verifier.run.metadata["xiaox_runtime"]["goal_format_retry_used"] = retry_reserved
-    verifier.replies = [response(rejected), response(rejected)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, rejected)
 
     assert len(verifier.requests) == (1 if retry_reserved else 2)
     assert report["status"] == "unavailable" and not report["accepted"]
@@ -152,12 +162,9 @@ def test_invalid_source_is_bounded_and_never_requests_task_compensation(verifier
 
 
 def test_provenance_repair_cannot_mask_an_invalid_business_receipt(verifier):
-    rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
+    rejected = _duplicate_id_review()
     verifier.rows = verifier.rows[:1]
-    verifier.replies = [response(rejected), response(_complete_review())]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, _complete_review())
 
     assert len(verifier.requests) == 1
     assert report["status"] == "unavailable" and not report["accepted"]
@@ -181,9 +188,7 @@ def test_repair_of_mixed_task_keeps_the_original_verified_write(verifier):
     rejected = copy.deepcopy(corrected)
     rejected["goals"][1]["source_id"] = "unavailable-source"
     frozen = copy.deepcopy(verifier.rows)
-    verifier.replies = [response(rejected), response(corrected)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, corrected)
 
     assert report["accepted"] and report["mode"] == "business"
     assert len(verifier.requests) == 2 and verifier.rows == frozen
@@ -191,13 +196,10 @@ def test_repair_of_mixed_task_keeps_the_original_verified_write(verifier):
 
 
 def test_report_repair_requires_the_original_retry_reservation(verifier):
-    rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
+    rejected = _duplicate_id_review()
     verifier.replies = [response(rejected), response(_complete_review())]
 
-    report = verify_runtime_goal(
-        XiaoxBinding(verifier.run), verifier.config, rows=verifier.rows, output=verifier.output
-    )
+    report = _verify_with_reservation(verifier)
 
     assert len(verifier.requests) == 1
     assert report["status"] == "unavailable" and not report["accepted"]
@@ -213,9 +215,7 @@ def test_corrected_history_source_still_cannot_authorize_business(verifier):
     rejected["goals"][1]["source_id"] = "missing-source"
     corrected = copy.deepcopy(rejected)
     corrected["goals"][1]["source_id"] = "history:0:user"
-    verifier.replies = [response(rejected), response(corrected)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, corrected)
 
     assert len(verifier.requests) == 2
     assert report["status"] == "unavailable" and not report["accepted"]
@@ -224,8 +224,7 @@ def test_corrected_history_source_still_cannot_authorize_business(verifier):
 
 
 def test_settled_invalid_report_replays_before_one_reserved_correction(verifier):
-    rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
+    rejected = _duplicate_id_review()
     settled = response(rejected)
     contract = verifier.run.metadata["runtime_goal_contract"]
     replay = {
@@ -248,11 +247,8 @@ def test_settled_invalid_report_replays_before_one_reserved_correction(verifier)
         reservations.append(True)
         return len(reservations) == 1
 
-    report = verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
+    report = _verify_with_reservation(
+        verifier,
         consume_format_retry=reserve,
         replay_response=replay,
     )
@@ -303,9 +299,7 @@ def test_attachment_report_repair_retains_wire_block_references(verifier, defect
     rejected["goals"][1]["goal_id" if defect == "duplicate_id" else "source_id"] = (
         rejected["goals"][0]["goal_id"] if defect == "duplicate_id" else "missing-source"
     )
-    verifier.replies = [response(rejected), response(corrected)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, corrected)
 
     assert report["accepted"] and len(verifier.requests) == 2
     payload = _payload(verifier.requests[1])
@@ -339,8 +333,7 @@ def _change_review_input(verifier, mutation):
 
 @pytest.mark.parametrize("mutation", ["receipt", "history", "answer"])
 def test_changed_host_evidence_aborts_report_repair(verifier, mutation):
-    rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
+    rejected = _duplicate_id_review()
     verifier.replies = [response(rejected), response(_complete_review())]
 
     def change_after_request(_request):
@@ -358,8 +351,7 @@ def test_changed_host_evidence_aborts_report_repair(verifier, mutation):
 
 @pytest.mark.parametrize("mutation", ["receipt", "history", "answer"])
 def test_input_changed_during_retry_reservation_prevents_second_request(verifier, mutation):
-    rejected = _complete_review()
-    rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
+    rejected = _duplicate_id_review()
     verifier.replies = [response(rejected), response(_complete_review())]
     reservations = []
 
@@ -368,11 +360,8 @@ def test_input_changed_during_retry_reservation_prevents_second_request(verifier
         _change_review_input(verifier, mutation)
         return True
 
-    report = verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
+    report = _verify_with_reservation(
+        verifier,
         consume_format_retry=reserve,
     )
 
@@ -392,9 +381,7 @@ def test_identifier_repair_preserves_already_grounded_requirement(verifier, defe
         rejected["goals"][1]["source_id"] = "missing-source"
     changed = _complete_review()
     changed["goals"][1]["source"] = "查询first"
-    verifier.replies = [response(rejected), response(changed)]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, rejected, changed)
 
     assert len(verifier.requests) == 2
     assert report["status"] == "unavailable" and not report["accepted"]
@@ -464,9 +451,7 @@ def test_file_schema_cannot_launder_authority_errors_through_format_retry(
         if source_type == "history"
         else ["child-first"],
     )
-    verifier.replies = [response(review(current, untrusted)), response(review(current, rewritten))]
-
-    report = verifier.verify()
+    report = _verify_repair(verifier, review(current, untrusted), review(current, rewritten))
 
     assert len(verifier.requests) == 1
     assert report["status"] == "unavailable" and not report["accepted"]

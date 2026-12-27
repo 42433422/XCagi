@@ -9,6 +9,8 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from xcagi_core import RecordLayout, request_merge_allowed
+from xcagi_core import recorded_llm_usage as recorded_llm_usage
+from xcagi_core import refresh_llm_totals as refresh_llm_totals
 
 from app.utils.scalars import coerce_float as coerce_float
 from app.utils.scalars import coerce_int as coerce_int
@@ -159,44 +161,13 @@ def read_result_history(
     return set(ids), calls
 
 
-def recorded_llm_usage(call: LLMCall) -> dict[str, Any] | None:
-    ledger = call.metadata.get("usage_ledger")
-    if (
-        isinstance(ledger, dict)
-        and ledger.get("status") == "recorded"
-        and ledger.get("usage_id")
-        and ledger.get("usage_key")
-    ):
-        return ledger
-    return None
-
-
-def refresh_llm_totals(run: AgentRun) -> None:
-    """Rebuild existing accounting projections from the retained call evidence."""
-    run.metadata["llm_call_count"] = len(run.llm_calls)
-    for field, total in (
-        ("prompt_tokens", "llm_prompt_tokens_total"),
-        ("completion_tokens", "llm_completion_tokens_total"),
-        ("total_tokens", "llm_token_total"),
-        ("cost_units", "llm_cost_units_total"),
-    ):
-        run.metadata[total] = sum(int(getattr(call, field) or 0) for call in run.llm_calls)
-    run.metadata["ai_cost_units_total"] = int(run.metadata.get("cost_units_total") or 0) + int(
-        run.metadata["llm_cost_units_total"]
-    )
-    if run.llm_calls:
-        last = run.llm_calls[-1]
-        run.metadata.update(llm_provider=last.provider or last.provider_id, llm_model=last.model)
-    recorded = [
-        (call, ledger) for call in run.llm_calls if (ledger := recorded_llm_usage(call)) is not None
-    ]
-    if recorded or any(
-        key in run.metadata for key in ("model_usage_entry_count", "model_usage_cost_units_total")
-    ):
-        run.metadata["model_usage_entry_count"] = len(recorded)
-        run.metadata["model_usage_cost_units_total"] = sum(
-            int(ledger.get("cost_units", call.cost_units) or 0) for call, ledger in recorded
-        )
+def project_llm_totals(run: AgentRun, output: dict, *, retained: dict | None = None) -> None:
+    """SQL refreshes only fields previously published by the original trace."""
+    if retained is None or "llm_calls" in output or "llm_calls" in retained:
+        output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
+    for key in ("llm_token_total", "llm_cost_units_total", "ai_cost_units_total"):
+        if retained is None or key in output or key in retained:
+            output[key] = run.metadata.get(key, 0)
 
 
 def merge_llm_call(previous: LLMCall, incoming: LLMCall) -> LLMCall:

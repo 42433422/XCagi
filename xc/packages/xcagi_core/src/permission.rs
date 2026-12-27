@@ -456,7 +456,10 @@ fn approval_claims_match(
 // does not bind unrelated receipt fields or normalize false-like values.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn execution_scope_matches(actual: &Fields<'_>, expected: &Fields<'_>) -> PyResult<bool> {
+pub(crate) fn execution_scope_matches(
+    actual: &Fields<'_>,
+    expected: &Fields<'_>,
+) -> PyResult<bool> {
     let get = intern!(actual.py(), "get");
     for (key, value) in expected.iter() {
         if actual.call_method1(get, (key,))?.ne(value)? {

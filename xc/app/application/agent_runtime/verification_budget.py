@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import parent_headroom, review_reserve
+
 from app.application.agent_runtime.verification_budget_init import (  # noqa: F401
     INTERACTIVE_ACTIVE_SECONDS,
     INTERACTIVE_BUDGET_KEY,
@@ -29,35 +31,12 @@ from app.domain.task_lifecycle.queue_time_records import time_seconds as _second
 
 
 def parent_model_step_headroom(metadata: dict[str, Any]) -> int:
-    """Keep enough parent budget for the model to read a child receipt and reply.
-
-    An exclusive tool child may hold the parent's remaining budget while it waits
-    for approval. Without headroom the parent's next model call is rejected with
-    402 and the turn dies before it can report or continue the task.
-    """
-    from app.domain.task_lifecycle.budget import parse_cost_units
-
-    budget = metadata.get("verification_budget")
-    per_call = (
-        parse_cost_units(budget.get("per_call_cost_units"))
-        if isinstance(budget, dict)
-        else None
-    )
-    if not per_call:
-        interactive = metadata.get(INTERACTIVE_BUDGET_KEY)
-        total = (
-            parse_cost_units(interactive.get("cost_units"))
-            if isinstance(interactive, dict)
-            else None
-        )
-        if total:
-            per_call = total // INTERACTIVE_CONTEXT_COST_MULTIPLIER
-    return 2 * per_call if per_call else 0
+    """Leave the parent two calls to read the original receipt and respond."""
+    return parent_headroom(metadata, INTERACTIVE_BUDGET_KEY, INTERACTIVE_CONTEXT_COST_MULTIPLIER)
 
 
 def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
     """Protect minimum review slots within the frozen lifetime request ceiling."""
-    from app.domain.task_lifecycle.budget import parse_cost_units
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
     budget = metadata.get("verification_budget", {})
@@ -65,16 +44,9 @@ def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
         return 0, 0  # Existing in-flight runs have no retroactive budget promise.
     if not isinstance(budget, dict):
         raise XiaoxBindingError("verification_budget_invalid", "原核验预算格式无效，需核对")
-    calls = parse_cost_units(budget.get("model_calls"))
-    ceiling = parse_cost_units(budget.get("max_model_calls", calls))
-    per_call = parse_cost_units(budget.get("per_call_cost_units"))
-    if calls is None or ceiling is None or per_call is None:
+    if (reserve := review_reserve(metadata, budget)) is None:
         raise XiaoxBindingError("verification_budget_invalid", "原核验预算次数或费用无效，需核对")
-    requests = metadata.get("model_requests") or {}
-    used = sum(row.get("purpose") == "verification" for row in requests.values())
-    # Existing envelopes retain their original call ceiling.
-    calls = min(calls, max(0, ceiling - used))
-    return calls, calls * per_call
+    return reserve
 
 
 def active_verification_job_id(run: Any, metadata: dict[str, Any]) -> str:

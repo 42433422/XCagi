@@ -212,7 +212,10 @@ fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String
 /// the four mutable call fields without JSON coercion or a second parameter copy.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn same_planned_call(
+    node: &Bound<'_, PyAny>,
+    step: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
     let py = node.py();
     for key in [
         intern!(py, "tool_id"),
@@ -232,7 +235,7 @@ fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResu
 /// must not hide an earlier receipt when the plan is resumed.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn plan_bindings<'py>(
+pub(crate) fn plan_bindings<'py>(
     nodes: &Bound<'py, PyAny>,
     steps: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -286,7 +289,10 @@ fn plan_approvals<'py>(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-fn can_replay_interrupted_read(step: &Bound<'_, PyAny>, spec: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn can_replay_interrupted_read(
+    step: &Bound<'_, PyAny>,
+    spec: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
     let py = step.py();
     let safe = intern!(py, "idempotent");
     let risk = intern!(py, "risk");

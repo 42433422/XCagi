@@ -71,13 +71,29 @@ def _bind_read(run, plan, step, output_schema, *, charged=False):
     run.steps.append(step)
     run.tool_calls.append(call)
     run.metadata["plan"] = plan_to_dict(plan)
+    _freeze_read(run, step, call, output_schema)
+    return call
+
+
+def _freeze_read(run, step, call, output_schema, context=None):
     spec = ToolActionSpecV2(
         tool_id=step.tool_id, action=step.action, read_only=True, idempotent=True,
         output_schema=output_schema,
     )
-    freeze_verification_contract(run, step, call, spec, run.metadata["runtime_context"])
+    freeze_verification_contract(run, step, call, spec, context or run.metadata["runtime_context"])
     bind_execution_receipt(call)
-    return call
+
+
+def _pending_read(run):
+    step, call = run.steps[0], run.tool_calls[0]
+    step.output = {"success": False, "execution_state": "pending", "request_id": "original"}
+    call.output = copy.deepcopy(step.output)
+    _freeze_read(run, step, call, {
+        "type": "object",
+        "required": ["success"],
+        "properties": {"success": {"type": "boolean"}},
+    })
+    run.metadata.update(non_retryable=True, recovery={"state": "result_pending"})
 
 
 def _run(*, status="blocked", mod_id=""):
@@ -154,46 +170,61 @@ def readback(monkeypatch):
     return observed
 
 
-def test_reopen_sqlite_receipt_and_reverify_without_execution(tmp_path, readback):
+@pytest.fixture
+def sql_store(tmp_path, request):
     path = f"sqlite:///{tmp_path / 'runs.sqlite'}"
     engine = create_engine(path)
-    original = _run()
+    request.addfinalizer(engine.dispose)
     factory = sessionmaker(bind=engine)
-    SQLAlchemyAgentRunRepository(session_factory=factory).save(original)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    assert queue.get(original.run_id) is None
-    engine.dispose()
-    reopened = create_engine(path)
-    repo = SQLAlchemyAgentRunRepository(
-        session_factory=sessionmaker(bind=reopened), auto_create=False
-    )
-    try:
-        before = repo.get(original.run_id)
-        verified = reverify_run(repo, original.run_id)
-        assert verified.status == "blocked"
-        assert verification_report(verified)["status"] == "verified"
-        assert verification_can_finalize(verified)
-        assert verified.steps[0].to_dict() == before.steps[0].to_dict()
-        assert verified.tool_calls[0].output == before.tool_calls[0].output
-        assert verified.tool_calls[0].cost_units == 3
-        assert verified.tool_calls[0].metadata["attempt_count"] == 1
-        assert verified.tool_calls[0].metadata["billing_status"] == "charged"
-        assert len(readback) == 1
-        assert (
-            readback[0]["idempotency_key"]
-            == f"agent:{original.run_id}:7:{original.steps[0].step_id}"
-        )
-        assert verified.events[-1].event_type == "verification.rechecked"
-    finally:
-        reopened.dispose()
 
+    def reopen():
+        engine.dispose()
+        fresh = create_engine(path)
+        request.addfinalizer(fresh.dispose)
+        return SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=fresh), auto_create=False)
 
-def test_crashed_active_snapshot_requires_authoritative_expired_queue(tmp_path, readback):
-    path = f"sqlite:///{tmp_path / 'crashed.sqlite'}"
-    engine = create_engine(path)
-    factory = sessionmaker(bind=engine)
     repo = SQLAlchemyAgentRunRepository(session_factory=factory)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    return repo, queue, factory, reopen
+
+
+def _stop_with_effect(repo, queue, run, effect="dispatch", *, state="failed"):
+    repo.save(run)
+    queue.enqueue(run)
+    claim = queue.claim("old-worker", lease_seconds=60)
+    queue.mark_open_effect(run.run_id, effect, execution_count=claim.execution_count, owner_id="old-worker")
+    queue.finish(
+        run.run_id, "old-worker", state, execution_count=claim.execution_count,
+        error_code="needs_verification" if state == "failed" else "",
+    )
+
+
+def test_reopen_sqlite_receipt_and_reverify_without_execution(sql_store, readback):
+    repo, queue, _, reopen = sql_store
+    original = _run()
+    repo.save(original)
+    assert queue.get(original.run_id) is None
+    repo = reopen()
+    before = repo.get(original.run_id)
+    verified = reverify_run(repo, original.run_id)
+    assert verified.status == "blocked"
+    assert verification_report(verified)["status"] == "verified"
+    assert verification_can_finalize(verified)
+    assert verified.steps[0].to_dict() == before.steps[0].to_dict()
+    assert verified.tool_calls[0].output == before.tool_calls[0].output
+    assert verified.tool_calls[0].cost_units == 3
+    assert verified.tool_calls[0].metadata["attempt_count"] == 1
+    assert verified.tool_calls[0].metadata["billing_status"] == "charged"
+    assert len(readback) == 1
+    assert (
+        readback[0]["idempotency_key"]
+        == f"agent:{original.run_id}:7:{original.steps[0].step_id}"
+    )
+    assert verified.events[-1].event_type == "verification.rechecked"
+
+
+def test_crashed_active_snapshot_requires_authoritative_expired_queue(sql_store, readback):
+    repo, queue, _, reopen = sql_store
     run = _run(status="running")
     run.metadata["execution"] = {"state": "active", "started_at": "original-start"}
     repo.save(run)
@@ -214,47 +245,27 @@ def test_crashed_active_snapshot_requires_authoritative_expired_queue(tmp_path, 
     assert not queue.get(run.run_id).finished_at
     stopped = queue.get(run.run_id).to_dict()
     assert repo.get(run.run_id).status == "running"
-    engine.dispose()
-    reopened = create_engine(path)
-    fresh = SQLAlchemyAgentRunRepository(
-        session_factory=sessionmaker(bind=reopened), auto_create=False
-    )
-    try:
-        result = reverify_run(fresh, run.run_id)
-        assert result.status == "blocked"
-        assert result.metadata["execution"] == {"state": "idle", "started_at": "original-start"}
-        assert verification_report(result)["accepted"] is True
-        assert result.steps[0].attempt_count == 1
-        assert len(result.tool_calls) == 1
-        assert result.tool_calls[0].output == run.tool_calls[0].output
-        assert len(readback) == 1
-        assert queue.get(run.run_id).to_dict() == stopped
-    finally:
-        reopened.dispose()
+    fresh = reopen()
+    result = reverify_run(fresh, run.run_id)
+    assert result.status == "blocked"
+    assert result.metadata["execution"] == {"state": "idle", "started_at": "original-start"}
+    assert verification_report(result)["accepted"] is True
+    assert result.steps[0].attempt_count == 1
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].output == run.tool_calls[0].output
+    assert len(readback) == 1
+    assert queue.get(run.run_id).to_dict() == stopped
 
 
 def test_queue_changed_during_crash_reverification_fails_same_transaction_cas(
-    tmp_path, monkeypatch
+    sql_store, monkeypatch
 ):
     from app.db.models.agent import AgentTaskExecutionRecord
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'queue-cas.sqlite'}")
-    factory = sessionmaker(bind=engine)
-    repo = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    repo, queue, factory, _ = sql_store
     run = _run(status="running")
     run.metadata["execution"] = {"state": "active"}
-    repo.save(run)
-    queue.enqueue(run)
-    claim = queue.claim("old-worker", lease_seconds=60)
-    queue.mark_open_effect(run.run_id, execution_count=claim.execution_count, owner_id="old-worker")
-    queue.finish(
-        run.run_id,
-        "old-worker",
-        "failed",
-        error_code="needs_verification",
-        execution_count=claim.execution_count,
-    )
+    _stop_with_effect(repo, queue, run)
 
     def queue_changed(**kwargs):
         with factory.begin() as db:
@@ -268,16 +279,13 @@ def test_queue_changed_during_crash_reverification_fails_same_transaction_cas(
         "app.application.agent_orchestrator.verification_readback.verify_independent_result",
         queue_changed,
     )
-    try:
-        with pytest.raises(VerificationRecoveryError, match="已变化"):
-            reverify_run(repo, run.run_id)
-        stored = repo.get(run.run_id)
-        assert stored.status == "running"
-        assert stored.metadata["execution"]["state"] == "active"
-        assert stored.tool_calls[0].metadata["verification"]["status"] == "pending"
-        assert queue.get(run.run_id).lease_owner == "new-owner"
-    finally:
-        engine.dispose()
+    with pytest.raises(VerificationRecoveryError, match="已变化"):
+        reverify_run(repo, run.run_id)
+    stored = repo.get(run.run_id)
+    assert stored.status == "running"
+    assert stored.metadata["execution"]["state"] == "active"
+    assert stored.tool_calls[0].metadata["verification"]["status"] == "pending"
+    assert queue.get(run.run_id).lease_owner == "new-owner"
 
 
 @pytest.mark.parametrize(
@@ -311,17 +319,7 @@ def test_in_memory_crash_proof_must_use_the_paired_run_and_queue(monkeypatch, re
     queue = task_execution_repository.InMemoryTaskExecutionRepository()
     run = _run(status="running")
     run.metadata["execution"] = {"state": "active"}
-    repo.save(run)
-    queue.enqueue(run)
-    claim = queue.claim("old-worker", lease_seconds=60)
-    queue.mark_open_effect(run.run_id, execution_count=claim.execution_count, owner_id="old-worker")
-    queue.finish(
-        run.run_id,
-        "old-worker",
-        "failed",
-        error_code="needs_verification",
-        execution_count=claim.execution_count,
-    )
+    _stop_with_effect(repo, queue, run)
     monkeypatch.setattr(
         run_repository, "get_agent_run_repository", lambda: InMemoryAgentRunRepository()
     )
@@ -645,13 +643,19 @@ def test_xiaox_task_and_get_report_only_current_verified_completion(api, review_
         assert not projected(stale)["accepted"]
 
 
+def _verify_api(client, run, *, accepted):
+    response = client.post(f"/api/agent/runs/{run.run_id}/verify")
+    assert response.status_code == 200, response.text
+    report = response.json()["verification"]
+    assert report["accepted"] is accepted
+    return report
+
+
 def test_api_only_requeues_finalization_of_already_completed_actions(api, readback):
     client, repo, queue, _ = api
     run = _run()
     repo.save(run)
-    response = client.post(f"/api/agent/runs/{run.run_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
+    _verify_api(client, run, accepted=True)
     assert repo.get(run.run_id).status == "queued"
     assert queue.get(run.run_id).state == "queued"
     assert repo.get(run.run_id).steps[0].attempt_count == 1
@@ -676,9 +680,7 @@ def test_api_does_not_dispatch_remaining_business_actions(api, readback):
         )
     )
     repo.save(run)
-    response = client.post(f"/api/agent/runs/{run.run_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
+    _verify_api(client, run, accepted=True)
     assert repo.get(run.run_id).steps[-1].status == "pending"
     assert repo.get(run.run_id).status == "blocked"
     assert queue.get(run.run_id) is None
@@ -696,9 +698,7 @@ def test_api_failed_readback_never_requeues_execution(api, monkeypatch):
             "checks": [],
         },
     )
-    response = client.post(f"/api/agent/runs/{run.run_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is False
+    _verify_api(client, run, accepted=False)
     assert repo.get(run.run_id).status == "blocked"
     assert queue.get(run.run_id) is None
 
@@ -710,11 +710,8 @@ def test_api_mixed_receipts_only_observes_completed_action_without_requeue(api, 
     repo.save(run)
     before = repo.get(run.run_id)
 
-    response = client.post(f"/api/agent/runs/{run.run_id}/verify")
-
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is False
-    assert response.json()["verification"]["independently_verified_steps"] == 1
+    report = _verify_api(client, run, accepted=False)
+    assert report["independently_verified_steps"] == 1
     result = repo.get(run.run_id)
     assert result.status == "blocked"
     assert result.tool_calls[1].to_dict() == before.tool_calls[1].to_dict()
@@ -729,17 +726,13 @@ def test_api_mixed_receipts_only_observes_completed_action_without_requeue(api, 
 @pytest.mark.parametrize("acknowledged_pending", [False, True])
 @pytest.mark.parametrize("run_state", ["running", "blocked"])
 def test_unknown_queue_settles_only_exact_verified_pending_effects(
-    tmp_path, monkeypatch, readback, storage, effect, acknowledged_pending, run_state
+    request, monkeypatch, readback, storage, effect, acknowledged_pending, run_state
 ):
     from app.application.agent_orchestrator import run_repository, task_execution_repository
     from app.domain.task_lifecycle.adapters import execution_requeue_allowed
 
-    engine = None
     if storage == "sql":
-        engine = create_engine(f"sqlite:///{tmp_path / 'settlement.sqlite'}")
-        factory = sessionmaker(bind=engine)
-        repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+        repository, queue, _, _ = request.getfixturevalue("sql_store")
     else:
         repository = InMemoryAgentRunRepository()
         queue = task_execution_repository.InMemoryTaskExecutionRepository()
@@ -750,80 +743,40 @@ def test_unknown_queue_settles_only_exact_verified_pending_effects(
     run = _run(status=run_state)
     run.metadata["execution"] = {"state": "active" if run_state == "running" else "idle"}
     if acknowledged_pending:
-        run.steps[0].output = {
-            "success": False,
-            "execution_state": "pending",
-            "request_id": "original",
-        }
-        run.tool_calls[0].output = copy.deepcopy(run.steps[0].output)
-        spec = ToolActionSpecV2(
-            tool_id=run.steps[0].tool_id,
-            action=run.steps[0].action,
-            read_only=True,
-            idempotent=True,
-            output_schema={
-                "type": "object",
-                "required": ["success"],
-                "properties": {"success": {"type": "boolean"}},
-            },
-        )
-        freeze_verification_contract(
-            run, run.steps[0], run.tool_calls[0], spec, run.metadata["runtime_context"]
-        )
-        bind_execution_receipt(run.tool_calls[0])
-        run.metadata.update(non_retryable=True, recovery={"state": "result_pending"})
-    repository.save(run)
-    queue.enqueue(run)
-    claim = queue.claim("old-worker", lease_seconds=60)
+        _pending_read(run)
     key = run.steps[0].step_id if effect == "original_step" else "unbound-dispatch"
-    queue.mark_open_effect(
-        run.run_id, key, execution_count=claim.execution_count, owner_id="old-worker"
-    )
-    queue.finish(
-        run.run_id,
-        "old-worker",
-        "failed",
-        error_code="needs_verification",
-        execution_count=claim.execution_count,
-    )
+    _stop_with_effect(repository, queue, run, key)
     before = queue.get(run.run_id)
     assert before.state == "unknown"
     original = repository.get(run.run_id)
-    try:
-        result = reverify_run(repository, run.run_id)
-        after = queue.get(run.run_id)
-        assert result.run_id == run.run_id
-        assert result.steps[0].attempt_count == 1
-        assert result.tool_calls[0].call_id == original.tool_calls[0].call_id
-        assert result.tool_calls[0].output == original.tool_calls[0].output
-        assert after.execution_count == before.execution_count
-        assert len(readback) == 1
-        if effect == "original_step" and (acknowledged_pending or run_state == "blocked"):
-            assert after.state == "blocked"
-            assert after.last_error_code == "result_verified"
-            assert queue.lifecycle(run.run_id)["effects"] == []
-            assert verification_can_finalize(result)
-            assert execution_requeue_allowed(after.state)
-        else:
-            assert after.state == "unknown"
-            assert queue.lifecycle(run.run_id)["effects"] == [key]
-            assert not verification_can_finalize(result)
-            assert not execution_requeue_allowed(after.state, retryable=True)
-    finally:
-        if engine is not None:
-            engine.dispose()
+    result = reverify_run(repository, run.run_id)
+    after = queue.get(run.run_id)
+    assert result.run_id == run.run_id
+    assert result.steps[0].attempt_count == 1
+    assert result.tool_calls[0].call_id == original.tool_calls[0].call_id
+    assert result.tool_calls[0].output == original.tool_calls[0].output
+    assert after.execution_count == before.execution_count
+    assert len(readback) == 1
+    if effect == "original_step" and (acknowledged_pending or run_state == "blocked"):
+        assert after.state == "blocked"
+        assert after.last_error_code == "result_verified"
+        assert queue.lifecycle(run.run_id)["effects"] == []
+        assert verification_can_finalize(result)
+        assert execution_requeue_allowed(after.state)
+    else:
+        assert after.state == "unknown"
+        assert queue.lifecycle(run.run_id)["effects"] == [key]
+        assert not verification_can_finalize(result)
+        assert not execution_requeue_allowed(after.state, retryable=True)
 
 
 @pytest.mark.parametrize(
     "unsettled", ["reserved", "unknown_model", "model_reconciliation", "non_retryable"]
 )
 def test_completed_receipt_readback_keeps_unsettled_costs_and_effects(
-    tmp_path, readback, unsettled
+    sql_store, readback, unsettled
 ):
-    engine = create_engine(f"sqlite:///{tmp_path / 'unsettled.sqlite'}")
-    factory = sessionmaker(bind=engine)
-    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    repository, queue, _, _ = sql_store
     run = _run()
     if unsettled == "reserved":
         run.metadata["reserved_cost_units"] = 3
@@ -834,30 +787,18 @@ def test_completed_receipt_readback_keeps_unsettled_costs_and_effects(
     else:
         run.metadata["non_retryable"] = True
         run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
-    repository.save(run)
-    queue.enqueue(run)
-    claim = queue.claim("old-worker", lease_seconds=60)
-    queue.mark_open_effect(
-        run.run_id,
-        run.steps[0].step_id,
-        execution_count=claim.execution_count,
-        owner_id="old-worker",
-    )
-    queue.finish(run.run_id, "old-worker", "blocked", execution_count=claim.execution_count)
+    _stop_with_effect(repository, queue, run, run.steps[0].step_id, state="blocked")
     original_queue = queue.get(run.run_id).to_dict()
     original_effects = queue.lifecycle(run.run_id)
     original = repository.get(run.run_id)
-    try:
-        result = reverify_run(repository, run.run_id, require_stopped_queue=True)
-        assert result.metadata["verification"]["accepted"] is True
-        assert not verification_can_finalize(result)
-        assert result.tool_calls[0].output == original.tool_calls[0].output
-        assert result.tool_calls[0].cost_units == original.tool_calls[0].cost_units
-        assert result.steps[0].attempt_count == 1
-        assert queue.get(run.run_id).to_dict() == original_queue
-        assert queue.lifecycle(run.run_id) == original_effects
-        for key in ("reserved_cost_units", "codex_runtime", "non_retryable", "recovery"):
-            assert result.metadata.get(key) == original.metadata.get(key)
-        assert len(readback) == 1
-    finally:
-        engine.dispose()
+    result = reverify_run(repository, run.run_id, require_stopped_queue=True)
+    assert result.metadata["verification"]["accepted"] is True
+    assert not verification_can_finalize(result)
+    assert result.tool_calls[0].output == original.tool_calls[0].output
+    assert result.tool_calls[0].cost_units == original.tool_calls[0].cost_units
+    assert result.steps[0].attempt_count == 1
+    assert queue.get(run.run_id).to_dict() == original_queue
+    assert queue.lifecycle(run.run_id) == original_effects
+    for key in ("reserved_cost_units", "codex_runtime", "non_retryable", "recovery"):
+        assert result.metadata.get(key) == original.metadata.get(key)
+    assert len(readback) == 1

@@ -22,6 +22,11 @@ from tests.fixtures.xiaox_goal_review import review as review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 
+def _verify_goals(verifier, *goals, **options):
+    verifier.replies = [response(review(*goals, **options))]
+    return verifier.verify()
+
+
 def test_review_evidence_keeps_business_facts_without_duplicate_transport_metadata():
     row = {
         "evidence_id": "child-1",
@@ -93,8 +98,7 @@ def _review_reply(verifier, message, output, *, kind="reply"):
     verifier.freeze({"source": message, "kind": "reply"})
     verifier.rows = []
     verifier.output = output
-    verifier.replies = [response(review(goal(message, kind=kind, evidence_ids=["response"])))]
-    return verifier.verify()
+    return _verify_goals(verifier, goal(message, kind=kind, evidence_ids=["response"]))
 
 
 @pytest.mark.parametrize(
@@ -146,8 +150,7 @@ def test_manual_plan_routes_are_bound_to_frozen_display_context(verifier, truste
             }
         ],
     }
-    verifier.replies = [response(review(reference))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, reference)
     assert report["accepted"] is (variant == "visible"), report["feedback"]
     body = json.loads(verifier.requests[0].content)
     evidence = json.loads(body["input"][1]["content"])
@@ -231,8 +234,7 @@ def test_business_plan_validates_current_contract_without_executing(
         )
     if failure == "quote":
         verifier.output = verifier.output.replace("customers.create", "customers.creates")
-    verifier.replies = [response(review(source))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, source)
     assert report["accepted"] is (not failure), report["feedback"]
     if failure == "denied":
         envelope = json.loads(verifier.requests[0].content)
@@ -294,16 +296,12 @@ def test_plan_catalog_auth_failure_preserves_unaccepted_receipt_without_model(
 
 def test_all_original_goals_need_independent_receipts(verifier):
     verifier.rows = verifier.rows[:1]
-    verifier.replies = [
-        response(
-            review(
-                goal(),
-                goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
-                feedback="还没有second的查询回执",
-            )
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal(),
+        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
+        feedback="还没有second的查询回执",
+    )
     assert report["status"] == "needs_work" and not report["accepted"]
     state, result = verifier.classify(report)
     assert state == "blocked" and not result["business_completed"]
@@ -334,8 +332,7 @@ def test_verified_report_binds_all_goals_and_uses_only_scoped_gateway(verifier, 
 
 @pytest.mark.parametrize("mutation", ["params", "receipt", "child", "answer", "output", "report"])
 def test_old_report_cannot_cover_changed_evidence_or_answer(verifier, mutation):
-    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, goal(), goal("再查询second", goal_id="second"))
     if mutation == "params":
         verifier.rows[0]["params"]["target"] = "other"
     elif mutation == "receipt":
@@ -421,8 +418,7 @@ def test_claimed_verified_receipt_cannot_override_rejected_host_verification(ver
         "status": "inconclusive",
         "accepted": False,
     }
-    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, goal(), goal("再查询second", goal_id="second"))
     assert report["status"] == "unavailable" and not report["accepted"]
     assert report["error_code"] == "goal_verification_invalid_gap"
     assert "缺少独立核验" in report["feedback"]
@@ -449,15 +445,11 @@ def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
         {"source": "确认first", "kind": "write"}, {"source": "再确认second", "kind": "write"}
     )
     verifier.rows = [receipt("first", read_only=False)]
-    verifier.replies = [
-        response(
-            review(
-                goal("确认first", kind="write"),
-                goal("再确认second", goal_id="second", kind="write", evidence_ids=["child-first"]),
-            )
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal("确认first", kind="write"),
+        goal("再确认second", goal_id="second", kind="write", evidence_ids=["child-first"]),
+    )
     assert report["status"] == "unavailable" and "重用" in report["feedback"]
     assert report["error_code"] == "goal_verification_invalid_gap"
     assert verifier.classify(report)[0] == "blocked"
@@ -517,10 +509,7 @@ def test_verifier_treats_code_answer_without_file_request_as_reply(verifier):
 
 def test_unmet_goal_is_named_in_verification_feedback(verifier):
     verifier.rows = []
-    verifier.replies = [
-        response(review(goal("查询first", kind="reply", status="unmet", evidence_ids=[])))
-    ]
-    report = verifier.verify()
+    report = _verify_goals(verifier, goal("查询first", kind="reply", status="unmet", evidence_ids=[]))
     assert not report["accepted"]
     assert "first" in report["feedback"]
 
@@ -534,10 +523,7 @@ def test_kind_downgrade_without_an_original_obligation_cannot_request_id_repair(
         first["goal_id"] = verifier.run.metadata["runtime_goal_contract"]["obligations"]["goals"][
             0
         ]["goal_id"]
-    verifier.replies = [
-        response(review(first, goal("再查询second", evidence_ids=["child-second"])))
-    ]
-    report = verifier.verify()
+    report = _verify_goals(verifier, first, goal("再查询second", evidence_ids=["child-second"]))
     assert not report["accepted"]
     assert "goal_obligation_kind_changed" in report["feedback"]
     assert len(verifier.requests) == 1
@@ -546,10 +532,10 @@ def test_kind_downgrade_without_an_original_obligation_cannot_request_id_repair(
 def test_blocked_goal_review_diagnostics_are_not_chat_copy(verifier):
     from app.application.agent_runtime.chat import runtime_chat_payload
 
-    verifier.replies = [
-        response(review(goal(status="unmet", evidence_ids=[]), feedback="memory-private-test"))
-    ]
-    status, result = verifier.classify(verifier.verify())
+    report = _verify_goals(
+        verifier, goal(status="unmet", evidence_ids=[]), feedback="memory-private-test"
+    )
+    status, result = verifier.classify(report)
     assert status == "blocked"
     assert "memory-private-test" in result["verification_feedback"]
     result["failure_reason"] = result["verification_feedback"]
@@ -622,12 +608,11 @@ def test_bound_business_objective_cannot_pass_without_receipt(verifier, kind):
 
 
 def test_report_revalidation_rejects_tampered_verdict(verifier):
-    verifier.replies = [
-        response(
-            review(goal(), goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]))
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal(),
+        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
+    )
     report["status"], report["accepted"] = "verified", True
     report["report_digest"] = canonical_digest(
         {key: value for key, value in report.items() if key != "report_digest"}
@@ -649,17 +634,13 @@ def test_report_revalidation_rejects_tampered_verdict(verifier):
 def test_non_attachment_review_veto_blocks_completion_and_delivery(
     verifier, disposition, feedback, accepted
 ):
-    verifier.replies = [
-        response(
-            review(
-                goal(),
-                goal("再查询second", goal_id="second"),
-                feedback=feedback,
-                feedback_disposition=disposition,
-            )
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal(),
+        goal("再查询second", goal_id="second"),
+        feedback=feedback,
+        feedback_disposition=disposition,
+    )
     assert report["accepted"] is accepted
     assert verifier.classify(report)[0] == ("completed" if accepted else "blocked")
     if not accepted:

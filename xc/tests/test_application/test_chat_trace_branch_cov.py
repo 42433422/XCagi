@@ -1,26 +1,4 @@
-"""Supplementary branch-coverage tests for chat_trace.py missing branches.
-
-Targets branches not covered by test_chat_trace_cov.py:
-- _trace_safe_value: long string truncation, non-dict fallthrough, dict truncation
-- _iter_payload_dicts: seen-id skip, max-depth skip
-- _iter_llm_trace_payloads: usage dict with model/provider
-- _llm_call_from_trace: cost_units estimation, status normalization, empty trace
-- _extract_llm_calls: None call skip, duplicate skip
-- _refresh_llm_metadata: empty llm_calls
-- _record_llm_usage_entry: failed status, wallet_debit branches, billing statuses
-- _append_llm_calls_to_run: duplicate skip
-- _retrieval_call_from_payload: empty payload
-- _extract_retrieval_calls: None/duplicate skip
-- _refresh_retrieval_metadata: empty calls
-- _append_retrieval_calls_to_run: duplicate skip
-- _has_user_memory_marker: UserMemoryRAG in summary
-- _iter_memory_payloads: nested dict
-- _first_list_value: no list found
-- _memory_reference_from_payload: None branches
-- _extract_memory_references: None/duplicate skip
-- _append_memory_references_to_run: duplicate skip
-- _iter_explicit_artifact_payloads: dict/list/single artifact
-"""
+"""Additional trace, memory and retrieval edge cases."""
 
 from __future__ import annotations
 
@@ -36,24 +14,8 @@ from app.application.agent_orchestrator.run_models import (
     MemoryReference,
     RetrievalCall,
 )
-
-
-@pytest.fixture(autouse=True)
-def _ledger_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "ledger.json"))
-    monkeypatch.delenv("MODEL_USAGE_WALLET_BACKEND", raising=False)
-    monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)
-
-
-def _make_run(**kwargs) -> AgentRun:
-    defaults = {"user_id": "u1", "message": "hi", "status": "running", "intent": "test"}
-    defaults.update(kwargs)
-    return AgentRun(**defaults)
-
-
-# ===========================================================================
-# _trace_safe_value — missing branches [46,48], [53,61], [56,57]
-# ===========================================================================
+from tests.test_application.test_chat_trace_cov import _ledger_env as _ledger_env
+from tests.test_application.test_chat_trace_cov import _make_run
 
 
 class TestTraceSafeValueBranches:
@@ -94,11 +56,6 @@ class TestTraceSafeValueBranches:
         assert isinstance(result, str)
 
 
-# ===========================================================================
-# _iter_payload_dicts — missing branches [115,116], [119,120]
-# ===========================================================================
-
-
 class TestIterPayloadDictsBranches:
     def test_seen_id_skipped(self):
         """Already-seen dict (by id) is skipped (branch 115->116)."""
@@ -137,141 +94,28 @@ class TestIterPayloadDictsBranches:
 # ===========================================================================
 
 
-# ===========================================================================
-# _iter_llm_trace_payloads — missing branches [223,225], [225,216], [225,226]
-# ===========================================================================
+@pytest.mark.parametrize(
+    "payload,found",
+    [
+        ({"usage": "not-a-dict"}, False),
+        ({"usage": {"prompt_tokens": 10}}, False),
+        ({"usage": {"prompt_tokens": 10}, "model": "gpt-4"}, True),
+        ({"usage": {"total_tokens": 5}, "provider": "openai"}, True),
+        ({"usage": {"total_tokens": 5}, "provider_id": "openai"}, True),
+        ({"_xcagi_trace": {"model": "gpt-4", "prompt_tokens": 10}}, True),
+        ({"llm_trace": {"model": "gpt-4"}}, True),
+    ],
+)
+def test_model_identity_required_for_usage_payload(payload, found):
+    rows = list(ct._iter_llm_trace_payloads(payload))
+    assert bool(rows) is found
+    if "model" in payload:
+        assert rows[0]["model"] == payload["model"]
 
 
-class TestIterLlmTracePayloadsBranches:
-    def test_usage_not_dict_skipped(self):
-        """Non-dict usage is skipped (branch 223->225->216)."""
-        payload = {"usage": "not-a-dict"}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) == 0
-
-    def test_usage_dict_without_model_skipped(self):
-        """Usage dict without model/provider is skipped (branch 225->216)."""
-        payload = {"usage": {"prompt_tokens": 10}}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) == 0
-
-    def test_usage_dict_with_model_yielded(self):
-        """Usage dict with model is yielded (branch 225->226)."""
-        payload = {"usage": {"prompt_tokens": 10}, "model": "gpt-4"}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) >= 1
-        assert results[0]["model"] == "gpt-4"
-
-    def test_usage_dict_with_provider_yielded(self):
-        """Usage dict with provider is yielded."""
-        payload = {"usage": {"total_tokens": 5}, "provider": "openai"}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) >= 1
-
-    def test_usage_dict_with_provider_id_yielded(self):
-        """Usage dict with provider_id is yielded."""
-        payload = {"usage": {"total_tokens": 5}, "provider_id": "openai"}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) >= 1
-
-    def test_xcagi_trace_key_yielded(self):
-        """_xcagi_trace key is yielded."""
-        payload = {"_xcagi_trace": {"model": "gpt-4", "prompt_tokens": 10}}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) >= 1
-
-    def test_llm_trace_key_yielded(self):
-        """llm_trace key is yielded."""
-        payload = {"llm_trace": {"model": "gpt-4"}}
-        results = list(ct._iter_llm_trace_payloads(payload))
-        assert len(results) >= 1
-
-
-# ===========================================================================
-# _llm_call_from_trace — missing branches [273,274], [282,283], [285,288], [292,293]
-# ===========================================================================
-
-
-class TestLlmCallFromTraceBranches:
-    def test_cost_units_estimated_when_zero(self):
-        """cost_units estimated when not provided (branch 273->274)."""
-        trace = {"model": "gpt-4", "prompt_tokens": 100, "completion_tokens": 50}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.cost_units > 0
-
-    def test_cost_units_used_when_provided(self):
-        """cost_units used when provided (branch 273 false)."""
-        trace = {"model": "gpt-4", "cost_units": 999}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.cost_units == 999
-
-    def test_unrecognized_status_remains_unknown(self):
-        """Unrecognized provider state cannot manufacture a completed call."""
-        trace = {"model": "gpt-4", "status": "weird"}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.status == "unknown"
-
-    def test_status_failed_preserved(self):
-        """Failed status preserved."""
-        trace = {"model": "gpt-4", "status": "failed", "error": "oops"}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.status == "failed"
-
-    def test_empty_trace_returns_none(self):
-        """Empty trace returns None (branch 285->288)."""
-        result = ct._llm_call_from_trace({})
-        assert result is None
-
-    def test_trace_with_only_error_returns_call(self):
-        """Trace with only error returns a call."""
-        trace = {"error": "something went wrong"}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.error == "something went wrong"
-        assert result.status == "failed"
-
-    def test_call_id_added_when_present(self):
-        """call_id added to kwargs when present (branch 292->293)."""
-        trace = {"model": "gpt-4", "call_id": "call-123"}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.call_id == "call-123"
-
-    def test_call_id_not_added_when_absent(self):
-        """call_id not in kwargs when absent."""
-        trace = {"model": "gpt-4"}
-        result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.status == "completed"
-        # call_id should be auto-generated
-        assert result.call_id  # has a default
-
-    def test_billing_status_defaults_to_metered(self):
-        """billing_status defaults to 'metered' when cost_units > 0."""
-        trace = {"model": "gpt-4", "cost_units": 10}
-        result = ct._llm_call_from_trace(trace)
-        assert result.billing_status == "metered"
-
-    def test_billing_status_defaults_to_unmetered(self):
-        """billing_status defaults to 'unmetered' when no cost_units."""
-        trace = {"model": "gpt-4"}
-        result = ct._llm_call_from_trace(trace)
-        assert result.billing_status == "unmetered"
-
-    def test_billing_source_defaults_to_estimated(self):
-        """billing_source defaults to 'estimated_token_units'."""
-        trace = {"model": "gpt-4"}
-        result = ct._llm_call_from_trace(trace)
-        assert result.billing_source == "estimated_token_units"
-
-
-# ===========================================================================
-# _extract_llm_calls — missing branches [317,318], [320,321]
-# ===========================================================================
+def test_cost_units_estimated_when_zero():
+    trace = {"model": "gpt-4", "prompt_tokens": 100, "completion_tokens": 50}
+    assert ct._llm_call_from_trace(trace).cost_units > 0
 
 
 class TestExtractLlmCallsBranches:
@@ -292,11 +136,6 @@ class TestExtractLlmCallsBranches:
         assert len(result) == 1
 
 
-# ===========================================================================
-# _refresh_llm_metadata — missing branch [338,-327]
-# ===========================================================================
-
-
 class TestRefreshLlmMetadataBranches:
     def test_empty_llm_calls_no_last_call_metadata(self):
         """Empty llm_calls doesn't set llm_provider/llm_model (branch 338 false)."""
@@ -313,108 +152,6 @@ class TestRefreshLlmMetadataBranches:
         ct._refresh_llm_metadata(run)
         assert run.metadata["llm_provider"] == "openai"
         assert run.metadata["llm_model"] == "gpt-4"
-
-
-# ===========================================================================
-# _record_llm_usage_entry — missing branches [352,353], [400,402], [437,438]
-# ===========================================================================
-
-
-class TestRecordLlmUsageEntryBranches:
-    def test_failed_status_returns_none(self):
-        """Failed status returns None (branch 352->353)."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="failed", error="err")
-        result = ct._record_llm_usage_entry(run, call)
-        assert result is None
-
-    def test_wallet_debit_empty_skips_metadata(self):
-        """Empty wallet_debit doesn't add to call metadata (branch 400 false)."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="completed", cost_units=5)
-        with patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_rec:
-            mock_rec.return_value = {
-                "billing_status": "recorded",
-                "cost_units": 5,
-                "wallet_debit": None,
-            }
-            result = ct._record_llm_usage_entry(run, call)
-        assert result is not None
-        assert "wallet_debit" not in call.metadata
-
-    def test_billing_status_market_debit_failed(self):
-        """billing_status=market_debit_failed sets run to failed (branch 437->438)."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="completed", cost_units=5)
-        with patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_rec:
-            mock_rec.return_value = {
-                "billing_status": "market_debit_failed",
-                "cost_units": 5,
-                "wallet_debit": {},
-            }
-            ct._record_llm_usage_entry(run, call)
-        assert run.status == "failed"
-        assert "wallet debit failed" in run.error.lower()
-
-    def test_billing_status_recorded(self):
-        """billing_status=recorded adds billing.recorded event."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="completed", cost_units=5)
-        with patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_rec:
-            mock_rec.return_value = {
-                "billing_status": "recorded",
-                "cost_units": 5,
-                "wallet_debit": {},
-            }
-            ct._record_llm_usage_entry(run, call)
-        events = [e for e in run.events if e.event_type == "billing.recorded"]
-        assert len(events) >= 1
-
-    def test_billing_status_debited_with_balance(self):
-        """billing_status=debited with wallet balance sets metadata."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="completed", cost_units=5)
-        with patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_rec:
-            mock_rec.return_value = {
-                "billing_status": "debited",
-                "cost_units": 5,
-                "wallet_debit": {
-                    "balance_after_units": 1000,
-                    "balance_after_yuan": 9.9,
-                },
-            }
-            ct._record_llm_usage_entry(run, call)
-        assert run.metadata["model_wallet_balance_units"] == 1000
-        assert run.metadata["model_wallet_balance_yuan"] == 9.9
-
-    def test_billing_status_insufficient_balance(self):
-        """billing_status=insufficient_balance sets run to failed."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="completed", cost_units=5)
-        with patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_rec:
-            mock_rec.return_value = {
-                "billing_status": "insufficient_balance",
-                "cost_units": 5,
-                "wallet_debit": {"balance_after_units": 0},
-            }
-            ct._record_llm_usage_entry(run, call)
-        assert run.status == "failed"
-        assert "insufficient" in run.error.lower()
-
-    def test_record_model_usage_error_swallowed(self):
-        """RECOVERABLE_ERRORS from record_model_usage are swallowed."""
-        run = _make_run()
-        call = LLMCall(provider_id="openai", model="gpt-4", status="completed", cost_units=5)
-        with patch("app.infrastructure.billing.model_usage.record_model_usage") as mock_rec:
-            mock_rec.side_effect = ConnectionError("ledger down")
-            result = ct._record_llm_usage_entry(run, call)
-        assert result is None
-        assert run.metadata["model_usage_ledger_status"] == "failed"
-
-
-# ===========================================================================
-# _append_llm_calls_to_run — missing branch [450,451]
-# ===========================================================================
 
 
 class TestAppendLlmCallsToRunBranches:
@@ -435,11 +172,6 @@ class TestAppendLlmCallsToRunBranches:
             ct._append_llm_calls_to_run(run, [call])
         assert len(run.llm_calls) == 1
         mock_rec.assert_called_once()
-
-
-# ===========================================================================
-# _retrieval_call_from_payload — missing branch [542,543]
-# ===========================================================================
 
 
 class TestRetrievalCallFromPayloadBranches:
@@ -495,11 +227,6 @@ class TestRetrievalCallFromPayloadBranches:
         assert result.top_k == 3
 
 
-# ===========================================================================
-# _extract_retrieval_calls — missing branches [592,593], [595,596]
-# ===========================================================================
-
-
 class TestExtractRetrievalCallsBranches:
     def test_none_call_skipped(self):
         """None call is skipped (branch 592->593)."""
@@ -513,11 +240,6 @@ class TestExtractRetrievalCallsBranches:
         payload = {"data": item, "result": item}
         result = ct._extract_retrieval_calls(payload)
         assert len(result) <= 1
-
-
-# ===========================================================================
-# _refresh_retrieval_metadata — missing branch [606,-602]
-# ===========================================================================
 
 
 class TestRefreshRetrievalMetadataBranches:
@@ -540,11 +262,6 @@ class TestRefreshRetrievalMetadataBranches:
         assert run.metadata["retrieval_source"] == "dataset1"
 
 
-# ===========================================================================
-# _append_retrieval_calls_to_run — missing branch [616,617]
-# ===========================================================================
-
-
 class TestAppendRetrievalCallsToRunBranches:
     def test_duplicate_call_skipped(self):
         """Duplicate retrieval call is skipped (branch 616->617)."""
@@ -560,11 +277,6 @@ class TestAppendRetrievalCallsToRunBranches:
         call = RetrievalCall(query="q", retriever="rag", source="s", chunks=[], citations=[])
         ct._append_retrieval_calls_to_run(run, [call])
         assert len(run.retrieval_calls) == 1
-
-
-# ===========================================================================
-# _has_user_memory_marker — missing branch [690,691]
-# ===========================================================================
 
 
 class TestHasUserMemoryMarkerBranches:
@@ -603,11 +315,6 @@ class TestHasUserMemoryMarkerBranches:
         assert ct._has_user_memory_marker({"userMemoryError": "err"}) is True
 
 
-# ===========================================================================
-# _iter_memory_payloads — missing branch [707,708]
-# ===========================================================================
-
-
 class TestIterMemoryPayloadsBranches:
     def test_nested_dict_yielded(self):
         """Nested user_memory_rag dict is yielded (branch 707->708)."""
@@ -637,11 +344,6 @@ class TestIterMemoryPayloadsBranches:
         assert results[0] == payload
 
 
-# ===========================================================================
-# _first_list_value — missing branches [712,716], [714,712]
-# ===========================================================================
-
-
 class TestFirstListValueBranches:
     def test_no_list_found_returns_empty(self):
         """No list value found returns empty list (branch 712->716)."""
@@ -662,11 +364,6 @@ class TestFirstListValueBranches:
         """Empty list is returned as-is."""
         result = ct._first_list_value({"key1": []}, ("key1",))
         assert result == []
-
-
-# ===========================================================================
-# _memory_reference_from_payload — missing branches [757,758], [759,760]
-# ===========================================================================
 
 
 class TestMemoryReferenceFromPayloadBranches:
@@ -714,11 +411,6 @@ class TestMemoryReferenceFromPayloadBranches:
         assert result is not None
 
 
-# ===========================================================================
-# _extract_memory_references — missing branches [816,817], [819,820]
-# ===========================================================================
-
-
 class TestExtractMemoryReferencesBranches:
     def test_none_reference_skipped(self):
         """None reference is skipped (branch 816->817)."""
@@ -732,11 +424,6 @@ class TestExtractMemoryReferencesBranches:
         payload = {"data": item, "result": item}
         result = ct._extract_memory_references(payload)
         assert len(result) <= 1
-
-
-# ===========================================================================
-# _append_memory_references_to_run — missing branch [843,844]
-# ===========================================================================
 
 
 class TestAppendMemoryReferencesToRunBranches:
@@ -758,11 +445,6 @@ class TestAppendMemoryReferencesToRunBranches:
         )
         ct._append_memory_references_to_run(run, [ref])
         assert len(run.memory_references) == 1
-
-
-# ===========================================================================
-# _iter_explicit_artifact_payloads — missing branches [891,892], [893,894]
-# ===========================================================================
 
 
 class TestIterExplicitArtifactPayloadsBranches:
@@ -795,11 +477,6 @@ class TestIterExplicitArtifactPayloadsBranches:
         payload = {"other": "value"}
         results = list(ct._iter_explicit_artifact_payloads(payload))
         assert len(results) == 0
-
-
-# ===========================================================================
-# _coerce_trace_int / _coerce_trace_float
-# ===========================================================================
 
 
 class TestCoerceTraceInt:
@@ -837,11 +514,6 @@ class TestCoerceTraceFloat:
 
     def test_int_returns_float(self):
         assert ct._coerce_trace_float(5) == 5.0
-
-
-# ===========================================================================
-# _payload_data
-# ===========================================================================
 
 
 class TestPayloadData:

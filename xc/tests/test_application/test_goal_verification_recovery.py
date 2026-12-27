@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from app.application.agent_orchestrator import stale_run_reconciler
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import goal_verification_task as checkpoint
 from app.application.agent_runtime.verification_budget import JOB_KEY
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from app.domain.task_lifecycle.control import SessionBook
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import _finish as _finish
@@ -90,9 +95,6 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
         finish = xiaox_runtime.finish_verification
 
         def capture_before_finalize(store, run_id, **kwargs):
-            from app.db.models.agent import AgentTaskExecutionRecord
-            from app.domain.task_lifecycle.control import SessionBook
-
             if after_commit:
                 if fault.endswith("_after_blocked"):
                     store.update(
@@ -243,6 +245,28 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     return state
 
 
+def _stored_receipts(state):
+    return XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id)
+
+
+def _due_without_execution(state, monkeypatch):
+    _forbid_execution(monkeypatch)
+    _make_due(state)
+    return state
+
+
+def _startup_scan(monkeypatch):
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
+    return stale_run_reconciler.reconcile_stale_running_runs()
+
+
+def _corrupt_payload(state, run):
+    with state.actor.factory.begin() as db:
+        db.get(AgentRunRecord, run.run_id).payload_json = json.dumps(
+            run.to_dict(), ensure_ascii=False
+        )
+
+
 def _make_due(state):
     XiaoxBindingStore(state.repository).update(
         state.parent_id,
@@ -277,9 +301,7 @@ def test_settled_timeout_recovers_only_verification_and_original_business_receip
     pending_business_review,
     monkeypatch,
 ):
-    state = pending_business_review
-    _forbid_execution(monkeypatch)
-    _make_due(state)
+    state = _due_without_execution(pending_business_review, monkeypatch)
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
     assert checkpoint.enqueue_pending_goal_verifications(repository=reopened) == 1
     saved = state.drain(state.parent_id)
@@ -310,9 +332,7 @@ def test_concurrent_recovery_scanners_publish_one_original_queue_request(
 ):
     from app.infrastructure.xiaox import queued_runtime
 
-    state = pending_business_review
-    _forbid_execution(monkeypatch)
-    _make_due(state)
+    state = _due_without_execution(pending_business_review, monkeypatch)
     barrier = threading.Barrier(2)
     enqueue = queued_runtime.enqueue_resume
 
@@ -395,9 +415,7 @@ def test_unknown_model_charge_does_not_schedule_another_review_or_business_actio
     pending_business_review,
     monkeypatch,
 ):
-    state = pending_business_review
-    _forbid_execution(monkeypatch)
-    _make_due(state)
+    state = _due_without_execution(pending_business_review, monkeypatch)
     parent = state.repository.get(state.parent_id)
     assert parent.metadata["xiaox_runtime"]["model_reconciliation_required"] is True
     assert any(
@@ -416,9 +434,7 @@ def test_unknown_model_charge_does_not_schedule_another_review_or_business_actio
     assert after.metadata["xiaox_runtime"]["model_requests"] == before
     assert not after.final_output["xiaox_result"]["business_completed"]
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
-    assert (
-        XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
-    )
+    assert _stored_receipts(state) == state.original_rows
 
 
 @pytest.mark.parametrize("control", ["cancel", "pause", "revoke_actor"])
@@ -427,9 +443,7 @@ def test_recovery_queue_rechecks_controls_without_dispatch(
 ):
     from app.db.models.user import User
 
-    state = pending_business_review
-    _forbid_execution(monkeypatch)
-    _make_due(state)
+    state = _due_without_execution(pending_business_review, monkeypatch)
     if control in {"cancel", "pause"}:
         state.repository.request_task_control(
             state.parent_id,
@@ -448,11 +462,6 @@ def test_recovery_queue_rechecks_controls_without_dispatch(
 
 def _restore_last_pre_crash_commit(state):
     """Restore the actual SQL snapshot captured before any runtime finalization."""
-    import json
-    from datetime import UTC, datetime, timedelta
-
-    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.control import SessionBook
 
     original = copy.deepcopy(state.crash_run)
     metadata = original.metadata["xiaox_runtime"]
@@ -488,20 +497,16 @@ def _restore_last_pre_crash_commit(state):
 def test_startup_and_new_queue_lease_recover_a_process_loss_after_settled_review_response(
     pending_business_review, monkeypatch
 ):
-    from app.application.agent_orchestrator import stale_run_reconciler
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 
     state = pending_business_review
     before = _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
-    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
-    assert stale_run_reconciler.reconcile_stale_running_runs() == 0
+    assert _startup_scan(monkeypatch) == 0
     assert state.repository.get(state.parent_id).status == "running"
     old_count = state.queue.get(state.parent_id).execution_count
     recovered = state.queue.claim("restarted-verifier", lease_seconds=120)
     if recovered is None:
-        from app.domain.task_lifecycle.control import SessionBook
-
         with state.actor.factory() as db:
             current = SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)
         pytest.fail(str({"original_control": state.crash_control, "current_control": current}))
@@ -526,17 +531,13 @@ def test_startup_and_new_queue_lease_recover_a_process_loss_after_settled_review
     assert after.metadata["xiaox_runtime"]["active_seconds"] < 120
     assert state.queue.get(state.parent_id).state == "succeeded"
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
-    assert (
-        XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
-    )
+    assert _stored_receipts(state) == state.original_rows
 
 
 @pytest.mark.parametrize("pending_business_review", ["direct_process_loss"], indirect=True)
 def test_startup_parks_expired_synchronous_review_then_original_scanner_recovers(
     pending_business_review, monkeypatch
 ):
-    from app.application.agent_orchestrator import stale_run_reconciler
-
     state = pending_business_review
     _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
@@ -559,11 +560,8 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
     pending_business_review, monkeypatch, fault
 ):
     from contextlib import contextmanager
-    from datetime import datetime, timedelta
 
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-    from app.db.models.agent import AgentRunRecord
-    from app.domain.task_lifecycle.control import SessionBook
     from app.infrastructure.xiaox.queued_runtime import (
         _ClaimedRuntimeRepository,
         recover_abandoned_goal_verification,
@@ -653,14 +651,11 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
 def test_process_loss_does_not_clear_an_unknown_model_charge_or_start_a_new_review(
     pending_business_review, monkeypatch
 ):
-    from app.application.agent_orchestrator import stale_run_reconciler
-
     state = pending_business_review
     original = _restore_last_pre_crash_commit(state)
     before = copy.deepcopy(original.metadata["xiaox_runtime"]["model_requests"])
     _forbid_execution(monkeypatch)
-    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
-    assert stale_run_reconciler.reconcile_stale_running_runs() == 0
+    assert _startup_scan(monkeypatch) == 0
     after = state.drain(state.parent_id)
     assert after.final_output["xiaox_result"]["reconciliation_required"] is True
     assert after.metadata["xiaox_runtime"]["model_requests"] == before
@@ -674,8 +669,6 @@ def test_process_loss_does_not_clear_an_unknown_model_charge_or_start_a_new_revi
 def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
     pending_business_review, monkeypatch, exhausted
 ):
-    from app.application.agent_orchestrator import stale_run_reconciler
-
     state = pending_business_review
     # The same last pre-crash write is replayed with the already-consumed recovery
     # count. No goal, response, ledger receipt or billing row is changed.
@@ -693,8 +686,7 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
         assert runtime["active_seconds"] >= limit
     _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
-    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
-    assert stale_run_reconciler.reconcile_stale_running_runs() == 0
+    assert _startup_scan(monkeypatch) == 0
     after = state.drain(state.parent_id)
     job = after.metadata[JOB_KEY]
     assert job["state"] == "blocked" and job["attempts"] == (3 if exhausted == "attempts" else 1)
@@ -714,8 +706,6 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
 def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_alone(
     pending_business_review, monkeypatch, tamper
 ):
-    from app.domain.task_lifecycle.control import SessionBook
-
     state = pending_business_review
     _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
@@ -724,10 +714,6 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
     assert call["receipt"]["verified"] is True
     damaged_child = None
     if tamper in {"child_output", "child_parent"}:
-        import json
-
-        from app.db.models.agent import AgentRunRecord
-
         child = state.repository.get(call["child_run_id"])
         if tamper == "child_output":
             child.tool_calls[0].output["success"] = False
@@ -735,24 +721,14 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
             child.metadata["runtime_context"]["parent_run_id"] = "another-original-parent"
         # Ordinary saves reject changed verified receipts and parent identity.
         # Inject storage corruption to exercise the original recovery reader.
-        with state.actor.factory.begin() as db:
-            db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(
-                child.to_dict(), ensure_ascii=False
-            )
+        _corrupt_payload(state, child)
         damaged_child = child.to_dict()
     elif tamper == "intent":
-        import json
-
-        from app.db.models.agent import AgentRunRecord
-
         call["params"]["unit_name"] = "a-different-business-intent"
         call["fingerprint"] = canonical_digest(
             {key: call[key] for key in ("tool_id", "action", "params")}
         )
-        with state.actor.factory.begin() as db:
-            db.get(AgentRunRecord, parent.run_id).payload_json = json.dumps(
-                parent.to_dict(), ensure_ascii=False
-            )
+        _corrupt_payload(state, parent)
     else:
         with state.actor.factory.begin() as db:
             book = SessionBook(db)
@@ -787,8 +763,6 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
 def test_committed_review_recovers_after_process_loss_before_runtime_finalization(
     pending_business_review, monkeypatch
 ):
-    from app.application.agent_orchestrator import stale_run_reconciler
-
     state = pending_business_review
     original_state = state.crash_run.metadata[JOB_KEY]["state"]
     if original_state == "verified":
@@ -797,15 +771,12 @@ def test_committed_review_recovers_after_process_loss_before_runtime_finalizatio
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     original = _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
-    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
-    assert stale_run_reconciler.reconcile_stale_running_runs() == 0
+    assert _startup_scan(monkeypatch) == 0
     saved = state.drain(state.parent_id)
     result = saved.final_output["xiaox_result"]
     assert len(state.transports) == len(state.model_requests) == 1
     assert len(state.dispatches) == len(state.original_rows)
-    assert (
-        XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
-    )
+    assert _stored_receipts(state) == state.original_rows
     if original_state == "blocked":
         assert saved.metadata[JOB_KEY]["state"] == "blocked"
         assert not result["ok"] and result["retryable"] is False
@@ -828,8 +799,6 @@ def test_committed_review_recovers_after_process_loss_before_runtime_finalizatio
 def test_committed_gap_report_recovers_to_original_compensation_without_repeating_the_write(
     pending_business_review, monkeypatch
 ):
-    from app.application.agent_orchestrator import stale_run_reconciler
-
     state = pending_business_review
     assert state.crash_run.metadata[JOB_KEY]["state"] == "needs_work"
     original = _restore_last_pre_crash_commit(state)
@@ -844,8 +813,7 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
     )
     state.script = lambda _binding, _text: "该客户用于记录业务往来；原客户已创建并核验。"
     state.review = lambda prompt: _review_customer_and_purpose(prompt, state.inventory_requirements)
-    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
-    assert stale_run_reconciler.reconcile_stale_running_runs() == 0
+    assert _startup_scan(monkeypatch) == 0
     saved = state.drain(state.parent_id)
     assert write_attempts == [], "compensation must not attempt another business write"
     assert saved.final_output["xiaox_result"]["business_completed"] is True, saved.final_output
@@ -865,9 +833,7 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
         saved.metadata["xiaox_runtime"]["thread_id"]
         == original.metadata["xiaox_runtime"]["thread_id"]
     )
-    assert (
-        XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
-    )
+    assert _stored_receipts(state) == state.original_rows
 
 
 def test_capacity_on_delivery_keeps_the_original_reason(dynamic_chat_runtime, monkeypatch):

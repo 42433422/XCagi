@@ -1,6 +1,9 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI compared usage and recovery in core/src/{rollout_budget,agent/control/budget,
+session/rollout_reconstruction}.rs and ext/goal/src/runtime.rs. XCAGI keeps exact
+integer charges, per-child settlement and independent delivery evidence.
 XCAGI compared retry and approval policy in protocol/src/error.rs and
 core/src/tools/orchestrator.rs with core/src/tools/{context,handlers/mcp}.rs.
 Recovery also checks original effects, child scope and independent readback.

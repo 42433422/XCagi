@@ -10,6 +10,9 @@ import copy
 from collections.abc import Callable
 from typing import Any
 
+from xcagi_core import refresh_ai_cost
+
+from app.application.agent_orchestrator.run_model_support import project_llm_totals
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
@@ -283,9 +286,7 @@ class RunUsageLedger:
     def refresh_run_cost_metadata(self, run: AgentRun) -> None:
         run.metadata["tool_call_count"] = len(run.tool_calls)
         run.metadata["cost_units_total"] = self.cost_units_total(run)
-        run.metadata["ai_cost_units_total"] = int(run.metadata["cost_units_total"]) + int(
-            run.metadata.get("llm_cost_units_total") or 0
-        )
+        refresh_ai_cost(run.metadata)
         self.dependencies.refresh_budget(run)
 
     @staticmethod
@@ -308,25 +309,13 @@ class RunUsageLedger:
     def append_llm_summary_to_final_output(run: AgentRun) -> None:
         final_output = dict(run.final_output or {})
         if run.llm_calls:
-            final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
-            final_output["llm_token_total"] = run.metadata.get("llm_token_total", 0)
-            final_output["llm_cost_units_total"] = run.metadata.get("llm_cost_units_total", 0)
+            project_llm_totals(run, final_output)
         if "tool_usage_entry_count" in run.metadata:
-            final_output["tool_usage_entry_count"] = run.metadata.get("tool_usage_entry_count", 0)
-            final_output["tool_usage_cost_units_total"] = run.metadata.get(
-                "tool_usage_cost_units_total", 0
-            )
-            final_output["tool_usage_ledger_status"] = run.metadata.get(
-                "tool_usage_ledger_status", ""
-            )
+            for key in ("tool_usage_entry_count", "tool_usage_cost_units_total", "tool_usage_ledger_status"):
+                final_output[key] = run.metadata.get(key, "" if key.endswith("_status") else 0)
         if "tool_usage_refund_status" in run.metadata or "tool_usage_refund_count" in run.metadata:
-            final_output["tool_usage_refund_count"] = run.metadata.get("tool_usage_refund_count", 0)
-            final_output["tool_usage_refund_cost_units_total"] = run.metadata.get(
-                "tool_usage_refund_cost_units_total", 0
-            )
-            final_output["tool_usage_refund_status"] = run.metadata.get(
-                "tool_usage_refund_status", ""
-            )
+            for key in ("tool_usage_refund_count", "tool_usage_refund_cost_units_total", "tool_usage_refund_status"):
+                final_output[key] = run.metadata.get(key, "" if key.endswith("_status") else 0)
         final_output["ai_cost_units_total"] = run.metadata.get("ai_cost_units_total", 0)
         run.final_output = final_output
 

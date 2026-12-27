@@ -26,6 +26,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from httpx_sse import EventSource
+from xcagi_core import settle_child_cost
 
 from app.build_identity import build_identity
 from app.infrastructure.llm.response_completion import strict_json_loads
@@ -862,26 +863,8 @@ def apply_record_call(
         # retain their inputs, and aliases below still receive separate copies.
         call["receipt"] = copy.deepcopy(receipt) if observed_aliases is None else receipt
         call["state"] = str(receipt.get("status") or "unknown")
-        amount = receipt.get("ai_cost_units_total", 0)
-        if type(amount) is not int or amount < 0:
+        if not settle_child_cost(run.metadata, call, receipt):
             raise XiaoxBindingError("evidence_mismatch", "业务任务计费回执无效")
-        delta = max(amount - int(call.get("accounted_cost_units") or 0), 0)
-        reserve = int(call.get("reservation_units") or 0)
-        release = min(reserve, delta)
-        if call["state"] in {"completed", "failed", "cancelled", "rejected", "blocked"}:
-            release = reserve
-            call["reservation_state"] = "settled"
-        call["reservation_units"] = reserve - release
-        call["accounted_cost_units"] = max(amount, int(call.get("accounted_cost_units") or 0))
-        run.metadata["reserved_cost_units"] = max(
-            int(run.metadata.get("reserved_cost_units") or 0) - release, 0
-        )
-        run.metadata["ai_cost_units_total"] = (
-            int(run.metadata.get("ai_cost_units_total") or 0) + delta
-        )
-        from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
-
-        refresh_ai_budget_metadata(run)
         if call["state"] == "unknown":
             run.metadata["non_retryable"] = True
             run.metadata["recovery"] = {"state": "manual_reconciliation_required"}

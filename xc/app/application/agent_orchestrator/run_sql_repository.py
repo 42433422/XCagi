@@ -296,6 +296,7 @@ def _valid_planning_replacement(run: AgentRun, previous: AgentRun) -> bool:
 def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
     from app.application.agent_orchestrator.run_model_support import (
         merge_llm_call,
+        project_llm_totals,
         refresh_llm_totals,
     )
     from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
@@ -334,11 +335,7 @@ def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
         # Refresh projections after terminal-output preservation. They are
         # derived from the retained receipts, never independent state writers.
         previous_output = previous.final_output if previous is not None else {}
-        if "llm_calls" in run.final_output or "llm_calls" in previous_output:
-            run.final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
-        for key in ("llm_token_total", "llm_cost_units_total", "ai_cost_units_total"):
-            if key in run.final_output or key in previous_output:
-                run.final_output[key] = run.metadata[key]
+        project_llm_totals(run, run.final_output, retained=previous_output)
 
 
 def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, cas: bool) -> None:

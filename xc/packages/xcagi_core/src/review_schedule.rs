@@ -236,7 +236,7 @@ fn malformed_goal_checkpoint(metadata: &Value<'_>, keys: &Bound<'_, PyTuple>) ->
 
 // Bind optional hierarchy only when present. Null and absent are distinct.
 #[pyfunction]
-fn review_input_identity<'py>(source: &Row<'py>) -> PyResult<Row<'py>> {
+pub(crate) fn review_input_identity<'py>(source: &Row<'py>) -> PyResult<Row<'py>> {
     let identity = PyDict::new(source.py());
     for key in ["goal_digest", "evidence_digest", "response_digest"] {
         identity.set_item(key, source.get_item(key)?)?;
@@ -266,7 +266,7 @@ fn review_response_matches(
 // Supplied by the host for each observation. Never cache a prior budget or lease.
 type Policy<'py> = (Value<'py>, Value<'py>, Value<'py>);
 type Decision = (&'static str, &'static str);
-const ATTEMPT_LIMIT: u8 = 3;
+pub(crate) const ATTEMPT_LIMIT: u8 = 3;
 const EXHAUSTED: Decision = ("blocked", "goal_verification_budget_exhausted");
 
 fn spent(runtime: &Row<'_>, reserve: &Value<'_>) -> PyResult<bool> {
@@ -302,7 +302,7 @@ fn replayable(
 // continuation. Even an otherwise eligible XCAGI task may only replay a paid
 // response once its original allocation is spent.
 #[pyfunction]
-fn review_recovery(
+pub(crate) fn review_recovery(
     job: &Value<'_>,
     meta: &Row<'_>,
     runtime: &Value<'_>,

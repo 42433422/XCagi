@@ -31,6 +31,10 @@ mod configuration;
 mod context;
 pub mod contract_samples;
 #[cfg(feature = "python")]
+mod cost;
+#[cfg(feature = "python")]
+mod development;
+#[cfg(feature = "python")]
 mod dimensions;
 #[cfg(feature = "python")]
 mod discovery;
@@ -56,6 +60,8 @@ mod failure;
 mod feedback;
 #[cfg(feature = "python")]
 mod goal_admission;
+#[cfg(feature = "python")]
+mod goal_receipts;
 #[cfg(feature = "python")]
 mod hierarchy;
 #[cfg(feature = "python")]
@@ -94,6 +100,8 @@ mod relations;
 pub mod repair;
 #[cfg(feature = "python")]
 mod request;
+#[cfg(feature = "python")]
+mod reverify;
 #[cfg(feature = "python")]
 mod review_batches;
 #[cfg(feature = "python")]
@@ -282,6 +290,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     lifecycle::register(m)?;
     agent_turn::register(m)?;
+    goal_receipts::register(m)?;
+    reverify::register(m)?;
+    development::register(m)?;
+    cost::register(m)?;
     failure::register(m)?;
     surface::register(m)?;
     audit::register(m)?;

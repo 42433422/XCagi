@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from xcagi_core import refresh_ai_cost
+
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from .run_model_support import (
     merge_llm_call,
     normalize_call_status,
+    project_llm_totals,
     recorded_llm_usage,
     refresh_llm_totals,
 )
@@ -243,13 +246,9 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
     )
     if wallet_debit:
         call.metadata["wallet_debit"] = wallet_debit
-    run.metadata["model_usage_ledger_status"] = "recorded"
-    run.metadata["model_usage_entry_count"] = (
-        int(run.metadata.get("model_usage_entry_count") or 0) + 1
-    )
-    run.metadata["model_usage_cost_units_total"] = int(
-        run.metadata.get("model_usage_cost_units_total") or 0
-    ) + int(entry.get("cost_units") or 0)
+    from .run_usage import RunUsageLedger
+
+    RunUsageLedger.refresh_model_usage_metadata(run, entry)
     event_payload = {
         "usage_id": entry.get("usage_id"),
         "call_id": call.call_id,
@@ -295,9 +294,7 @@ class ModelUsageRecorder:
         self.refresh_budget = refresh_budget
 
     def refresh_cost(self, run: AgentRun) -> None:
-        run.metadata["ai_cost_units_total"] = int(run.metadata.get("cost_units_total") or 0) + int(
-            run.metadata.get("llm_cost_units_total") or 0
-        )
+        refresh_ai_cost(run.metadata)
         self.refresh_budget(run)
 
     def refresh(self, run: AgentRun) -> None:
@@ -347,8 +344,5 @@ class ModelUsageRecorder:
             return
         final_output = dict(run.final_output or {})
         self.refresh_cost(run)
-        final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
-        final_output["llm_token_total"] = run.metadata.get("llm_token_total", 0)
-        final_output["llm_cost_units_total"] = run.metadata.get("llm_cost_units_total", 0)
-        final_output["ai_cost_units_total"] = run.metadata.get("ai_cost_units_total", 0)
+        project_llm_totals(run, final_output)
         run.final_output = final_output

@@ -132,6 +132,14 @@ def _large_sql_review(review_task, verifier=None, *, hierarchy=False):
     )
 
 
+def _verify_saved(state, verifier, *, binding=None, **options):
+    if binding is None:
+        binding = state.store.get(state.run_id)
+    return verify_runtime_goal(
+        binding, verifier.config, rows=getattr(state, "rows", []), output=state.output, **options
+    )
+
+
 @pytest.mark.parametrize("crash_at", ["batch_completed", "response_received"])
 @pytest.mark.parametrize("hierarchy", [False, True])
 def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_calls(
@@ -159,13 +167,7 @@ def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_c
             raise ProcessLost("lost coordinator at a persisted batch boundary")
 
     with pytest.raises(ProcessLost):
-        verify_runtime_goal(
-            state.store.get(state.run_id),
-            verifier.config,
-            rows=state.rows,
-            output=state.output,
-            on_progress=progress,
-        )
+        _verify_saved(state, verifier, on_progress=progress)
     calls_before = len(verifier.requests)
     assert calls_before == (1 if crash_at == "batch_completed" else 2)
     interrupt_review(state)
@@ -180,11 +182,8 @@ def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_c
             == job["hierarchy_digest"]
         )
     replay = job["progress"] if crash_at == "response_received" else None
-    report = verify_runtime_goal(
-        reopened.get(state.run_id),
-        verifier.config,
-        rows=state.rows,
-        output=state.output,
+    report = _verify_saved(
+        state, verifier, binding=reopened.get(state.run_id),
         replay_response=replay,
         on_progress=lambda value: save_progress(state, value, store=reopened, job=job),
     )
@@ -215,13 +214,7 @@ def test_persisted_source_batches_reject_changed_input_or_revoked_authority(
             raise ProcessLost("persisted first batch")
 
     with pytest.raises(ProcessLost):
-        verify_runtime_goal(
-            state.store.get(state.run_id),
-            verifier.config,
-            rows=[],
-            output=state.output,
-            on_progress=progress,
-        )
+        _verify_saved(state, verifier, on_progress=progress)
     assert len(verifier.requests) == 1
     binding = state.store.get(state.run_id)
     rows, output = [], state.output
@@ -260,6 +253,33 @@ REPAIR_TASK = {
 }
 
 
+def _duplicate_id_replies(*, original_status="satisfied", changed_verdict=False):
+    original = review(
+        goal("解释库存的含义", kind="reply", evidence_ids=["response"]),
+        goal("注明统计口径", kind="constraint", status=original_status, evidence_ids=["response"]),
+    )
+    corrected = copy.deepcopy(original)
+    original["goals"][1]["goal_id"] = original["goals"][0]["goal_id"]
+    if changed_verdict:
+        corrected["goals"][1]["status"] = "satisfied"
+    return [response(original), response(corrected)]
+
+
+def _reserve_retry(state, *, validate=False):
+    consumed = False
+
+    def reserve(run, metadata):
+        nonlocal consumed
+        if validate:
+            state.store._validate_current(run, metadata, state.generation)
+        consumed = metadata.get("goal_format_retry_used", False) is False
+        if consumed:
+            metadata["goal_format_retry_used"] = True
+
+    state.store.update(state.run_id, reserve)
+    return consumed
+
+
 @pytest.mark.parametrize("review_task", [REPAIR_TASK], indirect=True)
 @pytest.mark.parametrize("changed_verdict", [False, True])
 @pytest.mark.parametrize("replay_origin", ["progress", "gateway"])
@@ -267,20 +287,7 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
     review_task, verifier, changed_verdict, replay_origin
 ):
     state = review_task
-    original = review(
-        goal("解释库存的含义", kind="reply", evidence_ids=["response"]),
-        goal(
-            "注明统计口径",
-            kind="constraint",
-            status="unmet",
-            evidence_ids=["response"],
-        ),
-    )
-    corrected = copy.deepcopy(original)
-    original["goals"][1]["goal_id"] = original["goals"][0]["goal_id"]
-    if changed_verdict:
-        corrected["goals"][1]["status"] = "satisfied"
-    verifier.replies = [response(original), response(corrected)]
+    verifier.replies = _duplicate_id_replies(original_status="unmet", changed_verdict=changed_verdict)
 
     def observed_request(_request):
         if len(verifier.requests) == 2:
@@ -289,18 +296,6 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
             assert saved["review_repair"] == saved["progress"]["review_repair"]
 
     verifier.observe_request = observed_request
-
-    def reserve_retry():
-        consumed = False
-
-        def reserve(_run, metadata):
-            nonlocal consumed
-            consumed = metadata.get("goal_format_retry_used", False) is False
-            if consumed:
-                metadata["goal_format_retry_used"] = True
-
-        state.store.update(state.run_id, reserve)
-        return consumed
 
     def progress(value):
         if (
@@ -332,13 +327,8 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
             raise ProcessLost("crash after saving correction, before comparing verdicts")
 
     with pytest.raises(ProcessLost):
-        verify_runtime_goal(
-            state.store.get(state.run_id),
-            verifier.config,
-            rows=[],
-            output=state.output,
-            consume_format_retry=reserve_retry,
-            on_progress=progress,
+        _verify_saved(
+            state, verifier, consume_format_retry=lambda: _reserve_retry(state), on_progress=progress
         )
     assert len(verifier.requests) == 2
     interrupt_review(state)
@@ -362,12 +352,8 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
                 key: job[key] for key in ("goal_digest", "evidence_digest", "response_digest")
             },
         }
-    result = verify_runtime_goal(
-        reopened.get(state.run_id),
-        verifier.config,
-        rows=[],
-        output=state.output,
-        replay_response=replay,
+    result = _verify_saved(
+        state, verifier, binding=reopened.get(state.run_id), replay_response=replay
     )
 
     assert not result["accepted"]
@@ -380,6 +366,29 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
     assert result["attempts"][0]["replayed_settled_response"]
     assert reopened.get(state.run_id).metadata["goal_format_retry_used"] is True
     assert reopened.get(state.run_id).run.tool_calls == []
+
+
+def _resign(context):
+    context["digest"] = canonical_digest(
+        {key: value for key, value in context.items() if key != "digest"}
+    )
+
+
+def _verify_detached(verifier, **options):
+    return verify_runtime_goal(
+        XiaoxBinding(verifier.run), verifier.config,
+        rows=verifier.rows, output=verifier.output, **options,
+    )
+
+
+def _replay(identity, raw):
+    return {
+        "state": "response_received",
+        "verifier_version": VERIFIER_VERSION,
+        "input": identity,
+        "response": raw,
+        "response_digest": canonical_digest(raw),
+    }
 
 
 def _repair_context(verifier):
@@ -422,9 +431,7 @@ def test_repair_checkpoint_rejects_stale_or_malformed_context(verifier, mutation
     else:
         context["wire"]["errors"] = ["goal_receipt_invalid:second"]
     if mutation != "digest":
-        context["digest"] = canonical_digest(
-            {key: value for key, value in context.items() if key != "digest"}
-        )
+        _resign(context)
     verifier.run.metadata[JOB_KEY] = {"review_repair": context}
 
     with pytest.raises(ValueError):
@@ -440,9 +447,7 @@ def test_repair_context_sources_must_agree_and_restore_is_detached(verifier):
     restored["review"]["goals"][0]["status"] = "unmet"
     assert context["review"]["goals"][0]["status"] == "satisfied"
     replay["review_repair"]["review"]["goals"][0]["reason"] = "different original judgment"
-    replay["review_repair"]["digest"] = canonical_digest(
-        {key: value for key, value in replay["review_repair"].items() if key != "digest"}
-    )
+    _resign(replay["review_repair"])
     with pytest.raises(ValueError):
         checkpoint.restore_review_repair(verifier.run, replay, identity)
 
@@ -451,9 +456,7 @@ def test_pre_batch_repair_checkpoint_retains_exact_old_schema_and_judgment(verif
     identity, context = _repair_context(verifier)
     for assessment in context["review"]["goals"]:
         assessment.pop("source_span_ids")
-    context["digest"] = canonical_digest(
-        {key: value for key, value in context.items() if key != "digest"}
-    )
+    _resign(context)
     verifier.run.metadata[JOB_KEY] = {"review_repair": context}
     assert checkpoint.restore_review_repair(verifier.run, None, identity) == context
     assert all("source_span_ids" not in goal for goal in context["review"]["goals"])
@@ -491,26 +494,12 @@ def test_replayed_correction_refuses_changed_persisted_repair_context(verifier, 
     raw = response(corrected)
     if mutation == "input":
         context["input"]["response_digest"] = "different-candidate"
-        context["digest"] = canonical_digest(
-            {key: value for key, value in context.items() if key != "digest"}
-        )
+        _resign(context)
     else:
         context["review"]["goals"][1]["reason"] = "Changed after checkpoint"
     verifier.run.metadata[JOB_KEY] = {"review_repair": context}
 
-    result = verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
-        replay_response={
-            "state": "response_received",
-            "verifier_version": VERIFIER_VERSION,
-            "input": identity,
-            "response": raw,
-            "response_digest": canonical_digest(raw),
-        },
-    )
+    result = _verify_detached(verifier, replay_response=_replay(identity, raw))
 
     assert not result["accepted"]
     assert result["error_code"] == "goal_verification_evidence_changed"
@@ -520,22 +509,10 @@ def test_replayed_correction_refuses_changed_persisted_repair_context(verifier, 
 def test_empty_repair_context_does_not_disable_an_original_response_replay(verifier):
     verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
     progress = []
-    first = verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
-        on_progress=progress.append,
-    )
+    first = _verify_detached(verifier, on_progress=progress.append)
     replay = copy.deepcopy(progress[-1])
     replay["review_repair"] = None
-    result = verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
-        replay_response=replay,
-    )
+    result = _verify_detached(verifier, replay_response=replay)
 
     assert first["accepted"] and result["accepted"]
     assert len(verifier.requests) == 1
@@ -549,19 +526,10 @@ def test_replayed_second_correction_cannot_reserve_a_third_request(verifier, cor
         context["wire"]["review"], text="not JSON" if correction == "malformed" else None
     )
     reservations = []
-    result = verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
+    result = _verify_detached(
+        verifier,
         consume_format_retry=lambda: reservations.append(True) or True,
-        replay_response={
-            "state": "response_received",
-            "verifier_version": VERIFIER_VERSION,
-            "input": identity,
-            "response": raw,
-            "response_digest": canonical_digest(raw),
-        },
+        replay_response=_replay(identity, raw),
     )
 
     assert result["status"] == "unavailable" and not result["accepted"]
@@ -582,26 +550,7 @@ def test_sql_input_drift_blocks_a_second_request_from_a_detached_binding(
 ):
     state = review_task
     binding = state.store.get(state.run_id)
-    original = review(
-        goal("解释库存的含义", kind="reply", evidence_ids=["response"]),
-        goal("注明统计口径", kind="constraint", evidence_ids=["response"]),
-    )
-    corrected = copy.deepcopy(original)
-    original["goals"][1]["goal_id"] = original["goals"][0]["goal_id"]
-    verifier.replies = [response(original), response(corrected)]
-
-    def reserve_retry():
-        consumed = False
-
-        def reserve(run, metadata):
-            nonlocal consumed
-            state.store._validate_current(run, metadata, state.generation)
-            consumed = metadata.get("goal_format_retry_used", False) is False
-            if consumed:
-                metadata["goal_format_retry_used"] = True
-
-        state.store.update(state.run_id, reserve)
-        return consumed
+    verifier.replies = _duplicate_id_replies()
 
     def progress(value):
         save_progress(state, value)
@@ -620,12 +569,9 @@ def test_sql_input_drift_blocks_a_second_request_from_a_detached_binding(
             state.store.update(state.run_id, change_live_input)
 
     with pytest.raises(XiaoxBindingError) as blocked:
-        verify_runtime_goal(
-            binding,
-            verifier.config,
-            rows=[],
-            output=state.output,
-            consume_format_retry=reserve_retry,
+        _verify_saved(
+            state, verifier, binding=binding,
+            consume_format_retry=lambda: _reserve_retry(state, validate=True),
             on_progress=progress,
         )
 

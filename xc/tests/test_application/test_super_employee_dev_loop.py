@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -13,8 +13,6 @@ from tests.test_application.test_super_employee_service_branch_cov2 import (
     _null_runner,
     _stdout_runner,
 )
-
-# ───────────────────── _run_dev_task_loop ─────────────────────
 
 
 class TestRunDevTaskLoop:
@@ -95,321 +93,192 @@ class TestRunDevTaskLoop:
         cleanup.assert_called_once_with(str(tmp_path), wt_path)
 
 
-# ───────────────────── _conversation_mode_enabled ─────────────────────
-
-
-class TestConversationMode:
-    def test_default_enabled(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_CONVERSATION", raising=False)
-        monkeypatch.delenv("XCMAX_CLAUDE_CONVERSATION", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._conversation_mode_enabled() is True
-
-    def test_disabled_via_tool_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_CONVERSATION", "0")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._conversation_mode_enabled() is False
-
-    def test_disabled_via_xcmax_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_CONVERSATION", raising=False)
-        monkeypatch.setenv("XCMAX_CLAUDE_CONVERSATION", "false")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._conversation_mode_enabled() is False
-
-    def test_disabled_variants(self, tmp_path, monkeypatch) -> None:
-        for val in ("off", "disabled", "false"):
-            monkeypatch.setenv("XCMAX_CODEX_CONVERSATION", val)
-            svc = _make_svc(tmp_path, cli_runner=_null_runner)
-            assert svc._conversation_mode_enabled() is False
-
-
-# ───────────────────── _session_key ─────────────────────
-
-
-class TestSessionKey:
-    def test_with_conversation_id(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._session_key({"conversation_id": "conv1"}) == "codex:conv1"
-
-    def test_without_conversation_id(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._session_key({}) == "codex"
-
-    def test_with_none_context(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._session_key(None) == "codex"  # type: ignore[arg-type]
-
-    def test_with_whitespace_conversation_id(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._session_key({"conversation_id": "  "}) == "codex"
-
-
-# ───────────────────── _conversation_prompt ─────────────────────
-
-
-class TestConversationPrompt:
-    def test_resuming_returns_text(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        result = svc._conversation_prompt("hello", "/cwd", resuming=True)
-        assert result == "hello"
-
-    def test_new_session_includes_instructions(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        result = svc._conversation_prompt("hello", "/cwd", resuming=False)
-        assert "超级员工" in result
-        assert "hello" in result
-        assert "/cwd" in result
-
-
-# ───────────────────── _conversation_perm ─────────────────────
-
-
-class TestConversationPerm:
-    def test_default_accept_edits(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("DEVFLEET_CLAUDE_PERMISSION_MODE", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._conversation_perm() == "acceptEdits"
-
-    def test_custom_perm(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("DEVFLEET_CLAUDE_PERMISSION_MODE", "bypassPermissions")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._conversation_perm() == "bypassPermissions"
-
-    def test_empty_perm_falls_back(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("DEVFLEET_CLAUDE_PERMISSION_MODE", "")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._conversation_perm() == "acceptEdits"
-
-
-# ───────────────────── _conversation_cmd ─────────────────────
-
-
-class TestConversationCmd:
-    def test_without_resume(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        cmd = svc._conversation_cmd("/cli", "prompt", None)
-        assert "--resume" not in cmd
-        assert cmd[-1] == "prompt"
-
-    def test_with_resume(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        cmd = svc._conversation_cmd("/cli", "prompt", "sess-123")
-        assert "--resume" in cmd
-        assert "sess-123" in cmd
-
-
-# ───────────────────── _dev_loop_enabled ─────────────────────
-
-
-class TestDevLoopEnabled:
-    def test_default_enabled(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_DEV_LOOP", raising=False)
-        monkeypatch.delenv("XCMAX_CLAUDE_DEV_LOOP", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._dev_loop_enabled() is True
-
-    def test_disabled_via_tool_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_DEV_LOOP", "0")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._dev_loop_enabled() is False
-
-    def test_disabled_via_xcmax_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_DEV_LOOP", raising=False)
-        monkeypatch.setenv("XCMAX_CLAUDE_DEV_LOOP", "off")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._dev_loop_enabled() is False
-
-
-# ───────────────────── _is_dispatcher_log ─────────────────────
-
-
-class TestIsDispatcherLog:
-    def test_subtask_prefix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_log("子任务「abc」已派发") is True
-
-    def test_subtask_not_dispatched_prefix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_log("子任务未派发") is True
-
-    def test_link_unavailable_prefix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_log("链路不可用") is True
-
-    def test_device_disconnected_prefix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_log("设备连接已断开") is True
-
-    def test_manual_prefix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_log("手动操作") is True
-
-    def test_non_dispatcher_log(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_log("普通日志内容") is False
-
-
-# ───────────────────── _dedupe_log_tail edge cases ─────────────────────
-
-
-class TestDedupeLogTailEdge:
-    def test_single_item(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._dedupe_log_tail(["only one"]) == "only one"
-
-    def test_all_duplicates(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._dedupe_log_tail(["dup", "dup", "dup"]) == "dup"
-
-    def test_mixed_empty_and_content(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._dedupe_log_tail(["", "real", "", "  "]) == "real"
-
-    def test_custom_max_items(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        logs = [f"item_{i}" for i in range(10)]
-        result = svc._dedupe_log_tail(logs, max_items=3)
-        assert result.count("\n\n") == 2  # 3 items joined by \n\n
-
-    def test_custom_max_chars(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        logs = ["x" * 100]
-        result = svc._dedupe_log_tail(logs, max_chars=50)
-        assert len(result) <= 50
-
-
-# ───────────────────── _is_dispatcher_ack_body ─────────────────────
-
-
-class TestIsDispatcherAckBody:
-    def test_multi_device_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("多设备调度器已派发") is True
-
-    def test_queue_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("调用队列已满") is True
-
-    def test_channel_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("调度通道异常") is True
-
-    def test_no_online_device_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("未发现在线可用 Codex 设备") is True
-
-    def test_task_dispatched_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("任务已派发到设备") is True
-
-    def test_para_tool_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("Para/Codex 已就绪") is True
-
-    def test_no_marker(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._is_dispatcher_ack_body("普通回复") is False
-
-
-# ───────────────────── _extract_task_id_from_body ─────────────────────
-
-
-class TestExtractTaskIdFromBody:
-    def test_chinese_colon(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._extract_task_id_from_body("任务ID：abc1234567") == "abc1234567"
-
-    def test_english_colon(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._extract_task_id_from_body("任务ID: xyz1234567") == "xyz1234567"
-
-    def test_no_match(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._extract_task_id_from_body("no task id here") == ""
-
-    def test_short_id_ignored(self, tmp_path) -> None:
-        # ID must be at least 7 chars total (1 + 6+)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._extract_task_id_from_body("任务ID: abc") == ""
-
-
-# ───────────────────── _cli_hard_cap_seconds ─────────────────────
-
-
-class TestCliHardCapSeconds:
-    def test_default_3600(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_CLI_HARD_CAP_SEC", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_hard_cap_seconds() == 3600.0
-
-    def test_custom_value(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_CLI_HARD_CAP_SEC", "7200")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_hard_cap_seconds() == 7200.0
-
-    def test_invalid_falls_back(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_CLI_HARD_CAP_SEC", "not a number")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_hard_cap_seconds() == 3600.0
-
-
-# ───────────────────── _cli_idle_timeout_seconds ─────────────────────
-
-
-class TestCliIdleTimeoutSeconds:
-    def test_default_180(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_CLI_IDLE_TIMEOUT_SEC", raising=False)
-        monkeypatch.delenv("XCMAX_CODEX_CLI_TIMEOUT_SEC", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_idle_timeout_seconds() == 180.0
-
-    def test_custom_value(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_CLI_IDLE_TIMEOUT_SEC", "300")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_idle_timeout_seconds() == 300.0
-
-    def test_clamped_to_minimum_15(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_CLI_IDLE_TIMEOUT_SEC", "5")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_idle_timeout_seconds() == 15.0
-
-    def test_invalid_falls_back(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_CLI_IDLE_TIMEOUT_SEC", "bad")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_idle_timeout_seconds() == 180.0
-
-    def test_legacy_timeout_env_var(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_CLI_IDLE_TIMEOUT_SEC", raising=False)
-        monkeypatch.setenv("XCMAX_CODEX_CLI_TIMEOUT_SEC", "240")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._cli_idle_timeout_seconds() == 240.0
-
-
-# ───────────────────── _cli_fix_prompt ─────────────────────
-
-
-class TestCliFixPrompt:
-    def test_includes_verify_msg(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        result = svc._cli_fix_prompt("syntax error on line 5", "/cwd")
-        assert "syntax error on line 5" in result
-        assert "/cwd" in result
-
-    def test_truncates_long_msg(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        long_msg = "x" * 2000
-        result = svc._cli_fix_prompt(long_msg, "/cwd")
-        # Message is truncated to 1500 chars in the prompt
-        assert "x" * 1500 in result
-        assert "x" * 1501 not in result
-
-
-# ───────────────────── _remove_worktree ─────────────────────
+@pytest.fixture
+def svc(tmp_path):
+    return _make_svc(tmp_path, cli_runner=_null_runner)
+
+
+@pytest.mark.parametrize("flag", ["0", "off", "disabled", "false"])
+def test_conversation_disabled_via_tool_env(svc, monkeypatch, flag):
+    monkeypatch.setenv("XCMAX_CODEX_CONVERSATION", flag)
+    assert svc._conversation_mode_enabled() is False
+
+
+@pytest.mark.parametrize("legacy", [None, "false"])
+def test_conversation_default_or_legacy_env(svc, monkeypatch, legacy):
+    _env(monkeypatch, "XCMAX_CODEX_CONVERSATION", None)
+    _env(monkeypatch, "XCMAX_CLAUDE_CONVERSATION", legacy)
+    assert svc._conversation_mode_enabled() is (legacy is None)
+
+
+@pytest.mark.parametrize(
+    "context,expected",
+    [
+        ({"conversation_id": "conv1"}, "codex:conv1"),
+        ({}, "codex"),
+        (None, "codex"),
+        ({"conversation_id": "  "}, "codex"),
+    ],
+)
+def test_session_key(svc, context, expected):
+    assert svc._session_key(context) == expected
+
+
+def test_resuming_returns_text(svc):
+    assert svc._conversation_prompt("hello", "/cwd", resuming=True) == "hello"
+
+
+def test_new_session_includes_instructions(svc):
+    result = svc._conversation_prompt("hello", "/cwd", resuming=False)
+    assert "超级员工" in result
+    assert "hello" in result
+    assert "/cwd" in result
+
+
+def _env(monkeypatch, key, value):
+    if value is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, value)
+
+
+@pytest.mark.parametrize(
+    "setting,expected",
+    [(None, "acceptEdits"), ("bypassPermissions", "bypassPermissions"), ("", "acceptEdits")],
+)
+def test_conversation_perm(svc, monkeypatch, setting, expected):
+    _env(monkeypatch, "DEVFLEET_CLAUDE_PERMISSION_MODE", setting)
+    assert svc._conversation_perm() == expected
+
+
+def test_conversation_cmd_without_resume(svc):
+    cmd = svc._conversation_cmd("/cli", "prompt", None)
+    assert "--resume" not in cmd
+    assert cmd[-1] == "prompt"
+
+
+def test_conversation_cmd_with_resume(svc):
+    cmd = svc._conversation_cmd("/cli", "prompt", "sess-123")
+    assert "--resume" in cmd
+    assert "sess-123" in cmd
+
+
+@pytest.mark.parametrize(
+    "tool,legacy,expected", [(None, None, True), ("0", None, False), (None, "off", False)]
+)
+def test_dev_loop_enabled(svc, monkeypatch, tool, legacy, expected):
+    _env(monkeypatch, "XCMAX_CODEX_DEV_LOOP", tool)
+    if not tool:
+        _env(monkeypatch, "XCMAX_CLAUDE_DEV_LOOP", legacy)
+    assert svc._dev_loop_enabled() is expected
+
+
+@pytest.mark.parametrize(
+    "line,expected",
+    [
+        ("子任务「abc」已派发", True),
+        ("子任务未派发", True),
+        ("链路不可用", True),
+        ("设备连接已断开", True),
+        ("手动操作", True),
+        ("普通日志内容", False),
+    ],
+)
+def test_is_dispatcher_log(svc, line, expected):
+    assert svc._is_dispatcher_log(line) is expected
+
+
+@pytest.mark.parametrize(
+    "logs,expected",
+    [
+        (["only one"], "only one"),
+        (["dup", "dup", "dup"], "dup"),
+        (["", "real", "", "  "], "real"),
+    ],
+)
+def test_dedupe_log_tail(svc, logs, expected):
+    assert svc._dedupe_log_tail(logs) == expected
+
+
+def test_custom_max_items(svc):
+    logs = [f"item_{i}" for i in range(10)]
+    result = svc._dedupe_log_tail(logs, max_items=3)
+    assert result.count("\n\n") == 2
+
+
+def test_custom_max_chars(svc):
+    result = svc._dedupe_log_tail(["x" * 100], max_chars=50)
+    assert len(result) <= 50
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("多设备调度器已派发", True),
+        ("调用队列已满", True),
+        ("调度通道异常", True),
+        ("未发现在线可用 Codex 设备", True),
+        ("任务已派发到设备", True),
+        ("Para/Codex 已就绪", True),
+        ("普通回复", False),
+    ],
+)
+def test_dispatcher_ack_body(svc, message, expected):
+    assert svc._is_dispatcher_ack_body(message) is expected
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("任务ID：abc1234567", "abc1234567"),
+        ("任务ID: xyz1234567", "xyz1234567"),
+        ("no task id here", ""),
+        ("任务ID: abc", ""),
+    ],
+)
+def test_extract_task_id_from_body(svc, message, expected):
+    assert svc._extract_task_id_from_body(message) == expected
+
+
+@pytest.mark.parametrize(
+    "setting,expected", [(None, 3600.0), ("7200", 7200.0), ("not a number", 3600.0)]
+)
+def test_cli_hard_cap_seconds(svc, monkeypatch, setting, expected):
+    _env(monkeypatch, "XCMAX_CODEX_CLI_HARD_CAP_SEC", setting)
+    assert svc._cli_hard_cap_seconds() == expected
+
+
+@pytest.mark.parametrize(
+    "setting,legacy,expected",
+    [
+        (None, None, 180.0),
+        ("300", None, 300.0),
+        ("5", None, 15.0),
+        ("bad", None, 180.0),
+        (None, "240", 240.0),
+    ],
+)
+def test_cli_idle_timeout_seconds(svc, monkeypatch, setting, legacy, expected):
+    _env(monkeypatch, "XCMAX_CODEX_CLI_IDLE_TIMEOUT_SEC", setting)
+    if setting is None:
+        _env(monkeypatch, "XCMAX_CODEX_CLI_TIMEOUT_SEC", legacy)
+    assert svc._cli_idle_timeout_seconds() == expected
+
+
+def test_cli_fix_prompt_includes_verify_msg(svc):
+    result = svc._cli_fix_prompt("syntax error on line 5", "/cwd")
+    assert "syntax error on line 5" in result
+    assert "/cwd" in result
+
+
+def test_cli_fix_prompt_truncates_long_msg(svc):
+    result = svc._cli_fix_prompt("x" * 2000, "/cwd")
+    assert "x" * 1500 in result
+    assert "x" * 1501 not in result
 
 
 class TestRemoveWorktree:
-    def test_calls_git_worktree_remove(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
+    def test_calls_git_worktree_remove(self, svc, tmp_path) -> None:
         with patch.object(svc, "_git") as mock_git:
             mock_git.side_effect = [
                 subprocess.CompletedProcess([], 0, "", ""),
@@ -422,160 +291,71 @@ class TestRemoveWorktree:
                 "--", "/wt/path",
             )
 
-    def test_exception_swallowed(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
+    def test_exception_swallowed(self, svc, tmp_path) -> None:
         with patch.object(svc, "_git", side_effect=OSError("fail")):
             # Should not raise
             svc._remove_worktree(str(tmp_path), "/wt/path")
 
 
-# ───────────────────── _is_git_repo ─────────────────────
+@pytest.mark.parametrize(
+    "code,stdout,expected", [(0, "true\n", True), (0, "false\n", False), (1, "", False)]
+)
+def test_is_git_repo(svc, tmp_path, code, stdout, expected):
+    with patch.object(svc, "_git", return_value=subprocess.CompletedProcess([], code, stdout)):
+        assert svc._is_git_repo(str(tmp_path)) is expected
 
 
-class TestIsGitRepo:
-    def test_true_stdout(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "true\n"
-        with patch.object(svc, "_git", return_value=mock_result):
-            assert svc._is_git_repo(str(tmp_path)) is True
-
-    def test_false_stdout(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "false\n"
-        with patch.object(svc, "_git", return_value=mock_result):
-            assert svc._is_git_repo(str(tmp_path)) is False
-
-    def test_nonzero_returncode(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        mock_result = MagicMock()
-        mock_result.returncode = 1
-        mock_result.stdout = ""
-        with patch.object(svc, "_git", return_value=mock_result):
-            assert svc._is_git_repo(str(tmp_path)) is False
-
-    def test_exception_returns_false(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        with patch.object(svc, "_git", side_effect=OSError("fail")):
-            assert svc._is_git_repo(str(tmp_path)) is False
+def test_git_exception_returns_false(svc, tmp_path):
+    with patch.object(svc, "_git", side_effect=OSError("fail")):
+        assert svc._is_git_repo(str(tmp_path)) is False
 
 
-# ───────────────────── _default_http_client ─────────────────────
-
-
-class TestDefaultHttpClient:
-    def test_uses_default_timeout(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_DISPATCH_TIMEOUT_SEC", raising=False)
-        monkeypatch.delenv("XCMAX_CODEX_WEBHOOK_TIMEOUT_SEC", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        client = svc._default_http_client()
+@pytest.mark.parametrize("dispatch,webhook", [(None, None), ("60", None), (None, "45")])
+def test_default_http_client(svc, monkeypatch, dispatch, webhook):
+    _env(monkeypatch, "XCMAX_CODEX_DISPATCH_TIMEOUT_SEC", dispatch)
+    if dispatch is None:
+        _env(monkeypatch, "XCMAX_CODEX_WEBHOOK_TIMEOUT_SEC", webhook)
+    with svc._default_http_client() as client:
         assert isinstance(client, httpx.Client)
-        client.close()
-
-    def test_uses_dispatch_timeout_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_DISPATCH_TIMEOUT_SEC", "60")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        client = svc._default_http_client()
-        assert isinstance(client, httpx.Client)
-        client.close()
-
-    def test_uses_webhook_timeout_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_DISPATCH_TIMEOUT_SEC", raising=False)
-        monkeypatch.setenv("XCMAX_CODEX_WEBHOOK_TIMEOUT_SEC", "45")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        client = svc._default_http_client()
-        assert isinstance(client, httpx.Client)
-        client.close()
 
 
-# ───────────────────── _para_api_url ─────────────────────
+@pytest.mark.parametrize(
+    "tool,store,fleet,expected",
+    [
+        ("disabled", None, None, ""),
+        ("false", None, None, ""),
+        ("off", None, None, ""),
+        ("none", None, None, ""),
+        ("0", None, None, ""),
+        ("http://para.test/", None, None, "http://para.test"),
+        (None, "http://modstore.test", None, "http://modstore.test"),
+        (None, None, "http://devfleet.test", "http://devfleet.test"),
+        (None, None, None, "http://127.0.0.1:3001"),
+    ],
+)
+def test_para_api_url(svc, monkeypatch, tool, store, fleet, expected):
+    _env(monkeypatch, "XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", tool)
+    if tool is None:
+        _env(monkeypatch, "MODSTORE_PARA_API_URL", store)
+        if store is None:
+            _env(monkeypatch, "DEVFLEET_API_URL", fleet)
+    assert svc._para_api_url() == expected
 
 
-class TestParaApiUrl:
-    def test_disabled_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "disabled")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == ""
-
-    def test_false_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "false")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == ""
-
-    def test_off_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "off")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == ""
-
-    def test_none_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "none")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == ""
-
-    def test_zero_returns_empty(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "0")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == ""
-
-    def test_trailing_slash_stripped(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "http://para.test/")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == "http://para.test"
-
-    def test_modstore_env_fallback(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", raising=False)
-        monkeypatch.setenv("MODSTORE_PARA_API_URL", "http://modstore.test")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == "http://modstore.test"
-
-    def test_devfleet_env_fallback(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", raising=False)
-        monkeypatch.delenv("MODSTORE_PARA_API_URL", raising=False)
-        monkeypatch.setenv("DEVFLEET_API_URL", "http://devfleet.test")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == "http://devfleet.test"
-
-    def test_default_url(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", raising=False)
-        monkeypatch.delenv("MODSTORE_PARA_API_URL", raising=False)
-        monkeypatch.delenv("DEVFLEET_API_URL", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._para_api_url() == "http://127.0.0.1:3001"
-
-
-# ───────────────────── _local_device_id ─────────────────────
-
-
-class TestLocalDeviceId:
-    def test_tool_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DEVICE_ID", "dev-1")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._local_device_id() == "dev-1"
-
-    def test_modstore_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_DEVICE_ID", raising=False)
-        monkeypatch.setenv("MODSTORE_PARA_DEVICE_ID", "dev-2")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._local_device_id() == "dev-2"
-
-    def test_devfleet_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_DEVICE_ID", raising=False)
-        monkeypatch.delenv("MODSTORE_PARA_DEVICE_ID", raising=False)
-        monkeypatch.setenv("DEVFLEET_DEVICE_ID", "dev-3")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._local_device_id() == "dev-3"
-
-    def test_empty_when_no_env(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_DEVICE_ID", raising=False)
-        monkeypatch.delenv("MODSTORE_PARA_DEVICE_ID", raising=False)
-        monkeypatch.delenv("DEVFLEET_DEVICE_ID", raising=False)
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._local_device_id() == ""
-
-    def test_whitespace_stripped(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DEVICE_ID", "  dev-1  ")
-        svc = _make_svc(tmp_path, cli_runner=_null_runner)
-        assert svc._local_device_id() == "dev-1"
+@pytest.mark.parametrize(
+    "tool,store,fleet,expected",
+    [
+        ("dev-1", None, None, "dev-1"),
+        (None, "dev-2", None, "dev-2"),
+        (None, None, "dev-3", "dev-3"),
+        (None, None, None, ""),
+        ("  dev-1  ", None, None, "dev-1"),
+    ],
+)
+def test_local_device_id(svc, monkeypatch, tool, store, fleet, expected):
+    _env(monkeypatch, "XCMAX_CODEX_SUPER_EMPLOYEE_DEVICE_ID", tool)
+    if tool is None:
+        _env(monkeypatch, "MODSTORE_PARA_DEVICE_ID", store)
+        if store is None:
+            _env(monkeypatch, "DEVFLEET_DEVICE_ID", fleet)
+    assert svc._local_device_id() == expected

@@ -48,6 +48,19 @@ def test_checkpoint_and_settled_progress_survive_a_new_sql_repository(review_tas
     assert recovered.metadata["runtime_goal_contract"] == original.metadata["runtime_goal_contract"]
 
 
+def _resign_report(report):
+    report["report_digest"] = canonical_digest(
+        {key: value for key, value in report.items() if key != "report_digest"}
+    )
+
+
+def _gap_report(state, **details):
+    report = _review(state, status="needs_work")
+    report["review"]["goals"][0].update(status="unmet", evidence_ids=[], **details)
+    _resign_report(report)
+    return report
+
+
 @pytest.mark.parametrize(
     "run_status", ["completed", "succeeded", "failed", "timed_out", "cancelled", "rejected"]
 )
@@ -59,11 +72,7 @@ def test_canonical_terminal_run_cannot_reopen_review_or_business_repair(
     if kind == "resume":
         report = _review(state, status="unavailable", error_code="goal_verification_timeout")
     else:
-        report = _review(state, status="needs_work")
-        report["review"]["goals"][0].update(status="unmet", evidence_ids=[])
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        report = _gap_report(state)
     _finish(state, report)
     observed = state.repository.get(state.run_id)
 
@@ -190,13 +199,7 @@ def test_conversation_revision_fences_a_late_semantic_verdict(review_task):
 )
 def test_pending_review_cannot_reuse_stale_or_unsettled_evidence(review_task, monkeypatch, changed):
     state = review_task
-    checkpoint.finish_verification(
-        state.store,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        review=_review(state, status="unavailable", error_code="goal_verification_timeout"),
-    )
+    _finish(state, _review(state, status="unavailable", error_code="goal_verification_timeout"))
     run = state.repository.get(state.run_id)
     if changed == "answer":
         run.add_event("runtime.input_answered", "new answer", {"answer": "另一个定义"})
@@ -323,9 +326,7 @@ def test_self_consistent_report_digest_cannot_publish_incomplete_goal_as_success
         report["review"]["goals"][0]["status"] = "unmet"
     else:
         report["review"]["uncovered_sources"] = ["request"]
-    report["report_digest"] = canonical_digest(
-        {key: value for key, value in report.items() if key != "report_digest"}
-    )
+    _resign_report(report)
     with pytest.raises(XiaoxBindingError):
         _finish(state, report)
     saved = state.repository.get(state.run_id)
@@ -357,13 +358,7 @@ def test_original_sql_queue_admits_only_current_unmet_goal_compensation_once(
     review_task, runtime_entry, control
 ):
     state = review_task
-    report = _review(state, status="needs_work")
-    report["review"]["goals"][0].update(
-        status="unmet", evidence_ids=[], reason="The original explanation still lacks an example."
-    )
-    report["report_digest"] = canonical_digest(
-        {key: value for key, value in report.items() if key != "report_digest"}
-    )
+    report = _gap_report(state, reason="The original explanation still lacks an example.")
     _finish(state, report)
     if control == "unbound_source":
         # An old checkpoint can have matching hashes while asking for an action
@@ -372,9 +367,7 @@ def test_original_sql_queue_admits_only_current_unmet_goal_compensation_once(
             source_id="unrequested_purchase",
             source="另行创建采购订单",
         )
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        _resign_report(report)
 
     def park(run, _metadata):
         run.status = "blocked"

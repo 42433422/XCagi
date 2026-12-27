@@ -8,7 +8,6 @@ import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
-from itertools import chain
 from typing import Any
 
 from xcagi_core import (
@@ -23,6 +22,7 @@ from xcagi_core import (
     rejection_history,
     verified_receipt_step,
 )
+from xcagi_core import child_cost_units as _child_cost_units
 
 from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_model_support import read_result_history
@@ -39,7 +39,6 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     model_unsettled,
     receipt_state,
 )
-from app.domain.task_lifecycle.budget import parse_cost_units
 from app.domain.task_lifecycle.results import (
     StepOutputs,
     execution_result_envelopes,
@@ -278,20 +277,6 @@ def _failed_step_detail(child: Any) -> str:
             if isinstance(inner, dict) and inner.get("error"):
                 return str(inner["error"])
     return ""
-
-
-def _child_cost_units(child: AgentRun) -> int | None:
-    """A malformed amount must not settle a reservation or hide sibling receipts."""
-    reported = parse_cost_units(child.metadata.get("ai_cost_units_total", 0))
-    if reported is None:
-        return None
-    recorded = 0
-    for call in chain(child.tool_calls, child.llm_calls):
-        units = parse_cost_units(call.cost_units)
-        if units is None:
-            return None
-        recorded += units
-    return max(reported, recorded)
 
 
 def read_call_receipt(

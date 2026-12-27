@@ -188,3 +188,16 @@ def test_graph_resume_cannot_enlarge_the_original_cost_budget(interaction):
     assert resumed.error == "AI cost budget exceeded"
     assert repo.get(run.run_id).metadata["ai_cost_budget_units"] == 0
     dispatch.assert_not_called()
+
+
+def test_large_exact_cost_and_integral_aliases_survive_repeated_refresh():
+    total = 2**180 + 3
+    run = SimpleNamespace(metadata={"ai_cost_units_total": total, "budget_units": str(total + 7)})
+    for _ in range(2):
+        apply_ai_budget_metadata(run, {"max_ai_cost_units": total + 5})
+        assert run.metadata["ai_cost_budget_remaining_units"] == 5
+        assert budget_exceeded_payload(run, additional_cost_units="５") is None
+        refused = budget_exceeded_payload(run, additional_cost_units=6)
+        assert refused["projected_units"] == total + 6
+        assert refused["remaining_units"] == 5
+        assert run.metadata["ai_cost_units_total"] == total
