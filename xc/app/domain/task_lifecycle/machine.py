@@ -27,12 +27,7 @@ STATES: frozenset[str] = frozenset(get_args(TaskState))
 TERMINAL = TASK_TERMINAL
 
 NON_RETRYABLE_CODES = frozenset(
-    {
-        "permission_denied",
-        "invalid_params",
-        "approval_rejected",
-        "business_rule",
-    }
+    {"permission_denied", "invalid_params", "approval_rejected", "business_rule"}
 )
 
 # Delay(n) = min(1 * 2^(n-1), 30), n starts at 1. Callers apply jitter.
@@ -40,12 +35,7 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_MAX_WAIT_SECONDS = 30.0
 
 
-def transition_allowed(
-    current: str,
-    target: str,
-    *,
-    retryable: bool = False,
-) -> bool:
+def transition_allowed(current: str, target: str, *, retryable: bool = False) -> bool:
     """Return whether a business transition is legal.
 
     Same-state is not a transition. Retry edges require ``retryable``.
