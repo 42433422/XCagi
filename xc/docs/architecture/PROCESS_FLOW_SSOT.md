@@ -290,7 +290,7 @@ HTTP 入口为 `POST /api/enterprise/cognition`，请求体为 `{"action": "…"
 
 本候选以 `main@60b470e9e3aa8bc9ececc62542c6311c11a49a9e` 为源码审计基线，保留 005.01–005.48 编号；集成时同步 `main@cb57065b9e0aa06790349cafcfce654af724c24e`（含 `0ba64d6d` 的统一任务状态规则、`05302f61` 的原始网关回执修复及跨模块故障契约矩阵），观察保存继续遵循原状态机与执行租约。下表区分候选实现、沿用原有机制和未闭合条件；它不表示已合入、已部署或达到 960 分。源代码、同版范围回归、真实模型、PostgreSQL 与 8h/72h/30d 生产证据分别验收。
 
-通用行动仍由原 Codex SDK 决策，正式业务图仍由原 LangGraph 执行。工具执行先保存原冻结回执与 `observation_recovery_pending`，再做独立核验和观察投影。观察失败仅保留补采标记；现有 dispatcher 的恢复 tick 从同一个 SQL run 读回并 CAS 确认，不调用业务工具、不另建任务。`Observation` 只表达来源、证据、时效及身份，不能授予权限或决定业务成功。用户补答引用原任务的原事件，原始目标和已完成步骤保留。
+通用行动仍由原 Codex App Server 决策，正式业务图仍由原 LangGraph 执行。工具执行先保存原冻结回执与 `observation_recovery_pending`，再做独立核验和观察投影。观察失败仅保留补采标记；现有 dispatcher 的恢复 tick 从同一个 SQL run 读回并 CAS 确认，不调用业务工具、不另建任务。`Observation` 只表达来源、证据、时效及身份，不能授予权限或决定业务成功。用户补答引用原任务的原事件，原始目标和已完成步骤保留。
 
 观察事件保存在原 `AgentRun.events`，文件来源证据与学习反馈复用原 `NeuroEventLog`；它们不是第二套任务状态。run 事件顺序在原仓储锁内确定，重复来源幂等，迟到核验追加新观察。失效或断裂游标通过 REST 409 / SSE `stream.resync_required` 明示，Web 读取同一授权 run 快照再订阅；历史事件不当作新业务事件重放。TTL 过期只降低当前事实可用性，重读同一旧回执不会刷新事实时间。
 
@@ -922,7 +922,7 @@ python -m pytest \
 
 本轮已重新核对来源，而非沿用清单中的未刷新 HEAD：main 为 `6c0e5720fe44bf3094290227d4d2e54ccc67cb6f`（含 #3825 可信范围目录）；#3809 为 `654e06268910c11e99ea452c68bc1a5a942418be`；#3824 为 `b1da54622d7d72f161661e794cc3f31c6be32f8e`；#3808 为 `df16f6ea5c4d6a7477648d05ea9d9f64234f133c`。候选以 #3824 已含 #3809 的历史为基础，合入 main，再吸收 #3808 的有效实现。发布前发现 #3809 已收到并行层级任务补丁 `0639d7169d596f5132dfb797aea19567b2bcd14c`，继续三方合解保留该补丁及其第 11 节记录；分段核验、层级摘要、观察与持久预算必须重新组合验证。MODstore 范围 CI 从现有提交 `017d424438d1c2c064dec2ca9168023bd501d9d8` 限域吸收；没有吸收其余产品或 frontend 改动。
 
-任务、模型请求、工具副作用、核验与交付继续复用原 SQL 账本。删除 #3808 重引入的 `call_receipts.py`：它与现有 `trace_payloads.py` 的函数实现相同，消费者统一读取后者。没有新增 Runtime、ReAct 循环、恢复线程池、预算账本或任务状态机。原 Codex SDK 工具调用仍是模型行动入口；模型最终正文不再转换成宿主补执行。
+任务、模型请求、工具副作用、核验与交付继续复用原 SQL 账本。删除 #3808 重引入的 `call_receipts.py`：它与现有 `trace_payloads.py` 的函数实现相同，消费者统一读取后者。没有新增 Runtime、ReAct 循环、恢复线程池、预算账本或任务状态机。原 Codex App Server 工具调用仍是模型行动入口；模型最终正文不再转换成宿主补执行。
 
 后续同步保留 #3809 至 `ff31104ef7ef12d270d9bf48e8bf8a2df8bda148` 的类型、职责划分、原核验投影归并、员工层级上下文修复、PostgreSQL 必需入口及独立范围登记，并合入 main `322f1fab3a83d6f1309c237bfd794a2535f64590`（保留 #3827 并吸收 #3800）。测试选集读取真实 PR merge 第一父 main 中已批准的 `ci_test_scopes.json`，分支 push 则绑定原 before/after；保留 base/source 测试并集、原业务地板及其合同场景全部节点和删除阻断。候选目录不能自授权；MODstore PR 使用同一 collector，覆盖率门槛取 base/source 较高值（现为 40%），范围覆盖率不写入全量历史。FHD 原行/分支门槛保持 78%/69%。主干仍漏列 `response_completion.py`，补充路径已提交独立治理 PR #3836，须正常进入 main，产品候选不能自己启用。当前精确提交的 CI、独立评审与合入状态另以实际 GitHub 记录为准，来源 PR 的旧绿色结果不继承。
 
@@ -1013,7 +1013,7 @@ python -m pytest \
 
 ### 13.1 原任务上的持久交接
 
-复用固定版本的 Codex SDK、LangGraph 原生检查点、SQLAlchemy 原事务及 Pydantic 合同校验；版本和许可证见 README。`execution_migration.py` 仅定义产品的迁移合同、影响范围与证据条件，`plan_migrations.py` 连接原 binding、SQL CAS 和 capability guard。未增加运行时、调度器、第二账本或检查点存储。
+复用固定版本的 Codex App Server、LangGraph 原生检查点、SQLAlchemy 原事务及 Pydantic 合同校验；版本和许可证见 README。`execution_migration.py` 仅定义产品的迁移合同、影响范围与证据条件，`plan_migrations.py` 连接原 binding、SQL CAS 和 capability guard。未增加运行时、调度器、第二账本或检查点存储。
 
 1. 原任务持久保存带版本、原 run、计划版本、授权代次和摘要的准备记录，并冻结受影响的新派发。原已登记调用、回执回读和不受影响的分支仍复用原身份。
 2. 提交时在原根所有权和 SQL 控制锁内复核目标、原计划、授权、预算、原回执及能力；授权过期和暂停后恢复的控制命令变化也必须拒绝旧交接。计划与迁移提交事件在同一事务激活。
@@ -1063,7 +1063,7 @@ python -m pytest \
 
 集成保留 #3809 后续层级、身份和受信范围修复，继续合解至 `053e75551e1e6079158ccf7624699211eacabebb` 与 main `c97818cf35a35f6f9c19f8931cfe06eb0889fe32`。§11–13 的层级拆分、A02、观察、模型预算和执行迁移仍走原主干；本节只登记003增量。目标树节点与执行 task/run 分别绑定；合同原目标摘要不随正常层级执行进度变化，完成证据另核对当前层级摘要。合解后的精确候选需重新验证接缝，之前提交的测试不自动继承。
 
-执行继续使用 Codex SDK；正式依赖与检查点继续使用原 LangGraph；合同复用 Pydantic 和 JSON Schema；合同、修订、父子关联及可信回执进入现有 SQLAlchemy `AgentTask/AgentRun` 账本。原 `AgentToolExecutor`、审批和工具幂等账本负责动作，`goal_verifier` 与原业务读回决定验收，Redis、预算与 OpenTelemetry 沿用现有入口。此次增加的是这些组件之间的合同适配，没有新增独立 Runtime、调度器、执行器或任务事实源。
+执行继续使用 Codex App Server；正式依赖与检查点继续使用原 LangGraph；合同复用 Pydantic 和 JSON Schema；合同、修订、父子关联及可信回执进入现有 SQLAlchemy `AgentTask/AgentRun` 账本。原 `AgentToolExecutor`、审批和工具幂等账本负责动作，`goal_verifier` 与原业务读回决定验收，Redis、预算与 OpenTelemetry 沿用现有入口。此次增加的是这些组件之间的合同适配，没有新增独立 Runtime、调度器、执行器或任务事实源。
 
 模型拆分提案只描述目标、输入、依赖、能力要求、交付 Schema 和验收条件。宿主生成 task/run/parent/root、员工及 owner/tenant/Mod 绑定，冻结内容摘要，在同一原 SQL 发布事务中登记子任务与父关联。模型不能通过提案指定新的授权身份。所需能力必须属于当前所选员工已核定的动作；每代 native grant 受冻结 `allowed_actions` 限制，恢复保留原员工范围而不能扩大任务权限。注册表中其余动作自动进入禁项，现役工具权限与审批仍是授权依据。
 
@@ -1300,7 +1300,7 @@ F=`agent_orchestrator/plan_selection_feedback.py`；S=原 PlanRevision/SQL/dispa
 
 本增量以 #3809 的 `654e06268910c11e99ea452c68bc1a5a942418be` 为实施父版本，先后与 `0639d7169d596f5132dfb797aea19567b2bcd14c`、`62d074141457746db24e18522aecba7e4e07dd2b`、`5668883b9837805997b2f0462abc481cdc51d9ca` 合解，保留层级授权、员工连续性、核验投影迁移和 PostgreSQL 门禁修正。本次在 008 冻结提交 `d23a2ba65ccb5b4ed4be922c789fa71f46fdc9cf` 上仅合解已核对的 `ff31104ef7ef12d270d9bf48e8bf8a2df8bda148`，同时保留宿主事实语义与 ELT 预演别名合同。
 
-本候选已纳入主线基线 `322f1fab3a83d6f1309c237bfd794a2535f64590`，包含 #3800 的 ELT、工具合同和原生停滞检测。后续观测 main `fe4da30b7a22b57e89f12c0653c6558b829640fa` 相对该基线仅改变 CHANGELOG、ci_test_scopes.json、line_baseline 和 test_pr_test_scope 四条治理路径；#3833 的 `99fc8fc6c4946721025a3417706877afa4393eed` 已在 ff311 祖先中，仍未进入该新 main。#3809 后续 `9a92ff6c434751a3da987ab0b8c534d41711e8d3` 相对 `16af2ad845` 新增 115 文件并与 008 重叠 17 路径，属于其他实质产品候选，未自动纳入。#3805 / #3809 / #3820 均不能当成已发布产品。原 Codex SDK、LangGraph、PlanGraph、Pydantic/JSON Schema、SQLAlchemy、VerificationEngine、GoalContract、RunRepair、Compensation 和 OpenTelemetry 保留原职责，没有新增执行器、核验引擎、调度器或事实账本。
+本候选已纳入主线基线 `322f1fab3a83d6f1309c237bfd794a2535f64590`，包含 #3800 的 ELT、工具合同和原生停滞检测。后续观测 main `fe4da30b7a22b57e89f12c0653c6558b829640fa` 相对该基线仅改变 CHANGELOG、ci_test_scopes.json、line_baseline 和 test_pr_test_scope 四条治理路径；#3833 的 `99fc8fc6c4946721025a3417706877afa4393eed` 已在 ff311 祖先中，仍未进入该新 main。#3809 后续 `9a92ff6c434751a3da987ab0b8c534d41711e8d3` 相对 `16af2ad845` 新增 115 文件并与 008 重叠 17 路径，属于其他实质产品候选，未自动纳入。#3805 / #3809 / #3820 均不能当成已发布产品。原 Codex App Server、LangGraph、PlanGraph、Pydantic/JSON Schema、SQLAlchemy、VerificationEngine、GoalContract、RunRepair、Compensation 和 OpenTelemetry 保留原职责，没有新增执行器、核验引擎、调度器或事实账本。
 
 下表的 **🟢 是限定实现及定向工程证据，🟠 是部分覆盖，🔴 是已确认阻断，⚪ 是没有充分实测证据**。它不是生产成熟度评分，不将受控模型响应等同真实语义准确率，也不把本地测试等同合入、部署或客户验收。已有能力直接复用，没有为了满足条目另建通用模块。
 

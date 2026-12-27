@@ -82,6 +82,8 @@ mod review_batches;
 mod review_schedule;
 mod risk;
 #[cfg(feature = "python")]
+mod rpc;
+#[cfg(feature = "python")]
 mod runtime_receipts;
 pub mod schedule;
 mod schema;
@@ -98,6 +100,8 @@ mod traffic;
 pub mod tutorial;
 #[cfg(feature = "python")]
 mod verification;
+#[cfg(feature = "python")]
+mod wire;
 pub mod workbook;
 pub mod workbook_write;
 pub use stream::delta_channel;
@@ -278,6 +282,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tutorial::observed_tutorial_execution, m)?)?;
     manifest::register(m)?;
     runtime_receipts::register(m)?;
+    wire::register(m)?;
+    m.add_class::<rpc::RuntimeRouter>()?;
     selection::register(m)?;
     learning::register(m)?;
     quality::register(m)?;

@@ -1,7 +1,7 @@
-"""053: exercise burst delivery and downstream backpressure on the pinned SDK.
+"""053: exercise burst delivery and downstream backpressure on the native transport.
 
 This verifies the host's demand-driven boundary, not a maximum size for the
-SDK's internal notification queue. The protocol process is deterministic and
+router's internal notification queue. The protocol process is deterministic and
 does not contact a model or execute a business operation.
 """
 
@@ -12,10 +12,13 @@ import json
 from dataclasses import replace
 
 import pytest
+from xcagi_core import RuntimeRouter
 
 from app.infrastructure.xiaox import XiaoxTransport
 from tests.test_infrastructure.test_xiaox_transport_contract import (
     config as config,
+)
+from tests.test_infrastructure.test_xiaox_transport_contract import (
     fake_runtime as fake_runtime,
 )
 
@@ -29,7 +32,7 @@ def test_event_pump_burst_with_paused_consumer(config, fake_runtime, monkeypatch
     anchor = '        if mode == "disconnect":'
     source = binary.read_text(encoding="utf-8")
     assert source.count(anchor) == 1
-    # Extend the existing protocol fixture, keeping its real SDK startup,
+    # Extend the existing protocol fixture, keeping its real launcher startup,
     # routing, thread identity and subprocess ownership unchanged.
     burst = rf'''        if mode == "event-pump-burst":
             notify("item/started", {{"threadId":"thread-1","turnId":"turn-1",
@@ -62,7 +65,7 @@ def test_event_pump_burst_with_paused_consumer(config, fake_runtime, monkeypatch
 
             async def observe_call(fn, *args, **kwargs):
                 nonlocal pulls
-                if fn.__name__ == "next_turn_notification":
+                if fn.__name__ == "next_notification":
                     pulls += 1
                 return await original_call(fn, *args, **kwargs)
 
@@ -139,3 +142,44 @@ def test_event_pump_burst_with_paused_consumer(config, fake_runtime, monkeypatch
     requests = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     assert sum(row.get("method") == "turn/start" for row in requests) == 1
     assert not any(row.get("method") == "thread/read" for row in requests)
+
+
+def test_runtime_routes_reordered_replies_and_drains_early_terminal_on_close():
+    router = RuntimeRouter()
+    events = router.subscribe()
+    with pytest.raises(ValueError):
+        router.subscribe()
+    first, start = router.reserve("turn/start")
+    second, interrupt = router.reserve("turn/interrupt")
+    _, pending = router.reserve("thread/read")
+    turn = {"id": "t", "status": "completed", "items": []}
+    early = json.dumps({"method": "turn/completed", "params": {"threadId": "s", "turn": turn}}).encode()
+    router.route(early)
+    router.route(json.dumps({"id": second, "result": {}}).encode())
+    router.route(json.dumps({"id": second, "error": {}}).encode())
+    router.route(json.dumps({"id": first, "result": {"turn": turn}}).encode())
+    router.close()
+    assert json.loads(start.receive())["id"] == first
+    assert json.loads(interrupt.receive())["id"] == second
+    assert events.receive() == early
+    for inbox in (pending, events):
+        with pytest.raises(ConnectionError):
+            inbox.receive()
+
+
+def test_runtime_rejects_invalid_frames_and_never_approves_peer_requests():
+    router = RuntimeRouter()
+    events = router.subscribe()
+    for method, expected in [
+        ("item/commandExecution/requestApproval", {"decision": "decline"}),
+        ("item/fileChange/requestApproval", {"decision": "decline"}),
+        ("item/permissions/requestApproval", {"permissions": {}, "scope": "turn"}),
+        ("mcpServer/elicitation/request", {"action": "decline", "content": None}),
+        ("unknown", {}),
+    ]:
+        reply = router.route(json.dumps({"method": method, "id": "peer"}).encode())
+        assert json.loads(reply) == {"id": "peer", "result": expected}
+    router.route(b'{"method":"item/completed","params":{"turnId":"t","item":{}}}')
+    router.close()
+    with pytest.raises(ValueError):
+        events.receive()

@@ -106,9 +106,7 @@ def test_server_release_bundles_and_bootstraps_vendored_langgraph() -> None:
     assert "FHD_SERVICE_PYTHON" in apply
 
 
-@pytest.mark.parametrize(
-    "name", ["jsonschema", "referencing", "openai-codex", "openai-codex-cli-bin"]
-)
+@pytest.mark.parametrize("name", ["jsonschema", "referencing", "openai-codex-cli-bin"])
 def test_tarball_forced_runtime_pins_required_dependencies(name: str) -> None:
     requirements = {
         item.name: item
@@ -124,8 +122,11 @@ def test_tarball_forced_runtime_pins_required_dependencies(name: str) -> None:
     assert str(requirements[name].specifier) == f"=={locked_versions.pop()}"
 
 
-@pytest.mark.parametrize("name", ["openai-codex", "openai-codex-cli-bin"])
-def test_codex_executor_is_required_by_standard_installers(name: str) -> None:
+def test_codex_executor_is_required_by_standard_installers() -> None:
+    name = "openai-codex-cli-bin"
+    sdk = "openai-codex"
+    lock = tomllib.loads((FHD_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert sdk not in {item["name"] for item in lock["package"]}
     project = tomllib.loads((FHD_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     base = {item.name: item for item in map(Requirement, project["dependencies"])}
     assert str(base[name].specifier) == "==0.171.0"
@@ -133,10 +134,12 @@ def test_codex_executor_is_required_by_standard_installers(name: str) -> None:
         item.name: item
         for item in map(Requirement, project["optional-dependencies"]["server-api"])
     }
+    assert sdk not in base and sdk not in server
     assert server[name].specifier == base[name].specifier
     for manifest in (
         "requirements.txt",
         "requirements-server-api.txt",
+        "ops/deploy/requirements-langgraph-runtime.txt",
         "ops/deploy/requirements-server-api.lock.txt",
     ):
         pins = {
@@ -145,15 +148,16 @@ def test_codex_executor_is_required_by_standard_installers(name: str) -> None:
             if line.strip() and not line.startswith(("#", "-"))
             for item in [Requirement(line)]
         }
+        assert sdk not in pins
         assert pins[name].specifier == base[name].specifier
 
 
-@pytest.mark.parametrize("mode", ["installed", "sdk", "cli_package", "executable", "missing"])
+@pytest.mark.parametrize("mode", ["installed", "protocol", "cli_package", "executable", "missing"])
 def test_tarball_codex_probe_rejects_unusable_runtime(monkeypatch, tmp_path, mode: str) -> None:
     import importlib.metadata
 
     import codex_cli_bin
-    import openai_codex
+    import xcagi_core
 
     source = (FHD_ROOT / "scripts/deploy/fhd-apply-release.sh").read_text(encoding="utf-8")
     probe = source.split('PYTHONPATH="$DEPLOY_ROOT" "$service_python" - <<\'PY\'\n', 1)[1]
@@ -163,8 +167,9 @@ def test_tarball_codex_probe_rejects_unusable_runtime(monkeypatch, tmp_path, mod
     provenance = ModuleType("app.infrastructure.workflow.langgraph_assert")
     provenance.assert_vendored_sources = lambda: None
     monkeypatch.setitem(sys.modules, provenance.__name__, provenance)
-    if mode == "sdk":
-        monkeypatch.setattr(openai_codex, "__version__", "0.170.0")
+    monkeypatch.setitem(sys.modules, "openai_codex", None)
+    if mode == "protocol":
+        monkeypatch.setattr(xcagi_core, "CODEX_PROTOCOL_VERSION", "0.170.0")
     elif mode == "cli_package":
         monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.170.0")
     elif mode in {"executable", "missing"}:
@@ -172,7 +177,7 @@ def test_tarball_codex_probe_rejects_unusable_runtime(monkeypatch, tmp_path, mod
         monkeypatch.setattr(codex_cli_bin, "bundled_codex_path", lambda: binary)
 
     # Run the extracted release probe as a real Python file in this process, so
-    # patched SDK metadata and executable paths match the deployment check.
+    # patched protocol, metadata and executable paths match the deployment check.
     probe_path = tmp_path / "fhd-apply-release-codex-probe.py"
     probe_path.write_text(probe + "\n", encoding="utf-8")
     if mode == "installed":

@@ -10,6 +10,7 @@ import pytest
 from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.infrastructure.xiaox import XiaoxTransportError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_posix_runtime import cli_protocol as cli_protocol
 from tests.fixtures.xiaox_runtime import Store, Transport, completed, event
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 
@@ -28,6 +29,10 @@ def _assert_unsettled_reply(result):
     assert result["reconciliation_required"] is True and result["retryable"] is False
 
 
+def started_message(**fields):
+    return event("item/started", {"item": {"id": "message-one", "type": "agentMessage", **fields}})
+
+
 def _failed_turn(info, message=None):
     start, _, end = completed()
     error = {"codexErrorInfo": info}
@@ -39,10 +44,7 @@ def _failed_turn(info, message=None):
 
 def test_repeated_lifecycle_events_publish_once_and_keep_terminal_item(setup_runtime):
     start, message, finish = completed("已核对的答复")
-    late_start = event(
-        "item/started",
-        {"item": {"id": "message-one", "type": "agentMessage", "text": ""}},
-    )
+    late_start = started_message(text="")
     events = [start, copy.deepcopy(start), message, copy.deepcopy(message), late_start, finish]
     published = []
     store, _, result = _reply(setup_runtime, events, on_event=published.append)
@@ -122,9 +124,7 @@ def test_completed_turn_cannot_publish_delta_without_item_completion(setup_runti
     start, _, finish = completed()
     events = [start]
     if with_item_start:
-        events.append(
-            event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}})
-        )
+        events.append(started_message())
     events.extend(
         [event("item/agentMessage/delta", {"delta": "未经核验的正文"}, item_id="message-one"), finish]
     )
@@ -146,7 +146,7 @@ def test_missing_native_end_never_publishes_partial_message(setup_runtime):
     invoke, _ = setup_runtime
     store = Store(goal_kind="reply")
     start = completed()[0]
-    message = event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}})
+    message = started_message()
     delta = event("item/agentMessage/delta", {"delta": "未核验的部分答复"}, item_id="message-one")
     transport = Transport(store, [start, message, delta])
 
@@ -180,7 +180,7 @@ def test_missing_native_end_never_publishes_partial_message(setup_runtime):
 
 def test_completed_turn_with_open_message_requires_original_readback(setup_runtime):
     start, _, finish = completed()
-    message = event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}})
+    message = started_message()
     _, _, result = _reply(setup_runtime, [start, message, finish])
     _assert_unsettled_reply(result)
 
@@ -205,7 +205,7 @@ def test_transport_interruption_has_durable_unknown_terminal(
     if started:
         events = [
             completed()[0],
-            event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}),
+            started_message(),
             event("item/agentMessage/delta", {"delta": "未核验的断线草稿"}, item_id="message-one"),
         ]
     store, transport, result = _reply(setup_runtime, events, error=failure)
@@ -228,34 +228,36 @@ def test_transport_interruption_has_durable_unknown_terminal(
     assert run_state_dimensions(store.run)["execution_status"] == "unknown"
 
 
-def test_native_completion_contract_matches_pinned_codex_item_variants():
-    from typing import get_args
-
-    from openai_codex.generated.v2_all import ThreadItem, TurnStatus
+def test_native_completion_contract_matches_pinned_codex_item_variants(cli_protocol):
     from xcagi_core import TURN_ENDS, observation_status
 
-    assert {v.value for v in TurnStatus if v != TurnStatus.in_progress} == TURN_ENDS
-    for item in get_args(ThreadItem.model_fields["root"].annotation):
-        kind, = get_args(item.model_fields["type"].annotation)
-        assert observation_status(kind, False, None) == (
-            None if "status" in item.model_fields else "completed"
-        ), kind
+    assert set(cli_protocol["TurnStatus"]["enum"]) == {*TURN_ENDS, "inProgress"}
+    variants = cli_protocol["ThreadItem"]["oneOf"]
+    assert len(variants) == 19
+    for variant in variants:
+        fields = variant["properties"]
+        kind, = fields["type"]["enum"]
+        for started, expected in ((True, "inProgress"), (False, "completed")):
+            assert observation_status(kind, started, None) == (
+                None if "status" in fields else expected
+            ), kind
 
 
-def test_native_answers_match_pinned_codex_for_every_three_message_phase_order():
+def test_native_answers_match_pinned_codex_for_every_three_message_phase_order(cli_protocol):
     from itertools import product
 
-    from openai_codex._run import _final_assistant_response_from_items
-    from openai_codex.generated.v2_all import MessagePhase, ThreadItem
     from xcagi_core import TurnMessages
 
-    for phases in product([None, *MessagePhase], repeat=3):
-        turn, items = TurnMessages(), []
+    declared = [phase["enum"][0] for phase in cli_protocol["MessagePhase"]["oneOf"]]
+    assert set(declared) == {"commentary", "partial_answer", "final_answer"}
+    for phases in product([None, *declared], repeat=3):
+        turn = TurnMessages()
         for i, phase in enumerate(phases):
-            item = {"type": "agentMessage", "id": str(i), "text": f"答复{i}", "phase": phase}
-            items.append(ThreadItem.model_validate(item))
-            turn.complete(item["id"], item["text"], phase and phase.value, True)
-        assert turn.response() == (_final_assistant_response_from_items(items) or ""), phases
+            turn.complete(str(i), f"答复{i}", phase, True)
+        # Last explicit final wins. Only unphased text may serve as a legacy answer.
+        eligible = "final_answer" if "final_answer" in phases else None
+        expected = next((f"答复{i}" for i in (2, 1, 0) if phases[i] == eligible), "")
+        assert turn.response() == expected, phases
 
 
 @pytest.mark.parametrize("phase", ["partial_answer", "commentary", None, "final_answer"])
@@ -298,10 +300,7 @@ def test_late_delta_cannot_change_completed_message_or_block_final_answer(setup_
 @pytest.mark.parametrize("readback", ["success", "eof", "disconnect"])
 def test_native_terminal_commits_before_optional_message_readback(setup_runtime, readback):
     start, message, finish = completed("原始快照的答复")
-    opened = event(
-        "item/started",
-        {"item": {"id": "message-one", "type": "agentMessage", "text": ""}},
-    )
+    opened = started_message(text="")
     finish["terminal_readback_pending"] = True
     message["observation_source"] = "native_snapshot"
 

@@ -546,7 +546,7 @@ def _resolve_reload(desktop: bool) -> bool:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     if args.xcagi_xiaox_launch is not None:
-        # The SDK re-enters the frozen executable solely to exec the pinned CLI.
+        # The runtime launcher re-enters the frozen executable solely to exec the pinned CLI.
         # Do not initialize databases, load dotenv or start the HTTP backend.
         _ensure_sys_path()
         from app.infrastructure.xiaox.launcher import main as launch_xiaox
