@@ -824,3 +824,188 @@ with state_lock(state):
         f"/api/mods/{target.name}", headers=_authenticated(uninstall_client, "mod-session-1")
     )
     assert response.json()["success"] is True
+
+
+def _patch_catalog_download(monkeypatch, package: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.fastapi_routes import mod_store_routes
+
+    async def download(_path, target, **_kwargs):
+        Path(target).write_bytes(package.read_bytes())
+
+    monkeypatch.setattr(mod_store_routes, "resolve_market_catalog_item", AsyncMock(return_value=None))
+    monkeypatch.setattr(mod_store_routes, "catalog_download_to", download)
+
+
+def test_market_install_binds_workspace_owner_and_owner_can_uninstall(
+    uninstall_client, signed_runtime_mod, upload_manager, monkeypatch
+):
+    from app.infrastructure.mods.install_receipts import read_verified_install
+
+    package, _, manifest = signed_runtime_mod.build_package()
+    mod_id = manifest["id"]
+    _patch_catalog_download(monkeypatch, Path(package))
+    response = uninstall_client.post(
+        "/api/mod-store/install",
+        json={"pkg_id": mod_id, "version": "1.0.0", "activate": False},
+        headers=_authenticated(uninstall_client, "mod-session-1"),
+    )
+    assert response.status_code == 200 and response.json()["success"] is True
+    receipt = read_verified_install(mod_id, mods_root=upload_manager.mods_root)
+    assert receipt is not None and receipt["owner_scope"] == "tenant:1"
+
+    denied = uninstall_client.post(
+        "/api/mod-store/uninstall",
+        json={"mod_id": mod_id},
+        headers=_authenticated(uninstall_client, "mod-session-2"),
+    )
+    assert denied.status_code == 403
+    assert (signed_runtime_mod.root / mod_id).is_dir()
+
+    removed = uninstall_client.post(
+        "/api/mod-store/uninstall",
+        json={"mod_id": mod_id},
+        headers=_authenticated(uninstall_client, "mod-session-1"),
+    )
+    assert removed.status_code == 200 and removed.json()["success"] is True
+    assert not (signed_runtime_mod.root / mod_id).exists()
+
+
+def test_anonymous_market_install_stays_global_and_requires_admin_to_remove(
+    uninstall_client, signed_runtime_mod, upload_manager, admin_session, monkeypatch, tmp_path
+):
+    from app.infrastructure.mods.install_receipts import read_verified_install
+
+    source = tmp_path / "global-market-src"
+    source.mkdir()
+    (source / "manifest.json").write_text(
+        json.dumps({"id": "global-market-fixture", "name": "G", "version": "1.0.0", "scope": "global"})
+    )
+    package, _, _ = signed_runtime_mod.build_package(source=source)
+    _patch_catalog_download(monkeypatch, Path(package))
+    uninstall_client.cookies.delete("session_id")
+    response = uninstall_client.post(
+        "/api/mod-store/install",
+        json={"pkg_id": "global-market-fixture", "version": "1.0.0", "activate": False},
+        headers={"X-CSRF-Token": "fixture-csrf-token"},
+    )
+    assert response.status_code == 200 and response.json()["success"] is True
+    assert read_verified_install("global-market-fixture", mods_root=upload_manager.mods_root)[
+        "owner_scope"
+    ] == ""
+
+    denied = uninstall_client.post(
+        "/api/mod-store/uninstall",
+        json={"mod_id": "global-market-fixture"},
+        headers=_authenticated(uninstall_client, "mod-session-1"),
+    )
+    assert denied.status_code == 403
+    removed = uninstall_client.post(
+        "/api/mod-store/uninstall",
+        json={"mod_id": "global-market-fixture"},
+        headers=_authenticated(uninstall_client, admin_session),
+    )
+    assert removed.status_code == 200 and removed.json()["success"] is True
+
+
+def _employee_archive(signed_runtime_mod, tmp_path, pack_id, extra=None) -> Path:
+    src = tmp_path / f"emp-src-{pack_id}"
+    src.mkdir()
+    manifest = {
+        "id": pack_id,
+        "name": pack_id,
+        "version": "1.0.0",
+        "artifact": "employee_pack",
+        "scope": "global",
+        "employee": {"id": pack_id, "label": pack_id},
+        **(extra or {}),
+    }
+    (src / "manifest.json").write_text(json.dumps(manifest))
+    package, _, _ = signed_runtime_mod.build_package(source=src)
+    return Path(package)
+
+
+@pytest.mark.parametrize(
+    "pack_id,method,route",
+    [
+        ("tenant-emp-post", "POST", "/api/mod-store/uninstall"),
+        ("tenant-emp-del", "DELETE", None),
+    ],
+)
+def test_tenant_owned_employee_pack_install_list_and_uninstall(
+    uninstall_client,
+    signed_runtime_mod,
+    upload_manager,
+    mod_accounts,
+    monkeypatch,
+    tmp_path,
+    pack_id,
+    method,
+    route,
+):
+    from app.fastapi_routes import mod_store_routes
+    from app.infrastructure.mods.employee_registry import get_employee_registry
+    from app.mod_sdk import tenant_employee_packs as ownership
+
+    root = signed_runtime_mod.root
+    record = tmp_path / "tenant_employee_packs.json"
+    monkeypatch.setattr(ownership, "_record_path", lambda: record)
+    monkeypatch.setattr(
+        mod_store_routes,
+        "_employee_registry",
+        lambda: get_employee_registry(upload_manager.mods_root),
+    )
+    monkeypatch.setattr(mod_store_routes, "_mod_manager", lambda: upload_manager)
+    monkeypatch.setattr("app.mod_sdk.employee_runtime.refresh_employee_pack_runtime", lambda *a: None)
+    monkeypatch.setenv("XCAGI_MODS_ROOT", str(upload_manager.mods_root))
+
+    package = _employee_archive(signed_runtime_mod, tmp_path, pack_id)
+    with package.open("rb") as stream:
+        response = uninstall_client.post(
+            "/api/mod-store/upload",
+            files={"file": (f"{pack_id}.xcemp", stream, "application/zip")},
+            headers=_authenticated(uninstall_client, "mod-session-1"),
+        )
+    assert response.status_code == 200 and response.json()["success"] is True, response.text
+    emp_dir = root / "_employees" / pack_id
+    assert emp_dir.is_dir() and pack_id in ownership.tenant_owned_pack_ids()
+    er = get_employee_registry(upload_manager.mods_root)
+    listed = ownership.annotate_tenant_owned(er.list_for_mods_api())
+    row = next(r for r in listed if r["id"] == pack_id)
+    assert row["type"] == "employee_pack" and row["tenant_owned"] is True
+
+    for unowned_id, extra in (
+        ("preseed-emp", {}),
+        ("xcagi-host-foundation-employee", {}),
+    ):
+        other = _employee_archive(signed_runtime_mod, tmp_path, unowned_id, extra)
+        assert get_employee_registry(upload_manager.mods_root).install_from_package(str(other))[0]
+    ownership.mark_tenant_owned_pack("xcagi-host-foundation-employee")
+
+    for protected in ("preseed-emp", "xcagi-host-foundation-employee"):
+        rejected = uninstall_client.post(
+            "/api/mod-store/uninstall",
+            json={"mod_id": protected},
+            headers=_authenticated(uninstall_client, "mod-session-1"),
+        )
+        assert rejected.status_code == 403 and (root / "_employees" / protected).is_dir()
+
+    uninstall_client.cookies.clear()
+    anon = uninstall_client.post(
+        "/api/mod-store/uninstall",
+        json={"mod_id": pack_id},
+        headers={"X-CSRF-Token": "fixture-csrf-token"},
+    )
+    assert anon.status_code in (401, 403)
+    uninstall_client.cookies.set("csrf_token", "fixture-csrf-token")
+
+    headers = _authenticated(uninstall_client, "mod-session-1")
+    removed = (
+        uninstall_client.post(route or "", json={"mod_id": pack_id}, headers=headers)
+        if method == "POST"
+        else uninstall_client.delete(f"/api/mods/{pack_id}", headers=headers)
+    )
+    assert removed.status_code == 200 and removed.json()["success"] is True, removed.text
+    assert not emp_dir.exists() and pack_id not in ownership.tenant_owned_pack_ids()
+    assert all(r["id"] != pack_id for r in er.list_for_mods_api())

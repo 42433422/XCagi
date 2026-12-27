@@ -329,3 +329,91 @@ def test_commands_install_and_updates_apply_forward_safe_download_url(monkeypatc
     )
     asyncio.run(coordinator.apply(FakeRequest({"pkg_id": "emp-a", "version": "1.1.0"})))
     assert captured[-1]["download_path"] == "/api/market/catalog/12/download"
+
+
+def _base_catalog_ports(**overrides):
+    import dataclasses
+
+    base = CatalogPorts(
+        items=lambda: [],
+        local_row=lambda d: d,
+        local_rows=lambda: [],
+        installed=lambda: {},
+        remote_row=lambda raw, _ids: dict(raw),
+        remote_rows=AsyncMock(return_value=[]),
+        foundation=lambda _rows, _ids: None,
+        combined=AsyncMock(return_value=([], [])),
+        filter=lambda rows, **_kw: rows,
+        map_page=AsyncMock(return_value=([], 0)),
+        base_url=lambda: "https://catalog.example.com",
+        get_json=AsyncMock(return_value={}),
+        market_page=AsyncMock(return_value={"items": [], "total": 0}),
+        packages=lambda: _empty_async_iter(),
+    )
+    return dataclasses.replace(base, **overrides)
+
+
+async def _empty_async_iter():
+    return
+    yield {}
+
+
+@pytest.mark.asyncio
+async def test_combined_rows_returns_local_installed_when_remote_hangs(monkeypatch):
+    from app.fastapi_routes.mod_store import catalog as catalog_mod
+
+    monkeypatch.setattr(catalog_mod, "_REMOTE_ROWS_TIMEOUT_SEC", 0.05)
+
+    async def hanging_remote():
+        await asyncio.sleep(30)
+        return []
+
+    local = {"id": "m-local", "is_installed": True, "artifact": "mod"}
+    ports = _base_catalog_ports(
+        installed=lambda: {"m-local": local}, remote_rows=hanging_remote
+    )
+    views = CatalogViews(ports, logging.getLogger("test"))
+    available, installed = await asyncio.wait_for(views.combined_rows(), timeout=2.0)
+    assert any(r["id"] == "m-local" for r in available)
+    assert any(r["id"] == "m-local" for r in installed)
+
+
+@pytest.mark.asyncio
+async def test_combined_rows_local_install_state_wins_over_stale_remote_row():
+    local = {"id": "m1", "is_installed": True, "source": "local"}
+    remote = [{"id": "m1", "is_installed": False, "source": "remote"}]
+    ports = _base_catalog_ports(
+        installed=lambda: {"m1": local}, remote_rows=AsyncMock(return_value=remote)
+    )
+    views = CatalogViews(ports, logging.getLogger("test"))
+    available, _ = await views.combined_rows()
+    row = next(r for r in available if r["id"] == "m1")
+    assert row["is_installed"] is True
+
+
+@pytest.mark.asyncio
+async def test_market_catalog_timeout_raises_502_not_hang(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.fastapi_routes.mod_store import catalog as catalog_mod
+
+    monkeypatch.setattr(catalog_mod, "_MARKET_PAGE_TIMEOUT_SEC", 0.05)
+
+    async def hanging_page(**_kw):
+        await asyncio.sleep(30)
+
+    ports = _base_catalog_ports(market_page=hanging_page)
+    views = CatalogViews(ports, logging.getLogger("test"))
+    with pytest.raises(HTTPException) as err:
+        await asyncio.wait_for(views.market_catalog(), timeout=2.0)
+    assert err.value.status_code == 502
+
+
+def test_local_employee_pack_row_keeps_employee_artifact():
+    from app.application.mod_store.projection import item_to_mod_info
+
+    row = item_to_mod_info(
+        {"id": "xc-smart-accountant", "name": "XC智能会计", "type": "employee_pack"},
+        base_url=lambda: "https://catalog.example.com",
+    )
+    assert row["is_installed"] is True and row["artifact"] == "employee_pack"

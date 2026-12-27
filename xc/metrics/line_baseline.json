@@ -1,5 +1,5 @@
 {
-  "lines": 3121478,
+  "lines": 3121938,
   "updated": "2026-12-27",
-  "note": "Use keyed Rust queue selection and retain one isolated copy per in-memory transition"
+  "note": "修复商店安装回执owner_scope丢失致卸载403、租户自有员工包无法卸载、远端市场挂起拖慢本地目录；新增约290行真实HTTP/回归测试（用户「修复后继续测试」授权修复，PR正文说明）"
 }
