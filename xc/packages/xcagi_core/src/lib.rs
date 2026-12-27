@@ -15,6 +15,7 @@ pub mod input_schemas;
 pub mod lifecycle;
 pub mod mcp;
 pub mod memory;
+pub mod memory_graph;
 #[cfg(feature = "python")]
 mod model_tools;
 pub mod outcomes;
@@ -23,6 +24,8 @@ pub mod permission;
 pub mod plan;
 pub mod queue;
 pub mod recovery;
+#[cfg(feature = "python")]
+mod relations;
 pub mod repair;
 #[cfg(feature = "python")]
 mod request;
@@ -195,6 +198,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
     plan::register(m)?;
     repair::register(m)?;
+    relations::register(m)?;
     m.add_class::<schedule::WorkflowSchedule>()?;
     stream::register(m)?;
     m.add_function(wrap_pyfunction!(input_schemas::input_schemas, m)?)?;
@@ -220,6 +224,13 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(queue::queue_claim, m)?)?;
     m.add_function(wrap_pyfunction!(queue::queue_settle, m)?)?;
     m.add_class::<memory::MemoryQuery>()?;
+    m.add_function(wrap_pyfunction!(memory_graph::memory_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_graph::merge_memory_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_graph::persy_strength, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::rank_recall, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::relation_score, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::exact_identifiers, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::exact_matches, m)?)?;
     m.add_function(wrap_pyfunction!(memory::table_batches, m)?)?;
     m.add_class::<TurnItems>()?;
     m.add_class::<TurnMessages>()?;
