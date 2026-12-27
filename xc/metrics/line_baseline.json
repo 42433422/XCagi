@@ -1,5 +1,5 @@
 {
-  "lines": 3122537,
+  "lines": 3122535,
   "updated": "2026-12-27",
-  "note": "Derive persisted run layouts and converge queue, tool and goal checks"
+  "note": "Inject namespace loss at the actual cleanup phase"
 }
