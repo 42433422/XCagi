@@ -12,7 +12,7 @@ from app.application.tools import douyin_tools
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setenv("XCAGI_DESKTOP_WORKSPACE_TOKEN", "test-host-token")
-    monkeypatch.setattr(douyin_tools, "_host_key", lambda: "test-host-token")
+    monkeypatch.setattr(douyin_tools, "_host_key", lambda: b"test-host-token")
     import app.utils.deployment as deployment
 
     monkeypatch.setattr(deployment, "is_desktop_mode", lambda: True)

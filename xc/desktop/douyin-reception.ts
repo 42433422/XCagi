@@ -467,13 +467,16 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     }
   }
   const setState = (text: string) => { stateText = text; notify() }
-  void (async () => {
+  async function loadAuthFile(): Promise<void> {
     try {
       const saved = JSON.parse(await fs.readFile(authFile(), 'utf8'))
-      if (typeof saved.sid === 'string') cachedSid = saved.sid
-      if (typeof saved.csrf === 'string') cachedCsrf = saved.csrf
+      if (typeof saved.sid === 'string' && saved.sid && saved.sid !== cachedSid) {
+        cachedSid = saved.sid
+        if (typeof saved.csrf === 'string') cachedCsrf = saved.csrf
+      }
     } catch { /* 首次运行无缓存 */ }
-  })()
+  }
+  void loadAuthFile()
   async function fetchCsrf(): Promise<string> {
     return new Promise(resolve => {
       const req = httpRequest({ host: '127.0.0.1', port: DEFAULT_PORT, path: '/api/health', method: 'GET' }, res => {
@@ -850,7 +853,11 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
           if (!cachedSid || !hasVerifiedDesktopBackend()) { await delay(3000); continue }
         }
         const call = await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_wait' }, 35_000)
-        if (call.action !== 'douyin_tool') { await delay(call.action === 'busy' ? 2000 : call.error ? 4000 : 50); continue }
+        if (call.action !== 'douyin_tool') {
+          if (call.error) await loadAuthFile()
+          await delay(call.action === 'busy' ? 2000 : call.error ? 4000 : 50)
+          continue
+        }
         const raw = String(call.payload || ''), sig = Buffer.from(String(call.signature || '')), expected = Buffer.from(signTool(raw))
         if (!sig.length || sig.length !== expected.length || !timingSafeEqual(sig, expected)) continue
         const cmd = JSON.parse(raw)
@@ -861,6 +868,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
         const result = JSON.stringify({ id: call.id, ...out })
         await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_result', id: call.id, result, signature: signTool(result, true) }, 20_000).catch(() => undefined)
       } catch {
+        await loadAuthFile()
         await delay(3000)
       }
     }

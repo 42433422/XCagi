@@ -129,15 +129,15 @@ _waiters: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
 _calls: dict[str, dict[str, Any]] = {}
 
 
-def _host_key() -> str:
+def _host_key() -> bytes:
     from app.application.desktop_consent import _host_key as key
 
-    return key() or ""
+    return key()
 
 
 def _sign(payload: str, *, result: bool = False) -> str:
     tag = "xcagi-douyin-tool-result-v1:" if result else "xcagi-douyin-tool-v1:"
-    return hmac.new(_host_key().encode(), (tag + payload).encode(), hashlib.sha256).hexdigest()
+    return hmac.new(_host_key(), (tag + payload).encode(), hashlib.sha256).hexdigest()
 
 
 def _offer(key: str, future: asyncio.Future, call_id: str, message: dict[str, Any]) -> None:
@@ -173,7 +173,7 @@ def _slugs(params: dict[str, Any]) -> list[str]:
 def _dispatch_sync(binding: str, tool: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
     with _lock:
         entry = _waiters.get(binding)
-        if entry is None or entry[1].done() or _host_key() == "":
+        if entry is None or entry[1].done() or not _host_key():
             return {
                 "success": False,
                 "code": "DESKTOP_OFFLINE",

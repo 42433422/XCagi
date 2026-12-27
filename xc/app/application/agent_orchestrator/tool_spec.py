@@ -264,7 +264,6 @@ _SpecMap = dict[tuple[str, str], ToolActionSpecV2]
 _SPEC_CACHE: dict[bool, tuple[str, _SpecMap]] = {}
 
 
-@lru_cache(maxsize=128)
 @lru_cache(maxsize=1)
 def _douyin_specs() -> _SpecMap:
     from app.application.tools.douyin_tools import DOUYIN_WORKFLOW
@@ -273,6 +272,7 @@ def _douyin_specs() -> _SpecMap:
     return {key: replace(spec, permission="") for key, spec in _compile_tool_specs({"douyin": DOUYIN_WORKFLOW}).items()}
 
 
+@lru_cache(maxsize=128)
 def _native_specs(source: str, aiopen: bool) -> _SpecMap:
     specs = _compile_tool_specs(json.loads(source))
     if aiopen:
