@@ -10,19 +10,12 @@ from app.domain.task_lifecycle.results import (
     execution_result_states,
     verification_supports_business_completion,
 )
-from app.domain.task_lifecycle.runtime_receipts import receipt_verified
+from app.domain.task_lifecycle.runtime_receipts import receipt_state, receipt_verified
 
 READ_FAILURE_MESSAGE = "业务数据读取未完成，统计结果不完整。请重新查询。"
 
 _READ_FAILURE_STATES = (
-    "failed",
-    "timed_out",
-    "interrupted",
-    "unknown",
-    "not_started",
-    "not_executed",
-    "cancelled",
-    "rejected",
+    "failed", "timed_out", "interrupted", "unknown", "not_started", "not_executed", "cancelled", "rejected",
 )
 
 
@@ -177,3 +170,11 @@ def terminal_read_failure(rows: list[dict[str, Any]]) -> bool:
             return False
         failed = True
     return failed
+
+
+def recovered_read_candidate(rows: list[dict]) -> bool:
+    """Only settled read failures followed by verified progress may request goal review."""
+    if len(rows) < 2 or not any(row.get("state") == "failed" for row in rows) or not receipt_verified(rows[-1]):
+        return False
+    failed = [row for row in rows if not receipt_verified(row)]
+    return bool(failed) and all(receipt_state(row) == "failed" for row in failed) and terminal_read_failure(failed)

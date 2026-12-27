@@ -144,11 +144,7 @@ def validate_runtime_goal(run: Any) -> str:
     contract = validate_goal_contract(run.metadata.get("runtime_goal_contract"))
     # 冻结合同已保存原始历史；重启后的暂存任务可能尚无运行期历史副本，
     # 此时以合同内的同一份历史重建，避免把“未重建”误判为原目标改变。
-    history = (
-        None
-        if run.metadata.get("_xiaox_history") is not None
-        else contract["request"].get("history")
-    )
+    history = contract["request"].get("history") if run.metadata.get("_xiaox_history") is None else None
     if contract != build_goal_contract(
         run,
         history=history,
@@ -656,7 +652,10 @@ def goal_report_coverage(
         ):
             result["errors"] = ["目标、补答、执行回执或回复已改变，需要重新核验"]
             return result
-        if contract["scope"].get("completion_basis") == "receipts":
+        from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
+
+        direct = contract["scope"].get("completion_basis") == "receipts"
+        if direct:
             from app.domain.task_lifecycle.runtime_receipts import (
                 ordered_reply,
                 receipt_read_complete,
@@ -672,7 +671,7 @@ def goal_report_coverage(
                     **result, "required": 1, "error_code": "attachment_evidence_missing",
                     "errors": ["图片识别文字尚未核实，请上传可读取的原文件或补充原文。"],
                 }
-            if report.get("status") != "not_required" or snapshot["conflicts"] or verified != len(rows):
+            if snapshot["conflicts"]:
                 return result
             # A read can deliver a verified file or navigation. An empty data
             # reply cannot be replaced by the number of successful tool calls.
@@ -685,7 +684,12 @@ def goal_report_coverage(
             if ordered_reply(contract, rows, output, answers) == "":
                 return {**result, "error_code": "read_answer_mismatch",
                         "errors": ["答复与原清单、已核验档案或补充要求不一致，未发送资料。"]}
-            return {**result, "completed": bool(rows) if business else bool(output.strip())}
+            if verified == len(rows):
+                result["completed"] = report.get("status") == "not_required" and (bool(rows) if business else bool(output.strip()))
+                return result
+            if not output.strip() or not report.get("review") or not recovered_read_candidate(rows):
+                return result
+            result["basis"] = "goal_review"
         result["required"] = len(review_obligations(contract, snapshot["answers"]))
         proof = report.get("plan_delivery")
         if contract["scope"].get("plan_delivery_version") == 1 and (
@@ -720,6 +724,8 @@ def goal_report_coverage(
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")
         goals = review["goals"]
         mode, verified, delivered, issues = review_result(review, errors)
+        if direct and mode != "business":
+            return result
         return {
             "completed": delivered and report.get("status") == "verified" and report.get("accepted") is True,
             "required": result["required"] if contract.get("obligations") else len(goals),
