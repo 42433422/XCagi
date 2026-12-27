@@ -24,13 +24,29 @@ from tests.test_application.test_xiaox_tools import (
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 
 
-def _failed_native_child(setup, monkeypatch):
+def _failed_native_child(setup, monkeypatch, *, lost_ack=False):
+    token = setup.grant.mcp_token
+
+    def capability():
+        return setup.bridge.invoke(
+            token, "capability_describe", {"tool_id": "customers", "action": "query"}
+        )["capability"]
+
+    if lost_ack:
+        # Once an effect is uncertain even capability reads require reconciliation.
+        spec = capability()
     dispatched = []
 
     def dispatch(tool, action, params):
         keyword = params.get("keyword", "")
         dispatched.append(keyword)
         if keyword == "unavailable":
+            if lost_ack:
+                return {
+                    "success": False,
+                    "error_code": "external_ack_lost",
+                    "outcome_unknown": True,
+                }
             return {
                 "success": False,
                 "error_code": "business_rule",
@@ -58,24 +74,29 @@ def _failed_native_child(setup, monkeypatch):
             "call_id": "original",
         },
     )
-    assert result["status"] == "failed", result
-    context = setup.bridge.invoke(
-        setup.grant.mcp_token, "task_recovery_context", {"call_id": "original"}
-    )
-    spec = setup.bridge.invoke(
-        setup.grant.mcp_token,
-        "capability_describe",
-        {
-            "tool_id": "customers",
-            "action": "query",
-        },
-    )["capability"]
     child = setup.store.repository.get(result["run_id"])
+
+    def recovery():
+        return setup.bridge.invoke(token, "task_recovery_context", {"call_id": "original"})
+
+    if lost_ack:
+        from app.application.agent_orchestrator.plan_revision import goal_digest
+
+        assert result["status"] == "unknown"
+        with pytest.raises(XiaoxBindingError) as error:
+            recovery()
+        assert error.value.code == "reconciliation_required"
+        digest, reason = goal_digest(child), "Alternative must not replay an unknown effect"
+    else:
+        assert result["status"] == "failed", result
+        digest = recovery()["recovery"]["goal_digest"]
+        spec = capability()
+        reason = "Use two independently verifiable available queries for the remaining goal"
     contract = child.metadata["plan"]["metadata"]["node_contracts"]["action"]
     revision = {
         "base_version": 0,
-        "goal_digest": context["recovery"]["goal_digest"],
-        "reason": "Use two independently verifiable available queries for the remaining goal",
+        "goal_digest": digest,
+        "reason": reason,
         "replacements": {"action": ["lookup", "refine"]},
         "output_sources": {"action": "refine"},
         "nodes": [

@@ -78,6 +78,8 @@ pub mod mcp;
 pub mod memory;
 pub mod memory_graph;
 #[cfg(feature = "python")]
+mod migration;
+#[cfg(feature = "python")]
 mod model_tools;
 pub mod outcomes;
 pub mod output_schemas;
@@ -319,6 +321,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     model_tools::register(m)?;
     m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
     m.add_class::<hierarchy::GoalTree>()?;
+    hierarchy::register(m)?;
     goal_admission::register(m)?;
     feedback::register(m)?;
     review_batches::register(m)?;
@@ -330,6 +333,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     wire::register(m)?;
     m.add_class::<rpc::RuntimeRouter>()?;
     selection::register(m)?;
+    migration::register(m)?;
     learning::register(m)?;
     quality::register(m)?;
     verification::register(m)?;

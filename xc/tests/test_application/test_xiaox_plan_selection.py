@@ -600,62 +600,7 @@ def test_unknown_original_business_effect_prevents_candidate_admission(
     bridge_setup, monkeypatch, review_transport
 ):
     setup = bridge_setup
-    dispatched, notifications = [], []
-    spec = _rpc(setup, "capability_describe", {"tool_id": "customers", "action": "query"})[
-        "capability"
-    ]
-
-    def uncertain(tool, action, params):
-        dispatched.append(params["keyword"])
-        return {"success": False, "error_code": "external_ack_lost", "outcome_unknown": True}
-
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", uncertain
-    )
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.task_dispatcher.get_agent_task_dispatcher",
-        lambda: SimpleNamespace(notify=lambda: notifications.append(True)),
-    )
-    receipt = _rpc(
-        setup,
-        "execute_action",
-        {
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "unavailable"},
-            "call_id": "original",
-        },
-    )
-    assert receipt["status"] == "unknown"
-    child = setup.store.repository.get(receipt["run_id"])
-    with pytest.raises(XiaoxBindingError) as recovery_error:
-        _rpc(setup, "task_recovery_context", {"call_id": "original"})
-    assert recovery_error.value.code == "reconciliation_required"
-    contract = child.metadata["plan"]["metadata"]["node_contracts"]["action"]
-    args = {
-        "call_id": "original",
-        "schema_digests": dict.fromkeys(("lookup", "refine"), spec["schema_digest"]),
-        "revision": {
-            "base_version": 0,
-            "goal_digest": goal_digest(child),
-            "reason": "Alternative must not replay an unknown effect",
-            "replacements": {"action": ["lookup", "refine"]},
-            "output_sources": {"action": "refine"},
-            "nodes": [
-                {
-                    "node_id": name,
-                    "tool_id": "customers",
-                    "action": "query",
-                    "params": {"keyword": name},
-                    "risk": spec["risk"],
-                    "idempotent": spec["idempotent"],
-                    "depends_on": ["lookup"] if name == "refine" else [],
-                }
-                for name in ("lookup", "refine")
-            ],
-            "contracts": {name: copy.deepcopy(contract) for name in ("lookup", "refine")},
-        },
-    }
+    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch, lost_ack=True)
     # No new selection context can be issued while the original effect is
     # unknown. The binding must reject before looking at any caller context.
     with pytest.raises(XiaoxBindingError) as selection_error:

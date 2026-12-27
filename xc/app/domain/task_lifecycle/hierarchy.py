@@ -207,24 +207,11 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
     order = dependency_order(dependencies)
     if order is None:
         raise HierarchyError("hierarchy_dependency_cycle", "执行依赖形成循环")
-    # All users of a resource must form one chain. In topological order
-    # checking the previous user suffices by transitivity.
-    predecessors: dict[str, set[str]] = {}
-    last_user: dict[str, str] = {}
-    for key in order:
-        predecessors[key] = set(dependencies[key])
-        for parent in dependencies[key]:
-            predecessors[key].update(predecessors[parent])
-        if key in replacements:
-            continue
-        resources = set(nodes[key]["exclusive_resources"])
-        for ancestor in parents[key]:
-            resources.update(nodes[ancestor]["exclusive_resources"])
-        for resource in resources:
-            if resource in last_user and last_user[resource] not in predecessors[key]:
-                _reject("hierarchy_resource_conflict", "独占资源冲突的原子目标必须有明确执行依赖")
-            last_user[resource] = key
-    return {key: sorted(value) for key, value in dependencies.items()}, predecessors, children, parents
+    try:
+        schedule = tree.schedule(order, dependencies, nodes)
+    except ValueError as exc:
+        raise HierarchyError(*exc.args) from exc
+    return {key: sorted(value) for key, value in dependencies.items()}, schedule, children
 
 
 def revise_hierarchy(
@@ -435,7 +422,7 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
     if plan.get("protocol") != PROTOCOL:
         _reject("hierarchy_invalid", "层级任务协议无效")
     nodes = plan["nodes"]
-    dependencies, predecessors, children, ancestors = _validate_tree(plan, tree)
+    dependencies, schedule, children = _validate_tree(plan, tree)
     _validate_replacement_receipts(plan, calls)
     if dependencies != plan.get("execution_dependencies"):
         _reject("hierarchy_dependency_invalid", "持久计划的执行依赖与目标树不一致")
@@ -459,15 +446,18 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
             call = next(iter(associated.values()))
             receipt = call.get("receipt") or {}
             fields = ("state", "child_run_id", "tool_id", "action", "hierarchy_plan_version")
-            consistent = all(
-                item.get("receipt") == receipt
-                and all(item.get(k) == call.get(k) for k in fields)
-                and type(item.get("hierarchy_plan_version")) is int
-                and all(
-                    (item.get("receipt") or {}).get(k) is receipt.get(k) for k in ("success", "verified")
+            if len(aliases) == 1 and type(call.get("receipt")) is dict:
+                consistent = type(call.get("hierarchy_plan_version")) is int
+            else:
+                consistent = all(
+                    item.get("receipt") == receipt
+                    and all(item.get(k) == call.get(k) for k in fields)
+                    and type(item.get("hierarchy_plan_version")) is int
+                    and all(
+                        (item.get("receipt") or {}).get(k) is receipt.get(k) for k in ("success", "verified")
+                    )
+                    for item in aliases.values()
                 )
-                for item in aliases.values()
-            )
             valid = (
                 len(associated) == 1
                 and consistent
@@ -485,13 +475,8 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
                 "child_node_ids": children[key], "call_ids": sorted(aliases),
                 "task_ids": sorted(str(identity[0]) for identity in associated),
             }
-    states = dict(tree.project(facts)) if facts else {}
-    # A verified descendant cannot stand in for an upstream receipt that has
-    # become unknown. Reuse the full predecessor sets from resource validation.
-    unblocked = {k for k in predecessors if not any(nodes[p]["blocked_on"] for p in ancestors[k])}
-    verified = {k for k in unblocked if states.get(k) == "verified"}
-    eligible = {k for k in unblocked if predecessors[k] <= verified}
-    return eligible, {k: {"state": v, **rows[k]} for k, v in states.items()} if preview else {}
+    eligible, states = schedule.evaluate(tree, facts)
+    return eligible, {k: {"state": v, **rows[k]} for k, v in states} if preview else {}
 
 
 def hierarchy_snapshot(

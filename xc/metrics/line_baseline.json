@@ -1,5 +1,5 @@
 {
-  "lines": 3120837,
+  "lines": 3120791,
   "updated": "2026-12-27",
-  "note": "Unify exact budgets, child charges and verification recovery; consolidate billing and readback test fixtures"
+  "note": "Unify evaluated plan selection, dependency impact, hierarchy and complexity in Rust; deduplicate original SQL test setup"
 }

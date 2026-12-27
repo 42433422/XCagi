@@ -2,48 +2,116 @@
 use crate::{plan::PlanGraph, time_budget::duration};
 use pyo3::{
     prelude::*,
-    types::{PyBool, PyBoolMethods, PyDict, PyFloat, PyInt, PyList, PyString},
+    types::{IntoPyDict, PyBool, PyBoolMethods, PyDict, PyFloat, PyInt, PyList, PyString},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-type Metric = (f64, Option<f64>, f64);
-type Score = (f64, f64, Option<f64>, f64, Vec<f64>);
+type Score = (f64, f64, f64, Vec<f64>);
+type Dict<'py> = Bound<'py, PyDict>;
 
-/// Canonical dimension order for bounds, original signal order for observations.
-/// Match Python sum and 9-place round without double rounding at half steps.
+const WEIGHTS: [(&str, f64); 9] = [
+    ("quality", 0.25),
+    ("success", 0.20),
+    ("risk", 0.15),
+    ("cost", 0.10),
+    ("time", 0.10),
+    ("recovery", 0.05),
+    ("resource", 0.05),
+    ("reuse", 0.05),
+    ("adaptability", 0.05),
+];
+
 #[pyfunction]
-fn score_plan(py: Python<'_>, metrics: Vec<Metric>, order: Vec<usize>) -> PyResult<Score> {
-    let round = |x: f64| format!("{x:.9}").parse::<f64>();
-    let mut low = Vec::new();
-    let mut high = Vec::new();
-    let mut vector = Vec::new();
-    for &(weight, value, confidence) in &metrics {
-        let error = 1. - confidence;
-        let lower = (value.unwrap_or(0.) - error).max(0.);
-        vector.push(round(lower)?);
-        low.push([0., weight * lower]);
-        high.push([0., weight * (value.unwrap_or(1.) + error).min(1.)]);
+fn candidate_score<'py>(signals: Dict<'py>, weights: Dict<'py>) -> PyResult<Dict<'py>> {
+    let result = PyDict::new(signals.py());
+    project_score(signals, &weights, &result)?;
+    Ok(result)
+}
+
+// Decimal midpoint products can round onto a tie. Only these require the
+// decimal formatter to recover which side of the boundary the input was on.
+fn rounded(x: f64) -> PyResult<f64> {
+    let scaled = x * 1e9;
+    if scaled.fract().abs() == 0.5 {
+        return Ok(format!("{x:.9}").parse()?);
     }
-    let sum = |v: &[[f64; 2]]| round(duration(v, py.version_info().minor >= 12));
-    let mut point = Vec::new();
-    let mut confidence = Vec::new();
-    for i in order {
-        let &(w, value, c) = metrics
-            .get(i)
-            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("unknown dimension"))?;
+    Ok(scaled.round() / 1e9)
+}
+
+/// Canonical order for bounds, original signal order for observations.
+fn project_score(signals: Dict<'_>, weights: &Dict<'_>, out: &Dict<'_>) -> PyResult<Score> {
+    let py = signals.py();
+    let mut low = [[0.; 2]; 9];
+    let mut high = low;
+    let mut point = low;
+    let mut confidence = low;
+    let mut count = 0;
+    let mut vector = vec![0.; 9];
+    let mut unknown = Vec::new();
+    let sources = PyDict::new(py);
+    let lower_dimensions = PyDict::new(py);
+    let mut values: [Option<_>; 9] = Default::default();
+    for (key, s) in signals.iter() {
+        let name = key.extract::<String>()?;
+        let i = WEIGHTS
+            .iter()
+            .position(|(k, _)| *k == name)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name))?;
+        let value = s
+            .getattr(pyo3::intern!(py, "value"))?
+            .extract::<Option<f64>>()?;
+        let c = s
+            .getattr(pyo3::intern!(py, "confidence"))?
+            .extract::<f64>()?;
+        let w = weights.as_any().get_item(&key)?.extract::<f64>()?;
         if let Some(v) = value {
-            point.push([0., w * v]);
-            confidence.push([0., w * c]);
+            point[count][1] = w * v;
+            confidence[count][1] = w * c;
+            count += 1;
         }
+        values[i] = Some((value, c, w, s.getattr(pyo3::intern!(py, "source"))?));
     }
-    let known = (point.len() == metrics.len())
-        .then(|| sum(&point))
-        .transpose()?;
-    Ok((sum(&low)?, sum(&high)?, known, sum(&confidence)?, vector))
+    for (i, (key, _)) in WEIGHTS.iter().enumerate() {
+        let (v, c, w) = if let Some((v, c, w, source)) = values[i].take() {
+            sources.set_item(key, source)?;
+            (v, c, w)
+        } else {
+            sources.set_item(key, "unknown")?;
+            (None, 0., weights.as_any().get_item(key)?.extract()?)
+        };
+        if v.is_none() {
+            unknown.push(key);
+        }
+        let error = 1. - c;
+        let lower = (v.unwrap_or(0.) - error).max(0.);
+        low[i][1] = w * lower;
+        high[i][1] = w * (v.unwrap_or(1.) + error).min(1.);
+        vector[i] = rounded(lower)?;
+        lower_dimensions.set_item(key, vector[i])?;
+    }
+    let accurate = py.version_info().minor >= 12;
+    let sum = |values: &[[f64; 2]]| rounded(duration(values, accurate));
+    let (lower, upper, confidence) = (sum(&low)?, sum(&high)?, sum(&confidence[..count])?);
+    let known = unknown.is_empty().then(|| sum(&point)).transpose()?;
+    unknown.sort_unstable();
+    out.set_item(
+        "uncertainty_method",
+        "policy_band_not_statistical_confidence_interval",
+    )?;
+    out.set_item("lower", lower)?;
+    out.set_item("upper", upper)?;
+    out.set_item("point", known)?;
+    out.set_item("confidence", confidence)?;
+    out.set_item("unknown_dimensions", unknown)?;
+    out.set_item("lower_dimensions", lower_dimensions)?;
+    out.set_item("evidence_sources", sources)?;
+    Ok((lower, upper, confidence, vector))
 }
 
 #[derive(FromPyObject)]
 struct Node {
+    duration_ms: i64,
+    release_ms: i64,
     node_id: String,
     depends_on: Vec<String>,
     resources: HashMap<String, u32>,
@@ -82,30 +150,103 @@ struct Row {
     resource_capacities: HashMap<String, u32>,
 }
 
-type Rejected = BTreeMap<String, Vec<String>>;
-type Ids = Vec<String>;
-type Ranking = (Ids, Rejected, bool, Ids, Option<String>, Ids);
+// Check the original resource demands even if the solver claims optimality.
+// Coalesce ends and starts at the same timestamp before testing the capacity.
+fn schedule_valid(row: &Row, schedule: HashMap<String, [i64; 2]>, deadline: i64) -> bool {
+    if schedule.len() != row.schedule_nodes.len() {
+        return false;
+    }
+    let mut changes: HashMap<_, BTreeMap<i64, i64>> = HashMap::new();
+    for node in &row.schedule_nodes {
+        let Some(&[start, end]) = schedule.get(&node.node_id) else {
+            return false;
+        };
+        if start < node.release_ms
+            || end > deadline
+            || end.checked_sub(start) != Some(node.duration_ms)
+            || node
+                .depends_on
+                .iter()
+                .any(|p| schedule.get(p).is_none_or(|t| t[1] > start))
+        {
+            return false;
+        }
+        for (key, &amount) in &node.resources {
+            let events = changes.entry(key).or_default();
+            *events.entry(start).or_default() += i64::from(amount);
+            *events.entry(end).or_default() -= i64::from(amount);
+        }
+    }
+    changes.into_iter().all(|(key, events)| {
+        let Some(cap) = row.resource_capacities.get(key) else {
+            return false;
+        };
+        let mut used = 0;
+        events.into_values().all(|n| {
+            used += n;
+            used <= i64::from(*cap)
+        })
+    })
+}
+
+type Solution<'p> = (String, Option<String>, Dict<'p>, String, Dict<'p>);
 const UNCERTAIN: [&str; 3] = [
     "hard_constraints_unknown",
     "insufficient_confidence",
     "resource capacity is unknown",
 ];
+// Only the host's CP-SAT adapter constructs an OR-Tools model. Both paths
+// enforce the same current-plan switch margin after checking feasibility.
 #[pyfunction]
-fn rank_plans(
-    rows: Vec<(Row, Score)>,
-    limits: (u64, u64, f64),
-    switching: (Option<String>, f64, f64),
-) -> Ranking {
-    let (budget, deadline, minimum) = limits;
-    let (current, cost, margin) = switching;
+fn select_plans<'py>(
+    report: Dict<'py>,
+    ids: HashSet<String>,
+    evaluations: Vec<Bound<'py, PyAny>>,
+    policy: Bound<'py, PyAny>,
+    solve: Bound<'py, PyAny>,
+) -> PyResult<()> {
+    let py = report.py();
+    let current: Option<String> = policy.getattr("current_candidate_id")?.extract()?;
+    let finish = |status: &str, reason: &str| {
+        report.set_item("status", status)?;
+        report.set_item("reason", reason)
+    };
+    let mut original = HashMap::new();
+    for obj in &evaluations {
+        let id = obj.getattr("candidate_id")?.extract::<String>()?;
+        original.insert(id, obj);
+    }
+    if ids.len() != evaluations.len()
+        || !ids.iter().all(|k| original.contains_key(k))
+        || current.as_ref().is_some_and(|k| !ids.contains(k))
+    {
+        return finish("MODEL_INVALID", "evaluation_identity_mismatch");
+    }
+    let weights = policy.getattr("weights")?.cast_into::<PyDict>()?;
+    let scores = PyDict::new(py);
+    let mut ranked = Vec::with_capacity(ids.len());
+    for obj in &evaluations {
+        let row = obj.extract::<Row>()?;
+        let projection = PyDict::new(py);
+        let score = project_score(obj.getattr("signals")?.cast_into()?, &weights, &projection)?;
+        scores.set_item(&row.candidate_id, projection)?;
+        ranked.push((row, score));
+    }
+    // Preserve input order in the report, canonical ID order for ties.
+    ranked.sort_unstable_by(|a, b| a.0.candidate_id.cmp(&b.0.candidate_id));
+    let budget = policy.getattr("budget_units")?.extract::<u64>()?;
+    let deadline = policy.getattr("deadline_ms")?.extract::<u64>()?;
+    let minimum = policy.getattr("minimum_confidence")?.extract::<f64>()?;
+    let cost = policy.getattr("switch_cost")?.extract::<f64>()?;
+    let margin = policy.getattr("switch_margin")?.extract::<f64>()?;
     let mut seen = HashMap::new();
     let mut rejected = BTreeMap::new();
     let mut unknown = false;
-    let mut eligible = BTreeMap::new();
-    for (row, (lower, upper, _, confidence, vector)) in rows {
-        let id = row.candidate_id;
-        let mut reasons = row.rejection_reasons;
-        let status = row.constraint_status;
+    let mut valid = BTreeMap::new();
+    for (mut row, (lower, upper, confidence, vector)) in ranked {
+        let id = &row.candidate_id;
+        let mut reasons = std::mem::take(&mut row.rejection_reasons);
+        let status = row.constraint_status.as_str();
         if status != "FEASIBLE" {
             reasons.push(format!("hard_constraints_{}", status.to_lowercase()));
         }
@@ -125,26 +266,26 @@ fn rank_plans(
             reasons.push(format!("duplicate_of:{first}"));
         }
         if reasons.is_empty() {
-            seen.insert(row.fingerprint, id.clone());
-            eligible.insert(id, (lower, upper, vector));
+            seen.insert(row.fingerprint.clone(), id.clone());
+            valid.insert(id.clone(), (row, lower, upper, vector));
         } else {
             unknown |=
                 status != "INFEASIBLE" && reasons.iter().any(|s| UNCERTAIN.contains(&s.as_str()));
-            rejected.insert(id, reasons);
+            rejected.insert(row.candidate_id, reasons);
         }
     }
     let mut front = Vec::new();
     let mut blocked = Vec::new();
-    let active = current.as_ref().and_then(|id| eligible.get(id));
+    let active = current.as_ref().and_then(|id| valid.get(id));
     let mut best = None;
     let mut max = f64::NEG_INFINITY;
-    for (id, (lower, _, v)) in &eligible {
+    for (id, (_, lower, _, v)) in &valid {
         let dominates = |other: &Vec<f64>| other != v && other.iter().zip(v).all(|(a, b)| a >= b);
-        if !eligible.values().any(|(_, _, w)| dominates(w)) {
+        if !valid.values().any(|(_, _, _, w)| dominates(w)) {
             front.push(id.clone());
         }
         if current.as_ref() != Some(id)
-            && active.is_some_and(|(_, u, _)| *lower <= u + cost + margin)
+            && active.is_some_and(|(_, _, u, _)| *lower <= u + cost + margin)
         {
             blocked.push(id.clone());
         }
@@ -153,29 +294,66 @@ fn rank_plans(
             best = Some(id.clone());
         }
     }
-    let ids = eligible.into_keys().collect();
-    (ids, rejected, unknown, front, best, blocked)
-}
-
-// Preserve input order in the evidence report, canonical ID order when breaking ties.
-// Scores never round-trip through Python between evaluation and ranking.
-type ScoredPlans = (Vec<Score>, Ranking);
-#[pyfunction]
-fn score_plans(
-    py: Python<'_>,
-    rows: Vec<(Row, Vec<Metric>, Vec<usize>)>,
-    limits: (u64, u64, f64),
-    switching: (Option<String>, f64, f64),
-) -> PyResult<ScoredPlans> {
-    let mut scores = Vec::with_capacity(rows.len());
-    let mut ranked = Vec::with_capacity(rows.len());
-    for (row, metrics, order) in rows {
-        let score = score_plan(py, metrics, order)?;
-        scores.push(score.clone());
-        ranked.push((row, score));
+    report.set_item("scores", &scores)?;
+    report.set_item("rejected", rejected)?;
+    report.set_item("pareto_candidate_ids", front)?;
+    if valid.is_empty() {
+        return finish(
+            if unknown { "UNKNOWN" } else { "INFEASIBLE" },
+            "no_eligible_candidate",
+        );
     }
-    ranked.sort_unstable_by(|a, b| a.0.candidate_id.cmp(&b.0.candidate_id));
-    Ok((scores, rank_plans(ranked, limits, switching)))
+    let complex = valid
+        .values()
+        .any(|(row, ..)| !row.schedule_nodes.is_empty());
+    let solver: String = policy.getattr("solver")?.extract()?;
+    if complex && solver == "enumeration" {
+        return finish("UNKNOWN", "constraint_solver_required");
+    }
+    let selected = if complex || solver == "cp_sat" {
+        // Dominated candidates can still be the only schedulable plans.
+        let rows = PyList::new(py, valid.keys().map(|k| original[k]))?;
+        let mut objective = HashMap::new();
+        for (i, (k, (_, lower, _, _))) in valid.iter().enumerate() {
+            let value = (lower * 1e6).round_ties_even() as i64;
+            objective.insert(k, value * (valid.len() as i64 + 1) - i as i64);
+        }
+        let (status, selected, schedule, reason, proof): Solution =
+            solve.call1((rows, &objective, &policy))?.extract()?;
+        report.set_item("solver", "ortools_cp_sat")?;
+        report.set_item("objective_precision", 1e-6)?;
+        report.set_item("solver_proof", &proof)?;
+        if let Some(id) = &selected {
+            let Some((row, ..)) = valid.get(id) else {
+                return finish("MODEL_INVALID", "solver_selection_mismatch");
+            };
+            if !matches!(status.as_str(), "OPTIMAL" | "FEASIBLE") {
+                return finish("MODEL_INVALID", "solver_selection_mismatch");
+            }
+            if !schedule_valid(row, schedule.extract()?, deadline as i64) {
+                return finish("MODEL_INVALID", "solver_schedule_mismatch");
+            }
+            let actual = proof
+                .as_any()
+                .get_item("objective_value")?
+                .extract::<f64>()?;
+            if !actual.is_finite() || (actual - objective[id] as f64).abs() > 0.01 {
+                return finish("MODEL_INVALID", "solver_objective_mismatch");
+            }
+        }
+        report.set_item("schedule", schedule)?;
+        finish(&status, &reason)?;
+        selected
+    } else {
+        finish("OPTIMAL", "finite_candidate_enumeration")?;
+        best
+    };
+    if selected.as_ref().is_some_and(|k| blocked.contains(k)) {
+        report.set_item("schedule", PyDict::new(py))?;
+        report.set_item("continue_candidate_id", current)?;
+        return finish("UNKNOWN", "switch_gain_not_established");
+    }
+    report.set_item("selected_candidate_id", selected)
 }
 
 type Signal = (&'static str, f64, &'static str, f64);
@@ -920,9 +1098,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
     m.add_function(wrap_pyfunction!(paired_delta, m)?)?;
     m.add_function(wrap_pyfunction!(selection_signals, m)?)?;
-    m.add_function(wrap_pyfunction!(score_plans, m)?)?;
-    m.add_function(wrap_pyfunction!(score_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(rank_plans, m)?)?;
+    m.add_function(wrap_pyfunction!(select_plans, m)?)?;
+    m.add_function(wrap_pyfunction!(candidate_score, m)?)?;
+    m.add("PLAN_WEIGHTS", WEIGHTS.into_py_dict(m.py())?)?;
     m.add_function(wrap_pyfunction!(stress_plan, m)?)?;
     m.add_function(wrap_pyfunction!(uncovered_goals, m)?)
 }

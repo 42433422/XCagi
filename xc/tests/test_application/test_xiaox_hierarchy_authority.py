@@ -19,7 +19,7 @@ from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.application.test_employee_runtime_scheduler import canonical_cron as canonical_cron
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_runtime import setup_gateway as setup_gateway
-from tests.test_application.test_xiaox_binding import make_binding
+from tests.test_application.test_xiaox_binding import binding_error, make_binding
 from tests.test_application.test_xiaox_employee_entry import (
     _excel_read_tool,
 )
@@ -112,21 +112,19 @@ def test_cron_identity_proof_cannot_disable_real_chat_or_changed_sql_checks(cron
             {"role": "user", "content": "incoming chat history needs its revision"}
         ]
     repository = SimpleNamespace(get=lambda run_id: original if run_id == original.run_id else None)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("conversation_changed"):
         narrow_hierarchy_actions(context, None, None, repository=repository)
-    assert error.value.code == "conversation_changed"
 
 
 @pytest.mark.parametrize("field", ["session_id", "conversation_id", "workspace_id"])
 def test_original_cron_still_requires_exact_incoming_identity(cron_ancestor, field):
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("owner_changed"):
         narrow_hierarchy_actions(
             {**cron_ancestor.context, field: "borrowed-scope"},
             None,
             None,
             repository=cron_ancestor.case.repository,
         )
-    assert error.value.code == "owner_changed"
 
 
 def test_retired_continuity_rejection_does_not_open_parent_or_historical_data(
@@ -297,6 +295,15 @@ def delegation(actor, *, context_keys=None, actions=None, unified_task=False, ro
     )
 
 
+def _narrow(state, *, context=None, actions=None, gate=None):
+    return narrow_hierarchy_actions(
+        state.context if context is None else context,
+        actions,
+        gate,
+        repository=state.store.repository,
+    )
+
+
 @pytest.mark.parametrize("root_context", [{}, {"workspace_id": "original-workspace"}])
 def test_unified_task_generated_workspace_preserves_original_ancestor_authority(
     trusted_actor, root_context
@@ -309,12 +316,7 @@ def test_unified_task_generated_workspace_preserves_original_ancestor_authority(
     assert state.context["workspace_id"] == root_context.get(
         "workspace_id", state.call["child_task_id"]
     )
-    actions, _, _ = narrow_hierarchy_actions(
-        state.context,
-        ["inventory.read", "inventory.write"],
-        None,
-        repository=state.store.repository,
-    )
+    actions, _, _ = _narrow(state, actions=["inventory.read", "inventory.write"])
     assert actions == ["inventory.read"]
     assert state.context == before_context
     assert state.store.repository.get(state.root.run_id).to_dict() == before_root
@@ -353,13 +355,13 @@ def test_generated_task_workspace_does_not_replace_real_conversation_authority(
             host_session(db, actor, conversation).revision = 1
     if fault:
         with pytest.raises(XiaoxBindingError) as denied:
-            narrow_hierarchy_actions(incoming, None, None, repository=state.store.repository)
+            _narrow(state, context=incoming)
         assert denied.value.code == (
             "conversation_changed" if fault == "stored_revision" else "owner_changed"
         )
     else:
-        actions, _, _ = narrow_hierarchy_actions(
-            incoming, ["inventory.read", "inventory.write"], None, repository=state.store.repository
+        actions, _, _ = _narrow(
+            state, context=incoming, actions=["inventory.read", "inventory.write"]
         )
         assert actions == ["inventory.read"]
         assert {key: incoming[key] for key in chat} == chat
@@ -413,9 +415,8 @@ def test_task_workspace_projection_cannot_hide_changed_original_scope(trusted_ac
     with state.store.repository.transaction() as db:
         db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(child.to_dict())
     before = state.store.repository.get(child.run_id).to_dict()
-    with pytest.raises(XiaoxBindingError) as denied:
-        narrow_hierarchy_actions(incoming, None, None, repository=state.store.repository)
-    assert denied.value.code == code
+    with binding_error(code):
+        _narrow(state, context=incoming)
     assert state.store.repository.get(child.run_id).to_dict() == before
 
 
@@ -427,12 +428,7 @@ def test_actual_sql_action_scope_intersects_pack_and_preserves_original_gate(tru
         checked.append((tool_id, action, params))
         return {"ok": params.get("warehouse") == "authorized"}
 
-    actions, check, keys = narrow_hierarchy_actions(
-        state.context,
-        ["inventory.read", "inventory.write"],
-        gate,
-        repository=state.store.repository,
-    )
+    actions, check, keys = _narrow(state, actions=["inventory.read", "inventory.write"], gate=gate)
     assert actions == ["inventory.read"] and keys is None
     assert check("inventory", "write", {})["ok"] is False
     assert checked == []
@@ -468,12 +464,7 @@ def test_canonical_child_workspace_defaults_preserve_hierarchy_scope(trusted_act
         == state.call["child_task_id"]
     )
     assert "conversation_id" not in state.root.metadata["runtime_context"]
-    actions, _, keys = narrow_hierarchy_actions(
-        state.context,
-        ["inventory.read", "inventory.write"],
-        None,
-        repository=state.store.repository,
-    )
+    actions, _, keys = _narrow(state, actions=["inventory.read", "inventory.write"])
     assert actions == ["inventory.read"] and keys == []
 
 
@@ -482,14 +473,8 @@ def test_canonical_child_workspace_defaults_do_not_accept_caller_scope_changes(
     trusted_actor, field
 ):
     state = delegation(trusted_actor(), unified_task=True)
-    with pytest.raises(XiaoxBindingError) as error:
-        narrow_hierarchy_actions(
-            {**state.context, field: "unrelated-scope"},
-            None,
-            None,
-            repository=state.store.repository,
-        )
-    assert error.value.code == "owner_changed"
+    with binding_error("owner_changed"):
+        _narrow(state, context={**state.context, field: "unrelated-scope"})
 
 
 @pytest.mark.parametrize("field", ["conversation_id", "workspace_id"])
@@ -510,9 +495,8 @@ def test_canonical_child_defaults_cannot_override_a_real_parent_scope(trusted_ac
     repository = SimpleNamespace(
         get=lambda run_id: child if run_id == child.run_id else state.store.repository.get(run_id)
     )
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("owner_changed"):
         narrow_hierarchy_actions(state.context, None, None, repository=repository)
-    assert error.value.code == "owner_changed"
 
 
 @pytest.mark.parametrize("change", ["task", "action", "params"])
@@ -531,21 +515,18 @@ def test_changed_original_action_child_cannot_regain_pack_authority(trusted_acto
             "context" if change == "action" else {"employee_id": "other", "task": "other"}
         )
     state.store.repository.save(child)
-    with pytest.raises(XiaoxBindingError) as error:
-        narrow_hierarchy_actions(state.context, None, None, repository=state.store.repository)
-    assert error.value.code == "hierarchy_authority_changed"
+    with binding_error("hierarchy_authority_changed"):
+        _narrow(state)
 
 
 def test_direct_hierarchy_parent_without_registered_action_is_rejected(trusted_actor):
     state = delegation(trusted_actor())
-    with pytest.raises(XiaoxBindingError) as error:
-        narrow_hierarchy_actions(
-            {**state.context, "parent_run_id": state.root.run_id},
-            ["inventory.write"],
-            None,
-            repository=state.store.repository,
+    with binding_error("hierarchy_authority_changed"):
+        _narrow(
+            state,
+            context={**state.context, "parent_run_id": state.root.run_id},
+            actions=["inventory.write"],
         )
-    assert error.value.code == "hierarchy_authority_changed"
 
 
 def test_deeper_original_parent_chain_retains_scope_and_checks_owner(trusted_actor):
@@ -562,16 +543,13 @@ def test_deeper_original_parent_chain_retains_scope_and_checks_owner(trusted_act
     }
     state.store.repository.save(nested)
     context = {**state.context, "parent_run_id": nested.run_id}
-    actions, _, keys = narrow_hierarchy_actions(
-        context, ["inventory.read", "inventory.write"], None, repository=state.store.repository
+    actions, _, keys = _narrow(
+        state, context=context, actions=["inventory.read", "inventory.write"]
     )
     assert actions == ["inventory.read"] and keys == []
     foreign = trusted_actor()
-    with pytest.raises(XiaoxBindingError) as error:
-        narrow_hierarchy_actions(
-            {**context, **foreign.context}, None, None, repository=state.store.repository
-        )
-    assert error.value.code == "owner_changed"
+    with binding_error("owner_changed"):
+        _narrow(state, context={**context, **foreign.context})
 
 
 def test_gateway_new_and_resume_keep_narrowed_scope_and_optional_data(setup_gateway):

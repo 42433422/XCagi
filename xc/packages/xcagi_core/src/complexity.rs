@@ -1,8 +1,16 @@
 //! Source-bound C0–C5 advice. As in Codex context_window, an unknown limit
 //! is distinct from zero. A strategy never reserves a worker or grants a tool.
-use pyo3::prelude::*;
+use crate::runtime_receipts::attr;
+use crate::verification::{flag, text, Row};
+use pyo3::{
+    exceptions::PyValueError,
+    intern,
+    prelude::*,
+    types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString},
+};
 use std::collections::{BTreeSet, HashMap};
 
+type Value<'py> = Bound<'py, PyAny>;
 type Text = &'static str;
 const STRATEGIES: [Text; 6] = [
     "direct_answer",
@@ -253,11 +261,216 @@ fn complexity_budget(
     (status, statuses, errors)
 }
 
+// Model and cognitive routers accept only host assessments of the exact
+// protocol, independent from a conservative floor used while gathering facts.
+fn level(value: &Value<'_>) -> Option<usize> {
+    match value.extract::<&str>().ok()?.as_bytes() {
+        [b'C', n @ b'0'..=b'5'] => Some((n - b'0') as usize),
+        _ => None,
+    }
+}
+
+#[pyfunction]
+fn routing_level(raw: &Value<'_>, protocol: &str, policy: &str) -> PyResult<Option<usize>> {
+    let Ok(row) = raw.cast::<PyDict>() else {
+        return Ok(None);
+    };
+    let value = dict_field!(row, "level");
+    let Some(number) = level(&value) else {
+        return Ok(None);
+    };
+    let confidence = dict_field!(row, "confidence");
+    let id = dict_field!(row, "run_id");
+    let valid = text(row, "protocol", protocol)?
+        && text(row, "policy_version", policy)?
+        && text(row, "status", "assessed")?
+        && dict_field!(row, "minimum_level").eq(value)?
+        && id.is_instance_of::<PyString>()
+        && id.len()? <= 160
+        && id.call_method0(intern!(row.py(), "strip"))?.is_truthy()?
+        && dict_field!(row, "goal_digest")
+            .extract::<&str>()
+            .is_ok_and(crate::digest_text)
+        && !confidence.is_instance_of::<PyBool>()
+        && (confidence.is_instance_of::<PyInt>() || confidence.is_instance_of::<PyFloat>())
+        && confidence.ge(0.6)?
+        && confidence.le(1)?;
+    Ok(valid.then_some(number))
+}
+
+#[pyfunction]
+fn previous_complexity(
+    previous: &Value<'_>,
+    contract: &Row<'_>,
+    protocol: &str,
+) -> PyResult<(Option<usize>, usize)> {
+    if !previous.is_truthy()? {
+        return Ok((None, 2));
+    }
+    let row = previous.cast::<PyDict>()?;
+    let current = dict_field!(row, "level");
+    let raw = if current.is_truthy()? {
+        current.clone()
+    } else {
+        dict_field!(row, "minimum_level")
+    };
+    let number =
+        level(&raw).ok_or_else(|| PyValueError::new_err("previous_assessment_level_invalid"))?;
+    let floor = 2.max(number);
+    if current.is_none() && text(row, "source", "awaiting_sdk_semantics")? {
+        return Ok((None, floor));
+    }
+    let scope = contract.as_any().get_item("scope")?.cast_into::<PyDict>()?;
+    if !text(row, "protocol", protocol)?
+        || !dict_field!(row, "goal_digest").eq(contract.as_any().get_item("digest")?)?
+        || !dict_field!(row, "run_id").eq(dict_field!(&scope, "run_id"))?
+    {
+        return Err(PyValueError::new_err(
+            "previous_assessment_identity_mismatch",
+        ));
+    }
+    Ok(((!current.is_none()).then_some(number), floor))
+}
+
+#[pyfunction]
+fn complexity_receipts(
+    calls: &Row<'_>,
+    state: &Value<'_>,
+    verified: &Value<'_>,
+) -> PyResult<(usize, usize, bool, bool)> {
+    let py = calls.py();
+    let groups = PyDict::new(py);
+    let (mut observed, mut unknown, mut waiting) = (0, false, false);
+    for (id, call) in calls.iter() {
+        let row = call.cast::<PyDict>()?.copy()?;
+        if !row.contains(intern!(py, "call_id"))? {
+            row.set_item(intern!(py, "call_id"), id)?;
+        }
+        let run = dict_field!(&row, "child_run_id");
+        let task = dict_field!(&row, "child_task_id");
+        let fingerprint = dict_field!(&row, "fingerprint");
+        let group = if run.is_truthy()? && task.is_truthy()? && fingerprint.is_truthy()? {
+            (run, task, fingerprint).into_pyobject(py)?
+        } else {
+            (dict_field!(&row, "call_id"),).into_pyobject(py)?
+        };
+        let previous = groups.get_item(&group)?;
+        if previous.is_none() {
+            let phase = dict_field!(&row, "state");
+            phase.hash()?;
+            observed += usize::from(!matches!(phase.extract::<&str>(), Ok("failed" | "skipped")));
+        }
+        let status = state.call1((&row,))?;
+        let ok = verified.call1((&row,))?.is_truthy()?;
+        if previous.is_none() || !ok {
+            groups.set_item(group, ok)?;
+        }
+        unknown |= status.eq(intern!(py, "unknown"))?
+            || (!ok && status.eq(intern!(py, "completed"))? && !flag(&row, "read_only", true)?);
+        let receipt = dict_field!(&row, "receipt");
+        if receipt.is_truthy()? {
+            let phase = receipt.call_method1(intern!(py, "get"), (intern!(py, "status"),))?;
+            phase.hash()?;
+            waiting |= matches!(
+                phase.extract::<&str>(),
+                Ok("waiting_user" | "waiting_approval" | "running" | "queued")
+            );
+        }
+    }
+    let completed = groups
+        .iter()
+        .filter(|(_, v)| v.is(PyBool::new(py, true)))
+        .count();
+    Ok((observed, completed, unknown, waiting))
+}
+
+// Preserve the original rejection precedence. Validate both complete trial
+// batches before comparing identities, and pass the same indexes to scoring.
+#[pyfunction]
+fn complexity_evaluation<'py>(
+    dataset: &Value<'py>,
+    baseline: &Value<'py>,
+    candidate: &Value<'py>,
+    validate: &Value<'py>,
+) -> PyResult<Row<'py>> {
+    let py = dataset.py();
+    let indexed = |rows: &Value<'py>, key: &str| -> PyResult<Row<'py>> {
+        let index = PyDict::new(py);
+        let name = PyString::new(py, key);
+        let rows = rows.cast::<PyList>()?;
+        for row in rows.iter() {
+            index.set_item(row.getattr(&name)?, row)?;
+        }
+        if index.len() != rows.len() {
+            return Err(PyValueError::new_err(format!("duplicate_{key}")));
+        }
+        Ok(index)
+    };
+    let frozen = attr!(dataset, "cases");
+    let cases = indexed(&frozen, "sample_id")?;
+    for key in [
+        "independent_case_id",
+        "input_digest",
+        "label_evidence_digest",
+    ] {
+        indexed(&frozen, key)?;
+    }
+    let trial = |batch: &Value<'py>| indexed(&validate.call1((batch,))?, "sample_id");
+    let old = trial(baseline)?;
+    let new = trial(candidate)?;
+    let inventory = cases.call_method0("keys")?;
+    if inventory.ne(old.call_method0("keys")?)? || inventory.ne(new.call_method0("keys")?)? {
+        return Err(PyValueError::new_err("frozen_case_inventory_mismatch"));
+    }
+    let environment = |rows: &Row<'py>| -> PyResult<Value<'py>> {
+        let values = rows.values();
+        indexed(&values, "run_id")?;
+        indexed(&values, "assessment_id")?;
+        let first = values.get_item(0)?;
+        let source = attr!(first, "source_sha");
+        let policy = attr!(first, "policy_version");
+        let environment = attr!(first, "environment_digest");
+        let mut wrong_input = false;
+        for (key, row) in rows.iter() {
+            if attr!(row, "source_sha").ne(&source)?
+                || attr!(row, "policy_version").ne(&policy)?
+                || attr!(row, "environment_digest").ne(&environment)?
+            {
+                return Err(PyValueError::new_err("mixed_candidate_identity"));
+            }
+            let case = cases.as_any().get_item(key)?;
+            wrong_input |= attr!(case, "input_digest").ne(attr!(row, "input_digest"))?;
+        }
+        if source.eq(attr!(dataset, "labeler_source_sha"))? {
+            return Err(PyValueError::new_err(
+                "independent_labeler_identity_required",
+            ));
+        }
+        if wrong_input {
+            return Err(PyValueError::new_err("frozen_input_mismatch"));
+        }
+        Ok(environment)
+    };
+    if environment(&old)?.ne(environment(&new)?)? {
+        return Err(PyValueError::new_err("environment_mismatch"));
+    }
+    crate::evaluation::compare_complexity(
+        &cases,
+        &old,
+        &new,
+        attr!(dataset, "evidence_scope").eq("independent_live")?,
+    )
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "COMPLEXITY_STRATEGIES",
         pyo3::types::PyTuple::new(m.py(), STRATEGIES)?,
     )?;
+    m.add_function(wrap_pyfunction!(routing_level, m)?)?;
+    m.add_function(wrap_pyfunction!(previous_complexity, m)?)?;
+    m.add_function(wrap_pyfunction!(complexity_receipts, m)?)?;
+    m.add_function(wrap_pyfunction!(complexity_evaluation, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_budget, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_advice, m)?)
 }

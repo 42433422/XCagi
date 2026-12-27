@@ -36,8 +36,8 @@ fn artifact_conflict_owners<'py>(sources: &Bound<'py, PyAny>) -> PyResult<Row<'p
 // Like Codex live_thread_spawn_descendants, consume adjacency lists once.
 // Here invalidation travels *up* the parent and artifact-consumer edges.
 // Missing descendants can seed the walk even if they have no source row.
-type Edges = HashMap<String, Vec<String>>;
-fn propagate(mut dependents: Edges, affected: &mut BTreeSet<String>) {
+pub(crate) type Edges = HashMap<String, Vec<String>>;
+pub(crate) fn propagate(mut dependents: Edges, affected: &mut BTreeSet<String>) {
     let mut stack: Vec<_> = affected.iter().cloned().collect();
     while let Some(id) = stack.pop() {
         if let Some(parents) = dependents.remove(&id) {

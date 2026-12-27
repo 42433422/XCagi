@@ -1,6 +1,10 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapts the descendant walk in core/src/agent/control/runtime_context.rs.
+We also compared core/src/agent/control/completion.rs, core/src/tools/handlers/plan.rs and
+protocol/src/openai_models.rs. Business complexity, per-leaf evidence, plan
+ranking and validation of solver output remain XCAGI policies.
 XCAGI compared usage and recovery in core/src/{rollout_budget,agent/control/budget,
 session/rollout_reconstruction}.rs and ext/goal/src/runtime.rs. XCAGI keeps exact
 integer charges, per-child settlement and independent delivery evidence.

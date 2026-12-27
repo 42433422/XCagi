@@ -8,17 +8,32 @@ import time
 import pytest
 from jsonschema import Draft202012Validator
 
+from app.domain.task_lifecycle.replanning import (
+    CRITIC_KEY,
+    DECISIONS_KEY,
+    FEATURE_SCHEMA,
+    STRATEGIES,
+)
 from app.infrastructure.xiaox.binding import XiaoxBindingError
+from app.infrastructure.xiaox.hierarchy_tools import _hierarchy_strategy_history
 from app.infrastructure.xiaox.tools import XiaoxToolBridge, mcp_tool_definitions
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_binding import binding_error
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 
+PREDICT = "app.neuro_bus.routing.policy_nn.predict_replanning_outcomes"
+
+
+def _invoke(setup, operation, arguments):
+    return setup.bridge.invoke(setup.grant.mcp_token, operation, arguments)
+
+
+def _advice(setup):
+    return _invoke(setup, "task_plan_read", {})["strategy_advice"]
+
 
 def _proposal(setup, names=("inspect",), **node_fields):
-    row = setup.bridge.invoke(
-        setup.grant.mcp_token, "capability_describe", {"tool_id": "customers", "action": "query"}
-    )["capability"]
+    row = _invoke(setup, "capability_describe", {"tool_id": "customers", "action": "query"})["capability"]
     return {
         "expected_version": 0,
         "reason": "One capability resolves the goal",
@@ -40,10 +55,9 @@ def _proposal(setup, names=("inspect",), **node_fields):
 def test_live_scope_before_plan_commit(bridge_setup, monkeypatch):
     from unittest.mock import Mock
 
-    setup = bridge_setup
-    valid = _proposal(setup, ("inspect", "other"))
-    check = Mock(wraps=setup.bridge.authorized_action_spec)
-    monkeypatch.setattr(setup.bridge, "authorized_action_spec", check)
+    valid = _proposal(bridge_setup, ("inspect", "other"))
+    check = Mock(wraps=bridge_setup.bridge.authorized_action_spec)
+    monkeypatch.setattr(bridge_setup.bridge, "authorized_action_spec", check)
     for field, value, code in [
         ("schema_digest", "0" * 64, "schema_changed"),
         ("tool_id", "unregistered", "capability_not_found"),
@@ -51,9 +65,9 @@ def test_live_scope_before_plan_commit(bridge_setup, monkeypatch):
         invalid = copy.deepcopy(valid)
         invalid["nodes"][-1]["capability"] = {**invalid["nodes"][-1]["capability"], field: value}
         with binding_error(code):
-            setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", invalid)
-    assert "runtime_hierarchy" not in setup.store.get(setup.run.run_id).run.metadata
-    result = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", valid)
+            _invoke(bridge_setup, "task_plan_revise", invalid)
+    assert "runtime_hierarchy" not in bridge_setup.store.get(bridge_setup.run.run_id).run.metadata
+    result = _invoke(bridge_setup, "task_plan_revise", valid)
     # One lookup for a bad digest, two for different tools, one per prepare and commit.
     assert check.call_count == 5
     assert result["success"] and not result["verified"] and result["planning_only"]
@@ -65,7 +79,7 @@ def sibling_reads(bridge_setup):
     names = ("lookup", "refine", "finish", "later")
     proposal = _proposal(bridge_setup, names)
     proposal["nodes"][-1]["depends_on"] = ["refine"]
-    bridge_setup.bridge.invoke(bridge_setup.grant.mcp_token, "task_plan_revise", proposal)
+    _invoke(bridge_setup, "task_plan_revise", proposal)
     capability = proposal["nodes"][0]["capability"]
     return {k: dict(capability, params={"keyword": k}, goal_node_id=k) for k in names}
 
@@ -81,7 +95,7 @@ def test_sibling_reads_keep_live_dependency_and_budget_checks(bridge_setup, monk
 
     ids = []
     for name in ("lookup", "refine"):
-        result = bridge_setup.bridge.invoke(grant.mcp_token, "execute_action", args[name])
+        result = _invoke(bridge_setup, "execute_action", args[name])
         assert result["verified"]
         ids.append(result["run_id"])
     assert not claim("lookup")[1]  # Alias shares its original read.
@@ -119,63 +133,59 @@ def test_sibling_reads_keep_live_dependency_and_budget_checks(bridge_setup, monk
     ],
 )
 def test_repeated_customer_query_respects_goal_binding(bridge_setup, sibling_reads, node, error):
-    setup = bridge_setup
-
     def read(goal, identity):
         args = dict(sibling_reads["lookup"], goal_node_id=goal, call_id=identity)
-        return setup.bridge.invoke(setup.grant.mcp_token, "execute_action", args)
+        return _invoke(bridge_setup, "execute_action", args)
 
     first = read("lookup", "a")
     assert first["verified"]
     if error:
         with binding_error(error):
             read(node, "b")
-        assert set(setup.store.get(setup.run.run_id).metadata["calls"]) == {"a"}
+        assert set(bridge_setup.store.get(bridge_setup.run.run_id).metadata["calls"]) == {"a"}
         return
     second = read(node, "b")
     assert second["call_id"] == "b" and second["verified"] and second["run_id"] != first["run_id"]
-    assert setup.store.get(setup.run.run_id).metadata["calls"]["b"]["goal_node_id"] == node
+    assert bridge_setup.store.get(bridge_setup.run.run_id).metadata["calls"]["b"]["goal_node_id"] == node
     assert read(node, "b")["run_id"] == second["run_id"]
     with binding_error("hierarchy_call_conflict"):
         read(node, "a")
-    assert len(setup.store.repository.list_recent()) == 3
+    assert len(bridge_setup.store.repository.list_recent()) == 3
 
 
 def test_repeated_customer_query_cannot_rebind_an_occupied_id(bridge_setup, mocker):
-    setup = bridge_setup
-    capability = _proposal(setup)["nodes"][0]["capability"]
+    capability = _proposal(bridge_setup)["nodes"][0]["capability"]
 
     def read(keyword, identity):
         args = dict(capability, params={"keyword": keyword}, call_id=identity)
-        return setup.bridge.invoke(setup.grant.mcp_token, "execute_action", args)
+        return _invoke(bridge_setup, "execute_action", args)
 
     first, second = read("lookup", "a"), read("refine", "b")
     assert first["verified"] and second["verified"]
     assert read("lookup", "a")["duplicate_suppressed"]
     with binding_error("call_conflict"):
         read("lookup", "b")
-    many = mocker.patch.object(setup.store.repository, "get_many", return_value={})
+    many = mocker.patch.object(bridge_setup.store.repository, "get_many", return_value={})
     with binding_error("subtask_budget_unknown"):
         read("finish", "c")
     assert many.call_count == 1 and set(many.call_args.args[0]) == {first["run_id"], second["run_id"]}
-    assert set(setup.store.get(setup.run.run_id).metadata["calls"]) == {"a", "b"}
+    assert set(bridge_setup.store.get(bridge_setup.run.run_id).metadata["calls"]) == {"a", "b"}
 
 
 def test_original_obligations_are_read_back_before_declaring_local_acceptance(bridge_setup):
-    setup = bridge_setup
-    before = setup.store.get(setup.run.run_id).run
+    before = bridge_setup.store.get(bridge_setup.run.run_id).run
     original = copy.deepcopy(before.metadata["runtime_goal_contract"]["obligations"]["goals"])
-    read = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})
+    read = _invoke(bridge_setup, "task_plan_read", {})
     assert read["original_obligations"] == original
     assert read["original_obligations_status"] == "frozen"
     assert all(row["acceptance"] and row["source_id"] for row in read["original_obligations"])
-    proposal = _proposal(setup)
+    proposal = _proposal(bridge_setup)
     proposal["requirements"] = [
         {"requirement_id": row["goal_id"], "source": row["source"]} for row in original
     ]
     proposal["nodes"][0]["covers"] = [row["goal_id"] for row in original]
-    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", proposal)
-    after = setup.store.get(setup.run.run_id).run
+    _invoke(bridge_setup, "task_plan_revise", proposal)
+    after = bridge_setup.store.get(bridge_setup.run.run_id).run
     decision = after.metadata["replanning_decisions"][-1]
     assert decision["local_contract"]["status"] == "available"
     assert decision["local_contract"]["goal_ids"] == sorted(row["goal_id"] for row in original)
@@ -185,27 +195,23 @@ def test_original_obligations_are_read_back_before_declaring_local_acceptance(br
 
 
 def test_unbound_action_cannot_bypass_plan(bridge_setup):
-    setup = bridge_setup
-    proposal = _proposal(setup)
-    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", proposal)
+    proposal = _proposal(bridge_setup)
+    _invoke(bridge_setup, "task_plan_revise", proposal)
     args = {**proposal["nodes"][0]["capability"], "call_id": "bypass", "params": {}}
     with pytest.raises(XiaoxBindingError):
-        setup.bridge.invoke(setup.grant.mcp_token, "execute_action", args)
-    assert setup.store.get(setup.run.run_id).metadata["calls"] == {}
-    assert len(setup.store.repository.list_recent()) == 1
+        _invoke(bridge_setup, "execute_action", args)
+    assert bridge_setup.store.get(bridge_setup.run.run_id).metadata["calls"] == {}
+    assert len(bridge_setup.store.repository.list_recent()) == 1
 
 
 def test_scoped_paging_does_not_dispatch(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    proposal = _proposal(setup, [f"q{i}" for i in range(5)])
-    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", proposal)
+    proposal = _proposal(bridge_setup, [f"q{i}" for i in range(5)])
+    _invoke(bridge_setup, "task_plan_revise", proposal)
     calls = []
-    monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", calls.append)
+    monkeypatch.setattr(bridge_setup.bridge.orchestrator, "execute_dispatched_run", calls.append)
     seen, offset, digests = set(), 0, set()
     while offset is not None:
-        page = setup.bridge.invoke(
-            setup.grant.mcp_token, "task_plan_read", {"offset": offset, "limit": 2}
-        )["hierarchy"]
+        page = _invoke(bridge_setup, "task_plan_read", {"offset": offset, "limit": 2})["hierarchy"]
         seen.update(page["nodes"])
         digests.add(page["digest"])
         offset = page["next_offset"]
@@ -213,12 +219,10 @@ def test_scoped_paging_does_not_dispatch(bridge_setup, monkeypatch):
     assert len(digests) == 1 and calls == []
     for args in ({"run_id": "another-owner"}, {"limit": True}):
         with pytest.raises(XiaoxBindingError):
-            setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", args)
+            _invoke(bridge_setup, "task_plan_read", args)
 
 
 def test_context_narrowing_retains_authority(bridge_setup):
-    setup = bridge_setup
-
     def populate(run, _metadata):
         run.metadata["runtime_context"].update(
             task_facts={"customer": "needed"},
@@ -226,12 +230,12 @@ def test_context_narrowing_retains_authority(bridge_setup):
             chat_approval_mode="manual",
         )
 
-    setup.store.update(setup.run.run_id, populate)
-    proposal = _proposal(setup, context_keys=["task_facts"])
-    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", proposal)
-    current = setup.store.get(setup.run.run_id)
-    call, created = setup.store.claim_call(
-        setup.run.run_id,
+    bridge_setup.store.update(bridge_setup.run.run_id, populate)
+    proposal = _proposal(bridge_setup, context_keys=["task_facts"])
+    _invoke(bridge_setup, "task_plan_revise", proposal)
+    current = bridge_setup.store.get(bridge_setup.run.run_id)
+    call, created = bridge_setup.store.claim_call(
+        bridge_setup.run.run_id,
         "bound",
         **proposal["nodes"][0]["capability"],
         params={},
@@ -261,9 +265,8 @@ def test_generic_action_keeps_goal_identity_out_of_business_params(
         return {"success": False, "verified": False, "status": "not_started"}
 
     monkeypatch.setattr(setup.bridge, "_execute", execute)
-    setup.bridge.invoke(
-        setup.grant.mcp_token,
-        "execute_action",
+    _invoke(
+        setup, "execute_action",
         {
             "tool_id": tool_id, "action": action, "call_id": "a", "schema_digest": "f" * 64,
             "goal_node_id": "inspect", "params": {"input": {}},
@@ -293,36 +296,32 @@ def test_strict_schema_allows_one_node_and_rejects_authority_flags():
 
 
 def test_unverified_plan_history_cannot_bypass_original_run_scope(bridge_setup):
-    from app.infrastructure.xiaox.hierarchy_tools import _hierarchy_strategy_history
-
-    setup = bridge_setup
-    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", _proposal(setup))
-    history, status = _hierarchy_strategy_history(setup.bridge, setup.store.get(setup.run.run_id))
+    _invoke(bridge_setup, "task_plan_revise", _proposal(bridge_setup))
+    history, status = _hierarchy_strategy_history(bridge_setup.bridge, bridge_setup.store.get(bridge_setup.run.run_id))
     assert history == [] and status["count"] == 0
-    prior = setup.store.repository.get(setup.run.run_id)
+    prior = bridge_setup.store.repository.get(bridge_setup.run.run_id)
     prior.status = "failed"
-    setup.store.repository.save(prior)
-    current = copy.deepcopy(setup.store.get(setup.run.run_id))
+    bridge_setup.store.repository.save(prior)
+    current = copy.deepcopy(bridge_setup.store.get(bridge_setup.run.run_id))
     current.run.run_id = "current-task"
     with binding_error("binding_missing"):
-        _hierarchy_strategy_history(setup.bridge, current)
+        _hierarchy_strategy_history(bridge_setup.bridge, current)
 
 
 def test_native_history_reports_readback_failure_without_publishing_untrusted_advice(
     bridge_setup, monkeypatch
 ):
-    setup = bridge_setup
-    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", _proposal(setup))
-    setup.store.update(
-        setup.run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 10)
+    _invoke(bridge_setup, "task_plan_revise", _proposal(bridge_setup))
+    bridge_setup.store.update(
+        bridge_setup.run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 10)
     )
-    monkeypatch.setattr(setup.bridge, "visible_actions", lambda *_: [])
+    monkeypatch.setattr(bridge_setup.bridge, "visible_actions", lambda *_: [])
 
     def unavailable(**_):
         raise TypeError("private evidence must stay in original SQL")
 
     monkeypatch.setattr("app.application.neuro_learning.recall_replanning_experiences", unavailable)
-    result = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})
+    result = _invoke(bridge_setup, "task_plan_read", {})
     assert result["strategy_history"] == []
     assert result["strategy_history_recall"] == {
         "status": "BLOCKED",
@@ -334,31 +333,44 @@ def test_native_history_reports_readback_failure_without_publishing_untrusted_ad
 def test_native_history_current_action_change_withholds_the_old_scope(bridge_setup, monkeypatch):
     from types import SimpleNamespace
 
-    from app.infrastructure.xiaox.hierarchy_tools import _hierarchy_strategy_history
-
-    setup = bridge_setup
-    setup.store.update(
-        setup.run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 10)
+    bridge_setup.store.update(
+        bridge_setup.run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 10)
     )
-    current = setup.store.get(setup.run.run_id)
+    current = bridge_setup.store.get(bridge_setup.run.run_id)
     calls = []
 
     def actions(*_):
         calls.append(True)
         return [SimpleNamespace(tool_id="customers", action="query")] if len(calls) == 1 else []
 
-    monkeypatch.setattr(setup.bridge, "visible_actions", actions)
+    monkeypatch.setattr(bridge_setup.bridge, "visible_actions", actions)
     monkeypatch.setattr(
         "app.application.neuro_learning.recall_replanning_experiences",
         lambda **_: [{"source_event_id": "withheld"}],
     )
-    history, status = _hierarchy_strategy_history(setup.bridge, current)
+    history, status = _hierarchy_strategy_history(bridge_setup.bridge, current)
     assert history == [] and status["reason"] == "current_action_scope_changed"
 
 
-def test_native_plan_reads_pin_approved_critic_and_honor_revocation(bridge_setup, monkeypatch):
-    from app.domain.task_lifecycle.replanning import FEATURE_SCHEMA, STRATEGIES
+def _critic_identity(version):
+    return {
+        "purpose": "replanning",
+        "feature_schema": FEATURE_SCHEMA,
+        "policy_version": version,
+        "weights_sha256": "a" * 64 if version == "original" else "b" * 64,
+    }
 
+
+def _prediction(identity):
+    return {
+        **identity,
+        "outcome_predictions": dict.fromkeys(STRATEGIES, 0.5),
+        "behavior_probability": None,
+        "evidence_level": "MODEL_ASSERTION",
+    }
+
+
+def test_native_plan_reads_pin_approved_critic_and_honor_revocation(bridge_setup, monkeypatch):
     setup, seen = bridge_setup, []
     active = "original"
     revoked = False
@@ -368,84 +380,47 @@ def test_native_plan_reads_pin_approved_critic_and_honor_revocation(bridge_setup
         assert len(features) == 16
         if revoked:
             return None
-        version = policy_version or active
-        return {
-            "purpose": "replanning",
-            "feature_schema": FEATURE_SCHEMA,
-            "policy_version": version,
-            "weights_sha256": "a" * 64 if version == "original" else "b" * 64,
-            "outcome_predictions": dict.fromkeys(STRATEGIES, 0.5),
-            "behavior_probability": None,
-            "evidence_level": "MODEL_ASSERTION",
-        }
+        return _prediction(_critic_identity(policy_version or active))
 
-    monkeypatch.setattr("app.neuro_bus.routing.policy_nn.predict_replanning_outcomes", predict)
-    first = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})["strategy_advice"]
+    monkeypatch.setattr(PREDICT, predict)
+    first = _advice(setup)
     assert first["status"] == "ADVISORY" and first["permission_granted"] is False
     active = "replacement"
-    again = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})["strategy_advice"]
+    again = _advice(setup)
     assert again["policy_version"] == first["policy_version"] == "original"
     assert again["pin_sha256"] == first["pin_sha256"]
     revoked = True
-    blocked = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})["strategy_advice"]
+    blocked = _advice(setup)
     assert blocked["status"] == "BLOCKED" and "outcome_predictions" not in blocked
     assert len({scope for scope, _ in seen}) == 1
     assert setup.store.get(setup.run.run_id).metadata["calls"] == {}
 
 
 def test_absent_critic_stays_disabled_for_inflight_plan(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    monkeypatch.setattr(
-        "app.neuro_bus.routing.policy_nn.predict_replanning_outcomes",
-        lambda *_args, **_kwargs: None,
-    )
-    first = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})["strategy_advice"]
+    monkeypatch.setattr(PREDICT, lambda *_args, **_kwargs: None)
+    first = _advice(bridge_setup)
     assert first["status"] == "UNAVAILABLE"
 
     def unexpected(*_args, **_kwargs):
         raise AssertionError("a rollout must not change the in-flight absence pin")
 
-    monkeypatch.setattr("app.neuro_bus.routing.policy_nn.predict_replanning_outcomes", unexpected)
-    assert (
-        setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})["strategy_advice"] == first
-    )
+    monkeypatch.setattr(PREDICT, unexpected)
+    assert _advice(bridge_setup) == first
 
 
 @pytest.mark.parametrize("approved", [True, False])
 def test_first_direct_revision_pins_critic_before_original_decision(
     bridge_setup, monkeypatch, approved
 ):
-    from app.domain.task_lifecycle.replanning import (
-        CRITIC_KEY,
-        DECISIONS_KEY,
-        FEATURE_SCHEMA,
-        STRATEGIES,
-    )
-
-    setup = bridge_setup
-    identity = {
-        "purpose": "replanning",
-        "feature_schema": FEATURE_SCHEMA,
-        "policy_version": "original",
-        "weights_sha256": "a" * 64,
-    }
+    identity = _critic_identity("original")
 
     def predict(_features, *, scope, policy_version=None):
         assert scope and policy_version in {None, "original"}
-        return (
-            {
-                **identity,
-                "outcome_predictions": dict.fromkeys(STRATEGIES, 0.5),
-                "behavior_probability": None,
-                "evidence_level": "MODEL_ASSERTION",
-            }
-            if approved
-            else None
-        )
+        return _prediction(identity) if approved else None
 
-    monkeypatch.setattr("app.neuro_bus.routing.policy_nn.predict_replanning_outcomes", predict)
-    result = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", _proposal(setup))
-    run = setup.store.get(setup.run.run_id).run
+    monkeypatch.setattr(PREDICT, predict)
+    result = _invoke(bridge_setup, "task_plan_revise", _proposal(bridge_setup))
+    run = bridge_setup.store.get(bridge_setup.run.run_id).run
     pin, decision = run.metadata[CRITIC_KEY], run.metadata[DECISIONS_KEY][0]
     assert pin["identity"] == (identity if approved else None)
     assert decision["critic_pin_sha256"] == pin["sha256"]
@@ -462,7 +437,7 @@ def test_first_direct_revision_pins_critic_before_original_decision(
             raise AssertionError("a previously absent critic must not adopt a new rollout")
         return None
 
-    monkeypatch.setattr("app.neuro_bus.routing.policy_nn.predict_replanning_outcomes", revoked)
-    later = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})["strategy_advice"]
+    monkeypatch.setattr(PREDICT, revoked)
+    later = _advice(bridge_setup)
     assert later["status"] == ("BLOCKED" if approved else "UNAVAILABLE")
-    assert setup.store.get(setup.run.run_id).run.metadata[CRITIC_KEY] == pin
+    assert bridge_setup.store.get(bridge_setup.run.run_id).run.metadata[CRITIC_KEY] == pin
