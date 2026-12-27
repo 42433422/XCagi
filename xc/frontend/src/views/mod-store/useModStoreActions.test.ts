@@ -56,4 +56,24 @@ describe('useModStoreActions uninstall feedback', () => {
     expect(loadMods).toHaveBeenCalledWith(true)
     expect(refresh).toHaveBeenCalled()
   })
+
+  it('waits for host mods and routes refresh before showing install success', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce(new Response(JSON.stringify({ success: true, message: 'ok' })))
+    let finishRefresh: (() => void) | undefined
+    const pendingRefresh = vi.fn(() => new Promise<void>((resolve) => { finishRefresh = resolve }))
+    const state = useModStoreState()
+    const actions = useModStoreActions(state, {
+      ...deps,
+      modsStore: { refresh: pendingRefresh } as never,
+    })
+    const mod = { id: 'demo-mod', name: '演示模块', is_installed: false } as StoreModRow
+
+    const installing = actions.installMod(mod)
+    await vi.waitFor(() => expect(pendingRefresh).toHaveBeenCalled())
+    expect(appAlert).not.toHaveBeenCalled()
+
+    finishRefresh?.()
+    await installing
+    expect(appAlert).toHaveBeenCalledWith('安装成功')
+  })
 })
