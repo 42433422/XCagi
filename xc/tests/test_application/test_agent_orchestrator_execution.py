@@ -7,17 +7,34 @@ from unittest.mock import patch
 
 import pytest
 
+from app.application.agent_orchestrator import AgentOrchestrator
+from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
+from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_agent_orchestrator import (
     _isolated_agent_usage_ledger as _isolated_agent_usage_ledger,
 )
 
 
-def test_agent_orchestrator_blocks_approved_step_when_budget_exceeded():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+def _product_read_plan(plan_id: str) -> PlanGraph:
+    return PlanGraph(
+        plan_id=plan_id,
+        intent="business_db_read",
+        nodes=[
+            WorkflowNode(
+                node_id="read_products",
+                tool_id="business_db",
+                action="read",
+                params={"entity": "products", "keyword": "5003"},
+                risk="low",
+                idempotent=True,
+            )
+        ],
+    )
 
+
+def test_agent_orchestrator_blocks_approved_step_when_budget_exceeded():
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="p-budget",
@@ -81,10 +98,6 @@ def test_agent_orchestrator_blocks_approved_step_when_budget_exceeded():
 
 
 def test_agent_orchestrator_blocks_tool_execution_when_wallet_insufficient(monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
     monkeypatch.setenv("MODEL_USAGE_WALLET_REQUIRED", "1")
     repo = InMemoryAgentRunRepository()
@@ -140,28 +153,12 @@ def test_agent_orchestrator_blocks_tool_execution_when_wallet_insufficient(monke
 
 
 def test_agent_orchestrator_refunds_local_wallet_when_charged_tool_fails(monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.infrastructure.billing.model_usage import get_model_wallet, set_model_wallet_balance
 
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
     set_model_wallet_balance("u1", 3, reason="tool-refund-test")
     repo = InMemoryAgentRunRepository()
-    plan = PlanGraph(
-        plan_id="p-tool-refund",
-        intent="business_db_read",
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
-    )
+    plan = _product_read_plan("p-tool-refund")
 
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
@@ -195,9 +192,6 @@ def test_agent_orchestrator_refunds_local_wallet_when_charged_tool_fails(monkeyp
 
 
 def test_agent_orchestrator_refunds_market_wallet_when_charged_tool_fails(monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.infrastructure.billing import model_usage
 
     class FakeMarketResponse:
@@ -270,20 +264,7 @@ def test_agent_orchestrator_refunds_market_wallet_when_charged_tool_fails(monkey
     monkeypatch.setenv("MODEL_USAGE_MARKET_YUAN_PER_COST_UNIT", "0.02")
     monkeypatch.setattr(model_usage.httpx, "Client", FakeMarketClient)
     repo = InMemoryAgentRunRepository()
-    plan = PlanGraph(
-        plan_id="p-tool-market-refund",
-        intent="business_db_read",
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
-    )
+    plan = _product_read_plan("p-tool-market-refund")
 
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
@@ -317,7 +298,6 @@ def test_agent_orchestrator_refunds_market_wallet_when_charged_tool_fails(monkey
 
 def test_agent_orchestrator_uses_tool_spec_risk_over_planner_claim():
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-    from app.application.workflow.workflow_types import WorkflowNode
 
     node = WorkflowNode(
         node_id="write_customer",
@@ -339,9 +319,6 @@ def test_agent_orchestrator_uses_tool_spec_risk_over_planner_claim():
 def test_agent_orchestrator_starts_from_existing_plan(trusted_actor, monkeypatch, tool_id, action):
     from decimal import Decimal
 
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.db.models.product import Product
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -403,10 +380,6 @@ def test_agent_orchestrator_starts_from_existing_plan(trusted_actor, monkeypatch
 
 
 def test_agent_orchestrator_rejects_missing_required_params_before_tool_execution():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="p-repair",
@@ -450,10 +423,6 @@ def test_agent_orchestrator_rejects_missing_required_params_before_tool_executio
 
 
 def test_agent_orchestrator_rejects_invalid_multistep_plan_before_first_side_effect():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="p-multistep-repair",
@@ -519,10 +488,6 @@ def test_agent_orchestrator_rejects_invalid_multistep_plan_before_first_side_eff
 
 
 def test_agent_orchestrator_executes_three_ordered_tools_in_one_conversation():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     plan = PlanGraph(
         plan_id="p-first-order-three-tools",
         intent="first_order_multistep",
@@ -609,10 +574,6 @@ def test_agent_orchestrator_executes_three_ordered_tools_in_one_conversation():
 
 
 def test_agent_orchestrator_skips_llm_repair_for_invalid_plan(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "model_usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.setenv("LLM_PROVIDER", "xcauto")
@@ -655,10 +616,6 @@ def test_agent_orchestrator_skips_llm_repair_for_invalid_plan(tmp_path, monkeypa
 
 
 def test_unverified_pickup_token_is_not_a_verified_download_after_approval():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="p-doc",
@@ -718,12 +675,6 @@ def test_unverified_pickup_token_is_not_a_verified_download_after_approval():
 
 
 def test_approval_resume_without_durable_snapshot_fails_closed():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import (
-        InMemoryAgentRunRepository,
-    )
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     repo = InMemoryAgentRunRepository()
     orchestrator = AgentOrchestrator(repository=repo)
     plan = PlanGraph(
@@ -805,11 +756,8 @@ def test_approval_resume_without_durable_snapshot_fails_closed():
 def test_in_memory_approval_snapshot_cannot_resume_protected_plan():
     import logging
 
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.approval_workspace.protocols import WorkflowBackends
     from app.application.approval_workspace.workflow_bridge import WorkflowApprovalBridge
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
     repo = InMemoryAgentRunRepository()
     agent = AgentOrchestrator(repository=repo)
@@ -932,9 +880,6 @@ def test_in_memory_approval_snapshot_cannot_resume_protected_plan():
 
 
 def test_unknown_nested_tool_receipt_blocks_repair_followups_and_refund(monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.infrastructure.billing.model_usage import get_model_wallet, set_model_wallet_balance
 
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
@@ -984,10 +929,6 @@ def test_unknown_nested_tool_receipt_blocks_repair_followups_and_refund(monkeypa
 
 @pytest.mark.parametrize("failure", ["ledger_error", "market_pending"])
 def test_tool_billing_uncertainty_never_dispatches_tool(monkeypatch, failure):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     def uncertain(**kwargs):
         if failure == "ledger_error":
             raise OSError("ledger unavailable")
@@ -1002,20 +943,7 @@ def test_tool_billing_uncertainty_never_dispatches_tool(monkeypatch, failure):
 
     monkeypatch.setattr("app.infrastructure.billing.model_usage.record_tool_usage", uncertain)
     repo = InMemoryAgentRunRepository()
-    plan = PlanGraph(
-        plan_id="p-tool-billing-uncertain",
-        intent="business_db_read",
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
-    )
+    plan = _product_read_plan("p-tool-billing-uncertain")
     with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as execute:
         run = AgentOrchestrator(repository=repo).start_run_from_plan(
             user_id="u1", message="查产品", plan=plan, runtime_context={"source": "billing-test"}
@@ -1031,7 +959,6 @@ def test_tool_billing_uncertainty_never_dispatches_tool(monkeypatch, failure):
 
 @pytest.mark.parametrize("first", ["failed", "refund_pending"])
 def test_tool_refund_retries_original_key_without_double_count(monkeypatch, first):
-    from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
     from app.application.agent_orchestrator.run_usage import RunUsageLedger
 
     run = AgentRun(user_id="u1", message="refund recovery")
@@ -1060,10 +987,6 @@ def test_tool_refund_retries_original_key_without_double_count(monkeypatch, firs
 
 
 def test_cached_failed_usage_is_not_billing_authority():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     run = AgentRun(user_id="u1", message="billing recovery")
     call = ToolCall(step_id="s", node_id="n", tool_id="business_db", action="read", cost_units=2)
     key = f"{run.run_id}:{call.call_id}:tool_call"
@@ -1079,9 +1002,6 @@ def test_cached_failed_usage_is_not_billing_authority():
 
 
 def test_employee_tool_charge_is_scoped_to_the_original_task(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.infrastructure.billing import model_usage
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
@@ -1107,9 +1027,6 @@ def test_employee_tool_charge_is_scoped_to_the_original_task(tmp_path, monkeypat
 
 
 def test_employee_tool_denial_creates_no_wallet_debit_or_new_usage(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.infrastructure.billing import model_usage, tenant_budget
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
@@ -1135,9 +1052,6 @@ def test_real_market_billing_blocks_tool_on_unconfirmed_receipt(tmp_path, monkey
 
     import httpx
 
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.infrastructure.billing import model_usage
 
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "market")
@@ -1182,20 +1096,7 @@ def test_real_market_billing_blocks_tool_on_unconfirmed_receipt(tmp_path, monkey
         "Client",
         lambda **kwargs: client_type(transport=httpx.MockTransport(dispatch), **kwargs),
     )
-    plan = PlanGraph(
-        plan_id="receipt",
-        intent="business_db_read",
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
-    )
+    plan = _product_read_plan("receipt")
     with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as execute:
         run = AgentOrchestrator(repository=InMemoryAgentRunRepository()).start_run_from_plan(
             user_id="u1", message="查产品", plan=plan, runtime_context={"source": "billing-test"}

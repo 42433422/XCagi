@@ -1,5 +1,5 @@
 {
-  "lines": 3120699,
+  "lines": 3120582,
   "updated": "2026-12-27",
-  "note": "Consolidate durable model observations, task recovery and queue transitions"
+  "note": "Unify tool settlement, turn context, lease and wallet recovery in the XCAGI Rust core"
 }

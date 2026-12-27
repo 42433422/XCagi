@@ -133,6 +133,8 @@ mod schema;
 mod selection;
 #[cfg(feature = "python")]
 mod stale;
+#[cfg(feature = "python")]
+mod step;
 mod stream;
 pub mod stuck;
 #[cfg(feature = "python")]
@@ -322,6 +324,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     arguments::register(m)?;
     provider::register(m)?;
     executor::register(m)?;
+    step::register(m)?;
     dispatcher::register(m)?;
     attention::register(m)?;
     m.add_class::<breaker::BreakerWindow>()?;

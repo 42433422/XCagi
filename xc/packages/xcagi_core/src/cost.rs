@@ -278,6 +278,7 @@ fn posted<'p>(row: &Row<'p>, name: &str) -> PyResult<Obj<'p>> {
 }
 
 mod observations;
+mod tool_usage;
 use observations::*;
 
 #[pyfunction]
@@ -442,6 +443,7 @@ fn review_reserve<'p>(meta: &Row<'p>, budget: &Row<'p>) -> PyResult<Option<(Obj<
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    tool_usage::register(m)?;
     m.add("AI_COST_BUDGET_KEYS", PyTuple::new(m.py(), LIMITS)?)?;
     m.add_function(wrap_pyfunction!(parse_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(extract_ai_cost_budget_units, m)?)?;

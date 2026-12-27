@@ -1,6 +1,11 @@
 //! Codex tools/parallel.rs separates admission from interruption. Here the
 //! original worker and I/O evidence also fence retries of business mutations.
-use crate::{execution::tool_return, runtime_receipts::unknown_output, verification::Row};
+use crate::{
+    execution::{tool_return, tool_settlement},
+    runtime_receipts::unknown_output,
+    step::receipt_retention,
+    verification::{flag, text, Row},
+};
 use pyo3::{
     intern,
     prelude::*,
@@ -85,7 +90,77 @@ fn executor_receipt<'py>(
     Ok(Some(out))
 }
 
+type Value<'py> = Bound<'py, PyAny>;
+type Witnesses<'py> = (Value<'py>, Value<'py>, Value<'py>, Value<'py>);
+
+#[pyfunction]
+fn executor_unknown(result: &Row<'_>, steps: &Value<'_>) -> PyResult<bool> {
+    if unknown_output(result.as_any(), steps)? {
+        return Ok(true);
+    }
+    let code = dict_field!(result, "error_code");
+    Ok(code.is_truthy()?
+        && code
+            .str()?
+            .call_method0(intern!(code.py(), "lower"))?
+            .contains("unknown")?)
+}
+
+/// Reuse the admission scan's wait and reconciliation facts. Live proof is
+/// consulted only for an eligible refusal and never overrides uncertain I/O.
+#[pyfunction]
+fn executor_settlement<'py>(
+    step: &Value<'py>,
+    action: &str,
+    output: &Row<'py>,
+    read_only: bool,
+    steps: &Value<'py>,
+    unresolved: &Row<'py>,
+    witnesses: Witnesses<'py>,
+) -> PyResult<Row<'py>> {
+    let (envelopes, interrupted, attest, context) = witnesses;
+    let unknown = executor_unknown(output, steps)?;
+    let facts = if unknown {
+        None
+    } else {
+        let (pending, wait, reconcile, lost) = receipt_retention(output, true, &envelopes)?;
+        (!pending).then_some((wait, "", lost, reconcile))
+    };
+    let py = step.py();
+    let tool = step.getattr(intern!(py, "tool_id"))?;
+    let target = |name: &str, op: &str| -> PyResult<bool> {
+        Ok(tool.eq(name)? && step.getattr(intern!(py, "action"))?.eq(op)?)
+    };
+    let uncertain = || interrupted.call0()?.is_truthy();
+    let stale = !unknown
+        && target("desktop_automation", "computer_execute")?
+        && text(output, "error_code", "stale_observation")?
+        && !uncertain()?;
+    let employee = matches!(action, "execute" | "context")
+        && tool.eq("employee")?
+        && !flag(output, "success", true)?;
+    let proof = if stale || employee {
+        attest
+            .call1((step, output, context))?
+            .extract::<Option<Row<'py>>>()?
+    } else {
+        None
+    };
+    let receipt = proof.as_ref().unwrap_or(output);
+    let success = flag(receipt, "success", true)?;
+    let admitted = proof.is_some() || (success && target("enterprise_cognition", "plan")?);
+    let decision = tool_settlement(uncertain()? || unknown, admitted, read_only, success, facts);
+    if decision == "preserve" {
+        return Ok(receipt.clone());
+    }
+    let result = receipt.copy()?;
+    result.update(unresolved.as_mapping())?;
+    Ok(result)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(executor_unknown, m)?)?;
+    m.add_function(wrap_pyfunction!(executor_settlement, m)?)?;
     m.add_function(wrap_pyfunction!(worker_disposition, m)?)?;
     m.add_function(wrap_pyfunction!(executor_receipt, m)?)
 }

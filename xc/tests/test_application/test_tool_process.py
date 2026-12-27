@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 
 import psutil
 import pytest
@@ -172,6 +173,11 @@ def test_child_unknown_io_cannot_be_hidden_by_successful_tool():
     assert result["io_reconciliation"] == [{"kind": "http_timeout", "method": "POST"}]
 
 
+def _customer_write(**payload):
+    params = {"entity": "customers", "operation": "create", "payload": payload}
+    return AgentStep(node_id="write", tool_id="business_db", action="write", params=params)
+
+
 def test_spawned_write_target_returns_to_owner_and_conversation(monkeypatch):
     from app.application.agent_task_context import scoped_conversation_user_id
     from app.services import tools_workflow_common as targets
@@ -184,12 +190,7 @@ def test_spawned_write_target_returns_to_owner_and_conversation(monkeypatch):
         "mod_id": "a",
         "session_id": "same",
     }
-    step = AgentStep(
-        node_id="write",
-        tool_id="business_db",
-        action="write",
-        params={"entity": "customers", "operation": "create", "payload": {}},
-    )
+    step = _customer_write()
     assert execute_with_tool_deadline(
         FixtureExecutor(), step, runtime_context=context, timeout_seconds=5
     )["success"]
@@ -225,12 +226,7 @@ def test_follow_up_memory_never_queries_database_or_infers_an_unverified_record(
     )
     result = {"success": True, "data": {"id": 9}, "business_verification": receipt}
     executor = SimpleNamespace(execute_with_deadline=lambda *_, **__: result)
-    step = AgentStep(
-        node_id="write",
-        tool_id="business_db",
-        action="write",
-        params={"entity": "customers", "operation": "create", "payload": {"id": 9}},
-    )
+    step = _customer_write(id=9)
     assert _invoke(executor, step, user_id="owner") is result
     assert targets.get_recent_business_db_target("owner") is None
 
@@ -301,18 +297,11 @@ def test_spawned_non_agent_model_call_keeps_each_requests_model_and_credentials(
         thread.start()
 
         def execute(owner):
-            from app.domain.shared_services.conversation.modstore_adapter import (
-                ModstoreOpenAICompatibleClient,
-                ModstorePlatformAdapter,
-            )
-
             base = f"http://127.0.0.1:{server.server_port}"
             client = (
                 OpenAI(api_key=f"fake-{owner}", base_url=f"{base}/v1")
                 if client_kind == "openai"
-                else ModstoreOpenAICompatibleClient(
-                    ModstorePlatformAdapter(platform_url=base, auth_token=f"fake-{owner}")
-                )
+                else _modstore_client(owner, base)
             )
             try:
                 with llm_client_scope(client, owner):
@@ -340,12 +329,7 @@ def test_default_adapter_refuses_unserializable_or_expired_start_without_dispatc
         ({"transaction": object()}, 1, {"tool_context_not_serializable"}),
         ({}, 0.001, {"tool_worker_not_started", "tool_timeout_unknown", "tool_deadline_expired"}),
     ):
-        result = execute_with_tool_deadline(
-            AgentToolExecutor(),
-            _step(),
-            runtime_context=context,
-            timeout_seconds=budget,
-        )
+        result = _invoke(AgentToolExecutor(), _step(), timeout=budget, **context)
         evidence = result.get("reconciliation_evidence", result)
         assert evidence["error_code"] in codes and result["success"] is False, result
         if result["error_code"] == "tool_deadline_expired":
@@ -411,15 +395,20 @@ def test_cleanup_races_preserve_results_and_unresolved_cleanup_blocks_reuse(
         assert again["error_code"] == "tool_cleanup_unresolved"
 
 
-def _route_receipt_client(owner="a", revision="r1"):
+def _modstore_client(owner, base):
     from app.domain.shared_services.conversation.modstore_adapter import (
         ModstoreOpenAICompatibleClient,
         ModstorePlatformAdapter,
     )
 
-    adapter = ModstorePlatformAdapter(
-        platform_url="https://fixture.invalid", auth_token=f"fake-{owner}"
+    return ModstoreOpenAICompatibleClient(
+        ModstorePlatformAdapter(platform_url=base, auth_token=f"fake-{owner}")
     )
+
+
+def _route_receipt_client(owner="a", revision="r1"):
+    client = _modstore_client(owner, "https://fixture.invalid")
+    adapter = client.adapter
     adapter.default_provider, adapter.default_model = "xiaomi", "flash"
     route = {
         "provider": "xiaomi",
@@ -430,7 +419,7 @@ def _route_receipt_client(owner="a", revision="r1"):
     }
     snapshot = {**route, "route_token": f"fake-route-token-{revision}", "route_state": "selected"}
     adapter._route_snapshots[(adapter._connection(), ("xiaomi", "flash"))] = snapshot
-    return ModstoreOpenAICompatibleClient(adapter), route, snapshot
+    return client, route, snapshot
 
 
 @pytest.mark.parametrize("invalid_result", [False, True])
@@ -476,8 +465,6 @@ def test_worker_metadata_cannot_attach_to_another_account_or_rotated_snapshot(fa
 
 
 def test_worker_metadata_inspection_never_instantiates_an_unused_client():
-    from unittest.mock import Mock
-
     from app.infrastructure.llm import client as routing
 
     factory = Mock(side_effect=AssertionError("must remain lazy"))
@@ -505,8 +492,6 @@ def test_worker_metadata_preserves_state_separately_from_snapshot_identity(state
 
 
 def _worker_envelope(folder, step, control, **options):
-    from unittest.mock import Mock
-
     from app.application.agent_orchestrator.tool_process import _worker
 
     payload = json.dumps({"step": step.to_dict(), "context": {}})
@@ -515,8 +500,6 @@ def _worker_envelope(folder, step, control, **options):
 
 
 def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
     from app.application.agent_orchestrator import tool_process
     from app.infrastructure.llm import client as routing
 
@@ -544,8 +527,6 @@ def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkey
     [("raised_error", "tool_execution"), ("invalid_result", "result_encoding")],
 )
 def test_worker_failure_report_distinguishes_execute_from_encode(tmp_path, action, stage):
-    from unittest.mock import Mock
-
     control = Mock()
     encoded = _worker_envelope(tmp_path, _step(action), control, initialize=False)
     control.send_bytes.assert_called_with(b"d")

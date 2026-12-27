@@ -10,7 +10,7 @@ import copy
 from collections.abc import Callable
 from typing import Any
 
-from xcagi_core import refresh_ai_cost
+import xcagi_core
 
 from app.application.agent_orchestrator.run_model_support import project_llm_totals
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
@@ -18,6 +18,18 @@ from app.application.agent_orchestrator.runtime_dependencies import RuntimeDepen
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.infrastructure.billing.tenant_budget import TenantBudgetExceeded
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+
+def _usage_key(run: AgentRun, call: ToolCall) -> str:
+    return f"{run.run_id}:{call.call_id}:tool_call"
+
+
+def _call_fields(call: ToolCall) -> dict[str, str]:
+    return {"call_id": call.call_id, "tool_id": call.tool_id, "action": call.action}
+
+
+def _receipt(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 class RunUsageLedger:
@@ -28,11 +40,10 @@ class RunUsageLedger:
         if tool_call.cost_units <= 0:
             tool_call.metadata["usage_ledger"] = {"status": "not_required", "cost_units": 0}
             return True
-        usage_key = f"{run.run_id}:{tool_call.call_id}:tool_call"
-        previous = tool_call.metadata.get("usage_ledger") or {}
+        usage_key = _usage_key(run, tool_call)
+        previous = _receipt(tool_call.metadata.get("usage_ledger"))
         counted = (
-            isinstance(previous, dict)
-            and previous.get("usage_key") == usage_key
+            previous.get("usage_key") == usage_key
             and (previous.get("status") == "recorded" or previous.get("counted") is True)
         )
         # Metadata is a projection, not permission to execute. The original
@@ -86,101 +97,30 @@ class RunUsageLedger:
             run.add_event(
                 "billing.record_failed",
                 "工具调用用量账本写入失败",
-                {
-                    "call_id": tool_call.call_id,
-                    "tool_id": tool_call.tool_id,
-                    "action": tool_call.action,
-                    "cost_units": tool_call.cost_units,
-                    "error": str(exc),
-                },
+                {**_call_fields(tool_call), "cost_units": tool_call.cost_units, "error": str(exc)},
             )
             return False
-        tool_call.metadata["usage_ledger"] = {
-            "usage_id": entry.get("usage_id"),
-            "usage_key": entry.get("usage_key"),
-            "entry_type": entry.get("entry_type"),
-            "status": "recorded",
-        }
-        wallet_debit = (
-            entry.get("wallet_debit") if isinstance(entry.get("wallet_debit"), dict) else {}
+        allowed, stop, event, message, payload = xcagi_core.tool_debit(
+            run.metadata, tool_call.metadata, entry, counted, str(entry.get("billing_status") or "")
         )
-        if wallet_debit:
-            tool_call.metadata["wallet_debit"] = wallet_debit
-        tool_call.metadata["billing_status"] = entry.get("billing_status")
-        tool_call.metadata["billing_source"] = entry.get("billing_source")
-        if not counted:
-            self.refresh_tool_usage_metadata(run, entry)
-        else:
-            run.metadata["tool_usage_ledger_status"] = "recorded"
-        event_payload = {
-            "usage_id": entry.get("usage_id"),
-            "call_id": tool_call.call_id,
-            "tool_id": tool_call.tool_id,
-            "action": tool_call.action,
-            "cost_units": entry.get("cost_units"),
-            "billing_status": entry.get("billing_status"),
-            "billing_source": entry.get("billing_source"),
-            "wallet_debit": wallet_debit,
-            "source": "agent_orchestrator.tool_call",
-        }
-        billing_status = str(entry.get("billing_status") or "")
-        wallet_payload: dict[str, Any] = (
-            dict(wallet_debit) if isinstance(wallet_debit, dict) else {}
-        )
-        if entry.get("refund"):
+        if not allowed:
             run.status = "failed"
-            run.error = "AI tool usage has a refund receipt"
-            run.metadata["non_retryable"] = True
-            run.add_event("billing.refund_exists", run.error, event_payload)
-            return False
-        if billing_status == "debited":
-            self.refresh_wallet_balance_metadata(run, wallet_payload)
-            run.add_event("billing.debited", "工具调用用量已从 AI 钱包扣减", event_payload)
-            return True
-        if billing_status == "insufficient_balance":
-            self.refresh_wallet_balance_metadata(run, wallet_payload)
-            run.status = "failed"
-            run.error = "AI tool wallet balance insufficient"
-            run.add_event("billing.insufficient_balance", run.error, event_payload)
-            return False
-        if billing_status == "market_debit_failed":
-            run.status = "failed"
-            run.error = "AI tool market wallet debit failed"
-            run.add_event("billing.debit_failed", run.error, event_payload)
-            return False
-        if billing_status == "market_debit_pending":
-            run.status = "failed"
-            run.error = "AI tool market wallet debit pending reconciliation"
-            run.metadata["non_retryable"] = True
-            run.add_event("billing.debit_failed", run.error, event_payload)
-            return False
-        if billing_status == "metered" and wallet_debit.get("status") == "audit_only":
-            run.add_event("billing.recorded", "工具调用用量已写入 AI 账本", event_payload)
-            return True
-        # A pending or unrecognized debit cannot authorize another invocation.
-        # Keep the original usage key for reconciliation; never retry as a new call.
-        run.status = "failed"
-        run.error = "AI tool wallet debit unconfirmed"
-        run.metadata["non_retryable"] = True
-        run.add_event("billing.debit_unconfirmed", run.error, event_payload)
-        return False
+            run.error = message
+            if stop:
+                run.metadata["non_retryable"] = True
+        payload["call_id"] = tool_call.call_id
+        payload["tool_id"] = tool_call.tool_id
+        payload["action"] = tool_call.action
+        run.add_event(event, message, payload)
+        return allowed
 
     @classmethod
     def record_tool_usage_refund(cls, run: AgentRun, tool_call: ToolCall, *, reason: str) -> None:
-        usage_ledger = (
-            tool_call.metadata.get("usage_ledger")
-            if isinstance(tool_call.metadata.get("usage_ledger"), dict)
-            else {}
-        )
-        if not isinstance(usage_ledger, dict):
-            usage_ledger = {}
-        usage_key = str(usage_ledger.get("usage_key") or "")
-        previous = tool_call.metadata.get("wallet_refund")
-        previous = previous if isinstance(previous, dict) else {}
+        ledger = _receipt(tool_call.metadata.get("usage_ledger"))
+        usage_key = str(ledger.get("usage_key") or "")
+        previous = _receipt(tool_call.metadata.get("wallet_refund"))
         previous_status = str(previous.get("status") or "")
-        if not usage_key or previous_status in {
-            "refunded", "not_charged", "audit_only", "not_required",
-        }:
+        if not usage_key or previous_status in {"refunded", "not_charged", "audit_only", "not_required"}:
             return
         try:
             from app.infrastructure.billing.model_usage import refund_tool_usage
@@ -196,37 +136,18 @@ class RunUsageLedger:
             run.add_event(
                 "billing.refund_failed",
                 "工具调用失败补偿记录失败",
-                {
-                    "call_id": tool_call.call_id,
-                    "tool_id": tool_call.tool_id,
-                    "action": tool_call.action,
-                    "usage_key": usage_key,
-                    "error": str(exc),
-                },
+                {**_call_fields(tool_call), "usage_key": usage_key, "error": str(exc)},
             )
             return
-        refund = entry.get("refund") if isinstance(entry.get("refund"), dict) else {}
-        if not refund:
-            refund = {"status": str(entry.get("refund_status") or "failed")}
+        refund = _receipt(entry.get("refund")) or {"status": str(entry.get("refund_status") or "failed")}
         if refund == previous:
             return
         tool_call.metadata["wallet_refund"] = refund
-        cls.refresh_tool_refund_metadata(
-            run, refund, count=previous_status not in {"refund_pending", "refunded"}
-        )
-        cls.refresh_wallet_balance_metadata(run, refund)
         status = str(refund.get("status") or "")
-        event_type = (
-            "billing.refunded"
-            if status == "refunded"
-            else "billing.refund_pending"
-            if status in {"refund_pending", "debit_pending"}
-            else "billing.refund_failed"
-            if status in {"failed", "usage_not_found"}
-            else "billing.refund_recorded"
-        )
+        event = xcagi_core.post_tool_refund(run.metadata, refund, previous_status != "refund_pending", status)
+        cls.refresh_wallet_balance_metadata(run, refund)
         run.add_event(
-            event_type,
+            event,
             "工具调用失败已记录补偿",
             {
                 "call_id": tool_call.call_id,
@@ -241,36 +162,17 @@ class RunUsageLedger:
 
     @staticmethod
     def refresh_wallet_balance_metadata(run: AgentRun, wallet_debit: dict[str, Any]) -> None:
-        if "balance_after_units" in wallet_debit:
-            run.metadata["model_wallet_balance_units"] = wallet_debit.get("balance_after_units", 0)
-            run.metadata["ai_wallet_balance_units"] = wallet_debit.get("balance_after_units", 0)
-        if "balance_after_yuan" in wallet_debit:
-            run.metadata["model_wallet_balance_yuan"] = wallet_debit.get("balance_after_yuan")
-            run.metadata["ai_wallet_balance_yuan"] = wallet_debit.get("balance_after_yuan")
+        xcagi_core.post_wallet(run.metadata, wallet_debit)
 
     @staticmethod
     def refresh_tool_usage_metadata(run: AgentRun, entry: dict[str, Any]) -> None:
-        run.metadata["tool_usage_entry_count"] = (
-            int(run.metadata.get("tool_usage_entry_count") or 0) + 1
-        )
-        run.metadata["tool_usage_cost_units_total"] = int(
-            run.metadata.get("tool_usage_cost_units_total") or 0
-        ) + int(entry.get("cost_units") or 0)
-        run.metadata["tool_usage_ledger_status"] = "recorded"
+        xcagi_core.post_usage(run.metadata, entry, False)
 
     @staticmethod
     def refresh_tool_refund_metadata(
         run: AgentRun, refund: dict[str, Any], *, count: bool = True
     ) -> None:
-        if count and refund.get("status") not in {"failed", "debit_pending", "usage_not_found"}:
-            run.metadata["tool_usage_refund_count"] = (
-                int(run.metadata.get("tool_usage_refund_count") or 0) + 1
-            )
-        if str(refund.get("status") or "") == "refunded":
-            run.metadata["tool_usage_refund_cost_units_total"] = int(
-                run.metadata.get("tool_usage_refund_cost_units_total") or 0
-            ) + int(refund.get("cost_units") or 0)
-        run.metadata["tool_usage_refund_status"] = str(refund.get("status") or "")
+        xcagi_core.post_tool_refund(run.metadata, refund, count, str(refund.get("status") or ""))
 
     @staticmethod
     def cost_units_total(run: AgentRun) -> int:
@@ -286,18 +188,12 @@ class RunUsageLedger:
     def refresh_run_cost_metadata(self, run: AgentRun) -> None:
         run.metadata["tool_call_count"] = len(run.tool_calls)
         run.metadata["cost_units_total"] = self.cost_units_total(run)
-        refresh_ai_cost(run.metadata)
+        xcagi_core.refresh_ai_cost(run.metadata)
         self.dependencies.refresh_budget(run)
 
     @staticmethod
     def refresh_model_usage_metadata(run: AgentRun, entry: dict[str, Any]) -> None:
-        run.metadata["model_usage_entry_count"] = (
-            int(run.metadata.get("model_usage_entry_count") or 0) + 1
-        )
-        run.metadata["model_usage_cost_units_total"] = int(
-            run.metadata.get("model_usage_cost_units_total") or 0
-        ) + int(entry.get("cost_units") or 0)
-        run.metadata["model_usage_ledger_status"] = "recorded"
+        xcagi_core.post_usage(run.metadata, entry, True)
 
     def refresh_llm_metadata(self, run: AgentRun) -> None:
         from app.application.agent_orchestrator.run_model_support import refresh_llm_totals
@@ -340,6 +236,7 @@ def reconcile_pending_tool_refunds(
     if not isinstance(repository, SQLAlchemyAgentRunRepository) or stopped():
         return 0
     states = ("failed", "completed", "blocked", "cancelled", "unknown")
+    limit = max(1, min(int(limit), 100))
     with repository.transaction(read_only=True) as db:
         rows = (
             db.query(AgentRunRecord.run_id)
@@ -349,7 +246,7 @@ def reconcile_pending_tool_refunds(
                 AgentRunRecord.payload_json.contains('"wallet_refund"'),
             )
             .order_by(AgentRunRecord.run_id)
-            .limit(max(1, min(int(limit), 100)))
+            .limit(limit)
             .all()
         )
     changed = 0
@@ -360,33 +257,23 @@ def reconcile_pending_tool_refunds(
         run = repository.get(run_id)
         if run is None or run.status not in states:
             continue
-        previous = copy.deepcopy(run)
+        previous = None
         for call in run.tool_calls:
             if stopped():
                 break
-            refund = call.metadata.get("wallet_refund")
-            usage = call.metadata.get("usage_ledger") or {}
             if (
-                not isinstance(refund, dict)
-                or refund.get("status") not in {
-                    "failed",
-                    "refund_pending",
-                    "debit_pending",
-                    "usage_not_found",
-                }
-                or not isinstance(usage, dict)
-                or usage.get("usage_key") != f"{run.run_id}:{call.call_id}:tool_call"
-                or call.status != "failed"
-                or call.output.get("success") is not False
-                or call.output.get("error_code") == "tool_billing_blocked"
+                not xcagi_core.recoverable_tool_refund(call, _usage_key(run, call))
                 or execution_result_requires_reconciliation(call.output)
             ):
                 continue
+            # Keep one untouched CAS snapshot, only for runs with a recoverable receipt.
+            if previous is None:
+                previous = copy.deepcopy(run)
             RunUsageLedger.record_tool_usage_refund(run, call, reason=call.error)
-        if run.to_dict() != previous.to_dict():
+        if previous is not None and run.to_dict() != previous.to_dict():
             RunUsageLedger.append_llm_summary_to_final_output(run)
             if repository.save_if_unchanged(run, previous):
                 changed += 1
-    if len(rows) < max(1, min(int(limit), 100)):
+    if len(rows) < limit:
         cursor.pop("after", None)
     return changed

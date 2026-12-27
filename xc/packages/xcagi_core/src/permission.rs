@@ -8,6 +8,9 @@ use pyo3::{
     types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple},
 };
 
+#[cfg(feature = "python")]
+mod turn;
+
 type Denial = (&'static str, &'static str);
 
 /// Turn and replay fields have unconditional exclusions. A resumption may
@@ -713,6 +716,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TOOL_ACTION_COST_OVERRIDES", COSTS.into_py_dict(py)?)?;
     m.add("DEFAULT_COST", COST)?;
     m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
+    turn::register(m)?;
     m.add_function(wrap_pyfunction!(tool_context_fields, m)?)?;
     m.add_function(wrap_pyfunction!(replay_scope_fields, m)?)?;
     m.add_function(wrap_pyfunction!(tool_http_error, m)?)?;

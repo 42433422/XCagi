@@ -62,6 +62,7 @@ pub struct Outcome {
     active: [bool; ACTIVE.len()],
     unknown: bool,
     pub(crate) cancelled: bool,
+    pub(crate) rejected_receipt: bool,
     accepted: bool,
     effect: Option<&'static str>,
 }
@@ -72,6 +73,7 @@ impl Outcome {
     }
 
     fn observe_state(&mut self, state: &str) {
+        self.rejected_receipt |= matches!(state, "failed" | "rejected" | "cancelled" | "expired");
         self.cancelled |= matches!(state, "cancelled" | "canceled" | "rejected" | "expired");
         self.unknown |= UNKNOWN.contains(&state);
         if let Some(i) = WAIT.iter().position(|(_, states)| states.contains(&state)) {
@@ -111,8 +113,8 @@ impl Outcome {
 
 #[cfg(feature = "python")]
 pub(crate) use python::{
-    execution_outcome, execution_phase, execution_wait_flags, legacy_rejection, message, register,
-    result_error, scan, step_approval,
+    execution_outcome, execution_phase, execution_wait_flags, finish_outcome, legacy_rejection,
+    message, register, result_error, scan, step_approval,
 };
 
 #[cfg(feature = "python")]
@@ -345,6 +347,13 @@ mod python {
         stop_on_unknown: bool,
     ) -> PyResult<(&'static str, &'static str, bool, bool)> {
         let (facts, pending_error) = scan(rows, check_pending, stop_on_unknown)?;
+        finish_outcome(&facts, pending_error)
+    }
+
+    pub(crate) fn finish_outcome(
+        facts: &Outcome,
+        pending_error: Option<PyErr>,
+    ) -> PyResult<(&'static str, &'static str, bool, bool)> {
         let result = facts.project();
         if !facts.unknown && result.0.is_empty() {
             if let Some(err) = pending_error {
