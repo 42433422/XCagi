@@ -1,8 +1,14 @@
-import { BrowserWindow, dialog, net, session } from 'electron'
+import { BrowserWindow, app, dialog, net, session } from 'electron'
 import { comments } from './reception-comments'
 import { follow, inspectFollow } from './douyin-follow'
-import { createHash, createHmac } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { request as httpRequest } from 'node:http'
+import { promises as fs } from 'node:fs'
+import { join } from 'node:path'
 import { desktopWorkspaceToken } from './backend-env'
+import { DEFAULT_PORT } from './desktop-config'
+import { hasVerifiedDesktopBackend } from './runtime-state'
+import { waitForBackendPing } from './backend-process'
 
 type Data = Record<string, string>
 const origin = 'https://www.douyin.com'
@@ -238,6 +244,12 @@ async function surface(profile: string, action: string, expected: string, reply:
     positions.push(bounds)
     records.push(fingerprint ? [side,body,fingerprint] : [side,body])
   }
+  if (action === 'direct') {
+    const cut = records.findIndex(([side]) => side === 'out')
+    const did = records.length ? JSON.stringify(records.slice(0, cut < 0 ? records.length : cut + 1)) : '[]'
+    if (!(linked || boundDialog) || did !== expected) return { state: 'changed', error: '会话有变化，未发送' }
+    return submit(editor, editor.parentElement!)
+  }
   if (!records.length) return { number, alias:name, empty:String(!!boundDialog), status:'等待首条私信' }
   // Douyin may render a plain avatar instead of an anchor. Only accept it
   // inside the unchanged conversation opened here from the verified profile.
@@ -293,9 +305,9 @@ async function surface(profile: string, action: string, expected: string, reply:
     return {error:'来信画面已变化'}
   }
   if (action === 'verify') {
-    const previous = JSON.parse(expected)[0] || []
+    const previous = JSON.parse(expected)[0]
     return { visible: String(direction === 'out' && latest === reply && !/发送失败|重新发送/.test(text(chat)) &&
-      records.length > 1 && records[1][0] === previous[0] && records[1][1] === previous[1]) }
+      (!previous || (records.length > 1 && records[1][0] === previous[0] && records[1][1] === previous[1]))) }
   }
   if (action === 'focus' || action === 'mediaDraft' || action === 'pasteImage') {
     if (id !== expected || !linked || (action !== 'mediaDraft' && direction !== 'in'))
@@ -371,7 +383,46 @@ function site(partition: Electron.Session, url: string, show: boolean) {
   return win
 }
 
+type ReceptionHost = {
+  attach: (sender: Electron.WebContents) => void
+  handle: (data: Data) => Promise<Data>
+}
+let sharedHost: (ReceptionHost & { dispose: () => void }) | undefined
+
+function signTool(payload: string, result = false): string {
+  return createHmac('sha256', desktopWorkspaceToken)
+    .update((result ? 'xcagi-douyin-tool-result-v1:' : 'xcagi-douyin-tool-v1:') + payload).digest('hex')
+}
+
+function postJson(path: string, body: unknown, headers: Record<string, string>, timeoutMs: number): Promise<{ status: number; data: Record<string, any> }> {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify(body))
+    const signature = createHmac('sha256', desktopWorkspaceToken)
+      .update('xcagi-admin-v1:POST:' + path).digest('hex')
+    const req = httpRequest({
+      host: '127.0.0.1', port: DEFAULT_PORT, path, method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', 'Content-Length': payload.length,
+        'X-XCAGI-Local-Admin': signature, ...headers,
+      },
+    }, res => {
+      const chunks: Buffer[] = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        let data: Record<string, any> = {}
+        try { data = JSON.parse(text) as Record<string, any> } catch { /* keep status */ }
+        resolve({ status: res.statusCode || 500, data })
+      })
+    })
+    req.setTimeout(timeoutMs, () => req.destroy(Error('本机接口响应超时')))
+    req.on('error', reject)
+    req.end(payload)
+  })
+}
+
 export function reception(main: BrowserWindow, admin: Electron.WebContents, live: () => boolean, recover: () => Promise<void>) {
+  if (sharedHost) { sharedHost.attach(admin); return }
   let self: BrowserWindow | undefined, peer: BrowserWindow | undefined, reader: BrowserWindow | undefined
   let scope = '', profile = '', service = '', owner = '', listening = false
   let pending: Data | undefined
@@ -385,7 +436,99 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
   const ready = new Set<string>()
   let catchup = false, latestDM = false, listenAt = 0, unread = -1, reopening = false
   const delay = (ms: number) => new Promise(resolve=>setTimeout(resolve,ms))
+  let loopActive = false, loopGen = 0, stateText = '', count = 0, reviews = 0, reviewReason = '', elapsedText = ''
+  let loopTimer: NodeJS.Timeout | undefined, cachedApproval = '', cachedSid = '', cachedCsrf = ''
+  let guestsList: string[] = []
+  const senders = new Set<Electron.WebContents>()
+  const authFile = () => join(app.getPath('userData'), 'douyin-reception-auth.json')
+  const readGuests = (obj: Data) => {
+    if (!obj || obj.guests === undefined) return
+    try {
+      const list = typeof obj.guests === 'string' ? JSON.parse(obj.guests) : obj.guests
+      if (Array.isArray(list)) guestsList = list.map(String).filter(Boolean)
+    } catch { /* 忽略异常好友列表 */ }
+  }
+  const receptionSnapshot = () => ({
+    active: loopActive && listening,
+    running: loopActive,
+    listening,
+    status: stateText || lastStatus || '抖音接待未开启',
+    service, owner, profile,
+    count, reviews,
+    connected: guestInfo.size,
+    guest_count: guestsList.length,
+    guests: guestsList,
+    guestInfo: Object.fromEntries(guestInfo),
+  })
+  const notify = () => {
+    const snap = receptionSnapshot()
+    for (const s of senders) if (!s.isDestroyed()) {
+      try { s.send('xcagi:reception-event', snap) } catch { /* 窗口销毁中 */ }
+    }
+  }
+  const setState = (text: string) => { stateText = text; notify() }
+  void (async () => {
+    try {
+      const saved = JSON.parse(await fs.readFile(authFile(), 'utf8'))
+      if (typeof saved.sid === 'string') cachedSid = saved.sid
+      if (typeof saved.csrf === 'string') cachedCsrf = saved.csrf
+    } catch { /* 首次运行无缓存 */ }
+  })()
+  async function fetchCsrf(): Promise<string> {
+    return new Promise(resolve => {
+      const req = httpRequest({ host: '127.0.0.1', port: DEFAULT_PORT, path: '/api/health', method: 'GET' }, res => {
+        const raw = res.headers['set-cookie'] || []
+        const line = raw.map(v => String(v)).find(v => v.startsWith('csrf_token='))
+        res.resume()
+        resolve(line ? decodeURIComponent(line.split(';')[0].split('=')[1] || '') : '')
+      })
+      req.setTimeout(5000, () => req.destroy())
+      req.on('error', () => resolve(''))
+      req.on('end', () => resolve(''))
+      req.end()
+    })
+  }
+  async function captureAuth(ses: Electron.Session) {
+    try {
+      const cookies = await ses.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` })
+      const sid = cookies.find(c => c.name === 'admin_session_id')?.value || ''
+      const csrf = decodeURIComponent(cookies.find(c => c.name === 'csrf_token')?.value || '')
+      if (sid) {
+        cachedSid = sid
+        if (csrf) cachedCsrf = csrf
+        void fs.writeFile(authFile(), JSON.stringify({ sid: cachedSid, csrf: cachedCsrf }), { mode: 0o600 }).catch(() => {})
+      }
+    } catch { /* 会话尚未就绪 */ }
+  }
+  async function apiPost(path: string, body: Data, timeoutMs = 120_000): Promise<Data> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!cachedSid) throw Error('本机管理会话未就绪，请在本机管理端登录后再试')
+      if (!cachedCsrf) cachedCsrf = await fetchCsrf()
+      const cookie = `admin_session_id=${cachedSid}; csrf_token=${cachedCsrf}`
+      const r = await postJson(path, body, {
+        'X-Session-ID': cachedSid, 'Cookie': cookie, 'X-CSRF-Token': cachedCsrf, 'X-XCMAX-Client-Shell': 'admin',
+      }, timeoutMs)
+      if (r.status === 403 && /csrf/i.test(JSON.stringify(r.data))) { cachedCsrf = ''; continue }
+      if (r.status >= 400) throw Error(String(r.data.detail?.message || r.data.message || r.data.detail || `本机接口返回 ${r.status}`))
+      return r.data as Data
+    }
+    throw Error('本机接口 CSRF 校验未通过')
+  }
+  const apiReception = (body: Data) => apiPost('/api/desktop/automation/reception', body)
+  const approvalCtx = (): Data => (cachedApproval === 'auto' || cachedApproval === 'full' ? { chat_approval_mode: cachedApproval } : {})
+  async function readApproval(sender?: Electron.WebContents): Promise<string> {
+    const target = sender && !sender.isDestroyed() ? sender : [...senders].find(s => !s.isDestroyed())
+    if (!target) return cachedApproval
+    try {
+      const raw = await target.executeJavaScript(`localStorage.getItem('xcagi_approval_mode')`, true)
+      const parsed = raw ? JSON.parse(String(raw)) : null
+      return parsed && parsed.enabled === true && (parsed.mode === 'auto' || parsed.mode === 'full') ? parsed.mode : ''
+    } catch { return cachedApproval }
+  }
   const stop = () => {
+    loopActive = false
+    loopGen++
+    clearTimeout(loopTimer)
     const windows = [self, peer, reader, ...guests.values()]
     guests.clear()
     guestInfo.clear()
@@ -399,10 +542,11 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     commentNotice = ''
     catchup = latestDM = reopening = false
     unread = -1
+    stateText = '抖音接待已停止'
     for (const w of windows) if (w && !w.isDestroyed()) w.destroy()
+    notify()
   }
-  admin.once('destroyed', stop)
-  admin.on('did-start-navigation', e => { if (e.isMainFrame && !e.isSameDocument) stop() })
+  main.once('closed', () => { sharedHost?.dispose(); stop() })
   const reloadProfile = (win: BrowserWindow, slug: string) =>
     win.loadURL(origin + '/user/' + slug).catch(() => console.warn('[小X接待] 原主页重载未完成'))
   const retryAt = new WeakMap<BrowserWindow, number>()
@@ -501,19 +645,250 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       if (!check.isDestroyed()) check.destroy()
     }
   }
-  admin.ipc.handle('xcagi:reception', async (e, data: Data): Promise<Data> => {
-    if (e.senderFrame !== admin.mainFrame) return {error:'管理窗口已关闭'}
-    if (data.action === 'stop') { stop(); return {} }
+  async function verifySent(win: BrowserWindow, id: string, reply: string): Promise<boolean> {
+    do {
+      const proof = await inspect(win, 'verify', id, reply)
+      if (proof.visible === 'true') return true
+      if (proof.visible === 'false') await wake(win)
+      else await delay(500)
+    } while (Date.now() - submitted < 6000 && !win.isDestroyed())
+    return false
+  }
+  async function directSend(text: string, guest = ''): Promise<Record<string, unknown>> {
+    if (!listening || !self || self.isDestroyed()) return { success: false, message: '抖音接待未在运行，请先 douyin_start' }
+    if (pending) return { success: false, retryable: true, message: '正在处理当前来信，请稍后重试' }
+    let target: BrowserWindow | undefined
+    if (guest) {
+      if (!guestsList.includes(guest)) return { success: false, message: '目标不在仅聊天好友名单中，未发送（可先用 douyin_contacts 添加）' }
+      target = guests.get(guest)
+      if (!target || target.isDestroyed()) {
+        await handle({ action: 'observe', guests: JSON.stringify(guestsList) })
+        target = guests.get(guest)
+      }
+      if (!target || target.isDestroyed()) return { success: false, message: '好友会话窗口尚未就绪，请稍后重试' }
+    } else {
+      target = peer
+      if (!target || target.isDestroyed()) return { success: false, message: '本人私信会话尚未就绪' }
+    }
+    const current = self, win = target
+    if (!current || !win) return { success: false, message: '会话窗口未就绪' }
+    let snap = await inspect(win, 'read')
+    if (!snap.id) snap = await inspect(win, 'open')
+    if (current !== self || !live()) return { success: false, message: '接待已停止' }
+    if (!snap || snap.error || (guest ? snap.channel !== 'dm' : snap.number !== owner)) {
+      return { success: false, message: String(snap?.status || snap?.error || '目标会话身份未确认，未发送') }
+    }
+    if (pending) return { success: false, message: '有正在处理的来信，未插入主动发送' }
+    const expected = snap.id || '[]'
+    const prep = await inspect(win, 'direct', expected, text)
+    if (prep.state !== 'enter') return { success: false, message: prep.error || prep.status || '草稿未就绪，未发送' }
+    const check = await inspect(win, 'confirm', expected, text)
+    if (check.state !== 'ready' || current !== self || !live()) return { success: false, message: '发送前输入焦点或草稿已变化，未发送' }
+    generated = Date.now(); submitted = Date.now()
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' })
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' })
+    if (await verifySent(win, expected, text)) return { success: true, message: '已发送并在原会话读回', guest, text }
+    return { success: false, requires_reconciliation: true, message: '发送状态未确认，请在抖音核对，勿重发' }
+  }
+  type LoopBinding = { scope: string; profile: string }
+  async function followupRun(id: number, b: LoopBinding, followupId: string) {
+    let failures = 0
+    while (loopActive && id === loopGen && followupId) {
+      try {
+        const call = await apiReception({ ...b, action: 'followup_wait', followup: followupId })
+        if (!loopActive || id !== loopGen) return
+        if (call.error) throw Error(call.error)
+        if (call.action === 'idle') return
+        if (call.action !== 'followup') { await delay(2500); continue }
+        failures = 0
+        const result = await handle({ action: 'followup', scope: b.scope, profile: b.profile, followup: followupId, reply: call.reply })
+        if (!loopActive || id !== loopGen) return
+        if (result.error || result.action !== 'receipt') { await delay(3000); continue }
+        const record = await apiReception({ ...b, ...result, action: 'followup_receipt', followup: followupId })
+        if (record.action === 'recorded') return
+        throw Error(record.error || '任务回执尚未写入')
+      } catch {
+        if (!loopActive || id !== loopGen || ++failures > 40) return
+        await delay(3000)
+      }
+    }
+  }
+  async function followWorker(id: number, b: LoopBinding) {
+    while (loopActive && id === loopGen) {
+      try {
+        const call = await apiReception({ ...b, action: 'follow_wait' })
+        if (!loopActive || id !== loopGen) return
+        if (call.action === 'busy') { await delay(500); continue }
+        if (call.action !== 'douyin_follow') { await delay(call.action === 'idle' ? 50 : 3000); continue }
+        const result = await handle({ ...call, ...approvalCtx() })
+        if (result.action !== 'follow_result') throw Error(result.error || '未取得关注回执')
+        await apiReception({ ...b, ...result })
+      } catch {
+        if (!loopActive || id !== loopGen) return
+        await delay(3000)
+      }
+    }
+  }
+  let lastRosterAt = 0
+  async function tick(id: number, b: LoopBinding, fails = 0): Promise<void> {
+    if (!loopActive || id !== loopGen) return
+    try {
+      if (!live()) await recover()
+      if (Date.now() - lastRosterAt > 30000) {
+        lastRosterAt = Date.now()
+        try { readGuests(await apiReception({ action: 'open' })) } catch { /* 下轮再同步名单 */ }
+      }
+      const ev = await handle({ action: 'observe', guests: JSON.stringify(guestsList), ...approvalCtx() })
+      if (!loopActive || id !== loopGen) return
+      if (ev.error) throw Error(ev.error)
+      if (ev.status) setState(ev.status)
+      let baseStatus = ev.status || ''
+      if (ev.action) {
+        const started = Date.now()
+        const envelope: Data = { ...ev, profile: b.profile, scope: b.scope, ...(ev.channel === 'dm' ? approvalCtx() : {}) }
+        let decision = await apiReception(envelope)
+        const deadline = Date.now() + 240000
+        while (decision.action === 'watch' && loopActive && id === loopGen) {
+          if (Date.now() > deadline) { decision = { action: 'skip', event: envelope.event || '', review: '小X回复超时，请在本机小X查看原任务' }; break }
+          setState(String(decision.status || '小X正在执行原任务'))
+          await delay(1500)
+          if (!loopActive || id !== loopGen) return
+          decision = await apiReception({ ...envelope, action: 'watch' })
+        }
+        if (!loopActive || id !== loopGen) return
+        if (decision.error) throw Error(decision.error)
+        const followup = decision.followup || ''
+        readGuests(decision)
+        if (decision.review) { reviews++; reviewReason = decision.review }
+        let receipt = await handle(decision)
+        if (!loopActive || id !== loopGen) return
+        if (decision.action === 'listen' && !receipt.error) {
+          try {
+            for (const pendingId of JSON.parse(decision.followups || '[]') as string[]) void followupRun(id, b, pendingId)
+          } catch { /* 未完成回执列表异常时忽略 */ }
+        }
+        if (receipt.action === 'claim') {
+          const claim = await apiReception({ ...receipt, scope: b.scope, profile: b.profile })
+          if (!loopActive || id !== loopGen) return
+          if (claim.action !== 'recorded') throw Error(claim.error || '发送记录有变化，未提交')
+          receipt = await handle({ ...decision, action: 'commit' })
+        }
+        if (!loopActive || id !== loopGen) return
+        if (receipt.error) throw Error(receipt.error)
+        if (receipt.action === 'receipt') {
+          const record = await apiReception({ ...receipt, scope: b.scope, profile: b.profile })
+          if (record.action !== 'recorded') throw Error(record.error || '回执尚未写入，勿重发')
+          count++
+          elapsedText = ' · 最近一条从识别到记录 ' + ((Date.now() - started) / 1000).toFixed(1) + ' 秒'
+        }
+        if (!loopActive || id !== loopGen) return
+        if (followup) void followupRun(id, b, followup)
+        if (receipt.status) baseStatus = receipt.status
+      }
+      const text = baseStatus.replace(/ · 已确认.*$/, '')
+        + (count ? ' · 已确认 ' + count + ' 条' + elapsedText : '')
+        + (reviews ? ' · 待人工处理 ' + reviews + ' 条（' + reviewReason + '）' : '')
+      setState(text)
+      fails = 0
+      if (loopActive && id === loopGen) {
+        if (ev.watch || ev.action) void tick(id, b)
+        else loopTimer = setTimeout(() => void tick(id, b), 3000)
+      }
+    } catch (e) {
+      if (!loopActive || id !== loopGen) return
+      const msg = e instanceof Error ? e.message : String(e)
+      if (fails >= 4) { loopActive = false; setState(msg + '（接待已暂停，可重新开启）'); return }
+      setState(msg + '（正在重试…）')
+      loopTimer = setTimeout(() => void tick(id, b, fails + 1), 8000)
+    }
+  }
+  async function loopStart(mode = 'new', approval?: string, profileOverride = ''): Promise<Record<string, unknown>> {
+    if (loopActive && listening && self && !self.isDestroyed()) return receptionSnapshot()
+    if (approval !== undefined) cachedApproval = approval
+    else cachedApproval = await readApproval()
     if (!live()) await recover()
-    if (e.senderFrame !== admin.mainFrame) return {error:'管理窗口已关闭'}
+    const config = await apiReception({ action: 'open' })
+    if (config.error || !config.scope) throw Error(config.error || '未取得接待授权')
+    readGuests(config)
+    const targetProfile = config.profile || profileOverride
+    if (!/^[\w-]{16,128}$/.test(targetProfile)) throw Error('请补充已绑定的本人抖音主页地址')
+    const opened = await handle({ action: 'open', scope: config.scope, profile: targetProfile, noninteractive: 'true', mode })
+    if (opened.error) throw Error(opened.error)
+    loopActive = true
+    count = 0; reviews = 0; reviewReason = ''; elapsedText = ''
+    const id = ++loopGen
+    const b = { scope: config.scope, profile: targetProfile }
+    setState('正在核对已保存的抖音登录状态…')
+    void tick(id, b)
+    if (config.authority === 'primary') void followWorker(id, b)
+    return receptionSnapshot()
+  }
+  async function executeTool(tool: string, p: Data): Promise<Record<string, unknown>> {
+    if (tool === 'status') { const s = receptionSnapshot(); return { success: true, ...s, message: s.status } }
+    if (tool === 'start') {
+      try { await loopStart(String(p.mode || 'new')); return { success: true, ...receptionSnapshot(), message: '抖音常驻接待已开启' } }
+      catch (e) { return { success: false, message: e instanceof Error ? e.message : String(e) } }
+    }
+    if (tool === 'stop') { stop(); return { success: true, ...receptionSnapshot(), message: '抖音接待已停止' } }
+    if (tool === 'send') return directSend(String(p.text || ''), String(p.guest || ''))
+    if (tool === 'contacts_sync') {
+      try { readGuests(await apiReception({ action: 'open' })) } catch { /* 保留现有名单 */ }
+      return { success: true, guests: guestsList, count: guestsList.length }
+    }
+    if (tool === 'follow') {
+      if (!listening) return { success: false, message: '抖音接待未在运行，请先 douyin_start' }
+      return await handle({ action: 'douyin_follow', payload: String(p.payload || ''), signature: String(p.signature || '') })
+    }
+    return { success: false, message: `未知桌面工具指令：${tool}` }
+  }
+  async function runToolPoller() {
+    await delay(1500)
+    while (!main.isDestroyed()) {
+      try {
+        if (!cachedSid || !hasVerifiedDesktopBackend()) {
+          for (const s of senders) if (!s.isDestroyed()) await captureAuth(s.session)
+          if (!cachedSid || !hasVerifiedDesktopBackend()) { await delay(3000); continue }
+        }
+        const call = await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_wait' }, 35_000)
+        if (call.action !== 'douyin_tool') { await delay(call.action === 'busy' ? 2000 : call.error ? 4000 : 50); continue }
+        const raw = String(call.payload || ''), sig = Buffer.from(String(call.signature || '')), expected = Buffer.from(signTool(raw))
+        if (!sig.length || sig.length !== expected.length || !timingSafeEqual(sig, expected)) continue
+        const cmd = JSON.parse(raw)
+        if (!cmd || cmd.id !== call.id || !Number.isSafeInteger(cmd.issued) || Math.abs(Date.now() - cmd.issued) > 30000) continue
+        let out: Record<string, unknown>
+        try { out = await executeTool(String(cmd.tool || ''), (cmd.params || {}) as Data) }
+        catch (e) { out = { success: false, message: e instanceof Error ? e.message : String(e) } }
+        const result = JSON.stringify({ id: call.id, ...out })
+        await apiPost('/api/desktop/automation/douyin-tools', { action: 'tool_result', id: call.id, result, signature: signTool(result, true) }, 20_000).catch(() => undefined)
+      } catch {
+        await delay(3000)
+      }
+    }
+  }
+  async function handle(data: Data): Promise<Data> {
+    if (typeof data.chat_approval_mode === 'string') cachedApproval = data.chat_approval_mode
+    if (data.action === 'status') return receptionSnapshot() as unknown as Data
+    if (data.action === 'stop') { stop(); return {} }
+    if (data.action === 'resident_start') {
+      try { await loopStart(data.mode || 'new', data.chat_approval_mode, data.profile || ''); return receptionSnapshot() as unknown as Data }
+      catch (e) { return { error: e instanceof Error ? e.message : String(e) } }
+    }
+    if (!live()) await recover()
     if (!live()) return data.action==='observe' ? {status:'等待本机连接恢复'} : {error:'本机连接中断，未操作'}
+    if (data.action === 'observe' && data.guests) readGuests(data)
     if (data.action === 'open') {
-      if (self || !/^[a-f0-9]{64}$/.test(data.scope) || !/^[\w-]{16,128}$/.test(data.profile)) return {error:'请核对绑定'}
-      const { response } = await dialog.showMessageBox(main, {
+      if (!/^[a-f0-9]{64}$/.test(data.scope) || !/^[\w-]{16,128}$/.test(data.profile)) return {error:'请核对绑定'}
+      if (self && !self.isDestroyed()) {
+        if (scope === data.scope && profile === data.profile) { readGuests(data); return {} }
+        return {error:'接待窗口已打开，请先停止后重开'}
+      }
+      let response = 0
+      if (data.noninteractive === 'true') response = data.mode === 'unreplied' ? 2 : data.mode === 'latest' ? 3 : 1
+      else response = (await dialog.showMessageBox(main, {
         type:'question', buttons:['取消','仅接待新消息','同时处理未回复来信','只补最新私信'], defaultId:0, cancelId:0,
         message:'允许小X在独立抖音窗口开启自动接待？',
         detail:'本人私信和评论按下方选择处理。已添加的仅聊天好友只接待新私信，不执行任务或访问个人记忆。只补最新私信会跳过更早的内容。选择同时处理将合并此人最近连续私信，并检查今天最近两条评论和提及。核实发件人的私信沿用本机当前审批模式。主管理员选择全权限自动时，普通任务可直接执行。已读回的互动写入个人记忆。公开评论不读取私密内容。关闭窗口停止。'
-      })
+      })).response
       if (![1,2,3].includes(response) || !live() || self) return {error:'未启用'}
       catchup = response === 2
       latestDM = response === 3
@@ -898,5 +1273,21 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     lastStatus = status
     armed = Boolean(dm.id && notes.list)
     return {status, guestInfo:JSON.stringify(Object.fromEntries(guestInfo)), watch:armed ? 'ready' : ''}
-  })
+  }
+  function attach(sender: Electron.WebContents) {
+    senders.add(sender)
+    void captureAuth(sender.session)
+    sender.once('destroyed', () => { senders.delete(sender) })
+    sender.ipc.handle('xcagi:reception', async (e, payload: Data): Promise<Data> => {
+      if (e.senderFrame !== sender.mainFrame) return { error: '管理窗口已关闭' }
+      await captureAuth(sender.session)
+      return handle(payload || {})
+    })
+  }
+  sharedHost = {
+    handle, attach,
+    dispose: () => { sharedHost = undefined },
+  }
+  attach(admin)
+  void runToolPoller()
 }

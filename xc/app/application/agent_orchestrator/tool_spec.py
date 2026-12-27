@@ -265,6 +265,14 @@ _SPEC_CACHE: dict[bool, tuple[str, _SpecMap]] = {}
 
 
 @lru_cache(maxsize=128)
+@lru_cache(maxsize=1)
+def _douyin_specs() -> _SpecMap:
+    from app.application.tools.douyin_tools import DOUYIN_WORKFLOW
+
+    # Authorization is enforced by account(context) (verified market admin) in run_tool_sync.
+    return {key: replace(spec, permission="") for key, spec in _compile_tool_specs({"douyin": DOUYIN_WORKFLOW}).items()}
+
+
 def _native_specs(source: str, aiopen: bool) -> _SpecMap:
     specs = _compile_tool_specs(json.loads(source))
     if aiopen:
@@ -292,6 +300,8 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
 
             tool = discover_mod_tool_declarations(tool_id[5:]).get(tool_id)
             return _compile_tool_specs({tool_id: tool}) if tool else {}
+        if tool_id == "douyin":
+            return _douyin_specs().copy()
         if not include_mcp:
             source = get_autonomy_guard().workflow_tools_json(tool_id)
             if source == "{}" and tool_id != "aiopen":
@@ -314,6 +324,7 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
     cached = cache.get(include_mcp)
     if cached is None or cached[0] != source:
         specs = _compile_tool_specs(registry)
+        specs.update(_douyin_specs())
         _add_aiopen_tool_specs(specs)
         cached = cache[include_mcp] = (source, specs)
     if tool_id is not None:
