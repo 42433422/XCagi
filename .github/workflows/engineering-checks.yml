@@ -1433,6 +1433,7 @@ jobs:
             "$packages/xcagi_langgraph_checkpoint_backends/checkpoint-sqlite" \
             "$packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
             "$packages/xcagi_langgraph_prebuilt" "$packages/xcagi_langgraph_sdk" \
+            "$packages/xcagi_core" \
             "$packages/retort_engine" "$packages/xcagi_common" '.[web,dev,governance]'
       - name: Verify public chat replies, commercial terms, intake and widget publishing
         env:
