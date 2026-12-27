@@ -42,12 +42,9 @@ const MEMORY_PREFIX: &str = "emp:v2:";
 
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn employee_memory_owner(owner: &str) -> bool {
-    owner.strip_prefix(MEMORY_PREFIX).is_some_and(|digest| {
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    owner
+        .strip_prefix(MEMORY_PREFIX)
+        .is_some_and(crate::digest_text)
 }
 
 #[cfg(feature = "python")]

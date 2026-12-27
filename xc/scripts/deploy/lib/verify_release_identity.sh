@@ -10,6 +10,9 @@ from xcagi_core import (
     ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
     employee_memory_owner, employee_run_source, employee_memory_matches, EMPLOYEE_MEMORY_PREFIX,
     rank_recall, relation_score, exact_identifiers, exact_matches, relation_walk, relation_mentions,
+    GoalTree, dependency_order, score_plan, rank_plans, stress_plan, uncovered_goals,
+    receipt_agreement, verified_files, verification_supports_business_completion,
+    surface_policy, actionable_policy, AIOPEN_TOOLS, SCREEN_WRITES, SCREEN_READS,
     BreakerWindow, BreakerState, Bucket, EventRates, EventClaims, RetryProgress, RequestWindows,
     estimate_tokens, estimate_messages_tokens, attention_terms, attention_jaccard,
     select_attention, session_memory, recall_memories, reflex_signature, mine_reflexes,
@@ -28,6 +31,11 @@ from xcagi_core import (
     intake_schemas, attachment_tools, workbook_schemas, workbook_tools, table_batches,
     time_seconds, interval_union, active_time_totals, type_matches, allows_empty_value,
 )
+GoalTree.project
+if verification_supports_business_completion({"status": "verified", "checks": []}):
+    raise RuntimeError("xcagi_core accepted a report without evidence")
+if SCREEN_WRITES & SCREEN_READS or not SCREEN_WRITES <= {t["name"] for t in loads(AIOPEN_TOOLS)}:
+    raise RuntimeError("xcagi_core has inconsistent screen permissions")
 BreakerState._closed, BreakerState._half_open, RequestWindows.sample, EventClaims.acquire
 TurnItems.readback_indices, MemoryQuery.rank, EventSequence.stage, EventSequence.forward, EventSequence.verify_tools
 if execution_outcome([{"status": "interrupted"}], check_pending=True, stop_on_unknown=True)[1] != "unknown":

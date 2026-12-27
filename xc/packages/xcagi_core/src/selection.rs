@@ -1,0 +1,215 @@
+//! XCAGI's bounded host decision. Scoring never authorizes an execution.
+use crate::{plan::PlanGraph, time_budget::duration};
+use pyo3::prelude::*;
+use std::collections::{BTreeMap, HashMap};
+
+type Metric = (f64, Option<f64>, f64);
+type Score = (f64, f64, Option<f64>, f64, Vec<f64>);
+
+/// Canonical dimension order for bounds, original signal order for observations.
+/// Match Python sum and 9-place round without double rounding at half steps.
+#[pyfunction]
+fn score_plan(py: Python<'_>, metrics: Vec<Metric>, order: Vec<usize>) -> PyResult<Score> {
+    let round = |x: f64| format!("{x:.9}").parse::<f64>();
+    let mut low = Vec::new();
+    let mut high = Vec::new();
+    let mut vector = Vec::new();
+    for &(weight, value, confidence) in &metrics {
+        let error = 1. - confidence;
+        let lower = (value.unwrap_or(0.) - error).max(0.);
+        vector.push(round(lower)?);
+        low.push([0., weight * lower]);
+        high.push([0., weight * (value.unwrap_or(1.) + error).min(1.)]);
+    }
+    let sum = |v: &[[f64; 2]]| round(duration(v, py.version_info().minor >= 12));
+    let mut point = Vec::new();
+    let mut confidence = Vec::new();
+    for i in order {
+        let &(w, value, c) = metrics
+            .get(i)
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("unknown dimension"))?;
+        if let Some(v) = value {
+            point.push([0., w * v]);
+            confidence.push([0., w * c]);
+        }
+    }
+    let known = (point.len() == metrics.len())
+        .then(|| sum(&point))
+        .transpose()?;
+    Ok((sum(&low)?, sum(&high)?, known, sum(&confidence)?, vector))
+}
+
+#[derive(FromPyObject)]
+struct Node {
+    node_id: String,
+    depends_on: Vec<String>,
+    resources: HashMap<String, u32>,
+}
+
+fn shape(nodes: &[Node], capacities: &HashMap<String, u32>) -> Result<(), &'static str> {
+    let ids: HashMap<_, _> = nodes.iter().map(|n| &n.node_id).zip(0..).collect();
+    if ids.len() != nodes.len() {
+        return Err("duplicate schedule node");
+    }
+    let mut graph = PlanGraph::new(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        for parent in &node.depends_on {
+            graph.depend(i, *ids.get(parent).ok_or("dangling schedule dependency")?);
+        }
+    }
+    if nodes
+        .iter()
+        .flat_map(|n| n.resources.keys())
+        .any(|k| !capacities.contains_key(k))
+    {
+        return Err("resource capacity is unknown");
+    }
+    graph.order().map(|_| ()).map_err(|_| "cyclic schedule")
+}
+
+#[derive(FromPyObject)]
+struct Row {
+    candidate_id: String,
+    fingerprint: String,
+    constraint_status: String,
+    rejection_reasons: Vec<String>,
+    cost_units: u64,
+    duration_ms: u64,
+    schedule_nodes: Vec<Node>,
+    resource_capacities: HashMap<String, u32>,
+}
+
+type Rejected = BTreeMap<String, Vec<String>>;
+type Ids = Vec<String>;
+type Ranking = (Ids, Rejected, bool, Ids, Option<String>, Ids);
+const UNCERTAIN: [&str; 3] = [
+    "hard_constraints_unknown",
+    "insufficient_confidence",
+    "resource capacity is unknown",
+];
+#[pyfunction]
+fn rank_plans(
+    rows: Vec<(Row, Score)>,
+    limits: (u64, u64, f64),
+    switching: (Option<String>, f64, f64),
+) -> Ranking {
+    let (budget, deadline, minimum) = limits;
+    let (current, cost, margin) = switching;
+    let mut seen = HashMap::new();
+    let mut rejected = BTreeMap::new();
+    let mut unknown = false;
+    let mut eligible = BTreeMap::new();
+    for (row, (lower, upper, _, confidence, vector)) in rows {
+        let id = row.candidate_id;
+        let mut reasons = row.rejection_reasons;
+        let status = row.constraint_status;
+        if status != "FEASIBLE" {
+            reasons.push(format!("hard_constraints_{}", status.to_lowercase()));
+        }
+        if row.cost_units > budget {
+            reasons.push("budget_exceeded".into());
+        }
+        if row.schedule_nodes.is_empty() && row.duration_ms > deadline {
+            reasons.push("deadline_exceeded".into());
+        }
+        if confidence < minimum {
+            reasons.push("insufficient_confidence".into());
+        }
+        if let Err(error) = shape(&row.schedule_nodes, &row.resource_capacities) {
+            reasons.push(error.into());
+        }
+        if let Some(first) = seen.get(&row.fingerprint) {
+            reasons.push(format!("duplicate_of:{first}"));
+        }
+        if reasons.is_empty() {
+            seen.insert(row.fingerprint, id.clone());
+            eligible.insert(id, (lower, upper, vector));
+        } else {
+            unknown |=
+                status != "INFEASIBLE" && reasons.iter().any(|s| UNCERTAIN.contains(&s.as_str()));
+            rejected.insert(id, reasons);
+        }
+    }
+    let mut front = Vec::new();
+    let mut blocked = Vec::new();
+    let active = current.as_ref().and_then(|id| eligible.get(id));
+    let mut best = None;
+    let mut max = f64::NEG_INFINITY;
+    for (id, (lower, _, v)) in &eligible {
+        let dominates = |other: &Vec<f64>| other != v && other.iter().zip(v).all(|(a, b)| a >= b);
+        if !eligible.values().any(|(_, _, w)| dominates(w)) {
+            front.push(id.clone());
+        }
+        if current.as_ref() != Some(id)
+            && active.is_some_and(|(_, u, _)| *lower <= u + cost + margin)
+        {
+            blocked.push(id.clone());
+        }
+        if *lower > max {
+            max = *lower;
+            best = Some(id.clone());
+        }
+    }
+    let ids = eligible.into_keys().collect();
+    (ids, rejected, unknown, front, best, blocked)
+}
+
+type Stress = (u64, u64, Vec<u64>, [Option<f64>; 2]);
+#[pyfunction]
+fn stress_plan(factors: (f64, f64), data: Stress) -> Stress {
+    let (cost, time) = factors;
+    let (units, ms, nodes, [expense, delay]) = data;
+    let scale = |n: u64| (n as f64 * time).ceil() as u64;
+    let benefit = |v: Option<f64>, factor: f64| {
+        v.filter(|_| factor != 1.)
+            .map(|x| (1. - (1. - x) * factor).clamp(0., 1.))
+    };
+    let scaled = [benefit(expense, cost), benefit(delay, time)];
+    (
+        (units as f64 * cost).ceil() as u64,
+        scale(ms),
+        nodes.into_iter().map(scale).collect(),
+        scaled,
+    )
+}
+
+type Goal = (String, String, String);
+/// Augment a distinct satisfied goal per obligation, without recursion on review length.
+#[pyfunction]
+fn uncovered_goals(items: Vec<Goal>, goals: Vec<Goal>) -> Vec<usize> {
+    let mut owners = vec![None; goals.len()];
+    let mut errors = Vec::new();
+    'next: for i in 0..items.len() {
+        let mut stack = vec![(i, None)];
+        let mut parents = HashMap::new();
+        while let Some((index, prior)) = stack.pop() {
+            let (source, kind, text) = &items[index];
+            for (j, (id, k, quote)) in goals.iter().enumerate() {
+                if source != id || kind != k || parents.contains_key(&j) || !quote.contains(text) {
+                    continue;
+                }
+                parents.insert(j, (index, prior));
+                if let Some(old) = owners[j] {
+                    stack.push((old, Some(j)));
+                } else {
+                    let mut slot = Some(j);
+                    while let Some(g) = slot {
+                        let (owner, parent) = parents[&g];
+                        owners[g] = Some(owner);
+                        slot = parent;
+                    }
+                    continue 'next;
+                }
+            }
+        }
+        errors.push(i);
+    }
+    errors
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(score_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(rank_plans, m)?)?;
+    m.add_function(wrap_pyfunction!(stress_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(uncovered_goals, m)?)
+}

@@ -14,6 +14,10 @@ NeuroBus uses the cache pattern in utils/cache/src/lib.rs and the retry policy a
 XCAGI compared core/src/context_manager/history.rs and feedback/src/guardian.rs
 while preserving local attention costs, feedback evidence and promotion constraints.
 
+Goal verification compares core/src/agent/status.rs, protocol/src/plan_tool.rs and
+protocol/src/models.rs (FunctionCallOutputPayload) with bound child receipts. XCAGI
+retains independent evidence, resource limits and host approval for screen actions.
+
 Memory retrieval compared with memories/read/src/citations.rs and state runtime memory selection.
 XCAGI keeps governed source revisions, tenant scopes and per-kind retention.
 
