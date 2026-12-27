@@ -29,33 +29,54 @@ impl PlanGraph {
     }
 
     pub fn order(self) -> Result<Vec<usize>, Vec<usize>> {
-        let order = layers(&self.edges, self.waiting);
-        if order.len() == self.edges.len() {
+        self.traverse(None)
+    }
+
+    /// Kahn traversal. Plans use declaration order within each layer. Mods
+    /// activate by configured priority and authorize in graphlib FIFO order.
+    fn traverse(mut self, activation: Option<bool>) -> Result<Vec<usize>, Vec<usize>> {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut ready = BinaryHeap::new();
+        let mut order = Vec::with_capacity(self.edges.len());
+        let mut serial = 0;
+        let mut enqueue = |depth, id| {
+            serial += 1;
+            Reverse(match activation {
+                None => (depth, id, id),
+                Some(true) => (0, id, id),
+                Some(false) => (0, serial, id),
+            })
+        };
+        if activation == Some(false) {
+            let mut seen = vec![false; self.edges.len()];
+            for &id in &self.discovery {
+                if self.waiting[id] == 0 && !seen[id] {
+                    ready.push(enqueue(0, id));
+                    seen[id] = true;
+                }
+            }
+        } else {
+            for (id, &n) in self.waiting.iter().enumerate() {
+                if n == 0 {
+                    ready.push(enqueue(0, id));
+                }
+            }
+        }
+        while let Some(Reverse((depth, _, id))) = ready.pop() {
+            order.push(id);
+            for &child in &self.edges[id] {
+                self.waiting[child] -= 1;
+                if self.waiting[child] == 0 {
+                    ready.push(enqueue(depth + 1, child));
+                }
+            }
+        }
+        if activation == Some(true) || order.len() == self.edges.len() {
             Ok(order)
         } else {
             Err(cycle(&self.edges, self.discovery))
         }
     }
-}
-
-/// Kahn traversal. Each ready layer is sorted by the original declaration index.
-fn layers(edges: &[Vec<usize>], mut waiting: Vec<usize>) -> Vec<usize> {
-    let mut order: Vec<_> = (0..waiting.len()).filter(|&i| waiting[i] == 0).collect();
-    let mut start = 0;
-    while start < order.len() {
-        order[start..].sort_unstable();
-        let end = order.len();
-        for i in start..end {
-            for &child in &edges[order[i]] {
-                waiting[child] -= 1;
-                if waiting[child] == 0 {
-                    order.push(child);
-                }
-            }
-        }
-        start = end;
-    }
-    order
 }
 
 /// Iterative DFS like CPython 3.12 graphlib. Start at the first *discovered* node,
@@ -195,10 +216,15 @@ fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResu
 }
 
 /// Dependencies have already been scoped by the host. Return None on a
-/// missing edge or cycle. Callers retain their own rejection codes.
+/// missing edge or task cycle. Mod activation drains independent components;
+/// Mod authorization raises the original CycleError before granting any access.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn dependency_order<'py>(nodes: &Bound<'py, PyDict>) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+#[pyo3(signature=(nodes, *, mod_activation=None))]
+fn dependency_order<'py>(
+    nodes: &Bound<'py, PyDict>,
+    mod_activation: Option<bool>,
+) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
     let ids: Vec<_> = nodes.keys().iter().collect();
     let positions = PyDict::new(nodes.py());
     for (i, key) in ids.iter().enumerate() {
@@ -206,6 +232,7 @@ fn dependency_order<'py>(nodes: &Bound<'py, PyDict>) -> PyResult<Option<Vec<Boun
     }
     let mut graph = PlanGraph::new(ids.len());
     for (i, (_, deps)) in nodes.iter().enumerate() {
+        graph.discovery.push(i);
         for dep in deps.try_iter()? {
             let Some(parent) = positions.get_item(dep?)? else {
                 return Ok(None);
@@ -213,10 +240,22 @@ fn dependency_order<'py>(nodes: &Bound<'py, PyDict>) -> PyResult<Option<Vec<Boun
             graph.depend(i, parent.extract()?);
         }
     }
-    Ok(graph
-        .order()
-        .ok()
-        .map(|order| order.into_iter().map(|i| ids[i].clone()).collect()))
+    let project = |order: Vec<usize>| {
+        order
+            .into_iter()
+            .map(|i| ids[i].clone())
+            .collect::<Vec<_>>()
+    };
+    match graph.traverse(mod_activation) {
+        Ok(order) => Ok(Some(project(order))),
+        Err(path) if mod_activation.is_some() => {
+            let error = nodes.py().import("graphlib")?.getattr("CycleError")?;
+            Err(PyErr::from_value(
+                error.call1(("nodes are in a cycle", project(path)))?,
+            ))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 #[cfg(feature = "python")]

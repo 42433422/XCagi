@@ -115,31 +115,6 @@ def test_employee_router_preserves_pre_execution_attestation(pack_root):
 def test_tool_executor_keeps_proven_not_executed_out_of_unknown(pack_root, trusted_actor, monkeypatch):
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor()
-    pre_exec = {
-        "success": False,
-        "message": "员工包未安装：不存在会计XYZ",
-        "error_code": "employee_pack_not_found",
-        "employee_id": "不存在会计XYZ",
-        "data": {
-            "success": False,
-            "error_code": "employee_pack_not_found",
-            "outcome": "failed",
-            "execution_state": "failed",
-            "execution": {"outcome": "not_executed", "committed": False},
-            "effect": "none",
-        },
-        "artifacts": [],
-        "outcome": "failed",
-        "execution_state": "failed",
-        "execution": {"outcome": "not_executed", "committed": False},
-        "effect": "none",
-        "retryable": False,
-    }
-    box = {"result": pre_exec}
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        lambda *_a, **_k: box["result"],
-    )
     params = {"employee_id": "不存在会计XYZ", "task": "测试任务"}
 
     out = AgentToolExecutor().execute(
@@ -150,6 +125,17 @@ def test_tool_executor_keeps_proven_not_executed_out_of_unknown(pack_root, trust
     assert out.get("reconciliation_required") is not True, out
     assert execution_result_proven_not_executed(out) is True, out
 
+    # A replayed JSON copy from an adapter lacks the local no-effect proof.
+    box = {"result": json.loads(json.dumps(out))}
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool",
+        lambda *_a, **_k: box["result"],
+    )
+    forged = AgentToolExecutor().execute(
+        AgentStep(node_id="e3", tool_id="employee", action="execute", params=params),
+        runtime_context={**actor.context, "idempotency_key": "pack-res-test-3"},
+    )
+    assert forged.get("outcome") == "unknown" and forged["reconciliation_required"]
     box["result"] = {"success": False, "message": "模型网关连接中断", "error": "timeout"}
     ambiguous = AgentToolExecutor().execute(
         AgentStep(node_id="e2", tool_id="employee", action="execute", params=params),

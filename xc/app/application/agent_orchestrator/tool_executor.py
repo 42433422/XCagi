@@ -1079,17 +1079,26 @@ class AgentToolExecutor:
         if no_input is not None:
             result = no_input
         success = result.get("success") is True
+        pack_refusal = False
+        if not success and (step.tool_id, action) in {("employee", "execute"), ("employee", "context")}:
+            from app.application.employee_runtime.agent import PackLookupFailure
+
+            source = result.get("data")
+            pack_refusal = (
+                isinstance(source, PackLookupFailure)
+                and source.get("employee_id") == result.get("employee_id")
+                and source.get("execution") is result.get("execution")
+                and execution_result_proven_not_executed(result)
+            )
         decision = tool_settlement(
             invocation_requires_reconciliation() or result_unknown,
-            no_input is not None
+            no_input is not None or pack_refusal
             or (success and (step.tool_id, step.action) == ("enterprise_cognition", "plan")),
             call_read_only,
             success,
             facts,
         )
-        if decision == "unknown" or (
-            decision == "prove_not_executed" and not execution_result_proven_not_executed(result)
-        ):
+        if decision != "preserve":
             result = {**result, **_UNKNOWN}
         if "recovery_action" in result:
             result.update(recovery_decision(result))

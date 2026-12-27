@@ -1,17 +1,14 @@
-"""Read selected-plan outcomes from the original ledger; propose, never promote.
-
-This is evidence projection for the existing NeuroBus reflection workflow, not a
-learner, execution loop or second history store. An accepted local replacement
-is deliberately not presented as completion of the parent's original goal.
-"""
+"""Original SQL outcomes propose NeuroBus reflections. They cannot promote or finish a goal."""
 
 from __future__ import annotations
 
 import copy
 import logging
-import sys
+import re
 from datetime import datetime
-from typing import Any
+from typing import Any, get_args
+
+from xcagi_core import paired_delta, plan_calibration, plan_forecast
 
 from app.application.agent_orchestrator.plan_revision import frozen_verified_results, goal_digest
 from app.application.agent_orchestrator.result_verification import (
@@ -26,6 +23,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
     validate_goal_contract,
 )
+from app.domain.task_lifecycle.plan_selection import CandidatePlan
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
@@ -33,14 +31,10 @@ from app.domain.task_lifecycle.results import (
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-_CONTEXT_KEYS = (
-    "model_version",
-    "environment_version",
-    "budget_digest",
-    "judge_version",
-    "dataset_digest",
-)
-_HISTORY_CONTEXT_KEYS = tuple(key for key in _CONTEXT_KEYS if key != "dataset_digest")
+_FORECAST_SOURCES = {"model", "measured", "simulated", "host", "historical"}
+_STRATEGIES = frozenset(get_args(CandidatePlan.model_fields["strategy"].annotation))
+_HISTORY_CONTEXT_KEYS = ("model_version", "environment_version", "budget_digest", "judge_version")
+_CONTEXT_KEYS = (*_HISTORY_CONTEXT_KEYS, "dataset_digest")
 _SUCCESS_SCOPE = "verified_selected_revision_effects"
 _COST_SCOPE = "selected_revision_tool_calls"
 _DURATION_SCOPE = "selected_revision_call_makespan"
@@ -58,13 +52,9 @@ def _scope(run: AgentRun) -> tuple[str, str, str]:
     return str(run.user_id), tenant_id_of_run(run), mod_id_of_run(run)
 
 
-def _finite(value: Any, *, maximum: float | None = None) -> bool:
-    return (
-        type(value) in {int, float}
-        # JSON integers can exceed the range accepted by math.isfinite.
-        and 0 <= value <= sys.float_info.max
-        and (maximum is None or value <= maximum)
-    )
+def _context_key(context, keys):
+    values = tuple(context.get(k) for k in keys)
+    return values if all(isinstance(v, str) and v for v in values) else None
 
 
 def _evidence_mapping(value: Any) -> dict[str, Any]:
@@ -78,23 +68,21 @@ def _evidence_mapping(value: Any) -> dict[str, Any]:
 
 def goal_comparison_digest(contract: dict[str, Any]) -> str:
     """Compare frozen business goals across runs without discarding their scope."""
-    original = validate_goal_contract(contract)
-    instance_fields = {
-        "run_id",
-        "parent_run_id",
-        "parent_task_id",
-        "root_run_id",
-        "session_id",
-        "conversation_id",
-    }
-    comparable = {
-        "protocol": original["protocol"],
-        "request": original["request"],
-        "scope": {
-            key: value for key, value in original["scope"].items() if key not in instance_fields
-        },
-    }
-    return str(canonical_digest(comparable))
+    return _comparison(validate_goal_contract(contract))
+
+
+def _comparison(original):
+    instance = {"run_id", "parent_run_id", "parent_task_id", "root_run_id"}
+    instance.update({"session_id", "conversation_id"})
+    scope = {k: v for k, v in original["scope"].items() if k not in instance}
+    return canonical_digest(
+        {"protocol": original["protocol"], "request": original["request"], "scope": scope}
+    )
+
+
+def _selected(rows, candidate):
+    matches = [r for r in rows if isinstance(r, dict) and r.get("candidate_id") == candidate]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _selection(run: AgentRun) -> tuple[dict, dict, dict]:
@@ -102,9 +90,7 @@ def _selection(run: AgentRun) -> tuple[dict, dict, dict]:
     if not isinstance(state, dict) or state.get("schema") != "plan_selection.v1":
         raise SelectionFeedbackBlocked("selection_evidence_missing")
     try:
-        digest = canonical_digest(
-            {key: value for key, value in state.items() if key != "record_digest"}
-        )
+        digest = canonical_digest({k: v for k, v in state.items() if k != "record_digest"})
     except (ValueError, TypeError, OverflowError) as exc:
         raise SelectionFeedbackBlocked("selection_record_invalid") from exc
     if state.get("record_digest") != digest:
@@ -113,12 +99,12 @@ def _selection(run: AgentRun) -> tuple[dict, dict, dict]:
         raise SelectionFeedbackBlocked("selection_scope_changed")
     if state.get("run_id") != run.run_id or state.get("child_goal_digest") != goal_digest(run):
         raise SelectionFeedbackBlocked("selection_goal_changed")
-    for key in ("decision_id", "context_digest", "candidate_set_digest", "original_goal_digest"):
-        if not isinstance(state.get(key), str) or not state[key]:
-            raise SelectionFeedbackBlocked("selection_identity_missing")
+    required = ("decision_id", "context_digest", "candidate_set_digest", "original_goal_digest")
+    if _context_key(state, required) is None:
+        raise SelectionFeedbackBlocked("selection_identity_missing")
     try:
         original_goal = validate_goal_contract(state.get("original_goal_contract"))
-        comparison = goal_comparison_digest(original_goal)
+        comparison = _comparison(original_goal)
     except (ValueError, TypeError, KeyError) as exc:
         raise SelectionFeedbackBlocked("selection_parent_goal_invalid") from exc
     if (
@@ -145,12 +131,9 @@ def _selection(run: AgentRun) -> tuple[dict, dict, dict]:
     rows = state.get("evaluations")
     if not isinstance(rows, list) or not 1 <= len(rows) <= 32:
         raise SelectionFeedbackBlocked("selection_evaluation_missing")
-    selected = [
-        row
-        for row in rows
-        if isinstance(row, dict) and row.get("candidate_id") == state.get("selected_candidate_id")
-    ]
-    if len(selected) != 1 or not state.get("selected_candidate_id"):
+    candidate = state.get("selected_candidate_id")
+    selected = _selected(rows, candidate)
+    if selected is None or not candidate:
         raise SelectionFeedbackBlocked("selection_evaluation_ambiguous")
     baseline = state.get("baseline_call_ids")
     if (
@@ -159,27 +142,8 @@ def _selection(run: AgentRun) -> tuple[dict, dict, dict]:
         or len(set(baseline)) != len(baseline)
     ):
         raise SelectionFeedbackBlocked("selection_baseline_missing")
-    evaluation = {
-        **selected[0],
-        "predictions": copy.deepcopy(
-            _evidence_mapping(state.get("forecasts")).get(state["selected_candidate_id"])
-        ),
-    }
-    return state, evaluation, history[-1]
-
-
-def _prediction(evaluation: dict, key: str, scope: str) -> dict[str, Any]:
-    row = _evidence_mapping(evaluation.get("predictions")).get(key)
-    if not isinstance(row, dict):
-        return {"value": None, "source": "unknown", "scope": scope}
-    value = row.get("value")
-    if (
-        row.get("source") not in {"model", "measured", "simulated", "host", "historical"}
-        or row.get("scope") != scope
-        or not _finite(value, maximum=1 if key == "success_probability" else None)
-    ):
-        value = None
-    return {"value": value, "source": row.get("source", "unknown"), "scope": row.get("scope")}
+    forecasts = _evidence_mapping(state.get("forecasts"))
+    return state, {**selected, "predictions": copy.deepcopy(forecasts.get(candidate))}, history[-1]
 
 
 def _call_makespan(calls: list[Any]) -> float | None:
@@ -192,11 +156,8 @@ def _call_makespan(calls: list[Any]) -> float | None:
         ]
         if any(start.tzinfo is None or end.tzinfo is None or end < start for start, end in spans):
             return None
-        return round(
-            (max(end for _, end in spans) - min(start for start, _ in spans)).total_seconds()
-            * 1000,
-            3,
-        )
+        starts, ends = zip(*spans, strict=True)
+        return round((max(ends) - min(starts)).total_seconds() * 1000, 3)
     except (ValueError, TypeError, OverflowError):
         return None
 
@@ -205,12 +166,8 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
     """Recompute a local outcome; unknown, waiting and preserved work stay unlabeled."""
     state, evaluation, revision = _selection(run)
     candidates = _evidence_mapping(state.get("candidate_set")).get("candidates") or []
-    selected = [
-        row
-        for row in candidates
-        if isinstance(row, dict) and row.get("candidate_id") == state["selected_candidate_id"]
-    ]
-    strategy = selected[0].get("strategy") if len(selected) == 1 else None
+    selected = _selected(candidates, state["selected_candidate_id"])
+    strategy = selected.get("strategy") if selected else None
     fingerprint = evaluation.get("fingerprint")
     proposal = _evidence_mapping(revision.get("proposal"))
     replacements = _evidence_mapping(proposal.get("replacements"))
@@ -223,11 +180,7 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
             for item in failure.get("preserved_results") or []
             if isinstance(item, dict)
         )
-    calls = [
-        call
-        for call in run.tool_calls
-        if call.node_id in node_ids and call.call_id not in preserved
-    ]
+    calls = [c for c in run.tool_calls if c.node_id in node_ids and c.call_id not in preserved]
     identities = [call.call_id for call in calls]
     if len(identities) != len(set(identities)):
         raise SelectionFeedbackBlocked("selection_duplicate_receipts")
@@ -288,21 +241,24 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
             ):
                 success, reason = False, ""
                 break
-    cost = (
-        sum(call.cost_units for call in calls)
-        if calls and all(_finite(c.cost_units) for c in calls) and not unknown
-        else None
-    )
+    charges = [plan_forecast(c.cost_units, None, False)[0] for c in calls] if not unknown else []
+    cost = sum(charges) if charges and None not in charges else None
     duration = _call_makespan(calls) if not unknown else None
-    predictions = {
-        key: _prediction(evaluation, key, scope)
-        for key, scope in (
-            ("success_probability", _SUCCESS_SCOPE),
-            ("cost_units", _COST_SCOPE),
-            ("duration_ms", _DURATION_SCOPE),
+    forecasts = _evidence_mapping(evaluation.get("predictions"))
+    predictions, errors = {}, {}
+    for key, scope, actual, metric in (
+        ("success_probability", _SUCCESS_SCOPE, success, "brier_score"),
+        ("cost_units", _COST_SCOPE, cost, "cost_error_units"),
+        ("duration_ms", _DURATION_SCOPE, duration, "duration_error_ms"),
+    ):
+        raw = forecasts.get(key)
+        row = raw if isinstance(raw, dict) else {"scope": scope}
+        origin = row.get("source", "unknown")
+        value = (
+            row.get("value") if origin in _FORECAST_SOURCES and row.get("scope") == scope else None
         )
-    }
-    probability = predictions["success_probability"]["value"]
+        value, errors[metric] = plan_forecast(value, actual, key == "success_probability")
+        predictions[key] = {"value": value, "source": origin, "scope": row.get("scope")}
     source = {
         "schema": "plan_selection_outcome.v1",
         "run_id": run.run_id,
@@ -317,23 +273,9 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
         "child_goal_digest": state["child_goal_digest"],
         "plan_version": state["activated_version"],
         "selected_candidate_id": state["selected_candidate_id"],
-        "selected_strategy": strategy
-        if strategy
-        in {
-            "direct",
-            "serial",
-            "parallel",
-            "delegation",
-            "hybrid",
-            "recovery",
-            "wait",
-            "compensation",
-        }
-        else None,
+        "selected_strategy": strategy if strategy in _STRATEGIES else None,
         "plan_fingerprint": fingerprint
-        if isinstance(fingerprint, str)
-        and len(fingerprint) == 64
-        and all(char in "0123456789abcdef" for char in fingerprint)
+        if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint)
         else None,
         "policy_version": state.get("policy_version"),
         "evaluation_context": copy.deepcopy(_evidence_mapping(state.get("evaluation_context"))),
@@ -352,15 +294,7 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
         "receipt_digest": canonical_digest(
             [call.to_dict() for call in sorted(calls, key=lambda c: c.call_id)]
         ),
-        "brier_score": (probability - int(success)) ** 2
-        if success is not None and probability is not None
-        else None,
-        "cost_error_units": cost - predictions["cost_units"]["value"]
-        if cost is not None and predictions["cost_units"]["value"] is not None
-        else None,
-        "duration_error_ms": duration - predictions["duration_ms"]["value"]
-        if duration is not None and predictions["duration_ms"]["value"] is not None
-        else None,
+        **errors,
     }
     return {**source, "observation_id": canonical_digest(source)}
 
@@ -372,11 +306,9 @@ def calibrate_selection_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
     unique: dict[str, dict] = {}
     for row in rows:
         identity = row.get("observation_id")
-        if (
-            not isinstance(identity, str)
-            or not identity
-            or identity != canonical_digest({k: v for k, v in row.items() if k != "observation_id"})
-        ):
+        if not isinstance(identity, str) or not identity:
+            raise SelectionFeedbackBlocked("selection_observation_changed")
+        if identity != canonical_digest({k: v for k, v in row.items() if k != "observation_id"}):
             raise SelectionFeedbackBlocked("selection_observation_changed")
         key = row.get("decision_id")
         if not isinstance(key, str) or not key:
@@ -384,47 +316,19 @@ def calibrate_selection_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if key in unique and unique[key] != row:
             raise SelectionFeedbackBlocked("selection_conflicting_observation")
         unique[key] = row
-    labeled = [row for row in unique.values() if type(row.get("success")) is bool]
-    predicted = [
-        row
-        for row in labeled
-        if _finite(
-            (row.get("predictions", {}).get("success_probability") or {}).get("value"), maximum=1
-        )
+    samples = [
+        (r["success"], (r.get("predictions", {}).get("success_probability") or {}).get("value"))
+        for r in unique.values()
+        if type(r.get("success")) is bool
     ]
-    bins = []
-    for index in range(10):
-        group = [
-            row
-            for row in predicted
-            if min(int(row["predictions"]["success_probability"]["value"] * 10), 9) == index
-        ]
-        if group:
-            bins.append(
-                {
-                    "lower": index / 10,
-                    "upper": (index + 1) / 10,
-                    "count": len(group),
-                    "predicted": sum(
-                        row["predictions"]["success_probability"]["value"] for row in group
-                    )
-                    / len(group),
-                    "observed": sum(row["success"] for row in group) / len(group),
-                }
-            )
+    predicted, rate, brier, bins = plan_calibration(samples)
     return {
         "observations": len(unique),
-        "labeled": len(labeled),
-        "unknown": len(unique) - len(labeled),
-        "predicted": len(predicted),
-        "success_rate": sum(row["success"] for row in labeled) / len(labeled) if labeled else None,
-        "brier_score": sum(
-            (row["predictions"]["success_probability"]["value"] - int(row["success"])) ** 2
-            for row in predicted
-        )
-        / len(predicted)
-        if predicted
-        else None,
+        "labeled": len(samples),
+        "unknown": len(unique) - len(samples),
+        "predicted": predicted,
+        "success_rate": rate,
+        "brier_score": brier,
         "bins": bins,
         "scope": _SUCCESS_SCOPE,
         "status": "observational",
@@ -439,10 +343,9 @@ def selection_history(
     if type(limit) is not int or not 1 <= limit <= _MAX_HISTORY:
         raise SelectionFeedbackBlocked("selection_history_limit_invalid")
     state = run.metadata.get("plan_selection") or {}
+    keys = _HISTORY_CONTEXT_KEYS
     context = state.get("evaluation_context") or {}
-    if not isinstance(state.get("goal_comparison_digest"), str) or any(
-        not isinstance(context.get(key), str) or not context[key] for key in _HISTORY_CONTEXT_KEYS
-    ):
+    if not isinstance(state.get("goal_comparison_digest"), str) or not _context_key(context, keys):
         return {
             "status": "BLOCKED",
             "blocked_reason": "selection_context_incomplete",
@@ -450,8 +353,7 @@ def selection_history(
             "calibration": calibrate_selection_outcomes([]),
         }
     rows = []
-    # Do not use the repository's post-filter scanning mode: one owner-window
-    # is bounded before tenant/context filtering, even on large legacy tables.
+    # Bound the owner window before applying tenant and context filters.
     for previous in repository.list_recent(user_id=run.user_id, limit=limit):
         if previous.run_id == run.run_id or _scope(previous) != _scope(run):
             continue
@@ -462,10 +364,7 @@ def selection_history(
         if (
             outcome["goal_comparison_digest"] == state.get("goal_comparison_digest")
             and outcome["policy_version"] == state.get("policy_version")
-            and all(
-                outcome["evaluation_context"].get(key) == context[key]
-                for key in _HISTORY_CONTEXT_KEYS
-            )
+            and all(outcome["evaluation_context"].get(k) == context[k] for k in keys)
         ):
             rows.append(outcome)
     return {
@@ -498,50 +397,34 @@ def compare_selection_cohorts(
             if run is None or _scope(run) != _scope(reference):
                 raise SelectionFeedbackBlocked("selection_cohort_scope_changed")
             row = selection_outcome(run)
-            context = row["evaluation_context"]
-            case = context.get("case_id")
-            if (
-                not isinstance(case, str)
-                or not case
-                or case in cohort
-                or any(
-                    not isinstance(context.get(key), str) or not context[key]
-                    for key in _CONTEXT_KEYS
-                )
-            ):
+            context = _context_key(row["evaluation_context"], ("case_id", *_CONTEXT_KEYS))
+            if not context or context[0] in cohort:
                 raise SelectionFeedbackBlocked("selection_cohort_context_incomplete")
-            cohort[case] = row
+            cohort[context[0]] = (context, row["goal_comparison_digest"], row)
         cohorts.append(cohort)
     baseline, candidate = cohorts
-    if set(baseline) != set(candidate) or set(baseline_run_ids) & set(candidate_run_ids):
+    if baseline.keys() != candidate.keys() or set(baseline_run_ids).intersection(candidate_run_ids):
         raise SelectionFeedbackBlocked("selection_cohort_cases_changed")
-    pairs = [(baseline[key], candidate[key]) for key in sorted(baseline)]
-    if any(
-        a["goal_comparison_digest"] != b["goal_comparison_digest"]
-        or any(
-            a["evaluation_context"][key] != b["evaluation_context"][key] for key in _CONTEXT_KEYS
-        )
-        for a, b in pairs
-    ):
-        raise SelectionFeedbackBlocked("selection_cohort_context_changed")
-    labeled = [
-        (a, b) for a, b in pairs if type(a["success"]) is bool and type(b["success"]) is bool
-    ]
+    cases = sorted(baseline)
+    pairs = []
+    for key in cases:
+        a, b = baseline[key], candidate[key]
+        if a[:2] != b[:2]:
+            raise SelectionFeedbackBlocked("selection_cohort_context_changed")
+        pairs.append((a[2], b[2]))
+
+    def delta(key):
+        return paired_delta([(a[key], b[key]) for a, b in pairs], key != "success")
+
+    labeled, rate = delta("success")
     return {
-        "status": "comparable" if len(labeled) == len(pairs) else "incomplete",
-        "case_ids": sorted(baseline),
+        "status": "comparable" if labeled == len(pairs) else "incomplete",
+        "case_ids": cases,
         "pairs": len(pairs),
-        "labeled_pairs": len(labeled),
-        "success_rate_delta": sum(int(b["success"]) - int(a["success"]) for a, b in labeled)
-        / len(labeled)
-        if labeled
-        else None,
-        "cost_units_delta": sum(b["cost_units"] - a["cost_units"] for a, b in pairs) / len(pairs)
-        if all(a["cost_units"] is not None and b["cost_units"] is not None for a, b in pairs)
-        else None,
-        "duration_ms_delta": sum(b["duration_ms"] - a["duration_ms"] for a, b in pairs) / len(pairs)
-        if all(a["duration_ms"] is not None and b["duration_ms"] is not None for a, b in pairs)
-        else None,
+        "labeled_pairs": labeled,
+        "success_rate_delta": rate,
+        "cost_units_delta": delta("cost_units")[1],
+        "duration_ms_delta": delta("duration_ms")[1],
         "evidence_digest": canonical_digest(
             [[a["observation_id"], b["observation_id"]] for a, b in pairs]
         ),

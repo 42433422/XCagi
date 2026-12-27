@@ -19,7 +19,12 @@ from app.infrastructure.xiaox import XiaoxTransportError
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
+from tests.fixtures.xiaox_http_runtime import (
+    fixture_goal_review,
+    fixture_task_complexity,
+    seed_pre_receipt_job,
+)
+from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -45,7 +50,7 @@ def goal_runtime(dynamic_chat_runtime):
 
 @pytest.mark.parametrize("lost_final", [False, True])
 def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
-    goal_runtime, lost_final
+    goal_runtime, lost_final, pre_receipt
 ):
     state = goal_runtime
 
@@ -111,7 +116,7 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     if lost_final:
         assert not state.model_requests, "lost SDK completion is not an independent goal review"
     else:
-        assert len(state.model_requests) == 1
+        assert len(state.model_requests) == int(pre_receipt)
         assert parent.status == "completed" and result["runtime_completed"] is True
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     snapshot = reopened.receipt_snapshot(parent.run_id)
@@ -125,7 +130,8 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
         reopened.authenticate(state.token)
 
 
-def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime):
+def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime, monkeypatch):
+    seed_pre_receipt_job(monkeypatch)
     state = goal_runtime
     state.actions = []
     state.reply = "库存表示当前持有的货物数量。"
@@ -178,6 +184,8 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     adapter_failure = failure.startswith("adapter_")
     unproven_refusal = failure in {"missing_proof", "digest_mismatch"}
     unknown_write = adapter_failure or unproven_refusal
+    if not unknown_write:
+        seed_pre_receipt_job(monkeypatch)
     proven = not unknown_write
     endpoint = "agent-tool:customers.create"
     limiter = rate_limiter._InMemoryRateLimiter(max_requests=120)

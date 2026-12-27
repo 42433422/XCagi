@@ -13,7 +13,6 @@ from pydantic import TypeAdapter
 
 from app.http.route_inventory import iter_effective_routes
 
-
 _worker_app = ContextVar("mod_worker_app", default=None)
 
 
@@ -121,7 +120,10 @@ def restore_session_tools(context):
     from app.enterprise.mod_entitlements import enterprise_mod_filter_active
     from app.fastapi_app.factory import current_fastapi_app
     from app.infrastructure.mods.install_receipts import query_revision
-    from app.infrastructure.mods.mod_manager import get_mod_manager, mount_entitled_client_mod_api_routes
+    from app.infrastructure.mods.mod_manager import (
+        get_mod_manager,
+        mount_entitled_client_mod_api_routes,
+    )
 
     app = current_fastapi_app()
     if app is None or query_revision.get() or not enterprise_mod_filter_active():
@@ -280,7 +282,7 @@ def capture_revision(step, context):
 
 
 def _authorized_revisions(mid, request):
-    from graphlib import TopologicalSorter
+    from xcagi_core import dependency_order
 
     from app.infrastructure.mods.manifest import is_host_dependency
     from app.infrastructure.mods.mod_manager import get_mod_manager
@@ -294,7 +296,7 @@ def _authorized_revisions(mid, request):
             raise PermissionError
         graph[key] = [dep for dep in meta.dependencies if not is_host_dependency(dep)]
         pending.extend(dep for dep in graph[key] if dep not in graph)
-    return [authorize(request, key) for key in TopologicalSorter(graph).static_order()]
+    return [authorize(request, key) for key in dependency_order(graph, mod_activation=False)]
 
 
 def restore_revision(snapshot, context):

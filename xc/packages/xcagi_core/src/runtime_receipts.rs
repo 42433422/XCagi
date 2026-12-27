@@ -1,14 +1,9 @@
 //! Codex agent/status.rs leaves interrupted turns unresolved. Only the
 //! original XCAGI child receipt can prove its files and business outcome.
-use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PySet, PyString};
+use pyo3::{intern, prelude::*};
 type Value<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
-
-fn field<'py>(row: &Dict<'py>, key: &str) -> PyResult<Value<'py>> {
-    let value = row.get_item(key)?;
-    Ok(value.unwrap_or_else(|| row.py().None().into_bound(row.py())))
-}
 
 #[pyfunction]
 fn receipt_agreement<'py>(
@@ -16,28 +11,37 @@ fn receipt_agreement<'py>(
     receipt: &Dict<'py>,
     complete: bool,
 ) -> PyResult<Option<Value<'py>>> {
-    let state = field(row, "state")?;
-    let status = field(receipt, "status")?;
+    let py = row.py();
+    let state = dict_field!(row, "state");
+    let status = dict_field!(receipt, "status");
     if !state.is_truthy()? || !status.is_truthy()? {
         return Ok(None);
     }
     if complete {
-        if !field(receipt, "success")?.is(PyBool::new(row.py(), true)) {
+        if !dict_field!(receipt, "success").is(PyBool::new(row.py(), true)) {
             return Ok(None);
         }
-        for (child, key) in [("child_run_id", "run_id"), ("child_task_id", "task_id")] {
-            let id = field(row, child)?;
-            if !id.is_truthy()? || !field(receipt, key)?.eq(id)? {
+        for (id, actual) in [
+            (
+                dict_field!(row, "child_run_id"),
+                dict_field!(receipt, "run_id"),
+            ),
+            (
+                dict_field!(row, "child_task_id"),
+                dict_field!(receipt, "task_id"),
+            ),
+        ] {
+            if !id.is_truthy()? || !actual.eq(id)? {
                 return Ok(None);
             }
         }
     }
-    let state = state.str()?.call_method0("strip")?;
+    let state = state.str()?.call_method0(intern!(py, "strip"))?;
     let pending = matches!(
         state.extract::<&str>(),
         Ok("" | "claimed" | "unknown" | "interrupted" | "partial" | "timed_out")
     );
-    Ok((!pending && state.eq(status.str()?.call_method0("strip")?)?).then_some(state))
+    Ok((!pending && state.eq(status.str()?.call_method0(intern!(py, "strip"))?)?).then_some(state))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -50,9 +54,10 @@ fn verified_files<'py>(
     run: &Value<'py>,
     checked: &Bound<'py, PySet>,
     artifacts: &Value<'py>,
-    key: &str,
+    key: &Bound<'py, PyString>,
     draft: Option<&Value<'py>>,
 ) -> PyResult<Vec<(Dict<'py>, Dict<'py>)>> {
+    let py = run.py();
     let mut files = Vec::new();
     let run = run.extract::<&str>().unwrap_or_default();
     if !valid_id(run) || checked.is_empty() {
@@ -62,22 +67,24 @@ fn verified_files<'py>(
         let Ok(item) = raw?.cast_into::<PyDict>() else {
             continue;
         };
-        let Ok(meta) = field(&item, "metadata")?.cast_into::<PyDict>() else {
+        let Ok(meta) = dict_field!(&item, "metadata").cast_into::<PyDict>() else {
             continue;
         };
-        let kind = field(&item, "artifact_type")?;
-        let id = field(&item, "artifact_id")?;
-        let name = field(&item, "name")?;
-        let sha = field(&meta, "sha256")?;
+        let kind = dict_field!(&item, "artifact_type");
+        let id = dict_field!(&item, "artifact_id");
+        let name = dict_field!(&item, "name");
+        let sha = dict_field!(&meta, "sha256");
         if !matches!(kind.extract::<&str>(), Ok("file" | "office_document"))
             || !id.extract::<&str>().is_ok_and(valid_id)
             || !name.is_instance_of::<PyString>()
-            || !name.call_method0("strip")?.is_truthy()?
+            || !name.call_method0(intern!(py, "strip"))?.is_truthy()?
             || !sha.extract::<&str>().is_ok_and(crate::digest_text)
         {
             continue;
         }
-        let marker = field(&meta, key)?;
+        let marker = meta
+            .get_item(key)?
+            .unwrap_or_else(|| py.None().into_bound(py));
         let (hash, publication) = if let Some(check) = draft {
             let proof = check.call1((marker,))?;
             if proof.is_none() {
@@ -90,7 +97,7 @@ fn verified_files<'py>(
             continue;
         };
         let uri = format!("/api/agent/runs/{run}/artifacts/{}", id.extract::<&str>()?);
-        if checked.contains((&id, &sha, hash))? && field(&item, "uri")?.eq(&uri)? {
+        if checked.contains((&id, &sha, hash))? && dict_field!(&item, "uri").eq(&uri)? {
             files.push((item, publication));
         }
     }

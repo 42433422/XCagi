@@ -10,6 +10,7 @@ from typing import Any
 
 from xcagi_core import receipt_agreement, verified_files
 
+from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     canonical_digest,
@@ -566,8 +567,6 @@ def verified_receipt_artifacts(
     rows: list[dict[str, Any]], *, drafts: bool = False
 ) -> list[dict[str, Any]]:
     """Extract individually proven artifacts without deciding the parent outcome."""
-    from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
-
     def publication_for(marker):
         try:
             proposal = draft_proposal(row["params"])

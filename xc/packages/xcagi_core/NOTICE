@@ -18,6 +18,10 @@ Goal verification compares core/src/agent/status.rs, protocol/src/plan_tool.rs a
 protocol/src/models.rs (FunctionCallOutputPayload) with bound child receipts. XCAGI
 retains independent evidence, resource limits and host approval for screen actions.
 
+XCAGI compared core/src/tools/handlers/plan.rs, memories/write/src/start.rs and
+core-plugins/src/loader.rs. Plan events inform local scoring, recovery samples
+exclude the training family, and Mod precedence respects dependency activation.
+
 Memory retrieval compared with memories/read/src/citations.rs and state runtime memory selection.
 XCAGI keeps governed source revisions, tenant scopes and per-kind retention.
 
