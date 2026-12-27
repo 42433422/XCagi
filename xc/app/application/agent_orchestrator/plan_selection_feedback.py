@@ -14,7 +14,6 @@ from app.application.agent_orchestrator.plan_revision import frozen_verified_res
 from app.application.agent_orchestrator.result_verification import (
     _accepted_report_valid,
     _binding_valid,
-    latest_step_call,
     summarize_verification,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, active_plan_steps
@@ -181,14 +180,16 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
             if isinstance(item, dict)
         )
     calls = [c for c in run.tool_calls if c.node_id in node_ids and c.call_id not in preserved]
-    identities = [call.call_id for call in calls]
-    if len(identities) != len(set(identities)):
+    identities = {call.call_id for call in calls}
+    if len(identities) != len(calls):
         raise SelectionFeedbackBlocked("selection_duplicate_receipts")
     report = summarize_verification(run)
     verified = [item for item in frozen_verified_results(run) if item["call_id"] in identities]
     contract_reads = []
-    for step in active_plan_steps(run):
-        call = latest_step_call(run, step)
+    active = active_plan_steps(run)
+    latest = {call.step_id: call for call in run.tool_calls}
+    for step in active:
+        call = latest.get(step.step_id)
         if (
             step.status == "completed"
             and call is not None
@@ -223,12 +224,12 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
     ):
         success, reason = True, ""
     elif run.status == "failed":
-        steps = {step.step_id: step for step in active_plan_steps(run) if step.status == "failed"}
+        steps = {step.step_id: step for step in active if step.status == "failed"}
         for call in calls:
             found_step = steps.get(call.step_id)
             if (
                 found_step is not None
-                and latest_step_call(run, found_step) is call
+                and latest.get(call.step_id) is call
                 and call.status == "failed"
                 and execution_result_proven_not_executed(call.output)
                 and _binding_valid(
@@ -354,8 +355,9 @@ def selection_history(
         }
     rows = []
     # Bound the owner window before applying tenant and context filters.
+    scope = _scope(run)
     for previous in repository.list_recent(user_id=run.user_id, limit=limit):
-        if previous.run_id == run.run_id or _scope(previous) != _scope(run):
+        if previous.run_id == run.run_id or _scope(previous) != scope:
             continue
         try:
             outcome = selection_outcome(previous)
@@ -384,6 +386,7 @@ def compare_selection_cohorts(
 ) -> dict[str, Any]:
     """Compare original SQL receipts for frozen paired cases; never grant release."""
     cohorts = []
+    scope = _scope(reference)
     for ids in (baseline_run_ids, candidate_run_ids):
         if (
             not 1 <= len(ids) <= 64
@@ -394,7 +397,7 @@ def compare_selection_cohorts(
         cohort = {}
         for identity in ids:
             run = repository.get(identity)
-            if run is None or _scope(run) != _scope(reference):
+            if run is None or _scope(run) != scope:
                 raise SelectionFeedbackBlocked("selection_cohort_scope_changed")
             row = selection_outcome(run)
             context = _context_key(row["evaluation_context"], ("case_id", *_CONTEXT_KEYS))

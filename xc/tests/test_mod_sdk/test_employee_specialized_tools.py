@@ -1437,7 +1437,7 @@ async def test_compare_model_prices_empty_filter():
 
 
 @pytest.mark.asyncio
-async def test_query_local_token_usage_aggregates_and_groups(monkeypatch):
+async def test_query_local_token_usage_aggregates_and_groups(monkeypatch, tmp_path):
     entries = [
         {
             "entry_type": "model_call",
@@ -1470,7 +1470,7 @@ async def test_query_local_token_usage_aggregates_and_groups(monkeypatch):
     import app.infrastructure.billing.model_usage as mu
 
     monkeypatch.setattr(mu, "list_model_usage_entries", lambda **kw: list(entries))
-    monkeypatch.setattr(mu, "model_usage_ledger_path", lambda: Path("/tmp/no-such-ledger.json"))
+    monkeypatch.setattr(mu, "model_usage_database_path", lambda: tmp_path / "missing.sqlite3")
     r = await est.tool_query_local_token_usage({"group_by": "model"}, {})
     assert r["ok"] is True
     summ = r["usage_summary"]
@@ -1484,6 +1484,7 @@ async def test_query_local_token_usage_aggregates_and_groups(monkeypatch):
     assert g["calls"] == 2
     assert g["total_tokens"] == 450
     assert r["group_by"] == "model"
+    assert r["ledger_path"] == str(tmp_path / "missing.sqlite3")
     assert r["ledger_exists"] is False
     assert r["detail_count"] == 2
 

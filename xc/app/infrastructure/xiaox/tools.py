@@ -16,6 +16,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
+
 from app.application.agent_orchestrator import tool_spec
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
@@ -82,24 +84,6 @@ def _static_tool_definitions() -> list[Tool]:
 
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
-_NUMERIC_INT = re.compile(r"-?\d+")
-_NUMERIC_FLOAT = re.compile(r"-?(?:\d+\.\d*|\d*\.\d+|\d+)")
-
-
-def _schema_branches(schema):
-    for key in ("allOf", "anyOf", "oneOf"):
-        branches = schema.get(key)
-        if isinstance(branches, list):
-            yield from (branch for branch in branches if isinstance(branch, dict))
-
-
-def _schema_object_properties(schema):
-    # Later object branches override earlier fields, even through nested combinations.
-    declared = schema.get("properties")
-    properties = dict(declared) if isinstance(declared, dict) else {}
-    for branch in _schema_branches(schema):
-        properties.update(_schema_object_properties(branch))
-    return properties
 
 
 def _desktop_keys(step):
@@ -111,39 +95,6 @@ def _desktop_keys(step):
     if not isinstance(keys, str):
         return step
     return dict(step, keys=[key.strip().lower() for key in keys.split("+")] if keys != "+" else ["+"])
-
-
-def coerce_schema_scalars(schema: Any, value: Any) -> Any:
-    """只按契约的 integer/number 声明转换纯数字字符串，保留显式允许的字符串。"""
-    if not isinstance(schema, dict):
-        return value
-    declared = schema.get("type")
-    if isinstance(declared, list):
-        if isinstance(value, str) and "string" in declared:
-            return value
-        priorities = ("integer", "number", "object", "array", "string", "boolean")
-        declared = next((kind for kind in priorities if kind in declared), None)
-    elif not isinstance(declared, str):
-        declared = None
-    if isinstance(value, dict) and declared in (None, "object"):
-        properties = _schema_object_properties(schema)
-        return {
-            key: coerce_schema_scalars(properties[key], item) if key in properties else item
-            for key, item in value.items()
-        }
-    if isinstance(value, list) and declared in (None, "array"):
-        # Array items use the first direct declaration, including an explicit null.
-        items = schema["items"] if "items" in schema else next(
-            (branch["items"] for branch in _schema_branches(schema) if "items" in branch), None
-        )
-        return [coerce_schema_scalars(items, item) for item in value] if items else value
-    if isinstance(value, str):
-        text = value.strip()
-        if declared == "integer" and _NUMERIC_INT.fullmatch(text):
-            return int(text)
-        if declared == "number" and _NUMERIC_FLOAT.fullmatch(text):
-            return float(text)
-    return value
 
 
 def desktop_navigation_items(value: object) -> list[dict[str, Any]]:

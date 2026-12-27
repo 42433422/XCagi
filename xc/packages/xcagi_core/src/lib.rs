@@ -28,6 +28,7 @@ pub mod contract_samples;
 mod discovery;
 pub mod dispatch;
 pub mod employee;
+pub mod employee_catalog;
 #[cfg(feature = "python")]
 mod envelopes;
 #[cfg(feature = "python")]
@@ -278,6 +279,9 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::tool_claim_route, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::tool_dispatch_route, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::tool_failure_policy, m)?)?;
     m.add_function(wrap_pyfunction!(evaluation::compare_complexity, m)?)?;
     complexity::register(m)?;
     review_schedule::register(m)?;
@@ -324,6 +328,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
     admission::register(m)?;
     employee::register(m)?;
+    m.add("EMPLOYEE_TOOLS_JSON", employee_catalog::TOOLS)?;
+    m.add_function(wrap_pyfunction!(employee_catalog::employee_models, m)?)?;
     m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)
 }
 

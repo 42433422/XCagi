@@ -27,7 +27,14 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
-from xcagi_core import EventSequence, prepare_request_input, response_usage
+from xcagi_core import (
+    EventSequence,
+    gateway_rejection,
+    model_requests_unsettled,
+    model_response_scope,
+    prepare_request_input,
+    response_usage,
+)
 from xcagi_core import portable_fallback_body as _portable_fallback_body
 
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
@@ -40,12 +47,13 @@ from app.application.agent_runtime.verification_budget import (
 )
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
+from app.infrastructure.llm import retry_policy
 from app.infrastructure.llm.response_completion import (
     required_model_capabilities,
     strict_json_loads,
     termination_reason,
 )
-from app.infrastructure.llm.retry_policy import retry_after_seconds, retry_delay
+from app.infrastructure.llm.retry_policy import retry_delay
 from app.infrastructure.xiaox.model_stream import (
     ModelStreamInterrupted,
     model_body_read,
@@ -64,19 +72,38 @@ from app.infrastructure.xiaox.policy import ModelRoute, QualificationHostChanged
 router = APIRouter()
 logger = logging.getLogger(__name__)
 MODEL_PATH = "/api/agent-runtime/xiaox/responses"
+_REJECTION_CODES = (
+    retry_policy.MODEL_PLAN_UNAVAILABLE,
+    retry_policy.MODEL_QUOTA_EXHAUSTED,
+    retry_policy.MODEL_CONTEXT_LIMIT,
+    retry_policy.MODEL_SCHEMA_REJECTED,
+)
+_REFUSALS = {
+    retry_policy.MODEL_CONTEXT_LIMIT: (
+        "model_input_over_budget",
+        "模型拒绝了超出上下文上限的输入。",
+    ),
+    retry_policy.MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
+    retry_policy.MODEL_SCHEMA_REJECTED: ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
+}
+_ATTEMPT_PROOF = {
+    "market": {"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"},
+    "litellm": {"x-litellm-attempted-retries": "0", "x-litellm-attempted-fallbacks": "0"},
+}
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+def _timeout(phase: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", default))
+    except ValueError:
+        return default
+    return min(value, 600.0) if math.isfinite(value) else default
 
 
 def model_request_timeout_seconds() -> float:
     """Upstream wait budget for one model request; the turn deadline still clamps it."""
-    raw = os.environ.get("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "300").strip()
-    try:
-        value = float(raw)
-    except ValueError:
-        value = 300.0
-    if not math.isfinite(value):
-        value = 300.0
-    return max(30.0, min(value, 600.0))
+    return max(30.0, _timeout("request", 300.0))
 
 
 _MODEL_CALL_ABSOLUTE_LIMIT = 1000
@@ -101,12 +128,8 @@ def model_phase_timeout_seconds(phase: str) -> float:
     default = {"connect": 15.0, "pool": 15.0, "write": 15.0, "cleanup": 2.0}.get(
         phase, model_request_timeout_seconds()
     )
-    raw = os.environ.get(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", str(default))
-    try:
-        value = float(raw)
-    except ValueError:
-        value = default
-    return max(0.1, min(value, 600.0)) if math.isfinite(value) and value > 0 else default
+    value = _timeout(phase, default)
+    return max(0.1, value) if value > 0 else default
 
 
 class ModelRequestTimeout(TimeoutError):
@@ -126,7 +149,7 @@ def request_remaining(deadline: float) -> float:
 
 
 def _retry_after_seconds(headers: httpx.Headers) -> float | None:
-    return retry_after_seconds(headers.get("retry-after"))
+    return retry_policy.retry_after_seconds(headers.get("retry-after"))
 
 
 async def _wait_for_model_retry(request: Request, delay: float) -> bool:
@@ -231,12 +254,15 @@ def _bound_remediation_request(body: dict[str, Any], route: ModelRoute, availabl
 
 
 class _ModelCallLimitReached(Exception):
-    """Raised inside a binding mutation so the refusal can be committed first."""
+    """Commit the refusal as a separate mutation after the claim rolls back."""
 
-    def __init__(self, max_model_calls: int, used_model_calls: int) -> None:
-        super().__init__("model call limit reached")
-        self.max_model_calls = max_model_calls
-        self.used_model_calls = used_model_calls
+    def record(self, _run: Any, metadata: dict[str, Any]) -> None:
+        maximum, used = self.args
+        metadata["model_call_limit"] = {
+            "reason": "model_call_budget_exhausted",
+            "max_model_calls": maximum,
+            "used_model_calls": used,
+        }
 
 
 def _remaining(binding: Any) -> float:
@@ -297,24 +323,18 @@ def _claim(
     with store.scope(token, audience="model") as binding:
         _remaining(binding)
         config = binding.metadata.get("runtime_config") or {}
-        authorized = config.get("authorized_model_routes", [config.get("route_identity")])
-        if (
-            not isinstance(authorized, list)
-            or route.identity not in authorized
-            or (
-                route.identity == config.get("route_identity")
-                and config.get("model") != route.model
-            )
-        ):
+        primary = config.get("route_identity")
+        authorized = config.get("authorized_model_routes", [primary])
+        wrong_model = route.identity == primary and config.get("model") != route.model
+        if wrong_model or not isinstance(authorized, list) or route.identity not in authorized:
             raise HTTPException(409, "The configured gateway no longer matches this task")
         admit_model_call(None, profile="xiaox", kwargs={"model": route.model})
 
         def claim(run: Any, metadata: dict[str, Any]) -> None:
-            if (
-                expected_route_identity is not None
-                and run.metadata.get("runtime_effective_model_route", config.get("route_identity"))
-                != expected_route_identity
-            ):
+            current_route = run.metadata.get(
+                "runtime_effective_model_route", config.get("route_identity")
+            )
+            if expected_route_identity is not None and current_route != expected_route_identity:
                 raise HTTPException(409, "The task's effective model changed during this request")
             expected_job = active_verification_job_id(run, metadata)
             if (verification_job or metadata.get("active_phase") == "verification") and (
@@ -324,7 +344,7 @@ def _claim(
             if metadata.get("model_reconciliation_required"):
                 raise HTTPException(409, "Previous model usage requires reconciliation")
             calls = metadata.setdefault("model_requests", {})
-            if any(item.get("state") in {"reserved", "unknown"} for item in calls.values()):
+            if model_requests_unsettled(calls):
                 raise HTTPException(409, "A model request is still in progress or unconfirmed")
             from app.domain.employee.trigger_binding import (
                 event_model_budget_remaining,
@@ -378,14 +398,10 @@ def _claim(
                 )
             except SubtaskContractError as exc:
                 raise HTTPException(402, str(exc)) from exc
-            if budget_exceeded_payload(
-                run,
-                additional_cost_units=held
-                + child_commitments
-                + reserve
-                + (0 if verification_job else reserved_cost),
-                scope="xiaox_model",
-            ):
+            required = (
+                held + child_commitments + reserve + (0 if verification_job else reserved_cost)
+            )
+            if budget_exceeded_payload(run, additional_cost_units=required, scope="xiaox_model"):
                 raise HTTPException(402, "Task model budget is insufficient")
             run.metadata["reserved_cost_units"] = held + reserve
             endpoint = ""
@@ -436,22 +452,13 @@ def _claim(
             # previous provider after a successful switch or a host restart.
             run.metadata["runtime_effective_model_route"] = route.identity
 
+        update = partial(
+            store.update, binding.run_id, generation=binding.metadata.get("generation")
+        )
         try:
-            store.update(binding.run_id, claim, generation=binding.metadata.get("generation"))
+            update(claim)
         except _ModelCallLimitReached as exhausted:
-            # The refusal itself must survive as a readable host fact, so the
-            # reason is committed before the request is rejected.
-            max_model_calls = exhausted.max_model_calls
-            used_model_calls = exhausted.used_model_calls
-
-            def record(run: Any, metadata: dict[str, Any]) -> None:
-                metadata["model_call_limit"] = {
-                    "reason": "model_call_budget_exhausted",
-                    "max_model_calls": max_model_calls,
-                    "used_model_calls": used_model_calls,
-                }
-
-            store.update(binding.run_id, record, generation=binding.metadata.get("generation"))
+            update(exhausted.record)
             raise HTTPException(429, "Task model-call limit reached") from exhausted
         return binding, reserve
 
@@ -534,17 +541,13 @@ def _finish(
             return
         # A late receipt for this exact request can resolve its model hold. It
         # cannot clear another request's uncertainty or any business-effect gate.
-        metadata["model_reconciliation_required"] = any(
-            item.get("state") in {"reserved", "unknown"}
-            for item in metadata["model_requests"].values()
+        metadata["model_reconciliation_required"] = model_requests_unsettled(
+            metadata["model_requests"]
         )
-        if reconciled_response is not None or reconciled_rejection is not None:
-            field = (
-                "reconciled_response" if reconciled_response is not None else "reconciled_rejection"
-            )
-            original = (
-                reconciled_response if reconciled_response is not None else reconciled_rejection
-            )
+        field, original = "reconciled_response", reconciled_response
+        if original is None:
+            field, original = "reconciled_rejection", reconciled_rejection
+        if original is not None:
             if field in call and canonical_digest(call[field]) != canonical_digest(original):
                 raise ModelGatewayContractError(
                     "model_receipt_conflict", "Original terminal receipt cannot change"
@@ -562,20 +565,8 @@ def _finish(
                 if response_id := _identity(reconciled_response.get("id")):
                     call["provider_response_id"] = response_id
             if reconciled_rejection is not None:
-                from app.infrastructure.llm.retry_policy import (
-                    MODEL_CONTEXT_LIMIT,
-                    MODEL_QUOTA_EXHAUSTED,
-                )
-
-                kind, reason = {
-                    MODEL_CONTEXT_LIMIT: (
-                        "model_input_over_budget",
-                        "模型拒绝了超出上下文上限的输入。",
-                    ),
-                    MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
-                }.get(
-                    reconciled_rejection["code"],
-                    ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
+                kind, reason = _REFUSALS.get(
+                    reconciled_rejection["code"], _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED]
                 )
                 call["diagnostic"] = {
                     **(call.get("diagnostic") or {}),
@@ -590,14 +581,9 @@ def _finish(
                     "已核对原模型终态与计量，未重放调用",
                     {"model_request_id": request_id},
                 )
-        # Verification and pre-execution inventory are mutually exclusive purposes.
-        prefix = "verification" if call.get("purpose") == "verification" else "inventory"
+        prefix = model_response_scope(call, state)
         response = verification_response if prefix == "verification" else inventory_response
-        authorized = prefix == "verification" or (
-            call.get("purpose") == "execution" and call.get("inventory_job_id")
-            and call.get("model_identity_verified") is True
-        )
-        if authorized and response is not None and call.get("state") == state == "completed":
+        if prefix and response is not None:
             # Keep a settled read-only response before publishing to the caller.
             # Losing that connection never requires a second metered request.
             response_key, digest_key = f"{prefix}_response", f"{prefix}_response_digest"
@@ -623,7 +609,7 @@ def _finish(
             # CAS. Historical terminal rows must never acquire new evidence.
             _record_input(call, usage)
         call.update(usage=usage, cost_units=settled["cost_units"])
-        if state == "failed" and (reconciled_response is not None or reconciled_rejection is not None):
+        if state == "failed" and original is not None:
             from app.infrastructure.xiaox.model_checkpoint import record_checkpoint_rejection
 
             record_checkpoint_rejection(run, request_id, call)
@@ -638,6 +624,7 @@ def _finish(
             0,
             int(run.metadata.get("reserved_cost_units") or 0) - call["reserved_units"],
         )
+        verified = call.get("model_identity_verified") is True
         run.llm_calls.append(
             LLMCall(
                 call_id=request_id,
@@ -654,7 +641,7 @@ def _finish(
                     "source": "xiaox.model_gateway",
                     "requested_model": call["model"],
                     "observed_model": call.get("observed_model"),
-                    "model_identity_verified": call.get("model_identity_verified") is True,
+                    "model_identity_verified": verified,
                     "gateway_attempts_verified": call.get("gateway_attempts_verified") is True,
                 },
             )
@@ -663,11 +650,7 @@ def _finish(
             int(run.metadata.get("ai_cost_units_total") or 0) + settled["cost_units"]
         )
         refresh_ai_budget_metadata(run)
-        if (
-            state == "completed"
-            and call.get("model_identity_verified") is True
-            and call.get("purpose", "execution") == "execution"
-        ):
+        if state == "completed" and verified and call.get("purpose", "execution") == "execution":
             completed_observation = {
                 "request_id": request_id,
                 "run_id": run_id,
@@ -741,15 +724,18 @@ async def forward_responses(request: Request):
     from app.utils.operational_errors import BOUNDARY_ERRORS
 
     store = request.app.state.xiaox_binding_store
+    admission_errors = (ModelCircuitOpenError, ModelConcurrencyLimitError, ModelRateLimitError)
     primary: ModelRoute = request.app.state.xiaox_model_route
     auth = request.headers.get("authorization", "")
     if not auth.startswith("Bearer "):
         raise HTTPException(401, "A run-bound model token is required")
     token = auth[7:]
+
+    async def authenticate():
+        return await anyio.to_thread.run_sync(lambda: store.authenticate(token, audience="model"))
+
     try:
-        binding = await anyio.to_thread.run_sync(
-            lambda: store.authenticate(token, audience="model")
-        )
+        binding = await authenticate()
     except XiaoxBindingError as exc:
         if exc.code == "runtime_budget_exhausted":
             raise HTTPException(408, "Task model deadline is exhausted") from exc
@@ -824,8 +810,6 @@ async def forward_responses(request: Request):
             raise HTTPException(400, "Independent verification must be a tool-free request")
     route.token()  # Validate the account credential without persisting it.
     request_group = "request_" + uuid.uuid4().hex
-    request_id = "model_" + uuid.uuid4().hex
-    usage_key = f"xiaox:{binding.run_id}:{request_id}"
     observation = None
     try:
         from app.application.agent_orchestrator.task_context import ensure_run_trace
@@ -881,7 +865,6 @@ async def forward_responses(request: Request):
     claimed = reserved = network_started = finished = False
     streaming_handoff = cleanup_started = False
     slot_failure: BaseException | None = None
-    platform_receipt: Any = None
     request_phase = "admission"
     observed_requests: set[str] = set()
 
@@ -1004,28 +987,24 @@ async def forward_responses(request: Request):
     def can_change_route() -> bool:
         return route_index + 1 < len(routes) and _portable_fallback_body(requested_body)
 
-    def choose_next_route() -> None:
-        nonlocal route_index, route, body
+    async def retry_route(delay: float) -> bool:
+        nonlocal route_index, route, body, request_phase
+        request_phase = "backoff"
+        if not await _wait_for_model_retry(request, delay):
+            return False
         if not can_change_route():  # Recheck the actual request after backoff.
-            return
+            return True
         route_index += 1
         route = routes[route_index]
         body = _prepare_body({**requested_body, "model": route.model}, route)
         require_capabilities(route, body)
         route.token()
+        return True
 
     try:
         # All attempts share one absolute clock. An expired task still closes
         # its observation, without admitting a model call or resetting budget.
         inference_deadline = deadline = model_request_deadline(binding)
-        from app.infrastructure.llm.retry_policy import (
-            MODEL_CONTEXT_LIMIT,
-            MODEL_PLAN_UNAVAILABLE,
-            MODEL_QUOTA_EXHAUSTED,
-            MODEL_SCHEMA_REJECTED,
-            is_safe_transport_retry,
-            model_failure_details,
-        )
 
         async def record_failure(
             error: BaseException,
@@ -1036,7 +1015,7 @@ async def forward_responses(request: Request):
             stream_phase: str | None = None,
             stream_frame: int | None = None,
         ) -> None:
-            details = model_failure_details(
+            details = retry_policy.model_failure_details(
                 error,
                 stage="xiaox.responses",
                 attempt=attempt,
@@ -1060,12 +1039,11 @@ async def forward_responses(request: Request):
                 details.update(outcome="not_started", retryable=True)
             if rejection_code:
                 details.update(
-                    failure_kind={
-                        MODEL_CONTEXT_LIMIT: "model_input_over_budget",
-                        MODEL_PLAN_UNAVAILABLE: "model_plan_unavailable",
-                        MODEL_QUOTA_EXHAUSTED: "model_quota_exhausted",
-                        MODEL_SCHEMA_REJECTED: "model_schema_rejected",
-                    }[rejection_code],
+                    failure_kind=(
+                        "model_plan_unavailable"
+                        if rejection_code == retry_policy.MODEL_PLAN_UNAVAILABLE
+                        else _REFUSALS[rejection_code][0]
+                    ),
                     outcome="not_started",
                     retryable=False,
                 )
@@ -1195,9 +1173,7 @@ async def forward_responses(request: Request):
                 request_phase = "admission"
                 request_remaining(deadline)
                 try:
-                    binding = await anyio.to_thread.run_sync(
-                        lambda: store.authenticate(token, audience="model")
-                    )
+                    binding = await authenticate()
                     _remaining(binding)
                     admission_started = time.perf_counter()
                     try:
@@ -1226,7 +1202,7 @@ async def forward_responses(request: Request):
                             prepared_body=body,
                         )
                     )
-                except (ModelCircuitOpenError, ModelConcurrencyLimitError, ModelRateLimitError) as exc:
+                except admission_errors as exc:
                     close_slot(exc)
                     admission_code = exc.code
                     delay = retry_delay(3 - admission_retries_left, str(exc.retry_after))
@@ -1267,7 +1243,7 @@ async def forward_responses(request: Request):
             # The platform reserves and settles its wallet. _claim still checks
             # the original task's accumulated budget and model-call ceiling.
             reserved = True
-            await anyio.to_thread.run_sync(lambda: store.authenticate(token, audience="model"))
+            await authenticate()
             client_factory = getattr(request.app.state, "xiaox_http_client_factory", None)
             attempt_budget = request_remaining(deadline)
             client_options: dict[str, Any] = {
@@ -1308,7 +1284,7 @@ async def forward_responses(request: Request):
             except httpx.HTTPError as exc:
                 slot_failure = exc
                 await record_failure(exc)
-                if not is_safe_transport_retry(exc):
+                if not retry_policy.is_safe_transport_retry(exc):
                     raise
                 await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE, "failed")
                 finished = True
@@ -1322,10 +1298,8 @@ async def forward_responses(request: Request):
                     raise HTTPException(
                         408, "Task deadline cannot admit another model attempt"
                     ) from exc
-                request_phase = "backoff"
-                if not await _wait_for_model_retry(request, delay):
+                if not await retry_route(delay):
                     return Response(status_code=499)
-                choose_next_route()
                 continue
             request_phase = "inference"
             inference_deadline = min(
@@ -1333,15 +1307,10 @@ async def forward_responses(request: Request):
             )
             headers_ms = round((time.monotonic() - attempt_started) * 1000, 1)
             await update_call(response_headers_ms=headers_ms)
-            if route.gateway_kind in {"litellm", "market"} and upstream.status_code < 300:
-                expected_headers = (
-                    {"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"}
-                    if route.gateway_kind == "market"
-                    else {"x-litellm-attempted-retries": "0", "x-litellm-attempted-fallbacks": "0"}
-                )
+            proof = _ATTEMPT_PROOF.get(route.gateway_kind)
+            if proof and upstream.status_code < 300:
                 verified = all(
-                    upstream.headers.get_list(name) == [value]
-                    for name, value in expected_headers.items()
+                    upstream.headers.get_list(name) == [value] for name, value in proof.items()
                 )
                 await update_call(gateway_attempts_verified=verified)
                 if not verified:
@@ -1367,47 +1336,30 @@ async def forward_responses(request: Request):
                 raise
             except (httpx.HTTPError, UnicodeDecodeError, OSError):
                 upstream_error = ""
-            rejection_code = None
-            if route.gateway_kind == "market" and upstream.status_code in {403, 422, 429}:
+            market = route.gateway_kind == "market"
+            envelope = None
+            if market and upstream.status_code in {403, 422, 429}:
                 try:
                     envelope = strict_json_loads(upstream.content)
                 except (ValueError, UnicodeDecodeError):
-                    envelope = None
-                detail = envelope.get("detail") if isinstance(envelope, dict) else None
-                code = detail.get("code") if isinstance(detail, dict) else None
-                if upstream.status_code == 403:
-                    if (
-                        route.key_source == "platform"
-                        and code == MODEL_PLAN_UNAVAILABLE
-                        and detail.get("retry_safe") is True
-                    ):
-                        rejection_code = code
-                elif code in (MODEL_CONTEXT_LIMIT, MODEL_QUOTA_EXHAUSTED, MODEL_SCHEMA_REJECTED):
-                    rejection_code = code
+                    pass
+            rejection_code, definite, retry = gateway_rejection(
+                upstream.status_code,
+                market,
+                route.key_source == "platform",
+                envelope,
+                _REJECTION_CODES,
+            )
             await record_failure(
                 slot_failure, upstream_error=upstream_error, rejection_code=rejection_code
-            )
-            # Explicit rejection has no generated completion. A 5xx/408 can
-            # hide a started model request and remains unresolved, without replay.
-            definite = (
-                400 <= upstream.status_code < 500
-                and upstream.status_code != 408
-                and not (route.gateway_kind == "market" and upstream.status_code == 409)
             )
             await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE if definite else None, "failed")
             finished = True
             retry_after = (
                 _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
             )
-            quota_exhausted = rejection_code == MODEL_QUOTA_EXHAUSTED
             portable = can_change_route()
-            if (
-                attempt < 3
-                and (
-                    (upstream.status_code == 429 and (not quota_exhausted or portable))
-                    or (rejection_code == MODEL_PLAN_UNAVAILABLE and portable)
-                )
-            ):
+            if attempt < 3 and (retry == "any" or (retry == "portable" and portable)):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
@@ -1415,10 +1367,8 @@ async def forward_responses(request: Request):
                     await close_transport(client, cleanup_deadline)
                     upstream = client = None
                     close_slot(slot_failure)
-                    request_phase = "backoff"
-                    if not await _wait_for_model_retry(request, delay):
+                    if not await retry_route(delay):
                         return Response(status_code=499)
-                    choose_next_route()
                     continue
             return JSONResponse(
                 {
@@ -1449,10 +1399,6 @@ async def forward_responses(request: Request):
             )
             return usage
 
-        async def check_access():
-            current = await anyio.to_thread.run_sync(lambda: store.authenticate(token, audience="model"))
-            _remaining(current)
-
         async def check_completion(response, output_started=False):
             status, reason = response["status"], termination_reason(response)
             if status == "completed" and reason in {"completed", "tool_calls"}:
@@ -1480,7 +1426,7 @@ async def forward_responses(request: Request):
             finished = True
             if usage is None:
                 raise HTTPException(502, "Gateway response omitted verified usage")
-            await check_access()
+            _remaining(await authenticate())
             await check_completion(response)
             return JSONResponse(response)
 
@@ -1600,7 +1546,7 @@ async def forward_responses(request: Request):
                             completed = await check_completion(response, output_visible)
                         # Re-check token/session revocation before tool proposals become visible.
                         if kind == "response.output_item.done" or terminal:
-                            await check_access()
+                            _remaining(await authenticate())
                         frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
                         frames, progress = sequence.forward(
                             frame, completed if terminal else None, route.max_request_bytes, ModelGatewayContractError
@@ -1693,27 +1639,22 @@ async def forward_responses(request: Request):
     except _ModelSettlementStorageError as exc:
         await record_failure(exc, stream_phase="settlement")
         raise HTTPException(503, "Model settlement requires reconciliation") from exc
-    except (ModelCircuitOpenError, ModelConcurrencyLimitError, ModelRateLimitError) as exc:
+    except admission_errors as exc:
         raise HTTPException(
             429, "Model request admission was denied", headers={"Retry-After": str(exc.retry_after)}
         ) from exc
-    except ModelStreamInterrupted as exc:
+    except (ModelStreamInterrupted, httpx.HTTPError) as exc:
         slot_failure = exc
-        await record_failure(exc, stream_phase="response_body")
+        if isinstance(exc, ModelStreamInterrupted):
+            await record_failure(exc, stream_phase="response_body")
         raise HTTPException(502, "Qualified model gateway is unavailable") from exc
-    except httpx.HTTPError as exc:
-        slot_failure = exc
-        raise HTTPException(502, "Qualified model gateway is unavailable") from exc
-    except TimeoutError as exc:
+    except (TimeoutError, ValueError) as exc:
         slot_failure = exc
         if claimed:
             await record_failure(exc)
-        phase = "Model request" if isinstance(exc, ModelRequestTimeout) else "Task model"
-        raise HTTPException(504, f"{phase} deadline was exceeded") from exc
-    except ValueError as exc:
-        slot_failure = exc
-        if claimed:
-            await record_failure(exc)
+        if isinstance(exc, TimeoutError):
+            phase = "Model request" if isinstance(exc, ModelRequestTimeout) else "Task model"
+            raise HTTPException(504, f"{phase} deadline was exceeded") from exc
         raise HTTPException(502, "Qualified model gateway returned an invalid response") from exc
     finally:
         if not streaming_handoff:

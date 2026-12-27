@@ -1,5 +1,60 @@
 //! Codex ToolOrchestrator distinguishes rejection, timeout and lost workers.
 //! XCAGI additionally fences uncertain effects before normalizing a receipt.
+/// Unkeyed writes must stop before opening a replay or business receipt.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_claim_route(
+    tool: &str,
+    action: &str,
+    keyed: bool,
+    read_only: bool,
+    idempotent: Option<bool>,
+) -> &'static str {
+    match (tool, action) {
+        _ if !keyed && idempotent.is_some() && !read_only => "reject",
+        ("conversation_history", "read") => "skip",
+        _ if !keyed && !idempotent.unwrap_or(false) => "skip",
+        ("customers", "create") => "customer",
+        ("document_template", "create" | "update" | "delete") => "template",
+        _ => "claim",
+    }
+}
+
+/// The host rechecks the live mutation policy inside the invocation scopes.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_dispatch_route(
+    tool: &str,
+    reviewed: bool,
+    read_only: bool,
+    guarded: bool,
+) -> (&'static str, bool) {
+    match tool {
+        _ if guarded => ("guarded", true),
+        _ if reviewed => ("reviewed", !read_only),
+        id if !read_only && id.starts_with("mod__") => ("mod_write", true),
+        _ => ("registered", !read_only),
+    }
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_failure_policy(
+    category: &str,
+    retryable: bool,
+    reconcile: bool,
+) -> (&'static str, &'static str, bool) {
+    let retry = retryable && category == "transient";
+    let strategy = match (reconcile, retry) {
+        (true, _) => "reconcile",
+        (_, true) => "retry",
+        _ => "stop",
+    };
+    let code = if retry {
+        "tool_unavailable"
+    } else {
+        "tool_exception"
+    };
+    (code, strategy, retryable && !retry)
+}
+
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn tool_return(
     timely: bool,

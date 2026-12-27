@@ -436,6 +436,20 @@ pub fn reviewed_query_policy(
 }
 
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_query_route(
+    tool: &str,
+    action: &str,
+    products: bool,
+    client_identity: bool,
+    client_ids: bool,
+) -> (bool, bool, bool) {
+    let (reviewed, grant, database) = reviewed_query_policy(tool, action, products);
+    let reject =
+        client_identity && (reviewed || tool.starts_with("mod__") || database && client_ids);
+    (reviewed, grant.is_some() || database, reject)
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn tool_write_policy(policy: &str, tool: &str, action: &str) -> (bool, bool) {
     let guarded = matches!((tool, action), ("customers" | "products", "batch_delete"));
     (
@@ -509,6 +523,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(requires_sql_tenant, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_permission, m)?)?;
     m.add_function(wrap_pyfunction!(reviewed_query_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_query_route, m)?)?;
     m.add_function(wrap_pyfunction!(tool_write_policy, m)?)?;
     m.add("AIOPEN_LOW_RISK_ACTIONS", PyFrozenSet::new(py, SCREEN_LOW)?)?;
     m.add("AIOPEN_LOW_RISK", LOW)?;

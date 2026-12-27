@@ -11,7 +11,7 @@ from itertools import accumulate
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from xcagi_core import inventory_error, rank_plans, score_plan, stress_plan, uncovered_goals
+from xcagi_core import inventory_error, score_plan, score_plans, stress_plan, uncovered_goals
 
 from app.utils.path_io.json_records import canonical_digest as selection_digest
 
@@ -167,13 +167,13 @@ class SelectionPolicy(_Contract):
         return self
 
 
-def _score(row: CandidateEvaluation, policy: SelectionPolicy):
+def _metrics(row: CandidateEvaluation, policy: SelectionPolicy):
     signals = row.signals
     metrics = []
     for k in WEIGHTS:
         s = signals.get(k)
         metrics.append((policy.weights[k], s.value if s else None, s.confidence if s else 0.0))
-    return score_plan(metrics, [_METRIC_ORDER[key] for key in signals])
+    return metrics, [_METRIC_ORDER[key] for key in signals]
 
 
 def _projection(row, score):
@@ -194,7 +194,7 @@ def _projection(row, score):
 
 
 def score_candidate(row: CandidateEvaluation, policy: SelectionPolicy) -> dict[str, Any]:
-    return _projection(row, _score(row, policy))
+    return _projection(row, score_plan(*_metrics(row, policy)))
 
 
 def _schedule_valid(
@@ -332,13 +332,16 @@ def select_candidates(
         or (current is not None and current not in ids)
     ):
         return {**report, "status": "MODEL_INVALID", "reason": "evaluation_identity_mismatch"}
-    raw = {k: _score(row, policy) for k, row in rows.items()}
-    scores = report["scores"] = {k: _projection(rows[k], v) for k, v in raw.items()}
-    valid, report["rejected"], unknown, report["pareto_candidate_ids"], best, blocked = rank_plans(
-        [(rows[k], raw[k]) for k in sorted(rows)],
+    scores, ranking = score_plans(
+        [(row, *_metrics(row, policy)) for row in evaluations],
         (policy.budget_units, policy.deadline_ms, policy.minimum_confidence),
         (current, policy.switch_cost, policy.switch_margin),
     )
+    valid, report["rejected"], unknown, report["pareto_candidate_ids"], best, blocked = ranking
+    report["scores"] = {
+        row.candidate_id: _projection(row, score)
+        for row, score in zip(evaluations, scores, strict=True)
+    }
     if not valid:
         status = "UNKNOWN" if unknown else "INFEASIBLE"
         return {**report, "status": status, "reason": "no_eligible_candidate"}
@@ -350,7 +353,9 @@ def select_candidates(
     if policy.solver == "cp_sat" or complex_constraints:
         report["solver"] = "ortools_cp_sat"
         report["objective_precision"] = 1e-6
-        status, selected, schedule, reason, proof = _solve_schedule(eligible, scores, policy)
+        status, selected, schedule, reason, proof = _solve_schedule(
+            eligible, report["scores"], policy
+        )
         report["solver_proof"] = proof
         report["schedule"] = schedule
     else:

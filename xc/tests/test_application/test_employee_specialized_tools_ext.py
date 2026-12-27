@@ -472,20 +472,19 @@ class TestWriteFile:
 
     @pytest.mark.asyncio
     async def test_write_oserror(self, tmp_path):
-        write_bytes = Path.write_bytes
-
-        def fail_target_write(path, data):
-            if path == tmp_path / "f.txt":
-                raise OSError("disk full")
-            return write_bytes(path, data)
-
-        with patch.object(Path, "write_bytes", fail_target_write):
+        with patch(
+            "app.mod_sdk.employee_tools.workspace.write_snapshot_bytes",
+            side_effect=OSError("disk full"),
+        ) as write:
             r = await tool_write_file(
                 {"confirm": True, "path": "f.txt", "content": "x"},
                 {"workspace_root": str(tmp_path)},
             )
         assert r["ok"] is False
-        assert "disk full" in r["error"]
+        assert write.call_args.args == (tmp_path.resolve() / "f.txt", b"x")
+        assert r["snapshot_reason"] == "target_write_io_failed"
+        assert r["outcome_unknown"] and r["reconciliation_required"]
+        assert r["retryable"] is False
 
 
 # ---------------------------------------------------------------------------

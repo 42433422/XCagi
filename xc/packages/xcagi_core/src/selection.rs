@@ -157,6 +157,89 @@ fn rank_plans(
     (ids, rejected, unknown, front, best, blocked)
 }
 
+// Preserve input order in the evidence report, canonical ID order when breaking ties.
+// Scores never round-trip through Python between evaluation and ranking.
+type ScoredPlans = (Vec<Score>, Ranking);
+#[pyfunction]
+fn score_plans(
+    py: Python<'_>,
+    rows: Vec<(Row, Vec<Metric>, Vec<usize>)>,
+    limits: (u64, u64, f64),
+    switching: (Option<String>, f64, f64),
+) -> PyResult<ScoredPlans> {
+    let mut scores = Vec::with_capacity(rows.len());
+    let mut ranked = Vec::with_capacity(rows.len());
+    for (row, metrics, order) in rows {
+        let score = score_plan(py, metrics, order)?;
+        scores.push(score.clone());
+        ranked.push((row, score));
+    }
+    ranked.sort_unstable_by(|a, b| a.0.candidate_id.cmp(&b.0.candidate_id));
+    Ok((scores, rank_plans(ranked, limits, switching)))
+}
+
+type Signal = (&'static str, f64, &'static str, f64);
+type Estimate = Option<(f64, f64)>;
+
+// Inputs come only from the independent review and the original authorised specs.
+// A single non-repeatable write limits recovery, regardless of any extra reads.
+#[pyfunction]
+fn selection_signals(
+    verdict: (bool, Vec<String>, Option<f64>, f64),
+    review: (bool, f64),
+    tools: Vec<(String, bool)>,
+    limits: [(usize, usize); 3],
+    estimates: [Estimate; 2],
+    history: (usize, usize),
+) -> PyResult<(&'static str, Vec<Signal>)> {
+    let (violations, coverage, quality, confidence) = verdict;
+    if violations || coverage.iter().any(|item| item == "uncovered") {
+        return Ok(("INFEASIBLE", vec![]));
+    }
+    let complete = !coverage.is_empty()
+        && coverage
+            .iter()
+            .all(|item| matches!(item.as_str(), "covered" | "not_applicable"));
+    let Some(value) = quality.filter(|_| review.0 && complete && confidence >= review.1) else {
+        return Ok(("UNKNOWN", vec![]));
+    };
+    let mut risk: f64 = if tools.is_empty() { 1. } else { 0. };
+    let mut safe = !tools.is_empty();
+    for (level, repeatable) in &tools {
+        risk = risk.max(match level.as_str() {
+            "low" => 0.2,
+            "medium" => 0.6,
+            "high" => 1.,
+            _ => return Err(pyo3::exceptions::PyKeyError::new_err(level.clone())),
+        });
+        safe &= repeatable;
+    }
+    let [cost, time, reuse] = limits.map(|(n, d)| n as f64 / d.max(1) as f64);
+    let mut signals = vec![
+        ("quality", value, "independent_review", confidence.min(0.8)),
+        ("risk", 1. - risk, "catalog", 1.),
+        ("cost", 1. - cost.min(1.), "catalog", 0.5),
+        ("time", 1. - time.min(1.), "catalog", 0.5),
+        ("recovery", f64::from(safe), "catalog", 0.9),
+        ("resource", 1. / tools.len().max(1) as f64, "catalog", 0.5),
+        ("reuse", reuse, "measured", 1.),
+    ];
+    for (key, estimate) in ["success", "adaptability"].into_iter().zip(estimates) {
+        if key == "success" && history.1 >= 5 {
+            let count = history.1 as f64;
+            signals.push((
+                key,
+                history.0 as f64 / count,
+                "measured",
+                (count / (count + 5.)).min(0.8),
+            ));
+        } else if let Some((value, confidence)) = estimate {
+            signals.push((key, value, "model_estimate", confidence.min(0.35)));
+        }
+    }
+    Ok(("FEASIBLE", signals))
+}
+
 type Stress = (u64, u64, Vec<u64>, [Option<f64>; 2]);
 #[pyfunction]
 fn stress_plan(factors: (f64, f64), data: Stress) -> Stress {
@@ -680,6 +763,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_calibration, m)?)?;
     m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
     m.add_function(wrap_pyfunction!(paired_delta, m)?)?;
+    m.add_function(wrap_pyfunction!(selection_signals, m)?)?;
+    m.add_function(wrap_pyfunction!(score_plans, m)?)?;
     m.add_function(wrap_pyfunction!(score_plan, m)?)?;
     m.add_function(wrap_pyfunction!(rank_plans, m)?)?;
     m.add_function(wrap_pyfunction!(stress_plan, m)?)?;
