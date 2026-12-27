@@ -1,5 +1,5 @@
 {
-  "lines": 3122184,
+  "lines": 3122075,
   "updated": "2026-12-27",
-  "note": "Unify native result manifests, tool contracts, scoped registry assertions and goal recovery"
+  "note": "Converge selection, employee catalogs, dispatch, model settlement and MCP parameters in Rust"
 }

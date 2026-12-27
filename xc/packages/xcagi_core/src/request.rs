@@ -1,5 +1,6 @@
 //! Codex protocol/src/models.rs ResponseItem and ContentItem boundaries.
 //! Portability inspects the original history. A text budget uses a separate view.
+use crate::verification::{child, flag, text, Row};
 use pyo3::{
     intern,
     prelude::*,
@@ -102,11 +103,9 @@ fn portable_fallback_body(body: &Bound<'_, PyDict>) -> PyResult<bool> {
         let kind = tag(item, true)?;
         match kind.as_deref() {
             None => {
-                let role = item.get_item(intern!(py, "role"))?;
-                if let Some(value) = &role {
-                    value.hash()?;
-                }
-                let role = role.as_ref().and_then(|r| r.extract::<&str>().ok());
+                let role = dict_field!(item, "role");
+                role.hash()?;
+                let role = role.extract::<&str>().ok();
                 if !matches!(role, Some("system" | "developer" | "user" | "assistant"))
                     || !item.contains(intern!(py, "content"))?
                 {
@@ -232,7 +231,76 @@ fn prepare_request_input<'py>(
     Ok(fields)
 }
 
+/// Admission and late settlement must agree about every other request.
+#[pyfunction]
+fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
+    for (_, call) in calls.iter() {
+        let state = match call.cast::<PyDict>() {
+            Ok(row) => dict_field!(row, "state"),
+            Err(_) => call.call_method1("get", ("state",))?,
+        };
+        state.hash()?; // Corrupt, unhashable states must still stop admission.
+        if matches!(state.extract::<&str>(), Ok("reserved" | "unknown")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A terminal reread can retain an independent review, never a fresh execution.
+#[pyfunction]
+fn model_response_scope(call: &Row<'_>, state: &str) -> PyResult<Option<&'static str>> {
+    if state != "completed" || !text(call, "state", "completed")? {
+        return Ok(None);
+    }
+    Ok(if text(call, "purpose", "verification")? {
+        Some("verification")
+    } else if text(call, "purpose", "execution")?
+        && dict_field!(call, "inventory_job_id").is_truthy()?
+        && flag(call, "model_identity_verified", true)?
+    {
+        Some("inventory")
+    } else {
+        None
+    })
+}
+
+/// Codex retries rate limits under a deadline. XCAGI additionally distinguishes
+/// a proven refusal from a potentially billable attempt and binds plan refusals
+/// to the platform. Return the trusted code, zero-usage proof and retry scope.
+#[pyfunction]
+fn gateway_rejection(
+    status: i32,
+    market: bool,
+    platform: bool,
+    envelope: &Obj<'_>,
+    codes: (&str, &str, &str, &str),
+) -> PyResult<(Option<String>, bool, &'static str)> {
+    let (plan, quota, context, schema) = codes;
+    let definite = (400..500).contains(&status) && status != 408 && !(market && status == 409);
+    let retry = if status == 429 { "any" } else { "" };
+    let detail = match envelope.cast::<PyDict>() {
+        Ok(row) if market => child(row, "detail")?,
+        _ => None,
+    };
+    let Some(detail) = detail else {
+        return Ok((None, definite, retry));
+    };
+    let value = dict_field!(&detail, "code");
+    let code = value.extract::<&str>().unwrap_or_default();
+    let scope = match status {
+        403 if platform && code == plan && flag(&detail, "retry_safe", true)? => "portable",
+        429 if code == quota => "portable",
+        422 | 429 if [quota, context, schema].contains(&code) => retry,
+        _ => return Ok((None, definite, retry)),
+    };
+    Ok((Some(code.to_owned()), definite, scope))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(gateway_rejection, m)?)?;
+    m.add_function(wrap_pyfunction!(model_requests_unsettled, m)?)?;
+    m.add_function(wrap_pyfunction!(model_response_scope, m)?)?;
     m.add_function(wrap_pyfunction!(portable_fallback_body, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_request_input, m)?)
 }

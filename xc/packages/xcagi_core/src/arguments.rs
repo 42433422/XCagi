@@ -253,8 +253,152 @@ fn bind_tool_arguments(
     Ok(())
 }
 
+type Schema<'py> = Bound<'py, PyDict>;
+
+fn branches<'py>(schema: &Schema<'py>) -> PyResult<Vec<Schema<'py>>> {
+    let mut out = Vec::new();
+    for name in ["allOf", "anyOf", "oneOf"] {
+        if let Some(rows) = schema
+            .get_item(name)?
+            .and_then(|v| v.cast_into::<PyList>().ok())
+        {
+            out.extend(rows.iter().filter_map(|v| v.cast_into::<PyDict>().ok()));
+        }
+    }
+    Ok(out)
+}
+
+fn properties<'py>(schema: &Schema<'py>) -> PyResult<Schema<'py>> {
+    // Depth-first, with later declarations overriding earlier fields.
+    let props = PyDict::new(schema.py());
+    let mut stack = vec![(schema.clone(), false)];
+    let mut active = HashSet::new();
+    while let Some((node, leave)) = stack.pop() {
+        if leave {
+            active.remove(&node.as_ptr());
+            continue;
+        }
+        if !active.insert(node.as_ptr()) {
+            return Err(PyRecursionError::new_err("cyclic schema branches"));
+        }
+        if let Ok(fields) = dict_field!(&node, "properties").cast_into::<PyDict>() {
+            props.update(fields.as_mapping())?;
+        }
+        let children = branches(&node)?;
+        stack.push((node, true));
+        stack.extend(children.into_iter().rev().map(|s| (s, false)));
+    }
+    Ok(props)
+}
+
+#[pyfunction]
+fn coerce_schema_scalars<'py>(schema: &Obj<'py>, value: &Obj<'py>) -> PyResult<Obj<'py>> {
+    use pyo3::types::{PyFloat, PyInt};
+    let py = value.py();
+    let result = PyList::new(py, [value])?;
+    let mut stack = vec![(
+        schema.clone(),
+        value.clone(),
+        result.clone().into_any(),
+        0usize.into_pyobject(py)?.into_any(),
+        0,
+    )];
+    let mut path = Vec::new();
+    while let Some((spec, item, parent, key, depth)) = stack.pop() {
+        let Ok(row) = spec.cast::<PyDict>() else {
+            continue;
+        };
+        let declared = dict_field!(row, "type");
+        let mut kind = declared.extract::<&str>().ok();
+        if let Ok(types) = declared.cast::<PyList>() {
+            if item.is_instance_of::<PyString>() && types.contains("string")? {
+                continue;
+            }
+            for name in ["integer", "number", "object", "array", "string", "boolean"] {
+                if types.contains(name)? {
+                    kind = Some(name);
+                    break;
+                }
+            }
+        }
+        if item.is_instance_of::<PyString>() && matches!(kind, Some("integer" | "number")) {
+            // Use the host Unicode decimal table and unbounded integers. Reject
+            // exponents, separators and leading plus, even if float accepts them.
+            let text = item.call_method0(intern!(py, "strip"))?;
+            let digits = text.call_method1(intern!(py, "removeprefix"), ("-",))?;
+            let integer = kind == Some("integer");
+            let digits = if integer {
+                digits
+            } else {
+                digits.call_method1(intern!(py, "replace"), (".", "", 1))?
+            };
+            if digits.call_method0(intern!(py, "isdecimal"))?.is_truthy()? {
+                let ty = if integer {
+                    py.get_type::<PyInt>()
+                } else {
+                    py.get_type::<PyFloat>()
+                };
+                parent.set_item(key, ty.call1((text,))?)?;
+            }
+            continue;
+        }
+        path.truncate(depth);
+        let id = (spec.as_ptr(), item.as_ptr());
+        if path.contains(&id) {
+            return Err(PyRecursionError::new_err("cyclic schema arguments"));
+        }
+        path.push(id);
+        let start = stack.len();
+        if let Ok(map) = item.cast::<PyDict>() {
+            if !matches!(kind, None | Some("object")) {
+                continue;
+            }
+            let fields = properties(row)?;
+            let copy = map.copy()?.into_any();
+            parent.set_item(key, &copy)?;
+            for (k, v) in map.iter() {
+                if let Some(child) = fields.get_item(&k)? {
+                    stack.push((child, v, copy.clone(), k, depth + 1));
+                }
+            }
+        } else if let Ok(list) = item.cast::<PyList>() {
+            if !matches!(kind, None | Some("array")) {
+                continue;
+            }
+            // First direct declaration wins, including explicit null.
+            let mut child = row.get_item("items")?;
+            if child.is_none() {
+                for branch in branches(row)? {
+                    child = branch.get_item("items")?;
+                    if child.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some(child) = child else { continue };
+            if !child.is_truthy()? {
+                continue;
+            }
+            let copy = list.get_slice(0, list.len()).into_any();
+            parent.set_item(key, &copy)?;
+            for (i, v) in list.iter().enumerate() {
+                stack.push((
+                    child.clone(),
+                    v,
+                    copy.clone(),
+                    i.into_pyobject(py)?.into_any(),
+                    depth + 1,
+                ));
+            }
+        }
+        stack[start..].reverse();
+    }
+    result.get_item(0)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use pyo3::types::PyFrozenSet;
+    m.add_function(wrap_pyfunction!(coerce_schema_scalars, m)?)?;
     m.add("TOOL_CONTROL_FIELDS", PyFrozenSet::new(m.py(), CONTROL)?)?;
     m.add("QUERY_IDENTITY_FIELDS", PyFrozenSet::new(m.py(), IDENTITY)?)?;
     m.add_function(wrap_pyfunction!(bind_tool_arguments, m)?)?;
