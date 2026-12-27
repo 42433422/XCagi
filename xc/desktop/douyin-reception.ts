@@ -95,6 +95,80 @@ function inlineMediaData(kind: 'image' | 'video', raw: string): string {
   return `data:${sniffMediaMime(kind, match[1].toLowerCase(), bytes)};base64,${match[2]}`
 }
 
+// Read-only list of the account's recent 1-on-1 DM conversations from the rendered drawer.
+function fanConversationList() {
+  const items = Array.from(document.querySelectorAll('[data-e2e="conversation-item"]')).filter(e => e.getClientRects().length)
+  const text = (e: Element | null) => ((e as HTMLElement | null)?.innerText || '').replace(/\s+/g, ' ').trim()
+  return items.slice(0, 20).map(el => {
+    const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$'))
+    let conv: Record<string, unknown> | undefined
+    const seen = new Set<object>()
+    const find = (o: unknown, d: number) => {
+      if (!o || typeof o !== 'object' || d > 8 || seen.has(o) || conv) return
+      if (o instanceof Element || o instanceof Window || o instanceof Document) return
+      seen.add(o)
+      const c = (o as { conversation?: Record<string, unknown> }).conversation
+      if (c && typeof c === 'object' && c.toParticipantSecUserId) { conv = c; return }
+      for (const k of Object.keys(o as object)) {
+        if (k === 'return' || k === 'child' || k === 'sibling' || k === 'stateNode' || k === '_owner') continue
+        try { find((o as Record<string, unknown>)[k], d + 1) } catch { /* ignore */ }
+      }
+    }
+    if (fk) find((el as unknown as Record<string, unknown>)[fk], 0)
+    const slug = conv && typeof conv.toParticipantSecUserId === 'string' ? conv.toParticipantSecUserId : ''
+    const sortOrder = (conv && Number(conv.sortOrder)) || 0
+    const bizType = conv ? String(conv.bizType || '1') : '1'
+    const badge = el.querySelector('[class*="im-saas-unreadCountBadge"]:not([class*="mutedUnreadBadge"])')
+    return {
+      slug, sortOrder, bizType, unread: text(badge),
+      title: text(el.querySelector('.conversationConversationItemtitle')), preview: text(el).slice(0, 160),
+    }
+  })
+}
+
+// Runs in isolated world 1001 after opening a comment's work modal. Seeks three timestamps
+// and draws real video frames without cross-origin canvas tainting issues.
+async function commentVideoFrames() {
+  const visible = (e: HTMLElement) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden'
+  const descEl = Array.from(document.querySelectorAll<HTMLElement>('[data-e2e="video-desc"]')).find(visible)
+  const desc = (descEl?.innerText || '').replace(/展开\s*$/, '').trim().slice(0, 700)
+  const videos = Array.from(document.querySelectorAll('video')).filter(visible)
+    .sort((a, b) => b.getBoundingClientRect().width * b.getBoundingClientRect().height - a.getBoundingClientRect().width * a.getBoundingClientRect().height)
+  const v = videos[0]
+  if (v && Number.isFinite(v.duration) && v.duration > 0) {
+    v.pause()
+    const dur = v.duration
+    const ratios = dur >= 20 ? [0.15, 0.45, 0.75] : [0.1, 0.5, 0.85]
+    const frames: string[] = []
+    for (const r of ratios) {
+      await new Promise<void>(resolve => {
+        let done = false
+        const finish = () => { if (done) return; done = true; v.removeEventListener('seeked', finish); resolve() }
+        v.addEventListener('seeked', finish)
+        setTimeout(finish, 1500)
+        try { v.currentTime = Math.max(0, Math.min(dur - 0.2, dur * r)) } catch { finish() }
+      })
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      try {
+        const c = document.createElement('canvas')
+        const vw = v.videoWidth || 360, vh = v.videoHeight || 640
+        const scale = Math.min(1, 360 / vw)
+        c.width = Math.max(1, Math.round(vw * scale))
+        c.height = Math.max(1, Math.round(vh * scale))
+        c.getContext('2d')?.drawImage(v, 0, 0, c.width, c.height)
+        const url = c.toDataURL('image/jpeg', 0.6)
+        if (url.startsWith('data:image/jpeg;base64,') && url.length < 500000) frames.push(url)
+      } catch { /* skip unreadable frame */ }
+    }
+    return { frames, desc }
+  }
+  const imgs = Array.from(document.querySelectorAll('img'))
+    .filter(e => visible(e) && e.naturalWidth >= 200 && e.getBoundingClientRect().left < 880 && !e.closest('a[href*="/user/"]'))
+    .map(e => e.currentSrc || e.src)
+    .filter(s => s.startsWith('https://') && /\.(douyinpic|douyin|bytecdn)\.com$/.test(new URL(s).hostname))
+  return { frames: [], imageUrls: Array.from(new Set(imgs)).slice(0, 3), desc }
+}
+
 // Arm in the same isolated-world task as the read, so arrivals between IPC calls are retained.
 // A mutation is only a wakeup. Identity, content and send permission always come from a fresh read.
 export function arm(root: HTMLElement, profile?: string, fallback = 3000) {
@@ -428,6 +502,8 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
   let pending: Data | undefined
   let lastStatus = '', commentNotice = '', armed = false, detected = 0, generated = 0, submitted = 0
   const guests = new Map<string, BrowserWindow>()
+  const fans = new Map<string, BrowserWindow>()
+  let lastFanScan = 0
   const guestInfo = new Map<string,{name:string;key:string}>()
   const refreshGuests = new Set<string>()
   let resumeGuest = ''
@@ -541,8 +617,10 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     loopActive = false
     loopGen++
     clearTimeout(loopTimer)
-    const windows = [self, peer, reader, ...guests.values()]
+    const windows = [self, peer, reader, ...guests.values(), ...fans.values()]
     guests.clear()
+    fans.clear()
+    lastFanScan = 0
     guestInfo.clear()
     refreshGuests.clear()
     resumeGuest = ''
@@ -563,7 +641,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     win.loadURL(origin + '/user/' + slug).catch(() => console.warn('[小X接待] 原主页重载未完成'))
   const retryAt = new WeakMap<BrowserWindow, number>()
   async function inspect(win: BrowserWindow, action: string, id = '', reply = ''): Promise<Data> {
-    const guest = [...guests].find(([, w]) => w === win)?.[0]
+    const guest = [...guests, ...fans].find(([, w]) => w === win)?.[0]
     if (win.isDestroyed() || (!guest && ![self,peer,reader].includes(win))) throw Error('接待已停止')
     if (!live()) return {status:'等待本机连接恢复'}
     const page = win.webContents
@@ -614,20 +692,74 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
   const wake = (w: BrowserWindow): Promise<number> =>
     w.webContents.executeJavaScriptInIsolatedWorld(1001, [{code:'window.wake || 0'}]).catch(()=>0)
   async function notifications(current: BrowserWindow) {
-    const notes = await inspect(current,'comment:read')
+    let notes = await inspect(current,'comment:read')
     if (notes.x && notes.y && !current.isDestroyed()) {
       const point={x:Number(notes.x),y:Number(notes.y)}
       current.webContents.sendInputEvent({type:'mouseMove',...point})
-      await delay(350)
+      await delay(700)
       if (!live() || current.isDestroyed()) return notes
       const hovered = await inspect(current,'comment:read')
       if (hovered.list) return hovered
       if (hovered.x && live() && !current.isDestroyed()) {
         current.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,...point})
         current.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,...point})
+        await delay(600)
+        notes = await inspect(current,'comment:read')
       }
     }
     return notes
+  }
+  // Open the comment's work to view real frames + caption, then restore /user/self so sending can reopen it cleanly.
+  async function captureCommentVideo(current: BrowserWindow, id: string): Promise<{media:string; videoText:string; gone?:boolean}> {
+    let located = false
+    try {
+      const notes = await notifications(current)
+      if (current !== self || !live()) return {media:'',videoText:'',gone:true}
+      const ids = notes.list ? (JSON.parse(notes.list) as Array<{id?:string}>).map(x => x.id) : []
+      if (!ids.includes(id)) return {media:'',videoText:'',gone:true}
+      located = true
+      const loc = await inspect(current,'comment:locate',id)
+      if (loc.state !== 'opened') return {media:'',videoText:''}
+      await delay(1600)
+      let out: {frames?:string[]; imageUrls?:string[]; desc?:string} = {}
+      for (let attempt = 0; attempt < 2; attempt++) {
+        out = await current.webContents.executeJavaScriptInIsolatedWorld(1001, [
+          {code: '(' + commentVideoFrames.toString() + ')()'},
+        ]).catch(() => ({})) as {frames?:string[]; imageUrls?:string[]; desc?:string}
+        if (out && (out.frames?.length || out.imageUrls?.length || out.desc)) break
+        await delay(1200)
+      }
+      const urls: string[] = []
+      for (const f of out?.frames || []) {
+        if (typeof f === 'string' && f.startsWith('data:image/jpeg;base64,') && f.length < 500000) urls.push(f)
+        if (urls.length >= 3) break
+      }
+      if (!urls.length) {
+        for (const raw of (out?.imageUrls || []).slice(0, 3)) {
+          try {
+            const {mime, bytes} = await fetchMediaBytes(current.webContents.session, raw)
+            const u = `data:${sniffMediaMime('image', mime, bytes)};base64,${bytes.toString('base64')}`
+            if (u.length < 1500000) urls.push(u)
+          } catch { /* skip unreadable image */ }
+        }
+      }
+      const videoText = String(out?.desc || '').slice(0, 700)
+      console.info('[小X接待] 评论视频画面已读取','帧数',urls.length,'文案长度',videoText.length)
+      return {media:urls.length ? JSON.stringify(urls) : '',videoText}
+    } catch (e) {
+      console.warn('[小X接待] 读取评论视频失败', e instanceof Error ? e.message : String(e))
+      return {media:'',videoText:''}
+    } finally {
+      if (located && current === self && live() && !current.isDestroyed()) {
+        await current.loadURL(origin + '/user/self').catch(() => undefined)
+        for (let i = 0; i < 20; i++) {
+          await delay(400)
+          if (!live() || current !== self || current.isDestroyed()) break
+          const me = await inspect(current,'identify').catch(() => ({} as Data))
+          if (me.role === 'self' && me.number) break
+        }
+      }
+    }
   }
   // Keep the writing page alive. Its optimistic preview cannot prove publication.
   async function published(current: BrowserWindow, id: string, reply: string) {
@@ -1012,9 +1144,9 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     if (['send','commit','readback'].includes(data.action)) {
       const event = pending
       if (data.action==='send') generated = Date.now()
-      if (!event || data.event !== event.event || data.scope !== scope || !data.reply || Array.from(data.reply).length > (event.channel === 'dm' ? 240 : 80))
+      if (!event || data.event !== event.event || data.scope !== scope || !data.reply || Array.from(data.reply).length > (event.channel === 'dm' ? 240 : event.channel === 'fan' ? 200 : 80))
         return {error:'发送目标不匹配'}
-      const win = event.guest ? guests.get(event.guest) : event.channel === 'dm' ? chat : current
+      const win = event.channel === 'fan' ? fans.get(event.guest) : event.guest ? guests.get(event.guest) : event.channel === 'dm' ? chat : current
       if (!win || win.isDestroyed()) return {error:'接待会话已关闭'}
       const isComment = event.channel==='comment'
       const media = typeof data.media === 'string' && data.media.length <= MEDIA_MAX_CHARS
@@ -1123,7 +1255,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
           return {action:'claim',service,owner,guest:event.guest || '',channel:event.channel,event:event.event,reply:data.reply,recovery:event.recovery || ''}
         }
         // Never send a global key. Only submit the draft to its own web contents.
-        if (!live() || win.isDestroyed() || (win!==self && win!==peer && win!==guests.get(event.guest))) return {error:'操作已停止'}
+        if (!live() || win.isDestroyed() || (win!==self && win!==peer && win!==guests.get(event.guest) && win!==fans.get(event.guest))) return {error:'操作已停止'}
         const check = outboundMedia
           ? await inspect(win,'mediaDraft',event.id)
           : await inspect(win,isComment?'comment:confirm':'confirm',event.id,data.reply)
@@ -1192,18 +1324,19 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     const notes = await notifications(current)
     if (current!==self || !live()) return {status:'等待本机连接恢复'}
     const events: Data[] = []
-    function collect(item: Data, guest = '') {
+    function collect(item: Data, guest = '', channelOverride = '') {
       if (!item.id) return
-      const channel = guest ? 'guest' : 'dm'
+      const channel = channelOverride || (guest ? 'guest' : 'dm')
       const key = guest || channel
       const rows: string[][] = JSON.parse(item.id)
       const fingerprint = (id: string) => hash(channel + guest + id)
       if (!ready.has(key)) {
         ready.add(key)
-        if (guest || (!catchup && !latestDM)) return void seen.add(fingerprint(item.id))
-        if (latestDM) item.message = rows[0][1]
+        if (channel === 'guest' || (channel === 'dm' && !catchup && !latestDM)) return void seen.add(fingerprint(item.id))
+        if (channel === 'dm' && latestDM) item.message = rows[0][1]
       }
       if (item.direction !== 'in' || !item.message || seen.has(fingerprint(item.id))) return
+      if (channel === 'fan' && (item.linked !== 'true' || /对方回复或关注你之前|请礼貌发言|抖音自律公约/.test(item.message))) return
       const split = rows.findIndex((_, i) => i>0 && seen.has(fingerprint(JSON.stringify(rows.slice(i)))))
       if (split>0) {
         const fresh = rows.slice(0,split).reverse().map(r=>r[1]).join('\n')
@@ -1252,20 +1385,66 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       connected++
       collect(item,slug)
     }
-    if (notes.list) for(const item of JSON.parse(notes.list).slice(0,2)) events.push({...item,channel:'comment'})
+    if (data.action === 'observe' && listening) {
+      const now = Date.now()
+      if (now - lastFanScan > 12000 || changedInbox) {
+        lastFanScan = now
+        const rows = await chat.webContents.executeJavaScript('(' + fanConversationList.toString() + ')()', true).catch(() => []) as Array<{slug?:string;sortOrder?:number;bizType?:string;unread?:string;title?:string;preview?:string}>
+        if (current!==self || !live()) return {status:'接待已停止'}
+        if (Array.isArray(rows)) {
+          const candidates = rows.filter(r => r && typeof r.slug === 'string' && /^[\w-]{16,128}$/.test(r.slug)
+            && r.slug !== profile && !guestsList.includes(r.slug) && (!r.bizType || r.bizType === '1')
+            && ((r.unread || '').length > 0 || Number(r.sortOrder || 0) >= listenAt)
+            && !/对方回复或关注你之前|请礼貌发言|抖音自律公约|官方运营/.test((r.title || '') + ' ' + (r.preview || '')))
+          candidates.sort((a, b) => (a.unread ? 0 : 1) - (b.unread ? 0 : 1) || Number(b.sortOrder || 0) - Number(a.sortOrder || 0))
+          const keep = candidates.slice(0, 6).map(c => String(c.slug))
+          for (const [slug, w] of [...fans]) {
+            if (!keep.includes(slug) || w.isDestroyed()) {
+              if (pending?.guest === slug && !w.isDestroyed()) continue
+              fans.delete(slug)
+              if (!w.isDestroyed()) w.destroy()
+            }
+          }
+          for (const slug of keep) if (!fans.has(slug)) {
+            const w = site(current.webContents.session, origin + '/user/' + slug, false)
+            w.webContents.setAudioMuted(true)
+            fans.set(slug, w)
+          }
+        }
+      }
+      const fanSnaps = await Promise.all([...fans].map(async ([slug,win])=>({
+        slug,win,item:await inspect(win, ready.has(slug) ? 'read' : 'open')
+      })))
+      if (current!==self || !live()) return {status:'接待已停止'}
+      for (const {slug,win,item} of fanSnaps) {
+        if (fans.get(slug)!==win || !item.number || item.number===owner || item.number===service || !item.id) continue
+        if (item.direction==='out') { seen.add(hash('fan'+slug+item.id)); ready.add(slug); continue }
+        collect(item, slug, 'fan')
+      }
+    }
+    if (notes.list) for(const item of (JSON.parse(notes.list) as Data[]).slice(0,10)) events.push({...item,channel:'comment'})
     for (const item of events) {
       const channel = item.channel
       const guest = item.guest || ''
       const event = hash(channel + guest + item.id)
       if (seen.has(event)) continue
-      seen.add(event)
-      // The notification shell can appear before its rows. Never treat late history as new.
-      if (channel==='comment' && !catchup && (!ready.has(channel) || !(Number(item.at)>=listenAt))) continue
-      ready.add(channel)
       detected = Date.now()
+      if (channel === 'comment') {
+        // Notes only list today's interactions. Backend receipts and thread state prevent duplicate replies;
+        // never drop or pre-mark comments by listenAt (HH:mm timestamps have zero seconds).
+        const shot = await captureCommentVideo(current, item.id)
+        if (current !== self || !live()) return {status:'接待已停止'}
+        if (shot.gone) continue
+        seen.add(event)
+        ready.add('comment')
+        pending = {channel,id:item.id,event,guest:''}
+        console.info('[小X接待] 已识别评论，已读画面，生成回评')
+        return {action:'draft',event,service,owner,channel,guest:'',proof:'',media:shot.media,video_text:shot.videoText,message:item.message,status:'已看评论视频，小X正在回评'}
+      }
+      seen.add(event)
       let media = ''
-      if ((channel === 'dm' || channel === 'guest') && item.mediaCount) {
-        const source = channel === 'guest' ? guests.get(guest) : chat
+      if ((channel === 'dm' || channel === 'guest' || channel === 'fan') && item.mediaCount) {
+        const source = channel === 'fan' ? fans.get(guest) : channel === 'guest' ? guests.get(guest) : chat
         if (!source) return {status:'来信画面来源未确认'}
         const read = await inspect(source,'media',item.id,item.mediaCount)
         if (current !== self || !live() || !read.media) return {status:read.error || '未取得来信画面'}
@@ -1274,8 +1453,8 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       pending = {channel,id:item.id,event,guest}
       console.info('[小X接待] 已识别来信',channel,'条数',channel==='dm'?item.message.split('\n').length:1,'变化至识别ms',woke ? detected-woke : '未计时')
       const mode = channel==='dm' && data.chat_approval_mode || 'manual'
-      if (channel!=='comment') console.info('[小X接待] 会话依据', item.source, '审批', mode)
-      const proof = channel!=='comment' && item.linked==='true' ? createHmac('sha256', desktopWorkspaceToken)
+      console.info('[小X接待] 会话依据', item.source, '审批', mode)
+      const proof = item.linked==='true' ? createHmac('sha256', desktopWorkspaceToken)
         .update(['xcagi-inbox-v2',scope,channel,guest,mode,event,hash(media),item.message.trim()].join(':')).digest('hex') : ''
       return {action:'draft',event,service,owner,channel,guest,proof,media,message:item.message,status:'小X正在生成回复'}
     }
@@ -1285,7 +1464,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       return {status:'正在同步本人会话'}
     }
     if (notes.list) ready.add('comment')
-    const status = [dm.status,notes.status,commentNotice,guests.size ? '仅聊天好友 '+connected+'/'+guests.size : ''].filter(Boolean).join(' · ')
+    const status = [dm.status,notes.status,commentNotice,'粉丝私信自动回',guests.size ? '仅聊天好友 '+connected+'/'+guests.size : ''].filter(Boolean).join(' · ')
     if (lastStatus !== status) console.info('[小X接待]',status)
     lastStatus = status
     armed = Boolean(dm.id && notes.list)

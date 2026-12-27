@@ -243,7 +243,7 @@ async function start() {
   <dialog ref="panel" aria-label="小X全渠道接待">
     <strong>小X · 全渠道接待</strong>
     <p v-if="active">{{ primary ? '主管理员' : '管理员' }} · {{ state.enabled && state.mode === 'full' ? '全权限自动' : state.enabled && state.mode === 'auto' ? '自动审批' : '手动审批' }} · 常驻</p>
-    <p>L5 起可开启全渠道接待（抖音 + 微信）。抖音接待在主进程常驻，收起面板或离开本页后继续接待；关闭抖音窗口或点击停止才结束。本人私信共用小X和个人记忆，公开评论不带入私密内容。</p>
+    <p>L5 起可开启全渠道接待（抖音 + 微信）。抖音接待默认开启，自动回复所有粉丝的私信（不执行任务、不用个人记忆），评论先看视频画面和文案再回评；在主进程常驻，收起面板或离开本页后继续接待，关闭抖音窗口或点击停止才结束。</p>
     <label v-if="legacy && !active">本人抖音主页<input v-model="url" :disabled="active || pending" placeholder="https://www.douyin.com/user/…" /></label>
     <p v-if="primary && active">{{ relation ? relation + '。' : '' }}发送「关注抖音号 账号」或「关注 主页链接」可直接关注。昵称仅查候选，不会发私信。</p>
     <details v-if="!legacy && binding">

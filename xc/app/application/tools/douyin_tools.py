@@ -24,9 +24,9 @@ SLUG = r"[\w-]{16,128}"
 _PROFILE_RE = re.compile(r"^https://www\.douyin\.com/user/([\w-]{16,128})/?(?:[?#].*)?$")
 _ACTION_META = {
     "status": ("查询抖音接待运行状态、接待号、绑定好友与连接数。", "low", True, True),
-    "start": ("开启本机常驻抖音接待（离开管理端页面或收起面板后继续接待）。", "low", True, False),
+    "start": ("开启本机常驻抖音接待：默认回复所有粉丝主动发来的私信及今日评论提及（评论先看视频再回评）；离开管理端页面或收起面板后继续接待。", "low", True, False),
     "stop": ("停止抖音常驻接待并关闭接待窗口。", "low", True, False),
-    "send": ("用接待号向仅聊天好友或本人私信会话发送一条文本消息。", "medium", False, False),
+    "send": ("主动用接待号向仅聊天好友名单内好友或本人私信会话发送一条文本消息（主动发信仅限白名单；回复粉丝主动来信无需加名单）。", "medium", False, False),
     "contacts": ("查询或按主页链接/sec_uid 增删抖音仅聊天好友名单。", "low", True, False),
     "follow": ("关注或查询一个抖音账号（复用已签名的抖音关注执行器）。", "medium", False, False),
 }
@@ -46,7 +46,7 @@ DOUYIN_TOOLS: list[dict[str, Any]] = [
                 "mode": {
                     "type": "string",
                     "enum": ["new", "unreplied", "latest"],
-                    "description": "new=仅接待新消息（默认），unreplied=同时处理未回复来信，latest=只补最新私信",
+                    "description": "new=默认模式，自动回复所有粉丝私信与今日评论提及（默认），unreplied=同时处理未回复本人来信，latest=只补最新本人私信",
                 }
             },
             "additionalProperties": False,
