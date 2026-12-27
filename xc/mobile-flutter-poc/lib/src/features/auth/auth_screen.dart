@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:animations/animations.dart';
 import 'package:flutter/material.dart';
@@ -17,16 +18,7 @@ import '../../policy/mobile_error_policy.dart';
 part 'auth_screen_state.part.dart';
 part 'auth_screen_login_widgets.part.dart';
 part 'auth_screen_agreement_widgets.part.dart';
-
-Future<bool> openMarketRegistration(ExternalUrlLauncher launcher) async {
-  final uri = Uri.parse('${XcagiMobileTopology.marketBaseUrl}/register')
-      .replace(queryParameters: {'source': 'xcagi-mobile'});
-  try {
-    return await launcher(uri);
-  } catch (_) {
-    return false;
-  }
-}
+part 'registration_screen.part.dart';
 
 class AuthScreen extends StatefulWidget {
   const AuthScreen({

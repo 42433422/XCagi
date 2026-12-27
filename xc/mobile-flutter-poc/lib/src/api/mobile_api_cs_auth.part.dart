@@ -135,40 +135,25 @@ abstract class _ApiCsAuthBase extends _ApiGroupsBase {
     required String username,
     required String password,
     required String email,
-    required String industryId,
-    required String budgetRange,
-    required String accountKind,
+    required String verificationCode,
   }) async {
     final json = await postJson(XcagiMobileEndpoints.authRegister, {
       'username': username.trim(),
       'password': password,
       'email': email.trim(),
-      'industry_id': industryId.trim().isEmpty ? '通用' : industryId.trim(),
-      'budget_range': budgetRange.trim(),
-      'account_kind': accountKind.trim(),
+      'verification_code': email.trim().isEmpty ? '' : verificationCode.trim(),
+      'account_kind': 'enterprise',
     });
     return MobileEnvelope.fromJson(json, _asObjectMap);
   }
 
-  Future<Map<String, Object?>> legacyRegister({
-    required String username,
-    required String password,
-    String email = '',
-    String verificationCode = '',
-    String industryId = '',
-    String budgetRange = '',
-    String accountKind = 'enterprise',
-  }) {
-    return postJson(XcagiMobileEndpoints.legacyAuthRegister, {
-      'username': username.trim(),
-      'password': password,
-      'email': email.trim(),
-      'verification_code': verificationCode.trim(),
-      'industry_id': industryId.trim(),
-      'budget_range': budgetRange.trim(),
-      'account_kind':
-          accountKind.trim().isEmpty ? 'enterprise' : accountKind.trim(),
-    });
+  Future<void> sendRegistrationCode(String email) async {
+    final json = await postModstoreJson(
+        XcagiMobileEndpoints.registerEmailCode, {'email': email.trim()});
+    if (json['ok'] != true) {
+      throw MobileApiException(statusCode: 400,
+          message: _errorMessageFromBody(json, 400), body: json);
+    }
   }
 
   Future<Map<String, Object?>> lanAccessRequest({

@@ -438,6 +438,11 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     request.headers.set('X-XCAGI-Client', _config.clientPlatform);
     request.headers.set('X-XCAGI-SKU', MobileBuildConfig.productSku);
 
+    // Public signup must never forward credentials from a previous session.
+    if (path == XcagiMobileEndpoints.registerEmailCode ||
+        path == XcagiMobileEndpoints.authRegister) {
+      return request;
+    }
     final session = requestSession ?? await loadSession();
     final adminShell = uri.origin == 'https://www.${XcagiMobileTopology.productionHost}' &&
         MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind) &&

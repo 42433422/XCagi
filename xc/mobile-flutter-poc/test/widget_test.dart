@@ -2696,10 +2696,15 @@ void main() {
 
     await tester.tap(find.text('账号注册'));
     await tester.pumpAndSettle();
-    expect(opened, [
-      Uri.parse('https://xiu-ci.com/market/register?source=xcagi-mobile'),
-    ]);
+    expect(opened, isEmpty);
     expect(find.byType(DesktopToolWebViewScreen), findsNothing);
+    expect(find.text('创建账号'), findsOneWidget);
+    await tester.tap(find.text('自动生成账号和初始密码'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, startsWith('xc_'));
+    expect(tester.widget<TextField>(find.byType(TextField).at(1)).obscureText, isTrue);
+    await tester.tap(find.text('返回登录'));
+    await tester.pumpAndSettle();
 
     expect(find.text('请输入手机号'), findsNothing);
     expect(find.text('验证码'), findsNothing);

@@ -229,7 +229,7 @@ class _AuthScreenState extends State<AuthScreen> {
       const SizedBox(height: 9),
       OutlinedButton(
         key: const ValueKey('android-register-link'),
-        onPressed: _openRegister,
+        onPressed: _loggingIn ? null : _openRegister,
         style: OutlinedButton.styleFrom(
             minimumSize: const Size.fromHeight(50),
             foregroundColor: Colors.white,
@@ -256,7 +256,7 @@ class _AuthScreenState extends State<AuthScreen> {
                     fontSize: 23)),
             TextButton(
               key: const ValueKey('android-register-link'),
-              onPressed: _openRegister,
+              onPressed: _loggingIn ? null : _openRegister,
               style: TextButton.styleFrom(
                   foregroundColor: colors.brand,
                   padding: const EdgeInsets.symmetric(horizontal: 4)),
@@ -428,7 +428,9 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _openRegister() async {
-    if (await openMarketRegistration(_openExternalUrl)) return;
-    if (mounted) setState(() => _error = '无法打开注册页面，请稍后重试');
+    final signedIn = await openNativeRegistration(Navigator.of(context), _repository,
+        onFirstUse: widget.onFirstUse, openExternalUrl: _openExternalUrl,
+        openLegalDocument: widget.openLegalDocument);
+    if (mounted && signedIn == true) widget.onDone?.call();
   }
 }
