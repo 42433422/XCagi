@@ -429,8 +429,11 @@ def test_preference_application_keeps_failure_contracts(
     monkeypatch.setattr(canonical, "get_user_memory_service", lambda: current)
     application = UserPreferenceApplicationService()
     before = shared_path.read_bytes()
-    with patch.object(canonical.json, "load", side_effect=PermissionError("read denied")):
+    from app.infrastructure.user_memory.json_storage import JsonMemoryStorage
+
+    with patch.object(JsonMemoryStorage, "read", side_effect=PermissionError("read denied")) as denied:
         assert getattr(application, method)(*arguments) == expected
+    denied.assert_called()
     assert shared_path.read_bytes() == before
 
 

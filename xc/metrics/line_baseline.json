@@ -1,5 +1,5 @@
 {
-  "lines": 3123056,
+  "lines": 3122993,
   "updated": "2026-12-27",
-  "note": "Unify workflow reachability and execution gates in xcagi_core"
+  "note": "Rank and reconcile memory once across direct, relationship and employee recall"
 }

@@ -8,6 +8,9 @@ verify_release_core() (
 from json import loads
 from xcagi_core import (
     ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
+    employee_memory_owner, employee_run_source, employee_memory_matches, EMPLOYEE_MEMORY_PREFIX,
+    rank_recall, relation_score, exact_identifiers, exact_matches, relation_walk, relation_mentions,
+    memory_graph, merge_memory_graph, persy_strength,
     child_budget, delta_channel, detect_tool_loop, dispatch_window, employee_flag,
     memory_options, native_error_kind, notice_scope, observation_status, perception_options,
     remaining_scope_budget, task_backoff, task_transition, EventSequence,

@@ -10,6 +10,9 @@ XCAGI compares tool admission and retry against core/src/tools/{approvals,orches
 waits against v2 ThreadActiveFlag and lifecycle handling against app-server-protocol/src/protocol/thread_history.rs,
 request usage against protocol/src/protocol.rs and MCP input envelopes against tools/src/mcp_tool.rs.
 
+Memory retrieval compared with memories/read/src/citations.rs and state runtime memory selection.
+XCAGI keeps governed source revisions, tenant scopes and per-kind retention.
+
 Tool-loop detection adapted from openhands-sdk 1.64.1 (stuck_detector.py).
 The MIT License (MIT)
 
