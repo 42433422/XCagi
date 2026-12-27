@@ -349,7 +349,7 @@ fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
 /// A terminal model attempt is immutable even when the same request returns
 /// through both the provider stream and late receipt reconciliation.
 #[pyfunction]
-fn gateway_terminal(call: &Row<'_>) -> PyResult<bool> {
+pub(crate) fn gateway_terminal(call: &Row<'_>) -> PyResult<bool> {
     let state = dict_field!(call, "state");
     state.hash()?;
     Ok(state.eq(intern!(call.py(), "completed"))? || state.eq(intern!(call.py(), "failed"))?)

@@ -13,6 +13,7 @@ import logging
 import os
 import threading
 
+from app.desktop_runtime.desktop_runtime_paths import is_desktop_mode as _desktop_mode
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -22,15 +23,6 @@ _INTERVAL_SECONDS = 60.0
 _stop = threading.Event()
 _thread: threading.Thread | None = None
 _thread_lock = threading.Lock()
-
-
-def _desktop_mode() -> bool:
-    return (os.environ.get("XCAGI_DESKTOP_MODE") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
 
 
 def _unique_bytes() -> int:

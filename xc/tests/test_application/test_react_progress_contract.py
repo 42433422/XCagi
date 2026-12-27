@@ -6,10 +6,12 @@ import json
 
 import pytest
 
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, canonical_digest
+from app.domain.task_lifecycle.goal_review_models import GoalReview
 from app.domain.task_lifecycle.react_progress import (
     CONTROL_KEY,
     admit_turn,
+    bind_repair,
     ensure_control,
     input_revision,
     note_no_progress,
@@ -18,8 +20,19 @@ from app.domain.task_lifecycle.react_progress import (
     review_signature,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import goal, review
+from tests.fixtures.xiaox_goal_review import receipt as goal_receipt
 from tests.fixtures.xiaox_runtime import Bridge, Store, Transport, completed, receipt
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
+
+
+class _Scripted(Transport):
+    async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
+        self.prepare(len(self.inputs), goal_feedback)
+        async for value in super().stream_turn(
+            text, goal_feedback=goal_feedback, output_schema=output_schema
+        ):
+            yield value
 
 
 @pytest.mark.parametrize("item_id,expected_count", [("repair-item", 1), (None, 0)])
@@ -67,9 +80,8 @@ def test_memory_envelope_can_recover_through_native_tools_and_original_review(se
     store, bridge = Store(), Bridge()
     store.review_missing = True
 
-    class Recovering(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            step = len(self.inputs)
+    class Recovering(_Scripted):
+        def prepare(self, step, goal_feedback):
             if step == 1:
                 self.events = completed(
                     '{"capability":"memory_v2.propose_candidate","params":{"head_fact":"done"}}'
@@ -78,10 +90,6 @@ def test_memory_envelope_can_recover_through_native_tools_and_original_review(se
                 store.rows.append(receipt())
                 store.review_missing = False
                 self.events = completed("实际查询已回读。")
-            async for value in super().stream_turn(
-                text, goal_feedback=goal_feedback, output_schema=output_schema
-            ):
-                yield value
 
     transport = Recovering(store, completed("查询完成，等待核对。"))
     result = asyncio.run(invoke(store, transport, tool_bridge=bridge))
@@ -121,12 +129,12 @@ def test_new_receipt_followed_by_internal_envelope_requests_reply_before_another
     store = Store()
     store.review_missing = True
 
-    class Recovering(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            if len(self.inputs) == 1:
+    class Recovering(_Scripted):
+        def prepare(self, step, goal_feedback):
+            if step == 1:
                 store.rows.append(receipt())
                 self.events = completed('{"capability":"sales.create","params":{}}')
-            elif len(self.inputs) == 2:
+            elif step == 2:
                 feedback = json.loads(goal_feedback)
                 assert feedback["required_channel"] == "reply"
                 assert feedback["new_receipts_require_review"] is True
@@ -134,10 +142,6 @@ def test_new_receipt_followed_by_internal_envelope_requests_reply_before_another
                 assert "tasks" not in feedback["repair_task"]
                 store.review_missing = False
                 self.events = completed("原查询回执已核对。")
-            async for value in super().stream_turn(
-                text, goal_feedback=goal_feedback, output_schema=output_schema
-            ):
-                yield value
 
     transport = Recovering(store, completed("等待查询结果核对。"))
     result = asyncio.run(invoke(store, transport))
@@ -184,16 +188,12 @@ def test_alias_receipts_do_not_make_an_unchanged_pending_tree_progress(setup_run
         calls={},
     )
 
-    class Aliasing(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
+    class Aliasing(_Scripted):
+        def prepare(self, step, goal_feedback):
             alias = copy.deepcopy(original)
-            alias["call_id"] = f"alias-{len(self.inputs)}"
+            alias["call_id"] = f"alias-{step}"
             store.rows.append(alias)
-            self.events = completed(f"第 {len(self.inputs)} 次宣称完成，但未细化原任务。")
-            async for value in super().stream_turn(
-                text, goal_feedback=goal_feedback, output_schema=output_schema
-            ):
-                yield value
+            self.events = completed(f"第 {step} 次宣称完成，但未细化原任务。")
 
     transport = Aliasing(store)
     result = asyncio.run(invoke(store, transport))
@@ -205,27 +205,29 @@ def test_alias_receipts_do_not_make_an_unchanged_pending_tree_progress(setup_run
     assert receipt_facts(store.rows) == receipt_facts([original])
 
 
+def _revising_candidates(setup_runtime, template, *, kind="reply", attempts=10):
+    invoke, _ = setup_runtime
+    store = Store(goal_kind=kind)
+    ids = ["response"] if kind == "reply" else []
+    unmet = goal(store.run.message, kind=kind, status="unmet", evidence_ids=ids)
+    store.reviews = [review(unmet)] * attempts
+
+    class Revising(_Scripted):
+        def prepare(self, step, goal_feedback):
+            self.events = completed(template.format(step + 1))
+
+    transport = Revising(store)
+    mode = "reply" if kind == "reply" else "business"
+    result = asyncio.run(invoke(store, transport, completion_mode=mode))
+    return store, transport, result
+
+
 def test_revised_reply_candidates_remain_eligible_beyond_three_turns_within_original_budget(
     setup_runtime,
 ):
-    from tests.fixtures.xiaox_goal_review import goal, review
-
-    invoke, _ = setup_runtime
-    store = Store(goal_kind="reply")
-    store.reviews = [
-        review(goal(store.run.message, kind="reply", status="unmet", evidence_ids=["response"]))
-    ] * 3
-
-    class Revising(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            self.events = completed(f"Revised candidate {len(self.inputs) + 1}")
-            async for value in super().stream_turn(
-                text, goal_feedback=goal_feedback, output_schema=output_schema
-            ):
-                yield value
-
-    transport = Revising(store)
-    result = asyncio.run(invoke(store, transport, completion_mode="reply"))
+    store, transport, result = _revising_candidates(
+        setup_runtime, "Revised candidate {}", attempts=3
+    )
     # The verifier double performs no metered model request. This exercises the
     # logical repair bound only; physical verifier/model limits remain separate.
     assert result["ok"] and len(transport.inputs) == 4
@@ -238,24 +240,9 @@ def test_revised_reply_candidates_remain_eligible_beyond_three_turns_within_orig
 def test_reworded_business_claims_without_new_evidence_use_existing_loop_recovery(
     setup_runtime, kind
 ):
-    from tests.fixtures.xiaox_goal_review import goal, review
-
-    invoke, _ = setup_runtime
-    store = Store(goal_kind=kind)
-    store.reviews = [
-        review(goal(store.run.message, kind=kind, status="unmet", evidence_ids=[]))
-    ] * 10
-
-    class Rewording(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            self.events = completed(f"已完成原业务操作，第 {len(self.inputs) + 1} 次说明。")
-            async for value in super().stream_turn(
-                text, goal_feedback=goal_feedback, output_schema=output_schema
-            ):
-                yield value
-
-    transport = Rewording(store)
-    result = asyncio.run(invoke(store, transport, completion_mode="business"))
+    store, transport, result = _revising_candidates(
+        setup_runtime, "已完成原业务操作，第 {} 次说明。", kind=kind
+    )
     events = [item.event_type for item in store.run.events]
     assert events.count("runtime.goal.verification.started") == 1
     assert events.count("runtime.recovery.strategy_changed") == 2
@@ -265,24 +252,9 @@ def test_reworded_business_claims_without_new_evidence_use_existing_loop_recover
 
 
 def test_repair_exhaustion_creates_no_extra_dispatch_intent(setup_runtime):
-    from tests.fixtures.xiaox_goal_review import goal, review
-
-    invoke, _ = setup_runtime
-    store = Store(goal_kind="reply")
-    store.reviews = [
-        review(goal(store.run.message, kind="reply", status="unmet", evidence_ids=["response"]))
-    ] * 10
-
-    class Revising(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            self.events = completed(f"Still incomplete candidate {len(self.inputs) + 1}")
-            async for value in super().stream_turn(
-                text, goal_feedback=goal_feedback, output_schema=output_schema
-            ):
-                yield value
-
-    transport = Revising(store)
-    result = asyncio.run(invoke(store, transport, completion_mode="reply"))
+    store, transport, result = _revising_candidates(
+        setup_runtime, "Still incomplete candidate {}"
+    )
     state = store.run.metadata["xiaox_runtime"][CONTROL_KEY]
     assert result["error_code"] == "react_repair_budget_exhausted"
     assert not result["ok"] and not result["reply_completed"]
@@ -427,6 +399,13 @@ def test_unfinished_native_turn_with_settled_model_receipt_blocks_replay_as_unkn
     assert metadata["model_requests"]["settled-original"]["state"] == "completed"
 
 
+def _stall_checkpoint(current, metadata, channel="memory_candidate"):
+    ensure_control(metadata, 24)
+    admit_turn(metadata)
+    note_no_progress(current, metadata, [], channel)
+    admit_turn(metadata)
+
+
 def test_sql_restart_preserves_repair_counters_and_original_budget(trusted_actor):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
@@ -435,13 +414,7 @@ def test_sql_restart_preserves_repair_counters_and_original_budget(trusted_actor
     actor = trusted_actor()
     store, run, grant = make_binding(actor)
 
-    def checkpoint(current, metadata):
-        ensure_control(metadata, 24)
-        admit_turn(metadata)
-        note_no_progress(current, metadata, [], "memory_candidate")
-        admit_turn(metadata)
-
-    store.update(run.run_id, checkpoint, generation=grant.binding.metadata["generation"])
+    store.update(run.run_id, _stall_checkpoint, generation=grant.binding.metadata["generation"])
     before = store.get(run.run_id).metadata[CONTROL_KEY]
     store.close(run.run_id, "waiting_user")
     recovered = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
@@ -479,10 +452,7 @@ def test_committed_hierarchy_changes_review_identity_without_replenishing_sql_bu
         initialize_verification_budget(
             current, metadata, context_window=1000, max_model_calls=24, total_seconds=60
         )
-        ensure_control(metadata, 24)
-        admit_turn(metadata)
-        note_no_progress(current, metadata, [], "reply")
-        admit_turn(metadata)
+        _stall_checkpoint(current, metadata, "reply")
         metadata["goal_format_retry_used"] = True
 
     before = store.update(run.run_id, checkpoint, generation=generation)
@@ -492,35 +462,21 @@ def test_committed_hierarchy_changes_review_identity_without_replenishing_sql_bu
     claimed.add_event("runtime.model.message", data={"hierarchy_digest": "model-claimed-only"})
     assert input_revision(claimed) == original_revision
 
-    proposal = {
-        "expected_version": 0,
-        "parent_node_id": "root",
-        "reason": "细化原目标",
-        "nodes": [
-            {
-                "node_id": "research",
-                "goal": "核对原任务事实",
-                "kind": "composite",
-                "covers": ["original"],
-            }
-        ],
-    }
-    first = store.revise_hierarchy(run.run_id, proposal, generation=generation)
+    def proposal(version, parent, reason, child, goal_text):
+        return {
+            "expected_version": version,
+            "parent_node_id": parent,
+            "reason": reason,
+            "nodes": [
+                {"node_id": child, "goal": goal_text, "kind": "composite", "covers": ["original"]}
+            ],
+        }
+
+    root = proposal(0, "root", "细化原目标", "research", "核对原任务事实")
+    first = store.revise_hierarchy(run.run_id, root, generation=generation)
     assert input_revision(first.run) != original_revision
     assert review_signature(first.run, [], "同一候选回复") != original_signature
-    refined = {
-        "expected_version": 1,
-        "parent_node_id": "research",
-        "reason": "细化原未执行子目标",
-        "nodes": [
-            {
-                "node_id": "detail",
-                "goal": "准备核验所需明细",
-                "kind": "composite",
-                "covers": ["original"],
-            }
-        ],
-    }
+    refined = proposal(1, "research", "细化原未执行子目标", "detail", "准备核验所需明细")
     second = store.revise_hierarchy(run.run_id, refined, generation=generation)
     assert input_revision(second.run) != input_revision(first.run)
     replay = store.revise_hierarchy(run.run_id, refined, generation=generation)
@@ -602,23 +558,22 @@ def test_corrupt_saved_budget_is_rejected_instead_of_replenished():
     assert saved["repair_turns"] == 100 and saved["limits"]["repair"] == 6
 
 
-def test_repair_feedback_preserves_completed_write_and_targets_only_original_read_gap():
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-    from app.domain.task_lifecycle.goal_review_models import GoalReview
-    from app.domain.task_lifecycle.react_progress import bind_repair
-    from tests.fixtures.xiaox_goal_review import goal, review
-    from tests.fixtures.xiaox_goal_review import receipt as goal_receipt
-
+@pytest.fixture
+def repair_context():
     store = Store()
     metadata = store.run.metadata.setdefault("xiaox_runtime", {})
-    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
-    store.run.metadata["runtime_goal_digest"] = store.run.metadata["runtime_goal_contract"][
-        "digest"
-    ]
+    contract = build_goal_contract(store.run)
+    store.run.metadata["runtime_goal_contract"] = contract
+    store.run.metadata["runtime_goal_digest"] = contract["digest"]
+    store.run.metadata["runtime_goal_verification"] = {"report_digest": "original-review"}
     ensure_control(metadata, 24)
+    return store, metadata
+
+
+def test_repair_feedback_preserves_completed_write_and_targets_only_original_read_gap(repair_context):
+    store, metadata = repair_context
     original = goal_receipt("written", read_only=False)
     frozen = copy.deepcopy(original)
-    store.run.metadata["runtime_goal_verification"] = {"report_digest": "original-review"}
     assessed = GoalReview.model_validate(
         review(
             goal("已确认订单", goal_id="written", kind="write"),
@@ -640,20 +595,8 @@ def test_repair_feedback_preserves_completed_write_and_targets_only_original_rea
     assert contract["required_channel"] == "host_tools"
 
 
-def test_repair_feedback_binds_conflict_and_version_to_cited_subtree_only():
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-    from app.domain.task_lifecycle.goal_review_models import GoalReview
-    from app.domain.task_lifecycle.react_progress import bind_repair
-    from tests.fixtures.xiaox_goal_review import goal, review
-    from tests.fixtures.xiaox_goal_review import receipt as goal_receipt
-
-    store = Store()
-    metadata = store.run.metadata.setdefault("xiaox_runtime", {})
-    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
-    store.run.metadata["runtime_goal_digest"] = store.run.metadata["runtime_goal_contract"][
-        "digest"
-    ]
-    ensure_control(metadata, 24)
+def test_repair_feedback_binds_conflict_and_version_to_cited_subtree_only(repair_context):
+    store, metadata = repair_context
     row = goal_receipt("stock")
     row["receipt"]["result_manifest"] = {
         "affected_run_ids": ["upstream", "child-stock", "upstream"],
@@ -662,7 +605,6 @@ def test_repair_feedback_binds_conflict_and_version_to_cited_subtree_only():
     }
     unrelated = goal_receipt("unrelated")
     unrelated["receipt"]["result_manifest"] = {"affected_run_ids": ["unrelated"]}
-    store.run.metadata["runtime_goal_verification"] = {"report_digest": "original-review"}
     assessed = GoalReview.model_validate(review(goal("核对库存", goal_id="stock", status="unmet")))
     first = bind_repair(store.run, metadata, [row, unrelated], grounded_review=assessed)["tasks"][0]
     assert first["affected_run_ids"] == ["child-stock", "upstream"]
@@ -679,21 +621,8 @@ def test_repair_feedback_binds_conflict_and_version_to_cited_subtree_only():
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
-def test_repair_feedback_identifies_partially_missing_cited_evidence(kind):
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-    from app.domain.task_lifecycle.goal_review_models import GoalReview
-    from app.domain.task_lifecycle.react_progress import bind_repair
-    from tests.fixtures.xiaox_goal_review import goal, review
-    from tests.fixtures.xiaox_goal_review import receipt as goal_receipt
-
-    store = Store()
-    metadata = store.run.metadata.setdefault("xiaox_runtime", {})
-    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
-    store.run.metadata["runtime_goal_digest"] = store.run.metadata["runtime_goal_contract"][
-        "digest"
-    ]
-    store.run.metadata["runtime_goal_verification"] = {"report_digest": "original-review"}
-    ensure_control(metadata, 24)
+def test_repair_feedback_identifies_partially_missing_cited_evidence(kind, repair_context):
+    store, metadata = repair_context
     present = goal_receipt("present", read_only=kind == "read")
     assessed = GoalReview.model_validate(
         review(

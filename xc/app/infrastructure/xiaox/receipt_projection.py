@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable
 from typing import Any, NoReturn, cast
 
+from xcagi_core import continuation_refusal, models_closed, reservation_settled
+
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
@@ -578,7 +580,7 @@ def _validate_settled_child_receipts(
 
     for call in calls.values():
         if (
-            not _reservation_settled(call)
+            not reservation_settled(call)
             or receipt_state(call)
             not in {"completed", "failed", "cancelled", "rejected", "blocked"}
             or not (child_id := call.get("child_run_id"))
@@ -618,17 +620,6 @@ def _binding_closed(run: AgentRun, metadata: Any) -> bool:
     )
 
 
-def _reservation_settled(call: Any) -> bool:
-    return isinstance(call, dict) and call.get("reservation_state") == "settled" and call.get("reservation_units") == 0
-
-
-def _models_closed(models: Any) -> bool:
-    return isinstance(models, dict) and all(
-        isinstance(row, dict) and row.get("state") in {"completed", "failed"}
-        for row in models.values()
-    )
-
-
 def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> None:
     """Prove one closed Xiaox failure can resume, under the original SQL run fence."""
     from app.application.agent_orchestrator.task_context import task_id_of_run
@@ -657,7 +648,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
         reject()
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
-    if not _models_closed(models) or not isinstance(calls, dict):
+    if not models_closed(models) or not isinstance(calls, dict):
         reject()
     command = (
         db.query(AgentTaskCommandRecord)
@@ -721,39 +712,8 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
         raise XiaoxBindingError("binding_conflict", "原同步运行尚未安全关闭，不能首次入队")
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
-    if (
-        not _models_closed(models)
-        or metadata.get("model_reconciliation_required")  # All model rows above are terminal.
-        or any(
-            not isinstance(row, dict)
-            or row.get("state") != "returned"
-            or not isinstance(result := row.get("result"), dict)
-            or result.get("execution_state") == "unknown"
-            or result.get("reconciliation_required")
-            for row in requests.values()
-        )
-        or not isinstance(calls, dict)
-        or not calls
-        or not all(map(_reservation_settled, calls.values()))
-    ):
-        raise XiaoxBindingError("reconciliation_required", "原同步请求或调用尚未结清")
-    config = metadata.get("runtime_config") or {}
-    spent = metadata.get("active_seconds", 0)
-    reserved = metadata.get("active_reserved_seconds", 0)
-    if not valid_recovery_time(reserved):
-        raise XiaoxBindingError("runtime_budget_exhausted", "原任务未知活动占额无效")
-    limit = config.get("max_active_seconds") if isinstance(config, dict) else None
-    maximum_calls = config.get("max_model_calls") if isinstance(config, dict) else None
-    if (
-        not valid_recovery_time(spent)
-        or not valid_recovery_time(limit)
-        or not 0 < limit <= 3570
-        or spent + reserved >= limit
-        or type(maximum_calls) is not int
-        or not 0 < maximum_calls <= 1000
-        or len(models) >= maximum_calls
-    ):
-        raise XiaoxBindingError("runtime_budget_exhausted", "原同步运行预算无效或已耗尽")
+    if refusal := continuation_refusal(metadata, requests, models, calls):
+        raise XiaoxBindingError(*refusal)
     goal = XiaoxBindingStore._validate_goal(run, metadata)
     rows = [{"call_id": call_id, **call} for call_id, call in calls.items()]
     if (

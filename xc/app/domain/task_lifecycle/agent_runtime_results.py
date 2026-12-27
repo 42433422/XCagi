@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Literal
 
+from xcagi_core import ACTIVE_STATES, WAITING_STATES, runtime_goal_status, runtime_receipt_status
+
 from app.domain.task_lifecycle.agent_runtime_contract import goal_report_coverage
 from app.domain.task_lifecycle.agent_runtime_result_base import (
     base_runtime_result,
@@ -11,7 +13,7 @@ from app.domain.task_lifecycle.agent_runtime_result_base import (
     withhold_runtime_output,
 )
 from app.domain.task_lifecycle.results import (
-    execution_result_outcome_unknown,
+    StepOutputs,
     execution_result_proven_not_executed,
 )
 from app.domain.task_lifecycle.runtime_hierarchy_feedback import (
@@ -59,13 +61,9 @@ INCOMPLETE_GOAL_MESSAGE = (
     "本轮未通过完整性核验，原任务与回执已保留，请核对后重试。整体目标尚未核验完成。"
 )
 ClassifiedRunStatus = Literal["blocked", "waiting_user", "running", "failed", "completed"]
-WAITING_STATES = frozenset({"waiting_user", "waiting_approval", "pending_approval", "waiting_auth"})
-ACTIVE_STATES = frozenset({"queued", "planning", "running", "retrying", "submitted", "accepted"})
 
 
-def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
-    """Preserve the legacy import while using the authoritative runtime classifier."""
-    return runtime_failure_diagnostics(run, result)
+failure_diagnostics = runtime_failure_diagnostics
 
 
 def classify_runtime_result(
@@ -79,35 +77,28 @@ def classify_runtime_result(
     result.update(
         ok=False, business_completed=False, verified_operations=False, reply_completed=False
     )
-    if result.get("error_code") == "raw_sql_refused":
-        result.update(
-            runtime_status=runtime_status,
-            runtime_completed=runtime_status == "completed",
-            exit_status="blocked",
-            execution_state="blocked",
-            error="当前不开放原始 SQL 执行，已拒绝。",
-            output=str(result.get("output") or "当前不开放原始 SQL 执行或删除数据表。"),
-            goal_response="",
-        )
-        return "blocked"
-    if result.get("error_code") == "tool_evidence_missing":
-        message = "未能调用平台工具核实业务数据，本轮不提供推测结果。请重试。"
-        result.update(
-            runtime_status=runtime_status,
-            runtime_completed=runtime_status == "completed",
-            exit_status="failed",
-            execution_state="failed",
-            error=str(
+    code = result.get("error_code")
+    if code in ("raw_sql_refused", "tool_evidence_missing"):
+        messages = None
+        if code == "raw_sql_refused":
+            status = "blocked"
+            error = "当前不开放原始 SQL 执行，已拒绝。"
+            output = str(result.get("output") or "当前不开放原始 SQL 执行或删除数据表。")
+        else:
+            status = "failed"
+            error = str(
                 result.get("error")
                 or "任务要求查询或操作平台业务数据，但未调用任何平台工具，未取得执行回执，结果未发布。"
-            ),
-            output=message,
-            goal_response="",
-            session_messages=[
-                item for item in result.get("session_messages", []) if item.get("role") == "user"
-            ],
+            )
+            output = "未能调用平台工具核实业务数据，本轮不提供推测结果。请重试。"
+            messages = [m for m in result.get("session_messages", []) if m.get("role") == "user"]
+        result.update(
+            runtime_status=runtime_status, runtime_completed=runtime_status == "completed",
+            exit_status=status, execution_state=status, error=error, output=output, goal_response="",
         )
-        return "failed"
+        if messages is not None:
+            result["session_messages"] = messages
+        return status
     result["business_receipts"] = copy.deepcopy(rows)
     result["tool_calls"] = [
         {
@@ -116,34 +107,18 @@ def classify_runtime_result(
             "args": row.get("params") or {},
             "run_id": row.get("child_run_id"),
             "task_id": row.get("child_task_id"),
-            "success": receipt_state(row) == "completed"
+            "success": (state := receipt_state(row)) == "completed"
             and (row.get("receipt") or {}).get("success") is True,
             "verified": receipt_verified(row, peers=rows),
-            "execution_state": receipt_state(row),
+            "execution_state": state,
         }
         for row in rows
     ]
-    states = {call["execution_state"] for call in result["tool_calls"]}
-    # A successful write claim without host identity/verification may have
-    # committed. Do not promote it to a confirmed effect or allow a replay.
-    unbound_write = any(
-        receipt_state(row) == "completed"
-        and row.get("read_only") is not True
-        and row["receipt"].get("success") is True
-        and not receipt_verified(row)
-        for row in rows
+    status = runtime_receipt_status(
+        result, rows, runtime_status, model_unsettled(metadata),
+        receipt_verified, terminal_read_failure, StepOutputs,
     )
-    # Only terminal host-classified reads can fail without a write to reconcile.
-    # Missing, conflicting or active receipts and unsettled model usage stay fenced.
-    if (
-        runtime_status in {"failed", "completed"}
-        and (not result.get("error_code") or result["error_code"] == "business_read_failed")
-        and ("unknown" in states or (runtime_status == "failed" and "failed" in states))
-        and not model_unsettled(metadata)
-        and not execution_result_outcome_unknown(result, include_execution=True)
-        and not result.get("pending_approval")
-        and terminal_read_failure(rows)
-    ):
+    if status == "business_read_failed":
         result.update(
             exit_status="failed",
             execution_state="failed",
@@ -153,7 +128,7 @@ def classify_runtime_result(
             reconciliation_required=False,
         )
         return "failed"
-    if model_unsettled(metadata) and rows and all(receipt_verified(row) for row in rows):
+    if status == "partial":
         # Keep the original model request fenced without invalidating settled child effects.
         result.update(
             verified_operations=True, model_reconciliation_required=True,
@@ -163,7 +138,7 @@ def classify_runtime_result(
             error="模型计量待确认", output="操作已完成，模型回复中断，无需重复提交。",
         )
         return "blocked"
-    if "unknown" in states or unbound_write or model_unsettled(metadata):
+    if status == "unknown":
         notice = "执行或模型计量结果尚未确定，请核对原任务回执"
         lines = [notice + "。"]
         verified_reads = [
@@ -193,24 +168,20 @@ def classify_runtime_result(
             output=output,
         )
         return "blocked"
-    if states & WAITING_STATES:
-        waiting = [row.get("receipt") or {} for row in rows if receipt_state(row) in WAITING_STATES]
-        clarification = next(
-            (
-                receipt["clarification"]
-                for receipt in waiting
-                if receipt.get("needs_user_input") is True
-                and isinstance(receipt.get("clarification"), dict)
-            ),
-            None,
-        )
+    if status == "waiting_user":
+        pending, clarification = False, None
+        for row, call in zip(rows, result["tool_calls"], strict=True):
+            if call["execution_state"] not in WAITING_STATES:
+                continue
+            receipt = row.get("receipt") or {}
+            needs_input = receipt.get("needs_user_input")
+            pending = pending or bool(receipt.get("pending_approval", not needs_input))
+            if clarification is None and needs_input is True:
+                candidate = receipt.get("clarification")
+                if isinstance(candidate, dict):
+                    clarification = candidate
         result.update(
-            exit_status="waiting_user",
-            execution_state="waiting_user",
-            pending_approval=any(
-                receipt.get("pending_approval", not receipt.get("needs_user_input"))
-                for receipt in waiting
-            ),
+            exit_status=status, execution_state=status, pending_approval=pending,
             output="业务任务正在等待审批或授权，尚未完成。",
         )
         if clarification is not None:
@@ -222,13 +193,13 @@ def classify_runtime_result(
                 output=question,
             )
         return "waiting_user"
-    if states & ACTIVE_STATES:
+    if status == "running":
         result.update(
             exit_status="running", execution_state="running", output="业务任务仍在执行，尚未完成。"
         )
         return "running"
-    if metadata.get("waiting_input"):
-        question = str((metadata.get("waiting_input") or {}).get("question") or "请补充任务信息")
+    if waiting := metadata.get("waiting_input"):
+        question = str(waiting.get("question") or "请补充任务信息")
         result.update(
             exit_status="waiting_user",
             execution_state="waiting_user",
@@ -237,9 +208,6 @@ def classify_runtime_result(
             output=question,
         )
         return "waiting_user"
-    verified_rows = [
-        row for row, call in zip(rows, result["tool_calls"], strict=True) if call["verified"]
-    ]
     report = metadata.get("goal_verification")
     if not isinstance(report, dict):
         report = {}
@@ -255,32 +223,11 @@ def classify_runtime_result(
         coverage = {**coverage, "completed": False}
     result["goal_coverage"] = coverage
     unavailable_plan = result.pop("plan_unavailable", "")
-    # Historic failures only cease to block when their *own* receipt proves
-    # no side effect and the full original goal is independently verified.
-    # A failed write with an unknown effect remains non-replayable.
-    terminal_failures = [
-        row
-        for row in rows
-        if receipt_state(row) in {"cancelled", "rejected"}
-        or (receipt_state(row) == "failed" and row.get("read_only") is not True)
-    ]
-    result["verified_operations"] = bool(verified_rows) and all(
-        (row.get("receipt") or {}).get("success") is not True or row in verified_rows
-        for row in rows
+    status, verified = runtime_goal_status(
+        result, rows, result["tool_calls"], runtime_status, coverage,
+        reviewed_output, execution_result_proven_not_executed,
     )
-
-    if (
-        any(row.get("read_only") is not True for row in verified_rows)
-        and terminal_failures
-        and not (
-            coverage["completed"]
-            and all(
-                receipt_state(row) == "failed"
-                and execution_result_proven_not_executed(row.get("receipt") or {})
-                for row in terminal_failures
-            )
-        )
-    ):
+    if status == "partial":
         # No-effect receipts alone do not authorize recovery of an unverified goal.
         # Receipt projection separately fences continuation on newly settled children.
         result.update(
@@ -294,10 +241,7 @@ def classify_runtime_result(
             output="部分业务写入已确认，后续操作未完成；请核对原任务回执，勿重复提交。",
         )
         return "blocked"
-    mode = str(coverage["mode"])
-    if runtime_status != "completed" and (
-        not coverage["completed"] or mode == "reply" or runtime_status in {"cancelled", "paused"}
-    ):
+    if status == "runtime_failure":
         result.update(
             exit_status=runtime_status or "failed",
             execution_state="failed",
@@ -307,10 +251,8 @@ def classify_runtime_result(
             output="本轮运行尚未完成，未确认任务完成。",
         )
         return "failed"
-    missing = coverage.get("error_code")
-    if missing in {"empty_reply", "read_answer_mismatch"} or (
-        coverage["completed"] and mode == "reply" and not reviewed_output.strip()
-    ):
+    if status == "reply_failure":
+        missing = coverage.get("error_code")
         result.update(
             exit_status=missing or "empty_reply", execution_state="failed",
             error=coverage["errors"][0] if missing else "模型轮次没有返回可交付的回复",
@@ -320,21 +262,21 @@ def classify_runtime_result(
         if missing:
             result.update(error_code=missing, goal_response="")
         return "failed"
-    if not coverage["completed"] and coverage.get("basis") == "receipts":
-        if coverage.get("error_code") == "attachment_evidence_missing":
-            message = coverage["errors"][0]
-            withhold_runtime_output(result, status="blocked", error=message)
-            result.update(error_code=coverage["error_code"], goal_response="", output=message)
-            return "blocked"
-        read_failure = bool(rows) and all(row.get("read_only") is True for row in rows)
-        message = read_failure_message(rows) if read_failure else "未取得完整的执行回执，任务未完成。"
+    if status == "attachment_evidence_missing":
+        message = coverage["errors"][0]
+        withhold_runtime_output(result, status="blocked", error=message)
+        result.update(error_code=status, goal_response="", output=message)
+        return "blocked"
+    if status in {"business_read_failed", "execution_receipt_missing"}:
+        message = (read_failure_message(rows) if status == "business_read_failed"
+                   else "未取得完整的执行回执，任务未完成。")
         result.update(
             exit_status="failed", execution_state="failed", error=message, output=message,
-            error_code="business_read_failed" if read_failure else "execution_receipt_missing",
+            error_code=status,
         )
         return "failed"
-    if not coverage["completed"]:
-        feedback = str((report or {}).get("feedback") or "原始目标仍需逐项核对。")
+    if status == "goal_verification_required":
+        feedback = str(report.get("feedback") or "原始目标仍需逐项核对。")
         result.update(
             exit_status="goal_verification_required",
             execution_state="blocked",
@@ -346,14 +288,14 @@ def classify_runtime_result(
             ),
             goal_response=reviewed_output,
             verification_feedback=feedback,
-            retryable=isinstance(report, dict)
-            and report.get("status") in {"needs_work", "unavailable"},
+            retryable=report.get("status") in {"needs_work", "unavailable"},
         )
         return "blocked"
+    mode = str(coverage["mode"])
     result["goal_response"] = reviewed_output
     if mode == "business" and (runtime_status != "completed" or not reviewed_output.strip()):
         result.update(
-            output=f"已收到 {len(verified_rows)} 项成功的执行回执。",
+            output=f"已收到 {verified} 项成功的执行回执。",
             runtime_error=result.pop("error", ""),
             runtime_error_code=result.pop("error_code", ""),
         )

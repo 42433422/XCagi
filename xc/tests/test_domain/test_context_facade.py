@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.domain.conversation.services.context.context_facade import (
+    ChatContext,
     ContextDecision,
     ContextFacade,
     ContextFacadeContainer,
@@ -22,12 +23,37 @@ from app.domain.conversation.services.context.context_facade import (
 )
 from app.domain.conversation.services.context.intent_context import (
     AdoptionReason,
+    IntentContext,
     PendingIntent,
 )
 
-# ---------------------------------------------------------------------------
-# IntentResult
-# ---------------------------------------------------------------------------
+
+def _facade(pending=None, *, duplicate=(False, None, False)):
+    intents, chat = MagicMock(), MagicMock()
+    intents.get_pending.return_value = pending
+    chat.is_duplicate.return_value = duplicate
+    return ContextFacade(intent_context=intents, chat_context=chat)
+
+
+def test_real_pending_user_isolation_and_slot_merge():
+    facade = ContextFacade(intent_context=IntentContext(), chat_context=ChatContext())
+    pending = PendingIntent(
+        "shipment_generate", {"unit_name": "Co"}, ["quantity_tins"], turn_count=3
+    )
+    facade.intent_context.set_pending("A", pending)
+    greeting = IntentResult("greeting", None, {}, is_greeting=True)
+    assert facade._make_decision("A", "你好", greeting).pending_to_preserve is pending
+    other = IntentResult("products", None, {})
+    assert facade._make_decision("A", "产品", other).action == ProcessingAction.INTENT_SWITCH_QUERY
+    assert facade._make_decision("B", "产品", other).reason == "new_intent"
+    values = {"model_number": "M", "tin_spec": "S", "quantity_tins": 0}
+    update = IntentResult(pending.intent, None, values)
+    decision = facade._make_decision("A", "补充", update)
+    assert decision.action == ProcessingAction.SLOT_FILL
+    assert decision.merged_slots == {"unit_name": "Co", **values}
+    values["quantity_tins"] = 2
+    assert facade._make_decision("A", "两桶", update).action == ProcessingAction.TOOL_CALL
+    assert pending.slots == {"unit_name": "Co"}
 
 
 class TestIntentResult:
@@ -43,11 +69,6 @@ class TestIntentResult:
         assert r.source == "unknown"
 
 
-# ---------------------------------------------------------------------------
-# ProcessingResult
-# ---------------------------------------------------------------------------
-
-
 class TestProcessingResult:
     def test_defaults(self):
         r = ProcessingResult(action=ProcessingAction.AI_RESPONSE, text="hi", data={})
@@ -56,17 +77,9 @@ class TestProcessingResult:
         assert r.cached_response is None
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: duplicate detection
-# ---------------------------------------------------------------------------
-
-
 class TestProcessDuplicate:
     def test_exact_duplicate_returns_cached(self):
-        mock_ic = MagicMock()
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (True, "cached response", True)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade(duplicate=(True, "cached response", True))
 
         ir = IntentResult(primary_intent="test", tool_key=None, slots={})
         result = facade.process("user1", "hello", ir)
@@ -75,10 +88,7 @@ class TestProcessDuplicate:
         assert result.cached_response == "cached response"
 
     def test_semantic_duplicate(self):
-        mock_ic = MagicMock()
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (True, "cached", False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade(duplicate=(True, "cached", False))
 
         ir = IntentResult(primary_intent="test", tool_key=None, slots={})
         result = facade.process("user1", "hello", ir)
@@ -86,18 +96,9 @@ class TestProcessDuplicate:
         assert result.is_duplicate is True
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: greeting
-# ---------------------------------------------------------------------------
-
-
 class TestProcessGreeting:
     def test_greeting_no_pending(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(primary_intent="greeting", tool_key=None, slots={}, is_greeting=True)
         result = facade.process("user1", "你好", ir)
@@ -107,14 +108,10 @@ class TestProcessGreeting:
         assert result.text  # non-empty greeting
 
     def test_greeting_with_pending(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(
             intent="shipment_generate", slots={}, missing_slots=["unit_name"], source="test"
         )
-        mock_ic.get_pending.return_value = pending
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade(pending)
 
         ir = IntentResult(primary_intent="greeting", tool_key=None, slots={}, is_greeting=True)
         with patch.object(facade, "_notify_pending_preserved"):
@@ -123,18 +120,9 @@ class TestProcessGreeting:
         assert result.pending_intent is not None
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: goodbye
-# ---------------------------------------------------------------------------
-
-
 class TestProcessGoodbye:
     def test_goodbye(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(primary_intent="goodbye", tool_key=None, slots={}, is_goodbye=True)
         result = facade.process("user1", "再见", ir)
@@ -142,18 +130,9 @@ class TestProcessGoodbye:
         assert "再见" in result.text
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: help
-# ---------------------------------------------------------------------------
-
-
 class TestProcessHelp:
     def test_help(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(primary_intent="help", tool_key=None, slots={}, is_help=True)
         result = facade.process("user1", "帮助", ir)
@@ -161,21 +140,12 @@ class TestProcessHelp:
         assert "XCAGI" in result.text
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: confirmation with pending
-# ---------------------------------------------------------------------------
-
-
 class TestProcessConfirmation:
     def test_confirmed_pending_triggers_tool_call(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(
             intent="shipment_generate", slots={"unit_name": "Co"}, missing_slots=[], source="test"
         )
-        mock_ic.get_pending.return_value = pending
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade(pending)
 
         ir = IntentResult(
             primary_intent="shipment_generate", tool_key=None, slots={}, is_confirmation=True
@@ -184,21 +154,12 @@ class TestProcessConfirmation:
         assert result.action == ProcessingAction.TOOL_CALL
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: negation with pending
-# ---------------------------------------------------------------------------
-
-
 class TestProcessNegation:
     def test_negated_with_pending(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(
             intent="shipment_generate", slots={}, missing_slots=["unit_name"], source="test"
         )
-        mock_ic.get_pending.return_value = pending
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade(pending)
 
         ir = IntentResult(
             primary_intent="negation", tool_key=None, slots={}, is_negation_intent=True
@@ -208,18 +169,9 @@ class TestProcessNegation:
         assert "取消" in result.text
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: slot fill
-# ---------------------------------------------------------------------------
-
-
 class TestProcessSlotFill:
     def test_missing_slots_triggers_slot_fill(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(
             primary_intent="shipment_generate",
@@ -233,7 +185,7 @@ class TestProcessSlotFill:
             missing_slots=["model_number", "tin_spec", "quantity_tins"],
             source="test",
         )
-        mock_ic.should_adopt_new_intent.return_value = (
+        facade.intent_context.should_adopt_new_intent.return_value = (
             True,
             AdoptionReason.MERGE_SLOTS,
             merged_pending,
@@ -251,18 +203,9 @@ class TestProcessSlotFill:
         assert result.action == ProcessingAction.SLOT_FILL
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: tool call (all slots filled)
-# ---------------------------------------------------------------------------
-
-
 class TestProcessToolCall:
     def test_all_slots_filled(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(
             primary_intent="shipment_generate",
@@ -279,37 +222,24 @@ class TestProcessToolCall:
         assert "发货单" in result.text
 
     def test_no_intent_falls_to_ai_response(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(primary_intent=None, tool_key=None, slots={})
         result = facade.process("user1", "随机消息", ir)
         assert result.action == ProcessingAction.AI_RESPONSE
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: intent switch query
-# ---------------------------------------------------------------------------
-
-
 class TestProcessIntentSwitch:
     def test_switch_requested(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(
             intent="shipment_generate", slots={}, missing_slots=["unit_name"], source="test"
         )
-        mock_ic.get_pending.return_value = pending
-        mock_ic.should_adopt_new_intent.return_value = (
+        facade = _facade(pending)
+        facade.intent_context.should_adopt_new_intent.return_value = (
             True,
             AdoptionReason.SWITCH_REQUESTED,
             pending,
         )
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
 
         ir = IntentResult(primary_intent="product_query", tool_key=None, slots={"keyword": "test"})
         result = facade.process("user1", "查产品", ir)
@@ -317,26 +247,17 @@ class TestProcessIntentSwitch:
         assert "切换" in result.text
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process: preserved intent
-# ---------------------------------------------------------------------------
-
-
 class TestProcessPreservedIntent:
     def test_preserved_intent_greeting(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(
             intent="shipment_generate", slots={}, missing_slots=["unit_name"], source="test"
         )
-        mock_ic.get_pending.return_value = pending
-        mock_ic.should_adopt_new_intent.return_value = (
+        facade = _facade(pending)
+        facade.intent_context.should_adopt_new_intent.return_value = (
             False,
             AdoptionReason.INTENT_PRESERVED,
             None,
         )
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
 
         ir = IntentResult(primary_intent="greeting", tool_key=None, slots={}, is_greeting=True)
         with patch.object(facade, "_notify_pending_preserved"):
@@ -344,164 +265,111 @@ class TestProcessPreservedIntent:
         assert result.action == ProcessingAction.GREETING
 
     def test_preserved_intent_tool_call(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(
             intent="shipment_generate", slots={"unit_name": "Co"}, missing_slots=[], source="test"
         )
-        mock_ic.get_pending.return_value = pending
-        mock_ic.should_adopt_new_intent.return_value = (
+        facade = _facade(pending)
+        facade.intent_context.should_adopt_new_intent.return_value = (
             False,
             AdoptionReason.INTENT_PRESERVED,
             None,
         )
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
 
         ir = IntentResult(primary_intent="some_intent", tool_key=None, slots={})
         result = facade.process("user1", "补充信息", ir)
         assert result.action == ProcessingAction.TOOL_CALL
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — update_pending_with_slots
-# ---------------------------------------------------------------------------
-
-
 class TestUpdatePendingWithSlots:
     def test_merges_slots(self):
-        mock_ic = MagicMock()
-        mock_ic.merge_slots.return_value = PendingIntent(
+        facade = _facade()
+        facade.intent_context.merge_slots.return_value = PendingIntent(
             intent="test", slots={"a": "1"}, missing_slots=[], source="test"
         )
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
 
         result = facade.update_pending_with_slots("user1", {"a": "1"})
         assert result is not None
-        mock_ic.merge_slots.assert_called_once_with("user1", {"a": "1"})
-
-
-# ---------------------------------------------------------------------------
-# ContextFacade — confirm_pending
-# ---------------------------------------------------------------------------
+        facade.intent_context.merge_slots.assert_called_once_with("user1", {"a": "1"})
 
 
 class TestConfirmPending:
     def test_confirms(self):
-        mock_ic = MagicMock()
         pending = PendingIntent(intent="test", slots={}, missing_slots=[], source="test")
-        mock_ic.get_pending.return_value = pending
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
+        facade = _facade(pending)
 
         result = facade.confirm_pending("user1")
         assert result is not None
-        mock_ic.clear_pending.assert_called_once_with("user1")
+        facade.intent_context.clear_pending.assert_called_once_with("user1")
 
     def test_no_pending(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
+        facade = _facade()
 
         result = facade.confirm_pending("user1")
         assert result is None
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — cancel_pending
-# ---------------------------------------------------------------------------
-
-
 class TestCancelPending:
     def test_cancels(self):
-        mock_ic = MagicMock()
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
+        facade = _facade()
         facade.cancel_pending("user1")
-        mock_ic.clear_pending.assert_called_once_with("user1")
-
-
-# ---------------------------------------------------------------------------
-# ContextFacade — get_context_summary
-# ---------------------------------------------------------------------------
+        facade.intent_context.clear_pending.assert_called_once_with("user1")
 
 
 class TestGetContextSummary:
     def test_returns_summary(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending_summary.return_value = {"intent": "test"}
-        mock_cc = MagicMock()
-        mock_cc.get_history_summary.return_value = {"turns": 5}
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
+        facade.intent_context.get_pending_summary.return_value = {"intent": "test"}
+        facade.chat_context.get_history_summary.return_value = {"turns": 5}
 
         result = facade.get_context_summary("user1")
         assert "pending" in result
         assert "history" in result
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — _get_required_slots
-# ---------------------------------------------------------------------------
-
-
 class TestGetRequiredSlots:
     def test_known_intent(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         slots = facade._get_required_slots("shipment_generate")
         assert "unit_name" in slots
 
     def test_unknown_intent(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         slots = facade._get_required_slots("unknown_intent")
         assert slots == []
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — _build_followup_question
-# ---------------------------------------------------------------------------
-
-
 class TestBuildFollowupQuestion:
     def test_no_missing_slots(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         q = facade._build_followup_question("test", [], {})
         assert "更多信息" in q
 
     def test_priority_slot(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         q = facade._build_followup_question("shipment_generate", ["unit_name"], {})
         assert "客户" in q
 
     def test_non_priority_slot(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         q = facade._build_followup_question("product_query", ["keyword"], {})
         assert "keyword" in q
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — _get_action_description
-# ---------------------------------------------------------------------------
-
-
 class TestGetActionDescription:
     def test_known_intent(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         desc = facade._get_action_description("shipment_generate", {"unit_name": "Co"})
         assert "Co" in desc
 
     def test_unknown_intent(self):
-        facade = ContextFacade(intent_context=MagicMock(), chat_context=MagicMock())
+        facade = _facade()
         desc = facade._get_action_description("unknown", {})
         assert "unknown" in desc
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — _notify_pending_preserved
-# ---------------------------------------------------------------------------
-
-
 class TestNotifyPendingPreserved:
     def test_no_notifier(self):
-        mock_ic = MagicMock()
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
+        facade = _facade()
         facade._notifier = None
         pending = PendingIntent(intent="test", slots={}, missing_slots=[], source="test")
         # Should not raise
@@ -509,8 +377,7 @@ class TestNotifyPendingPreserved:
 
     def test_with_notifier(self):
         mock_notifier = MagicMock()
-        mock_ic = MagicMock()
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
+        facade = _facade()
         facade._notifier = mock_notifier
         pending = PendingIntent(intent="test", slots={}, missing_slots=[], source="test")
         facade._notify_pending_preserved("user1", pending, "greeting")
@@ -519,17 +386,11 @@ class TestNotifyPendingPreserved:
     def test_notifier_error(self):
         mock_notifier = MagicMock()
         mock_notifier.notify_pending_preserved.side_effect = RuntimeError("fail")
-        mock_ic = MagicMock()
-        facade = ContextFacade(intent_context=mock_ic, chat_context=MagicMock())
+        facade = _facade()
         facade._notifier = mock_notifier
         pending = PendingIntent(intent="test", slots={}, missing_slots=[], source="test")
         # Should not raise
         facade._notify_pending_preserved("user1", pending, "greeting")
-
-
-# ---------------------------------------------------------------------------
-# ContextFacadeContainer
-# ---------------------------------------------------------------------------
 
 
 class TestContextFacadeContainer:
@@ -552,11 +413,6 @@ class TestContextFacadeContainer:
         assert a is not b
 
 
-# ---------------------------------------------------------------------------
-# get_context_facade
-# ---------------------------------------------------------------------------
-
-
 class TestGetContextFacade:
     def test_returns_facade(self):
         ContextFacadeContainer.reset()
@@ -564,19 +420,10 @@ class TestGetContextFacade:
         assert isinstance(facade, ContextFacade)
 
 
-# ---------------------------------------------------------------------------
-# ContextFacade — process with response_text caching
-# ---------------------------------------------------------------------------
-
-
 class TestProcessWithResponseText:
     def test_response_text_cached(self):
-        mock_ic = MagicMock()
-        mock_ic.get_pending.return_value = None
-        mock_cc = MagicMock()
-        mock_cc.is_duplicate.return_value = (False, None, False)
-        facade = ContextFacade(intent_context=mock_ic, chat_context=mock_cc)
+        facade = _facade()
 
         ir = IntentResult(primary_intent="help", tool_key=None, slots={}, is_help=True)
         result = facade.process("user1", "帮助", ir, response_text="AI response")
-        mock_cc.add_turn.assert_called_once()
+        facade.chat_context.add_turn.assert_called_once()

@@ -807,7 +807,110 @@ fn run_execution(
     .into())
 }
 
+#[pyfunction]
+fn reservation_settled(call: &Value<'_>) -> PyResult<bool> {
+    let Ok(row) = call.cast::<PyDict>() else {
+        return Ok(false);
+    };
+    Ok(
+        dict_field!(row, "reservation_state").eq(intern!(row.py(), "settled"))?
+            && dict_field!(row, "reservation_units").eq(0)?,
+    )
+}
+
+#[pyfunction]
+fn models_closed(models: &Value<'_>) -> PyResult<bool> {
+    let Ok(records) = models.cast::<PyDict>() else {
+        return Ok(false);
+    };
+    for (_, item) in records {
+        let Ok(row) = item.cast::<PyDict>() else {
+            return Ok(false);
+        };
+        if !crate::request::gateway_terminal(row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Like Codex rollout_reconstruction, resume from a complete checkpoint only.
+/// A synchronous handoff must also have settled the entire original ledger.
+#[pyfunction]
+fn continuation_refusal(
+    metadata: &Dict<'_>,
+    requests: &Dict<'_>,
+    models: &Value<'_>,
+    calls: &Value<'_>,
+) -> PyResult<Option<(&'static str, &'static str)>> {
+    use crate::review_schedule::valid_recovery_time;
+    let unsettled = Some(("reconciliation_required", "原同步请求或调用尚未结清"));
+    if !models_closed(models)?
+        || dict_field!(metadata, "model_reconciliation_required").is_truthy()?
+    {
+        return Ok(unsettled);
+    }
+    for (_, item) in requests {
+        let Ok(row) = item.cast::<PyDict>() else {
+            return Ok(unsettled);
+        };
+        let Ok(result) = dict_field!(row, "result").cast_into::<PyDict>() else {
+            return Ok(unsettled);
+        };
+        if !dict_field!(row, "state").eq(intern!(row.py(), "returned"))?
+            || dict_field!(&result, "execution_state").eq(intern!(row.py(), "unknown"))?
+            || dict_field!(&result, "reconciliation_required").is_truthy()?
+        {
+            return Ok(unsettled);
+        }
+    }
+    let Ok(calls) = calls.cast::<PyDict>() else {
+        return Ok(unsettled);
+    };
+    if calls.is_empty() {
+        return Ok(unsettled);
+    }
+    for (_, call) in calls {
+        if !reservation_settled(&call)? {
+            return Ok(unsettled);
+        }
+    }
+    let py = metadata.py();
+    let zero = 0_i32.into_pyobject(py)?.into_any();
+    let reserved = metadata
+        .get_item(intern!(py, "active_reserved_seconds"))?
+        .unwrap_or_else(|| zero.clone());
+    let exhausted = "runtime_budget_exhausted";
+    if !valid_recovery_time(&reserved)? {
+        return Ok(Some((exhausted, "原任务未知活动占额无效")));
+    }
+    let budget = Some((exhausted, "原同步运行预算无效或已耗尽"));
+    let Some(config) = child(metadata, "runtime_config")? else {
+        return Ok(budget);
+    };
+    let spent = metadata
+        .get_item(intern!(py, "active_seconds"))?
+        .unwrap_or(zero);
+    let limit = dict_field!(&config, "max_active_seconds");
+    let count = dict_field!(&config, "max_model_calls");
+    if !valid_recovery_time(&spent)?
+        || !valid_recovery_time(&limit)?
+        || limit.le(0)?
+        || limit.gt(3570)?
+        || spent.add(&reserved)?.ge(limit)?
+        || !count.is_exact_instance_of::<PyInt>()
+        || count.le(models.len()?)?
+        || count.gt(1000)?
+    {
+        return Ok(budget);
+    }
+    Ok(None)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(reservation_settled, m)?)?;
+    m.add_function(wrap_pyfunction!(models_closed, m)?)?;
+    m.add_function(wrap_pyfunction!(continuation_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(raw_execution, m)?)?;
     m.add_function(wrap_pyfunction!(run_execution, m)?)?;
     m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;

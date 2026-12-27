@@ -9,6 +9,7 @@ import pytest
 
 from app.application.agent_orchestrator import stale_run_reconciler, step_execution
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+from app.domain.task_lifecycle.control import SessionBook
 from app.infrastructure.xiaox.receipt_projection import (
     refresh_xiaox_receipts,
     resume_ready_xiaox_runs,
@@ -16,6 +17,21 @@ from app.infrastructure.xiaox.receipt_projection import (
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
+
+
+def _refresh_parent(state):
+    return refresh_xiaox_receipts(state.repository.get(state.parent_id), repository=state.repository)
+
+
+def _resume_once(state):
+    assert resume_ready_xiaox_runs(repository=state.repository) == 1
+    assert resume_ready_xiaox_runs(repository=state.repository) == 0
+
+
+def _assert_completed_once(state):
+    parent = state.drain(state.parent_id)
+    assert parent.status == "completed", parent.final_output
+    assert state.effect_count() == state.resume_count == 1
 
 
 @pytest.mark.parametrize("outcome", ["completed", "unknown"])
@@ -172,11 +188,8 @@ def test_failed_wakeup_commit_is_recovered_once_after_repository_reopen(receipt_
     assert state.effect_count() == 1 and state.resume_count == 0
 
     monkeypatch.setattr(state.queue, "enqueue_in_session", enqueue)
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    parent = state.drain(state.parent_id)
-    assert parent.status == "completed", parent.final_output
-    assert state.effect_count() == state.resume_count == 1
+    _resume_once(state)
+    _assert_completed_once(state)
 
 
 def test_two_scanners_enqueue_one_continuation_from_the_same_sql_parent(receipt_task, monkeypatch):
@@ -208,9 +221,7 @@ def test_two_scanners_enqueue_one_continuation_from_the_same_sql_parent(receipt_
     assert len(parent.metadata["runtime_requests"]) == 1
     assert state.queue.get(parent.run_id).state == "queued"
     assert state.effect_count() == 1 and state.resume_count == 0
-    parent = state.drain(state.parent_id)
-    assert parent.status == "completed", parent.final_output
-    assert state.effect_count() == state.resume_count == 1
+    _assert_completed_once(state)
 
 
 def test_restart_preserves_pending_readback_and_wakes_the_original_parent(
@@ -233,9 +244,7 @@ def test_restart_preserves_pending_readback_and_wakes_the_original_parent(
     state.complete_child()
     child = state.repository.get(state.child_id)
     assert child.status == "blocked" and child.metadata["recovery"]["state"] == "result_pending"
-    parent = refresh_xiaox_receipts(
-        state.repository.get(state.parent_id), repository=state.repository
-    )
+    parent = _refresh_parent(state)
     assert parent.status == "running" and state.queue.get(parent.run_id).state == "waiting_approval"
     before = parent.to_dict()
 
@@ -251,11 +260,8 @@ def test_restart_preserves_pending_readback_and_wakes_the_original_parent(
     assert child.status == "completed"
 
     # The dispatcher scan resumes without another user message or result GET.
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    parent = state.drain(state.parent_id)
-    assert parent.status == "completed", parent.final_output
-    assert state.resume_count == state.effect_count() == 1
+    _resume_once(state)
+    _assert_completed_once(state)
     assert len(state.repository.get(state.child_id).tool_calls) == 1
 
 
@@ -266,9 +272,7 @@ def test_parked_queue_label_alone_cannot_exempt_an_interrupted_parent(
     state = receipt_task
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
     state.complete_child()
-    parent = refresh_xiaox_receipts(
-        state.repository.get(state.parent_id), repository=state.repository
-    )
+    parent = _refresh_parent(state)
     assert parent.status == "running"
     if tamper == "goal":
 
@@ -309,9 +313,7 @@ def test_parked_queue_label_alone_cannot_exempt_an_interrupted_parent(
 
 def _synchronous_parent_with_settled_child(state):
     state.complete_child()
-    parent = refresh_xiaox_receipts(
-        state.repository.get(state.parent_id), repository=state.repository
-    )
+    parent = _refresh_parent(state)
     assert parent.status == "running"
     assert parent.final_output["xiaox_result"]["exit_status"] == "continuation_pending"
     assert state.queue.get(state.parent_id) is None
@@ -334,8 +336,7 @@ def _new_state_transitions(current, previous):
 def test_synchronous_parent_first_queue_resumes_original_thread_once(receipt_task):
     state = receipt_task
     original = _synchronous_parent_with_settled_child(state)
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
+    _resume_once(state)
     queued = state.repository.get(state.parent_id)
     assert queued.status == state.queue.get(state.parent_id).state == "queued"
     assert state.queue.get(state.parent_id).execution_count == 0
@@ -363,8 +364,6 @@ def test_synchronous_parent_first_queue_resumes_original_thread_once(receipt_tas
 
 
 def _continuation_snapshot(state, *, keep_timestamp=False):
-    from app.domain.task_lifecycle.control import SessionBook
-
     parent = state.repository.get(state.parent_id).to_dict()
     if not keep_timestamp:
         # A genuine receipt refresh may touch its cache timestamp. All state,
@@ -385,9 +384,7 @@ def _continuation_snapshot(state, *, keep_timestamp=False):
 def test_deleted_original_queue_is_not_a_first_synchronous_admission(receipt_task):
     state = receipt_task
     state.complete_child()
-    parent = refresh_xiaox_receipts(
-        state.repository.get(state.parent_id), repository=state.repository
-    )
+    parent = _refresh_parent(state)
     assert parent.status == "running"
     assert parent.final_output["xiaox_result"]["exit_status"] == "continuation_pending"
     assert state.queue.get(parent.run_id).state == "waiting_approval"
@@ -405,8 +402,6 @@ def test_deleted_original_queue_is_not_a_first_synchronous_admission(receipt_tas
     "pending", ["effect", "cancel", "pause", "model_reserved", "model_unknown", "coordinator"]
 )
 def test_first_synchronous_queue_preserves_independent_gates(receipt_task, pending):
-    from app.domain.task_lifecycle.control import SessionBook
-
     state = receipt_task
     _synchronous_parent_with_settled_child(state)
     if pending == "effect":
@@ -437,36 +432,45 @@ def test_first_synchronous_queue_preserves_independent_gates(receipt_task, pendi
     assert state.resume_count == 0 and state.effect_count() == 1
 
 
-@pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
-def test_first_synchronous_queue_insert_rolls_back_before_a_single_retry(receipt_task, monkeypatch):
-    from app.db.models.agent import AgentRunRecord
-    from app.domain.task_lifecycle.control import SessionBook
-
-    state = receipt_task
-    _synchronous_parent_with_settled_child(state)
+def _assert_insert_rollback(state, monkeypatch, *, before_insert=None, after_insert=None):
+    """Capture the exact SQL snapshot before the first queue write and verify rollback."""
     enqueue = state.queue.enqueue_in_session
     observed = []
 
-    def interrupt_first_insert(db, run, **kwargs):
+    def observe(db, run, **kwargs):
         assert kwargs.get("require_new") is True
+        if before_insert:
+            before_insert()
         before = _continuation_snapshot(state, keep_timestamp=True)
-        enqueue(db, run, **kwargs)
+        result = enqueue(db, run, **kwargs)
         assert db.get(AgentTaskExecutionRecord, state.parent_id).state == "queued"
+        observed.append(before)
+        if after_insert:
+            after_insert(db, before)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.queue, "enqueue_in_session", observe)
+        assert resume_ready_xiaox_runs(repository=state.repository) == 0
+        assert len(observed) == 1
+        assert _continuation_snapshot(state, keep_timestamp=True) == observed[0]
+
+
+@pytest.mark.parametrize("receipt_task", [{"queued_parent": False}], indirect=True)
+def test_first_synchronous_queue_insert_rolls_back_before_a_single_retry(receipt_task, monkeypatch):
+    state = receipt_task
+    _synchronous_parent_with_settled_child(state)
+
+    def interrupt(db, before):
         assert db.get(AgentRunRecord, state.parent_id).status == "running"
         book = SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)
         assert len(book["history"]) == len(before[3]["history"]) + 1
-        observed.append(before)
         raise OSError("injected after first queue insert was flushed")
 
-    monkeypatch.setattr(state.queue, "enqueue_in_session", interrupt_first_insert)
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    assert len(observed) == 1
-    assert _continuation_snapshot(state, keep_timestamp=True) == observed[0]
+    _assert_insert_rollback(state, monkeypatch, after_insert=interrupt)
     assert state.queue.get(state.parent_id) is None
     assert state.resume_count == 0 and state.effect_count() == 1
-    monkeypatch.setattr(state.queue, "enqueue_in_session", enqueue)
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
+    _resume_once(state)
     completed = state.drain(state.parent_id)
     assert completed.status == "completed", completed.final_output
     assert completed.final_output["xiaox_result"]["business_completed"] is True
@@ -516,26 +520,14 @@ def test_first_synchronous_queue_rechecks_control_after_admission_read(
 ):
     state = receipt_task
     _synchronous_parent_with_settled_child(state)
-    enqueue = state.queue.enqueue_in_session
-    observed = []
 
-    def publish_control_before_insert(db, run, **kwargs):
-        assert kwargs.get("require_new") is True
-        # This command is newer than the scanner's candidate and initial
-        # control check. Its transaction changes no field in the parent payload.
+    def publish_control():
+        # The scan and initial control check predate this command.
         state.repository.request_task_control(
             state.parent_id, action, requested_by=str(state.actor.user_id)
         )
-        before = _continuation_snapshot(state, keep_timestamp=True)
-        result = enqueue(db, run, **kwargs)
-        assert db.get(AgentTaskExecutionRecord, state.parent_id).state == "queued"
-        observed.append(before)
-        return result
 
-    monkeypatch.setattr(state.queue, "enqueue_in_session", publish_control_before_insert)
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    assert len(observed) == 1
-    assert _continuation_snapshot(state, keep_timestamp=True) == observed[0]
+    _assert_insert_rollback(state, monkeypatch, before_insert=publish_control)
     command = state.repository.latest_task_control(state.parent_id)
     assert (command.action, command.status) == (action, "requested")
     assert state.resume_count == 0 and state.effect_count() == 1
@@ -548,7 +540,6 @@ def test_first_synchronous_queue_rechecks_child_execution_after_projection(
 ):
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.task_execution_models import _deadline
-    from app.domain.task_lifecycle.control import SessionBook
 
     state = receipt_task
     _synchronous_parent_with_settled_child(state)
@@ -566,21 +557,7 @@ def test_first_synchronous_queue_rechecks_child_execution_after_projection(
         else:
             child_queue.last_error_code = "needs_verification"
     child_before = state.queue.get(state.child_id).to_dict()
-    enqueue = state.queue.enqueue_in_session
-    observed = []
-
-    def observe_first_insert(db, run, **kwargs):
-        assert kwargs.get("require_new") is True
-        before = _continuation_snapshot(state, keep_timestamp=True)
-        result = enqueue(db, run, **kwargs)
-        assert db.get(AgentTaskExecutionRecord, state.parent_id).state == "queued"
-        observed.append(before)
-        return result
-
-    monkeypatch.setattr(state.queue, "enqueue_in_session", observe_first_insert)
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    assert len(observed) == 1
-    assert _continuation_snapshot(state, keep_timestamp=True) == observed[0]
+    _assert_insert_rollback(state, monkeypatch)
     assert state.queue.get(state.child_id).to_dict() == child_before
     with state.actor.factory() as db:
         assert SessionBook(db).get("agent", str(state.actor.tenant_id), state.child_id) == control
@@ -589,6 +566,7 @@ def test_first_synchronous_queue_rechecks_child_execution_after_projection(
 
 def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
     from app.application.agent_orchestrator.run_models import AgentArtifact, AgentRun
+    from tests.fixtures.xiaox_runtime import receipt
     from tests.test_application.test_xiaox_binding import make_binding
 
     store, run, grant = make_binding(trusted_actor())
@@ -630,19 +608,7 @@ def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
                 "accepted": True,
                 "status": "not_required",
                 "steps": [
-                    {
-                        "accepted": True,
-                        "status": "not_required",
-                        "code": "read_only_output_contract_checked",
-                        "checks": [
-                            {
-                                "check_id": "output_schema",
-                                "status": "passed",
-                                "source": "host_tool_contract",
-                                "evidence": {"schema_sha256": "0" * 64},
-                            }
-                        ],
-                    },
+                    receipt()["receipt"]["verification"],
                     {
                         "accepted": True,
                         "status": "verified",
@@ -704,8 +670,7 @@ def test_damaged_handoff_preserves_parent_until_original_restored(receipt_task, 
         assert row.payload_json == damaged
         row.payload_json = original
 
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
+    _resume_once(state)
     assert state.drain(state.parent_id).status == "completed"
     assert state.effect_count() == state.resume_count == 1
 

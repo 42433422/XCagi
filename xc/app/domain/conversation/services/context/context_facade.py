@@ -1,13 +1,4 @@
-"""
-ContextFacade - 统一上下文门面
-
-组合 IntentContext 和 ChatContext，提供统一的上下文管理接口
-
-核心流程：
-1. 检查重复（ChatContext）
-2. 检查 pending 续接（IntentContext）
-3. 决策处理方式
-"""
+"""Coordinate pending intents with duplicate detection and response history."""
 
 import logging
 from typing import Any
@@ -36,20 +27,6 @@ logger = logging.getLogger(__name__)
 
 
 class ContextFacade(ContextQuestionMixin):
-    """
-    统一上下文门面
-
-    组合 IntentContext 和 ChatContext，协调处理流程
-
-    流程：
-    1. 检测重复（ChatContext）
-    2. 获取 pending（IntentContext）
-    3. 决策处理方式
-    4. 返回处理结果
-
-    使用依赖注入模式，支持通过容器管理生命周期。
-    """
-
     def __init__(
         self,
         intent_context: IntentContext | None = None,
@@ -75,18 +52,6 @@ class ContextFacade(ContextQuestionMixin):
         intent_result: IntentResult,
         response_text: str | None = None,
     ) -> ProcessingResult:
-        """
-        处理用户消息的上下文
-
-        Args:
-            user_id: 用户ID
-            message: 用户消息
-            intent_result: 意图识别结果
-            response_text: 响应文本（用于缓存）
-
-        Returns:
-            ProcessingResult 处理结果
-        """
         logger.info(
             "[CONTEXT_FACADE] Processing: user=%s, intent=%s, msg=%s...",
             user_id,
@@ -103,47 +68,17 @@ class ContextFacade(ContextQuestionMixin):
         )
 
         if is_dup and cached_resp:
-            turn = ChatTurn(
-                user_id=user_id,
-                message=message,
-                intent=intent_result.primary_intent,
-                tool_key=intent_result.tool_key,
-                slots=intent_result.slots,
-                response_text=cached_resp,
-                is_exact_duplicate=True,
-                is_semantic_duplicate=not is_exact,
-            )
-            self._chat_context.add_turn(user_id, turn)
-
+            response_text = cached_resp
             logger.info("[CONTEXT_FACADE] Duplicate response: user=%s", user_id)
-            return ProcessingResult(
+            result = ProcessingResult(
                 action=ProcessingAction.DUPLICATE_RESPONSE,
                 text=cached_resp,
                 data={},
                 is_duplicate=True,
                 cached_response=cached_resp,
             )
-
-        decision = self._make_decision(user_id, message, intent_result)
-
-        if decision.action == ProcessingAction.GREETING:
-            result = self._handle_greeting(user_id, message, decision)
-        elif decision.action == ProcessingAction.GOODBYE:
-            result = self._handle_goodbye(user_id, message, decision)
-        elif decision.action == ProcessingAction.HELP:
-            result = self._handle_help(user_id, message, decision)
-        elif decision.action == ProcessingAction.SLOT_FILL:
-            result = self._handle_slot_fill(user_id, message, intent_result, decision)
-        elif decision.action == ProcessingAction.TOOL_CALL:
-            result = self._handle_tool_call(user_id, message, intent_result, decision)
-        elif decision.action == ProcessingAction.NEGATED:
-            result = self._handle_negated(user_id, message)
-        elif decision.action == ProcessingAction.INTENT_SWITCH_QUERY:
-            result = self._handle_intent_switch_query(user_id, message, intent_result, decision)
         else:
-            result = ProcessingResult(
-                action=ProcessingAction.AI_RESPONSE, text="抱歉，我没有理解您的意思。", data={}
-            )
+            result = self._dispatch(user_id, message, intent_result)
 
         if response_text:
             turn = ChatTurn(
@@ -153,100 +88,83 @@ class ContextFacade(ContextQuestionMixin):
                 tool_key=intent_result.tool_key,
                 slots=intent_result.slots,
                 response_text=response_text,
-                is_exact_duplicate=False,
-                is_semantic_duplicate=False,
+                is_exact_duplicate=result.is_duplicate,
+                is_semantic_duplicate=result.is_duplicate and not is_exact,
             )
             self._chat_context.add_turn(user_id, turn)
 
         return result
 
+    def _dispatch(
+        self, user_id: str, message: str, intent_result: IntentResult
+    ) -> ProcessingResult:
+        decision = self._make_decision(user_id, message, intent_result)
+
+        if decision.action == ProcessingAction.GREETING:
+            return self._handle_greeting(user_id, message, decision)
+        if decision.action == ProcessingAction.GOODBYE:
+            return self._handle_goodbye(user_id, message, decision)
+        if decision.action == ProcessingAction.HELP:
+            return self._handle_help(user_id, message, decision)
+        if decision.action == ProcessingAction.SLOT_FILL:
+            return self._handle_slot_fill(user_id, message, intent_result, decision)
+        if decision.action == ProcessingAction.TOOL_CALL:
+            return self._handle_tool_call(user_id, message, intent_result, decision)
+        if decision.action == ProcessingAction.NEGATED:
+            return self._handle_negated(user_id, message)
+        if decision.action == ProcessingAction.INTENT_SWITCH_QUERY:
+            return self._handle_intent_switch_query(user_id, message, intent_result, decision)
+        else:
+            return ProcessingResult(
+                action=ProcessingAction.AI_RESPONSE, text="抱歉，我没有理解您的意思。", data={}
+            )
+
     def _make_decision(
         self, user_id: str, message: str, intent_result: IntentResult
     ) -> ContextDecision:
-        """
-        做出上下文决策
-
-        Returns:
-            ContextDecision
-        """
         pending = self._intent_context.get_pending(user_id)
-        primary_intent = intent_result.primary_intent or "unknown"
-
+        primary = intent_result.primary_intent or "unknown"
         if intent_result.is_confirmation and pending:
-            return ContextDecision(
-                should_continue=True,
-                action=ProcessingAction.TOOL_CALL,
-                reason="user_confirmed_pending",
-            )
-
+            return ContextDecision(True, ProcessingAction.TOOL_CALL, "user_confirmed_pending")
         if intent_result.is_negation_intent and pending:
+            return ContextDecision(False, ProcessingAction.NEGATED, "user_negated")
+        if primary in SPECIAL_INTENTS:
             return ContextDecision(
-                should_continue=False,
-                action=ProcessingAction.NEGATED,
-                reason="user_negated",
-                pending_to_preserve=None,
+                True, ProcessingAction(primary), "special_intent", pending_to_preserve=pending
             )
-
-        if primary_intent in SPECIAL_INTENTS:
-            return ContextDecision(
-                should_continue=True,
-                action=ProcessingAction(primary_intent),
-                reason="special_intent",
-                pending_to_preserve=pending,
-            )
-
         if not pending:
-            return ContextDecision(
-                should_continue=True,
-                action=self._decide_action_for_new_intent(intent_result),
-                reason="new_intent",
-            )
+            return ContextDecision(True, self._action(intent_result), "new_intent")
 
-        should_adopt, reason, merged = self._intent_context.should_adopt_new_intent(
-            primary_intent, pending
-        )
-
-        if not should_adopt:
+        adopt, reason, merged = self._intent_context.should_adopt_new_intent(primary, pending)
+        if not adopt:
             return ContextDecision(
-                should_continue=True,
-                action=self._decide_action_for_preserved_intent(pending, intent_result),
-                reason=f"preserved_{reason.value}",
+                True,
+                self._action(intent_result, preserve=True),
+                f"preserved_{reason.value}",
                 pending_to_preserve=pending,
             )
-
         if reason == AdoptionReason.MERGE_SLOTS:
-            merged_slots = merged.slots.copy() if merged else {}
-            merged_slots.update(intent_result.slots)
-            return ContextDecision(
-                should_continue=True,
-                action=self._decide_action_for_merged(merged_slots, primary_intent),
-                reason="merged_slots",
-                merged_slots=merged_slots,
-                pending_to_preserve=pending,
-            )
-
+            slots = merged.slots.copy() if merged else {}
+            slots.update(intent_result.slots)
+            missing = self._get_missing_slots(primary, slots)
+            action = ProcessingAction.SLOT_FILL if missing else ProcessingAction.TOOL_CALL
+            return ContextDecision(True, action, "merged_slots", slots, pending)
         if reason == AdoptionReason.SWITCH_REQUESTED:
             return ContextDecision(
-                should_continue=True,
-                action=ProcessingAction.INTENT_SWITCH_QUERY,
-                reason="switch_requested",
-                merged_slots=merged.slots if merged else {},
-                pending_to_preserve=pending,
+                True,
+                ProcessingAction.INTENT_SWITCH_QUERY,
+                "switch_requested",
+                merged.slots if merged else {},
+                pending,
             )
-
         return ContextDecision(
-            should_continue=True,
-            action=self._decide_action_for_new_intent(intent_result),
-            reason="switched_intent",
-            merged_slots=intent_result.slots,
-            pending_to_preserve=None,
+            True, self._action(intent_result), "switched_intent", intent_result.slots
         )
 
-    def _decide_action_for_new_intent(self, intent_result: IntentResult) -> ProcessingAction:
-        """为新意图决定动作"""
-        if not intent_result.primary_intent:
+    @staticmethod
+    def _action(intent_result: IntentResult, *, preserve: bool = False) -> ProcessingAction:
+        if not preserve and not intent_result.primary_intent:
             return ProcessingAction.AI_RESPONSE
-
         if intent_result.is_greeting:
             return ProcessingAction.GREETING
         if intent_result.is_goodbye:
@@ -255,43 +173,6 @@ class ContextFacade(ContextQuestionMixin):
             return ProcessingAction.HELP
 
         return ProcessingAction.TOOL_CALL
-
-    def _decide_action_for_preserved_intent(
-        self, pending: PendingIntent, intent_result: IntentResult
-    ) -> ProcessingAction:
-        """为保留的 pending 决定动作"""
-        if intent_result.is_greeting:
-            return ProcessingAction.GREETING
-        if intent_result.is_goodbye:
-            return ProcessingAction.GOODBYE
-        if intent_result.is_help:
-            return ProcessingAction.HELP
-
-        return ProcessingAction.TOOL_CALL
-
-    def _decide_action_for_merged(
-        self, merged_slots: dict[str, Any], intent: str
-    ) -> ProcessingAction:
-        """为合并后的槽位决定动作"""
-        required_slots = self._get_required_slots(intent)
-        missing = [s for s in required_slots if not merged_slots.get(s)]
-
-        if missing:
-            return ProcessingAction.SLOT_FILL
-        return ProcessingAction.TOOL_CALL
-
-    def _get_required_slots(self, intent: str) -> list[str]:
-        """获取意图所需的必填槽位"""
-        slot_map = {
-            "shipment_generate": ["unit_name", "model_number", "tin_spec", "quantity_tins"],
-            "product_query": ["keyword"],
-            "customer_query": ["keyword"],
-            "customer_supplement": ["field_name", "field_value"],
-            "print_label": ["unit_name"],
-            "price_list": ["customer_name"],
-            "wechat_send": ["unit_name"],
-        }
-        return slot_map.get(intent, [])
 
     def _handle_greeting(
         self, user_id: str, message: str, decision: ContextDecision

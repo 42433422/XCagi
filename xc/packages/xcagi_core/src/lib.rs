@@ -70,6 +70,8 @@ pub mod output_schemas;
 pub mod permission;
 pub mod plan;
 #[cfg(feature = "python")]
+mod progress;
+#[cfg(feature = "python")]
 mod projection;
 #[cfg(feature = "python")]
 mod provider;
@@ -91,6 +93,8 @@ mod review_schedule;
 mod risk;
 #[cfg(feature = "python")]
 mod rpc;
+#[cfg(feature = "python")]
+mod run_result;
 #[cfg(feature = "python")]
 mod runtime_receipts;
 pub mod schedule;
@@ -268,6 +272,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     lifecycle::register(m)?;
     agent_turn::register(m)?;
+    progress::register(m)?;
+    run_result::register(m)?;
     arguments::register(m)?;
     provider::register(m)?;
     executor::register(m)?;

@@ -161,25 +161,15 @@ def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime, monkeyp
 def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     goal_runtime, local_tools, monkeypatch, failure
 ):
-    from sqlalchemy import select
-
-    from app.application.agent_orchestrator.approval_consumption_repository import (
-        SQLAlchemyApprovalConsumptionRepository,
-    )
     from app.application.facades.tools_facade import execute_registered_workflow_tool
-    from app.db.models.purchase_unit import PurchaseUnit
-    from app.infrastructure.tenant_scope import tenant_scope
-    from app.utils.resilience import rate_limiter
+    from tests.fixtures.xiaox_goal_review import customer_write_controls
     from tests.test_application.test_agent_user_decision_pause import _approve_and_execute
 
     state = goal_runtime
     monkeypatch.setattr(
         "app.application.customer_app_service.get_customers_session", state.actor.factory
     )
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.approval_grant._consumption_repository",
-        lambda: SQLAlchemyApprovalConsumptionRepository(state.actor.factory),
-    )
+    window, names = customer_write_controls(state.actor, monkeypatch)
     dispatches = []
     adapter_failure = failure.startswith("adapter_")
     unproven_refusal = failure in {"missing_proof", "digest_mismatch"}
@@ -187,11 +177,7 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     if not unknown_write:
         seed_pre_receipt_job(monkeypatch)
     proven = not unknown_write
-    endpoint = "agent-tool:customers.create"
-    limiter = rate_limiter._InMemoryRateLimiter(max_requests=120)
-    monkeypatch.setitem(rate_limiter._rate_limiters, endpoint, limiter)
-    for _ in range(0 if adapter_failure else 120):
-        assert rate_limiter.check_rate_limit(str(state.actor.tenant_id), endpoint)["allowed"]
+    window(exhausted=not adapter_failure)
     if failure == "missing_proof":
         # Exercise an original receipt made by the previous host version, which
         # had a definite rejection but did not persist a no-effect attestation.
@@ -199,16 +185,6 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
             "app.application.agent_orchestrator.tool_executor._pre_dispatch_refusal",
             lambda result: result,
         )
-
-    def names():
-        with tenant_scope(state.actor.tenant_id), state.actor.factory() as db:
-            return list(
-                db.scalars(
-                    select(PurchaseUnit.unit_name).where(
-                        PurchaseUnit.tenant_id == state.actor.tenant_id
-                    )
-                )
-            )
 
     def dispatch(tool, action, params):
         assert (tool, action) == ("customers", "create")
@@ -276,9 +252,7 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         if not dispatches:
             assert names() == []
         # A new backend window permits the later, separately approved action.
-        monkeypatch.setitem(
-            rate_limiter._rate_limiters, endpoint, rate_limiter._InMemoryRateLimiter(120)
-        )
+        window()
         reassessed = state.assess(recognition)
         assert reassessed["success"] is True, reassessed
         second = execute("recovered-customer", "corrected-attempt")

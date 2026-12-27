@@ -1,18 +1,23 @@
-"""
-IntentContext - 任务上下文
-
-管理 pending 状态的粘接和续接机制
-
-核心算法：
-1. _should_adopt_new_intent() - 决定是否采纳新意图
-2. merge_slots() - 合并槽位并更新状态
-"""
+"""Pending conversational tasks, field updates and per-user notifications."""
 
 import logging
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+from xcagi_core import (
+    HIGH_PRIORITY_INTENTS as HIGH_PRIORITY_INTENTS,
+)
+from xcagi_core import (
+    LOW_PRIORITY_INTENTS as LOW_PRIORITY_INTENTS,
+)
+from xcagi_core import (
+    SPECIAL_INTENTS as SPECIAL_INTENTS,
+)
+from xcagi_core import (
+    pending_adoption,
+)
 
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -28,13 +33,6 @@ class AdoptionReason(Enum):
     INTENT_PRESERVED = "intent_preserved"  # 意图保留
     LOW_PRIORITY_SWITCH = "low_priority_switch"  # 低优先级切换
     SWITCH_REQUESTED = "switch_requested"  # 请求切换
-
-
-SPECIAL_INTENTS = {"greeting", "goodbye", "help", "confirmation", "negation"}
-
-LOW_PRIORITY_INTENTS = {"products", "customers", "shipments", "materials", "template_query"}
-
-HIGH_PRIORITY_INTENTS = {"shipment_generate", "wechat_send", "print_label", "price_list"}
 
 
 @dataclass
@@ -96,18 +94,40 @@ class PendingIntent:
         }
 
 
-class IntentContext:
-    """
-    任务上下文管理器
+class PendingNotifications:
+    """Each context retains its own lazy notifier and injection point."""
 
-    职责：
-    1. 存储和管理 pending 状态
-    2. 决策是否采纳新意图
-    3. 槽位合并
-    4. 超时清理
+    def _get_notifier(self):
+        """懒加载获取通知器"""
+        if not hasattr(self, "_notifier"):
+            try:
+                from app.contexts.context_notifier import get_context_notifier
 
-    使用依赖注入模式，支持通过容器管理生命周期。
-    """
+                self._notifier = get_context_notifier()
+            except ImportError:
+                self._notifier = None
+        return self._notifier
+
+    def _notify(self, event: str, user_id: str, value: PendingIntent | str, *extra: str) -> None:
+        try:
+            notifier = self._get_notifier()
+            if not notifier:
+                return
+            data = value if isinstance(value, str) else value.to_dict()
+            try:
+                getattr(notifier, f"notify_pending_{event}")(user_id, data, *extra)
+            except BOUNDARY_ERRORS as exc:
+                logger.warning("[INTENT_CONTEXT] Failed to notify: %s", exc)
+        except RECOVERABLE_ERRORS as exc:
+            logger.warning("[INTENT_CONTEXT] Failed to notify: %s", exc)
+
+    def _notify_preserved(self, user_id: str, pending: PendingIntent, action: str) -> None:
+        if pending:
+            self._notify("preserved", user_id, pending, action)
+
+
+class IntentContext(PendingNotifications):
+    """Manage pending tasks by user. Reading an expired task clears it."""
 
     def __init__(self) -> None:
         self._pending_store: dict[str, PendingIntent] = {}
@@ -194,43 +214,7 @@ class IntentContext:
     def should_adopt_new_intent(
         self, new_intent: str, pending: PendingIntent | None
     ) -> tuple[bool, AdoptionReason, PendingIntent | None]:
-        """
-        决定是否采纳新意图
-
-        核心算法：
-        1. 无 pending → 采纳新任务
-        2. 特殊意图（问候/再见/帮助）→ 保留 pending
-        3. 新意图 == pending.intent → 槽位合并续接
-        4. pending.turn_count >= 3 → 可能卡住了，询问是否切换
-        5. 低优先级意图 → 可以切换
-        6. 默认 → 保留 pending
-
-        Args:
-            new_intent: 新识别的意图
-            pending: 当前的 pending
-
-        Returns:
-            (是否采纳, 原因, 更新后的 pending)
-        """
-        if not pending:
-            return True, AdoptionReason.NEW_TASK, None
-
-        if new_intent in SPECIAL_INTENTS:
-            return False, AdoptionReason.SPECIAL_INTENT_PRESERVED, pending
-
-        if new_intent == pending.intent:
-            return True, AdoptionReason.MERGE_SLOTS, pending
-
-        if pending.turn_count >= 3:
-            return True, AdoptionReason.SWITCH_REQUESTED, pending
-
-        if new_intent in LOW_PRIORITY_INTENTS and pending.intent in HIGH_PRIORITY_INTENTS:
-            return False, AdoptionReason.INTENT_PRESERVED, pending
-
-        if pending.intent in LOW_PRIORITY_INTENTS and new_intent in HIGH_PRIORITY_INTENTS:
-            return True, AdoptionReason.LOW_PRIORITY_SWITCH, pending
-
-        return False, AdoptionReason.INTENT_PRESERVED, pending
+        return pending_adoption(new_intent, pending, AdoptionReason)
 
     def get_pending_summary(self, user_id: str) -> dict[str, Any]:
         """获取 pending 摘要"""
@@ -270,55 +254,10 @@ class IntentContext:
     def _store_pending(self, user_id: str, pending: PendingIntent, event: str) -> None:
         """Store the transition and send its corresponding notification."""
         self._pending_store[user_id] = pending
-        try:
-            notifier = self._get_notifier()
-            if notifier:
-                pending_data = pending.to_dict()
-                try:
-                    if event == "created":
-                        notifier.notify_pending_created(user_id, pending_data)
-                    elif event == "updated":
-                        notifier.notify_pending_updated(user_id, pending_data)
-                except BOUNDARY_ERRORS as e:
-                    logger.warning("[INTENT_CONTEXT] Failed to notify: %s", e)
-        except RECOVERABLE_ERRORS as e:
-            logger.warning("[INTENT_CONTEXT] Failed to notify: %s", e)
+        self._notify(event, user_id, pending)
 
     def _notify_cleared(self, user_id: str, reason: str) -> None:
-        """通知 pending 清除"""
-        try:
-            notifier = self._get_notifier()
-            if notifier:
-                try:
-                    notifier.notify_pending_cleared(user_id, reason)
-                except BOUNDARY_ERRORS as e:
-                    logger.warning("[INTENT_CONTEXT] Failed to notify: %s", e)
-        except RECOVERABLE_ERRORS as e:
-            logger.warning("[INTENT_CONTEXT] Failed to notify: %s", e)
-
-    def _notify_preserved(self, user_id: str, pending: PendingIntent, action: str) -> None:
-        """通知 pending 保留（特殊意图时）"""
-        try:
-            notifier = self._get_notifier()
-            if notifier:
-                pending_data = pending.to_dict()
-                try:
-                    notifier.notify_pending_preserved(user_id, pending_data, action)
-                except BOUNDARY_ERRORS as e:
-                    logger.warning("[INTENT_CONTEXT] Failed to notify: %s", e)
-        except RECOVERABLE_ERRORS as e:
-            logger.warning("[INTENT_CONTEXT] Failed to notify: %s", e)
-
-    def _get_notifier(self):
-        """懒加载获取通知器"""
-        if not hasattr(self, "_notifier"):
-            try:
-                from app.contexts.context_notifier import get_context_notifier
-
-                self._notifier = get_context_notifier()
-            except ImportError:
-                self._notifier = None
-        return self._notifier
+        self._notify("cleared", user_id, reason)
 
 
 class IntentContextContainer:

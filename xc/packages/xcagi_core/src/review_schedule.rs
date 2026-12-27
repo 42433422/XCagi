@@ -19,7 +19,7 @@ macro_rules! require {
 }
 
 #[pyfunction]
-fn valid_recovery_time(value: &Value<'_>) -> PyResult<bool> {
+pub(crate) fn valid_recovery_time(value: &Value<'_>) -> PyResult<bool> {
     // A JSON integer may exceed the largest finite double. Compare before casting.
     Ok(
         (value.is_exact_instance_of::<PyInt>() || value.is_exact_instance_of::<PyFloat>())

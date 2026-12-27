@@ -213,7 +213,108 @@ fn response_usage<'py>(response: &Obj<'py>) -> PyResult<Option<Bound<'py, PyDict
     Ok(Some(out))
 }
 
+// Codex associates a clarification with pending input on the same turn.
+// XCAGI additionally retains business fields and distinguishes topic changes.
+const SPECIAL: [&str; 5] = ["greeting", "goodbye", "help", "confirmation", "negation"];
+const LOW: [&str; 5] = [
+    "products",
+    "customers",
+    "shipments",
+    "materials",
+    "template_query",
+];
+const HIGH: [&str; 4] = [
+    "shipment_generate",
+    "wechat_send",
+    "print_label",
+    "price_list",
+];
+
+#[pyfunction]
+fn pending_adoption<'py>(
+    next: Option<&str>,
+    pending: &Obj<'py>,
+    reasons: &Obj<'py>,
+) -> PyResult<(bool, Obj<'py>, Obj<'py>)> {
+    let py = pending.py();
+    let (adopt, reason) = if pending.is_none() {
+        (true, intern!(py, "NEW_TASK"))
+    } else if next.is_some_and(|i| SPECIAL.contains(&i)) {
+        (false, intern!(py, "SPECIAL_INTENT_PRESERVED"))
+    } else {
+        let intent = pending.getattr(intern!(py, "intent"))?;
+        let previous = intent.extract::<Option<&str>>()?;
+        if previous == next {
+            (true, intern!(py, "MERGE_SLOTS"))
+        } else if pending.getattr(intern!(py, "turn_count"))?.ge(3)? {
+            (true, intern!(py, "SWITCH_REQUESTED"))
+        } else if previous.is_some_and(|i| LOW.contains(&i))
+            && next.is_some_and(|i| HIGH.contains(&i))
+        {
+            (true, intern!(py, "LOW_PRIORITY_SWITCH"))
+        } else {
+            (false, intern!(py, "INTENT_PRESERVED"))
+        }
+    };
+    Ok((adopt, reasons.getattr(reason)?, pending.clone()))
+}
+
+fn slot_spec(intent: &str) -> &'static [(&'static str, &'static str)] {
+    match intent {
+        "shipment_generate" => &[
+            ("unit_name", "请问要发货给哪个客户呢？"),
+            ("model_number", "编号是多少呢？"),
+            ("tin_spec", "规格是多少呢？"),
+            ("quantity_tins", "这次需要多少桶呢？"),
+        ],
+        "product_query" | "customer_query" => &[("keyword", "请问要搜索什么关键词？")],
+        "customer_supplement" => &[("field_name", ""), ("field_value", "")],
+        "print_label" | "wechat_send" => &[("unit_name", "")],
+        "price_list" => &[("customer_name", "")],
+        _ => &[],
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (intent, slots=None))]
+fn intent_slots<'py>(
+    py: Python<'py>,
+    intent: Option<&str>,
+    slots: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let missing = PyList::empty(py);
+    for &(key, _) in slot_spec(intent.unwrap_or_default()) {
+        if let Some(values) = slots {
+            if let Some(value) = values.get_item(key)? {
+                if value.is_truthy()? {
+                    continue;
+                }
+            }
+        }
+        missing.append(key)?;
+    }
+    Ok(missing)
+}
+
+#[pyfunction]
+fn intent_question(intent: Option<&str>, slot: &str) -> String {
+    slot_spec(intent.unwrap_or_default())
+        .iter()
+        .find(|(name, text)| *name == slot && !text.is_empty())
+        .map_or_else(
+            || format!("请问{slot}是多少呢？"),
+            |(_, text)| text.to_string(),
+        )
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    use pyo3::types::PyFrozenSet;
+    m.add("SPECIAL_INTENTS", PyFrozenSet::new(m.py(), SPECIAL)?)?;
+    m.add("LOW_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), LOW)?)?;
+    m.add("HIGH_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), HIGH)?)?;
+    m.add_function(wrap_pyfunction!(pending_adoption, m)?)?;
+    m.add_function(wrap_pyfunction!(intent_slots, m)?)?;
+    m.add_function(wrap_pyfunction!(intent_question, m)?)?;
     m.add_function(wrap_pyfunction!(response_usage, m)?)?;
     m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
     m.add_function(wrap_pyfunction!(request_context_capacity, m)?)

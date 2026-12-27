@@ -1,5 +1,5 @@
 {
-  "lines": 3121351,
+  "lines": 3121151,
   "updated": "2026-12-27",
-  "note": "Unify MCP configuration and request admission, reduce receipt crossings and retire the duplicate conversation read timer"
+  "note": "Centralize pending intent, progress, receipt and result decisions in Rust and remove duplicate host setup"
 }

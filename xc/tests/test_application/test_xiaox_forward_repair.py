@@ -23,15 +23,8 @@ _READBACK_GOAL = "从业务库读取登记结果"
 
 @pytest.fixture
 def repair_state(trusted_actor, local_tools, monkeypatch, tmp_path):
-    from sqlalchemy import select
-
-    from app.application.agent_orchestrator.approval_consumption_repository import (
-        SQLAlchemyApprovalConsumptionRepository,
-    )
     from app.application.facades.tools_facade import execute_registered_workflow_tool
-    from app.db.models.purchase_unit import PurchaseUnit
-    from app.infrastructure.tenant_scope import tenant_scope
-    from app.utils.resilience import rate_limiter
+    from tests.fixtures.xiaox_goal_review import customer_write_controls
 
     state = _make_bridge(
         trusted_actor,
@@ -45,30 +38,8 @@ def repair_state(trusted_actor, local_tools, monkeypatch, tmp_path):
             for source, kind in ((_WRITE_GOAL, "write"), (_READBACK_GOAL, "read"))
         ],
     )
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.approval_grant._consumption_repository",
-        lambda: SQLAlchemyApprovalConsumptionRepository(state.actor.factory),
-    )
+    state.window, state.names = customer_write_controls(state.actor, monkeypatch)
     monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "repair-idempotency.sqlite"))
-    endpoint = "agent-tool:customers.create"
-
-    def window(*, exhausted=False):
-        limiter = rate_limiter._InMemoryRateLimiter(max_requests=120)
-        monkeypatch.setitem(rate_limiter._rate_limiters, endpoint, limiter)
-        for _ in range(120 if exhausted else 0):
-            assert rate_limiter.check_rate_limit(str(state.actor.tenant_id), endpoint)["allowed"]
-
-    def names():
-        with tenant_scope(state.actor.tenant_id), state.actor.factory() as db:
-            return list(
-                db.scalars(
-                    select(PurchaseUnit.unit_name).where(
-                        PurchaseUnit.tenant_id == state.actor.tenant_id
-                    )
-                )
-            )
-
-    state.window, state.names = window, names
     state.mode, state.dispatched = "normal", []
     state.started, state.release = Event(), Event()
     state.params = {"unit_name": "original-forward-repair-customer"}
@@ -94,7 +65,7 @@ def repair_state(trusted_actor, local_tools, monkeypatch, tmp_path):
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
-    window()
+    state.window()
     capabilities = {}
     for action in ("create", "query"):
         row = state.bridge.invoke(

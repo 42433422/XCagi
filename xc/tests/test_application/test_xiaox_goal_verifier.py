@@ -87,6 +87,16 @@ def test_review_evidence_keeps_business_facts_without_duplicate_transport_metada
     assert len(serialized) < len(json.dumps(row, ensure_ascii=False))
 
 
+def _review_reply(verifier, message, output, *, kind="reply"):
+    verifier.run.message = message
+    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": message, "kind": "reply"})
+    verifier.rows = []
+    verifier.output = output
+    verifier.replies = [response(review(goal(message, kind=kind, evidence_ids=["response"])))]
+    return verifier.verify()
+
+
 @pytest.mark.parametrize(
     ("deliverable", "kind", "accepted"),
     [
@@ -101,17 +111,11 @@ def test_planned_actions_are_bound_to_the_requested_deliverable(
     verifier, trusted_actor, deliverable, kind, accepted
 ):
     verifier.run.metadata["runtime_context"] = trusted_actor(user_id=71, tenant_id=7).context
-    verifier.run.message = "写出库存盘点方案"
     if deliverable:
         verifier.run.metadata["runtime_requested_deliverable"] = deliverable
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.output = "按仓位列清单，逐项记录实点数，比较账面数并复核差异。"
-    verifier.rows = []
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind=kind, evidence_ids=["response"])))
-    ]
-    report = verifier.verify()
+    report = _review_reply(
+        verifier, "写出库存盘点方案", "按仓位列清单，逐项记录实点数，比较账面数并复核差异。", kind=kind
+    )
     assert report["accepted"] is accepted
     assert verifier.classify(report)[1]["business_completed"] is False
 
@@ -481,15 +485,7 @@ def test_known_failed_exploration_can_be_followed_by_verified_success(verifier):
 
 
 def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
-    verifier.run.message = "解释库存是什么意思"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.rows = []
-    verifier.output = "库存是当前持有的货物数量。"
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    report = verifier.verify()
+    report = _review_reply(verifier, "解释库存是什么意思", "库存是当前持有的货物数量。")
     assert report["mode"] == "reply" and report["accepted"]
     (request,) = verifier.requests
     payload = json.loads(json.loads(request.content)["input"][1]["content"])
@@ -500,31 +496,21 @@ def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
 
 
 def test_verifier_tells_model_to_merge_alternative_wording_into_one_reply_goal(verifier):
-    verifier.run.message = "每句以A开头；若用中文，可改为每句以同一汉字开头并注明。"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.rows = []
-    verifier.output = "以中文作答：以开头。"
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    assert verifier.verify()["accepted"]
+    report = _review_reply(
+        verifier, "每句以A开头；若用中文，可改为每句以同一汉字开头并注明。",
+        "以中文作答：以开头。",
+    )
+    assert report["accepted"]
     rules = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])["rules"]
     assert any("替代" in rule for rule in rules)
 
 
 def test_verifier_treats_code_answer_without_file_request_as_reply(verifier):
-    verifier.run.message = (
-        "编写一个 Python 程序，读取某个目录下的所有文本文件，并返回出现次数最多的前 5 个单词。"
+    report = _review_reply(
+        verifier, "编写一个 Python 程序，读取某个目录下的所有文本文件，并返回出现次数最多的前 5 个单词。",
+        "```python\nfrom collections import Counter\n```",
     )
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.rows = []
-    verifier.output = "```python\nfrom collections import Counter\n```"
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    assert verifier.verify()["accepted"]
+    assert report["accepted"]
     rules = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])["rules"]
     assert any("代码块本身就是交付" in rule for rule in rules)
 
@@ -692,15 +678,7 @@ def test_non_attachment_review_veto_blocks_completion_and_delivery(
 
 
 def test_optional_reply_branches_are_one_goal_not_two_required_operations(verifier):
-    verifier.run.message = "用英文解释库存；若用中文作答，可改为给出中文定义"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.rows = []
-    verifier.output = "Inventory is the goods held by a business."
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    report = verifier.verify()
+    report = _review_reply(verifier, "用英文解释库存；若用中文作答，可改为给出中文定义", "Inventory is the goods held by a business.")
     assert report["accepted"] and report["mode"] == "reply"
     payload = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])
     assert any("二选一" in rule and "任一" in rule for rule in payload["rules"])
