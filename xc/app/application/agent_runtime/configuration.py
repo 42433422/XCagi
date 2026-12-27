@@ -23,12 +23,16 @@ logger = logging.getLogger(__name__)
 
 
 def _state_file_lock(lock: Path) -> FileLock:
-    if os.name == "nt":
+    return _runtime_file_lock(lock, FileLock, os.name)
+
+
+def _runtime_file_lock(lock: Path, factory: Any, platform: str) -> FileLock:
+    if platform == "nt":
         try:
-            return FileLock(lock, timeout=0, preserve_lock_file=True)
+            return factory(lock, timeout=0, preserve_lock_file=True)
         except TypeError:
-            return FileLock(lock, timeout=0)
-    return FileLock(lock, timeout=0, mode=0o600)
+            return factory(lock, timeout=0)
+    return factory(lock, timeout=0, mode=0o600)
 
 
 def _log_os_err(tag: str, path: object, exc: OSError) -> None:

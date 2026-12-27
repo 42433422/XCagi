@@ -1,5 +1,5 @@
 {
-  "lines": 3122016,
+  "lines": 3121980,
   "updated": "2026-12-27",
-  "note": "Unify model checkpoints, verification batches, task receipts and course catalogs in Rust"
+  "note": "Unify employee evidence, permission replay, history and goal instructions in Rust"
 }

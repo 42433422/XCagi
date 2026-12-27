@@ -4,6 +4,21 @@ use indexmap::IndexSet;
 use serde_json::Value;
 
 pub const TOOLS: &str = include_str!("employee_tools.json");
+pub const WORKFORCE_DEFAULTS: &str = include_str!("workforce_defaults.json");
+
+// Codex ext/goal/src/steering.rs bundles immutable goal guidance. Preserve
+// XCAGI's exact UTF-8 prompt and leave its evolvable policy in the host.
+pub fn goal_instructions() -> String {
+    serde_json::from_str::<Vec<String>>(include_str!("goal_instructions.json"))
+        .expect("valid goal guidance")
+        .concat()
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn intent_catalog() -> Vec<(String, String, Vec<String>)> {
+    serde_json::from_str(include_str!("intent_catalog.json")).expect("valid intent catalog")
+}
+
 const MODELS: &str = include_str!("employee_models.json");
 
 #[cfg_attr(feature = "python", pyo3::pyfunction)]

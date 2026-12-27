@@ -17,6 +17,7 @@ from xml.etree.ElementTree import ParseError
 
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring
+from xcagi_core import artifact_proofs
 
 from app.application.shipment_excel_elt_security import (
     _open_directory_under_root,
@@ -448,16 +449,7 @@ def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]
         summary = summarize_verification(observed)
         if not summary["accepted"]:
             continue
-        checked = {
-            (proof.get("artifact_id"), proof.get("sha256"))
-            for report in summary["steps"]
-            if report.get("status") == "verified" and report.get("accepted") is True
-            for check in report.get("checks", [])
-            if check.get("source") == "run_artifact"
-            and check.get("status") == "passed"
-            and isinstance(proof := check.get("evidence"), dict)
-            and proof.get("run_id") == observed.run_id
-        }
+        checked = artifact_proofs(summary["steps"], observed.run_id, verified=True)
         for artifact in artifacts:
             item = artifact.to_dict() if hasattr(artifact, "to_dict") else artifact
             if not isinstance(item, dict):

@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from referencing import Registry, Resource
 from referencing.exceptions import CannotDetermineSpecification, Unresolvable
 from referencing.jsonschema import DRAFT202012
-from xcagi_core import dependency_order
+from xcagi_core import dependency_order, unique_json_object
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -423,16 +423,8 @@ def validate_contract_output(
         if not isinstance(raw, str):
             raise SubtaskContractError("contract_delivery_invalid", "原子任务缺少 JSON 文本交付")
 
-        def unique_object(pairs):
-            parsed = {}
-            for key, item in pairs:
-                if key in parsed:
-                    raise ValueError("duplicate JSON key")
-                parsed[key] = item
-            return parsed
-
         try:
-            delivery = json.loads(raw, object_pairs_hook=unique_object)
+            delivery = json.loads(raw, object_pairs_hook=unique_json_object)
         except (ValueError, RecursionError) as exc:
             raise SubtaskContractError(
                 "contract_delivery_invalid", "原子任务交付不是无歧义 JSON"

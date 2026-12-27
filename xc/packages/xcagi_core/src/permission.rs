@@ -35,6 +35,111 @@ fn approval_subject_denial(
     )
 }
 
+/// Check the original task and tenant before consulting its live approval deadline.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_approval_review<'py>(
+    task: &Bound<'py, PyString>,
+    row: &Bound<'py, PyAny>,
+    tenant: &Bound<'py, PyString>,
+    expired: &Bound<'py, PyAny>,
+    unbound: bool,
+) -> PyResult<Option<(Denial, Bound<'py, PyString>)>> {
+    let py = row.py();
+    let field = |key| -> PyResult<_> {
+        if let Some(value) = row.getattr_opt(key)? {
+            if value.is_truthy()? {
+                return value.str();
+            }
+        }
+        Ok(intern!(py, "").clone())
+    };
+    let run = field("run_id")?;
+    let mismatch =
+        approval_subject_denial(task, &run, &field("task_id")?, tenant, &field("tenant_id")?)?;
+    if let Some(denial) = mismatch {
+        let state = if denial.0 == "approval_task_mismatch" {
+            intern!(py, "").clone()
+        } else {
+            field("state")?
+        };
+        return Ok(Some((denial, state)));
+    }
+    let state = field("state")?
+        .call_method0("strip")?
+        .call_method0("lower")?
+        .cast_into::<PyString>()?;
+    let stale = expired.call1((run,))?.is_truthy()?
+        || field("last_error_code")?.as_any().eq("approval_timeout")?;
+    Ok(
+        approval_gate(state.to_str().unwrap_or_default(), stale, unbound)
+            .map(|(denial, canonical)| (denial, canonical.map_or(state, |s| PyString::new(py, s)))),
+    )
+}
+
+#[cfg(feature = "python")]
+fn scoped(digest: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(digest.is_truthy()? && digest.str()?.to_string_lossy().starts_with("scope-v2:"))
+}
+
+/// Unscoped receipts cannot disclose an old result or admit a new effect.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn replay_scope_denial(
+    current: &Fields<'_>,
+    expected: &Bound<'_, PyAny>,
+) -> PyResult<Option<Denial>> {
+    let digest = dict_field!(current, "fingerprint");
+    Ok(if !scoped(&digest)? {
+        Some((
+            "idempotency_scope_unverified",
+            "原调用缺少身份范围回执，必须核验原结果，不可重复执行",
+        ))
+    } else if digest.ne(expected)? {
+        Some((
+            "idempotency_conflict",
+            "相同幂等键不能改用新的执行身份或参数",
+        ))
+    } else {
+        None
+    })
+}
+
+/// Known waits keep their provider state. Only an explicit, settled failure
+/// releases the original receipt. Missing or non-boolean success is uncertain.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn retained_tool_result<'py>(
+    output: &Fields<'py>,
+    unknown: &Fields<'py>,
+    facts: Option<(bool, &str, bool)>,
+) -> PyResult<Option<Fields<'py>>> {
+    let py = output.py();
+    if facts.is_some_and(|(pending, wait, _)| pending || !wait.is_empty()) {
+        let result = output.copy()?;
+        result.set_item(intern!(py, "success"), false)?;
+        result.set_item(intern!(py, "retryable"), false)?;
+        return Ok(Some(result));
+    }
+    if matches!(facts, Some((_, _, false))) {
+        let raw = dict_field!(output, "execution_status");
+        let uncertain = raw.is_truthy()?
+            && matches!(
+                raw.str()?.call_method0("lower")?.extract::<&str>(),
+                Ok("unknown" | "timeout" | "timed_out" | "interrupted")
+            );
+        if !uncertain {
+            let success = dict_field!(output, "success");
+            if success.is_exact_instance_of::<pyo3::types::PyBool>() {
+                return success.is_truthy()?.then(|| output.copy()).transpose();
+            }
+        }
+    }
+    let result = output.copy()?;
+    result.update(unknown.as_mapping())?;
+    Ok(Some(result))
+}
+
 /// A local platform overview does not promote the mirrored ERP role.
 /// Desktop operations have their own host consent, never a full-chat grant.
 #[cfg(feature = "python")]
@@ -77,8 +182,7 @@ fn tool_effect_summary(
         let row = item.cast::<PyDict>()?;
         let kind = dict_field!(row, "effect_kind");
         let digest = dict_field!(row, "fingerprint");
-        let scoped =
-            digest.is_truthy()? && digest.str()?.to_string_lossy().starts_with("scope-v2:");
+        let scoped = scoped(&digest)?;
         if scoped && kind.eq(intern!(py, "read"))? {
             continue;
         }
@@ -540,6 +644,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
     m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_approval_review, m)?)?;
+    m.add_function(wrap_pyfunction!(replay_scope_denial, m)?)?;
+    m.add_function(wrap_pyfunction!(retained_tool_result, m)?)?;
     m.add_function(wrap_pyfunction!(approval_subject_denial, m)?)?;
     m.add_function(wrap_pyfunction!(tool_session_granted, m)?)?;
     m.add_function(wrap_pyfunction!(tool_effect_summary, m)?)?;

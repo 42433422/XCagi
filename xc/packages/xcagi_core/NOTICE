@@ -7,6 +7,9 @@ v2/shared.rs (CodexErrorInfo), core/src/tools/parallel.rs, codex-client/src/retr
 tools/src/json_schema/types.rs, core/src/tools/router.rs, protocol/src/models.rs and codex-api/src/sse/responses.rs
 for progress, answer selection, dispatch, schema types, retry eligibility and receipt validation in Rust.
 Employee, model, tutorial and template catalogs follow models-manager/src/lib.rs with XCAGI data.
+Static goal guidance follows ext/goal/src/steering.rs with XCAGI prompt text.
+Employee completion and duplicate fields were compared with core/src/tools/handlers/multi_agents/wait.rs
+and core-plugins/src/remote/catalog_cache.rs. XCAGI retains its SQL and receipt evidence requirements.
 Verification replay follows core/src/session/rollout_reconstruction.rs, with original SQL claim checks.
 XCAGI compares tool admission and retry against core/src/tools/{approvals,orchestrator,lifecycle}.rs,
 waits against app-server/src/thread_status.rs and v2 ThreadActiveFlag,

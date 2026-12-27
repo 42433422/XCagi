@@ -4,7 +4,7 @@ use crate::verification::{child, flag, text, Row};
 use indexmap::IndexMap;
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyList, PyString},
+    types::{PyDict, PyList, PySet, PyString},
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -204,7 +204,129 @@ fn child_execution_state(
     Ok(state.into())
 }
 
+/// Reports are inspected once per observation. A manifest requires a matching
+/// run, a fresh delivery also requires an accepted step, and a publication
+/// binds the optional draft digest under the original receipt protocol.
+#[pyfunction(signature=(reports, run_id, *, verified=false, protocol=None))]
+fn artifact_proofs<'py>(
+    reports: &Bound<'py, PyAny>,
+    run_id: &Bound<'py, PyAny>,
+    verified: bool,
+    protocol: Option<&str>,
+) -> PyResult<Bound<'py, PySet>> {
+    let keys = PySet::empty(reports.py())?;
+    for report in reports.try_iter()? {
+        let report = report?;
+        let Ok(step) = report.cast::<PyDict>() else {
+            if protocol.is_some() {
+                continue;
+            }
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "invalid verification step",
+            ));
+        };
+        if verified && !(text(step, "status", "verified")? && flag(step, "accepted", true)?) {
+            continue;
+        }
+        if let Some(name) = protocol {
+            if step.contains("protocol")? && !text(step, "protocol", name)? {
+                continue;
+            }
+        }
+        let Some(checks) = step.get_item("checks")? else {
+            continue;
+        };
+        if protocol.is_some() && !checks.is_truthy()? {
+            continue;
+        }
+        collect_checks(&keys, &checks, Some(run_id), protocol)?;
+    }
+    Ok(keys)
+}
+
+// Checks already bound by the host to an individual original tool call.
+#[pyfunction]
+fn artifact_check_keys<'py>(checks: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PySet>> {
+    let keys = PySet::empty(checks.py())?;
+    collect_checks(&keys, checks, None, None)?;
+    Ok(keys)
+}
+
+fn collect_checks(
+    keys: &Bound<'_, PySet>,
+    checks: &Bound<'_, PyAny>,
+    scope: Option<&Bound<'_, PyAny>>,
+    protocol: Option<&str>,
+) -> PyResult<()> {
+    for check in checks.try_iter()? {
+        let check = check?;
+        let Ok(row) = check.cast::<PyDict>() else {
+            if protocol.is_some() || scope.is_none() {
+                continue;
+            }
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "invalid artifact check",
+            ));
+        };
+        if !text(row, "source", "run_artifact")? || !text(row, "status", "passed")? {
+            continue;
+        }
+        let Some(proof) = child(row, "evidence")? else {
+            continue;
+        };
+        if let Some(run_id) = scope {
+            if !dict_field!(&proof, "run_id").eq(run_id)? {
+                continue;
+            }
+        }
+        let id = dict_field!(&proof, "artifact_id");
+        let hash = dict_field!(&proof, "sha256");
+        if protocol.is_some() {
+            let draft = dict_field!(&proof, "draft_sha256");
+            if id.is_instance_of::<PyString>()
+                && hash.is_instance_of::<PyString>()
+                && (!proof.contains("draft_sha256")? || draft.is_instance_of::<PyString>())
+            {
+                keys.add((id, hash, draft))?;
+            }
+        } else if id.is_instance_of::<PyString>() && hash.is_instance_of::<PyString>() {
+            keys.add((id, hash))?;
+        }
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn registered_children<'py>(metadata: &Row<'py>) -> PyResult<Bound<'py, PyList>> {
+    // Registration order is observable. Keep the first occurrence across
+    // durable links and runtime calls, even when the latter are retries.
+    let result = PyDict::new(metadata.py());
+    if let Some(rows) = child(metadata, "child_results")? {
+        for (id, _) in rows.iter() {
+            if id.is_instance_of::<PyString>() && id.is_truthy()? {
+                result.set_item(id, ())?
+            }
+        }
+    }
+    if let Some(runtime) = child(metadata, "xiaox_runtime")? {
+        if let Some(calls) = child(&runtime, "calls")? {
+            for (_, raw) in calls.iter() {
+                if let Ok(call) = raw.cast::<PyDict>() {
+                    let id = dict_field!(call, "child_run_id");
+                    if id.is_instance_of::<PyString>() && id.is_truthy()? {
+                        result.set_item(id, ())?
+                    }
+                }
+            }
+        }
+    }
+    Ok(result.keys())
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(artifact_check_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(artifact_proofs, m)?)?;
+    m.add_function(wrap_pyfunction!(registered_children, m)?)?;
     m.add_function(wrap_pyfunction!(artifact_conflict_owners, m)?)?;
     m.add_function(wrap_pyfunction!(artifact_dependencies, m)?)?;
     m.add_function(wrap_pyfunction!(manifest_outcome, m)?)?;

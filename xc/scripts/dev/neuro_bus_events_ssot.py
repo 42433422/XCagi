@@ -165,7 +165,7 @@ def render_python(m: dict[str, Any]) -> str:
         '"""',
         "from __future__ import annotations",
         "",
-        "from typing import Literal",
+        "from typing import Literal, get_args",
         "",
     ]
 
@@ -217,18 +217,14 @@ def render_python(m: dict[str, Any]) -> str:
     # ALL_EVENT_TYPES frozenset
     all_types = sorted({ev["type"] for ev in m["events"]})
     lines.append("# ─── Aggregate ──────────────────────────────────────────────────")
-    lines.append("ALL_EVENT_TYPES: frozenset[str] = frozenset({")
-    for t in all_types:
-        lines.append(f'    "{t}",')
-    lines.append("})")
+    lines.append(f"EventType = Literal[{', '.join(json.dumps(t) for t in all_types)}]")
+    lines.append("ALL_EVENT_TYPES: frozenset[str] = frozenset(get_args(EventType))")
     lines.append("")
 
     # AGENT_RUN_EVENT_TYPES frozenset(前端可消费的子集)
     ar_types = sorted({ev["type"] for ev in m["agent_run_events"]})
-    lines.append("AGENT_RUN_EVENT_TYPES: frozenset[str] = frozenset({")
-    for t in ar_types:
-        lines.append(f'    "{t}",')
-    lines.append("})")
+    lines.append(f"AgentRunEventType = Literal[{', '.join(json.dumps(t) for t in ar_types)}]")
+    lines.append("AGENT_RUN_EVENT_TYPES: frozenset[str] = frozenset(get_args(AgentRunEventType))")
     lines.append("")
 
     # TERMINAL_AGENT_RUN_EVENT_TYPES frozenset
@@ -237,14 +233,6 @@ def render_python(m: dict[str, Any]) -> str:
     for t in terminal_types:
         lines.append(f'    "{t}",')
     lines.append("})")
-    lines.append("")
-
-    # Literal TypeAlias(给 mypy/IDE 用). Keep compact so this generated module
-    # does not trip the app/ giant-file ratchet.
-    lines.append(f"EventType = Literal[{', '.join(json.dumps(t) for t in all_types)}]")
-    lines.append("")
-
-    lines.append(f"AgentRunEventType = Literal[{', '.join(json.dumps(t) for t in ar_types)}]")
     lines.append("")
 
     lines.append("def is_known_event_type(s: str) -> bool:")

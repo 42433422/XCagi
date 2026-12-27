@@ -15,14 +15,10 @@ logger = logging.getLogger(__name__)
 
 
 def _chat_file_lock(lock: Path) -> FileLock:
-    if os.name == "nt":
-        try:
-            return FileLock(lock, timeout=0, preserve_lock_file=True)
-        except TypeError:
-            return FileLock(lock, timeout=0)
-    return FileLock(lock, timeout=0, mode=0o600)
+    return _runtime_file_lock(lock, FileLock, os.name)
 
-from app.application.agent_runtime.configuration import RuntimePolicyError
+
+from app.application.agent_runtime.configuration import RuntimePolicyError, _runtime_file_lock
 from app.application.agent_runtime.runtime_error_surface import (
     actionable_execution_failure,
     gateway_failure_message,

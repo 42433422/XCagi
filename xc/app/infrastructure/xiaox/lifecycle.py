@@ -492,26 +492,19 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     prior = previous_metadata.get("lifecycle")
     current = (run.metadata.get("xiaox_runtime") or {}).get("lifecycle")
 
-    def lifecycle_event(event: Any) -> bool:
-        return event.data.get("protocol") == PROTOCOL or event.event_type in {
-            _ATTEMPT_ADMITTED, _HOST_EXIT, _RECOVERY_COMPACT
-        }
+    from app.application.agent_orchestrator.run_events import _RUNEVENT
 
-    persisted = {event.event_id: event for event in previous.events if lifecycle_event(event)}
-    incoming = [event for event in run.events if lifecycle_event(event)]
+    incoming = core.event_delta(
+        previous, run, PROTOCOL, lifecycle=(_ATTEMPT_ADMITTED, _HOST_EXIT, _RECOVERY_COMPACT),
+        layout=_RUNEVENT, retain=not cas,
+    )
     if not cas:
-        run.events = [
-            event
-            for event in run.events
-            if not lifecycle_event(event) or event.event_id in persisted
-        ]
+        run.events = incoming
         if prior is None and current is not None:
             run.metadata["xiaox_runtime"].pop("lifecycle", None)
         return
-    for event in incoming:
-        old = persisted.get(event.event_id)
-        if old is not None and event.to_dict() != old.to_dict():
-            _conflict("已持久化的运行事件不能改写")
+    if incoming is None:
+        _conflict("已持久化的运行事件不能改写")
     metadata = run.metadata.get("xiaox_runtime") or {}
     expected = {key: copy.deepcopy(metadata.get(key)) for key in ("thread_id", "generation")}
     expected["runtime_attempt"] = copy.deepcopy(previous_metadata.get("runtime_attempt"))
@@ -519,8 +512,6 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     if prior is not None:
         expected["lifecycle"] = copy.deepcopy(prior)
     for event in incoming:
-        if event.event_id in persisted:
-            continue
         fact = copy.deepcopy(event.data)
         if event.run_id != run.run_id or fact.get("run_id") != run.run_id:
             _conflict("新增运行事件没有绑定原任务")

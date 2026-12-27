@@ -165,7 +165,19 @@ fn project_registry<'py>(
     View::Registry(keys, pattern).project(value)
 }
 
+/// Reject ambiguous keys at every nesting level before JSON object construction
+/// discards them. Keep the caller's number parser and exact diagnostic.
+#[pyfunction(signature=(pairs, message="duplicate JSON key"))]
+fn unique_json_object<'py>(pairs: &Bound<'py, PyList>, message: &str) -> PyResult<Obj<'py>> {
+    let obj = pairs.py().get_type::<PyDict>().call1((pairs,))?;
+    if obj.len()? != pairs.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(message.to_owned()));
+    }
+    Ok(obj)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(unique_json_object, m)?)?;
     m.add_function(wrap_pyfunction!(redact, m)?)?;
     m.add_function(wrap_pyfunction!(project_registry, m)?)?;
     m.add_function(wrap_pyfunction!(project_runtime, m)?)

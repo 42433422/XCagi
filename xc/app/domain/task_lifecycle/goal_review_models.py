@@ -9,7 +9,12 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from xcagi_core import goal_source_spans, obligation_mismatches, plan_review_text
+from xcagi_core import (
+    goal_source_spans,
+    obligation_mismatches,
+    plan_review_text,
+    unique_json_object,
+)
 
 GOAL_REVIEW_BATCH_SIZE = 64
 MAX_GOAL_REVIEW_ITEMS = 4096
@@ -64,10 +69,7 @@ class GoalInventoryBatchReview(GoalInventoryReview):
 
 
 def unique_goal_json(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in goal review JSON")
-    return result
+    return unique_json_object(pairs, "Duplicate key in goal review JSON")
 
 
 def goal_json_text(value: str) -> str:

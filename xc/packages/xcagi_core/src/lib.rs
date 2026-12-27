@@ -87,6 +87,8 @@ mod schema;
 mod selection;
 mod stream;
 pub mod stuck;
+#[cfg(feature = "python")]
+mod subtasks;
 pub mod task;
 pub mod time_budget;
 #[cfg(feature = "python")]
@@ -282,9 +284,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mcp::register(m)?;
     permission::register(m)?;
     projection::register(m)?;
-    m.add_class::<record::RecordLayout>()?;
-    m.add_function(wrap_pyfunction!(record::request_merge_allowed, m)?)?;
-    m.add_function(wrap_pyfunction!(record::event_offset, m)?)?;
+    record::register(m)?;
+    subtasks::register(m)?;
     m.add_function(wrap_pyfunction!(execution::step_disposition, m)?)?;
     m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
@@ -338,6 +339,12 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
     admission::register(m)?;
     employee::register(m)?;
+    m.add(
+        "WORKFORCE_DEFAULTS_JSON",
+        employee_catalog::WORKFORCE_DEFAULTS,
+    )?;
+    m.add("GOAL_INSTRUCTIONS", employee_catalog::goal_instructions())?;
+    m.add_function(wrap_pyfunction!(employee_catalog::intent_catalog, m)?)?;
     m.add("EMPLOYEE_TOOLS_JSON", employee_catalog::TOOLS)?;
     m.add_function(wrap_pyfunction!(employee_catalog::employee_models, m)?)?;
     m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)

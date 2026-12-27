@@ -17,10 +17,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from xcagi_core import event_delta, merge_run_events
+from xcagi_core import event_delta, merge_actions, merge_run_events
 
 from app.application.agent_orchestrator import run_terminal_metrics
 from app.application.agent_orchestrator.run_events import (
+    _RUNEVENT,
     events_after,
     notify_control,
     sequence_run_events,
@@ -379,7 +380,7 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
         return
     new_owner = run.metadata.get(owner_key)
     new_owner_events = event_delta(
-        previous, run, owner_event, changed="persisted hierarchy owner event cannot change"
+        previous, run, owner_event, layout=_RUNEVENT, changed="persisted hierarchy owner event cannot change"
     )
     if old_owner is not None and new_owner != old_owner:
         raise ValueError("original hierarchy owner cannot change")
@@ -392,7 +393,7 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
     elif new_owner_events:
         raise ValueError("duplicate hierarchy owner event")
     new_events = event_delta(
-        previous, run, event_type, changed="persisted hierarchy revision cannot change"
+        previous, run, event_type, layout=_RUNEVENT, changed="persisted hierarchy revision cannot change"
     )
     if previous and prior:
         calls = (run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
@@ -474,7 +475,7 @@ def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -
         "task_complexity_reassessment",
     )
     added = event_delta(
-        previous, run, "runtime.complexity.", prefix=True, changed="task complexity history cannot change"
+        previous, run, "runtime.complexity.", prefix=True, layout=_RUNEVENT, changed="task complexity history cannot change"
     )
     if not cas:
         if added:
@@ -772,64 +773,18 @@ def preserve_run_evidence(
 
     # Keep the last call, including a later non-preview attempt on the same step.
     latest = {c.step_id: c for c in previous.tool_calls if isinstance(c.step_id, Hashable)}
-    for field, identity in (("steps", "step_id"), ("tool_calls", "call_id")):
-        incoming = {getattr(item, identity): item for item in getattr(run, field)}
-        combined = {}
-        for item in getattr(previous, field):
-            key = getattr(item, identity)
-            replacement = incoming.pop(key, None)
-            resolved_approval = item.output.get("pending_approval") is True and any(
-                event.event_type == "approval.resolved"
-                and event.data.get("approval_request_id")
-                in (item.output.get("approval") or {}).get("approval_request_ids", [])
-                for event in run.events
-            )
-            preview_call = latest.get(key) if field == "steps" else None
-            preview_pause = bool(
-                preview_call is not None
-                and replacement is not None
-                and replacement.status == "waiting_user"
-                and replacement.output == preview_call.output
-                and replacement.params == preview_continuation_params(previous, item, preview_call)
-            )
-            if replacement is None:
-                replacement = copy.deepcopy(item)
-            elif (
-                (
-                    item.status == "failed"
-                    and not (settled_para and field == "steps")
-                    and not allow_plan_revision
-                    and (
-                        old.get("non_retryable")
-                        or (old.get("recovery") or {}).get("state")
-                        == "manual_reconciliation_required"
-                        or item.output.get("outcome") == "unknown"
-                        or item.output.get("reconciliation_required")
-                    )
-                )
-                or (
-                    (
-                        item.status == "completed"
-                        or (field == "tool_calls" and item.status == "failed")
-                    )
-                    and replacement.status != item.status
-                    and not resolved_approval
-                    and not preview_pause
-                )
-            ) and getattr(replacement, "attempt_count", 0) <= getattr(item, "attempt_count", 0):
-                # Keep the executor's step/call object alive: repair and result
-                # processing retain this reference across repository checkpoints.
-                observation = (
-                    unchanged_receipt_observation(item, replacement)
-                    if field == "tool_calls"
-                    else None
-                )
-                replacement.__dict__.update(copy.deepcopy(item.__dict__))
-                if observation is not None:
-                    replacement.metadata["verification"] = observation
-            combined[key] = replacement
-        combined.update(incoming)
-        setattr(run, field, list(combined.values()))
+
+    def restore(item, replacement, step):
+        if replacement is None:
+            return copy.deepcopy(item)
+        if getattr(replacement, "attempt_count", 0) <= getattr(item, "attempt_count", 0):
+            observation = None if step else unchanged_receipt_observation(item, replacement)
+            replacement.__dict__.update(copy.deepcopy(item.__dict__))
+            if observation is not None:
+                replacement.metadata["verification"] = observation
+
+    merge_actions(run=run, previous=previous, latest=latest, revising=allow_plan_revision,
+                  settled=settled_para, preview=preview_continuation_params, restore=restore)
     run.events = merge_run_events(previous.events, run.events, copy.deepcopy)
     if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
         (previous.status in terminal and run.status != previous.status)
