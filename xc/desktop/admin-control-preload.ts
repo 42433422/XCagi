@@ -2,6 +2,11 @@ import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('xcagiAdminControl', {
   reception: (data: Record<string, string>) => ipcRenderer.invoke('xcagi:reception', data),
+  receptionEvent: (cb: (payload: Record<string, unknown>) => void) => {
+    const listener = (_event: unknown, payload: Record<string, unknown>) => cb(payload)
+    ipcRenderer.on('xcagi:reception-event', listener)
+    return () => { ipcRenderer.removeListener('xcagi:reception-event', listener) }
+  },
   wechatReception: (data: Record<string, unknown>) => ipcRenderer.invoke('xcagi:wechat-reception', data),
   wechatEvent: (cb: (payload: Record<string, unknown>) => void) => {
     const listener = (_event: unknown, payload: Record<string, unknown>) => cb(payload)
