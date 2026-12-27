@@ -10,6 +10,10 @@ from xcagi_core import (
     ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
     employee_memory_owner, employee_run_source, employee_memory_matches, EMPLOYEE_MEMORY_PREFIX,
     rank_recall, relation_score, exact_identifiers, exact_matches, relation_walk, relation_mentions,
+    BreakerWindow, BreakerState, Bucket, EventRates, EventClaims, RetryProgress, RequestWindows,
+    estimate_tokens, estimate_messages_tokens, attention_terms, attention_jaccard,
+    select_attention, session_memory, recall_memories, reflex_signature, mine_reflexes,
+    reflection_transition, feedback_preference, REFLECT_WHITELIST, REFLECT_DENYLIST, REFLECTION_STAGES,
     memory_graph, merge_memory_graph, persy_strength,
     child_budget, delta_channel, detect_tool_loop, dispatch_window, employee_flag,
     memory_options, native_error_kind, notice_scope, observation_status, perception_options,
@@ -24,6 +28,7 @@ from xcagi_core import (
     intake_schemas, attachment_tools, workbook_schemas, workbook_tools, table_batches,
     time_seconds, interval_union, active_time_totals, type_matches, allows_empty_value,
 )
+BreakerState._closed, BreakerState._half_open, RequestWindows.sample, EventClaims.acquire
 TurnItems.readback_indices, MemoryQuery.rank, EventSequence.stage, EventSequence.forward, EventSequence.verify_tools
 if execution_outcome([{"status": "interrupted"}], check_pending=True, stop_on_unknown=True)[1] != "unknown":
     raise RuntimeError("xcagi_core failed the interrupted receipt check")

@@ -11,16 +11,13 @@ class _Dummy(NeuroEventPublisherMixin):
 
 def test_publish_event_returns_event_id_when_bus_ok():
     mock_bus = MagicMock()
-    mock_event = MagicMock()
-    mock_event.metadata.event_id = "evt-123"
-
-    with (
-        patch("app.neuro_bus.event_publisher_mixin.get_neuro_bus", return_value=mock_bus),
-        patch("app.neuro_bus.event_publisher_mixin.NeuroEvent", return_value=mock_event),
-    ):
+    with patch("app.neuro_bus.event_publisher_mixin.get_neuro_bus", return_value=mock_bus):
         eid = _Dummy()._publish_event("test.event", {"k": 1})
-    assert eid == "evt-123"
-    mock_bus.publish.assert_called_once_with(mock_event)
+    mock_bus.publish.assert_called_once()
+    event = mock_bus.publish.call_args.args[0]
+    assert eid and eid == event.metadata.event_id
+    assert event.metadata.source == "_Dummy"
+    assert event.payload == {"k": 1, "source": "_Dummy"}
 
 
 def test_publish_event_returns_empty_string_on_failure():
