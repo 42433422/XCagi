@@ -151,6 +151,15 @@ def _step_results(run, rows=None):
     return {"final_output": final, "outputs": outputs}
 
 
+def _manual_reconciliation(run: Any) -> bool:
+    recovery = run.metadata.get("recovery")
+    return isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
+
+
+def _clarification_wait(run: Any) -> bool:
+    return next((s.tool_id for s in run.steps if s.status == "waiting_user"), "clarify") == "clarify"
+
+
 def child_result_state(child: Any) -> str:
     """Classify the original child without confusing a known wait with an unknown effect."""
     from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
@@ -172,20 +181,12 @@ def child_result_state(child: Any) -> str:
     state = execution_result_pending_state(outputs) or _payload_status(
         {"agent_status": child.status, **outputs}
     )
-    recovery = child.metadata.get("recovery")
-    if state == "unknown" or (
-        isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-    ):
+    if state == "unknown" or _manual_reconciliation(child):
         return "unknown"
     if child.status in {"cancelled", "rejected", "paused"}:
         return str(child.status)
     if state == "waiting_user":
-        waiting = next((step for step in child.steps if step.status == "waiting_user"), None)
-        return (
-            "waiting_input"
-            if waiting is None or waiting.tool_id == "clarify"
-            else "waiting_approval"
-        )
+        return "waiting_input" if _clarification_wait(child) else "waiting_approval"
     runtime_result = (
         child.final_output.get("xiaox_result") if isinstance(child.final_output, dict) else None
     )

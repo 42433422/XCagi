@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import execution_phase, execution_rollup, execution_wait_flags
+
 from app.application.agent_orchestrator.run_audit_scope import _step_results
 from app.application.agent_orchestrator.run_model_support import read_result_history
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
@@ -28,8 +30,10 @@ if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
 
 _APPROVAL = {"waiting_approval", "awaiting_approval", "pending_approval"}
-_WAITING = _APPROVAL | {"waiting_user", "waiting_input", "waiting_auth"}
-_ACTIVE = {"running", "processing", "accepted", "submitted", "retrying", "pending"}
+_CHILD_EXECUTION = {
+    "not_started", "queued", "running", "waiting", "paused",
+    "completed", "partial", "failed", "cancelled", "unknown",
+}
 
 
 def assert_no_active_success(run: AgentRun) -> None:
@@ -71,15 +75,7 @@ def _run_evidence_snapshot(run: AgentRun) -> dict:
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
     """The CAS seam may add an observation marker, never rewrite execution facts."""
     before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
-    if previous.status not in {
-        "queued",
-        "planning",
-        "running",
-        "retrying",
-        "blocked",
-        "cancelled",
-        "paused",
-    }:
+    if previous.status not in {"queued", "planning", "running", "retrying", "blocked", "cancelled", "paused"}:
         return False
     if previous.status == "blocked" and not previous.metadata.get("stream_interruption"):
         return False
@@ -102,8 +98,7 @@ def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
         state.get("worker_pending")
     ):
         return False
-    recovery = previous.metadata.get("recovery")
-    recovery = recovery if isinstance(recovery, dict) else {}
+    recovery = _mapping(previous.metadata.get("recovery"))
     if run.metadata.get("non_retryable") is not True or run.metadata.get("recovery") != {
         **recovery,
         "state": "manual_reconciliation_required",
@@ -112,23 +107,24 @@ def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
         return False
     for snapshot in (before, after):
         snapshot["metadata"] = {
-            key: value
-            for key, value in snapshot["metadata"].items()
-            if key not in {"non_retryable", "recovery"}
+            k: v for k, v in snapshot["metadata"].items()
+            if k not in {"non_retryable", "recovery", "stream_interruption"}
         }
-    for key in ("metadata", "final_output"):
-        before[key] = {k: v for k, v in before[key].items() if k != "stream_interruption"}
-        after[key] = {k: v for k, v in after[key].items() if k != "stream_interruption"}
-    events = after.pop("events")
-    prior_events = before.pop("events")
-    if len(events) != len(prior_events) + 1 or events[:-1] != prior_events:
-        return False
-    if events[-1].get("event_type") != "run.observation_interrupted":
-        return False
-    for key in ("status", "updated_at"):
-        before.pop(key)
-        after.pop(key)
-    return before == after
+        snapshot["final_output"] = {
+            k: v for k, v in snapshot["final_output"].items() if k != "stream_interruption"
+        }
+        snapshot.pop("status")
+    return _only_appended_event(before, after, "run.observation_interrupted")
+
+
+def _only_appended_event(before: dict, after: dict, event_type: str) -> bool:
+    prior, events = before.pop("events"), after.pop("events")
+    before.pop("updated_at")
+    after.pop("updated_at")
+    return (
+        len(events) == len(prior) + 1 and events[:-1] == prior
+        and events[-1].get("event_type") == event_type and before == after
+    )
 
 
 def control_command_matches(run: AgentRun, previous: AgentRun, command: Any) -> bool:
@@ -186,14 +182,7 @@ def valid_stream_tool_audit_update(run: AgentRun, previous: AgentRun) -> bool:
     new = after["metadata"].pop("stream_tool_audit", [])
     if len(new) != len(old) + 1 or new[:-1] != old:
         return False
-    events, prior_events = after.pop("events"), before.pop("events")
-    if len(events) != len(prior_events) + 1 or events[:-1] != prior_events:
-        return False
-    if events[-1].get("event_type") != "tool.receipt_observed":
-        return False
-    before.pop("updated_at")
-    after.pop("updated_at")
-    return before == after
+    return _only_appended_event(before, after, "tool.receipt_observed")
 
 
 def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
@@ -307,57 +296,23 @@ def _child_receipts(run: Any) -> list[dict[str, Any]]:
 
 def _raw_execution(output: dict[str, Any], *, running: bool = False) -> str:
     """Inspect the original executor envelope, excluding verifier verdicts."""
-    envelopes = list(execution_result_envelopes(output, include_execution=True))
-    states = set().union(*(execution_result_states(item) for item in envelopes))
-    if states & {"unknown", "interrupted", "timeout", "timed_out"} or any(
-        item.get("outcome_unknown")
-        or item.get("requires_reconciliation")
-        or item.get("reconciliation_required")
-        for item in envelopes
-    ):
-        return "unknown"
-    if states & {"partial", "partial_success"}:
-        return "partial"
-    if states & _APPROVAL or any(item.get("pending_approval") for item in envelopes):
-        return "not_started"
-    if states & _WAITING or any(item.get("needs_user_input") for item in envelopes):
-        return "waiting"
-    if states & _ACTIVE:
-        return "running"
-    if "queued" in states or "planning" in states:
-        return "queued"
-    if "paused" in states:
-        return "paused"
-    if any(item.get("execution_started") is False for item in envelopes) or states & {
-        "not_started",
-        "rejected",
-        "expired",
-    }:
-        return "not_started"
-    if states & {"cancelled", "canceled"}:
-        return "cancelled"
-    if states & {"failed", "blocked"}:
-        return "failed" if "failed" in states else "unknown"
-    # A successful transport wrapper must not hide an explicitly failed
-    # nested execution. Keep a genuine completed executor envelope distinct
-    # from a later verifier failure (verification is a separate dimension).
-    if any(
-        (item.get("success") is False or item.get("ok") is False)
-        and "completed" not in execution_result_states(item)
-        for item in envelopes[1:]
-    ):
-        return "failed"
-    if any(
-        (item.get("execution_accepted") is True or item.get("accepted") is True)
-        and "completed" not in execution_result_states(item)
-        for item in envelopes
-    ):
-        return "queued"
-    if "completed" in states or output.get("success") is True or output.get("ok") is True:
-        return "completed"
-    if output.get("success") is False or output.get("ok") is False:
-        return "failed"
-    return "running" if running else "unknown"
+    return execution_phase(execution_result_envelopes(output, include_execution=True), running)
+
+
+def _child_execution(receipt: dict[str, Any]):
+    # The parent may hold a verifier's redacted copy. Read original child calls first.
+    calls = [call for call in receipt.get("tool_calls") or () if isinstance(call, dict)]
+    if calls:
+        for call in calls:
+            yield _raw_execution(_mapping(call.get("output")), running=call.get("status") == "running")
+        return
+    phase = _mapping(receipt.get("state_dimensions")).get("execution_status")
+    if phase in _CHILD_EXECUTION:
+        yield phase
+    elif receipt.get("verified") is True and receipt.get("status") == "completed":
+        yield "completed"
+    else:
+        yield _raw_execution(receipt)
 
 
 def _execution_status(run: Any, children: list[dict[str, Any]]) -> str:
@@ -371,71 +326,30 @@ def _execution_status(run: Any, children: list[dict[str, Any]]) -> str:
         # The host has stopped observing an admitted native attempt. Neither
         # an old running child nor a failed transport settles its business effect.
         return "unknown"
-    decision = _mapping(run.metadata.get("approval_decision"))
-    latest = {call.step_id: call for call in run.tool_calls}
-    states = []
-    for step in run.steps:
-        if step.status == "skipped" or (step.tool_id, step.action) == ("clarify", "ask"):
-            continue
-        call = latest.get(step.step_id)
-        if call is not None:
-            states.append(_raw_execution(call.output, running=call.status == "running"))
-        elif step.status in {"pending", "waiting_user"} or (
-            decision.get("decision") in {"rejected", "expired"}
-            and decision.get("step_id") == step.step_id
-        ):
-            states.append("not_started")
-    # Parent tool-call projections can contain a verifier's withheld output.
-    # Original child calls, or an explicit host-produced phase fact, take priority.
     if children:
+        states = [s for row in children for s in _child_execution(_mapping(row.get("receipt")))]
+    else:
+        decision = _mapping(run.metadata.get("approval_decision"))
+        latest = {call.step_id: call for call in run.tool_calls}
         states = []
-        for row in children:
-            receipt = _mapping(row.get("receipt"))
-            phases = _mapping(receipt.get("state_dimensions"))
-            calls = receipt.get("tool_calls") or []
-            raw = [
-                _raw_execution(
-                    _mapping(call.get("output")), running=call.get("status") == "running"
-                )
-                for call in calls
-                if isinstance(call, dict)
-            ]
-            if raw:
-                states.extend(raw)
-            elif phases.get("execution_status") in {
-                "not_started",
-                "queued",
-                "running",
-                "waiting",
-                "paused",
-                "completed",
-                "partial",
-                "failed",
-                "cancelled",
-                "unknown",
-            }:
-                states.append(phases["execution_status"])
-            elif receipt.get("verified") is True and receipt.get("status") == "completed":
-                states.append("completed")
-            else:
-                states.append(_raw_execution(receipt))
-    if "unknown" in states:
-        return "unknown"
-    if (
-        native.get("coordinator_active")
+        for step in run.steps:
+            if step.status == "skipped" or (step.tool_id, step.action) == ("clarify", "ask"):
+                continue
+            call = latest.get(step.step_id)
+            if call is not None:
+                states.append(_raw_execution(call.output, running=call.status == "running"))
+            elif step.status in {"pending", "waiting_user"} or (
+                decision.get("decision") in {"rejected", "expired"}
+                and decision.get("step_id") == step.step_id
+            ):
+                states.append("not_started")
+    coordinating = (
+        bool(native.get("coordinator_active"))
         and native.get("active_phase") == "execution"
         and native.get("runtime_status") == "running"
-    ):
-        return "running"
-    if "partial" in states or "completed" in states and set(states) & {"failed", "cancelled"}:
-        return "partial"
-    for state in ("running", "waiting", "paused", "queued", "failed", "cancelled"):
-        if state in states:
-            return state
-    if states:
-        if all(state == "completed" for state in states):
-            return "completed"
-        return "partial" if "completed" in states else "not_started"
+    )
+    if state := execution_rollup(states, coordinating):
+        return state
     if (
         result.get("execution_state") == "blocked"
         and result.get("error_code") == "runtime_qualification_required"
@@ -456,15 +370,11 @@ def _execution_status(run: Any, children: list[dict[str, Any]]) -> str:
         return "queued" if run.status == "queued" else "not_started"
     if run.metadata.get("approval_decision") or run.metadata.get("approval_timeout"):
         return "not_started"
-    return {
-        "queued": "queued",
-        "planning": "not_started",
-        "running": "running",
-        "retrying": "running",
-        "waiting_user": "waiting",
-        "paused": "paused",
-        "cancelled": "cancelled",
-    }.get(run.status, "unknown")
+    if run.status in {"queued", "running", "paused", "cancelled"}:
+        return str(run.status)
+    return {"planning": "not_started", "retrying": "running", "waiting_user": "waiting"}.get(
+        run.status, "unknown"
+    )
 
 
 def _waiting_outputs(run: Any):
@@ -473,25 +383,40 @@ def _waiting_outputs(run: Any):
     yield from (step.output for step in run.steps if step.status == "waiting_user")
 
 
+def _input_reason(run: Any, children: list[dict[str, Any]], *, check_auth: bool) -> str:
+    required = bool(_mapping(run.metadata.get("xiaox_runtime")).get("waiting_input")) or any(
+        s.status == "waiting_user" and (s.tool_id, s.action) == ("clarify", "ask") for s in run.steps
+    )
+    for output in _waiting_outputs(run):
+        if required and not check_auth:
+            return "input"
+        auth, explicit = execution_wait_flags(execution_result_envelopes(output))
+        if check_auth and auth:
+            return "authorization"
+        required |= explicit
+    # Child authorization stays local. A child may still need an explicit answer.
+    if required or any(
+        execution_wait_flags(execution_result_envelopes(_mapping(row.get("receipt"))))[1]
+        for row in children
+    ):
+        return "input"
+    return ""
+
+
 def run_requires_input(run: Any) -> bool:
     """Generic waits and authorization prompts do not imply missing user input."""
-    if run.status not in {"waiting_user", "waiting_input"}:
-        return False
-    if run.status == "waiting_input" or _mapping(run.metadata.get("xiaox_runtime")).get(
-        "waiting_input"
-    ):
-        return True
-    if any(
-        s.status == "waiting_user" and (s.tool_id, s.action) == ("clarify", "ask") for s in run.steps
-    ):
-        return True
-    children = (_mapping(row.get("receipt")) for row in _child_receipts(run))
-    return any(
-        item.get("needs_user_input") is True
-        or execution_result_states(item) & {"waiting_input", "awaiting_input"}
-        for output in (*_waiting_outputs(run), *children)
-        for item in execution_result_envelopes(output)
+    return run.status == "waiting_input" or (
+        run.status == "waiting_user" and bool(_input_reason(run, _child_receipts(run), check_auth=False))
     )
+
+
+def _wait_reason(run: AgentRun) -> str:
+    if run.status != "waiting_user":
+        return ""
+    children = _child_receipts(run)
+    if _approval_status(run, children) == "pending":
+        return "approval"
+    return _input_reason(run, children, check_auth=True)
 
 
 def _requested_step_approval(run: Any, step: Any) -> bool:
@@ -513,17 +438,12 @@ def _requested_step_approval(run: Any, step: Any) -> bool:
 
 
 def _approval_status(run: Any, children: list[dict[str, Any]]) -> str:
-    receipts = [_mapping(row.get("receipt")) for row in children]
     child_states = set()
-    for receipt in receipts:
+    for row in children:
+        receipt = _mapping(row.get("receipt"))
         phase = _mapping(receipt.get("state_dimensions")).get("approval_status")
         if isinstance(phase, str) and phase in {
-            "pending",
-            "rejected",
-            "expired",
-            "unknown",
-            "approved",
-            "not_required",
+            "pending", "rejected", "expired", "unknown", "approved", "not_required",
         }:
             child_states.add(phase)
         elif receipt.get("pending_approval") is True:
@@ -574,10 +494,8 @@ def _approval_status(run: Any, children: list[dict[str, Any]]) -> str:
         ) == (step.tool_id, step.action, canonical_digest(step.params)):
             return "approved"
         return "unknown"
-    for state in ("pending", "rejected", "expired", "unknown", "approved"):
-        if state in child_states:
-            return state
-    return "not_required"
+    priority = ("rejected", "expired", "unknown", "approved")
+    return next((state for state in priority if state in child_states), "not_required")
 
 
 def _verification_status(run: Any, children: list[dict[str, Any]]) -> str:
@@ -643,19 +561,13 @@ def run_state_dimensions(run: Any) -> dict[str, str]:
     publishable = run.status == "completed" and verification in {"passed", "not_required"}
     if run.metadata.get("runtime_type") == "xiaox":
         publishable = publishable and result.get("ok") is True
-    delivery = (
-        delivered
-        if delivered is not None
-        else "ready"
-        if publishable
-        else "withheld"
-        if execution in {"completed", "partial"}
-        else "not_started"
-    )
-    # A persisted status notification is not delivery of an unverified result.
-    if delivery == "delivered" and not publishable:
-        delivery = "withheld"
+    # A persisted notification alone cannot deliver an unverified result.
+    if delivered is None:
+        withheld = execution in {"completed", "partial"}
+        delivered = "ready" if publishable else "withheld" if withheld else "not_started"
+    elif delivered == "delivered" and not publishable:
+        delivered = "withheld"
     return {
         "state_protocol": STATE_DIMENSION_PROTOCOL,
-        **dict(zip(STATE_DIMENSION_FIELDS, (execution, approval, verification, delivery))),
+        **dict(zip(STATE_DIMENSION_FIELDS, (execution, approval, verification, delivered))),
     }

@@ -13,8 +13,11 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import replace
+from functools import cache
 from threading import Lock
 from typing import Any
+
+from xcagi_core import CapabilityLexicon
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
 from app.application.capability_search_terms import (
@@ -226,9 +229,8 @@ def authorized_tool_specs(
     within_scope: Callable[[ToolActionSpecV2, Any], bool] | None = None,
 ) -> dict[tuple[str, str], ToolActionSpecV2]:
     """Project live actor restrictions into each digest and recheck on dispatch."""
-    from app.infrastructure.auth.agent_mod_scope import _bound_actor
-
     from app.application.tools.mod_tool_registry import restore_session_tools
+    from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
     if specs is None:
         restore_session_tools(context)
@@ -703,7 +705,6 @@ def discover_capabilities(
         }
 
 
-_WORDS = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
 _ALIASES = (
     ("商品数量", "商品总数"),
     ("商品个数", "商品总数"),
@@ -722,16 +723,11 @@ _ALIASES = (
     ("对账单", "对账"),
     ("售后工单", "售后服务"),
 )
-_GENERIC = frozenset({"查询", "统计", "查看", "请问", "一下", "多少", "帮我", "数量", "总数"})
-# Strip conversational wrappers before Chinese bigram matching.
-_QUERY_WRAPPERS = re.compile(r"请问|麻烦|帮我|给我|查一下|看一下|查询一下|查看一下|有多少|有几个|有几家|是多少")
 
 
-def _concept_ids(text: str, groups: tuple[tuple[str, ...], ...]) -> set[int]:
-    words = set(re.findall(r"[a-z0-9]+", text))
-    words |= {w[:-1] for w in tuple(words) if len(w) > 3 and w.endswith("s")}
-    return {i for i, aliases in enumerate(groups) if any(
-        alias in words if alias.isascii() and alias.isalnum() else alias in text for alias in aliases)}
+@cache
+def _lexicon():
+    return CapabilityLexicon(_DOMAIN_CONCEPTS, _ACTION_CONCEPTS)
 
 
 def historical_success_rate(history: dict) -> float:
@@ -755,49 +751,16 @@ def _normalize(value: str) -> str:
     return text.strip()
 
 
-def _terms(value: str) -> set[str]:
-    terms: set[str] = set()
-    for word in _WORDS.findall(value):
-        if word.isascii() or len(word) == 1:
-            terms.add(word)
-        else:
-            terms.update(word[i:i + 2] for i in range(len(word) - 1))
-    return terms - _GENERIC or terms
+def _lexical_scores(query: str, rows: list[tuple[str, str, str]]) -> list[int]:
+    return _lexicon().scores(
+        _normalize(query)[:200],
+        [(_normalize(name), _normalize(description), _normalize(domain)) for name, description, domain in rows],
+    )
 
 
-def capability_search_score(
-    query: str, identity: str, description: str, *, domain: str = ""
-) -> int:
-    """Exact identity/phrase first, then domain concepts and lexical coverage.
-
-    No embedding/model call, no authorization caching, no popularity override.
-    A nonpositive result is not a candidate for a nonempty query.
-    """
-    query = _normalize(query)[:200]
-    identity = _normalize(identity)
-    text = f"{identity} {_normalize(description)} {_normalize(domain)}"
-    if not query:
-        return 0
-    if query == identity:
-        return 1000
-    lead = _concept_ids(query, _DOMAIN_CONCEPTS) & _concept_ids(identity, _DOMAIN_CONCEPTS)
-    steps = _concept_ids(query, _ACTION_CONCEPTS) & _concept_ids(identity, _ACTION_CONCEPTS) if lead else set()
-    boost = 200 + 24 * len(lead) + 12 * len(steps) if lead else 0
-    if query in text:
-        return min(999, 100 + len(query) + boost)
-    content = _QUERY_WRAPPERS.sub(" ", query)
-    terms = _terms(content) or _terms(query)
-    matches = {term for term in terms if term in text}
-    domains = _concept_ids(query, _DOMAIN_CONCEPTS) & _concept_ids(text, _DOMAIN_CONCEPTS)
-    if not matches and not domains:
-        return 0
-    actions = _concept_ids(query, _ACTION_CONCEPTS) & _concept_ids(text, _ACTION_CONCEPTS)
-    lexical = min(60, 10 * len(matches) + sum(len(term) for term in matches))
-    # An action identity in the requested domain outranks incidental description mentions.
-    if boost:
-        return min(999, boost + lexical)
-    # Action concepts alone cannot turn an unrelated domain into a match.
-    return min(99, lexical + 24 * len(domains) + 6 * len(actions))
+def capability_search_score(query: str, identity: str, description: str, *, domain: str = "") -> int:
+    """Rank a single descriptor with the same vocabulary as bulk discovery."""
+    return _lexical_scores(query, [(identity, description, domain)])[0]
 
 
 # Cache immutable descriptor vectors only; never cache task queries or authority.
@@ -865,10 +828,7 @@ def capability_search_scores(
     """Hybrid search: lexical priority, dense paraphrase recall, no grants."""
     rows = list(candidates)
     query = str(query or "").strip()[:200]
-    lexical = {
-        identity: capability_search_score(query, identity, description, domain=domain)
-        for identity, description, domain in rows
-    }
+    lexical = dict(zip((row[0] for row in rows), _lexical_scores(query, rows), strict=True))
     if not query or not rows or any(score == 1000 for score in lexical.values()):
         return lexical
     # Only descriptions, never task data or tool inputs, are indexed.

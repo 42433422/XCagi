@@ -915,6 +915,12 @@ pub fn catalog() -> Vec<(&'static str, &'static str, Vec<Value>)> {
         "diff" => ["workbook_diff_contract", {"file_path_a": "left.xlsx", "file_path_b": "right.xlsx", "key_columns": ["id"]},
                    {"action": "diff", "rows_with_value_changes": {"count": 1}}];
     );
+    tool!("aiopen",
+        "api_catalog" => ["list_aiopen_catalog", {}, {"routes":[{"path":"/api/ai/chat","enabled":true}]}];
+        "chat" => ["invoke_aiopen_chat", {"message":"你好","request_id":"contract-aiopen-chat"}, {"data":{"reply":"你好"}}];
+        "ui_upload" => ["upload_text_file", {"selector":"input[type=file]",
+           "files":[{"name":"sample.txt","text":"AIOPEN upload sample","type":"text/plain"}]}, {"uploaded":["sample.txt"]}];
+    );
     rows
 }
 

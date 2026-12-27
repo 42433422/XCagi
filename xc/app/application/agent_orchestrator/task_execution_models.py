@@ -11,11 +11,15 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import xcagi_core
 
-from app.application.agent_orchestrator.run_audit_scope import _step_results
+from app.application.agent_orchestrator.run_audit_scope import (
+    _clarification_wait,
+    _manual_reconciliation,
+    _step_results,
+)
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
-from app.application.agent_orchestrator.task_progress import _wait_reason
+from app.application.agent_orchestrator.task_progress import _WAIT_STATES, _wait_reason
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
@@ -55,9 +59,7 @@ def resumed_execution_state(run: AgentRun) -> str:
     if run.status != "waiting_user":
         return run.status
     # Keep legacy, unclassified gates on the existing approval path.
-    return {"authorization": "waiting_auth", "input": "waiting_input"}.get(
-        _wait_reason(run), "waiting_approval"
-    )
+    return _WAIT_STATES.get(_wait_reason(run), "waiting_approval")
 
 
 def _pending(receipt: dict[str, Any], check: bool = True) -> str | None:
@@ -74,18 +76,10 @@ def _token(status: str) -> str:
 def dispatched_run_state(run: AgentRun) -> tuple[str, str]:
     from app.application.agent_orchestrator.result_verification import verified_step_output
 
-    recovery = run.metadata.get("recovery")
-    manual = (
-        isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-    )
     receipt = _step_results(run, (verified_step_output(run, s) for s in run.steps if s.output))
-    pending = None if manual else _pending(receipt)
+    pending = None if _manual_reconciliation(run) else _pending(receipt)
     status = str(run.status or "").strip().lower()
-    clarify = (
-        run.status == "waiting_user"
-        and next((s.tool_id for s in run.steps if s.status == "waiting_user"), "clarify")
-        == "clarify"
-    )
+    clarify = run.status == "waiting_user" and _clarification_wait(run)
     return xcagi_core.dispatched_state(_token(status), status == run.status, clarify, pending)
 
 

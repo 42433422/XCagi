@@ -22,6 +22,11 @@ XCAGI compared core/src/tools/handlers/plan.rs, memories/write/src/start.rs and
 core-plugins/src/loader.rs. Plan events inform local scoring, recovery samples
 exclude the training family, and Mod precedence respects dependency activation.
 
+Compared core/src/tools/handlers/tool_search.rs and tools/src/tool_search.rs.
+XCAGI scores authorized Chinese capabilities and retains live semantic retrieval.
+Compared protocol/src/protocol.rs (EventMsg and ThreadActiveFlag) and
+app-server-protocol/src/protocol/v2/shared.rs. XCAGI retains tenant events,
+authentication waits, verification, delivery and recovery-specific errors.
 Memory retrieval compared with memories/read/src/citations.rs and state runtime memory selection.
 XCAGI keeps governed source revisions, tenant scopes and per-kind retention.
 

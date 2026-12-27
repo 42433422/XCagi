@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from xcagi_core import plan_review_text
 
 GOAL_REVIEW_BATCH_SIZE = 64
 MAX_GOAL_REVIEW_ITEMS = 4096
@@ -78,39 +79,29 @@ def goal_json_text(value: str) -> str:
 
 
 def readonly_goal_response_text(raw: dict[str, Any]) -> str:
-    """The shared goal adapter accepts text/reasoning, never executable calls."""
-    items = raw.get("output")
-    if not isinstance(items, list) or any(
-        not isinstance(item, dict)
-        or item.get("type") not in {"message", "reasoning"}
-        or item.get("status") not in (None, "completed")
-        or (
-            item.get("type") == "message"
-            and (
-                not isinstance(item.get("content"), list)
-                or any(
-                    not isinstance(part, dict)
-                    or part.get("type") != "output_text"
-                    or not isinstance(part.get("text"), str)
-                    for part in item["content"]
-                )
-            )
-        )
-        for item in items
-    ):
+    """Accept text and reasoning only, never executable calls."""
+    try:
+        text = plan_review_text(raw.get("output"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "Goal response contains a tool request, refusal or invalid content"
+        ) from exc
+    if text is None:
         raise ValueError("Goal response contains a tool request, refusal or invalid content")
-    return "".join(
-        part["text"] for item in items if item["type"] == "message" for part in item["content"]
-    )
+    return text
+
+
+def decode_review_json(text: str, *, finite: bool = True) -> Any:
+    value = json.loads(goal_json_text(text), object_pairs_hook=unique_goal_json)
+    if finite:
+        json.dumps(value, allow_nan=False)
+    return value
 
 
 def goal_inventory_response(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("status") != "completed":
         raise ValueError("Goal inventory response is incomplete")
-    value = json.loads(
-        goal_json_text(readonly_goal_response_text(raw)), object_pairs_hook=unique_goal_json
-    )
-    json.dumps(value, allow_nan=False)
+    value = decode_review_json(readonly_goal_response_text(raw))
     if not isinstance(value, dict):
         raise ValueError("Goal inventory response must be an object")
     return value
@@ -529,7 +520,11 @@ def goal_source_catalogue(
                 continue
             metadata, full = item.get("metadata") or {}, item.get("goal_source") or {}
             coverage = full.get("coverage") or {}
-            upload_id, sha, text = metadata.get("upload_id"), metadata.get("sha256"), full.get("text")
+            upload_id, sha, text = (
+                metadata.get("upload_id"),
+                metadata.get("sha256"),
+                full.get("text"),
+            )
             if (
                 isinstance(upload_id, str)
                 and 0 < len(upload_id) <= 80

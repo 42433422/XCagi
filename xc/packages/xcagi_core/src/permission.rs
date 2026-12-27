@@ -121,8 +121,97 @@ fn employee_tool_denial(
     Ok((!granted).then_some(("employee_tool_not_granted", "AI 员工未被授权调用该工具")))
 }
 
+// Contract defaults never authorize a call. Explicit registry permissions
+// and live account/Mod checks remain with the dispatching host.
+const BARE: [&str; 3] = ["aiopen", "business_db", "employee"];
+const READ: [&str; 3] = ["query", "multi_query", "diff_versions"];
+const DATASET_READ: &str = "dataset.read";
+const DATASET_WRITE: &str = "dataset.write";
+const FIXED: [(&str, &str); 8] = [
+    ("conversation_history", ""),
+    ("image_generate", ""),
+    ("enterprise_cognition", ""),
+    ("kellai", ""),
+    ("tasks", ""),
+    ("memory_v2", "memory_v2.write"),
+    ("client_product_issue", ""),
+    ("elt_import", "elt.execute"),
+];
+const COSTS: [((&str, &str), u8); 3] = [
+    (("aiopen", "chat"), 2),
+    (("employee", "execute"), 5),
+    (("business_db", "write"), 2),
+];
+const LOW_COST: u8 = 1;
+const COST: u8 = 2;
+const SCREEN_LOW: [&str; 3] = ["api_catalog", "ui_sessions", "ui_snapshot"];
+const LOW: &str = "low";
+const DEFAULT_RISK: &str = "medium";
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn aiopen_tool_risk(action: &str) -> (&'static str, bool) {
+    if SCREEN_LOW.contains(&action) {
+        (LOW, true)
+    } else {
+        (DEFAULT_RISK, false)
+    }
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_cost_units(tool_id: &str, action: &str, risk: &str) -> u8 {
+    COSTS
+        .iter()
+        .find(|(k, _)| *k == (tool_id, action))
+        .map_or(if risk == LOW { LOW_COST } else { COST }, |&(_, v)| v)
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn tool_permission(tool_id: &str, action: &str) -> String {
+    match (tool_id, action) {
+        (id, _) if id.starts_with("mod__") => "",
+        ("products", "exists" | "query") => "product.view",
+        ("products", _) => "product.edit",
+        ("shipment_records", "query" | "list") => "shipment.view",
+        ("shipment_orders", "generate" | "generate_batch") => "shipment.create",
+        ("materials", "list" | "query") => "material.view",
+        ("materials", "create" | "update" | "delete" | "batch_delete" | "clear") => "material.edit",
+        ("customers", "query") => "customer.view",
+        ("customers", "ensure_exists" | "delete" | "batch_delete" | "clear") => "customer.edit",
+        ("shipment_records", "clear") => "shipment.edit",
+        ("employee", "context") => "employee.execute",
+        (id, _) if BARE.contains(&id) => return format!("{id}.{action}"),
+        ("dataset_rag", a) if READ.contains(&a) => DATASET_READ,
+        ("dataset_rag", _) => DATASET_WRITE,
+        ("template_preview" | "document_template", "list" | "query" | "view" | "get") => "elt.read",
+        ("template_preview" | "document_template", _) => "elt.template.manage",
+        ("excel_analysis", "read" | "structure" | "query" | "aggregate" | "statistics")
+        | ("excel_join_compare", _) => "tool.excel_analysis.read",
+        _ => match FIXED.iter().find(|(id, _)| *id == tool_id) {
+            Some((_, grant)) => grant,
+            None => return format!("tool.{tool_id}.{action}"),
+        },
+    }
+    .to_owned()
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    use pyo3::types::{IntoPyDict, PyFrozenSet};
+    let py = m.py();
+    m.add("AIOPEN_LOW_RISK_ACTIONS", PyFrozenSet::new(py, SCREEN_LOW)?)?;
+    m.add("AIOPEN_LOW_RISK", LOW)?;
+    m.add("AIOPEN_DEFAULT_RISK", DEFAULT_RISK)?;
+    m.add("DATASET_RAG_READ_ACTIONS", PyFrozenSet::new(py, READ)?)?;
+    m.add("DATASET_RAG_READ_PERMISSION", DATASET_READ)?;
+    m.add("DATASET_RAG_WRITE_PERMISSION", DATASET_WRITE)?;
+    m.add("PERMISSION_BARE_PREFIX_TOOLS", PyFrozenSet::new(py, BARE)?)?;
+    m.add("PERMISSION_OVERRIDES", FIXED.into_py_dict(py)?)?;
+    m.add("TOOL_ACTION_COST_OVERRIDES", COSTS.into_py_dict(py)?)?;
+    m.add("DEFAULT_COST", COST)?;
+    m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
+    m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
+    m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;
     m.add_function(wrap_pyfunction!(approval_gate, m)?)?;
     m.add_function(wrap_pyfunction!(review_duty_denial, m)?)?;
     m.add_function(wrap_pyfunction!(employee_tool_denial, m)?)

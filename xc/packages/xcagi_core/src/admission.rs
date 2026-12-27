@@ -170,24 +170,29 @@ pub fn child_budget(
 
 // Codex 0.171.0 app-server-protocol/src/protocol/v2/shared.rs::CodexErrorInfo.
 // Only recognized discriminants may reach a receipt. Never copy provider prose.
+#[rustfmt::skip]
+pub(crate) const NATIVE_FAILURES: &[(&str,bool,&str,&str)] = &[
+    ("contextWindowExceeded", false, "xiaox_context_limit", "小 X 的上下文达到上限，本轮未完成。"),
+    ("sessionBudgetExceeded", false, "xiaox_session_budget", "小 X 的会话预算已用尽，本轮未完成。"),
+    ("usageLimitExceeded", false, "xiaox_usage_limit", "模型服务报告用量已达上限，本轮未完成。"),
+    ("rateLimitExceeded", false, "xiaox_rate_limit", "模型服务触发限流，本轮未完成。"),
+    ("serverOverloaded", false, "xiaox_overloaded", "模型服务暂时过载，本轮未完成。"),
+    ("modelNotFound", false, "xiaox_model_missing", "模型服务找不到指定模型，请核对模型配置。"),
+    ("unauthorized", false, "xiaox_unauthorized", "模型请求未获授权，请核对原任务的模型授权。"),
+    ("badRequest", false, "xiaox_bad_request", "模型服务未接受请求格式，本轮未完成。"),
+    ("internalServerError", false, "xiaox_service_error", "模型服务内部出错，本轮未完成。"),
+    ("httpConnectionFailed", true, "xiaox_connection_failed", "小 X 的请求连接失败，请核对原任务回执。"),
+    ("responseStreamConnectionFailed", true, "xiaox_stream_connection", "小 X 无法建立响应流，请核对原任务回执。"),
+    ("responseStreamDisconnected", true, "xiaox_stream_lost", "小 X 的响应流已断开，请核对原任务回执，勿重复提交。"),
+    ("responseTooManyFailedAttempts", true, "xiaox_attempt_limit", "小 X 的请求已达到重试上限，请核对原任务回执。"),
+];
+
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn native_error_kind(variant: &str, structured: bool) -> Option<&'static str> {
-    Some(match (variant, structured) {
-        ("contextWindowExceeded", false) => "xiaox_context_limit",
-        ("sessionBudgetExceeded", false) => "xiaox_session_budget",
-        ("usageLimitExceeded", false) => "xiaox_usage_limit",
-        ("rateLimitExceeded", false) => "xiaox_rate_limit",
-        ("serverOverloaded", false) => "xiaox_overloaded",
-        ("modelNotFound", false) => "xiaox_model_missing",
-        ("unauthorized", false) => "xiaox_unauthorized",
-        ("badRequest", false) => "xiaox_bad_request",
-        ("internalServerError", false) => "xiaox_service_error",
-        ("httpConnectionFailed", true) => "xiaox_connection_failed",
-        ("responseStreamConnectionFailed", true) => "xiaox_stream_connection",
-        ("responseStreamDisconnected", true) => "xiaox_stream_lost",
-        ("responseTooManyFailedAttempts", true) => "xiaox_attempt_limit",
-        _ => return None,
-    })
+    NATIVE_FAILURES
+        .iter()
+        .find(|e| (e.0, e.1) == (variant, structured))
+        .map(|e| e.2)
 }
 
 #[cfg(feature = "python")]
@@ -195,5 +200,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dispatch_window, m)?)?;
     m.add_function(wrap_pyfunction!(remaining_scope_budget, m)?)?;
     m.add_function(wrap_pyfunction!(child_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::actionable::execution_message, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::actionable::gateway_message, m)?)?;
     m.add_function(wrap_pyfunction!(native_error_kind, m)?)
 }

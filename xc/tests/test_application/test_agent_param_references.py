@@ -12,6 +12,8 @@ from sqlalchemy.orm import sessionmaker
 from app.application.agent_orchestrator.param_references import (
     UNRESOLVED_CODE,
     resolve_references,
+    unresolved_placeholders,
+    validate_plan_references,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.db.db_base import Base
@@ -495,3 +497,14 @@ def test_zero_index_still_requires_a_unique_row():
     outputs = {"lookup": {"data": [{"id": 7}, {"id": 8}]}}
     assert resolve_references(params, outputs, problems, None, ambiguous) == params
     assert len(problems) == len(ambiguous) == 1
+
+def test_reference_paths_keep_shared_subtrees_and_reject_cycles():
+    shared = {"id": "{{query.id}}"}
+    payload = {"items": [shared, shared], "_runtime_context": shared}
+    paths = set()
+    assert validate_plan_references(payload, {"query"}, paths=paths) is None
+    assert paths == {("items", 0, "id"), ("items", 1, "id"), ("_runtime_context", "id")}
+    assert unresolved_placeholders(payload) == ["{{query.id}}"] * 2
+    shared["loop"] = payload
+    with pytest.raises(RecursionError):
+        validate_plan_references(payload, {"query"})

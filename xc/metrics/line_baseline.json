@@ -1,5 +1,5 @@
 {
-  "lines": 3122863,
+  "lines": 3122573,
   "updated": "2026-12-27",
-  "note": "统一 Rust 计划质量、反馈校准、恢复经验与 Mod 依赖排序，清退重复判断，收紧未执行凭据"
+  "note": "Unify native capability scoring, event contracts, argument validation and execution evidence"
 }

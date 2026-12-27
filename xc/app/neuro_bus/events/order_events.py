@@ -6,133 +6,85 @@ Order 领域事件定义
 
 from dataclasses import dataclass
 
-from app.neuro_bus.events.events_base import EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import DeclaredEvent, EventPriority
 
 
 @dataclass
-class OrderSubmittedEvent(NeuroEvent):
+class OrderSubmittedEvent(DeclaredEvent):
     """订单提交事件"""
 
     event_type: str = "order.submitted"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["order_id", "customer_id", "items"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OrderSubmittedEvent 缺少必要字段: {field}")
+    _fields = ("order_id", "customer_id", "items")
 
 
 @dataclass
-class OrderPaidEvent(NeuroEvent):
+class OrderPaidEvent(DeclaredEvent):
     """订单支付事件"""
 
     event_type: str = "order.paid"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["order_id", "payment_id", "amount"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OrderPaidEvent 缺少必要字段: {field}")
+    _fields = ("order_id", "payment_id", "amount")
 
 
 @dataclass
-class OrderPaymentFailedEvent(NeuroEvent):
+class OrderPaymentFailedEvent(DeclaredEvent):
     """订单支付失败事件"""
 
     event_type: str = "order.payment_failed"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "order_id" not in self.payload:
-            raise ValueError("OrderPaymentFailedEvent 缺少必要字段: order_id")
+    _fields = ("order_id",)
 
 
 @dataclass
-class OrderFulfilledEvent(NeuroEvent):
+class OrderFulfilledEvent(DeclaredEvent):
     """订单履行完成事件"""
 
     event_type: str = "order.fulfilled"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "order_id" not in self.payload:
-            raise ValueError("OrderFulfilledEvent 缺少必要字段: order_id")
+    _fields = ("order_id",)
 
 
 @dataclass
-class OrderShippedEvent(NeuroEvent):
+class OrderShippedEvent(DeclaredEvent):
     """订单发货事件"""
 
     event_type: str = "order.shipped"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["order_id", "shipment_id", "tracking_number"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OrderShippedEvent 缺少必要字段: {field}")
+    _fields = ("order_id", "shipment_id", "tracking_number")
 
 
 @dataclass
-class OrderCancelledEvent(NeuroEvent):
+class OrderCancelledEvent(DeclaredEvent):
     """订单取消事件"""
 
     event_type: str = "order.cancelled"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "order_id" not in self.payload:
-            raise ValueError("OrderCancelledEvent 缺少必要字段: order_id")
+    _fields = ("order_id",)
 
 
 @dataclass
-class OrderRefundedEvent(NeuroEvent):
+class OrderRefundedEvent(DeclaredEvent):
     """订单退款事件"""
 
     event_type: str = "order.refunded"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["order_id", "refund_id", "refund_amount"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OrderRefundedEvent 缺少必要字段: {field}")
+    _fields = ("order_id", "refund_id", "refund_amount")
 
 
 @dataclass
-class OrderItemUpdatedEvent(NeuroEvent):
+class OrderItemUpdatedEvent(DeclaredEvent):
     """订单项更新事件"""
 
     event_type: str = "order.item_updated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["order_id", "item_id", "changes"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OrderItemUpdatedEvent 缺少必要字段: {field}")
+    _fields = ("order_id", "item_id", "changes")
 
 
 @dataclass
-class OrderStatusChangedEvent(NeuroEvent):
+class OrderStatusChangedEvent(DeclaredEvent):
     """订单状态变更事件"""
 
     event_type: str = "order.status_changed"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["order_id", "old_status", "new_status"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OrderStatusChangedEvent 缺少必要字段: {field}")
+    _fields = ("order_id", "old_status", "new_status")

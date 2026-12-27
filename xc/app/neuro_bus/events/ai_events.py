@@ -6,92 +6,58 @@ AI 领域事件定义
 
 from dataclasses import dataclass
 
-from app.neuro_bus.events.events_base import EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import DeclaredEvent, EventPriority
 
 
 @dataclass
-class AIIntentRecognizedEvent(NeuroEvent):
+class AIIntentRecognizedEvent(DeclaredEvent):
     """AI 意图识别事件"""
 
     event_type: str = "ai.intent_recognized"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["session_id", "user_message", "intent", "confidence"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"AIIntentRecognizedEvent 缺少必要字段: {field}")
+    _fields = ("session_id", "user_message", "intent", "confidence")
 
 
 @dataclass
-class AIResponseGeneratedEvent(NeuroEvent):
+class AIResponseGeneratedEvent(DeclaredEvent):
     """AI 响应生成事件"""
 
     event_type: str = "ai.response_generated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["session_id", "response", "generation_time_ms"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"AIResponseGeneratedEvent 缺少必要字段: {field}")
+    _fields = ("session_id", "response", "generation_time_ms")
 
 
 @dataclass
-class AIConversationStartedEvent(NeuroEvent):
+class AIConversationStartedEvent(DeclaredEvent):
     """AI 对话开始事件"""
 
     event_type: str = "ai.conversation_started"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["session_id", "user_id", "channel"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"AIConversationStartedEvent 缺少必要字段: {field}")
+    _fields = ("session_id", "user_id", "channel")
 
 
 @dataclass
-class AIConversationEndedEvent(NeuroEvent):
+class AIConversationEndedEvent(DeclaredEvent):
     """AI 对话结束事件"""
 
     event_type: str = "ai.conversation_ended"
     priority: EventPriority = EventPriority.LOW
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["session_id", "total_messages", "duration_seconds"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"AIConversationEndedEvent 缺少必要字段: {field}")
+    _fields = ("session_id", "total_messages", "duration_seconds")
 
 
 @dataclass
-class AIFeedbackReceivedEvent(NeuroEvent):
+class AIFeedbackReceivedEvent(DeclaredEvent):
     """AI 反馈接收事件"""
 
     event_type: str = "ai.feedback_received"
     priority: EventPriority = EventPriority.LOW
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["session_id", "message_id", "feedback_type", "rating"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"AIFeedbackReceivedEvent 缺少必要字段: {field}")
+    _fields = ("session_id", "message_id", "feedback_type", "rating")
 
 
 @dataclass
-class AIContextUpdatedEvent(NeuroEvent):
+class AIContextUpdatedEvent(DeclaredEvent):
     """AI 上下文更新事件"""
 
     event_type: str = "ai.context_updated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "session_id" not in self.payload:
-            raise ValueError("AIContextUpdatedEvent 缺少必要字段: session_id")
+    _fields = ("session_id",)

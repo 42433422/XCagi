@@ -5,23 +5,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import progress_units
+
 from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.run_state_dimensions import (
-    _approval_status,
-    _child_receipts,
-    _waiting_outputs,
-    run_requires_input,
-)
-from app.domain.task_lifecycle.results import (
-    execution_result_outcome_unknown,
-    execution_result_wait_reason,
-)
+from app.application.agent_orchestrator.run_state_dimensions import _wait_reason as _wait_reason
+from app.domain.task_lifecycle.results import execution_result_outcome_unknown
 from app.domain.workflow.elt_receipts import durable_elt_checkpoint_ids
 
 if TYPE_CHECKING:
     from app.infrastructure.auth.agent_principal import AgentPrincipal
 
-_SETTLED_STEP_STATES = {"completed", "failed", "skipped"}
+_WAIT_STATES = {"approval": "waiting_approval", "input": "waiting_input", "authorization": "waiting_auth"}
 _STATUS_LABELS = {
     "queued": "排队中",
     "planning": "正在生成执行计划",
@@ -405,17 +399,12 @@ def _attempt_number(value: Any) -> int:
         return 1
 
 
-def _wait_reason(run: AgentRun) -> str:
-    if run.status != "waiting_user":
-        return ""
-    if _approval_status(run, _child_receipts(run)) == "pending":
-        return "approval"
-    if any(
-        isinstance(output, dict) and execution_result_wait_reason(output) == "authorization"
-        for output in _waiting_outputs(run)
-    ):
-        return "authorization"
-    return "input" if run_requires_input(run) else ""
+def _step_token(status: Any) -> str:
+    if isinstance(status, str):
+        return status if status.isascii() else ""
+    # Legacy rows can have scalar status values. Preserve rejection of containers.
+    hash(status)
+    return ""
 
 
 def task_progress_snapshot(
@@ -430,20 +419,11 @@ def task_progress_snapshot(
     status = str(run.status or "queued")
     steps = list(run.steps or [])
     total = len(steps)
-    completed = sum(step.status == "completed" for step in steps)
-    settled = sum(step.status in _SETTLED_STEP_STATES for step in steps)
-    current = next(
-        (step for step in steps if step.status not in _SETTLED_STEP_STATES),
-        steps[-1] if steps else None,
-    )
-    current_index = steps.index(current) + 1 if current is not None else 0
-
-    if total:
-        percent = _clamp_percent(round((settled / total) * 100))
-        if status != "completed":
-            percent = min(99, percent)
-    else:
-        percent = 100 if status == "completed" else 0
+    completed, settled, current_index = progress_units([_step_token(step.status) for step in steps])
+    current = steps[current_index - 1] if current_index else None
+    percent = round((settled / total) * 100) if total else 100 if status == "completed" else 0
+    if status != "completed":
+        percent = min(99, percent)
 
     control_request = run.metadata.get("control_request")
     control_action = (
@@ -453,16 +433,11 @@ def task_progress_snapshot(
         else ""
     )
     wait_reason = _wait_reason(run)
+    stage = _STATUS_LABELS.get(_WAIT_STATES.get(wait_reason, status), "状态待同步")
     if control_action == "pause":
         stage = "正在请求暂停"
     elif control_action == "cancel":
         stage = "正在请求取消"
-    elif wait_reason:
-        stage = _STATUS_LABELS[
-            "waiting_" + ("auth" if wait_reason == "authorization" else wait_reason)
-        ]
-    else:
-        stage = _STATUS_LABELS.get(status, "状态待同步")
 
     gateway_detail = ""
     if status == "blocked" and control_action not in {"pause", "cancel"}:

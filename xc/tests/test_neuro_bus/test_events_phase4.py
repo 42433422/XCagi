@@ -164,3 +164,34 @@ def test_domain_event_classes_have_expected_event_types() -> None:
         assert event_type.startswith(prefix), f"{cls.__name__}.event_type={event_type!r}"
         if exact is not None:
             assert event_type == exact
+
+
+def test_declared_event_payload_and_queue_roundtrip():
+    from dataclasses import asdict
+
+    from app.neuro_bus.events.shipment_events import ShipmentCreatedEvent
+
+    with pytest.raises(ValueError, match="^ShipmentCreatedEvent 缺少必要字段: shipment_id$"):
+        ShipmentCreatedEvent(payload={})
+    payload = {"shipment_id": 0, "unit_name": None}
+    event = ShipmentCreatedEvent("custom", EventPriority.CRITICAL, payload=payload)
+    assert event.payload is payload
+    assert asdict(event) == {"event_type": "custom", "priority": EventPriority.CRITICAL}
+    record = event.to_dict()
+    replay = ShipmentCreatedEvent.from_dict(record, preserve_queue_identity=True)
+    assert replay.to_dict() == record
+    assert ShipmentCreatedEvent.from_dict(record).metadata.event_id != event.metadata.event_id
+
+
+def test_product_payload_alternatives_and_merged_fields():
+    from app.neuro_bus.events.product_events import (
+        ProductCacheInvalidatedEvent,
+        ProductCreatedEvent,
+    )
+
+    with pytest.raises(ValueError, match="^ProductCacheInvalidatedEvent 需要 product_id 或 unit_name$"):
+        ProductCacheInvalidatedEvent({})
+    for field in ("product_id", "unit_name"):
+        assert ProductCacheInvalidatedEvent({field: None}).payload == {field: None}
+    with pytest.raises(ValueError, match="^ProductCreatedEvent 缺少必要字段: unit_name$"):
+        ProductCreatedEvent({}, product_id=0)
