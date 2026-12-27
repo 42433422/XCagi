@@ -37,6 +37,7 @@ from app.application.agent_orchestrator.stale_handoff_authority import (
 )
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.agent_runtime.verification_schedule import invalid_startup_checkpoint
+from app.domain.task_lifecycle.adapters import LEASED_STATES
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 INTERRUPTED_ERROR_CODE = "interrupted_by_restart"
 INTERRUPTED_MESSAGE = "运行被中断：后端进程在任务结束前退出，已由启动对账标记为失败"
+_DISPATCHABLE_STATES = LEASED_STATES | {"queued"}
 IN_FLIGHT_RUN_STATUSES = ("planning", "running", "retrying")
 DEFAULT_STALE_AFTER_SECONDS = 60.0
 
@@ -323,7 +325,7 @@ def _checkpoint_recovery_steps(
         _approved_unsubmitted_step(db, run)
         if not effects
         and execution is not None
-        and execution.state in {"queued", "claimed", "running"}
+        and execution.state in _DISPATCHABLE_STATES
         else ""
     )
     if (
@@ -332,7 +334,7 @@ def _checkpoint_recovery_steps(
         and not safe_continuation_error(
             run, approved_unsubmitted_step_id=approved, elt_checkpoint_step_id=checkpoint_id
         )
-        and (execution is None or execution.state in {"queued", "claimed", "running"})
+        and (execution is None or execution.state in _DISPATCHABLE_STATES)
         and (execution is None or int(execution.execution_count or 0) < DEFAULT_MAX_ATTEMPTS)
     ):
         return approved, checkpoint_id
@@ -360,7 +362,7 @@ def _park_checkpoint_readback(
         not owned
         or effects
         or execution is None
-        or execution.state not in {"queued", "claimed", "running"}
+        or execution.state not in _DISPATCHABLE_STATES
         or int(execution.execution_count or 0) >= DEFAULT_MAX_ATTEMPTS
         or (execution.task_id, execution.user_id, str(execution.tenant_id or ""))
         != (task_id_of_run(run), run.user_id, tenant_id_of_run(run))
@@ -393,6 +395,21 @@ def _park_checkpoint_readback(
     return True
 
 
+def _fence_recovery(db: Any, run_id: str, execution: Any, now: str, *, desktop: bool) -> bool:
+    """Fence the observed owner and generation before changing either projection."""
+    from app.db.models.agent import AgentTaskExecutionRecord as Row
+
+    fence = db.query(Row).filter(
+        Row.run_id == run_id,
+        Row.state == execution.state,
+        Row.execution_count == execution.execution_count,
+        Row.lease_owner == execution.lease_owner,
+    )
+    if not desktop and execution.state in LEASED_STATES:
+        fence = fence.filter(Row.lease_expires_at <= now)
+    return fence.update({Row.updated_at: execution.updated_at}, synchronize_session=False) == 1
+
+
 def validate_checkpoint_recovery(
     db: Any, candidate: AgentRun, previous: AgentRun | None, *, now: str
 ) -> None:
@@ -423,23 +440,9 @@ def validate_checkpoint_recovery(
             task.task_id,
             previous.user_id,
             task.tenant_id,
-        ) or execution.state not in {"queued", "running", "claimed"}:
+        ) or execution.state not in _DISPATCHABLE_STATES:
             raise ValueError("启动检查点恢复的原队列身份或状态已变化")
-        fence = db.query(AgentTaskExecutionRecord).filter(
-            AgentTaskExecutionRecord.run_id == previous.run_id,
-            AgentTaskExecutionRecord.state == execution.state,
-            AgentTaskExecutionRecord.execution_count == execution.execution_count,
-            AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
-        )
-        if not _desktop_single_process() and execution.state in {"running", "claimed"}:
-            fence = fence.filter(AgentTaskExecutionRecord.lease_expires_at <= now)
-        if (
-            fence.update(
-                {AgentTaskExecutionRecord.updated_at: execution.updated_at},
-                synchronize_session=False,
-            )
-            != 1
-        ):
+        if not _fence_recovery(db, previous.run_id, execution, now, desktop=_desktop_single_process()):
             raise ValueError("启动检查点恢复不能覆盖有效或已变化的执行租约")
     proof = _checkpoint_recovery_steps(
         db,
@@ -673,7 +676,7 @@ def reconcile_stale_running_runs(
             if (
                 (not desktop or retry_handoff is not None)
                 and execution is not None
-                and execution.state in {"running", "claimed"}
+                and execution.state in LEASED_STATES
                 and str(execution.lease_expires_at or "") > current
             ):
                 if retry_handoff is not None and deferred_handoffs is not None:
@@ -692,7 +695,7 @@ def reconcile_stale_running_runs(
                 and checkpoint.get("generation") == runtime.get("generation")
                 and runtime.get("coordinator_active")
                 and (
-                    (execution is not None and execution.state in {"queued", "running", "claimed"})
+                    (execution is not None and execution.state in _DISPATCHABLE_STATES)
                     or (
                         execution is None
                         and float(runtime.get("expires_at") or 0)
@@ -704,28 +707,13 @@ def reconcile_stale_running_runs(
                 # settled review can resume. Generic plan recovery cannot judge
                 # an SDK request or erase its independent verification checkpoint.
                 continue
-            if execution is not None and execution.state in {"queued", "running", "claimed"}:
-                # Fence the observed owner/count before touching either projection.
-                # A replacement worker may have claimed it after our initial read.
-                fence = db.query(AgentTaskExecutionRecord).filter(
-                    AgentTaskExecutionRecord.run_id == record.run_id,
-                    AgentTaskExecutionRecord.state == execution.state,
-                    AgentTaskExecutionRecord.execution_count == execution.execution_count,
-                    AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
+            if (
+                execution is not None and execution.state in _DISPATCHABLE_STATES
+                and not _fence_recovery(
+                    db, record.run_id, execution, current, desktop=desktop and retry_handoff is None
                 )
-                if (not desktop or retry_handoff is not None) and execution.state in {
-                    "running",
-                    "claimed",
-                }:
-                    fence = fence.filter(AgentTaskExecutionRecord.lease_expires_at <= current)
-                if (
-                    fence.update(
-                        {AgentTaskExecutionRecord.updated_at: execution.updated_at},
-                        synchronize_session=False,
-                    )
-                    != 1
-                ):
-                    continue
+            ):
+                continue
             if (
                 db.query(AgentRunRecord)
                 .filter(
@@ -853,20 +841,16 @@ def reconcile_stale_running_runs(
             if (
                 (desktop or not owns_current_task)
                 and execution is not None
-                and str(execution.state or "") in {"queued", "claimed", "running"}
+                and str(execution.state or "") in _DISPATCHABLE_STATES
             ):
                 # Park dead desktop claims, obsolete attempts and stopped
                 # descendants before the dispatcher can reclaim them.
                 _remember_queue_recovery(db, execution, status, current)
-                execution.state = status
-                execution.last_error_code = (
-                    "needs_verification" if status == "unknown" else INTERRUPTED_ERROR_CODE
-                )
-                execution.lease_owner = execution.lease_expires_at = execution.heartbeat_at = None
-                # Match the queue's fenced unknown transition: it is parked,
-                # not a finished business result or a surviving worker lease.
-                execution.finished_at = None if status == "unknown" else current
-                execution.updated_at = current
+                from app.application.agent_orchestrator.task_execution_models import parked_fields
+
+                code = "needs_verification" if status == "unknown" else INTERRUPTED_ERROR_CODE
+                for field, value in parked_fields(status, code, current).items():
+                    setattr(execution, field, value)
             reconciled += 1
     if reconciled:
         logger.warning(

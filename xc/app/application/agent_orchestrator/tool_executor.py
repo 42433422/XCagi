@@ -7,7 +7,14 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from xcagi_core import tool_return, tool_settlement
+from xcagi_core import QUERY_IDENTITY_FIELDS as _QUERY_IDENTITY_FIELDS
+from xcagi_core import (
+    bind_tool_arguments,
+    reviewed_query_policy,
+    tool_return,
+    tool_settlement,
+    tool_write_policy,
+)
 
 from app.application.agent_orchestrator.param_references import (
     UNRESOLVED_CODE,
@@ -70,30 +77,6 @@ _SQL_TENANT_SCOPED_TOOL_IDS = frozenset(
 )
 
 
-_PRODUCT_READ_ACTIONS = frozenset({("products", "exists"), ("products", "query")})
-_CUSTOMER_READ_ACTIONS = frozenset({("customers", "query")})
-_SHIPMENT_READ_ACTIONS = frozenset({("shipment_records", "query"), ("shipment_records", "list")})
-_OWNED_READ_ACTIONS = _PRODUCT_READ_ACTIONS | _CUSTOMER_READ_ACTIONS | _SHIPMENT_READ_ACTIONS
-_REVIEWED_QUERY_ACTIONS = (
-    frozenset({("finance", "ledger_query"), ("inventory", "query_transactions")})
-    | _OWNED_READ_ACTIONS
-)
-_QUERY_IDENTITY_FIELDS = frozenset(
-    {
-        "tenant_id",
-        "user_id",
-        "actor_id",
-        "mod_id",
-        "active_mod_id",
-        "_runtime_context",
-        "_actor_authorization",
-        "_mod_authorization",
-        "local_user_id",
-        "authenticated_local_user_id",
-    }
-)
-
-
 _NOT_STARTED = {"success": False, "retryable": False, "execution_status": "not_started"}
 _UNKNOWN = {
     "success": False,
@@ -139,37 +122,24 @@ def _reviewed_query_tenant(
         actor = _bound_actor(context)
     except AgentModAuthorizationError:
         return None, _query_failure("tool_identity_required")
-    if _QUERY_IDENTITY_FIELDS.intersection(params):
+    if not _QUERY_IDENTITY_FIELDS.isdisjoint(params):
         return None, _query_failure("tool_identity_override")
     if spec is None:
         return None, _query_failure("tool_contract_unavailable")
-    if (spec.tool_id, spec.action) in _OWNED_READ_ACTIONS or (
-        (spec.tool_id, spec.action) == ("business_db", "read")
-        and params.get("entity") == "products"
-    ):
+    reviewed, permission, _ = reviewed_query_policy(
+        spec.tool_id, spec.action, params.get("entity") == "products"
+    )
+    if not reviewed:
+        return None, _query_failure("tool_contract_unavailable")
+    if permission is not None:
         try:
-            permission = (
-                "customer.view"
-                if (spec.tool_id, spec.action) in _CUSTOMER_READ_ACTIONS
-                else (
-                    "shipment.view"
-                    if (spec.tool_id, spec.action) in _SHIPMENT_READ_ACTIONS
-                    else "product.view"
-                )
-            )
             tenant = check_owned_business_permission(actor, permission)
             if str(context.get("tenant_id")) != str(tenant):
                 return None, _query_failure("tool_scope_unavailable")
         except HTTPException:
             return None, _query_failure("tool_permission_denied")
-    elif (spec.tool_id, spec.action) in {
-        ("finance", "ledger_query"),
-        ("inventory", "query_transactions"),
-    }:
-        if spec.permission not in get_auth_service().get_user_permissions(actor):
-            return None, _query_failure("tool_permission_denied")
-    else:
-        return None, _query_failure("tool_contract_unavailable")
+    elif spec.permission not in get_auth_service().get_user_permissions(actor):
+        return None, _query_failure("tool_permission_denied")
     # _bound_actor verifies the signed execution tenant. Never choose an ambient
     # or default tenant to turn a hidden/empty result into confirmed absence.
     tenant_text = str(context.get("tenant_id") or "")
@@ -230,7 +200,7 @@ def _execute_catalog(
         verify_catalog_action,
     )
 
-    if _QUERY_IDENTITY_FIELDS.intersection(step.params) or any(
+    if not _QUERY_IDENTITY_FIELDS.isdisjoint(step.params) or any(
         k.startswith("_catalog") for k in context
     ):
         return _query_failure("catalog_identity_override")
@@ -530,9 +500,9 @@ class AgentToolExecutor:
             )
         from app.application.facades.tools_facade import execute_registered_workflow_tool
 
-        raw_params = dict(step.params or {})
-        client_identity = bool(_QUERY_IDENTITY_FIELDS.intersection(raw_params))
-        params = dict(raw_params)
+        params = dict(step.params or {})
+        client_identity = not _QUERY_IDENTITY_FIELDS.isdisjoint(params)
+        client_ids = "ids" in params
         deadline = (runtime_context or {}).get("deadline_monotonic")
         if isinstance(deadline, (int, float)) and time.monotonic() > float(deadline):
             return {
@@ -552,36 +522,8 @@ class AgentToolExecutor:
                 "message": "工具调用已取消",
             }
         spec = get_tool_action_spec(step.tool_id, step.action)
-        schema_properties: set[str] = set()
-        if spec is not None and isinstance(spec.input_schema, dict):
-            raw_properties = spec.input_schema.get("properties")
-            if isinstance(raw_properties, dict):
-                schema_properties = {str(key) for key in raw_properties}
-        for control_key in (
-            "skip_approval",
-            "auto_approve",
-            "approved",
-            "permission",
-            "permissions",
-            "system_prompt",
-            "employee_tool_allowlist",
-            "_actor_authorization",
-            "tenant_id",
-            "user_id",
-        ):
-            # Dataset tools declare tenant_id as a scoped business field.
-            # Identity fields that are not in the tool schema stay stripped.
-            if control_key in {"tenant_id", "user_id"} and control_key in schema_properties:
-                continue
-            params.pop(control_key, None)
         context = dict(runtime_context or {})
-        required = (
-            set((spec.input_schema or {}).get("required") or []) if spec is not None else set()
-        )
-        if "user_id" in required and context.get("user_id") not in (None, ""):
-            params["user_id"] = str(context["user_id"])
-        if "tenant_id" in required and context.get("tenant_id") not in (None, ""):
-            params["tenant_id"] = context["tenant_id"]
+        bind_tool_arguments(params, spec.input_schema if spec is not None else None, context)
         leftover = unresolved_placeholders(
             host_reference_params(step.tool_id, step.action, params)[0]
         )
@@ -657,17 +599,13 @@ class AgentToolExecutor:
         guard_policy = str((runtime_context or {}).get("mutation_policy") or "")
         guard_action = validation.action or step.action
         call_read_only = bool(validation.spec and validation.spec.is_read_only_call(params))
-        if not call_read_only:
-            if guard_policy in {"block", "model_only"} or (
-                guard_policy == "allow_once"
-                and (validation.tool_id, guard_action)
-                not in {("customers", "batch_delete"), ("products", "batch_delete")}
-            ):
-                return {
-                    "success": False,
-                    "error_code": "mutation_blocked",
-                    "message": "当前轮次未授权该写入。",
-                }
+        blocked, guarded_batch = tool_write_policy(guard_policy, validation.tool_id, guard_action)
+        if not call_read_only and blocked:
+            return {
+                "success": False,
+                "error_code": "mutation_blocked",
+                "message": "当前轮次未授权该写入。",
+            }
         from app.application.agent_orchestrator.tool_permission import (
             actor_tool_denial,
             approval_execution_denial,
@@ -714,18 +652,13 @@ class AgentToolExecutor:
             return _pre_dispatch_refusal(refusal)
         if validation.tool_id == "catalog_products_v1":
             return _execute_catalog(step, params, dict(runtime_context or {}))
-        business_db_read = (validation.tool_id, validation.action) == (
-            "business_db",
-            "read",
+        reviewed_query, owned_grant, business_db_read = reviewed_query_policy(
+            validation.tool_id, validation.action, params.get("entity") == "products"
         )
-        reviewed_query = (
-            validation.tool_id,
-            validation.action,
-        ) in _REVIEWED_QUERY_ACTIONS or (business_db_read and params.get("entity") == "products")
         if client_identity and (
             reviewed_query
             or validation.tool_id.startswith("mod__")
-            or (business_db_read and "ids" in raw_params)
+            or (business_db_read and client_ids)
         ):
             return _query_failure("tool_identity_override")
         query_tenant = None
@@ -740,10 +673,7 @@ class AgentToolExecutor:
 
         if not owns_elt_step(params["_runtime_context"]):
             params["_runtime_context"].pop("durable_elt_batch", None)
-        if (
-            validation.tool_id,
-            validation.action,
-        ) in _OWNED_READ_ACTIONS or business_db_read:
+        if owned_grant is not None or business_db_read:
             for hint in ("service_source", "route_module"):
                 params["_runtime_context"].pop(hint, None)
         action = validation.action or step.action
@@ -878,11 +808,7 @@ class AgentToolExecutor:
                             params["_runtime_context"],
                         ),
                     ):
-                        guarded_batch = (validation.tool_id, action) in {
-                            ("customers", "batch_delete"),
-                            ("products", "batch_delete"),
-                        } and params["_runtime_context"].get("mutation_policy") == "allow_once"
-                        if guarded_batch:
+                        if guarded_batch and params["_runtime_context"].get("mutation_policy") == "allow_once":
                             from app.application.workflow.guarded_batch_delete import (
                                 execute_guarded_batch_delete,
                             )

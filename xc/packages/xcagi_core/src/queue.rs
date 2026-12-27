@@ -33,6 +33,19 @@ pub fn queue_settle<'a>(
     }
 }
 
+/// An empty target is an idempotent observation. Unknown tokens are never a no-op.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn queue_transition(source: &str, target: &str) -> Option<&'static str> {
+    use crate::task::{task_state, task_transition};
+    let source = task_state("execution", source)?;
+    let target = task_state("execution", target)?;
+    if source == target {
+        Some("")
+    } else {
+        task_transition(source, target, false).then_some(target)
+    }
+}
+
 #[test]
 fn verification_precedes_retry_and_exhaustion() {
     assert_eq!(queue_claim(true, true, true), VERIFY);

@@ -8,6 +8,7 @@ import math
 import multiprocessing
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -461,6 +462,15 @@ def _worker(
     finish_stream = None
     failure_stage = "worker_setup"
 
+    def send_unknown(code, **details):
+        output = {
+            "success": False, "error_code": code, "outcome": "unknown", "retryable": False,
+            "reconciliation_required": True, **details,
+        }
+        envelope = {"output": output, "uncertain": [], "llm_route_metadata": route_metadata}
+        Path(folder, "result").write_text(json.dumps(envelope), encoding="utf-8")
+        control.send_bytes(b"d")
+
     def restore_llm_scope():
         nonlocal worker_client
         if worker_client is None:
@@ -485,24 +495,7 @@ def _worker(
         if business_db_url and not _bind_worker_business_db(
             business_db_url, bind_workflow_db=office_stage or surface_step
         ):
-            Path(folder, "result").write_text(
-                json.dumps(
-                    {
-                        "output": {
-                            "success": False,
-                            "error_code": "business_db_unbound",
-                            "outcome": "unknown",
-                            "retryable": False,
-                            "reconciliation_required": True,
-                            "message": "工具进程未能绑定调用方业务库",
-                        },
-                        "uncertain": [],
-                        "llm_route_metadata": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            control.send_bytes(b"d")
+            send_unknown("business_db_unbound", message="工具进程未能绑定调用方业务库")
             return
         from app.application.agent_orchestrator.catalog_product_worker import (
             restore_catalog_claim,
@@ -562,25 +555,9 @@ def _worker(
     except BOUNDARY_ERRORS as exc:
         # Dispatch may already have written: preserve uncertainty without waiting
         # out the deadline or inviting a duplicate write. Never expose raw errors.
-        Path(folder, "result").write_text(
-            json.dumps(
-                {
-                    "output": {
-                        "success": False,
-                        "outcome": "unknown",
-                        "error_code": "tool_result_transport_failed",
-                        "failure_stage": failure_stage,
-                        "exception_type": type(exc).__name__,
-                        "retryable": False,
-                        "reconciliation_required": True,
-                    },
-                    "uncertain": [],
-                    "llm_route_metadata": route_metadata,
-                }
-            ),
-            encoding="utf-8",
+        send_unknown(
+            "tool_result_transport_failed", failure_stage=failure_stage, exception_type=type(exc).__name__
         )
-        control.send_bytes(b"d")
     finally:
         if stream_connection is not None:
             try:
@@ -891,9 +868,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         )
         else None
     )
+    # Darwin aliases RLIMIT_AS to RLIMIT_RSS and may reject setrlimit.
+    # Keep sampling descendants even when the worker cannot set an OS cap.
     memory_limit = (
         _limit_from_env("XCAGI_TOOL_MEMORY_MB", 2048) * 1024 * 1024
-        if step.tool_id == "browser" and _sandbox_enabled()
+        if (step.tool_id == "browser" or sys.platform == "darwin") and _sandbox_enabled()
         else None
     )
     ctx = multiprocessing.get_context("spawn")
@@ -931,7 +910,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             sender,
             elt_claim,
             surface_claim,
-            memory_limit is not None,
+            memory_limit is not None and step.tool_id == "browser",
             invocation_ceiling,
             capture_subtask_write_scope(),
             cpu_seconds,

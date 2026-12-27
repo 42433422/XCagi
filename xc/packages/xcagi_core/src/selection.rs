@@ -426,10 +426,7 @@ fn inventory_error(
     let mut seen = HashSet::new();
     for o in &items {
         let id = o.source_id.as_str();
-        let blank = o
-            .source
-            .chars()
-            .all(|c| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
+        let blank = blank(&o.source);
         if frozen {
             if !rows.contains_key(id) || blank {
                 return Ok(Some("selection_inventory_source_mismatch"));
@@ -479,6 +476,160 @@ fn inventory_error(
     Ok(None)
 }
 
+/// Preserve Python code point positions in the frozen span manifest. Unlike
+/// budget truncation, review may only partition text, never omit a passage.
+#[derive(IntoPyObject)]
+struct SourceSpan {
+    span_id: String,
+    source_id: String,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+#[pyfunction]
+fn goal_source_spans(sources: &Bound<'_, PyDict>, limit: usize) -> PyResult<Vec<SourceSpan>> {
+    let mut spans = Vec::new();
+    for (id, source) in sources {
+        let id = id.cast::<PyString>()?.to_str()?;
+        if id.starts_with("history:") {
+            continue;
+        }
+        let value = source.get_item("text")?;
+        let text = value.cast::<PyString>()?.to_str()?;
+        let (mut offset, mut start, mut begin) = (0, 0, 0);
+        for (byte, ch) in text.char_indices() {
+            offset += 1;
+            let end = byte + ch.len_utf8();
+            if offset - start < 4000
+                && end < text.len()
+                && !matches!(ch, '\n' | '。' | '！' | '？' | '；' | ';')
+            {
+                continue;
+            }
+            let piece = &text[begin..end];
+            if !blank(piece) {
+                if spans.len() == limit {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "Original source exceeds bounded review capacity",
+                    ));
+                }
+                spans.push(SourceSpan {
+                    span_id: format!("{id}@{start}:{offset}"),
+                    source_id: id.into(),
+                    start,
+                    end: offset,
+                    text: piece.into(),
+                });
+            }
+            (start, begin) = (offset, end);
+        }
+    }
+    Ok(spans)
+}
+
+fn blank(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+}
+
+/// An incorrect ID is repairable only when its verbatim source already
+/// supports the claimed kind. Index both identities once per frozen review.
+#[pyfunction]
+fn obligation_mismatches(
+    expected: HashMap<String, Goal>,
+    actual: Vec<(String, Goal)>,
+) -> Vec<String> {
+    let by_quote: HashSet<_> = expected.values().map(|(s, _, q)| (s, q)).collect();
+    let by_kind: HashSet<_> = expected.values().collect();
+    let mut errors = Vec::new();
+    for (id, goal) in actual {
+        let original = expected.get(&id);
+        if !by_kind.contains(&goal)
+            && (by_quote.contains(&(&goal.0, &goal.2)) || original.is_some_and(|o| o.1 != goal.1))
+        {
+            errors.push(format!(
+                "goal_obligation_kind_changed: 目标 {id} 改变了原业务交付类型"
+            ));
+        } else if original.is_none() {
+            errors.push(format!(
+                "goal_obligation_unknown: 目标 {id} 不属于原冻结清单"
+            ));
+        } else if original != Some(&goal) {
+            errors.push(format!(
+                "goal_obligation_changed: 目标 {id} 改变了原义务或交付类型"
+            ));
+        }
+    }
+    errors
+}
+
+#[derive(FromPyObject)]
+struct SpanClaim {
+    goal_id: String,
+    source_id: String,
+    source: String,
+    source_span_ids: Vec<String>,
+}
+
+#[pyfunction]
+fn goal_span_errors(
+    expected: BTreeMap<String, (String, String)>,
+    goals: Vec<SpanClaim>,
+) -> Vec<String> {
+    let mut covered = HashSet::new();
+    let mut errors = Vec::new();
+    for goal in &goals {
+        let id = &goal.goal_id;
+        match goal.source_span_ids.as_slice() {
+            [] if goal.source_id.starts_with("history:") => (),
+            [key] => {
+                if expected.get(key).is_some_and(|(source, text)| {
+                    *source == goal.source_id && text.contains(&goal.source)
+                }) {
+                    covered.insert(key);
+                } else {
+                    errors.push(format!("目标 {id} 与原文段或核验批次不一致"));
+                }
+            }
+            _ => errors.push(format!("目标 {id} 缺少唯一原文段绑定")),
+        }
+    }
+    let missing: Vec<_> = expected
+        .keys()
+        .filter(|k| !covered.contains(k))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        errors.push(format!("原始来源段未完整覆盖：{}", missing.join(",")));
+    }
+    errors
+}
+
+#[pyfunction]
+fn review_tally(
+    goals: Vec<(String, String, Option<String>, bool)>,
+    complete: bool,
+) -> (&'static str, usize, bool) {
+    let mut mode = "reply";
+    let mut verified = 0;
+    let mut delivered = complete;
+    for (kind, status, basis, plan) in goals {
+        if matches!(kind.as_str(), "read" | "write") {
+            mode = "business";
+        }
+        delivered &= status != "unmet";
+        let file = matches!(basis.as_deref(), Some("passages" | "complete"));
+        if status == "satisfied"
+            && (!file || complete)
+            && (kind != "planned_action" || (complete && plan))
+        {
+            verified += 1;
+        }
+    }
+    (mode, verified, delivered)
+}
+
 /// Only marker starts matter: a dotted path already starts with a number and a dot.
 /// Keep offsets in Python characters, including all continuation lines.
 #[pyfunction]
@@ -519,6 +670,10 @@ fn review_segment_items(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(goal_source_spans, m)?)?;
+    m.add_function(wrap_pyfunction!(obligation_mismatches, m)?)?;
+    m.add_function(wrap_pyfunction!(goal_span_errors, m)?)?;
+    m.add_function(wrap_pyfunction!(review_tally, m)?)?;
     m.add_function(wrap_pyfunction!(review_segment_items, m)?)?;
     m.add_function(wrap_pyfunction!(plan_review_text, m)?)?;
     m.add_function(wrap_pyfunction!(inventory_error, m)?)?;

@@ -396,6 +396,48 @@ def owns_lease(row: Any, owner: str | None, count: int | None, now: str) -> bool
     )
 
 
+def queue_transition(source: str, target: str) -> str | None:
+    """None rejects the command. The empty target preserves the current receipt."""
+    return xcagi_core.queue_transition(
+        _token(str(source or "").strip().lower()), _token(str(target or "").strip().lower())
+    )
+
+
+def lease_fields(now: str, seconds: float) -> dict[str, str]:
+    return {"heartbeat_at": now, "lease_expires_at": _deadline(now, seconds), "updated_at": now}
+
+
+def claim_fields(row: Any, owner: str, now: str, seconds: float, recovered: bool) -> dict[str, Any]:
+    """Pass the SQL model to increment the live counters in the fenced UPDATE."""
+    return {
+        **lease_fields(now, seconds),
+        "state": "running",
+        "lease_owner": str(owner or ""),
+        "execution_count": row.execution_count + 1,
+        "recovery_count": row.recovery_count + int(recovered),
+    }
+
+
+def parked_fields(state: str, code: str, now: str) -> dict[str, str | None]:
+    # An unknown effect is parked without a lease or a business completion time.
+    return {**released_fields(state, code, now), "finished_at": now if state in TERMINAL else None}
+
+
+def approval_timeout_fields(now: str) -> dict[str, str]:
+    return {
+        "state": "rejected", "last_error_code": "approval_timeout",
+        "finished_at": now, "updated_at": now,
+    }
+
+
+def remember_approval_timeout(body: dict[str, Any], previous: str, now: str) -> None:
+    remember(body, at=now, source=previous, target="rejected", code="approval_timeout", actor="")
+
+
+def record_open_effect(body: dict[str, Any], effect_id: str) -> None:
+    body["effects"] = sorted(set(body.get("effects") or []) | {str(effect_id or "dispatch")})
+
+
 def released_fields(state: str, code: str, now: str) -> dict[str, str | None]:
     return {
         "state": state,

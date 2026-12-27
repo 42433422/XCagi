@@ -37,8 +37,8 @@ from app.application.agent_orchestrator.verification_cognition import (
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details
 from app.domain.task_lifecycle.results import (
+    execution_result_facts,
     execution_result_outcome_unknown,
-    execution_result_requires_reconciliation,
 )
 from app.infrastructure.observability.genai_spans import (
     record_tool_exception,
@@ -320,16 +320,14 @@ class StepExecution:
         run.metadata["runtime_context"] = absorb_tool_output(
             dict(run.metadata.get("runtime_context") or {}), step.output
         )
-        requires_reconciliation = execution_result_requires_reconciliation(
-            step.output
-        ) and not verified_plan_admission(step, step.output, ctx)
+        _, _, unknown, reconcile = execution_result_facts(step.output)
+        requires_reconciliation = reconcile and not verified_plan_admission(step, step.output, ctx)
         if requires_reconciliation or (
             step.output.get("retryable") is False
             and (step.output.get("success") is not True or step.tool_id == "catalog_products_v1")
         ):
             run.metadata["non_retryable"] = True
         if requires_reconciliation:
-            unknown = execution_result_outcome_unknown(step.output)
             step.output.update(success=False, retryable=False)
             if unknown:
                 step.output.update(outcome="unknown", reconciliation_required=True)
@@ -346,16 +344,10 @@ class StepExecution:
         tool_call.duration_ms = step.duration_ms
         success = step.output.get("success") is True
         pending = pending_execution_receipt(step.output)
-        error_code = (
-            ""
-            if success or pending
-            else redact_log_text(str(step.output.get("error_code") or "tool_failed"))[:128]
-        )
-        error_type = (
-            ""
-            if success or pending
-            else redact_log_text(str(step.output.get("error_type") or error_code))[:128]
-        )
+        error_code = error_type = ""
+        if not (success or pending):
+            error_code = redact_log_text(str(step.output.get("error_code") or "tool_failed"))[:128]
+            error_type = redact_log_text(str(step.output.get("error_type") or error_code))[:128]
         if execution_result_outcome_unknown(step.output, include_execution=True):
             execution_status = "unknown"
         elif success:

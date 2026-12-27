@@ -23,18 +23,23 @@ from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionControlConflict,
     _approval_timeout_run,
-    _deadline,
     approval_deadline_elapsed,
     approval_request_time,
+    approval_timeout_fields,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    claim_fields,
     dispatched_run_state,
     enqueue_fields,
     ensure_execution_schema,
     execution_update,
+    lease_fields,
     owns_lease,
+    parked_fields,
+    queue_transition,
+    record_open_effect,
     record_to_execution,
-    released_fields,
+    remember_approval_timeout,
     require_execution_identity,
     same_execution_run,
     valid_claim,
@@ -44,7 +49,6 @@ from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
     WAITING_STATES,
-    canonical_execution_state,
     execution_requeue_allowed,
     execution_transition_allowed,
 )
@@ -64,6 +68,26 @@ if TYPE_CHECKING:
 
 _CLAIM_WINDOW = 8
 _BUSY_SCAN_SECONDS = 0.25
+
+
+def _queue_snapshot(db: Session, row: AgentTaskExecutionRecord, run_id: str, state: str) -> Any:
+    """A queue replacement must match the complete original identity and lease."""
+    from app.db.models.agent import AgentTaskExecutionRecord
+
+    return db.query(AgentTaskExecutionRecord).filter_by(
+        run_id=run_id, task_id=row.task_id, user_id=row.user_id, tenant_id=row.tenant_id,
+        state=state, execution_count=row.execution_count, updated_at=row.updated_at,
+        lease_owner=row.lease_owner, lease_expires_at=row.lease_expires_at,
+    )
+
+
+def _owned_claim(query: Any, owner: str, count: int | None) -> Any:
+    """Apply the generation fence. The caller tests expiry at its final write."""
+    from app.db.models.agent import AgentTaskExecutionRecord as Row
+
+    return query.filter(
+        Row.state.in_(tuple(LEASED_STATES)), Row.lease_owner == owner, Row.execution_count == count
+    )
 
 
 def _available_claims(db: Session, query: Any) -> Iterator[tuple[AgentTaskExecutionRecord, Any]]:
@@ -335,26 +359,10 @@ def expire_sql_approvals(
         # conditional write before it can reject or replace lifecycle data.
         with db.begin_nested() as expiry:
             if (
-                db.query(AgentTaskExecutionRecord)
-                .filter(
-                    AgentTaskExecutionRecord.run_id == record.run_id,
-                    AgentTaskExecutionRecord.task_id == record.task_id,
-                    AgentTaskExecutionRecord.user_id == record.user_id,
-                    AgentTaskExecutionRecord.tenant_id == record.tenant_id,
-                    AgentTaskExecutionRecord.state == previous,
-                    intact_approval(db),
-                    AgentTaskExecutionRecord.execution_count == record.execution_count,
-                    AgentTaskExecutionRecord.updated_at == record.updated_at,
-                    AgentTaskExecutionRecord.lease_owner == record.lease_owner,
-                    AgentTaskExecutionRecord.lease_expires_at == record.lease_expires_at,
-                )
+                _queue_snapshot(db, record, record.run_id, previous)
+                .filter(intact_approval(db))
                 .update(
-                    {
-                        AgentTaskExecutionRecord.state: "rejected",
-                        AgentTaskExecutionRecord.last_error_code: "approval_timeout",
-                        AgentTaskExecutionRecord.finished_at: current,
-                        AgentTaskExecutionRecord.updated_at: current,
-                    },
+                    approval_timeout_fields(current),
                     synchronize_session=False,
                 )
                 != 1
@@ -380,14 +388,7 @@ def expire_sql_approvals(
                     raise
                 expiry.rollback()
                 continue
-            remember(
-                body,
-                at=current,
-                source=previous,
-                target="rejected",
-                code="approval_timeout",
-                actor="",
-            )
+            remember_approval_timeout(body, previous, current)
             book.put("agent", str(record.tenant_id or ""), str(record.run_id), body)
 
     return elapsed
@@ -479,18 +480,7 @@ class SQLAlchemyTaskExecutionRepository:
             # before fencing the enqueue against a concurrent worker claim.
             db.flush()
             changed = (
-                db.query(AgentTaskExecutionRecord)
-                .filter_by(
-                    run_id=run.run_id,
-                    user_id=record.user_id,
-                    tenant_id=record.tenant_id,
-                    task_id=record.task_id,
-                    state=record.state,
-                    execution_count=record.execution_count,
-                    updated_at=record.updated_at,
-                    lease_owner=record.lease_owner,
-                    lease_expires_at=record.lease_expires_at,
-                )
+                _queue_snapshot(db, record, run.run_id, record.state)
                 .update(enqueue_fields(now, priority, requested_by), synchronize_session=False)
             )
             if changed != 1:
@@ -808,10 +798,7 @@ class SQLAlchemyTaskExecutionRepository:
                         AgentTaskExecutionRecord.run_id == candidate.run_id,
                         AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
                     ).update(
-                        {
-                            **released_fields(target, code, current),
-                            "finished_at": None if target == "unknown" else current,
-                        },
+                        parked_fields(target, code, current),
                         synchronize_session=False,
                     )
                     record_queue_event(
@@ -830,21 +817,7 @@ class SQLAlchemyTaskExecutionRepository:
                         eligible,
                     )
                     .update(
-                        {
-                            AgentTaskExecutionRecord.state: "running",
-                            AgentTaskExecutionRecord.lease_owner: str(owner_id or ""),
-                            AgentTaskExecutionRecord.lease_expires_at: _deadline(
-                                claimed_at, lease_seconds
-                            ),
-                            AgentTaskExecutionRecord.heartbeat_at: claimed_at,
-                            AgentTaskExecutionRecord.execution_count: (
-                                AgentTaskExecutionRecord.execution_count + 1
-                            ),
-                            AgentTaskExecutionRecord.recovery_count: (
-                                AgentTaskExecutionRecord.recovery_count + int(recovered)
-                            ),
-                            AgentTaskExecutionRecord.updated_at: claimed_at,
-                        },
+                        claim_fields(AgentTaskExecutionRecord, owner_id, claimed_at, lease_seconds, recovered),
                         synchronize_session=False,
                     )
                 )
@@ -875,11 +848,9 @@ class SQLAlchemyTaskExecutionRepository:
         with self._session_scope() as db:
             from app.db.models.agent import AgentTaskExecutionRecord
 
-            owned = db.query(AgentTaskExecutionRecord).filter(
-                AgentTaskExecutionRecord.run_id == str(run_id or ""),
-                AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
-                AgentTaskExecutionRecord.lease_owner == str(owner_id or ""),
-                AgentTaskExecutionRecord.execution_count == execution_count,
+            owned = _owned_claim(
+                db.query(AgentTaskExecutionRecord).filter_by(run_id=str(run_id or "")),
+                str(owner_id or ""), execution_count,
             )
             connection = db.connection()
             if connection.dialect.name == "sqlite":
@@ -891,11 +862,7 @@ class SQLAlchemyTaskExecutionRepository:
             # Connection checkout and writer contention count against the lease.
             current = str(now or utc_now_iso())
             updated = owned.filter(AgentTaskExecutionRecord.lease_expires_at > current).update(
-                {
-                    AgentTaskExecutionRecord.heartbeat_at: current,
-                    AgentTaskExecutionRecord.lease_expires_at: _deadline(current, lease_seconds),
-                    AgentTaskExecutionRecord.updated_at: current,
-                },
+                lease_fields(current, lease_seconds),
                 synchronize_session=False,
             )
             return updated == 1
@@ -995,10 +962,10 @@ class SQLAlchemyTaskExecutionRepository:
                     raise TaskLifecycleError("无权审批该任务")
                 if self.expire_approval_if_due_in_session(db, existing, book, now):
                     return None
-            requested = canonical_execution_state(state)
-            if not execution_transition_allowed(str(existing.state), requested):
+            requested = queue_transition(str(existing.state), state)
+            if requested is None:
                 return None
-            if canonical_execution_state(str(existing.state)) == requested:
+            if not requested:
                 return self._to_model(existing)
             if require_claim and requested in WAITING_STATES and body.get("effects"):
                 from sqlalchemy import inspect
@@ -1054,11 +1021,8 @@ class SQLAlchemyTaskExecutionRepository:
             if approval_actor is not None:
                 query = query.filter(intact_approval(db))
             if require_claim:
-                query = query.filter(
-                    AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
-                    AgentTaskExecutionRecord.lease_owner == str(owner_id or ""),
-                    AgentTaskExecutionRecord.execution_count == execution_count,
-                    AgentTaskExecutionRecord.lease_expires_at > now,
+                query = _owned_claim(query, str(owner_id or ""), execution_count).filter(
+                    AgentTaskExecutionRecord.lease_expires_at > now
                 )
             # Ownership must be checked by the UPDATE itself. Reading the owner
             # then flushing an ORM object permits an expired worker to overwrite
@@ -1099,11 +1063,9 @@ class SQLAlchemyTaskExecutionRepository:
             # Verify ownership before reading history. Waiting for either row
             # consumes the lease; fence the effect with a fresh clock afterwards.
             _begin_queue_write(db)
-            query = db.query(AgentTaskExecutionRecord).filter(
-                AgentTaskExecutionRecord.run_id == str(run_id or ""),
-                AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
-                AgentTaskExecutionRecord.lease_owner == owner_id,
-                AgentTaskExecutionRecord.execution_count == execution_count,
+            query = _owned_claim(
+                db.query(AgentTaskExecutionRecord).filter_by(run_id=str(run_id or "")),
+                owner_id, execution_count,
             )
             record = query.with_for_update().one_or_none()
             if (
@@ -1130,9 +1092,7 @@ class SQLAlchemyTaskExecutionRepository:
                 != 1
             ):
                 return False
-            effects = set(body.get("effects") or [])
-            effects.add(str(effect_id or "dispatch"))
-            body["effects"] = sorted(effects)
+            record_open_effect(body, effect_id)
             book.put("agent", str(record.tenant_id or ""), str(record.run_id), body)
             return True
 

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from app.application.agent_orchestrator.run_audit_scope import _step_results
-from app.application.agent_orchestrator.run_model_support import read_result_history
+from app.application.agent_orchestrator.run_model_support import read_result_history, record_layout
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import task_context_of, task_id_of_run
 from app.application.agent_orchestrator.task_progress import (
@@ -411,43 +411,18 @@ def acknowledge_task_projection(
     return saved
 
 
+_AGENTTASK = record_layout(AgentTask)
+
+
 def agent_task_from_dict(data: dict[str, Any]) -> AgentTask:
-    return AgentTask(
-        task_id=str(data.get("task_id") or ""),
-        user_id=str(data.get("user_id") or ""),
-        tenant_id=str(data.get("tenant_id") or ""),
-        title=str(data.get("title") or ""),
-        source=str(data.get("source") or "agent"),
-        task_type=str(data.get("task_type") or "agent"),
-        status=str(data.get("status") or "queued"),
-        attention_state=cast(TaskAttention, str(data.get("attention_state") or "")),
-        active_run_id=str(data.get("active_run_id") or ""),
-        root_run_id=str(data.get("root_run_id") or ""),
-        conversation_id=str(data.get("conversation_id") or ""),
-        workspace_id=str(data.get("workspace_id") or ""),
-        workspace_path=str(data.get("workspace_path") or ""),
-        workspace_isolation=str(data.get("workspace_isolation") or "business_workspace"),
-        attempt=max(1, int(data.get("attempt") or 1)),
-        run_count=max(1, int(data.get("run_count") or 1)),
-        archived_at=str(data.get("archived_at") or ""),
-        metadata=dict(data.get("metadata") or {}),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        updated_at=str(data.get("updated_at") or "") or utc_now_iso(),
-    )
+    return _AGENTTASK.restore(data)
+
+
+_TASKCONTROLCOMMAND = record_layout(TaskControlCommand, action=("", "pause"))
 
 
 def task_control_from_dict(data: dict[str, Any]) -> TaskControlCommand:
-    return TaskControlCommand(
-        command_id=str(data.get("command_id") or "") or f"taskcmd_{uuid.uuid4().hex}",
-        task_id=str(data.get("task_id") or ""),
-        run_id=str(data.get("run_id") or ""),
-        action=cast(TaskControlAction, str(data.get("action") or "pause")),
-        status=cast(TaskControlStatus, str(data.get("status") or "requested")),
-        requested_by=str(data.get("requested_by") or ""),
-        metadata=dict(data.get("metadata") or {}),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        applied_at=str(data.get("applied_at") or ""),
-    )
+    return _TASKCONTROLCOMMAND.restore(data)
 
 
 __all__ = [

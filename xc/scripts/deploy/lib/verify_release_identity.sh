@@ -7,6 +7,10 @@ verify_release_core() (
   "$2" -BES - <<'PYCORE'
 from json import loads
 from xcagi_core import (
+    RecordLayout, event_offset, request_merge_allowed, queue_transition, progress_summary,
+    goal_source_spans, obligation_mismatches, goal_span_errors, review_tally,
+    reviewed_query_policy, tool_write_policy, ENTITY_READ_PERMISSIONS, bind_tool_arguments,
+    QUERY_IDENTITY_FIELDS, TOOL_CONTROL_FIELDS,
     redact, project_runtime, project_registry, tool_http_error,
     resolve_application_domain, bus_health, feedback_health_reasons,
     receipt_disposition, browser_observation_verified, review_segment_items,

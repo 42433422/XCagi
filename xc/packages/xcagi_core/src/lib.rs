@@ -51,6 +51,8 @@ mod projection;
 #[cfg(feature = "python")]
 mod quality;
 pub mod queue;
+#[cfg(feature = "python")]
+mod record;
 pub mod recovery;
 #[cfg(feature = "python")]
 mod relations;
@@ -250,6 +252,9 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mcp::register(m)?;
     permission::register(m)?;
     projection::register(m)?;
+    m.add_class::<record::RecordLayout>()?;
+    m.add_function(wrap_pyfunction!(record::request_merge_allowed, m)?)?;
+    m.add_function(wrap_pyfunction!(record::event_offset, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
     plan::register(m)?;

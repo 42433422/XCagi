@@ -26,6 +26,20 @@ from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
 
 
+def test_restored_event_order_is_checked_past_cursor_and_legacy_rows_stay_unsequenced():
+    from app.application.agent_orchestrator.run_events import EventCursorExpired, events_after
+    from app.application.agent_orchestrator.run_models import agent_run_from_dict
+
+    rows = [{"event_id": key, "run_id": "run"} for key in ("first", "second", "third")]
+    run = agent_run_from_dict({"run_id": "run", "events": rows})
+    assert "sequence" not in run.events[0].to_dict()
+    assert events_after("run", run.events, "first") == run.events[1:]
+    run.events[2].sequence = 4
+    with pytest.raises(EventCursorExpired) as caught:
+        events_after("run", run.events, "first")
+    assert caught.value.reason == "event_history_gap"
+
+
 def test_retry_reuses_saved_chat_plan_without_another_model_request(monkeypatch):
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 

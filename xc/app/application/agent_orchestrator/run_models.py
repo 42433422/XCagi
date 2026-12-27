@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from app.application.agent_orchestrator.business_harness import harness_event_context
 from app.application.agent_orchestrator.run_events import RunEvent, run_event_from_dict
@@ -9,6 +9,7 @@ from app.application.agent_orchestrator.run_model_support import (
     CallStatus,
     new_id,
     normalize_call_status,
+    record_layout,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_model_support import (
@@ -58,11 +59,6 @@ class RunContextScope:
         )
 
 
-def _record_fields(record: Any, names: tuple[str, ...]) -> dict[str, Any]:
-    """Keep the original ordered public fields and shallow references, excluding transient attributes."""
-    return {key: getattr(record, key) for key in names}
-
-
 @dataclass
 class AgentStep:
     node_id: str
@@ -86,37 +82,17 @@ class AgentStep:
     repair_history: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return _record_fields(self, (
-            "step_id", "node_id", "tool_id", "action", "params", "risk", "idempotent", "description",
-            "depends_on", "status", "output", "error", "started_at", "finished_at", "duration_ms",
-            "attempt_count", "max_repair_attempts", "observations", "repair_history",
-        ))
+        return _AGENTSTEP.dump(self)
+
+
+_AGENTSTEP = record_layout(AgentStep,
+    "step_id", status=("raw", "pending"), depends_on=("list", list),
+    observations=("objects", None), repair_history=("objects", None),
+)
 
 
 def agent_step_from_dict(data: dict[str, Any]) -> AgentStep:
-    return AgentStep(
-        node_id=str(data.get("node_id") or ""),
-        tool_id=str(data.get("tool_id") or ""),
-        action=str(data.get("action") or ""),
-        params=dict(data.get("params") or {}),
-        risk=str(data.get("risk") or "low"),
-        idempotent=bool(data.get("idempotent", False)),
-        description=str(data.get("description") or ""),
-        depends_on=list(data.get("depends_on") or []),
-        step_id=str(data.get("step_id") or "") or new_id("step"),
-        status=data.get("status") or "pending",
-        output=dict(data.get("output") or {}),
-        error=str(data.get("error") or ""),
-        started_at=str(data.get("started_at") or ""),
-        finished_at=str(data.get("finished_at") or ""),
-        duration_ms=int(data.get("duration_ms") or 0),
-        attempt_count=int(data.get("attempt_count") or 0),
-        max_repair_attempts=int(data.get("max_repair_attempts") or 0),
-        observations=[item for item in (data.get("observations") or []) if isinstance(item, dict)],
-        repair_history=[
-            item for item in (data.get("repair_history") or []) if isinstance(item, dict)
-        ],
-    )
+    return _AGENTSTEP.restore(data)
 
 
 @dataclass
@@ -138,30 +114,14 @@ class ToolCall:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return _record_fields(self, (
-            "call_id", "step_id", "node_id", "tool_id", "action", "params", "status", "output", "error",
-            "cost_units", "permission", "started_at", "finished_at", "duration_ms", "metadata",
-        ))
+        return _TOOLCALL.dump(self)
+
+
+_TOOLCALL = record_layout(ToolCall, "call_id", status=("status", (normalize_call_status, "running")))
 
 
 def tool_call_from_dict(data: dict[str, Any]) -> ToolCall:
-    return ToolCall(
-        step_id=str(data.get("step_id") or ""),
-        node_id=str(data.get("node_id") or ""),
-        tool_id=str(data.get("tool_id") or ""),
-        action=str(data.get("action") or ""),
-        params=dict(data.get("params") or {}),
-        status=normalize_call_status(data.get("status", "running")),
-        output=dict(data.get("output") or {}),
-        error=str(data.get("error") or ""),
-        cost_units=int(data.get("cost_units") or 0),
-        permission=str(data.get("permission") or ""),
-        call_id=str(data.get("call_id") or "") or new_id("call"),
-        started_at=str(data.get("started_at") or "") or utc_now_iso(),
-        finished_at=str(data.get("finished_at") or ""),
-        duration_ms=int(data.get("duration_ms") or 0),
-        metadata=dict(data.get("metadata") or {}),
-    )
+    return _TOOLCALL.restore(data)
 
 
 @dataclass
@@ -183,31 +143,18 @@ class LLMCall:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return _record_fields(self, (
-            "call_id", "provider_id", "provider", "model", "prompt_tokens", "completion_tokens",
-            "total_tokens", "latency_ms", "cost_units", "billing_status", "billing_source", "status",
-            "error", "created_at", "metadata",
-        ))
+        return _LLMCALL.dump(self)
+
+
+_LLMCALL = record_layout(LLMCall,
+    "call_id", status=("status", (normalize_call_status, "completed")),
+    latency_ms=("convert", _coerce_float),
+    **dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens", "cost_units"), ("convert", _coerce_int)),
+)
 
 
 def llm_call_from_dict(data: dict[str, Any]) -> LLMCall:
-    return LLMCall(
-        provider_id=str(data.get("provider_id") or ""),
-        provider=str(data.get("provider") or ""),
-        model=str(data.get("model") or ""),
-        prompt_tokens=_coerce_int(data.get("prompt_tokens")),
-        completion_tokens=_coerce_int(data.get("completion_tokens")),
-        total_tokens=_coerce_int(data.get("total_tokens")),
-        latency_ms=_coerce_float(data.get("latency_ms")),
-        cost_units=_coerce_int(data.get("cost_units")),
-        billing_status=str(data.get("billing_status") or ""),
-        billing_source=str(data.get("billing_source") or ""),
-        status=normalize_call_status(data.get("status", "completed")),
-        error=str(data.get("error") or ""),
-        call_id=str(data.get("call_id") or "") or new_id("llm"),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        metadata=dict(data.get("metadata") or {}),
-    )
+    return _LLMCALL.restore(data)
 
 
 @dataclass
@@ -225,35 +172,16 @@ class RetrievalCall:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return _record_fields(self, (
-            "call_id", "query", "retriever", "source", "top_k", "chunks", "citations", "status", "error",
-            "created_at", "metadata",
-        ))
+        return _RETRIEVALCALL.dump(self)
+
+
+_RETRIEVALCALL = record_layout(RetrievalCall,
+    "call_id", top_k=("convert", _coerce_int), status=("result", "completed"),
+)
 
 
 def retrieval_call_from_dict(data: dict[str, Any]) -> RetrievalCall:
-    chunks = data.get("chunks")
-    citations = data.get("citations")
-    status = str(data.get("status") or "completed")
-    return RetrievalCall(
-        query=str(data.get("query") or ""),
-        retriever=str(data.get("retriever") or "rag"),
-        source=str(data.get("source") or ""),
-        top_k=_coerce_int(data.get("top_k")),
-        chunks=[item for item in chunks if isinstance(item, dict)]
-        if isinstance(chunks, list)
-        else [],
-        citations=[item for item in citations if isinstance(item, dict)]
-        if isinstance(citations, list)
-        else [],
-        status=cast(
-            "RetrievalCallStatus", status if status in {"completed", "failed"} else "completed"
-        ),
-        error=str(data.get("error") or ""),
-        call_id=str(data.get("call_id") or "") or new_id("ret"),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        metadata=dict(data.get("metadata") or {}),
-    )
+    return _RETRIEVALCALL.restore(data)
 
 
 @dataclass
@@ -270,29 +198,16 @@ class MemoryReference:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return _record_fields(self, (
-            "reference_id", "query", "memory_type", "source", "hits", "summary", "status", "error",
-            "created_at", "metadata",
-        ))
+        return _MEMORYREFERENCE.dump(self)
+
+
+_MEMORYREFERENCE = record_layout(MemoryReference,
+    "reference_id", memory_type=("type", "user_memory"), status=("result", "completed"),
+)
 
 
 def memory_reference_from_dict(data: dict[str, Any]) -> MemoryReference:
-    hits = data.get("hits")
-    status = str(data.get("status") or "completed")
-    return MemoryReference(
-        query=str(data.get("query") or ""),
-        memory_type=str(data.get("memory_type") or data.get("type") or "user_memory"),
-        source=str(data.get("source") or ""),
-        hits=[item for item in hits if isinstance(item, dict)] if isinstance(hits, list) else [],
-        summary=str(data.get("summary") or ""),
-        status=cast(
-            "MemoryReferenceStatus", status if status in {"completed", "failed"} else "completed"
-        ),
-        error=str(data.get("error") or ""),
-        reference_id=str(data.get("reference_id") or "") or new_id("mem"),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        metadata=dict(data.get("metadata") or {}),
-    )
+    return _MEMORYREFERENCE.restore(data)
 
 
 @dataclass
@@ -310,29 +225,14 @@ class AgentArtifact:
     created_at: str = field(default_factory=utc_now_iso)
 
     def to_dict(self) -> dict[str, Any]:
-        return _record_fields(self, (
-            "artifact_id", "artifact_type", "name", "source", "uri", "mime_type", "summary", "fields",
-            "preview", "metadata", "created_at",
-        ))
+        return _AGENTARTIFACT.dump(self)
+
+
+_AGENTARTIFACT = record_layout(AgentArtifact, "artifact_id", artifact_type=("type", ""), uri=("file_path", ""))
 
 
 def artifact_from_dict(data: dict[str, Any]) -> AgentArtifact:
-    fields = data.get("fields")
-    return AgentArtifact(
-        artifact_type=str(data.get("artifact_type") or data.get("type") or ""),
-        name=str(data.get("name") or ""),
-        source=str(data.get("source") or ""),
-        uri=str(data.get("uri") or data.get("file_path") or ""),
-        mime_type=str(data.get("mime_type") or ""),
-        summary=str(data.get("summary") or ""),
-        fields=[item for item in fields if isinstance(item, dict)]
-        if isinstance(fields, list)
-        else [],
-        preview=dict(data.get("preview") or {}),
-        metadata=dict(data.get("metadata") or {}),
-        artifact_id=str(data.get("artifact_id") or "") or new_id("art"),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-    )
+    return _AGENTARTIFACT.restore(data)
 
 
 @dataclass
@@ -470,29 +370,15 @@ def active_plan_steps(run: AgentRun, *, include_compensations: bool = False) -> 
     return [step for step in run.steps if step.step_id not in superseded]
 
 
-def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
-    # Public dimension fields are evidence projections, never writable authority.
-    # Restore their source receipts below and derive them again when serializing.
-    def rows(field, restore):
-        return [restore(item) for item in data.get(field) or () if isinstance(item, dict)]
+# Public state dimensions are derived from receipts and cannot be restored as authority.
+_AGENTRUN = record_layout(AgentRun,
+    status=("raw", "queued"), steps=("children", agent_step_from_dict),
+    tool_calls=("children", tool_call_from_dict), llm_calls=("children", llm_call_from_dict),
+    retrieval_calls=("children", retrieval_call_from_dict),
+    memory_references=("children", memory_reference_from_dict),
+    artifacts=("children", artifact_from_dict), events=("children", run_event_from_dict),
+)
 
-    return AgentRun(
-        user_id=str(data.get("user_id") or ""),
-        message=str(data.get("message") or ""),
-        run_id=str(data.get("run_id") or "") or new_id("run"),
-        status=data.get("status") or "queued",
-        plan_id=str(data.get("plan_id") or ""),
-        intent=str(data.get("intent") or ""),
-        steps=rows("steps", agent_step_from_dict),
-        tool_calls=rows("tool_calls", tool_call_from_dict),
-        llm_calls=rows("llm_calls", llm_call_from_dict),
-        retrieval_calls=rows("retrieval_calls", retrieval_call_from_dict),
-        memory_references=rows("memory_references", memory_reference_from_dict),
-        artifacts=rows("artifacts", artifact_from_dict),
-        events=rows("events", run_event_from_dict),
-        final_output=dict(data.get("final_output") or {}),
-        error=str(data.get("error") or ""),
-        metadata=dict(data.get("metadata") or {}),
-        created_at=str(data.get("created_at") or "") or utc_now_iso(),
-        updated_at=str(data.get("updated_at") or "") or utc_now_iso(),
-    )
+
+def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
+    return _AGENTRUN.restore(data)

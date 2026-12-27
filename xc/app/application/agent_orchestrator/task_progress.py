@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import progress_units
+from xcagi_core import progress_summary
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_state_dimensions import _wait_reason as _wait_reason
@@ -335,19 +335,10 @@ def _elt_file_progress(run: AgentRun, viewer: AgentPrincipal) -> dict[str, Any]:
             pass  # The new attempt's exact receipts remain visible on their own.
         files = prefix + files
 
-    completed = sum(file["status"] == "completed" for file in files)
-    settled = sum(file["status"] in {"completed", "failed", "partial"} for file in files)
-    active = next(
-        (
-            idx
-            for idx, file in enumerate(files)
-            if file["status"] in {"previewing", "executing", "persisting"}
-        ),
-        next(
-            (idx for idx, file in enumerate(files) if file["status"] != "completed"), len(files) - 1
-        ),
+    completed, settled, current_index, percent = progress_summary(
+        [_step_token(file["status"]) for file in files], True, run.status == "completed"
     )
-    current = files[active]
+    current = files[current_index - 1]
     written = sum(file["executed_rows"] for file in files)
     latest = max(
         (at.replace(tzinfo=at.tzinfo or UTC).astimezone(UTC).isoformat() for at in changed if at),
@@ -355,14 +346,11 @@ def _elt_file_progress(run: AgentRun, viewer: AgentPrincipal) -> dict[str, Any]:
     )
     return {
         "basis": "files",
-        "percent": min(
-            100 if run.status == "completed" else 99,
-            _clamp_percent(round(completed * 100 / len(files))),
-        ),
+        "percent": percent,
         "completed_units": completed,
         "settled_units": settled,
         "total_units": len(files),
-        "current_unit": active + 1,
+        "current_unit": current_index,
         "indeterminate": False,
         "detail": (
             f"{completed}/{len(files)} 份已完成 · 已确认写入 {written} 行"
@@ -386,10 +374,6 @@ def _elt_file_progress(run: AgentRun, viewer: AgentPrincipal) -> dict[str, Any]:
             else {}
         ),
     }
-
-
-def _clamp_percent(value: int) -> int:
-    return max(0, min(100, int(value)))
 
 
 def _attempt_number(value: Any) -> int:
@@ -419,11 +403,10 @@ def task_progress_snapshot(
     status = str(run.status or "queued")
     steps = list(run.steps or [])
     total = len(steps)
-    completed, settled, current_index = progress_units([_step_token(step.status) for step in steps])
+    completed, settled, current_index, percent = progress_summary(
+        [_step_token(step.status) for step in steps], False, status == "completed"
+    )
     current = steps[current_index - 1] if current_index else None
-    percent = round((settled / total) * 100) if total else 100 if status == "completed" else 0
-    if status != "completed":
-        percent = min(99, percent)
 
     control_request = run.metadata.get("control_request")
     control_action = (

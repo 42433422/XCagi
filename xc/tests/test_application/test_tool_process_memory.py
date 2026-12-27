@@ -125,6 +125,18 @@ def _assert_reaped(folder, *, children=False):
         assert _not_live(int((folder / name).read_text())), name
 
 
+def _darwin_rejects_as(soft, hard):
+    if sys.platform != "darwin":
+        return False
+    # Check actual kernel support without modifying the parent test runner.
+    code = f"import resource as r; r.setrlimit(r.RLIMIT_AS, {(soft, hard)!r})"
+    probe = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=5)
+    if probe.returncode and "ValueError: current limit exceeds maximum limit" in probe.stderr:
+        return True
+    probe.check_returncode()
+    return False
+
+
 @pytest.mark.parametrize("tool", ["fixture", "aiopen", "browser"])
 def test_only_trusted_browser_selection_replaces_as_after_supervised_release(tmp_path, tool):
     import resource
@@ -132,8 +144,8 @@ def test_only_trusted_browser_selection_replaces_as_after_supervised_release(tmp
     inherited_as = resource.getrlimit(resource.RLIMIT_AS)
     result = _execute(tmp_path, "limits", tool=tool)
     assert result.get("success") is True, result
-    expected_as = inherited_as[0] if tool == "browser" else 384 * MIB
-    assert result["as"][0] == expected_as
+    restored = tool == "browser" or _darwin_rejects_as(384 * MIB, inherited_as[1])
+    assert result["as"][0] == (inherited_as[0] if restored else 384 * MIB)
     assert result["as"][1] == inherited_as[1]
     assert result["cpu"][0] == 60 and result["files"][0] == 256
     _assert_reaped(tmp_path)
@@ -158,6 +170,8 @@ def _externally_limited_worker(control, start, deadline, result_file):
 
 
 def test_supervised_release_preserves_external_address_space_hard_limit(tmp_path):
+    if _darwin_rejects_as(640 * MIB, 640 * MIB):
+        pytest.skip("Darwin kernel rejects the inherited 640 MiB address-space fixture")
     ctx = multiprocessing.get_context("spawn")
     receiver, sender = ctx.Pipe(duplex=False)
     start, deadline = ctx.Event(), time.monotonic() + 10
@@ -185,9 +199,12 @@ def test_supervised_release_preserves_external_address_space_hard_limit(tmp_path
     assert supervisor.clean is True
 
 
-@pytest.mark.parametrize("action", ["allocate", "drain", "receipt"])
+@pytest.mark.parametrize("tool,action", [
+    ("browser", "allocate"), ("browser", "drain"), ("browser", "receipt"),
+    *([("fixture", "allocate"), ("aiopen", "allocate")] if sys.platform == "darwin" else []),
+])
 def test_sum_of_descendants_is_enforced_during_execution_drain_and_final_receipt(
-    tmp_path, monkeypatch, action
+    tmp_path, monkeypatch, tool, action
 ):
     lifetime = StreamLifetime() if action == "drain" else None
     entered, release = threading.Event(), threading.Event()
@@ -222,7 +239,7 @@ def test_sum_of_descendants_is_enforced_during_execution_drain_and_final_receipt
         monkeypatch.setattr(tool_process.json, "loads", result_boundary)
     token = current_lifetime.set(lifetime)
     try:
-        result = _execute(tmp_path, action)
+        result = _execute(tmp_path, action, tool=tool)
     finally:
         current_lifetime.reset(token)
         release.set()

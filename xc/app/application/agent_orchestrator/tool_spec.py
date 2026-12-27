@@ -330,6 +330,12 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
     return cached[1]
 
 
+def _contract_action(tool_id: str, action: str, params: dict[str, Any] | None = None) -> str:
+    if tool_id.startswith("mcp__"):
+        return str(action).strip()
+    return _normalize_tool_action(str(action or "view"), params)
+
+
 def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
     from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
         workbook_input_schemas,
@@ -345,11 +351,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
         for action, action_meta in actions.items():
             if not isinstance(action_meta, dict):
                 continue
-            normalized_action = (
-                str(action).strip()
-                if tool_id.startswith("mcp__")
-                else _normalize_tool_action(str(action or "view"))
-            )
+            normalized_action = _contract_action(tool_id, action)
             identity = (tool_id, normalized_action)
             if identity in specs:
                 raise ValueError(f"Duplicate capability identity: {tool_id}.{normalized_action}")
@@ -450,11 +452,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
 
 def get_tool_action_spec(tool_id: str, action: str) -> ToolActionSpecV2 | None:
     normalized_tool_id = str(tool_id or "").strip()
-    normalized_action = (
-        str(action).strip()
-        if normalized_tool_id.startswith("mcp__")
-        else _normalize_tool_action(str(action or "view"))
-    )
+    normalized_action = _contract_action(normalized_tool_id, action)
     specs = build_tool_specs_v2(tool_id=normalized_tool_id)
     return specs.get((normalized_tool_id, normalized_action))
 
@@ -474,12 +472,6 @@ def execution_tool_identity(tool_id: str, action: str, params: dict[str, Any]) -
                 raise ValueError("Registered execution alias has no target contract")
             return target.tool_id, target.action
     return spec.tool_id, spec.action
-
-
-def _validate_input_schema(spec: ToolActionSpecV2, params: dict[str, Any]) -> tuple[bool, str]:
-    return _validate_input_schema_with_references(
-        spec, params, allow_references_from=None, allow_missing_fields=None
-    )
 
 
 def _validate_input_schema_with_references(
@@ -564,11 +556,7 @@ def validate_tool_result(
     result: dict[str, Any] | None,
 ) -> ToolValidationResult:
     normalized_tool_id = str(tool_id or "").strip()
-    normalized_action = (
-        str(action).strip()
-        if normalized_tool_id.startswith("mcp__")
-        else _normalize_tool_action(str(action or "view"))
-    )
+    normalized_action = _contract_action(normalized_tool_id, action)
     spec = get_tool_action_spec(normalized_tool_id, normalized_action)
     if spec is None:
         return _unknown_action(normalized_tool_id, normalized_action)
@@ -634,11 +622,7 @@ def validate_tool_call(
             error_code="schema_validation_failed",
             message="工具参数必须是 object",
         )
-    normalized_action = (
-        str(action).strip()
-        if normalized_tool_id.startswith("mcp__")
-        else _normalize_tool_action(str(action or "view"), dict(params or {}))
-    )
+    normalized_action = _contract_action(normalized_tool_id, action, params)
     spec = resolved_spec or get_tool_action_spec(normalized_tool_id, normalized_action)
     if spec is None or (spec.tool_id, spec.action) != (normalized_tool_id, normalized_action):
         return _unknown_action(normalized_tool_id, normalized_action)
@@ -655,16 +639,12 @@ def validate_tool_call(
         )
 
     exact_payload = deepcopy(params or {}) if require_exact_input else None
-    ok, message = (
-        _validate_input_schema(spec, payload)
-        if exact_payload is None and allow_references_from is None and not allow_missing_fields
-        else _validate_input_schema_with_references(
-            spec,
-            payload,
-            allow_references_from=allow_references_from,
-            allow_missing_fields=allow_missing_fields,
-            exact_payload=exact_payload,
-        )
+    ok, message = _validate_input_schema_with_references(
+        spec,
+        payload,
+        allow_references_from=allow_references_from,
+        allow_missing_fields=allow_missing_fields,
+        exact_payload=exact_payload,
     )
     return ToolValidationResult(
         ok,
