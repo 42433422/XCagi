@@ -7,13 +7,13 @@ use pyo3::{
 };
 use std::collections::HashSet;
 
-type Row<'py> = Bound<'py, PyDict>;
-fn flag(row: &Row<'_>, key: &str, value: bool) -> PyResult<bool> {
+pub(crate) type Row<'py> = Bound<'py, PyDict>;
+pub(crate) fn flag(row: &Row<'_>, key: &str, value: bool) -> PyResult<bool> {
     Ok(row
         .get_item(key)?
         .is_some_and(|x| x.is(PyBool::new(row.py(), value))))
 }
-fn text(row: &Row<'_>, key: &str, value: &str) -> PyResult<bool> {
+pub(crate) fn text(row: &Row<'_>, key: &str, value: &str) -> PyResult<bool> {
     Ok(row
         .get_item(key)?
         .is_some_and(|x| x.extract::<&str>().ok() == Some(value)))
@@ -23,7 +23,7 @@ fn digest(row: &Row<'_>, key: &str) -> PyResult<bool> {
         .get_item(key)?
         .is_some_and(|v| v.extract::<&str>().is_ok_and(crate::digest_text)))
 }
-fn nonempty(row: &Row<'_>, keys: &[&str]) -> PyResult<bool> {
+pub(crate) fn nonempty(row: &Row<'_>, keys: &[&str]) -> PyResult<bool> {
     for key in keys {
         if !row.get_item(key)?.is_some_and(|v| {
             v.cast::<PyString>()
@@ -115,7 +115,9 @@ fn checks(row: &Row<'_>, read: bool, control: bool) -> PyResult<bool> {
 // summary must contain business evidence of its own. Reject cycles without
 // recursing through an untrusted report on the native stack.
 #[pyfunction]
-fn verification_supports_business_completion(report: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn verification_supports_business_completion(
+    report: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
     let py = report.py();
     let mut first = Some((report.clone(), false));
     let mut pending = Vec::new();
@@ -179,7 +181,7 @@ fn verification_supports_business_completion(report: &Bound<'_, PyAny>) -> PyRes
     Ok(true)
 }
 
-fn child<'py>(row: &Row<'py>, key: &str) -> PyResult<Option<Row<'py>>> {
+pub(crate) fn child<'py>(row: &Row<'py>, key: &str) -> PyResult<Option<Row<'py>>> {
     Ok(row
         .get_item(key)?
         .and_then(|v| v.cast_into::<PyDict>().ok()))
@@ -200,6 +202,22 @@ fn valid_time(start: &Row<'_>, end: &Row<'_>, exact: bool) -> PyResult<bool> {
         }
     }
     Ok(a.gt(0)? && a.le(b)?)
+}
+
+pub(crate) fn verified_surface(
+    report: &Row<'_>,
+    check: &Row<'_>,
+    evidence: &Row<'_>,
+    source: &str,
+) -> PyResult<bool> {
+    Ok(text(report, "protocol", "xcagi.result-verification.v1")?
+        && text(report, "status", "verified")?
+        && flag(report, "accepted", true)?
+        && text(report, "code", "result_verified")?
+        && text(check, "check_id", source)?
+        && text(check, "source", source)?
+        && text(check, "status", "passed")?
+        && flag(evidence, "business_effect_verified", false)?)
 }
 
 #[pyfunction]
@@ -228,18 +246,11 @@ fn surface_policy(
     } else {
         "browser_session"
     };
-    if !(text(report, "protocol", "xcagi.result-verification.v1")?
+    if !(verified_surface(report, check, &evidence, source)?
         && text(contract, "protocol", "xcagi.result-verification.v1")?
-        && text(report, "status", "verified")?
-        && flag(report, "accepted", true)?
-        && text(report, "code", "result_verified")?
         && flag(contract, "read_only", false)?
         && flag(output, "success", true)?
-        && text(check, "check_id", source)?
-        && text(check, "source", source)?
-        && text(check, "status", "passed")?
-        && flag(&acceptance, "business_effect_verified", false)?
-        && flag(&evidence, "business_effect_verified", false)?)
+        && flag(&acceptance, "business_effect_verified", false)?)
     {
         return Ok(false);
     }

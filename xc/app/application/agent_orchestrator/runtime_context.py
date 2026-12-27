@@ -22,45 +22,31 @@ def without_human_approval(context: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in context.items() if key not in _HUMAN_APPROVAL_FIELDS}
 
 
+# All three boundaries share the host-issued grants. Continuations also
+# compare business identity in a stable order before accepting new notes.
+AUTH_BINDINGS = ("_mod_authorization", "_actor_authorization", "_credential_authorization")
+EVENT_BINDINGS = ("_tool_approval_scope", "_employee_event_binding")
+TOOL_CONTROLS = (
+    "_bulk_preview_scope",
+    "_bulk_preview_scopes", "mutation_policy", "service_source", "template_base_dir", "route_module",
+)
+_BOUND_SCOPE = (
+    *AUTH_BINDINGS, "_local_admin_request", *EVENT_BINDINGS,
+    "_inventory_review_duty", "_file_review_duty", WORKBOOK_WRITE_REVIEW,
+    "_clarification_workbook_digests", *TOOL_CONTROLS, "mod_id",
+    "active_mod_id", "user_id", "actor_id", "tenant_id",
+)
+_HOST_FIELDS = frozenset((
+    *_HUMAN_APPROVAL_FIELDS, *EMPLOYEE_AUTHORITY_FIELDS, *_BOUND_SCOPE,
+    "workspace_root", "node_outputs", "active_skills", "execution_autonomy_level",
+    "local_user_id", "authenticated_local_user_id", "authenticated_username",
+    "authenticated_display_name", "_dataset_access_context_trusted", "dataset_access_context",
+))
+
+
 def without_runtime_identity(raw: dict[str, Any]) -> dict[str, Any]:
     """Discard caller identity fields before resolving any server principal."""
-    context = without_human_approval(raw)
-    for key in (
-        *EMPLOYEE_AUTHORITY_FIELDS,
-        "workspace_root",
-        "node_outputs",
-        "active_skills",
-        "tenant_id",
-        "execution_autonomy_level",
-        "user_id",
-        "actor_id",
-        "local_user_id",
-        "authenticated_local_user_id",
-        "_mod_authorization",
-        "_actor_authorization",
-        "_credential_authorization",
-        "_local_admin_request",
-        "_tool_approval_scope",
-        "_employee_event_binding",
-        "_inventory_review_duty",
-        "_file_review_duty",
-        "_workbook_write_review",
-        "_clarification_workbook_digests",
-        "_bulk_preview_scope",
-        "_bulk_preview_scopes",
-        "mutation_policy",
-        "service_source",
-        "template_base_dir",
-        "route_module",
-        "mod_id",
-        "active_mod_id",
-        "authenticated_username",
-        "authenticated_display_name",
-        "_dataset_access_context_trusted",
-        "dataset_access_context",
-    ):
-        context.pop(key, None)
-    return context
+    return {key: value for key, value in raw.items() if key not in _HOST_FIELDS}
 
 
 class RuntimeContextOwnershipError(ValueError):
@@ -96,32 +82,7 @@ def merge_runtime_context(run: AgentRun, updates: dict[str, Any] | None) -> dict
     for key in EMPLOYEE_AUTHORITY_FIELDS:
         if key in updates and context.get(key) != updates.pop(key):
             raise RuntimeContextOwnershipError("不能更改任务绑定的员工身份或工具授权")
-    for key in (
-        *CONVERSATION_CONTEXT_FIELDS,
-        "_mod_authorization",
-        "_actor_authorization",
-        "_credential_authorization",
-        "_local_admin_request",
-        "_tool_approval_scope",
-        "_employee_event_binding",
-        "_inventory_review_duty",
-        "_file_review_duty",
-        WORKBOOK_WRITE_REVIEW,
-        "_clarification_workbook_digests",
-        "_bulk_preview_scope",
-        "_bulk_preview_scopes",
-        "mutation_policy",
-        "service_source",
-        "template_base_dir",
-        "route_module",
-        "mod_id",
-        "active_mod_id",
-        "user_id",
-        "actor_id",
-        "tenant_id",
-        "business_action_id",
-        "task_id",
-    ):
+    for key in (*CONVERSATION_CONTEXT_FIELDS, *_BOUND_SCOPE, "business_action_id", "task_id"):
         if key not in updates:
             continue
         original, requested = context.get(key), updates.pop(key)

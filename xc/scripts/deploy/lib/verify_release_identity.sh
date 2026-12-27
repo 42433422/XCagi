@@ -7,6 +7,9 @@ verify_release_core() (
   "$2" -BES - <<'PYCORE'
 from json import loads
 from xcagi_core import (
+    redact, project_runtime, project_registry, tool_http_error,
+    resolve_application_domain, bus_health, feedback_health_reasons,
+    receipt_disposition, browser_observation_verified, review_segment_items,
     AIOPEN_OUTPUT, CapabilityLexicon, tool_permission, tool_cost_units, aiopen_tool_risk,
     validate_event_payload, execution_phase, execution_wait_flags, execution_rollup, progress_units,
     plan_review_text, inventory_error, gateway_message, execution_message,

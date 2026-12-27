@@ -202,6 +202,14 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
             call = (live.get("model_requests") or {}).get(key) or {}
             if live.get("coordinator_active") or call != claimed:
                 continue
+
+            def finish(usage, state="failed", **evidence):
+                _finish(
+                    store, run.run_id, key, usage=usage, state=state, market_route=expected,
+                    usage_key=call.get("usage_key") or f"xiaox:{run.run_id}:{key}",
+                    expected_request=copy.deepcopy(call), **evidence,
+                )
+
             rejection = payload.get("rejection")
             if isinstance(rejection, dict):
                 if (
@@ -211,17 +219,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                 ):
                     continue
                 if verified_refusal(expected, rejection, execution=True):
-                    _finish(
-                        store,
-                        run.run_id,
-                        key,
-                        usage=_ZERO_USAGE,
-                        usage_key=call.get("usage_key") or f"xiaox:{run.run_id}:{key}",
-                        state="failed",
-                        market_route=expected,
-                        reconciled_rejection=rejection,
-                        expected_request=copy.deepcopy(call),
-                    )
+                    finish(_ZERO_USAGE, reconciled_rejection=rejection)
                 continue
             terminal = original_model_response(
                 call, payload.get("response"), expected.response_model
@@ -244,35 +242,15 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                 usage = response_usage(terminal)
                 if usage is not None:
                     _market_receipt(terminal, expected, key)
-                    _finish(
-                        store,
-                        run.run_id,
-                        key,
-                        usage=usage,
-                        usage_key=call.get("usage_key") or f"xiaox:{run.run_id}:{key}",
-                        state="failed",
-                        market_route=expected,
-                        platform_receipt=terminal.get("xcagi"),
-                        expected_request=copy.deepcopy(call),
-                    )
+                    finish(usage, platform_receipt=terminal.get("xcagi"))
                 continue
             _market_receipt(terminal, expected, key)
             usage = response_usage(terminal)
             if usage is not None:
-                _finish(
-                    store,
-                    run.run_id,
-                    key,
-                    usage=usage,
-                    usage_key=call.get("usage_key") or f"xiaox:{run.run_id}:{key}",
-                    state="completed" if terminal["status"] == "completed" else "failed",
-                    market_route=expected,
-                    platform_receipt=terminal.get("xcagi"),
-                    reconciled_response=terminal,
-                    expected_request=copy.deepcopy(call),
-                    verification_response=terminal
-                    if call.get("purpose") == "verification"
-                    else None,
+                finish(
+                    usage, "completed" if terminal["status"] == "completed" else "failed",
+                    platform_receipt=terminal.get("xcagi"), reconciled_response=terminal,
+                    verification_response=terminal if call.get("purpose") == "verification" else None,
                     inventory_response=terminal if call.get("inventory_job_id") else None,
                 )
         except receipt_errors as exc:
@@ -630,6 +608,24 @@ def _validate_settled_child_receipts(
             reject()
 
 
+def _binding_closed(run: AgentRun, metadata: Any) -> bool:
+    return (
+        run.metadata.get("runtime_type") == "xiaox" and isinstance(metadata, dict)
+        and type(metadata.get("version")) is int and metadata["version"] == 1
+        and type(metadata.get("generation")) is int and metadata["generation"] >= 1
+        and metadata.get("identity_digest") == _identity(run)
+        and metadata.get("revoked") is True and metadata.get("coordinator_active") is False
+        and metadata.get("token_hashes") == {} and bool(metadata.get("closed_at"))
+    )
+
+
+def _models_closed(models: Any) -> bool:
+    return isinstance(models, dict) and all(
+        isinstance(row, dict) and row.get("state") in {"completed", "failed"}
+        for row in models.values()
+    )
+
+
 def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> None:
     """Prove one closed Xiaox failure can resume, under the original SQL run fence."""
     from app.application.agent_orchestrator.task_context import task_id_of_run
@@ -643,17 +639,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
     if (
         previous.status != "failed"
         or run.status != "queued"
-        or previous.metadata.get("runtime_type") != "xiaox"
-        or not isinstance(metadata, dict)
-        or type(metadata.get("version")) is not int
-        or metadata["version"] != 1
-        or type(metadata.get("generation")) is not int
-        or metadata["generation"] < 1
-        or metadata.get("identity_digest") != _identity(previous)
-        or metadata.get("revoked") is not True
-        or metadata.get("coordinator_active") is not False
-        or metadata.get("token_hashes") != {}
-        or not metadata.get("closed_at")
+        or not _binding_closed(previous, metadata)
         or requires_retry_reconciliation(previous)
         or not isinstance(metadata.get("model_requests", {}), dict)
         or model_unsettled(metadata)
@@ -672,14 +658,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
         reject()
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
-    if (
-        not isinstance(models, dict)
-        or any(
-            not isinstance(row, dict) or row.get("state") not in {"completed", "failed"}
-            for row in models.values()
-        )
-        or not isinstance(calls, dict)
-    ):
+    if not _models_closed(models) or not isinstance(calls, dict):
         reject()
     command = (
         db.query(AgentTaskCommandRecord)
@@ -732,17 +711,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
     if (
         run.status != "running"
         or run.intent != "xiaox.runtime"
-        or run.metadata.get("runtime_type") != "xiaox"
-        or not isinstance(metadata, dict)
-        or type(metadata.get("version")) is not int
-        or metadata["version"] != 1
-        or type(metadata.get("generation")) is not int
-        or metadata["generation"] < 1
-        or metadata.get("identity_digest") != _identity(run)
-        or metadata.get("revoked") is not True
-        or metadata.get("coordinator_active") is not False
-        or metadata.get("token_hashes") != {}
-        or not metadata.get("closed_at")
+        or not _binding_closed(run, metadata)
         or metadata.get("waiting_input")
         or "active_started_at" in metadata
         or "_xiaox_queued_request" in run.metadata
@@ -754,11 +723,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
     if (
-        not isinstance(models, dict)
-        or any(
-            not isinstance(row, dict) or row.get("state") not in {"completed", "failed"}
-            for row in models.values()
-        )
+        not _models_closed(models)
         or model_unsettled(metadata)
         or any(
             not isinstance(row, dict)

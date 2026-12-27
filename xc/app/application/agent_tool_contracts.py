@@ -8,7 +8,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
-_SCHEMA_TYPES = {"string", "integer", "number", "boolean", "array", "object"}
+from xcagi_core import project_registry, type_matches
+
+_SCHEMA_TYPES = {
+    "string": "字符串", "integer": "整数", "number": "数字",
+    "boolean": "布尔值", "array": "数组", "object": "对象",
+}
 
 
 _SECRET_KEYS = {
@@ -48,19 +53,7 @@ class Actor:
 
 
 def _redact(value: Any) -> Any:
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for key, item in value.items():
-            if str(key).lower().replace("-", "_") in _SECRET_KEYS:
-                out[str(key)] = "[redacted]"
-            else:
-                out[str(key)] = _redact(item)
-        return out
-    if isinstance(value, list):
-        return [_redact(item) for item in value]
-    if isinstance(value, str):
-        return _SECRET_TEXT.sub("[redacted]", value)
-    return value
+    return project_registry(value, _SECRET_KEYS, _SECRET_TEXT)
 
 
 def _dumps(value: Any) -> str:
@@ -203,36 +196,13 @@ def _join(path: str, name: str) -> str:
 
 def _check_type(spec: Mapping[str, Any], value: Any, path: str) -> Any:
     kind = spec.get("type")
-    if kind == "string":
-        if not isinstance(value, str):
-            raise ToolLifecycleError("type_mismatch", f"{path} 必须是字符串", 400, field=path)
-        return value
-    if kind == "integer":
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ToolLifecycleError("type_mismatch", f"{path} 必须是整数", 400, field=path)
-        return value
-    if kind == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ToolLifecycleError("type_mismatch", f"{path} 必须是数字", 400, field=path)
-        return value
-    if kind == "boolean":
-        if not isinstance(value, bool):
-            raise ToolLifecycleError("type_mismatch", f"{path} 必须是布尔值", 400, field=path)
-        return value
+    if not isinstance(kind, str) or kind not in _SCHEMA_TYPES:
+        raise ToolLifecycleError("type_mismatch", f"{path} 类型不受支持", 400, field=path)
+    if not type_matches(value, kind):
+        raise ToolLifecycleError(
+            "type_mismatch", f"{path} 必须是{_SCHEMA_TYPES[kind]}", 400, field=path
+        )
     if kind == "array":
-        if not isinstance(value, list):
-            raise ToolLifecycleError("type_mismatch", f"{path} 必须是数组", 400, field=path)
-        return [
-            _check_type(spec.get("items") or {"type": "string"}, item, f"{path}[]")
-            for item in value
-        ]
-    if kind == "object":
-        if not isinstance(value, dict):
-            raise ToolLifecycleError("type_mismatch", f"{path} 必须是对象", 400, field=path)
-        nested = {
-            "properties": spec.get("properties") or {},
-            "required": spec.get("required") or [],
-            "additionalProperties": spec.get("additionalProperties", False),
-        }
-        return _apply_object(nested, value, path)
-    raise ToolLifecycleError("type_mismatch", f"{path} 类型不受支持", 400, field=path)
+        items = spec.get("items") or {"type": "string"}
+        return [_check_type(items, item, f"{path}[]") for item in value]
+    return _apply_object(spec, value, path) if kind == "object" else value

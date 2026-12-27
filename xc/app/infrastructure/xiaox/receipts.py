@@ -10,6 +10,8 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from typing import Any
 
+from xcagi_core import browser_observation_verified, receipt_disposition
+
 from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_model_support import read_result_history
 from app.application.agent_orchestrator.run_models import (
@@ -33,7 +35,6 @@ from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     execution_result_states,
-    verification_supports_business_completion,
     verification_supports_owned_screen_completion,
     verification_supports_surface_completion,
 )
@@ -163,6 +164,21 @@ def _unknown(call: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _matching_completion(step: Any, record: Any) -> bool:
+    return (
+        step.status == record.status == "completed"
+        and (record.node_id, record.tool_id, record.action, record.params, record.output)
+        == (step.node_id, step.tool_id, step.action, step.params, step.output)
+    )
+
+
+def _http_failure(output: Any) -> bool:
+    return any(
+        isinstance(row.get("status_code"), int) and row["status_code"] >= 400
+        for row in execution_result_envelopes(output)
+    )
+
+
 def _verified_step(run: AgentRun, step: Any, record: Any) -> bool:
     """A successful step needs its independently persisted matching tool call."""
     from app.application.agent_orchestrator.result_verification import verified_step_output
@@ -171,16 +187,11 @@ def _verified_step(run: AgentRun, step: Any, record: Any) -> bool:
         return False
     output = verified_step_output(run, step)
     return bool(
-        step.status == record.status == "completed"
-        and (record.node_id, record.tool_id, record.action, record.params, record.output)
-        == (step.node_id, step.tool_id, step.action, step.params, step.output)
+        _matching_completion(step, record)
         and output.get("success") is True
         and not execution_result_error(output)
         and not execution_result_outcome_unknown(step.output, include_execution=True)
-        and not any(
-            isinstance(row.get("status_code"), int) and row["status_code"] >= 400
-            for row in execution_result_envelopes(step.output)
-        )
+        and not _http_failure(step.output)
     )
 
 
@@ -201,10 +212,7 @@ def _pending_step(run: AgentRun, step: Any, record: Any) -> bool:
             (run.metadata.get("recovery") or {}).get("state") != "result_pending"
             and not _verified_step(run, step, record)
         )
-        or any(
-            isinstance(row.get("status_code"), int) and row["status_code"] >= 400
-            for row in execution_result_envelopes(record.output)
-        )
+        or _http_failure(record.output)
     ):
         return False
     return _bound_call(run, step, record)
@@ -280,9 +288,7 @@ def _legacy_http_rejection(child: AgentRun, step: Any, record: Any) -> bool:
         and not child.artifacts
         and not record.metadata.get("verification_contract")
         and step is not None
-        and step.status == record.status == "completed"
-        and (record.node_id, record.tool_id, record.action, record.params, record.output)
-        == (step.node_id, step.tool_id, step.action, step.params, step.output)
+        and _matching_completion(step, record)
         and isinstance(record.output, dict)
         and record.output.get("success") is False
         and type(record.output.get("status_code")) is int
@@ -292,20 +298,10 @@ def _legacy_http_rejection(child: AgentRun, step: Any, record: Any) -> bool:
             and "execution" not in row
             and row.get("effect") in (None, "none")
             and not any(
-                row.get(key)
-                for key in (
-                    "success",
-                    "ok",
-                    "verified",
-                    "accepted",
-                    "execution_accepted",
-                    "committed",
-                    "pending_approval",
-                    "requires_token",
-                    "needs_user_input",
-                    "requires_user_decision",
-                    "in_flight",
-                    "unknown",
+                row.get(key) for key in (
+                    "success", "ok", "verified", "accepted", "execution_accepted", "committed",
+                    "pending_approval", "requires_token", "needs_user_input", "requires_user_decision",
+                    "in_flight", "unknown",
                 )
             )
             for row in execution_result_envelopes(record.output, include_execution=True)
@@ -617,11 +613,6 @@ def _observe_call(store, binding, call, read_child):
         if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
             status = "running"
         result_manifest = confirm(read_current)
-        reconciliation_required = status == "completed" and result_manifest["state"] == "unknown"
-        if reconciliation_required:
-            status = "unknown"
-        elif status == "completed" and not verified:
-            status = "failed"
         control_only = (
             verified
             and verification.get("status") == "not_required"
@@ -631,125 +622,70 @@ def _observe_call(store, binding, call, read_child):
                 for record in latest.values()
             )
         )
-        business_verified = (
-            verified and not control_only and verification_supports_business_completion(verification)
-        )
         from app.domain.autonomy.browser_policy import BROWSER_OBSERVATIONS
 
         def _step_surface_verified(step: Any, record: Any) -> bool:
             if record is None:
                 return False
-            if step.action in BROWSER_OBSERVATIONS:
-                report = record.metadata.get("verification")
-                checks = report.get("checks") if isinstance(report, dict) else None
-                check = checks[0] if isinstance(checks, list) and len(checks) == 1 else None
-                evidence = check.get("evidence") if isinstance(check, dict) else None
-                session_id = (
-                    record.output.get("session_id") if isinstance(record.output, dict) else None
-                )
-                return bool(
-                    isinstance(report, dict)
-                    and report.get("protocol") == "xcagi.result-verification.v1"
-                    and report.get("status") == "verified"
-                    and report.get("accepted") is True
-                    and report.get("code") == "result_verified"
-                    and isinstance(check, dict)
-                    and check.get("check_id") == "browser_session"
-                    and check.get("source") == "browser_session"
-                    and check.get("status") == "passed"
-                    and isinstance(evidence, dict)
-                    and evidence.get("verification_scope") == "visible_page_observation"
-                    and evidence.get("current_state_verified") is True
-                    and evidence.get("business_effect_verified") is False
-                    and isinstance(session_id, str)
-                    and bool(session_id)
-                    and evidence.get("session_id") == session_id
-                )
             report = record.metadata.get("verification")
+            if step.action in BROWSER_OBSERVATIONS:
+                return browser_observation_verified(report, record.output)
             contract = record.metadata.get("verification_contract")
             return verification_supports_owned_screen_completion(
                 report, contract, record.output
             ) or verification_supports_surface_completion(report, contract, record.output)
 
-        surface_verified = bool(
-            verified
-            and child.metadata.get("subtask_contract")
-            and not business_verified
-            and all(_step_surface_verified(step, latest.get(step.step_id)) for step in completed_steps)
+        # Keep host evidence lazy. A matched scope must not read weaker proofs.
+        surfaces = (
+            (_step_surface_verified(step, latest.get(step.step_id)) for step in completed_steps)
+            if verified and child.metadata.get("subtask_contract") else None
         )
-        preview_verified = bool(
-            verified
-            and not business_verified
-            and not surface_verified
-            and all(
-                (record := latest.get(step.step_id)) is not None
-                and verification_supports_preview_observation(
-                    record.metadata.get("verification"), record.output
-                )
-                for step in completed_steps
+        previews = (
+            (record := latest.get(step.step_id)) is not None
+            and verification_supports_preview_observation(
+                record.metadata.get("verification"), record.output
             )
+            for step in completed_steps
         )
-        action_verified = not reconciliation_required and (
-            business_verified or surface_verified or preview_verified
+        status, reconciliation_required, verdict, default_message = receipt_disposition(
+            status, status == "completed" and result_manifest["state"] == "unknown",
+            verified, control_only, verification, surfaces, previews,
         )
         approval_card = None
         clarification = None
         if status == "waiting_user":
             from app.application.workflow.approval_card import build_approval_card_payload
 
-            waiting = [step for step in child.steps if step.status == "waiting_user"]
-            question = next(
-                (step for step in waiting if (step.tool_id, step.action) == ("clarify", "ask")), None
-            )
-            if question is not None:
-                clarification = {
-                    **_safe_output(question.output),
-                    "run_id": child.run_id,
-                    "step_id": question.step_id,
-                }
-            waiting = [step for step in waiting if (step.tool_id, step.action) != ("clarify", "ask")]
-            approval_card = (
-                build_approval_card_payload(
+            waiting = []
+            for step in child.steps:
+                if step.status != "waiting_user":
+                    continue
+                if (step.tool_id, step.action) != ("clarify", "ask"):
+                    waiting.append(step)
+                elif clarification is None:
+                    clarification = {
+                        **_safe_output(step.output), "run_id": child.run_id, "step_id": step.step_id,
+                    }
+            if waiting:
+                approval_card = build_approval_card_payload(
                     action="approval_pending",
                     inner={
-                        "run_id": child.run_id,
-                        "plan_id": child.plan_id,
-                        "intent": child.intent,
+                        "run_id": child.run_id, "plan_id": child.plan_id, "intent": child.intent,
                         "blocking_nodes": [step.node_id for step in waiting],
                         "approval_required": True,
                         "approval_nodes": [
                             {
-                                "step_id": step.step_id,
-                                "node_id": step.node_id,
-                                "tool_id": step.tool_id,
-                                "action": step.action,
+                                "step_id": step.step_id, "node_id": step.node_id,
+                                "tool_id": step.tool_id, "action": step.action,
                                 "params": _safe_output(step.params),
                             }
                             for step in waiting
                         ],
-                        "todo": [
-                            step.description or f"{step.tool_id}.{step.action}" for step in waiting
-                        ],
+                        "todo": [s.description or f"{s.tool_id}.{s.action}" for s in waiting],
                         "reason": "原任务的冻结业务操作需要用户审批",
                     },
                 )
-                if waiting
-                else None
-            )
-        message = str(
-            child.error
-            or (
-                "业务回执已核验"
-                if business_verified
-                else "原页面操作已满足冻结验收条件，外部业务效果尚未独立核验"
-                if surface_verified
-                else "原原生预演已核验，外部业务效果尚未独立核验"
-                if preview_verified
-                else "原执行回执已核验，业务目标尚未独立核验"
-                if verified
-                else "业务任务尚未完成"
-            )
-        )
+        message = str(child.error or default_message)
         if reconciliation_required:
             message = "原任务结果依赖缺少可核对回执，需先对账"
         elif execution is not None:
@@ -769,35 +705,22 @@ def _observe_call(store, binding, call, read_child):
         if diagnostic:
             message = "任务派发失败，业务工具尚未启动"
         selection = selection_receipt(binding, child)
+        details = {"candidate_selection": selection} if selection is not None else {}
+        if revision.get("version", 0):
+            details["plan_revision"] = {
+                "version": revision["version"],
+                "superseded_step_ids": revision.get("superseded_step_ids", []),
+                "active_operations": [
+                    {"node_id": item.node_id, "tool_id": item.tool_id, "action": item.action}
+                    for item in active_plan_steps(child)
+                ],
+            }
         return {
             "state_dimensions": run_state_dimensions(child),
-            "success": action_verified or (control_only and not reconciliation_required),
-            "verified": action_verified,
-            "contract_checked": verified,
-            **(
-                {"execution_receipt_verified": True, "business_effect_verified": False}
-                if verified and not business_verified
-                else {}
-            ),
-            **({"verification_scope": "visible_page_assertion"} if surface_verified else {}),
-            **({"verification_scope": "preview_only"} if preview_verified else {}),
+            **verdict,
             **recovery,
             **diagnostic,
-            **({"candidate_selection": selection} if selection is not None else {}),
-            **(
-                {
-                    "plan_revision": {
-                        "version": revision["version"],
-                        "superseded_step_ids": revision.get("superseded_step_ids", []),
-                        "active_operations": [
-                            {"node_id": item.node_id, "tool_id": item.tool_id, "action": item.action}
-                            for item in active_plan_steps(child)
-                        ],
-                    }
-                }
-                if revision.get("version", 0)
-                else {}
-            ),
+            **details,
             "status": status,
             "run_id": child.run_id,
             "task_id": call["child_task_id"],

@@ -47,6 +47,8 @@ pub mod output_schemas;
 pub mod permission;
 pub mod plan;
 #[cfg(feature = "python")]
+mod projection;
+#[cfg(feature = "python")]
 mod quality;
 pub mod queue;
 pub mod recovery;
@@ -247,6 +249,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     input_schemas::register(m)?;
     mcp::register(m)?;
     permission::register(m)?;
+    projection::register(m)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
     plan::register(m)?;

@@ -17,14 +17,20 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, cast
 
-from xcagi_core import approval_gate, employee_tool_denial, review_duty_denial
+from xcagi_core import approval_gate, employee_tool_denial, review_duty_denial, tool_http_error
+from xcagi_core import redact as redact
 
 from app.application.agent_orchestrator.run_audit_scope import (
     attach_child_result as attach_child_result,
 )
 from app.application.agent_orchestrator.run_audit_scope import mutate_run_audit as mutate_run_audit
 from app.application.agent_orchestrator.run_audit_scope import read_run_audit as read_run_audit
-from app.application.agent_orchestrator.runtime_context import EMPLOYEE_AUTHORITY_FIELDS
+from app.application.agent_orchestrator.runtime_context import (
+    AUTH_BINDINGS,
+    EMPLOYEE_AUTHORITY_FIELDS,
+    EVENT_BINDINGS,
+    TOOL_CONTROLS,
+)
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, get_tool_action_spec
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -53,58 +59,22 @@ _ENTITY_READ_PERMISSIONS: dict[str, str] = {
     "materials": "material.view",
     "shipment_records": "shipment.view",
 }
-_SECRET_PARTS = ("password", "secret", "token", "api_key", "authorization")
-_AUTH_BINDINGS = frozenset(
-    {"_actor_authorization", "_credential_authorization", "_mod_authorization"}
-)
-_PROTECTED_CONTROL = _AUTH_BINDINGS | {
-    "mutation_policy",
-    "service_source",
-    "template_base_dir",
-    "route_module",
-    "_bulk_preview_scope",
-    "_bulk_preview_scopes",
-    "node_outputs",
-    "_tool_approval_scope",
-    "_employee_event_binding",
-    "enterprise_cognition",
-}
+_PROTECTED_CONTROL = frozenset({
+    *AUTH_BINDINGS, *TOOL_CONTROLS, *EVENT_BINDINGS, "node_outputs", "enterprise_cognition",
+})
 _SERVER_FIELDS = _PROTECTED_CONTROL | {
-    *EMPLOYEE_AUTHORITY_FIELDS,
-    "workspace_root",
-    "tenant_id",
-    "user_id",
-    "task_id",
-    "run_id",
-    "agent_run_id",
-    "parent_task_id",
-    "parent_run_id",
-    "idempotency_key",
-    "business_action_id",
-    "system_instruction",
+    *EMPLOYEE_AUTHORITY_FIELDS, "workspace_root", "tenant_id", "user_id", "task_id",
+    "run_id", "agent_run_id", "parent_task_id", "parent_run_id", "idempotency_key",
+    "business_action_id", "system_instruction",
 }
 _UNTRUSTED_CONTROL = _PROTECTED_CONTROL | {
-    "skip_approval",
-    "auto_approve",
-    "approved",
-    "permission",
-    "permissions",
-    "system_prompt",
-    "grant_tools",
-    "employee_tool_allowlist",
-    "_approval_agent_run_required",
+    "skip_approval", "auto_approve", "approved", "permission", "permissions",
+    "system_prompt", "grant_tools", "employee_tool_allowlist", "_approval_agent_run_required",
 }
-_FINGERPRINT_SKIP = _AUTH_BINDINGS | {
-    "_runtime_context",
-    "tenant_id",
-    "user_id",
-    "actor_id",
-    "mod_id",
-    "active_mod_id",
-    "local_user_id",
-    "authenticated_local_user_id",
-    "idempotency_key",
-}
+_FINGERPRINT_SKIP = frozenset({
+    *AUTH_BINDINGS, "_runtime_context", "tenant_id", "user_id", "actor_id", "mod_id",
+    "active_mod_id", "local_user_id", "authenticated_local_user_id", "idempotency_key",
+})
 
 
 def _denial(
@@ -1391,45 +1361,13 @@ def clear_idempotent_replay_for_tests() -> None:
         conn.close()
 
 
-def redact(value: Any, *, omit_private: bool = False) -> Any:
-    """Build a detached projection, stripping internal receipt keys when requested."""
-    if isinstance(value, dict):
-        masked = {}
-        for key, item in value.items():
-            key = str(key)
-            if omit_private and key.startswith("_"):
-                continue
-            lowered = key.lower()
-            masked[key] = (
-                "***" if any(part in lowered for part in _SECRET_PARTS)
-                else redact(item, omit_private=omit_private)
-            )
-        return masked
-    if isinstance(value, list):
-        return [redact(item, omit_private=omit_private) for item in value]
-    if isinstance(value, str) and value.lower().startswith(("sk-", "bearer ")):
-        return "***"
-    return value
-
-
 def classify_http_status(status: int) -> dict[str, Any]:
     """Map upstream HTTP statuses onto retry and success policy."""
-    code = int(status)
-    if code in {401, 403}:
-        return {"success": False, "error_code": "tool_auth_failure", "retryable": False}
-    if code == 429:
-        return {"success": False, "error_code": "tool_rate_limited", "retryable": True}
-    if code == 503:
-        return {"success": False, "error_code": "tool_unavailable", "retryable": True}
-    if code == 400:
-        return {"success": False, "error_code": "tool_bad_request", "retryable": False}
-    if code == 404:
-        return {"success": False, "error_code": "tool_not_found", "retryable": False}
-    if code >= 500:
-        return {"success": False, "error_code": "tool_upstream_failure", "retryable": False}
-    if code >= 400:
-        return {"success": False, "error_code": "tool_http_failure", "retryable": False}
-    return {}
+    failure = tool_http_error(int(status))
+    if failure is None:
+        return {}
+    code, retryable = failure
+    return {"success": False, "error_code": code, "retryable": retryable}
 
 
 def reject_empty_business_result(result: dict[str, Any], *, action: str) -> dict[str, Any] | None:

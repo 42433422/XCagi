@@ -15,7 +15,10 @@ from app.application.agent_runtime.conversation_attachments import live_goal_fil
 from app.application.agent_runtime.goal_admission import (
     review_input_identity as review_input_identity,
 )
-from app.application.agent_runtime.goal_admission import validate_saved_review_segments
+from app.application.agent_runtime.goal_admission import (
+    settled_review_call,
+    validate_saved_review_segments,
+)
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     VERIFIER_VERSION,
@@ -338,16 +341,20 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
     ):
         return True
     return any(
-        row.get("state") == "completed"
-        and row.get("purpose") == "verification"
-        and row.get("verification_job_id") == job.get("job_id")
-        and row.get("verification_input_digest") == job.get("input_digest")
-        and row.get("verification_version") == VERIFIER_VERSION
+        settled_review_call(job, row)
         and (batch_id is None or row.get("verification_batch_id") == batch_id)
         and isinstance(row.get("verification_response"), dict)
         and row.get("verification_response_digest")
         == canonical_digest(row["verification_response"])
         for row in (metadata.get("model_requests") or {}).values()
+    )
+
+
+def _retry_exhausted(job: dict, metadata: dict) -> bool:
+    return int(job.get("attempts") or 0) >= 3 or bool(
+        metadata.get("verification_budget")
+        and verification_reserve(metadata)[0] <= 0
+        and not _settled_response_available(job, metadata)
     )
 
 
@@ -357,11 +364,7 @@ def _retry_state(
     *,
     recoverable: bool,
 ) -> dict[str, Any]:
-    exhausted = int(job.get("attempts") or 0) >= 3 or bool(
-        metadata.get("verification_budget")
-        and verification_reserve(metadata)[0] <= 0
-        and not _settled_response_available(job, metadata)
-    )
+    exhausted = _retry_exhausted(job, metadata)
     return {
         "state": "pending" if recoverable and not exhausted else "blocked",
         "terminal_code": "goal_verification_budget_exhausted" if recoverable and exhausted else "",
@@ -455,12 +458,7 @@ def resumable_verification(
         or not readable_review_receipts(metadata)
         or job.get("state") not in {"pending", "running"}
         or job.get("version") != VERIFIER_VERSION
-        or int(job.get("attempts") or 0) >= 3
-        or (
-            metadata.get("verification_budget")
-            and verification_reserve(metadata)[0] <= 0
-            and not _settled_response_available(job, metadata)
-        )
+        or _retry_exhausted(job, metadata)
         or (respect_backoff and float(job.get("next_attempt_at") or 0) > current_time)
         or model_unsettled(metadata)
         or run.metadata.get("non_retryable")
