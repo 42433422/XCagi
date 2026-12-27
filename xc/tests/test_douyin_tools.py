@@ -209,3 +209,35 @@ def test_douyin_readback_verifier(env):
     assert listed["status"] == "verified"
     added = _verify_douyin_readback(SimpleNamespace(action="contacts", params={"operation": "add", "target": "abcdefghijklmnop"}), {}, {})
     assert added["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_tool_invoke_relay_validates_binding_and_dispatches(env, monkeypatch):
+    called = {}
+
+    def fake_dispatch(binding, tool, params, timeout=60.0):
+        called.update(binding=binding, tool=tool, params=params)
+        return {"success": True, "echo": params}
+
+    monkeypatch.setattr(douyin_tools, "_dispatch_sync", fake_dispatch)
+    ctx = {"tenant_id": "t1", "user_id": "u1", "account_id": "a1"}
+    binding = "b" * 64
+    ok = await douyin_tools.receive_poll(
+        ctx, {"action": "tool_invoke", "binding": binding, "tool": "status", "params": {"a": 1}, "timeout": 20}
+    )
+    assert ok["tool_result"] == {"success": True, "echo": {"a": 1}} and called["binding"] == binding
+    with pytest.raises(PermissionError):
+        await douyin_tools.receive_poll(
+            ctx, {"action": "tool_invoke", "binding": "other", "tool": "status", "params": {}, "timeout": 20}
+        )
+    with pytest.raises(PermissionError):
+        await douyin_tools.receive_poll(
+            ctx, {"action": "tool_invoke", "binding": binding, "tool": "rm", "params": {}, "timeout": 20}
+        )
+
+
+def test_invoke_desktop_uses_relay_when_no_local_waiter(env, monkeypatch):
+    monkeypatch.setattr(douyin_tools, "_relay_invoke", lambda b, t, p, to, ctx: {"success": True, "via": "relay"})
+    assert douyin_tools._invoke_desktop("missing-binding", "start", {}, 10, {}) == {"success": True, "via": "relay"}
+    monkeypatch.setattr(douyin_tools, "_relay_invoke", lambda *a: None)
+    assert douyin_tools._invoke_desktop("missing-binding", "start", {}, 10, {})["code"] == "DESKTOP_OFFLINE"

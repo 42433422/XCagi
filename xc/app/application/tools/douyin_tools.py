@@ -5,12 +5,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.cookiejar
 import json
+import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
+from contextlib import closing
 from typing import Any
+
+_RELAY_TOOLS = frozenset({"status", "start", "stop", "send", "contacts_sync", "follow"})
 
 SLUG = r"[\w-]{16,128}"
 _PROFILE_RE = re.compile(r"^https://www\.douyin\.com/user/([\w-]{16,128})/?(?:[?#].*)?$")
@@ -170,6 +178,88 @@ def _slugs(params: dict[str, Any]) -> list[str]:
     return out
 
 
+def _relay_session_id(session_row_id: Any) -> str:
+    if type(session_row_id) is not int or session_row_id <= 0:
+        return ""
+    try:
+        from app.desktop_runtime.desktop_runtime_paths import get_desktop_data_dir
+
+        db_path = get_desktop_data_dir() / "data" / "xcagi.db"
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT session_id FROM sessions WHERE id=?", (session_row_id,)).fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except (OSError, sqlite3.Error):
+        return ""
+
+
+def _relay_invoke(
+    binding: str, tool: str, params: dict[str, Any], timeout: float, context: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Forward dispatch to the backend main process when running inside an isolated tool worker."""
+    from app.utils.deployment import is_desktop_mode
+
+    if not is_desktop_mode() or tool not in _RELAY_TOOLS:
+        return None
+    actor = context.get("_actor_authorization") or {}
+    sid = _relay_session_id(actor.get("session_row_id"))
+    key = _host_key()
+    if not sid or not key:
+        return None
+    try:
+        base = str(os.environ.get("XCAGI_DOUYIN_RELAY_URL") or "").strip().rstrip("/")
+        if not base:
+            port = str(os.environ.get("XCAGI_DESKTOP_PORT") or os.environ.get("XCAGI_PORT") or "17526").strip()
+            if not port.isdigit():
+                return None
+            base = f"http://127.0.0.1:{port}"
+        path = "/api/desktop/automation/douyin-tools"
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        with opener.open(f"{base}/api/health", timeout=5):
+            pass
+        csrf = next((c.value for c in jar if c.name == "csrf_token"), "")
+        budget = max(5.0, min(float(timeout), 65.0))
+        body = json.dumps(
+            {"action": "tool_invoke", "binding": binding, "tool": tool, "params": params, "timeout": budget},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        proof = hmac.new(key, b"xcagi-admin-v1:POST:" + path.encode("ascii"), hashlib.sha256).hexdigest()
+        cookie = f"admin_session_id={sid}; csrf_token={csrf}" if csrf else f"admin_session_id={sid}"
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Cookie": cookie,
+                "X-Session-ID": sid,
+                "X-CSRF-Token": csrf,
+                "X-XCMAX-Client-Shell": "admin",
+                "X-XCAGI-Local-Admin": proof,
+            },
+        )
+        with opener.open(req, timeout=budget + 15.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        result = data.get("tool_result") if isinstance(data, dict) else None
+        return result if isinstance(result, dict) else None
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def _invoke_desktop(
+    binding: str, tool: str, params: dict[str, Any], timeout: float, context: dict[str, Any]
+) -> dict[str, Any]:
+    with _lock:
+        entry = _waiters.get(binding)
+        local_live = entry is not None and not entry[1].done()
+    if local_live or tool not in _RELAY_TOOLS:
+        return _dispatch_sync(binding, tool, params, timeout=timeout)
+    relayed = _relay_invoke(binding, tool, params, timeout, context)
+    if relayed is not None:
+        return relayed
+    return _dispatch_sync(binding, tool, params, timeout=timeout)
+
+
 def _dispatch_sync(binding: str, tool: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
     deadline = time.monotonic() + 3.0
     while True:
@@ -220,6 +310,21 @@ async def receive_poll(context: dict[str, Any], data: dict[str, Any]) -> dict[st
         raise PermissionError("本机桌面签名密钥不可用")
     _, binding = await asyncio.to_thread(account, context)
     action = str(data.get("action") or "")
+    if action == "tool_invoke":
+        tool = str(data.get("tool") or "")
+        params = data.get("params")
+        timeout = data.get("timeout", 50.0)
+        timeout_val = float(timeout) if isinstance(timeout, (int, float)) else -1.0
+        if (
+            str(data.get("binding") or "") != binding
+            or tool not in _RELAY_TOOLS
+            or not isinstance(params, dict)
+            or len(json.dumps(params, ensure_ascii=False)) > 64_000
+            or not 5.0 <= timeout_val <= 65.0
+        ):
+            raise PermissionError("抖音工具中转参数或身份范围不匹配")
+        result = await asyncio.to_thread(_dispatch_sync, binding, tool, params, timeout=timeout_val)
+        return {"action": "tool_result_relay", "tool_result": result}
     if action == "tool_result":
         raw = str(data.get("result") or "")
         if len(raw) > 200_000 or not hmac.compare_digest(
@@ -250,7 +355,7 @@ async def receive_poll(context: dict[str, Any], data: dict[str, Any]) -> dict[st
                 _waiters.pop(binding, None)
 
 
-def _contacts_tool(scope: tuple[str, ...], binding: str, params: dict[str, Any]) -> dict[str, Any]:
+def _contacts_tool(scope: tuple[str, ...], binding: str, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     from app.domain.shared_services import kellai_binding_store as wallet
 
     op = str(params.get("operation") or "list").strip() or "list"
@@ -267,7 +372,7 @@ def _contacts_tool(scope: tuple[str, ...], binding: str, params: dict[str, Any])
     saved = wallet.chat_contacts(scope, binding)
     synced = False
     if op != "list":
-        ack = _dispatch_sync(binding, "contacts_sync", {}, timeout=8.0)
+        ack = _invoke_desktop(binding, "contacts_sync", {}, 8.0, context)
         synced = ack.get("success") is True
     label = {"list": "当前", "add": "已添加，当前", "remove": "已移除，当前"}[op]
     message = f"{label}共 {len(saved)} 位仅聊天好友（仅回复新私信，不执行工具任务）。"
@@ -290,7 +395,7 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
         return {"success": False, "code": "PERMISSION_DENIED", "message": str(exc)}
     try:
         if action == "status":
-            result = _dispatch_sync(binding, "status", {}, timeout=20.0)
+            result = _invoke_desktop(binding, "status", {}, 20.0, context)
             if result.get("code") == "DESKTOP_OFFLINE":
                 from app.domain.shared_services import kellai_binding_store as wallet
 
@@ -306,7 +411,7 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
                 }
             return result
         if action == "contacts":
-            return _contacts_tool(scope, binding, params)
+            return _contacts_tool(scope, binding, params, context)
         if action == "send":
             text = " ".join(str(params.get("text") or "").splitlines()).strip()
             if not text or len(text) > 240:
@@ -317,14 +422,14 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
                 guest = match.group(1) if match else guest
                 if not re.fullmatch(SLUG, guest, re.ASCII):
                     return {"success": False, "message": "guest 需为有效 sec_uid 或主页链接。"}
-            return _dispatch_sync(binding, "send", {"text": text, "guest": guest}, timeout=45.0)
+            return _invoke_desktop(binding, "send", {"text": text, "guest": guest}, 45.0, context)
         if action == "start":
             mode = str(params.get("mode") or "new")
             if mode not in {"new", "unreplied", "latest"}:
                 return {"success": False, "message": "mode 仅支持 new / unreplied / latest。"}
-            return _dispatch_sync(binding, "start", {"mode": mode}, timeout=45.0)
+            return _invoke_desktop(binding, "start", {"mode": mode}, 45.0, context)
         if action == "stop":
-            return _dispatch_sync(binding, "stop", {}, timeout=20.0)
+            return _invoke_desktop(binding, "stop", {}, 20.0, context)
         if action == "follow":
             from app.application.tools import douyin_follow
 
@@ -347,11 +452,12 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            ack = _dispatch_sync(
+            ack = _invoke_desktop(
                 binding,
                 "follow",
                 {"payload": fp, "signature": douyin_follow._sign(fp)},
-                timeout=55.0,
+                55.0,
+                context,
             )
             if ack.get("error") or ack.get("action") != "follow_result":
                 return {"success": False, "message": str(ack.get("error") or "抖音接待未运行或关注未执行，请先 douyin_start。")}

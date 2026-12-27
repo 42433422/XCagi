@@ -444,7 +444,7 @@ def _verify_douyin_readback(step: Any, output: dict[str, Any], context: dict[str
         binding = _douyin_binding(context)
     except PermissionError:
         return _report("inconclusive", "result_read_permission_unavailable", "douyin_desktop_status")
-    ack = douyin_tools._dispatch_sync(binding, "status", {}, timeout=15.0)
+    ack = douyin_tools._invoke_desktop(binding, "status", {}, 20.0, context)
     if ack.get("success") is not True:
         return _report("inconclusive", "verification_source_unavailable", "douyin_desktop_status")
     if step.action == "status":
