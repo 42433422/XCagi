@@ -26,6 +26,8 @@ pub mod breaker;
 #[cfg(feature = "python")]
 mod complexity;
 #[cfg(feature = "python")]
+mod condense;
+#[cfg(feature = "python")]
 mod configuration;
 #[cfg(feature = "python")]
 mod context;
@@ -34,6 +36,8 @@ pub mod contract_samples;
 mod cost;
 #[cfg(feature = "python")]
 mod development;
+#[cfg(feature = "python")]
+mod dialogue;
 #[cfg(feature = "python")]
 mod dimensions;
 #[cfg(feature = "python")]
@@ -84,6 +88,8 @@ mod model_tools;
 pub mod outcomes;
 pub mod output_schemas;
 pub mod permission;
+#[cfg(feature = "python")]
+mod persy;
 pub mod plan;
 #[cfg(feature = "python")]
 mod progress;
@@ -94,6 +100,8 @@ mod provider;
 #[cfg(feature = "python")]
 mod quality;
 pub mod queue;
+#[cfg(feature = "python")]
+mod recall;
 #[cfg(feature = "python")]
 mod record;
 pub mod recovery;
@@ -316,6 +324,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     evolution::register(m)?;
     traffic::register(m)?;
     configuration::register(m)?;
+    m.add_class::<condense::HistoryCuts>()?;
+    dialogue::register(m)?;
+    persy::register(m)?;
+    recall::register(m)?;
     context::register(m)?;
     request::register(m)?;
     model_tools::register(m)?;

@@ -29,8 +29,6 @@ from app.application.ai_chat.dialogue_memory import (
 def memory_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dialogue_db) -> Path:
     monkeypatch.setenv("XCAGI_DIALOGUE_MEMORY_DIR", str(tmp_path))
     yield tmp_path
-    from app.application.ai_chat import dialogue_memory as memory
-
     for path, held in list(memory._INFLIGHT.items()):
         if Path(held.lock_file).parent == tmp_path:
             held.release()
@@ -74,6 +72,25 @@ def test_plan_mode_survives_completed_turn_and_fresh_request_context(memory_dir:
     second = _context("persist-plan", "2")
     assert prepare_chat_turn("继续细化", second) is None
     assert second[CONTEXT_KEY] == "plan"
+
+
+def test_sql_receipts_never_rebind_an_earlier_reply_to_a_late_input():
+    def row(role, text):
+        metadata = {
+            "business_harness": {"turn_id": "same", "recall_bound": True, "conversation_key": "s"},
+            "input_fingerprint": "fp",
+        }
+        return {"role": role, "content": text, "timestamp": None, "metadata": json.dumps(metadata)}
+
+    rows = [row("assistant", "first"), row("user", "late"), row("assistant", "last")]
+    restored = memory._restore_snapshot({"messages": rows}, key="s")
+    receipt = restored["receipts"]["same"]
+    assert receipt["message"] == ""
+    assert receipt["input_fingerprint"] is None
+    assert receipt["content"] == "last"
+    user, reply, admitted, stored = memory.dialogue_turn(restored, "same")
+    assert admitted and user["content"] == ""
+    assert reply is stored and reply["content"] == "first"
 
 
 def test_same_turn_replays_receipt_and_rejects_changed_message(memory_dir: Path) -> None:
@@ -143,8 +160,6 @@ def test_plan_mode_persists_across_new_turns_without_replaying_execution(memory_
 
 
 def test_settle_with_reused_turn_id_does_not_break_the_turn(memory_dir: Path) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("reuse", "1")
     assert prepare_chat_turn("真正的那条消息", context) is None
 
@@ -274,7 +289,6 @@ def test_transcript_is_encrypted_and_legacy_plaintext_is_migrated(memory_dir: Pa
 def test_middle_facts_and_complete_messages_survive_without_a_summary_model(
     memory_dir: Path,
 ) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
     from app.application.ai_chat.dialogue_memory import enrich_model_messages
 
     for index in range(25):
@@ -301,8 +315,6 @@ def test_middle_facts_and_complete_messages_survive_without_a_summary_model(
 
 
 def test_legacy_excerpt_summary_cannot_hide_its_retained_source(memory_dir: Path) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
-
     data = {
         "turns": [
             {"role": "user", "content": f"FACT-{i}", "turn_id": str(i), "at": time.time()}
@@ -325,8 +337,6 @@ def test_history_budget_is_enforced_at_provider_without_silent_pretrimming(memor
         ContextWindowExceeded,
         ContextWindowManager,
     )
-    from app.application.ai_chat import dialogue_memory as memory
-
     contents = [f"fact-{i}:" + "中" * 100 for i in range(6)]
     data = {
         "turns": [
@@ -343,8 +353,6 @@ def test_history_budget_is_enforced_at_provider_without_silent_pretrimming(memor
 
 
 def test_oversized_message_is_stored_whole_and_never_partially_claimed_as_history(memory_dir):
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("large", "1")
     text = "完整原文" * 13000 + "TAIL-MARKER"
     prepare_chat_turn(text, context)
@@ -363,8 +371,6 @@ def test_oversized_message_is_stored_whole_and_never_partially_claimed_as_histor
 
 
 def test_summary_is_cleared_when_transcript_is_too_short(memory_dir: Path) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("short", "1")
     prepare_chat_turn("只有一条", context)
     settle_chat_turn("只有一条", context, {"response": "收到"}, "completed")
@@ -375,8 +381,6 @@ def test_summary_is_cleared_when_transcript_is_too_short(memory_dir: Path) -> No
 def test_failed_transcript_write_does_not_leave_turn_in_flight(
     memory_dir, monkeypatch, error_number
 ):
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("write-failure", "first")
     key = conversation_key(context)
     write_bytes = Path.write_bytes
@@ -406,8 +410,6 @@ def test_failed_transcript_write_does_not_leave_turn_in_flight(
 def test_failed_settlement_releases_execution_but_retains_durable_replay_fence(
     memory_dir, monkeypatch
 ):
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("settle-failure", "first")
     key = conversation_key(context)
     assert prepare_chat_turn("task", context) is None
@@ -741,14 +743,10 @@ def test_prepare_and_settle_can_use_different_threads(memory_dir):
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(settle_chat_turn, "task", context, {"response": "done"}, "completed").result()
     assert turn_status(conversation_key(context), "one") == "completed"
-    from app.application.ai_chat import dialogue_memory as memory
-
     assert not memory._turn_is_live(conversation_key(context), "one")
 
 
 def test_concurrent_process_writes_preserve_both_workers_messages(memory_dir, monkeypatch):
-    from app.application.ai_chat import dialogue_memory as memory
-
     monkeypatch.delenv("SECRET_KEY", raising=False)
     monkeypatch.delenv("XCAGI_SECRET_KEY", raising=False)
     script = """

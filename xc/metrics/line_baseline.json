@@ -1,5 +1,5 @@
 {
-  "lines": 3120791,
+  "lines": 3120764,
   "updated": "2026-12-27",
-  "note": "Unify evaluated plan selection, dependency impact, hierarchy and complexity in Rust; deduplicate original SQL test setup"
+  "note": "Consolidate history boundaries, dialogue receipts and long-term memory in Rust"
 }

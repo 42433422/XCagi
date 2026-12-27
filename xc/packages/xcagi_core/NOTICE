@@ -1,6 +1,10 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted user turn boundaries from core/src/context_manager/history.rs,
+compared normalize.rs and core/src/compact.rs, and combined them with OpenHands
+Condenser (MIT, see LICENSE.OpenHands and openhands.json). XCAGI retains
+its summary cache, receipt order and account-scoped memory policies.
 XCAGI adapts the descendant walk in core/src/agent/control/runtime_context.rs.
 We also compared core/src/agent/control/completion.rs, core/src/tools/handlers/plan.rs and
 protocol/src/openai_models.rs. Business complexity, per-leaf evidence, plan

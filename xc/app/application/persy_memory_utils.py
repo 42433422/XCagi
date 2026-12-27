@@ -21,6 +21,17 @@ AUTO_REVIEW_SCOPES = frozenset({"user", "tenant"})
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n]+")
 _USER_REMINDER = re.compile(r"请记住[：:]\s*(.+)")
 
+_PERSONAL_ASSERTIONS = tuple(
+    (re.compile(rf"(?:^|[,，])(?:{intro})\s*([^,，]{{1,{limit}}})(?=$|[,，])"), label, kind, score)
+    for intro, limit, label, kind, score in (
+        ("我叫|我的名字是|我名叫", 32, "姓名", "entity", 0.96),
+        ("我来自|我住在|我的所在地是", 48, "所在地", "entity", 0.93),
+        ("我喜欢|我偏好|我更喜欢|我的偏好是", 120, "偏好", "preference", 0.94),
+        ("我习惯|我通常会", 120, "习惯", "preference", 0.9),
+        ("我希望|请记住我希望", 120, "期望", "preference", 0.88),
+    )
+)
+
 
 def extract_explicit_memories(
     message: str, *, allow_user_reminder: bool = False
@@ -56,40 +67,8 @@ def extract_explicit_memories(
             continue
 
         candidates: list[tuple[str, str, str, str, float]] = []
-        for pattern, predicate, memory_type, confidence in (
-            (
-                r"(?:^|[,，])(?:我叫|我的名字是|我名叫)\s*([^,，]{1,32})(?=$|[,，])",
-                "姓名",
-                "entity",
-                0.96,
-            ),
-            (
-                r"(?:^|[,，])(?:我来自|我住在|我的所在地是)\s*([^,，]{1,48})(?=$|[,，])",
-                "所在地",
-                "entity",
-                0.93,
-            ),
-            (
-                r"(?:^|[,，])(?:我喜欢|我偏好|我更喜欢|我的偏好是)\s*([^,，]{1,120})(?=$|[,，])",
-                "偏好",
-                "preference",
-                0.94,
-            ),
-            (
-                r"(?:^|[,，])(?:我习惯|我通常会)\s*([^,，]{1,120})(?=$|[,，])",
-                "习惯",
-                "preference",
-                0.9,
-            ),
-            (
-                r"(?:^|[,，])(?:我希望|请记住我希望)\s*([^,，]{1,120})(?=$|[,，])",
-                "期望",
-                "preference",
-                0.88,
-            ),
-        ):
-            match = re.search(pattern, sentence)
-            if match:
+        for pattern, predicate, memory_type, confidence in _PERSONAL_ASSERTIONS:
+            if match := pattern.search(sentence):
                 candidates.append(("用户", predicate, match.group(1), memory_type, confidence))
 
         enterprise = re.search(

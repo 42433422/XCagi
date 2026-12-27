@@ -26,13 +26,11 @@
     }
   },
   "adaptations": [
-    "Replace SDK event decoding with existing OpenAI message dictionaries; expand batched tool_calls into pending IDs and support legacy function messages.",
-    "Replace SDK LLM token counting with the existing request-size callback; preserve upstream binary search and manipulation-index algorithms.",
-    "Drop SDK imports and shorten docstrings for a dependency-free Python 3.11 module. Keep original MIT license.",
-    "XCMAX selects whole user turns at upstream-safe boundaries; existing LangChain summary provider, accounting and context storage remain authoritative."
+    "Rust HistoryCuts records user turns at safe insertion points. Batch and legacy tool calls stay paired across follow-ups.",
+    "Apply the original bounded prefix search to the provider counter. Search backwards by whole turns for the recent window. XCAGI retains the original latest turn and its own summary cache."
   ],
   "local_sha256": {
-    "__init__.py": "fea3f4a8869fc10d4604a10f25bc0efb25fbffa6074cf54629477232184e27f8",
-    "LICENSE": "14a9b631c658eee682c6c2973525fbdf808c3457176bc47513052c559cc5ce86"
+    "src/condense.rs": "f972461d59fbca865b9a27543192d42b95d21f94f081427de358a37833a24e55",
+    "LICENSE.OpenHands": "14a9b631c658eee682c6c2973525fbdf808c3457176bc47513052c559cc5ce86"
   }
 }

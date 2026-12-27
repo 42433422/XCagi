@@ -490,9 +490,6 @@ exclude = [
 ]
 namespaces = false
 
-[tool.setuptools.package-data]
-"app.infrastructure.llm._vendor.openhands_condenser" = ["LICENSE", "PROVENANCE.json"]
-
 # Incremental contracts cover migrated boundaries without exempting legacy imports.
 [tool.importlinter]
 root_package = "app"

@@ -18,14 +18,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.application.agent_orchestrator.context_window_manager import ContextWindowExceeded
+from app.application.agent_orchestrator.context_window_manager import (
+    ContextCompressionResult,
+    ContextWindowExceeded,
+    ContextWindowManager,
+    get_context_window_manager,
+    reset_context_window_manager,
+    summary_fingerprint,
+)
 
 
 def _setup_shared_0():
-    from app.application.agent_orchestrator.context_window_manager import (
-        ContextWindowManager,
-    )
-
     m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
     provider = MagicMock()
     provider.provider_id = "openai_compatible"
@@ -39,10 +42,6 @@ def _isolated_cwm_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "model_usage_ledger.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)
-    from app.application.agent_orchestrator.context_window_manager import (
-        reset_context_window_manager,
-    )
-
     reset_context_window_manager()
     yield
     reset_context_window_manager()
@@ -92,10 +91,6 @@ class TestCompressNoop:
     @pytest.mark.asyncio
     async def test_compress_none_messages_returns_empty(self) -> None:
         """None 输入返回 noop 空结果。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager()
         r = await m.compress(None, user_id="u1")
         assert r.strategy == "noop"
@@ -108,10 +103,6 @@ class TestCompressNoop:
     @pytest.mark.asyncio
     async def test_compress_empty_messages_returns_empty(self) -> None:
         """空列表返回 noop 空结果。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager()
         r = await m.compress([], user_id="u1")
         assert r.strategy == "noop"
@@ -120,10 +111,6 @@ class TestCompressNoop:
     @pytest.mark.asyncio
     async def test_compress_under_threshold_returns_unchanged(self) -> None:
         """消息数 ≤ 阈值且 token ≤ 预算 → noop 原样返回。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
         msgs = _make_messages(5)
         r = await m.compress(msgs, user_id="u1")
@@ -137,10 +124,6 @@ class TestCompressNoop:
     @pytest.mark.asyncio
     async def test_compress_at_threshold_boundary_no_compression(self) -> None:
         """恰好等于阈值 → 不压缩（边界值不触发）。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
         msgs = _make_messages(12)
         r = await m.compress(msgs, user_id="u1")
@@ -150,10 +133,6 @@ class TestCompressNoop:
     @pytest.mark.asyncio
     async def test_disabled_compression_cannot_disable_budget(self) -> None:
         """Disabling compression must not bypass the hard context budget."""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(
             token_budget=100, recent_keep=2, summarize_threshold=3, enabled=False
         )
@@ -168,10 +147,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_message_count_alone_never_triggers_paid_summary(self) -> None:
         """Many messages below the token budget remain unchanged without extra I/O."""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=8000, recent_keep=2, summarize_threshold=3)
         provider = _make_provider()
         msgs = _make_messages(6)
@@ -189,10 +164,6 @@ class TestCompressSummarize:
     @pytest.mark.parametrize("finish_reason", ["stop", "end_turn", "stop_sequence"])
     async def test_compress_over_token_budget_triggers_summarize(self, finish_reason) -> None:
         """token 超预算 → 触发摘要（即使消息数 ≤ 阈值）。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=700, recent_keep=2, summarize_threshold=100)
         provider = _make_provider()
         provider.chat_completion.return_value["choices"][0]["finish_reason"] = finish_reason
@@ -209,10 +180,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_preserves_system_prompt(self) -> None:
         """system 消息永不裁剪。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
         provider = _make_provider()
         msgs = [
@@ -236,10 +203,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_preserves_recent_messages(self) -> None:
         """recent_keep 条最近消息永不裁剪。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=800, recent_keep=3, summarize_threshold=5)
         provider = _make_provider()
         msgs = _make_messages(10)
@@ -257,10 +220,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_records_summary_as_separate_llm_call(self) -> None:
         """摘要调用被记为独立 LLMCall。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
         provider = _make_provider(model="xcauto-summarizer")
         msgs = _make_messages(6)
@@ -283,10 +242,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_noop_produces_no_llm_call(self) -> None:
         """未触发压缩时不产生 LLMCall。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
         msgs = _make_messages(3)
         r = await m.compress(msgs, user_id="u1")
@@ -296,10 +251,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_summary_llm_call_has_correct_metadata(self) -> None:
         """summary_llm_call.metadata.source 正确。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
         provider = _make_provider()
         msgs = _make_messages(6)
@@ -319,10 +270,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_propagates_trace_id(self) -> None:
         """trace_id 正确传递到 LLMCall.metadata。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
         provider = _make_provider()
         msgs = _make_messages(6)
@@ -337,9 +284,6 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_records_usage_to_ledger(self) -> None:
         """摘要调用记账到 model_usage_ledger。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
         from app.infrastructure.billing.model_usage import (
             list_model_usage_entries,
             model_usage_database_path,
@@ -395,8 +339,6 @@ class TestCompressionFailure:
                 else {"return_value": answer}
             )
         )
-        from app.application.agent_orchestrator.context_window_manager import summary_fingerprint
-
         messages = _make_messages(8)
         original = [dict(row) for row in messages]
         context = SimpleNamespace(
@@ -432,9 +374,6 @@ class TestCompressConcurrency:
     @pytest.mark.asyncio
     async def test_compress_concurrent_users_no_race(self) -> None:
         """多用户并发无竞态。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
         from app.infrastructure.llm.providers import registry
 
         m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
@@ -462,11 +401,6 @@ class TestSingleton:
 
     def test_get_context_window_manager_returns_singleton(self) -> None:
         """get_context_window_manager 返回同一实例。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            get_context_window_manager,
-            reset_context_window_manager,
-        )
-
         reset_context_window_manager()
         m1 = get_context_window_manager()
         m2 = get_context_window_manager()
@@ -474,11 +408,6 @@ class TestSingleton:
 
     def test_reset_context_window_manager_clears_singleton(self) -> None:
         """reset 后获取新实例。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            get_context_window_manager,
-            reset_context_window_manager,
-        )
-
         m1 = get_context_window_manager()
         reset_context_window_manager()
         m2 = get_context_window_manager()
@@ -486,11 +415,6 @@ class TestSingleton:
 
     def test_singleton_reads_env_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """单例从环境变量读取配置。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            get_context_window_manager,
-            reset_context_window_manager,
-        )
-
         monkeypatch.setenv("FHD_CONTEXT_WINDOW_TOKEN_BUDGET", "12345")
         monkeypatch.setenv("FHD_CONTEXT_WINDOW_RECENT_KEEP", "8")
         monkeypatch.setenv("FHD_CONTEXT_WINDOW_SUMMARIZE_THRESHOLD", "20")
@@ -500,10 +424,6 @@ class TestSingleton:
 
     def test_singleton_disabled_via_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """``FHD_CONTEXT_WINDOW_MANAGER_ENABLED=0`` 禁用。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         monkeypatch.setenv("FHD_CONTEXT_WINDOW_MANAGER_ENABLED", "0")
         m = ContextWindowManager()
         assert m.enabled is False
@@ -513,10 +433,6 @@ class TestSingleton:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """An environment toggle cannot disable the provider safety boundary."""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextWindowManager,
-        )
-
         monkeypatch.setenv("FHD_CONTEXT_WINDOW_MANAGER_ENABLED", "0")
         m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
         msgs = _make_messages(20)
@@ -529,10 +445,6 @@ class TestContextCompressionResult:
 
     def test_default_values(self) -> None:
         """默认值正确。"""
-        from app.application.agent_orchestrator.context_window_manager import (
-            ContextCompressionResult,
-        )
-
         r = ContextCompressionResult()
         assert r.messages == []
         assert r.strategy == "noop"
@@ -547,7 +459,6 @@ class TestContextCompressionResult:
 
 @pytest.mark.asyncio
 async def test_summary_cancellation_signal_survives_langchain_error_text():
-    from app.application.agent_orchestrator.context_window_manager import ContextWindowManager
     from app.infrastructure.chat_stream_lifetime import StreamStopped
 
     manager, provider = ContextWindowManager(token_budget=800), _make_provider()
