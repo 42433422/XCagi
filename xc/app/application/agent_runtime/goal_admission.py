@@ -8,7 +8,10 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Any
+
+from xcagi_core import review_segment_items
 
 from app.application.tool_execution_deadline import (
     check_invocation_deadline,
@@ -678,39 +681,26 @@ def inventory_recovery_ready(run: Any) -> bool:
         return False
 
 
-RUNTIME_PRIVATE_KEYS = frozenset(
-    {
-        "runtime_context",
-        "runtime_current_request_key",
-        "draft_publication",
-        "draft_scope",
-        "goal_response",
-        "verification_feedback",
-        "runtime_goal_verification",
-        "runtime_goal_verification_task",
-        "verification_budget",
-        "verification_response",
-        "active_phase",
-        "execution_deadline_at",
-        "failure_reason",
-        "runtime_failure_reason",
-        "runtime_error",
-        "upstream_error",
-        "token_hashes",
-        "model_token",
-        "mcp_token",
-        "provider_token",
-        "route_token",
-        "credential",
-        "auth_token",
-        "api_key",
-        "access_token",
-        "refresh_token",
-        "authorization",
-        "proof",
-        "secret",
-        "password",
-    }
+RUNTIME_PRIVATE_KEYS = frozenset().union(
+    ("runtime_context", "runtime_current_request_key", "draft_publication", "draft_scope"),
+    ("goal_response", "verification_feedback", "runtime_goal_verification"),
+    ("runtime_goal_verification_task", "verification_budget", "verification_response"),
+    ("active_phase", "execution_deadline_at", "failure_reason", "runtime_failure_reason"),
+    ("runtime_error", "upstream_error", "token_hashes"),
+    ("model_token", "mcp_token", "provider_token", "route_token", "credential", "auth_token"),
+    ("api_key", "access_token", "refresh_token", "authorization", "proof", "secret", "password"),
+)
+
+# The host supplies these fields directly. Keep runtime_context for the bound actor.
+_HOST_ONLY_KEYS = RUNTIME_PRIVATE_KEYS.difference({"runtime_context"}).union(
+    ("expected_operations", "runtime_expected_operations", "frozen_plan", "runtime_frozen_plan"),
+    ("runtime_goal_digest", "runtime_goal_contract", "runtime_hierarchy", "goal_node_id"),
+    ("hierarchy_parent_node_id", "hierarchy_plan_version", "narrowed_allowed_actions"),
+    ("task_complexity", "task_complexity_config", "task_complexity_feedback"),
+    ("task_complexity_reassessment", "runtime_task_id", "deadline_at", "model_requests"),
+    ("admit_goal", "runtime_goal_admission", "start_paused", "start_queued", "runtime_config"),
+    ("runtime_authorized_model_routes", "runtime_effective_model_route"),
+    ("authorized_model_routes", "runtime_type", "runtime_employee_catalogue_bound"),
 )
 
 
@@ -741,40 +731,7 @@ def trusted_runtime_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
     turn = context.get("turn_id")
     if not isinstance(turn, str) or not turn.strip() or len(turn) > 160:
         raise XiaoxBindingError("runtime_request_identity_required", "运行需要稳定的服务端请求标识")
-    # These are always supplied by the host's explicit factory arguments or
-    # qualified deployment configuration, never copied from request metadata.
-    for key in (
-        *(RUNTIME_PRIVATE_KEYS - {"runtime_context"}),
-        "expected_operations",
-        "runtime_expected_operations",
-        "frozen_plan",
-        "runtime_frozen_plan",
-        "runtime_goal_digest",
-        "runtime_goal_contract",
-        "runtime_hierarchy",
-        "goal_node_id",
-        "hierarchy_parent_node_id",
-        "hierarchy_plan_version",
-        "narrowed_allowed_actions",
-        "task_complexity",
-        "task_complexity_config",
-        "task_complexity_feedback",
-        "task_complexity_reassessment",
-        "runtime_goal_verification",
-        "runtime_task_id",
-        "deadline_at",
-        "model_requests",
-        "admit_goal",
-        "runtime_goal_admission",
-        "start_paused",
-        "start_queued",
-        "runtime_config",
-        "runtime_authorized_model_routes",
-        "runtime_effective_model_route",
-        "authorized_model_routes",
-        "runtime_type",
-        "runtime_employee_catalogue_bound",
-    ):
+    for key in _HOST_ONLY_KEYS:
         context.pop(key, None)
     if (level := workspace_execution_level(context, actor=actor)) is None:
         context.pop("execution_autonomy_level", None)
@@ -1083,8 +1040,6 @@ def prepare_runtime_goal(
     )
 
 
-import re
-
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     VERIFIER_VERSION,
@@ -1112,26 +1067,18 @@ def review_segment_plan(contract: dict[str, Any], capacity: int) -> dict[str, An
     an output partition, never a summary or permission to drop input evidence.
     """
     text = contract["request"]["text"]
-    markers = list(
-        re.finditer(
-            r"(?m)^[ \t]*(?:[-*][ \t]+|\d+(?:\.\d+)+[.)、:：]?[ \t]+|\d+[.)、:：][ \t]*)", text
-        )
-    )
-    per_segment = min(16, max(1, (capacity - 512) // 384))
-    if len(markers) <= per_segment:
+    partition = review_segment_items(text, capacity)
+    if partition is None:
         return None
+    per_segment, starts = partition
     items = [
-        {
-            "item_id": f"item{index + 1}",
-            "start": marker.start(),
-            "end": markers[index + 1].start() if index + 1 < len(markers) else len(text),
-        }
-        for index, marker in enumerate(markers)
+        {"item_id": f"item{i}", "start": start, "end": end}
+        for i, (start, end) in enumerate(pairwise(starts), 1)
     ]
     plan = {
         "version": 1,
         "goal_digest": contract["digest"],
-        "global_required": bool(text[: markers[0].start()].strip()),
+        "global_required": bool(text[: starts[0]].strip()),
         "items": items,
         "groups": [
             items[index : index + per_segment] for index in range(0, len(items), per_segment)
@@ -1271,6 +1218,17 @@ def restore_review_segments(
     return responses, replay
 
 
+def settled_review_call(job: dict, call: dict) -> bool:
+    """Bind a completed request to the verifier before comparing response bytes."""
+    return (
+        call.get("state") == "completed"
+        and call.get("purpose") == "verification"
+        and call.get("verification_job_id") == job.get("job_id")
+        and call.get("verification_input_digest") == job.get("input_digest")
+        and call.get("verification_version") == VERIFIER_VERSION
+    )
+
+
 def validate_saved_review_segments(
     job: dict[str, Any], metadata: dict[str, Any], checkpoint: dict[str, Any]
 ) -> None:
@@ -1288,7 +1246,13 @@ def validate_saved_review_segments(
         raise XiaoxBindingError(
             "goal_verification_evidence_changed", "分段核验检查点不属于原核验任务。"
         )
-    calls = metadata.get("model_requests") or {}
+    by_digest: dict[str, list] = {}
+    for request_id, call in (metadata.get("model_requests") or {}).items():
+        if not isinstance(call, dict) or not settled_review_call(job, call):
+            continue
+        key = call.get("verification_response_digest")
+        if isinstance(key, str):
+            by_digest.setdefault(key, []).append((request_id, call.get("verification_response")))
     seen_calls: set[str] = set()
     seen_responses: set[str] = set()
     for row in checkpoint["responses"]:
@@ -1298,18 +1262,7 @@ def validate_saved_review_segments(
                 "goal_verification_evidence_changed", "分段核验缺少原响应身份。"
             )
         digest = canonical_digest(raw)
-        matches = [
-            request_id
-            for request_id, call in calls.items()
-            if isinstance(call, dict)
-            and call.get("state") == "completed"
-            and call.get("purpose") == "verification"
-            and call.get("verification_job_id") == job.get("job_id")
-            and call.get("verification_input_digest") == job["input_digest"]
-            and call.get("verification_version") == VERIFIER_VERSION
-            and call.get("verification_response_digest") == digest
-            and call.get("verification_response") == raw
-        ]
+        matches = [key for key, response in by_digest.get(digest, ()) if response == raw]
         if (
             row.get("digest") != digest
             or len(matches) != 1

@@ -479,7 +479,47 @@ fn inventory_error(
     Ok(None)
 }
 
+/// Only marker starts matter: a dotted path already starts with a number and a dot.
+/// Keep offsets in Python characters, including all continuation lines.
+#[pyfunction]
+fn review_segment_items(
+    py: Python<'_>,
+    text: &str,
+    capacity: i64,
+) -> PyResult<Option<(usize, Vec<usize>)>> {
+    let size = (capacity.saturating_sub(512) / 384).clamp(1, 16) as usize;
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_start_matches([' ', '\t']);
+        let marker = if body.starts_with(['-', '*']) {
+            body[1..].starts_with([' ', '\t'])
+        } else if let Some((number, _)) = body.split_once(['.', ')', '、', ':', '：']) {
+            if number.is_ascii() {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            } else {
+                // Python's Unicode decimal table determines the historical checkpoint digest.
+                PyString::new(py, number)
+                    .call_method0("isdecimal")?
+                    .is_truthy()?
+            }
+        } else {
+            false
+        };
+        if marker {
+            starts.push(offset);
+        }
+        offset += line.chars().count();
+    }
+    if starts.len() <= size {
+        return Ok(None);
+    }
+    starts.push(offset);
+    Ok(Some((size, starts)))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(review_segment_items, m)?)?;
     m.add_function(wrap_pyfunction!(plan_review_text, m)?)?;
     m.add_function(wrap_pyfunction!(inventory_error, m)?)?;
     m.add_function(wrap_pyfunction!(plan_calibration, m)?)?;

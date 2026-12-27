@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
+
+
+_SECRET_TEXT = re.compile(
+    r"(?i)(\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passwd|secret|密码|口令)\b\s*[:=]\s*)([^\s,;]+)|"
+    r"(\bBearer\s+)[A-Za-z0-9._~+/=-]+"
+)
+
+
+def redact_chat_text(text: str) -> str:
+    """Keep transcript storage and model recall on the same disclosure policy."""
+    return _SECRET_TEXT.sub(lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", text)
 
 
 def valid_chat_queue_metadata(run: AgentRun) -> bool:

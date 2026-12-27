@@ -12,6 +12,21 @@ from tests.fixtures.agent_tool_lifecycle_support import (
 )
 
 
+def test_shared_receipts_have_detached_public_and_audit_views():
+    from app.application.agent_orchestrator.tool_permission import redact
+    from app.application.agent_runtime.public_result import public_runtime_result
+
+    row = {"_id": 3, "value": "sK-example", "goal_coverage": {"errors": ["private"]}}
+    source = [row, row]
+    public = public_runtime_result(source)
+    assert public == [{"value": "***", "goal_coverage": {}}] * 2
+    assert public[0] is not public[1] and redact(source)[0]["_id"] == 3
+    assert row["goal_coverage"]["errors"] == ["private"]
+    source.append(source)
+    with pytest.raises(RecursionError):
+        redact(source)
+
+
 def test_audit_keeps_private_detail_out_of_application_logs(caplog):
     caplog.set_level(logging.INFO, logger=service.logger.name)
     with service.sqlite3.connect(":memory:") as conn:

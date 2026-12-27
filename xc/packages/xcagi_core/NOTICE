@@ -22,6 +22,10 @@ XCAGI compared core/src/tools/handlers/plan.rs, memories/write/src/start.rs and
 core-plugins/src/loader.rs. Plan events inform local scoring, recovery samples
 exclude the training family, and Mod precedence respects dependency activation.
 
+Compared secrets/src/sanitizer.rs and codex-api/src/api_bridge.rs for redaction and retry.
+Compared app-server-protocol/src/protocol/v2/{turn,item}.rs, utils/string and
+app-server-transport/src/transport/websocket.rs. XCAGI keeps separate execution
+and verified receipt states, explicit review segments and feedback health windows.
 Compared core/src/tools/handlers/tool_search.rs and tools/src/tool_search.rs.
 XCAGI scores authorized Chinese capabilities and retains live semantic retrieval.
 Compared protocol/src/protocol.rs (EventMsg and ThreadActiveFlag) and

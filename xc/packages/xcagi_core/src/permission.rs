@@ -194,6 +194,25 @@ pub fn tool_permission(tool_id: &str, action: &str) -> String {
     .to_owned()
 }
 
+// Codex codex-api/src/api_bridge.rs separates HTTP errors from
+// transport failures. Only explicit backoff signals allow a tool retry.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_http_error(code: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Option<(&'static str, bool)>> {
+    if code.lt(400)? {
+        return Ok(None);
+    }
+    Ok(Some(match code.extract::<u16>().unwrap_or(u16::MAX) {
+        400 => ("tool_bad_request", false),
+        401 | 403 => ("tool_auth_failure", false),
+        404 => ("tool_not_found", false),
+        429 => ("tool_rate_limited", true),
+        503 => ("tool_unavailable", true),
+        500.. => ("tool_upstream_failure", false),
+        _ => ("tool_http_failure", false),
+    }))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use pyo3::types::{IntoPyDict, PyFrozenSet};
@@ -209,6 +228,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TOOL_ACTION_COST_OVERRIDES", COSTS.into_py_dict(py)?)?;
     m.add("DEFAULT_COST", COST)?;
     m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
+    m.add_function(wrap_pyfunction!(tool_http_error, m)?)?;
     m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
     m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;

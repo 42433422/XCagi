@@ -1,6 +1,9 @@
 //! Codex agent/status.rs leaves interrupted turns unresolved. Only the
 //! original XCAGI child receipt can prove its files and business outcome.
-use pyo3::types::{PyBool, PyDict, PySet, PyString};
+use crate::verification::{
+    child, flag, nonempty, text, verification_supports_business_completion, verified_surface,
+};
+use pyo3::types::{PyBool, PyDict, PyList, PySet, PyString};
 use pyo3::{intern, prelude::*};
 type Value<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -103,7 +106,99 @@ fn verified_files<'py>(
     }
     Ok(files)
 }
+
+#[pyfunction]
+fn browser_observation_verified(report: &Value<'_>, output: &Value<'_>) -> PyResult<bool> {
+    let (Ok(report), Ok(output)) = (report.cast::<PyDict>(), output.cast::<PyDict>()) else {
+        return Ok(false);
+    };
+    let Ok(checks) = dict_field!(report, "checks").cast_into::<PyList>() else {
+        return Ok(false);
+    };
+    if checks.len() != 1 {
+        return Ok(false);
+    }
+    let Ok(check) = checks.get_item(0)?.cast_into::<PyDict>() else {
+        return Ok(false);
+    };
+    let Some(evidence) = child(&check, "evidence")? else {
+        return Ok(false);
+    };
+    let session = dict_field!(output, "session_id");
+    Ok(
+        verified_surface(report, &check, &evidence, "browser_session")?
+            && text(&evidence, "verification_scope", "visible_page_observation")?
+            && flag(&evidence, "current_state_verified", true)?
+            && nonempty(output, &["session_id"])?
+            && dict_field!(&evidence, "session_id").eq(session)?,
+    )
+}
+
+// Host checks are lazy. Never read preview evidence after business or surface acceptance.
+fn passed(checks: &Value<'_>) -> PyResult<bool> {
+    if checks.is_none() {
+        return Ok(false);
+    }
+    for check in checks.try_iter()? {
+        if !check?.is_truthy()? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[pyfunction]
+fn receipt_disposition<'py>(
+    status: &str,
+    unknown: bool,
+    verified: bool,
+    control: bool,
+    report: &Value<'py>,
+    surfaces: &Value<'py>,
+    previews: &Value<'py>,
+) -> PyResult<(String, bool, Dict<'py>, &'static str)> {
+    let reconcile = status == "completed" && unknown;
+    let state = match status {
+        "completed" if reconcile => "unknown",
+        "completed" if !verified => "failed",
+        other => other,
+    };
+    let fields = PyDict::new(report.py());
+
+    let business = verified && !control && verification_supports_business_completion(report)?;
+    let (scope, message) = if !verified {
+        ("", "业务任务尚未完成")
+    } else if business {
+        ("business", "业务回执已核验")
+    } else {
+        if passed(surfaces)? {
+            (
+                "visible_page_assertion",
+                "原页面操作已满足冻结验收条件，外部业务效果尚未独立核验",
+            )
+        } else if passed(previews)? {
+            ("preview_only", "原原生预演已核验，外部业务效果尚未独立核验")
+        } else {
+            ("", "原执行回执已核验，业务目标尚未独立核验")
+        }
+    };
+    let accepted = !scope.is_empty();
+    fields.set_item("success", (accepted || control) && !reconcile)?;
+    fields.set_item("verified", accepted && !reconcile)?;
+    fields.set_item("contract_checked", verified)?;
+    if verified && !business {
+        fields.set_item("execution_receipt_verified", true)?;
+        fields.set_item("business_effect_verified", false)?;
+        if accepted {
+            fields.set_item("verification_scope", scope)?;
+        }
+    }
+    Ok((state.into(), reconcile, fields, message))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(receipt_disposition, m)?)?;
+    m.add_function(wrap_pyfunction!(browser_observation_verified, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_agreement, m)?)?;
     m.add_function(wrap_pyfunction!(verified_files, m)?)
 }
