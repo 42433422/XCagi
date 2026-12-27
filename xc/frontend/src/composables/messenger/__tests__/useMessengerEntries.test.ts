@@ -6,6 +6,18 @@ const duty = entries.normalizeDutyEmployee({ id: 'custom', name: 'Alice' })!
 const message = (extra: Record<string, unknown> = {}) => ({ role: 'assistant', body: '', ...extra }) as CodexSuperEmployeeMessage
 
 describe('messenger entry labels and dispatch outcomes', () => {
+  it('pins enterprise customer service to the 小X avatar even when flagged as a duty employee', () => {
+    const csPinned = {
+      ...duty,
+      is_duty_employee_entry: true,
+      is_enterprise_dedicated_cs: true,
+      username: 'enterprise-cs',
+    } as unknown as entries.PinnedImEntry
+    expect(entries.pinnedContactAvatarSrc(csPinned)).toBe(entries.ENTERPRISE_CS_AVATAR_SRC)
+    expect(entries.pinnedContactAvatarSrc(csPinned)).toContain('ai-butler-male-avatar-v1.jpg')
+    const byUsername = { ...duty, is_duty_employee_entry: true, username: 'Enterprise-CS' } as unknown as entries.PinnedImEntry
+    expect(entries.pinnedContactAvatarSrc(byUsername)).toBe(entries.ENTERPRISE_CS_AVATAR_SRC)
+  })
   it.each([
     [entries.CODEX_SUPER_EMPLOYEE_ENTRY, 'Codex', 'codex'],
     [entries.CLAUDE_SUPER_EMPLOYEE_ENTRY, 'Claude', 'claude'],
