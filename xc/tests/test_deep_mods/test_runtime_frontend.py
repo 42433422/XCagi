@@ -143,3 +143,65 @@ def test_signed_account_mod_accepts_runtime_or_legacy_right_for_same_owner(
         row.entitled_mod_ids_json = '["unknown-ui-fixture"]'
     runtime_client.cookies.set("session_id", "mod-session-2")
     assert runtime_client.get("/api/mods/runtime/unknown-ui-fixture").status_code == 403
+
+
+def test_fresh_install_mounts_runtime_and_backend_routes_without_restart(
+    runtime_client, signed_runtime_mod, tmp_path, monkeypatch
+):
+    from app.infrastructure.mods.mod_manager import ModManager, get_mod_registry
+
+    mod_id = "hot-reload-fixture"
+    source = tmp_path / "hot-reload-source"
+    (source / "backend").mkdir(parents=True)
+    (source / "frontend/runtime").mkdir(parents=True)
+    manifest = {
+        "id": mod_id,
+        "name": "Hot Reload Fixture",
+        "version": "1.0.0",
+        "scope": "account",
+        "entitlement_mod_id": "taiyangniao-pro",
+        "backend": {"entry": "routes"},
+        "frontend": {
+            "runtime": {
+                "sdk_version": 1,
+                "entry": "frontend/runtime/index.js",
+                "routes": [{"path": f"/mod/{mod_id}/home", "title": "Hot Reload"}],
+            }
+        },
+    }
+    (source / "manifest.json").write_text(json.dumps(manifest))
+    (source / "frontend/runtime/index.js").write_text("export function mount() { return () => {} }")
+    (source / "backend/routes.py").write_text(
+        "def register_fastapi_routes(app, mod_id):\n"
+        "    from fastapi import APIRouter\n"
+        "    router = APIRouter()\n"
+        "    @router.get('/ping')\n"
+        "    def ping():\n"
+        "        return {'ok': True}\n"
+        "    app.include_router(router, prefix=f'/api/mod/{mod_id}')\n"
+    )
+    package, _, _ = signed_runtime_mod.build_package(mod_id=mod_id, source=source)
+
+    from fastapi import FastAPI
+
+    app = runtime_client.app
+    monkeypatch.setattr("app.fastapi_app.factory.current_fastapi_app", lambda: app)
+    manager = ModManager(mods_root=str(signed_runtime_mod.root))
+    try:
+        ok, message, _ = manager.install_mod_package(
+            package, verify_signature=True, activate=True, owner_scope="tenant:1"
+        )
+        assert ok is True, message
+        from app.infrastructure.mods.install_receipts import read_verified_install
+
+        receipt = read_verified_install(mod_id, mods_root=str(signed_runtime_mod.root))
+        assert receipt is not None
+        assert receipt["runtime_status"] == "running"
+        assert receipt["requires_restart"] is False
+        runtime = runtime_client.get(f"/api/mods/runtime/{mod_id}")
+        assert runtime.status_code == 200, runtime.text
+        assert runtime.json()["data"]["owner_scope"] == "tenant:1"
+        assert runtime_client.get(f"/api/mod/{mod_id}/ping").json() == {"ok": True}
+    finally:
+        manager.unload_mod(mod_id)
+        get_mod_registry().unregister_mod(mod_id)

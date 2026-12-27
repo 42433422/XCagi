@@ -17,7 +17,7 @@ export interface ModStoreActionsDeps {
 }
 
 export interface ModStoreActions {
-  refreshHostMods: () => void
+  refreshHostMods: () => Promise<void>
   installModSilent: (mod: StoreModRow) => Promise<{ success: boolean; message: string }>
   installMod: (mod: StoreModRow) => Promise<void>
   uninstallMod: (mod: StoreModRow) => Promise<void>
@@ -32,8 +32,12 @@ export function useModStoreActions(state: ModStoreState, deps: ModStoreActionsDe
   const { selectedMod } = state
   const { modsStore, catalog, meta } = deps
 
-  const refreshHostMods = () => {
-    void modsStore.refresh().catch(e => console.warn('[ModStore] modsStore.refresh:', e))
+  const refreshHostMods = async () => {
+    try {
+      await modsStore.refresh()
+    } catch (e) {
+      console.warn('[ModStore] modsStore.refresh:', e)
+    }
   }
 
   const requestPackage = async (mod: StoreModRow, action: 'install' | 'update') => {
@@ -78,7 +82,7 @@ export function useModStoreActions(state: ModStoreState, deps: ModStoreActionsDe
       if (data.success) {
         mod.is_installed = true
         await catalog.loadMods(true)
-        refreshHostMods()
+        await refreshHostMods()
         let onboardNote = ''
         try {
           const { onboardedIds, plannerRefreshed, enterpriseStackLabel: stackLabel } = await autoOnboardInstalledMarketItem(mod)
@@ -122,9 +126,9 @@ export function useModStoreActions(state: ModStoreState, deps: ModStoreActionsDe
 
       if (data.success) {
         mod.is_installed = false
-        await appAlert(`${meta.marketItemKindLabel(mod)} ${mod.name} 卸载成功！`)
         await catalog.loadMods(true)
-        refreshHostMods()
+        await refreshHostMods()
+        await appAlert(`${meta.marketItemKindLabel(mod)} ${mod.name} 卸载成功！`)
       } else {
         await appAlert(`卸载失败：${data.message || data.detail || data.error || '未返回失败原因'}`)
       }
@@ -142,9 +146,9 @@ export function useModStoreActions(state: ModStoreState, deps: ModStoreActionsDe
       const data = await requestPackage(mod, 'update')
       if (data.success) {
         mod.version = data.data.version
-        await appAlert(`${meta.marketItemKindLabel(mod)} ${mod.name} 更新成功！`)
         await catalog.loadMods(true)
-        refreshHostMods()
+        await refreshHostMods()
+        await appAlert(`${meta.marketItemKindLabel(mod)} ${mod.name} 更新成功！`)
       } else {
         await appAlert(`更新失败：${data.message || data.detail || data.error || '未返回失败原因'}`)
       }
