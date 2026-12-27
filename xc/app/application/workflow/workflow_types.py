@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import plan_order
+from xcagi_core import WorkflowSchedule, plan_order
 
 from app.domain.task_lifecycle.tool_schema_values import type_matches
 
@@ -308,6 +308,31 @@ def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
     if error := database_restore_error(plan):
         return [], error
     return plan_order(plan.nodes)
+
+
+def workflow_schedule(
+    plan: PlanGraph,
+    order: list[int],
+    *,
+    writers: set[str] | None = None,
+    implicit: list[tuple[str, str]] | None = None,
+) -> WorkflowSchedule:
+    """Project only validated edges into Rust. Business payloads stay with the host."""
+    extra: dict[str, list[str]] = {}
+    for source, target in implicit or ():
+        extra.setdefault(target, []).append(source)
+    return WorkflowSchedule(
+        [
+            (
+                node.node_id,
+                [*node.depends_on, *extra.get(node.node_id, ())],
+                [b.target for b in node.branches or ()] + ([node.next] if node.next else []),
+                writers is not None and node.node_id in writers,
+            )
+            for node in plan.nodes
+        ],
+        order,
+    )
 
 
 def validate_plan_graph(plan: PlanGraph) -> str | None:

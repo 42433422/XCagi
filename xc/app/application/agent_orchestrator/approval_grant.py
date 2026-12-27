@@ -11,6 +11,7 @@ from typing import Any
 
 import jwt
 from sqlalchemy.exc import SQLAlchemyError
+from xcagi_core import same_planned_call
 
 from app.application.agent_orchestrator.run_events import RunEvent
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -97,8 +98,7 @@ def _continuation_claims(run: AgentRun, step: AgentStep) -> dict[str, str]:
         plan is None
         or plan.plan_id != run.plan_id
         or node is None
-        or (node.tool_id, node.action, node.params, node.depends_on)
-        != (step.tool_id, step.action, step.params, step.depends_on)
+        or not same_planned_call(node, step)
         or {**step.params, **resume_params} != step.params
     ):
         raise ApprovalGrantError("续跑参数尚未绑定到当前完整计划")

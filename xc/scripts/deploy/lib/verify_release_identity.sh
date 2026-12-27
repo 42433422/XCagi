@@ -13,8 +13,9 @@ from xcagi_core import (
     remaining_scope_budget, task_backoff, task_transition, EventSequence,
     task_state, adapted_task_transition, execution_result_states, execution_outcome,
     UNFINISHED_STATES, dispatched_state, xiaox_outcome, cross_module_outcome,
-    RETRYABLE_CODES, queue_claim, queue_settle,
-    input_schemas, output_schemas, contract_samples, mcp_schemas, plan_order,
+    RETRYABLE_CODES, queue_claim, queue_settle, WorkflowSchedule, repair_limit, read_retry_allowed,
+    approval_gate, review_duty_denial, employee_tool_denial, tool_return, tool_settlement,
+    input_schemas, output_schemas, contract_samples, mcp_schemas, plan_order, same_planned_call,
     frozen_context_fields, request_context_capacity, receipt_transition,
     ModelToolContract, response_usage, prepare_request_input, portable_fallback_body,
     intake_schemas, attachment_tools, workbook_schemas, workbook_tools, table_batches,
@@ -23,6 +24,7 @@ from xcagi_core import (
 TurnItems.readback_indices, MemoryQuery.rank, EventSequence.stage, EventSequence.forward, EventSequence.verify_tools
 if execution_outcome([{"status": "interrupted"}], check_pending=True, stop_on_unknown=True)[1] != "unknown":
     raise RuntimeError("xcagi_core failed the interrupted receipt check")
+WorkflowSchedule.ready, WorkflowSchedule.failure, WorkflowSchedule.serial, WorkflowSchedule.impact
 schemas = loads(input_schemas())
 schemas['reports'], schemas['host'], schemas['kellai'], loads(mcp_schemas())['assess_task']
 PYCORE

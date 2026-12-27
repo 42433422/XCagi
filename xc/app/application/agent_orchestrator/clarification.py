@@ -7,6 +7,8 @@ from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
+from xcagi_core import same_planned_call
+
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
 from app.application.workflow.clarification_inputs import (
@@ -488,12 +490,7 @@ def apply_clarification_answer(
         (node for node in persisted_plan.nodes if node.node_id == step.node_id),
         None,
     )
-    if plan_target is None or (
-        plan_target.tool_id,
-        plan_target.action,
-        plan_target.params,
-        plan_target.depends_on,
-    ) != (target.tool_id, target.action, target.params, target.depends_on):
+    if plan_target is None or not same_planned_call(plan_target, target):
         raise ClarificationAnswerError("澄清目标与持久化计划不一致，请重新规划")
     candidate_plan = deepcopy(persisted_plan)
     candidate_target = next(node for node in candidate_plan.nodes if node.node_id == target.node_id)

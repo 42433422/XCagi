@@ -17,6 +17,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, cast
 
+from xcagi_core import approval_gate, employee_tool_denial, review_duty_denial
+
 from app.application.agent_orchestrator.run_audit_scope import (
     attach_child_result as attach_child_result,
 )
@@ -52,77 +54,57 @@ _ENTITY_READ_PERMISSIONS: dict[str, str] = {
     "shipment_records": "shipment.view",
 }
 _SECRET_PARTS = ("password", "secret", "token", "api_key", "authorization")
-_SERVER_FIELDS = frozenset(
-    {
-        "workspace_root",
-        "tenant_id",
-        "user_id",
-        *EMPLOYEE_AUTHORITY_FIELDS,
-        "mutation_policy",
-        "service_source",
-        "template_base_dir",
-        "route_module",
-        "_bulk_preview_scope",
-        "_bulk_preview_scopes",
-        "node_outputs",
-        "_actor_authorization",
-        "_credential_authorization",
-        "_mod_authorization",
-        "_tool_approval_scope",
-        "_employee_event_binding",
-        "task_id",
-        "run_id",
-        "agent_run_id",
-        "parent_task_id",
-        "parent_run_id",
-        "idempotency_key",
-        "business_action_id",
-        "system_instruction",
-        "enterprise_cognition",
-    }
+_AUTH_BINDINGS = frozenset(
+    {"_actor_authorization", "_credential_authorization", "_mod_authorization"}
 )
-_UNTRUSTED_CONTROL = frozenset(
-    {
-        "skip_approval",
-        "auto_approve",
-        "approved",
-        "permission",
-        "permissions",
-        "system_prompt",
-        "grant_tools",
-        "service_source",
-        "template_base_dir",
-        "route_module",
-        "employee_tool_allowlist",
-        "node_outputs",
-        "_actor_authorization",
-        "_credential_authorization",
-        "_mod_authorization",
-        "_tool_approval_scope",
-        "_employee_event_binding",
-        "_approval_agent_run_required",
-        "_bulk_preview_scope",
-        "_bulk_preview_scopes",
-        "mutation_policy",
-        "enterprise_cognition",
-    }
-)
-_FINGERPRINT_SKIP = frozenset(
-    {
-        "_runtime_context",
-        "tenant_id",
-        "user_id",
-        "actor_id",
-        "mod_id",
-        "active_mod_id",
-        "_actor_authorization",
-        "_credential_authorization",
-        "_mod_authorization",
-        "local_user_id",
-        "authenticated_local_user_id",
-        "idempotency_key",
-    }
-)
+_PROTECTED_CONTROL = _AUTH_BINDINGS | {
+    "mutation_policy",
+    "service_source",
+    "template_base_dir",
+    "route_module",
+    "_bulk_preview_scope",
+    "_bulk_preview_scopes",
+    "node_outputs",
+    "_tool_approval_scope",
+    "_employee_event_binding",
+    "enterprise_cognition",
+}
+_SERVER_FIELDS = _PROTECTED_CONTROL | {
+    *EMPLOYEE_AUTHORITY_FIELDS,
+    "workspace_root",
+    "tenant_id",
+    "user_id",
+    "task_id",
+    "run_id",
+    "agent_run_id",
+    "parent_task_id",
+    "parent_run_id",
+    "idempotency_key",
+    "business_action_id",
+    "system_instruction",
+}
+_UNTRUSTED_CONTROL = _PROTECTED_CONTROL | {
+    "skip_approval",
+    "auto_approve",
+    "approved",
+    "permission",
+    "permissions",
+    "system_prompt",
+    "grant_tools",
+    "employee_tool_allowlist",
+    "_approval_agent_run_required",
+}
+_FINGERPRINT_SKIP = _AUTH_BINDINGS | {
+    "_runtime_context",
+    "tenant_id",
+    "user_id",
+    "actor_id",
+    "mod_id",
+    "active_mod_id",
+    "local_user_id",
+    "authenticated_local_user_id",
+    "idempotency_key",
+}
 
 
 def _denial(
@@ -175,32 +157,6 @@ def _denial(
     }
 
 
-def _allowlist_denial(spec: ToolActionSpecV2, context: dict[str, Any]) -> dict[str, Any] | None:
-    raw = context.get("employee_tool_allowlist")
-    if raw is None:
-        return None
-    if not isinstance(raw, (list, tuple, set, frozenset)):
-        return _denial(
-            "tool_permission_denied",
-            "员工工具授权无效，已拒绝执行",
-            context=context,
-            tool_id=spec.tool_id,
-            action=spec.action,
-            reason="employee_allowlist_invalid",
-        )
-    allowed = {str(item) for item in raw}
-    if spec.tool_id in allowed or f"{spec.tool_id}.{spec.action}" in allowed:
-        return None
-    return _denial(
-        "tool_permission_denied",
-        "AI 员工未被授权调用该工具",
-        context=context,
-        tool_id=spec.tool_id,
-        action=spec.action,
-        reason="employee_tool_not_granted",
-    )
-
-
 def register_tenant_tool(tenant_id: str, tool_id: str) -> None:
     """Record that a tool id may be discovered and executed only by this tenant."""
     _TENANT_TOOLS.setdefault(str(tool_id), set()).add(str(tenant_id))
@@ -208,35 +164,17 @@ def register_tenant_tool(tenant_id: str, tool_id: str) -> None:
 
 def discover_tools(tenant_id: str, tool_ids: list[str] | tuple[str, ...]) -> list[str]:
     """Hide tools registered to another tenant. Shared tools stay visible."""
-    visible: list[str] = []
     caller = str(tenant_id)
-    for tool_id in tool_ids:
-        owners = _TENANT_TOOLS.get(str(tool_id))
-        if not owners or caller in owners:
-            visible.append(str(tool_id))
-    return visible
+    return [tool for tool in map(str, tool_ids) if _visible_to_tenant(tool, caller)]
+
+
+def _visible_to_tenant(tool: str, tenant: Any) -> bool:
+    owners = _TENANT_TOOLS.get(tool)
+    return not owners or str(tenant) in owners
 
 
 def clear_tenant_tools_for_tests() -> None:
     _TENANT_TOOLS.clear()
-
-
-def _tenant_tool_denial(
-    tool_id: str, action: str, context: dict[str, Any]
-) -> dict[str, Any] | None:
-    owners = _TENANT_TOOLS.get(str(tool_id))
-    if not owners:
-        return None
-    if str(context.get("tenant_id") or "") in owners:
-        return None
-    return _denial(
-        "tool_permission_denied",
-        "工具不在当前企业可用范围内",
-        context=context,
-        tool_id=str(tool_id or ""),
-        action=str(action or ""),
-        reason="tenant_tool_forbidden",
-    )
 
 
 def actor_tool_denial(
@@ -256,30 +194,28 @@ def actor_tool_denial(
     re-reading the session and mod rows for every action.
     """
     ctx = dict(context or {})
-    if "_file_review_duty" in ctx or (tool_id, action) == ("dataset_rag", "review_local_file"):
-        marker = ctx.get("_file_review_duty")
-        if (
-            not isinstance(marker, dict)
-            or (tool_id, action) != ("dataset_rag", "review_local_file")
-            or (params is not None and params != {"source_event_log_id": marker.get("source_event_log_id")})
-        ):
-            return _denial(
-                "tool_permission_denied", "文件审核仅限已委任的原观察记录", context=ctx,
-                tool_id=tool_id, action=action, reason="file_duty_review_only",
-            )
-    if "_inventory_review_duty" in ctx:
-        marker = ctx["_inventory_review_duty"]
-        if (
-            not isinstance(marker, dict)
-            or (tool_id, action) != ("inventory", "replenishment_suggest")
-            or (params is not None and params != {"source_event_log_id": marker.get("source_event_log_id")})
-        ):
-            return _denial(
-                "tool_permission_denied", "库存审核委任仅限核对原流水", context=ctx,
-                tool_id=tool_id, action=action, reason="inventory_duty_review_only",
-            )
+
+    def deny(
+        reason: str,
+        message: str,
+        code: str = "tool_permission_denied",
+        *,
+        contract: ToolActionSpecV2 | None = None,
+    ) -> dict[str, Any]:
+        return _denial(
+            code,
+            message,
+            context=ctx,
+            reason=reason,
+            tool_id=tool_id if contract is None else contract.tool_id,
+            action=action if contract is None else contract.action,
+        )
+
+    if refusal := review_duty_denial(ctx, tool_id, action, params):
+        return deny(*refusal)
     if (tool_id, action) == ("employee", "execute") and (
-        "_employee_event_binding" in ctx or (
+        "_employee_event_binding" in ctx
+        or (
             str(ctx.get("task_id", "")).startswith("employee_event_")
             and isinstance((params or {}).get("input"), dict)
             and (params or {})["input"].get("trigger_event")
@@ -288,11 +224,7 @@ def actor_tool_denial(
         from app.application.employee_runtime.triggers import queued_employee_event_allowed
 
         if not queued_employee_event_allowed(ctx, params):
-            return _denial(
-                "tool_permission_denied",
-                "原事件订阅或企业自治授权已失效",
-                context=ctx, tool_id=tool_id, action=action, reason="employee_event_authority_changed",
-            )
+            return deny("employee_event_authority_changed", "原事件订阅或企业自治授权已失效")
     if (tool_id, action) == ("super_employee", "develop"):
         from app.application.super_employee.engineering_action import engineering_denial
 
@@ -313,14 +245,7 @@ def actor_tool_denial(
         except OSError:
             permitted = False
         if not permitted:
-            return _denial(
-                "tool_permission_denied",
-                "调用凭据已撤销、过期或未授权此能力",
-                context=ctx,
-                tool_id=tool_id,
-                action=action,
-                reason="credential_scope_denied",
-            )
+            return deny("credential_scope_denied", "调用凭据已撤销、过期或未授权此能力")
     receipt = ctx.get("_tool_approval_scope")
     if isinstance(receipt, dict) and (
         receipt.get("tool_id"),
@@ -334,40 +259,37 @@ def actor_tool_denial(
             receipt.get(key) != value
             for key, value in execution_scope_claims(ctx, tool_id, action).items()
         ):
-            return _denial(
+            return deny(
                 "approval_scope_changed",
                 "审批后的身份范围或工具契约已变化，请重新审批",
-                context=ctx,
-                tool_id=tool_id,
-                action=action,
-                reason="approval_scope_changed",
+                "approval_scope_changed",
             )
-    tenant_denial = _tenant_tool_denial(tool_id, action, ctx)
-    if tenant_denial is not None:
-        return tenant_denial
+    if not _visible_to_tenant(str(tool_id), ctx.get("tenant_id") or ""):
+        return _denial(
+            "tool_permission_denied",
+            "工具不在当前企业可用范围内",
+            context=ctx,
+            reason="tenant_tool_forbidden",
+            tool_id=str(tool_id or ""),
+            action=str(action or ""),
+        )
     spec = resolved_spec if resolved_spec is not None else get_tool_action_spec(tool_id, action)
     if resolved_spec is not None and (resolved_spec.tool_id, resolved_spec.action) != (
         str(tool_id),
         str(action),
     ):
         spec = None
-    if tool_id == "internet_search" and not isinstance(ctx.get("_actor_authorization"), dict):
-        return _denial(
-            "tool_identity_required", "联网检索需要当前登录身份", context=ctx,
-            tool_id=tool_id, action=action, reason="search_identity_required",
+    bound = isinstance(ctx.get("_actor_authorization"), dict)
+    if tool_id == "internet_search" and not bound:
+        return deny(
+            "search_identity_required", "联网检索需要当前登录身份", "tool_identity_required"
         )
     if tool_id in {"market", "delivery"}:
         from app.application.tools.platform_read import platform_read_allowed
 
         if not platform_read_allowed(ctx, resolved_actor=resolved_actor, action=action):
-            return _denial(
-                "tool_permission_denied", "仅当前已登录的平台管理员可读取平台经营数据",
-                context=ctx, tool_id=tool_id, action=action, reason="platform_read_scope_denied",
-            )
-    if (
-        not isinstance(ctx.get("_actor_authorization"), dict)
-        and "employee_tool_allowlist" not in ctx
-    ):
+            return deny("platform_read_scope_denied", "仅当前已登录的平台管理员可读取平台经营数据")
+    if not bound and "employee_tool_allowlist" not in ctx:
         return None
     if spec is None:
         return _denial(
@@ -378,14 +300,13 @@ def actor_tool_denial(
             action=str(action or ""),
             reason="tool_contract_unavailable",
         )
-    allow_denial = _allowlist_denial(spec, ctx)
-    if allow_denial is not None:
-        return allow_denial
+    if refusal := employee_tool_denial(
+        ctx.get("employee_tool_allowlist"), spec.tool_id, spec.action
+    ):
+        return deny(*refusal, contract=spec)
     # Catalog receipts keep their own unknown/historical authorization. A live
     # permission check here would turn a revoked write into a fresh denial.
-    if str(tool_id) == "catalog_products_v1":
-        return None
-    if not isinstance(ctx.get("_actor_authorization"), dict):
+    if str(tool_id) == "catalog_products_v1" or not bound:
         return None
     from app.domain.shared_services.auth_service import get_auth_service
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
@@ -395,14 +316,7 @@ def actor_tool_denial(
         if tool_id == "business_db" and action in {"read", "write"}:
             tenant = getattr(actor, "tenant_id", None)
             if type(tenant) is not int or tenant <= 0:
-                return _denial(
-                    "tool_permission_denied",
-                    "业务读写需要已认证企业归属",
-                    context=ctx,
-                    tool_id=tool_id,
-                    action=action,
-                    reason="owned_tenant_required",
-                )
+                return deny("owned_tenant_required", "业务读写需要已认证企业归属")
             if action == "read" and (params or {}).get("entity") == "products":
                 from fastapi import HTTPException
 
@@ -413,14 +327,7 @@ def actor_tool_denial(
                 try:
                     check_owned_business_permission(actor, "product.view")
                 except HTTPException as exc:
-                    return _denial(
-                        "tool_permission_denied",
-                        str(exc.detail),
-                        context=ctx,
-                        tool_id=tool_id,
-                        action=action,
-                        reason="owned_business_permission_denied",
-                    )
+                    return deny("owned_business_permission_denied", str(exc.detail))
         if spec.policy.get("data_scope") == "legacy_global":
             from fastapi import HTTPException
 
@@ -431,14 +338,7 @@ def actor_tool_denial(
             try:
                 check_legacy_business_user_permission(actor, spec.permission)
             except HTTPException as exc:
-                return _denial(
-                    "tool_permission_denied",
-                    str(exc.detail),
-                    context=ctx,
-                    tool_id=tool_id,
-                    action=action,
-                    reason="legacy_store_not_scoped",
-                )
+                return deny("legacy_store_not_scoped", str(exc.detail))
         if tool_id == "memory_v2":
             aliases = {str(actor.id)}
             if not str(actor.username).isdecimal():
@@ -450,14 +350,7 @@ def actor_tool_denial(
                 or ""
             )
             if target not in aliases:
-                return _denial(
-                    "tool_permission_denied",
-                    "只能操作当前账户的记忆",
-                    context=ctx,
-                    tool_id=tool_id,
-                    action=action,
-                    reason="memory_owner_mismatch",
-                )
+                return deny("memory_owner_mismatch", "只能操作当前账户的记忆")
         from app.infrastructure.auth.agent_mod_scope import primary_admin
 
         # The platform gate above validates the remote identity. Its local mirror
@@ -465,10 +358,14 @@ def actor_tool_denial(
         if tool_id in {"market", "delivery"} and action == "overview" and spec.read_only:
             from app.application.desktop_admin_gate import local_admin_request
 
-            if (local_admin_request.get() or ctx.get("_local_admin_request") is True) and primary_admin(ctx):
+            if (
+                local_admin_request.get() or ctx.get("_local_admin_request") is True
+            ) and primary_admin(ctx):
                 return None
         if getattr(actor, "role", "") == "admin" or (
-            tool_id != "desktop_automation" and ctx.get("chat_approval_mode") == "full" and primary_admin(ctx)
+            tool_id != "desktop_automation"
+            and ctx.get("chat_approval_mode") == "full"
+            and primary_admin(ctx)
         ):
             return None
         if tool_id == "desktop_automation":
@@ -484,55 +381,26 @@ def actor_tool_denial(
             return None
         # Admin was handled above. Only a synchronous catalog projection can
         # reuse the bound actor's role codes. Execution always reads live policy.
-        if _CATALOG_LISTING.get() and resolved_actor is not None and catalog_permissions is not None:
+        if (
+            _CATALOG_LISTING.get()
+            and resolved_actor is not None
+            and catalog_permissions is not None
+        ):
             allowed = permission in catalog_permissions
         else:
             allowed = get_auth_service().has_permission(actor, permission)
         if not allowed:
-            return _denial(
-                "tool_permission_denied",
-                "权限不足，已拒绝执行工具",
-                context=ctx,
-                tool_id=spec.tool_id,
-                action=spec.action,
-                reason="permission_denied",
-            )
+            return deny("permission_denied", "权限不足，已拒绝执行工具", contract=spec)
     except AgentModAuthorizationError:
-        return _denial(
-            "tool_identity_required",
+        return deny(
+            "actor_binding_rejected",
             "工具任务需要有效的身份授权，请重新登录或授权",
-            context=ctx,
-            tool_id=spec.tool_id,
-            action=spec.action,
-            reason="actor_binding_rejected",
+            "tool_identity_required",
+            contract=spec,
         )
     except RECOVERABLE_ERRORS:
-        return _denial(
-            "tool_permission_denied",
-            "权限校验失败，已拒绝执行",
-            context=ctx,
-            tool_id=spec.tool_id,
-            action=spec.action,
-            reason="permission_check_failed",
-        )
+        return deny("permission_check_failed", "权限校验失败，已拒绝执行", contract=spec)
     return None
-
-
-def _gate_state(state: str) -> str:
-    from app.domain.task_lifecycle.adapters import (
-        LegacyTransitionError,
-        canonical_execution_state,
-        canonicalize,
-    )
-
-    raw = str(state or "").strip().lower()
-    mapped = canonical_execution_state(raw)
-    if mapped != raw:
-        return mapped
-    try:
-        return canonicalize("agent", raw)
-    except LegacyTransitionError:
-        return mapped
 
 
 def _approval_expired(repository: object, run_id: str) -> bool:
@@ -583,61 +451,36 @@ def approval_execution_denial(
         repository, row = find_unbound_local_execution(run_id, task_id)
     if repository is None or row is None:
         return None
+
+    def deny(reason: str, message: str, state: str = "") -> dict[str, Any]:
+        return _denial(
+            "approval_required",
+            message,
+            context=ctx,
+            tool_id=str(tool_id or ""),
+            action=str(action or ""),
+            reason=reason,
+            event_type="security.approval_execution_denied",
+            execution_state=state,
+        )
+
     approval_run_id = str(getattr(row, "run_id", "") or "")
     if task_id not in {approval_run_id, str(getattr(row, "task_id", "") or "")}:
-        return _denial(
-            "approval_required",
-            "执行任务与审批任务不一致，已拒绝执行",
-            context=ctx,
-            tool_id=str(tool_id or ""),
-            action=str(action or ""),
-            reason="approval_task_mismatch",
-            event_type="security.approval_execution_denied",
-        )
+        return deny("approval_task_mismatch", "执行任务与审批任务不一致，已拒绝执行")
     ctx_tenant = str(ctx.get("tenant_id") or "")
     row_tenant = str(getattr(row, "tenant_id", "") or "")
+    raw = str(getattr(row, "state", "") or "")
     if ctx_tenant and row_tenant and ctx_tenant != row_tenant:
-        return _denial(
-            "approval_required",
-            "其他租户的审批不能授权本任务",
-            context=ctx,
-            tool_id=str(tool_id or ""),
-            action=str(action or ""),
-            reason="approval_tenant_mismatch",
-            event_type="security.approval_execution_denied",
-            execution_state=str(getattr(row, "state", "") or ""),
-        )
-    state = _gate_state(str(getattr(row, "state", "") or ""))
+        return deny("approval_tenant_mismatch", "其他租户的审批不能授权本任务", raw)
+    state = raw.strip().lower()
     expired = _approval_expired(repository, approval_run_id) or (
         str(getattr(row, "last_error_code", "") or "") == "approval_timeout"
     )
-    if state not in {"waiting_approval", "rejected", "cancelled"} and not expired and not unbound:
+    decision = approval_gate(state if state.isascii() else "", bool(expired), bool(unbound))
+    if decision is None:
         return None
-    if expired:
-        reason = "approval_expired"
-        message = "审批已过期，已拒绝执行"
-    elif state == "rejected":
-        reason = "approval_rejected"
-        message = "任务已驳回，已拒绝执行"
-    elif state == "cancelled":
-        reason = "approval_cancelled"
-        message = "任务已取消，已拒绝执行"
-    elif unbound and state != "waiting_approval":
-        reason = "approval_authority_unavailable"
-        message = "原任务的审批队列未绑定，已拒绝写入"
-    else:
-        reason = "approval_required"
-        message = "任务仍在等待审批，已拒绝执行"
-    return _denial(
-        "approval_required",
-        message,
-        context=ctx,
-        tool_id=str(tool_id or ""),
-        action=str(action or ""),
-        reason=reason,
-        event_type="security.approval_execution_denied",
-        execution_state=state,
-    )
+    (reason, message), canonical = decision
+    return deny(reason, message, canonical or state)
 
 
 def _fingerprint(params: dict[str, Any], context: dict[str, Any] | None = None) -> str:
@@ -1624,9 +1467,8 @@ def seal_server_context(context: dict[str, Any] | None) -> dict[str, Any]:
     sealed = dict(context or {})
     # Rebind legacy persisted runs as well as new HTTP requests at execution.
     sealed["workspace_root"] = str(workspace_root())
-    for key in _UNTRUSTED_CONTROL:
-        if key not in _SERVER_FIELDS:
-            sealed.pop(key, None)
+    for key in _UNTRUSTED_CONTROL - _SERVER_FIELDS:
+        sealed.pop(key, None)
     return sealed
 
 
