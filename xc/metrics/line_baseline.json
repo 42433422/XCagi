@@ -1,5 +1,5 @@
 {
-  "lines": 3122180,
+  "lines": 3122184,
   "updated": "2026-12-27",
-  "note": "Converge result manifests, goal inventory, tool authorization and ordered schemas in Rust"
+  "note": "Unify native result manifests, tool contracts, scoped registry assertions and goal recovery"
 }
