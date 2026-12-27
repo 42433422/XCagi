@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from PIL import Image, ImageColor
 from sqlalchemy.exc import OperationalError
@@ -49,7 +50,133 @@ from app.infrastructure.xiaox.policy import (
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_goal_review import response as goal_review_response
+from tests.fixtures.xiaox_posix_runtime import pinned_cli
 from tests.fixtures.xiaox_qualification import qualified_local_route, synthetic_qualification
+
+
+def cli_settings(tmp_path, url, **provider):
+    route = ModelRoute(
+        base_url=url + "/v1", upstream_vendor="test-fixture", context_window=32000,
+        max_output_tokens=4000, **provider,
+    )
+    qualification = tmp_path / "test-only-qualification.json"
+    qualification.write_text(
+        json.dumps(synthetic_qualification(route, qualification.parent)), encoding="utf-8"
+    )
+    return RuntimeSettings(
+        engine="xiaox", route=route, runtime_root=tmp_path / "runtime",
+        codex_bin=pinned_cli(), qualification_file=qualification, turn_timeout_seconds=45,
+    )
+
+
+def cli_host(actor, tmp_path, monkeypatch):
+    from app.infrastructure.billing import model_usage as ledger
+
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    monkeypatch.setattr(gateway, "get_agent_run_repository", lambda: repository)
+    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
+    monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
+    monkeypatch.setenv("MODEL_USAGE_WALLET_REQUIRED", "1")
+    monkeypatch.setattr(
+        "app.infrastructure.llm.model_admission.admit_model_call", lambda *args, **kwargs: None
+    )
+    initial_balance = 100
+    task_budget = 96
+    ledger.set_model_wallet_balance(str(actor.user_id), initial_balance)
+    return repository, initial_balance, task_budget
+
+
+def message(index=1, text="Fixture receipt verified.", *, prefix="message"):
+    return {
+        "type": "message",
+        "id": f"{prefix}-{index}",
+        "status": "completed",
+        "role": "assistant",
+        "phase": "final_answer",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def tool_target(tools, name, *, exact=False):
+    for tool in tools:
+        if tool.get("type") == "function":
+            offered = tool.get("name")
+            matches = offered == "mcp__xcmax__" + name if exact else str(offered).endswith(name)
+            if matches:
+                return {"name": offered}
+        if tool.get("type") == "namespace":
+            for child in tool.get("tools", []):
+                if child.get("name") == name:
+                    return {"namespace": tool["name"], "name": child["name"]}
+    raise AssertionError(f"The real CLI did not discover controlled tool {name}")
+
+
+def function_call(identity, target, arguments):
+    return {
+        "type": "function_call",
+        "id": f"fc-{identity}",
+        "call_id": f"call-{identity}",
+        **target,
+        "arguments": arguments,
+        "status": "completed",
+    }
+
+
+def model_events(index, item, model):
+    initial = (
+        {**item, "arguments": ""} if item["type"] == "function_call" else {**item, "content": []}
+    )
+    response = {
+        "id": f"resp-fixture-{index}",
+        "object": "response",
+        "created_at": 1,
+        "model": model,
+        "status": "in_progress",
+        "output": [],
+    }
+    events = [
+        {"type": "response.created", "response": response},
+        {"type": "response.output_item.added", "output_index": 0, "item": initial},
+    ]
+    common = {"item_id": item["id"], "output_index": 0}
+    if item["type"] == "function_call":
+        arguments = item["arguments"]
+        events.append({"type": "response.function_call_arguments.delta", **common, "delta": arguments})
+        events.append({"type": "response.function_call_arguments.done", **common, "arguments": arguments})
+    else:
+        part = item["content"][0]
+        common["content_index"] = 0
+        events.append({"type": "response.content_part.added", **common, "part": {**part, "text": ""}})
+        events.append({"type": "response.output_text.delta", **common, "delta": part["text"]})
+        events.append({"type": "response.output_text.done", **common, "text": part["text"]})
+        events.append({"type": "response.content_part.done", **common, "part": part})
+    events.append({"type": "response.output_item.done", "output_index": 0, "item": item})
+    terminal = {
+        **response,
+        "status": "completed",
+        "output": [item],
+        "usage": {"input_tokens": 128, "output_tokens": 32, "total_tokens": 160},
+    }
+    events.append({"type": "response.completed", "response": terminal})
+    return [
+        f"data: {json.dumps({**event, 'sequence_number': number}, ensure_ascii=False)}\n\n".encode()
+        for number, event in enumerate(events)
+    ]
+
+
+def model_stream(index, item, model, *, headers=None):
+    return StreamingResponse(
+        iter(model_events(index, item, model)), media_type="text/event-stream", headers=headers
+    )
+
+
+def mock_provider(monkeypatch, respond):
+    class LocalProvider(qualification.IndependentModelTransport):
+        def __init__(self, candidate):
+            super().__init__(candidate)
+            self._http = httpx.MockTransport(respond)
+
+    monkeypatch.setattr(qualification, "IndependentModelTransport", LocalProvider)
 
 
 def use_model_transport(app, handler):
@@ -155,9 +282,6 @@ def settle_original_goal(store, grant, requirements):
 
 
 def _observe_capability_probe(route, directory, schema, output, vision):
-    from tests.test_application.test_xiaox_gateway_integration import _events
-    from tests.test_application.test_xiaox_qualification import message
-
     probe = qualification._Probe(directory)
     probe.initialize()
     headers = {
@@ -181,16 +305,11 @@ def _observe_capability_probe(route, directory, schema, output, vision):
                     for y in range(3)
                     for x in range(4)
                 )
-        frames = _events(1, item, route.response_model)
+        frames = model_events(1, item, route.response_model)
         return httpx.Response(200, headers=headers, content=b"".join(frames))
 
-    class LocalProvider(qualification.IndependentModelTransport):
-        def __init__(self, candidate):
-            super().__init__(candidate)
-            self._http = httpx.MockTransport(respond)
-
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(qualification, "IndependentModelTransport", LocalProvider)
+        mock_provider(patch, respond)
         app = qualification._probe_app(route, probe, "probe-model", "probe-mcp")
         if vision:
             asyncio.run(qualification._probe_vision(app, "probe-model", route, probe))
@@ -757,7 +876,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             bridge = state.servers[-1].state.xiaox_tool_bridge
             binding = bridge.store.authenticate(self.config.mcp_token)
             state.bridge, state.token = bridge, self.config.mcp_token
-            # Native SDK identities are fresh for each attempt, including after
+            # Native CLI identities are fresh for each attempt, including after
             # a SQL-only restart. Deliberately keep business callbacks before
             # turn/started to exercise the persisted dispatch-intent race.
             turn_number = len((binding.metadata.get("lifecycle") or {}).get("turns", {})) + 1

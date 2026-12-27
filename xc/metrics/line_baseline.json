@@ -1,5 +1,5 @@
 {
-  "lines": 3121740,
+  "lines": 3121587,
   "updated": "2026-12-27",
-  "note": "Share application and Mod catalogs, recovery filters and revision outcome handling in the Rust core"
+  "note": "Replace the Codex Python SDK with native XCAGI RPC and consolidate duplicated runtime fixtures"
 }

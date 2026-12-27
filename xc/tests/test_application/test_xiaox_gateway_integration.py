@@ -1,4 +1,4 @@
-"""Real pinned SDK/CLI, private HTTP and MCP; only Responses output is a fixture.
+"""Real pinned CLI, private HTTP and MCP; only Responses output is a fixture.
 
 The temporary qualification document admits test-owned loopback infrastructure.
 This is protocol acceptance, never a real-model deployment qualification receipt.
@@ -7,10 +7,7 @@ This is protocol acceptance, never a real-model deployment qualification receipt
 from __future__ import annotations
 
 import json
-import subprocess
-from pathlib import Path
 
-import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
@@ -19,131 +16,23 @@ from app.application.agent_runtime import gateway
 from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
-    CODEX_VERSION,
     QUALIFICATION_CHECKS,
     ModelRoute,
     RuntimeSettings,
     qualification_host_identity,
 )
+from tests.fixtures import xiaox_http_runtime as fixture
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
-from tests.fixtures.xiaox_qualification import synthetic_qualification
-
-
-def _events(index, item, model):
-    initial = (
-        {**item, "arguments": ""} if item["type"] == "function_call" else {**item, "content": []}
-    )
-    response = {
-        "id": f"resp-fixture-{index}",
-        "object": "response",
-        "created_at": 1,
-        "model": model,
-        "status": "in_progress",
-        "output": [],
-    }
-    events = [
-        {"type": "response.created", "response": response},
-        {"type": "response.output_item.added", "output_index": 0, "item": initial},
-    ]
-    common = {"item_id": item["id"], "output_index": 0}
-    if item["type"] == "function_call":
-        events.extend(
-            [
-                {
-                    "type": "response.function_call_arguments.delta",
-                    **common,
-                    "delta": item["arguments"],
-                },
-                {
-                    "type": "response.function_call_arguments.done",
-                    **common,
-                    "arguments": item["arguments"],
-                },
-            ]
-        )
-    else:
-        part = item["content"][0]
-        events.extend(
-            [
-                {
-                    "type": "response.content_part.added",
-                    **common,
-                    "content_index": 0,
-                    "part": {**part, "text": ""},
-                },
-                {
-                    "type": "response.output_text.delta",
-                    **common,
-                    "content_index": 0,
-                    "delta": part["text"],
-                },
-                {
-                    "type": "response.output_text.done",
-                    **common,
-                    "content_index": 0,
-                    "text": part["text"],
-                },
-                {"type": "response.content_part.done", **common, "content_index": 0, "part": part},
-            ]
-        )
-    events.extend(
-        [
-            {"type": "response.output_item.done", "output_index": 0, "item": item},
-            {
-                "type": "response.completed",
-                "response": {
-                    **response,
-                    "status": "completed",
-                    "output": [item],
-                    "usage": {"input_tokens": 128, "output_tokens": 32, "total_tokens": 160},
-                },
-            },
-        ]
-    )
-    return [
-        f"data: {json.dumps({**event, 'sequence_number': number}, ensure_ascii=False)}\n\n".encode()
-        for number, event in enumerate(events)
-    ]
-
-
-def _request_input_target(tools):
-    for tool in tools:
-        if tool.get("type") == "function" and str(tool.get("name", "")).endswith("request_input"):
-            return {"name": tool["name"]}
-        if tool.get("type") == "namespace":
-            for child in tool.get("tools", []):
-                if child.get("name") == "request_input":
-                    return {"namespace": tool["name"], "name": child["name"]}
-    raise AssertionError("The real Xiaox runtime did not discover the controlled MCP tool")
 
 
 def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     trusted_actor, tmp_path, monkeypatch, pre_receipt
 ):
-    pytest.importorskip("openai_codex")
-    cli = pytest.importorskip("codex_cli_bin")
-    binary = Path(cli.bundled_codex_path())
-    version = subprocess.run(
-        [str(binary), "--version"], capture_output=True, text=True, timeout=10, check=True
-    )
-    if CODEX_VERSION not in version.stdout.split():
-        pytest.skip("This integration requires the exact pinned CLI, never a newer system binary")
-
     from app.infrastructure.billing import model_usage as ledger
 
     actor = trusted_actor()
-    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    monkeypatch.setattr(gateway, "get_agent_run_repository", lambda: repository)
-    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
-    monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
-    monkeypatch.setenv("MODEL_USAGE_WALLET_REQUIRED", "1")
-    monkeypatch.setattr(
-        "app.infrastructure.llm.model_admission.admit_model_call", lambda *args, **kwargs: None
-    )
-    initial_balance = 100
-    task_budget = 96
-    ledger.set_model_wallet_balance(str(actor.user_id), initial_balance)
+    repository, initial_balance, task_budget = fixture.cli_host(actor, tmp_path, monkeypatch)
     upstream = FastAPI()
     requests = []
     stream_count = 0
@@ -155,12 +44,11 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         requests.append(body)
         if body.get("tools") == []:
             assert body["stream"] is True
-            from tests.fixtures.xiaox_http_runtime import fixture_goal_review
             from tests.test_application.test_xiaox_goal_verifier import response
 
             payload = json.loads(body["input"][1]["content"])
             assert payload["task"] == "verify_runtime_goal" and body["tools"] == []
-            review = fixture_goal_review(payload, kind="reply")
+            review = fixture.fixture_goal_review(payload, kind="reply")
             template = review["goals"][0]
             review["goals"] = [
                 {
@@ -173,62 +61,28 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
                 for index, span in enumerate(payload["source_batch"])
             ]
             item = response(review)["output"][0]
-            return StreamingResponse(
-                iter(_events(f"review-{len(requests)}", item, body["model"])),
-                media_type="text/event-stream",
-            )
+            return fixture.model_stream(f"review-{len(requests)}", item, body["model"])
         stream_count += 1
         index = stream_count
         if index in (1, 3):
             assert any(tool.get("name") == "update_plan" for tool in body["tools"])
-            target = _request_input_target(body["tools"]) if index == 1 else {"name": "update_plan"}
+            target = fixture.tool_target(body["tools"], "request_input") if index == 1 else {"name": "update_plan"}
             args = (
                 {"question": "请确认月份"}
                 if index == 1
                 else {"plan": [{"step": "确认月份", "status": "completed"}]}
             )
-            item = {
-                "type": "function_call",
-                "id": f"fc-fixture-{index}",
-                "call_id": f"call-fixture-{index}",
-                **target,
-                "arguments": json.dumps(args, ensure_ascii=False),
-                "status": "completed",
-            }
+            item = fixture.function_call(f"fixture-{index}", target, json.dumps(args, ensure_ascii=False))
         else:
             text = "请确认月份" if index == 2 else "已收到月份回答"
-            item = {
-                "type": "message",
-                "id": f"msg-fixture-{index}",
-                "status": "completed",
-                "role": "assistant",
-                "phase": "final_answer",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
-            }
-        return StreamingResponse(
-            iter(_events(index, item, body["model"])), media_type="text/event-stream"
-        )
+            item = fixture.message(index, text, prefix="msg-fixture")
+        return fixture.model_stream(index, item, body["model"])
 
     with LocalRuntimeServer(upstream) as server:
-        route = ModelRoute(
-            base_url=server.url + "/v1",
-            model="fixture-model",
-            provider_id="integration-fixture",
-            upstream_vendor="test-fixture",
-            context_window=32000,
-            max_output_tokens=4000,
+        settings = fixture.cli_settings(
+            tmp_path, server.url, model="fixture-model", provider_id="integration-fixture"
         )
-        # Synthetic receipt for contract tests, never evidence of real route qualification.
-        qualification = tmp_path / "test-only-qualification.json"
-        qualification.write_text(json.dumps(synthetic_qualification(route, qualification.parent)))
-        settings = RuntimeSettings(
-            engine="xiaox",
-            route=route,
-            runtime_root=tmp_path / "runtime",
-            codex_bin=str(binary),
-            qualification_file=qualification,
-            turn_timeout_seconds=45,
-        )
+        route = settings.route
         # Keep one complete review request reserved inside the original budget
         # while execution settles its smaller actual usage.
         context = {

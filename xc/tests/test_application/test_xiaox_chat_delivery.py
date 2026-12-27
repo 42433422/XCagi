@@ -144,13 +144,14 @@ def waiting_chat(runtime_entry, monkeypatch):
     return runtime_entry, context, ack, runtime_entry.drain(queued["run_id"])
 
 
-def _history(state, context, *, tenant=None, owner=None):
+def chat_history(state, context, *, tenant=None, owner=None, all_turns=False):
+    """Session history must omit the turn filter, including for damaged turn identities."""
     with tenant_scope(state.actor.tenant_id if tenant is None else tenant):
         return TaskConversationStore().get_history(
             session_id=context["conversation_id"],
             user_id=state.actor.user_id if owner is None else owner,
             mod_id=context.get("mod_id", ""),
-            turn_id=context["turn_id"],
+            **({} if all_turns else {"turn_id": context["turn_id"]}),
         )
 
 
@@ -181,6 +182,17 @@ def _assert_message_unchanged(state, ack, original_message):
 
 def delivery_offline(*args, **kwargs):
     raise OperationalError("delivery unavailable", {}, Exception("temporary write failure"))
+
+
+def queue_undelivered_chat(state, monkeypatch, *, status="completed"):
+    """Commit the original worker result during an isolated conversation write outage."""
+    context, queued, ack = queue_chat(state, monkeypatch)
+    if status != "completed":
+        runtime_waiting(state, monkeypatch, status)
+    with monkeypatch.context() as offline:
+        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
+        run = state.drain(queued["run_id"])
+    return context, queued, ack, run
 
 
 @pytest.mark.parametrize("control", ["retry", "deleted", "revised", "stopped"])
@@ -285,7 +297,7 @@ def test_same_input_resume_updates_original_waiting_reply(
     pending = state.repository.get(queued["run_id"]).metadata["_xiaox_queued_request"]
     assert pending["task"] == waiting.message and pending["answer_to_waiting_input"] is False
     assert pending["input_data"] == waiting.metadata["_xiaox_input_data"]
-    resumed_history = _history(state, context)
+    resumed_history = chat_history(state, context)
     assert resumed_history["active_turn"]["status"] == "queued"
     assert resumed_history["active_turn"]["run_id"] == waiting.run_id
     assert resumed_history["active_turn"]["turn_id"] == context["turn_id"]
@@ -308,7 +320,7 @@ def test_same_input_resume_updates_original_waiting_reply(
         if recovered_by == "maintenance":
             reconcile_pending_chat_replies(repository=state.repository)
         else:
-            history = _history(state, context)
+            history = chat_history(state, context)
             assert history["turn_receipt"]["status"] == "completed"
             assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
             assert [row["id"] for row in history["messages"]] == ack["message_ids"]
@@ -389,7 +401,7 @@ def test_history_refreshes_delivered_wait_after_run_control(waiting_chat, action
     execution = state.queue.get(waiting.run_id)
     command = state.repository.latest_task_control(waiting.run_id)
     for _ in range(2):
-        history = _history(state, context)
+        history = chat_history(state, context)
         terminal = action == "cancel" or uncertain
         receipt = history["turn_receipt" if terminal else "active_turn"]
         assert receipt["status"] == expected
@@ -434,7 +446,7 @@ def test_history_control_refresh_requires_original_turn_scope(waiting_chat, chan
     assert state.repository.save_if_unchanged(controlled, before_corruption)
     controlled = state.repository.get(waiting.run_id)
     execution = state.queue.get(waiting.run_id)
-    history = _history(
+    history = chat_history(
         state,
         context,
         tenant=999 if changed == "tenant" else state.actor.tenant_id,
@@ -459,7 +471,7 @@ def test_history_observes_same_input_resume_without_replacing_wait_receipt(
     runtime_waiting(state, monkeypatch, resumed_status)
     resumed = state.drain(waiting.run_id)
     assert resumed.status == resumed_status
-    history = _history(state, context)
+    history = chat_history(state, context)
     projected = history["turn_receipt" if resumed_status == "failed" else "active_turn"]
     assert projected["status"] == resumed_status
     assert projected["run_id"] == waiting.run_id and projected["turn_id"] == context["turn_id"]
@@ -482,7 +494,7 @@ def test_history_does_not_apply_later_input_control_to_original_wait(waiting_cha
         )
         state.repository.save(resumed)
     cancelled = _control(state, waiting, "cancel")
-    history = _history(state, context)
+    history = chat_history(state, context)
     assert history["active_turn"]["status"] == "waiting_user"
     assert history["active_turn"]["message_id"] == ack["message_ids"][1]
     assert "turn_receipt" not in history
@@ -501,7 +513,7 @@ def test_history_does_not_relabel_terminal_turn_from_later_run_control(
     original = state.drain(queued["run_id"])
     original.status = "cancelled"
     state.repository.save(original)
-    history = _history(state, context)
+    history = chat_history(state, context)
     assert history["turn_receipt"]["status"] == original_status
     assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
     assert "active_turn" not in history
@@ -580,10 +592,7 @@ def test_delivery_and_business_write_use_same_host_then_mod_lock_order(
     from app.domain.shared_services import conversation_service
 
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as outage:
-        outage.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        completed = state.drain(queued["run_id"])
+    context, queued, ack, completed = queue_undelivered_chat(state, monkeypatch)
     business_run = create(state, "concurrent-mod-business")
     claim = state.queue.claim("concurrent-business-worker", lease_seconds=120)
     assert claim.run_id == business_run
@@ -723,10 +732,7 @@ def test_delivery_projection_rejects_other_scope_result_or_missing_ack(
 
 def test_delivery_cas_preserves_concurrent_verification_update(runtime_entry, monkeypatch):
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as outage:
-        outage.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        completed = state.drain(queued["run_id"])
+    context, queued, ack, completed = queue_undelivered_chat(state, monkeypatch)
     assert queued_delivery_status(completed) == "failed"
     original_save = state.repository.save_if_unchanged
     concurrent = []

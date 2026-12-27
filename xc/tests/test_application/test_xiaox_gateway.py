@@ -143,26 +143,40 @@ def test_creates_independent_parent_with_private_resume_contract(setup_gateway):
     assert state.servers[0].state.xiaox_run_id == parent.run_id
 
 
-def test_account_configuration_is_resolved_only_after_trusted_identity(setup_gateway, monkeypatch):
-    state = setup_gateway
+def _account_configuration(state, monkeypatch, *, error=None):
     monkeypatch.delenv("XCAGI_AGENT_RUNTIME_CONFIG", raising=False)
     monkeypatch.setattr(gateway, "runtime_settings", RuntimeSettings)
-    configure = Mock(return_value=state.settings)
+    configure = Mock(return_value=state.settings, side_effect=error)
     monkeypatch.setattr(gateway, "get_account_runtime_settings", configure)
+    return configure
+
+
+def _assert_account_route(assert_call, state, *, previous):
+    assert_call(
+        str(state.actor.user_id),
+        previous=previous,
+        qualify=False,
+        task_routing=True,
+        routing_request=RoutingRequest(message="请解释库存含义"),
+        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
+    )
+
+
+def _resume_turn(state, run_id, turn_id, **options):
+    context = {**state.context, "turn_id": turn_id}
+    return asyncio.run(state.invoke(run_id=run_id, runtime_context=context, **options))
+
+
+def test_account_configuration_is_resolved_only_after_trusted_identity(setup_gateway, monkeypatch):
+    state = setup_gateway
+    configure = _account_configuration(state, monkeypatch)
     denied = asyncio.run(
         state.invoke(settings=None, runtime_context={"user_id": state.actor.user_id})
     )
     assert denied["ok"] is False
     configure.assert_not_called()
     result = asyncio.run(state.invoke(settings=None))
-    configure.assert_called_once_with(
-        str(state.actor.user_id),
-        previous=None,
-        qualify=False,
-        task_routing=True,
-        routing_request=RoutingRequest(message="请解释库存含义"),
-        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
-    )
+    _assert_account_route(configure.assert_called_once_with, state, previous=None)
     parent = state.repository.get(result["run_id"])
     assert parent.metadata["runtime_route"] == state.settings.route.runtime_identity()
 
@@ -180,25 +194,11 @@ def test_explicit_runtime_settings_never_fall_through_to_account_configuration(
 def test_account_resume_refreshes_only_the_original_public_route(setup_gateway, monkeypatch):
     state = setup_gateway
     original = asyncio.run(state.invoke())
-    monkeypatch.delenv("XCAGI_AGENT_RUNTIME_CONFIG", raising=False)
-    monkeypatch.setattr(gateway, "runtime_settings", RuntimeSettings)
-    configure = Mock(return_value=state.settings)
-    monkeypatch.setattr(gateway, "get_account_runtime_settings", configure)
-    resumed = asyncio.run(
-        state.invoke(
-            settings=None,
-            run_id=original["run_id"],
-            runtime_context={**state.context, "turn_id": "resume-account-config"},
-        )
-    )
+    configure = _account_configuration(state, monkeypatch)
+    resumed = _resume_turn(state, original["run_id"], "resume-account-config", settings=None)
     assert resumed["run_id"] == original["run_id"]
-    configure.assert_called_once_with(
-        str(state.actor.user_id),
-        previous=state.settings.route.runtime_identity(),
-        qualify=False,
-        task_routing=True,
-        routing_request=RoutingRequest(message="请解释库存含义"),
-        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
+    _assert_account_route(
+        configure.assert_called_once_with, state, previous=state.settings.route.runtime_identity()
     )
 
 
@@ -234,11 +234,7 @@ def test_deployed_policy_only_changes_new_tasks_and_survives_sql_reopen(setup_ga
         "app.application.agent_orchestrator.run_terminal_metrics.observed_source_sha",
         lambda: "b" * 40,
     )
-    resumed = asyncio.run(
-        state.invoke(
-            run_id=original["run_id"], runtime_context={**state.context, "turn_id": "policy-resume"}
-        )
-    )
+    resumed = _resume_turn(state, original["run_id"], "policy-resume")
     assert resumed["run_id"] == original["run_id"]
     assert state.calls[-1]["system_prompt"] == prompt
     assert repository.get(original["run_id"]).metadata["runtime_decomposition_policy"] == frozen
@@ -318,20 +314,8 @@ def test_detailed_setup_failure_retains_original_chat_task(setup_gateway, monkey
 
     state = setup_gateway
     original = asyncio.run(state.invoke())
-    monkeypatch.delenv("XCAGI_AGENT_RUNTIME_CONFIG", raising=False)
-    monkeypatch.setattr(gateway, "runtime_settings", RuntimeSettings)
-    monkeypatch.setattr(
-        gateway,
-        "get_account_runtime_settings",
-        Mock(side_effect=RuntimeSetupError(code, "验收未通过")),
-    )
-    blocked = asyncio.run(
-        state.invoke(
-            settings=None,
-            run_id=original["run_id"],
-            runtime_context={**state.context, "turn_id": "failed-resume"},
-        )
-    )
+    _account_configuration(state, monkeypatch, error=RuntimeSetupError(code, "验收未通过"))
+    blocked = _resume_turn(state, original["run_id"], "failed-resume", settings=None)
     assert blocked["error_code"] == code
     assert blocked["failure_stage"] == "runtime_setup"
     assert (
@@ -410,13 +394,7 @@ def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_
     )
     state.repository.mark_task_control(command.command_id, "applied")
     assert store.get(binding.run_id).run.status == "queued"
-    result = asyncio.run(
-        state.invoke(
-            run_id=binding.run_id,
-            runtime_context={**state.context, "turn_id": "staged-resume"},
-            completion_mode="auto",
-        )
-    )
+    result = _resume_turn(state, binding.run_id, "staged-resume", completion_mode="auto")
     assert result["run_id"] == staged["run_id"] and len(state.calls) == 1
     assert store.get(binding.run_id).metadata["generation"] == 1
 
@@ -457,20 +435,10 @@ def test_paused_account_task_resumes_without_qualification(
 
     state = setup_gateway
     state.settings.qualification_file.unlink()
-    monkeypatch.delenv("XCAGI_AGENT_RUNTIME_CONFIG", raising=False)
-    monkeypatch.setattr(gateway, "runtime_settings", RuntimeSettings)
-    configure = Mock(return_value=state.settings)
-    monkeypatch.setattr(gateway, "get_account_runtime_settings", configure)
+    configure = _account_configuration(state, monkeypatch)
     staged = asyncio.run(state.invoke(settings=None, start_paused=True))
     assert staged["execution_state"] == "paused"
-    configure.assert_called_once_with(
-        str(state.actor.user_id),
-        previous=None,
-        qualify=False,
-        task_routing=True,
-        routing_request=RoutingRequest(message="请解释库存含义"),
-        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
-    )
+    _assert_account_route(configure.assert_called_once_with, state, previous=None)
     parent = state.repository.get(staged["run_id"])
     original = state.settings.route.runtime_identity()
     assert parent.metadata["runtime_route"] == original
@@ -486,21 +454,8 @@ def test_paused_account_task_resumes_without_qualification(
     )
     state.repository.mark_task_control(command.command_id, "applied")
     assert state.repository.get(parent.run_id).status == "queued"
-    resumed = asyncio.run(
-        state.invoke(
-            settings=None,
-            run_id=parent.run_id,
-            runtime_context={**state.context, "turn_id": "start-paused-task"},
-        )
-    )
-    configure.assert_called_with(
-        str(state.actor.user_id),
-        previous=original,
-        qualify=False,
-        task_routing=True,
-        routing_request=RoutingRequest(message="请解释库存含义"),
-        routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
-    )
+    resumed = _resume_turn(state, parent.run_id, "start-paused-task", settings=None)
+    _assert_account_route(configure.assert_called_with, state, previous=original)
     assert resumed["run_id"] == parent.run_id and len(state.calls) == 1
     assert state.calls[0]["runtime_config"]["route_identity"] == original["route_identity"]
 
@@ -584,9 +539,7 @@ def test_host_tampering_with_original_goal_invalidates_resume(setup_gateway):
     parent = state.repository.get(first["run_id"])
     parent.message = "伪造新目标"
     state.repository.save(parent)
-    result = asyncio.run(
-        state.invoke(run_id=parent.run_id, runtime_context={**state.context, "turn_id": "tampered"})
-    )
+    result = _resume_turn(state, parent.run_id, "tampered")
     assert result["error_code"] == "goal_changed" and len(state.calls) == 1
 
 
@@ -601,13 +554,7 @@ def test_host_tampering_with_original_goal_invalidates_resume(setup_gateway):
 def test_resume_cannot_change_pinned_runtime_contract(setup_gateway, change, code):
     state = setup_gateway
     first = asyncio.run(state.invoke(allowed_actions=["stock.query"]))
-    result = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"],
-            runtime_context={**state.context, "turn_id": "answer-two"},
-            **change,
-        )
-    )
+    result = _resume_turn(state, first["run_id"], "answer-two", **change)
     assert result["error_code"] == code and len(state.calls) == 1
 
 
@@ -686,13 +633,7 @@ def test_owner_or_authentication_cannot_be_borrowed_from_input(setup_gateway, tr
 def test_missing_deployment_config_preserves_original_run_pointer_without_replanning(setup_gateway):
     state = setup_gateway
     first = asyncio.run(state.invoke())
-    result = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"],
-            runtime_context={**state.context, "turn_id": "answer-two"},
-            settings=RuntimeSettings(),
-        )
-    )
+    result = _resume_turn(state, first["run_id"], "answer-two", settings=RuntimeSettings())
     assert result["run_id"] == first["run_id"] and result["exit_status"] == "runtime_policy_blocked"
     assert result["legacy_fallback_allowed"] is False and len(state.calls) == 1
     assert state.repository.get(first["run_id"]).status == "waiting_user"
