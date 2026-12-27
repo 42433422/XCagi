@@ -22,8 +22,10 @@ from app.application.workflow.workflow_types import (
     Branch,
     PlanGraph,
     WorkflowNode,
+    _plan_order,
     step_plan_nodes,
     validate_plan_graph,
+    workflow_schedule,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import (
     build_goal_contract,
@@ -164,22 +166,20 @@ def _map_references(value: Any, sources: dict[str, str], *, semantic: bool = Fal
     return copy.deepcopy(value)
 
 
-def _edges(plan: PlanGraph) -> tuple[dict[str, set[str]], list[tuple[str, str]]]:
-    successors: dict[str, set[str]] = {node.node_id: set() for node in plan.nodes}
+def _implicit_edges(plan: PlanGraph, identities: set[str]) -> list[tuple[str, str]]:
     implicit: set[tuple[str, str]] = set()
     for node in plan.nodes:
-        for source in node.depends_on:
-            successors[source].add(node.node_id)
         for source, _path in _references(node.params):
-            if source not in successors:
+            if source not in identities:
                 raise PlanRevisionError("invalid_reference", f"Unknown input source: {source}")
-            if node.node_id not in successors[source]:
+            if source not in node.depends_on:
                 implicit.add((source, node.node_id))
-                successors[source].add(node.node_id)
     contracts = _contracts(plan)
-    for source in successors:
+    if not contracts:
+        return sorted(implicit)
+    for source in identities:
         left = contracts.get(source) or {}
-        for target in successors:
+        for target in identities:
             if source == target:
                 continue
             right = contracts.get(target) or {}
@@ -193,8 +193,7 @@ def _edges(plan: PlanGraph) -> tuple[dict[str, set[str]], list[tuple[str, str]]]
             competing_writes = set(left.get("writes") or []) & set(right.get("writes") or [])
             if same_group or data_dependency or resource_conflict or competing_writes:
                 implicit.add((source, target))
-                successors[source].add(target)
-    return successors, sorted(implicit)
+    return sorted(implicit)
 
 
 def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
@@ -207,35 +206,9 @@ def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
     return seen
 
 
-def _affected_nodes(
-    plan: PlanGraph, dependencies: dict[str, set[str]], failures: set[str]
-) -> set[str]:
-    # Match the existing LangGraph scheduler: required inputs use AND, while
-    # alternative routers keep their target available until every source fails.
-    routes = {
-        node.node_id: {
-            target for target in [node.next, *(b.target for b in node.branches)] if target
-        }
-        for node in plan.nodes
-    }
-    sources: dict[str, set[str]] = {}
-    for source, targets in routes.items():
-        for target in targets:
-            sources.setdefault(target, set()).add(source)
-    affected, pending = set(failures), deque(failures)
-    while pending:
-        source = pending.popleft()
-        dependents = dependencies[source] | {
-            target for target in routes[source] if sources[target] <= affected
-        }
-        for target in dependents - affected:
-            affected.add(target)
-            pending.append(target)
-    return affected
-
-
 def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> FailureImpact:
-    if error := validate_plan_graph(plan):
+    order, error = _plan_order(plan)
+    if error:
         raise PlanRevisionError("invalid_plan", error)
     failures = set(failed_ids)
     identities = {node.node_id for node in plan.nodes}
@@ -243,18 +216,16 @@ def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> Failure
         raise PlanRevisionError(
             "unknown_failure_node", "Failure nodes must belong to the active plan"
         )
-    edges, implicit = _edges(plan)
-    roots = {
-        node for node in failures if node not in _affected_nodes(plan, edges, failures - {node})
-    } or failures  # A shared consistency group has no unique causal root.
-    affected = _affected_nodes(plan, edges, failures)
+    implicit = _implicit_edges(plan, identities)
+    roots, affected = workflow_schedule(plan, order, implicit=implicit).impact(failures)
+    contracts = _contracts(plan)
     return FailureImpact(
         root_node_ids=sorted(roots),
         affected_node_ids=sorted(affected),
         independent_node_ids=sorted(identities - affected),
         implicit_edges=implicit,
         unknown_dependencies=not all(
-            (_contracts(plan).get(node) or {}).get("dependency_facts_complete") is True
+            (contracts.get(node) or {}).get("dependency_facts_complete") is True
             for node in identities
         ),
     )

@@ -253,7 +253,14 @@ def test_read_metadata_never_overrides_a_write_or_trusted_uncertainty(
     assert effect.read_text() == "x"
 
 
-def _repair_owner(step, policy, legacy_limit=4):
+def _read_step(attempt_count):
+    return AgentStep(
+        node_id="read", tool_id="reports", action="sales_summary", risk="low",
+        idempotent=True, attempt_count=attempt_count, output={"success": False, "retryable": True},
+    )
+
+
+def _repair_owner(step, policy):
     spec = get_tool_action_spec(step.tool_id, step.action)
     assert spec is not None
     spec = replace(spec, retry=policy)
@@ -277,6 +284,9 @@ def _repair_owner(step, policy, legacy_limit=4):
         (1, 0),
         (3, 2),
         (99999, 4),
+        (10**100, 4),
+        (False, 0),
+        ("0", 0),
         (-1, 0),
         (None, 0),
         (True, 0),
@@ -288,16 +298,8 @@ def _repair_owner(step, policy, legacy_limit=4):
 def test_tool_spec_bounds_existing_repair_owner_without_reinterpreting_legacy_zero(
     entry, total, expected_repairs
 ):
-    step = AgentStep(
-        node_id="read",
-        tool_id="reports",
-        action="sales_summary",
-        risk="low",
-        idempotent=True,
-        attempt_count=1,
-        output={"success": False, "retryable": True},
-    )
-    repair, run, requests = _repair_owner(step, {"max_attempts": total}, legacy_limit=99999)
+    step = _read_step(1)
+    repair, run, requests = _repair_owner(step, {"max_attempts": total})
     context = {"repair_overrides": {"read": {"retry": True, "max_attempts": 99999}}}
     for _ in range(8):
         if not getattr(repair, entry)(run, step, runtime_context=context):
@@ -312,15 +314,7 @@ def test_tool_spec_bounds_existing_repair_owner_without_reinterpreting_legacy_ze
 
 @pytest.mark.parametrize("unknown", [False, True])
 def test_persisted_attempt_count_and_unknown_receipts_cannot_be_reset_by_large_policy(unknown):
-    step = AgentStep(
-        node_id="read",
-        tool_id="reports",
-        action="sales_summary",
-        risk="low",
-        idempotent=True,
-        attempt_count=3,
-        output={"success": False, "retryable": True},
-    )
+    step = _read_step(3)
     if unknown:
         step.output["outcome"] = "unknown"
     repair, run, requests = _repair_owner(step, {"max_attempts": 99999 if unknown else 3})
@@ -371,21 +365,9 @@ def _automatic_sql_owner(trusted_actor):
     spec = get_tool_action_spec("reports", "sales_summary")
     actor = trusted_actor(user_id=776, role="automatic-read", permissions=[spec.permission])
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    step = AgentStep(
-        node_id="read",
-        tool_id="reports",
-        action="sales_summary",
-        risk="low",
-        idempotent=True,
-        status="failed",
-        attempt_count=1,
-        output={
-            "success": False,
-            "retryable": True,
-            "failure_category": "transient",
-            "error_code": "tool_unavailable",
-        },
-    )
+    step = _read_step(1)
+    step.status = "failed"
+    step.output.update(failure_category="transient", error_code="tool_unavailable")
     run = AgentRun(
         str(actor.user_id),
         "original read",

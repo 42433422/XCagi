@@ -8,6 +8,8 @@ from collections.abc import Callable
 from typing import Any, cast
 from uuid import UUID
 
+from xcagi_core import same_planned_call
+
 from app.application.agent_orchestrator.clarification import (
     apply_clarification_answer,
     apply_plan_confirmation,
@@ -46,6 +48,8 @@ from app.application.workflow.workflow_types import (
     WorkflowNode,
     plan_from_dict,
     plan_to_dict,
+    step_plan_nodes,
+    validate_plan_graph,
 )
 from app.di.registry import get_service_registry
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
@@ -71,7 +75,8 @@ def _execution_registry(context: dict[str, Any], plan: PlanGraph | None = None) 
     scoped = "_actor_authorization" in context
     requested = {(node.tool_id, node.action) for node in plan.nodes} if scoped and plan else None
     registry = workflow_registry(
-        include_aiopen=True, tool_ids={tool for tool, _ in requested} if requested is not None else None
+        include_aiopen=True,
+        tool_ids={tool for tool, _ in requested} if requested is not None else None,
     )
     if scoped:
         specs = {
@@ -96,6 +101,29 @@ def _execution_registry(context: dict[str, Any], plan: PlanGraph | None = None) 
     return filter_registry_for_profile(
         registry, resolve_tool_execution_profile(context), actor=context.get("_actor_authorization")
     )
+
+
+def _preflight_denial(
+    plan: PlanGraph, steps: dict[str, AgentStep], context: dict[str, Any]
+) -> tuple[WorkflowNode, AgentStep, dict[str, Any]] | None:
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+    for node in plan.nodes:
+        if (node.tool_id, node.action) == ("clarify", "ask"):
+            continue
+        step = steps[node.node_id]
+        denial = actor_tool_denial(node.tool_id, node.action, context, step.params)
+        if denial is not None:
+            return node, step, denial
+    return None
+
+
+def _approval_ids(plan: PlanGraph, steps: dict[str, AgentStep]) -> set[str] | None:
+    required = plan.metadata.get("approval_required_node_ids") or []
+    if not isinstance(required, list):
+        return None
+    ids = {str(value) for value in required}
+    return ids if ids <= steps.keys() else None
 
 
 def _authorized_step_matches_plan(run: AgentRun, step: AgentStep) -> bool:
@@ -694,16 +722,13 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
     @staticmethod
     def _durable_plan(run: AgentRun) -> PlanGraph | None:
-
         return plan_from_dict((run.metadata or {}).get("plan"))
 
     @staticmethod
     def _preflight_resume_plan(run: AgentRun, context: dict[str, Any]) -> str:
         """Revalidate the complete persisted plan and live tool contracts before resume."""
         from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
-        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
         from app.application.workflow.planning_graph_policy import validate_required_params
-        from app.application.workflow.workflow_types import validate_plan_graph
 
         if error := continuation_conversation_error(run, context):
             return error
@@ -715,34 +740,16 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         steps = {step.node_id: step for step in active_plan_steps(run)}
         if set(steps) != {node.node_id for node in plan.nodes}:
             return "持久化计划与执行步骤不一致，拒绝续跑"
-        if any(
-            (node.tool_id, node.action, node.params, node.depends_on)
-            != (
-                steps[node.node_id].tool_id,
-                steps[node.node_id].action,
-                steps[node.node_id].params,
-                steps[node.node_id].depends_on,
-            )
-            for node in plan.nodes
-        ):
+        if any(not same_planned_call(node, steps[node.node_id]) for node in plan.nodes):
             return "持久化计划参数或依赖已变化，拒绝续跑"
-        for node in plan.nodes:
-            if node.tool_id == "clarify" and node.action == "ask":
-                continue
-            denial = actor_tool_denial(
-                node.tool_id, node.action, context, steps[node.node_id].params
-            )
-            if denial is not None:
-                return "计划权限复核未通过，拒绝续跑"
+        if _preflight_denial(plan, steps, context) is not None:
+            return "计划权限复核未通过，拒绝续跑"
         registry = _execution_registry(context, plan)
         if validate_required_params(plan, registry):
             return "计划不再符合当前工具注册表或参数契约，拒绝续跑"
-        approval_ids = plan.metadata.get("approval_required_node_ids") or []
-        if not isinstance(approval_ids, list) or any(
-            str(value) not in steps for value in approval_ids
-        ):
+        approval_ids = _approval_ids(plan, steps)
+        if approval_ids is None:
             return "计划审批节点清单无效，拒绝续跑"
-        approval_ids = {str(value) for value in approval_ids}
         for node in plan.nodes:
             step = steps[node.node_id]
             expected_risk = "high" if node.node_id in approval_ids else node.risk
@@ -977,7 +984,6 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         run.metadata["plan"] = plan_to_dict(plan)
         from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
         from app.application.agent_orchestrator.trace_observation import freeze_trace_rules
-        from app.application.workflow.workflow_types import step_plan_nodes
 
         freeze_trace_rules(run)
         record_plan_quality(run, plan)
@@ -1120,7 +1126,6 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
         approved = str(approved_step_id or "").strip()
         steps_by_node = {step.node_id: step for step in active_steps}
-        from app.application.workflow.workflow_types import plan_to_dict
 
         plan = plan_from_dict(run.metadata.get("plan"))
         if plan is None or not plan.nodes:
@@ -1162,12 +1167,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
         for node in plan.nodes:
             step = steps_by_node[node.node_id]
-            if (node.tool_id, node.action, node.params, node.depends_on) != (
-                step.tool_id,
-                step.action,
-                step.params,
-                step.depends_on,
-            ):
+            if not same_planned_call(node, step):
                 reject_plan(
                     "计划节点与已持久化执行步骤不一致，拒绝执行",
                     "workflow_plan_mismatch",
@@ -1175,60 +1175,48 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 return
         from app.application.workflow.planning_graph_policy import validate_required_params
-        from app.application.workflow.workflow_types import validate_plan_graph
 
-        for node in plan.nodes:
-            if node.tool_id == "clarify" and node.action == "ask":
-                continue
-            step = steps_by_node[node.node_id]
-            denial = actor_tool_denial(node.tool_id, node.action, runtime_context, step.params)
-            if denial is not None:
-                code = str(denial.get("error_code") or "tool_permission_denied")
-                run.status, run.error = "blocked", str(denial.get("message") or "权限校验失败")
-                unsafe = _mark_prior_effects_for_reconciliation(run, code)
-                # Preflight denial is a non-execution receipt, not a generic
-                # tool failure. Never overwrite an already executed receipt.
-                reason = str(denial.get("reason") or code)
-                if step.status in {"pending", "waiting_user"}:
-                    step.error = run.error
-                    step.output = {
-                        "success": False,
-                        "error_code": code,
-                        "reason": reason,
-                        "message": run.error,
-                        "user_id": str(runtime_context.get("user_id") or ""),
-                        "tool_id": node.tool_id,
-                        "action": node.action,
-                        "task_id": run.run_id,
-                    }
-                run.add_event(
-                    "tool.permission_denied",
-                    run.error,
-                    {
-                        "step_id": step.step_id,
-                        "tool_id": node.tool_id,
-                        "action": node.action,
-                        "reason": reason,
-                        "user_id": str(runtime_context.get("user_id") or ""),
-                        "execution_started": False,
-                    },
-                )
-                run.add_event(
-                    "workflow.plan_audit_rejected",
-                    "完整计划权限预检未通过，未执行任何节点",
-                    {
-                        "run_id": run.run_id,
-                        "node_id": node.node_id,
-                        "tool_id": node.tool_id,
-                        "action": node.action,
-                        "error_code": code,
-                        "reconciliation_required": bool(unsafe),
-                        "completed_non_idempotent_step_ids": unsafe,
-                        "execution_started": False,
-                    },
-                )
-                self._repo.save(run)
-                return
+        if refusal := _preflight_denial(plan, steps_by_node, runtime_context):
+            node, step, denial = refusal
+            code = str(denial.get("error_code") or "tool_permission_denied")
+            run.status, run.error = "blocked", str(denial.get("message") or "权限校验失败")
+            unsafe = _mark_prior_effects_for_reconciliation(run, code)
+            call = {"tool_id": node.tool_id, "action": node.action}
+            reason = {
+                **call,
+                "reason": str(denial.get("reason") or code),
+                "user_id": str(runtime_context.get("user_id") or ""),
+            }
+            # Never overwrite a previously executed receipt on preflight refusal.
+            if step.status in {"pending", "waiting_user"}:
+                step.error = run.error
+                step.output = {
+                    **reason,
+                    "success": False,
+                    "error_code": code,
+                    "message": run.error,
+                    "task_id": run.run_id,
+                }
+            run.add_event(
+                "tool.permission_denied",
+                run.error,
+                {**reason, "step_id": step.step_id, "execution_started": False},
+            )
+            run.add_event(
+                "workflow.plan_audit_rejected",
+                "完整计划权限预检未通过，未执行任何节点",
+                {
+                    **call,
+                    "run_id": run.run_id,
+                    "node_id": node.node_id,
+                    "error_code": code,
+                    "reconciliation_required": bool(unsafe),
+                    "completed_non_idempotent_step_ids": unsafe,
+                    "execution_started": False,
+                },
+            )
+            self._repo.save(run)
+            return
         registry = _execution_registry(runtime_context, plan)
         from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
 
@@ -1239,13 +1227,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         if plan_error:
             reject_plan(f"执行前计划审核未通过：{plan_error}", "workflow_plan_audit_rejected")
             return
-        approval_ids = plan.metadata.get("approval_required_node_ids") or []
-        if not isinstance(approval_ids, list) or any(
-            str(node_id) not in steps_by_node for node_id in approval_ids
-        ):
+        approval_ids = _approval_ids(plan, steps_by_node)
+        if approval_ids is None:
             reject_plan("审批计划节点清单无效，拒绝执行", "approval_plan_invalid")
             return
-        approval_ids = {str(node_id) for node_id in approval_ids}
         for node in plan.nodes:
             step = steps_by_node[node.node_id]
             expected_risk = "high" if node.node_id in approval_ids else node.risk

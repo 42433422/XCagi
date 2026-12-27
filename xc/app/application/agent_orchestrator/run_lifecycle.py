@@ -4,6 +4,8 @@ import copy
 import json
 from typing import TYPE_CHECKING, Any, cast
 
+from xcagi_core import same_planned_call
+
 from app.application.agent_orchestrator.execution_lease import DurableExecutionLeaseMixin
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
@@ -384,12 +386,7 @@ def safe_continuation_error(
         observed = verified_step_output(run, step) if step.status == "completed" else step.output
         if execution_result_requires_reconciliation(observed):
             return "步骤执行结果尚需人工核对，不能恢复执行"
-        if (node.tool_id, node.action, node.params, node.depends_on) != (
-            step.tool_id,
-            step.action,
-            step.params,
-            step.depends_on,
-        ):
+        if not same_planned_call(node, step):
             return "原计划与执行步骤已变化，不能恢复"
         if step.status == "completed":
             if observed.get("success") is not True or execution_result_error(observed):

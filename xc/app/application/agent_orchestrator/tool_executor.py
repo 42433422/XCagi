@@ -7,6 +7,8 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+from xcagi_core import tool_return, tool_settlement
+
 from app.application.agent_orchestrator.param_references import (
     UNRESOLVED_CODE,
     host_reference_params,
@@ -30,10 +32,10 @@ from app.application.tool_execution_deadline import (
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.domain.task_lifecycle.results import (
+    execution_result_facts,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     execution_result_requires_reconciliation,
-    execution_result_wait_reason,
 )
 from app.request_active_mod_ctx import without_request_active_mod
 from app.utils.operational_errors import (
@@ -90,6 +92,27 @@ _QUERY_IDENTITY_FIELDS = frozenset(
         "authenticated_local_user_id",
     }
 )
+
+
+_NOT_STARTED = {"success": False, "retryable": False, "execution_status": "not_started"}
+_UNKNOWN = {
+    "success": False,
+    "outcome": "unknown",
+    "retryable": False,
+    "reconciliation_required": True,
+}
+_UNKNOWN_MESSAGES = {
+    "tool_worker_exited": "工具进程已退出且未返回最终回执，请核对原任务的业务结果，勿重复提交。",
+    "tool_timeout_unknown": "工具超时，业务结果未知；必须核对原调用，不可自动重试",
+    "tool_result_unknown": "工具已返回，但业务结果尚未确认；请核对原调用，不可自动重试",
+}
+
+
+def _unknown_receipt(result: dict[str, Any]) -> bool:
+    return (
+        execution_result_outcome_unknown(result, include_execution=True)
+        or "unknown" in str(result.get("error_code") or "").lower()
+    )
 
 
 def _query_failure(code: str) -> dict[str, Any]:
@@ -268,10 +291,8 @@ def _employee_runtime_gate_denial(
     if not parent_id and not employee_bound:
         return None
     denied = {
-        "success": False,
+        **_NOT_STARTED,
         "error_code": "employee_gate_denied",
-        "retryable": False,
-        "execution_status": "not_started",
         "message": "原员工工具或工作空间授权无法恢复，未执行本次操作",
     }
     try:
@@ -477,10 +498,8 @@ class AgentToolExecutor:
         if blocked:
             # Plan mode is enforced here, not by the model, so no other entry can bypass it.
             return {
-                "success": False,
+                **_NOT_STARTED,
                 "error_code": "execution_mode_plan_blocked",
-                "retryable": False,
-                "execution_status": "not_started",
                 "message": blocked,
             }
         tenant = context_for_limit.get("tenant_id") or context_for_limit.get("user_id") or "shared"
@@ -522,7 +541,7 @@ class AgentToolExecutor:
                 "outcome": "unknown",
                 "retryable": False,
                 "execution_status": "timeout",
-                "message": "工具超时，业务结果未知；必须核对原调用，不可自动重试",
+                "message": _UNKNOWN_MESSAGES["tool_timeout_unknown"],
             }
         if (runtime_context or {}).get("cancel_requested") is True:
             return {
@@ -605,10 +624,8 @@ class AgentToolExecutor:
             if authorized_spec is None or expected_schema != authorized_spec.schema_digest:
                 return _pre_dispatch_refusal(
                     {
-                        "success": False,
+                        **_NOT_STARTED,
                         "error_code": "schema_changed",
-                        "execution_status": "not_started",
-                        "retryable": False,
                         "message": "原调用发现的工具契约已变化，本次未执行，请重新读取契约。",
                     }
                 )
@@ -633,10 +650,8 @@ class AgentToolExecutor:
             # catalog actions still require their separate authorized entry.
             if validation.tool_id != "aiopen" or not supports_aiopen_step(validation.action):
                 return {
-                    "success": False,
+                    **_NOT_STARTED,
                     "error_code": "tool_entry_unsupported",
-                    "execution_status": "not_started",
-                    "retryable": False,
                     "message": "此工具需通过已授权的 AIOPEN 入口执行",
                 }
         guard_policy = str((runtime_context or {}).get("mutation_policy") or "")
@@ -803,10 +818,8 @@ class AgentToolExecutor:
                 ):
                     return _pre_dispatch_refusal(
                         {
-                            "success": False,
+                            **_NOT_STARTED,
                             "error_code": "task_identity_required",
-                            "execution_status": "not_started",
-                            "retryable": False,
                             "message": "写操作缺少稳定的业务调用标识，本次未执行。",
                         }
                     )
@@ -912,7 +925,9 @@ class AgentToolExecutor:
                                     step.tool_id, action, params, managed_mod_write=True
                                 )
                             else:
-                                result = execute_registered_workflow_tool(step.tool_id, action, params)
+                                result = execute_registered_workflow_tool(
+                                    step.tool_id, action, params
+                                )
                 except (WorkerLeaseLost, EltCheckpointWorkerExited, TimeoutError):
                     raise
                 except RECOVERABLE_ERRORS as exc:
@@ -973,13 +988,7 @@ class AgentToolExecutor:
                     if idem_key and not isinstance(result, dict):
                         finish_idempotent_replay(
                             idem_key,
-                            {
-                                "success": False,
-                                "error_code": "tool_execution_interrupted",
-                                "outcome": "unknown",
-                                "retryable": False,
-                                "reconciliation_required": True,
-                            },
+                            {**_UNKNOWN, "error_code": "tool_execution_interrupted"},
                         )
         except AgentModAuthorizationError as exc:
             return {
@@ -991,15 +1000,12 @@ class AgentToolExecutor:
             }
         if not isinstance(result, dict):
             return {
-                "success": False,
+                **_UNKNOWN,
                 "error_code": "tool_result_not_object",
                 "message": "工具返回值必须是 object",
                 "tool_id": validation.tool_id,
                 "action": action,
                 "raw_result_type": type(result).__name__,
-                "outcome": "unknown",
-                "retryable": False,
-                "reconciliation_required": True,
             }
         from app.application.agent_orchestrator.tool_permission import (
             classify_http_status,
@@ -1032,12 +1038,8 @@ class AgentToolExecutor:
             requires_reconciliation = (
                 not call_read_only
                 or invocation_requires_reconciliation()
-                or execution_result_outcome_unknown(result, include_execution=True)
+                or _unknown_receipt(result)
                 or execution_result_requires_reconciliation(result)
-                or result.get("outcome_unknown") is True
-                or str(result.get("execution_status") or "").lower()
-                in {"unknown", "timeout", "timed_out", "interrupted"}
-                or "unknown" in str(result.get("error_code") or "").lower()
             )
             result = {
                 "success": False,
@@ -1051,30 +1053,17 @@ class AgentToolExecutor:
                 "output_keys": sorted(str(key) for key in result.keys()),
             }
             if requires_reconciliation:
-                result.update(outcome="unknown", retryable=False, reconciliation_required=True)
-        # Settle the durable receipt with the same trusted uncertainty as the
-        # outer deadline wrapper. A schema-valid employee "success" cannot erase
-        # a lost HTTP response and leave a successful cached receipt behind.
-        # After entering a mutating handler, failure alone is not proof of no
-        # effect (adapters may have caught an exception after commit). Genuine
-        # pre-dispatch validation/authorization refusals returned before claim.
+                result.update(_UNKNOWN)
+
+        # Settle the durable claim before replay; normalization has already checked
+        # a successful plan against the original host admission.
         from app.application.agent_orchestrator.result_verification import pending_execution_receipt
 
         result = normalize_tool_execution_result(step, result, dict(runtime_context or {}))
-        # The common normalizer preserves a successful plan only after reading
-        # its original host admission; do not repeat that authority query here.
-        admitted_child = (step.tool_id, step.action) == (
-            "enterprise_cognition",
-            "plan",
-        ) and result.get("success") is True
-        result_unknown = (
-            execution_result_outcome_unknown(result, include_execution=True)
-            or "unknown" in str(result.get("error_code") or "").lower()
-        )
-        acknowledged_pending = not result_unknown and (
-            pending_execution_receipt(result, include_blocked=True)
-            or bool(execution_result_wait_reason(result))
-        )
+        result_unknown = _unknown_receipt(result)
+        facts = None
+        if not result_unknown and not pending_execution_receipt(result, include_blocked=True):
+            facts = execution_result_facts(result)
         no_input = None
         if (
             (step.tool_id, step.action) == ("desktop_automation", "computer_execute")
@@ -1089,30 +1078,19 @@ class AgentToolExecutor:
             no_input = attested_stale_desktop_result(step, result, dict(runtime_context or {}))
         if no_input is not None:
             result = no_input
-        if (
-            invocation_requires_reconciliation()
-            or result_unknown
-            or (
-                no_input is None
-                and not admitted_child
-                and not acknowledged_pending
-                and (
-                    execution_result_requires_reconciliation(result)
-                    or (
-                        result.get("success") is not True
-                        and not call_read_only
-                        and not execution_result_proven_not_executed(result)
-                    )
-                )
-            )
+        success = result.get("success") is True
+        decision = tool_settlement(
+            invocation_requires_reconciliation() or result_unknown,
+            no_input is not None
+            or (success and (step.tool_id, step.action) == ("enterprise_cognition", "plan")),
+            call_read_only,
+            success,
+            facts,
+        )
+        if decision == "unknown" or (
+            decision == "prove_not_executed" and not execution_result_proven_not_executed(result)
         ):
-            result = {
-                **result,
-                "success": False,
-                "outcome": "unknown",
-                "retryable": False,
-                "reconciliation_required": True,
-            }
+            result = {**result, **_UNKNOWN}
         if "recovery_action" in result:
             result.update(recovery_decision(result))
         if idem_key:
@@ -1143,6 +1121,10 @@ def _normalize_timely_tool_receipt(
     return normalized_result
 
 
+def _expired_deadline() -> dict[str, Any]:
+    return {**_NOT_STARTED, "error_code": "tool_deadline_expired", "outcome": "not_started"}
+
+
 def execute_with_tool_deadline(
     executor: Any, step: AgentStep, *, runtime_context: dict[str, Any], timeout_seconds: float
 ) -> dict[str, Any]:
@@ -1171,13 +1153,7 @@ def execute_with_tool_deadline(
         ceiling = min(ceiling, started + value - time.time())
     deadline = min(started + timeout, ceiling)
     if deadline <= started:
-        return {
-            "success": False,
-            "error_code": "tool_deadline_expired",
-            "execution_status": "not_started",
-            "outcome": "not_started",
-            "retryable": False,
-        }
+        return _expired_deadline()
     timeout = deadline - started
     from app.domain.task_lifecycle.tool_timeouts import uses_elt_file_deadlines
 
@@ -1214,7 +1190,7 @@ def execute_with_tool_deadline(
         agent_mod_execution_scope,
     )
 
-    completed_in_time = dispatched = False
+    completed_in_time = dispatched = returned = False
     invocation = None
     from app.utils.resilience.rate_limiter import (
         ToolCircuitOpenError,
@@ -1230,11 +1206,9 @@ def execute_with_tool_deadline(
             pass
     except AgentModAuthorizationError as exc:
         return {
-            "success": False,
+            **_NOT_STARTED,
             "error_code": "mod_authorization_invalid",
             "message": str(exc),
-            "execution_status": "not_started",
-            "retryable": False,
             "tool_id": step.tool_id,
             "action": step.action,
         }
@@ -1251,13 +1225,7 @@ def execute_with_tool_deadline(
         ) as record_result:
             with invocation_deadline(ceiling if file_deadlines else deadline) as invocation:
                 if time.monotonic() >= deadline:
-                    return {
-                        "success": False,
-                        "error_code": "tool_deadline_expired",
-                        "execution_status": "not_started",
-                        "outcome": "not_started",
-                        "retryable": False,
-                    }
+                    return _expired_deadline()
                 spec = get_tool_action_spec(step.tool_id, step.action)
                 if not step.idempotent or (
                     type(executor) is not AgentToolExecutor
@@ -1321,57 +1289,27 @@ def execute_with_tool_deadline(
             "exception_type": type(exc).__name__,
         }
     else:
-        if (
-            completed_in_time
-            and isinstance(result, dict)
-            and not invocation.uncertain
-            and result.get("error_code") not in ("tool_worker_exited", "tool_worker_incomplete")
-        ):
-            # These query refusals deliberately use an unknown outcome without
-            # opening a business effect. Other explicit uncertainty keeps the
-            # original receipt at the top level and must never permit retry.
-            refusal = result.get("error_code") in (
-                "tool_identity_required",
-                "tool_identity_override",
-                "tool_permission_denied",
-                "tool_contract_unavailable",
-                "tool_scope_unavailable",
-                "catalog_identity_override",
-            )
-            evidence = {**result, "outcome": None} if refusal else result
-            if execution_result_outcome_unknown(evidence, include_execution=True):
-                return {
-                    **result,
-                    "success": False,
-                    "outcome": "unknown",
-                    "retryable": False,
-                    "reconciliation_required": True,
-                }
-            return _normalize_timely_tool_receipt(step, result, context)
+        returned = True
     uncertain_io = list(invocation.uncertain) if invocation is not None else []
-    worker_exited = isinstance(result, dict) and result.get("error_code") == "tool_worker_exited"
-    timed_out = not completed_in_time or any(
-        marker.get("kind") == "http_timeout" for marker in uncertain_io
+    receipt = result if isinstance(result, dict) else None
+    code = receipt.get("error_code") if receipt is not None else None
+    token = code if isinstance(code, str) and code.isascii() else ""
+    outcome = tool_return(
+        completed_in_time,
+        not returned or bool(uncertain_io),
+        completed_in_time and any(m.get("kind") == "http_timeout" for m in uncertain_io),
+        token if receipt is not None else None,
     )
+    if outcome in ("receipt", "query_refusal"):
+        # Query refusals alone have no effect. Preserve all nested evidence.
+        evidence = {**result, "outcome": None} if outcome == "query_refusal" else result
+        if execution_result_outcome_unknown(evidence, include_execution=True):
+            return {**result, **_UNKNOWN}
+        return _normalize_timely_tool_receipt(step, result, context)
     return {
-        "success": False,
-        "error_code": (
-            "tool_worker_exited"
-            if worker_exited
-            else "tool_timeout_unknown"
-            if timed_out
-            else "tool_result_unknown"
-        ),
-        "reconciliation_evidence": result if isinstance(result, dict) else {},
+        **_UNKNOWN,
+        "error_code": outcome,
+        "reconciliation_evidence": receipt if receipt is not None else {},
         "io_reconciliation": uncertain_io,
-        "outcome": "unknown",
-        "retryable": False,
-        "reconciliation_required": True,
-        "message": (
-            "工具进程已退出且未返回最终回执，请核对原任务的业务结果，勿重复提交。"
-            if worker_exited
-            else "工具超时，业务结果未知；必须核对原调用，不可自动重试"
-            if timed_out
-            else "工具已返回，但业务结果尚未确认；请核对原调用，不可自动重试"
-        ),
+        "message": _UNKNOWN_MESSAGES[outcome],
     }
