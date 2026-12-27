@@ -4,7 +4,9 @@ import 'dart:convert';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_models.dart';
@@ -56,12 +58,27 @@ import 'package:xcagi_flutter_poc/src/widgets/we_ui.dart';
 import 'fixtures/ai_group_snapshot.dart';
 import 'fixtures/demo_data.dart';
 
+List<String> _captureReadout() {
+  SharedPreferences.setMockInitialValues({});
+  const channel = MethodChannel('flutter_tts');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final spoken = <String>[];
+  messenger.setMockMethodCallHandler(channel, (call) async {
+    if (call.method == 'speak') spoken.add(call.arguments as String);
+    return 1;
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  return spoken;
+}
+
 void main() {
   final lightLogo = find.image(const AssetImage(appLauncherForegroundAsset));
   TestWidgetsFlutterBinding.ensureInitialized();
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+  late List<String> spoken;
   setUp(MobileProductSkuConfig.resetRemoteSku);
   setUp(() async {
+    spoken = _captureReadout();
     // 聊天缓存/待发送队列在 Drift；widget 测试注入内存库，避免真实数据库文件。
     final store = MobileOfflineStore.forExecutor(NativeDatabase.memory());
     await store.ensureReady();
@@ -3662,6 +3679,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(spoken, isEmpty);
 
     expect(find.text('专属客服'), findsOneWidget);
     expect(find.text('客服在线'), findsOneWidget);
@@ -3677,6 +3695,7 @@ void main() {
 
     expect(find.text('我需要帮助'), findsOneWidget);
     expect(find.text('我来处理'), findsOneWidget);
+    expect(spoken, ['我来处理']);
   });
 
   testWidgets('customer service chat follows Flutter dark theme tokens', (
@@ -4103,6 +4122,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(spoken, isEmpty);
 
     await tester.tap(find.byTooltip('更多工具'));
     await tester.pumpAndSettle();
@@ -4121,6 +4141,7 @@ void main() {
     expect(repository.groupPostCalls.single['context'], {
       'tool_action': 'dispatch_task',
     });
+    expect(spoken, ['收到，开始协作。']);
   });
 
   testWidgets('AI group followup sends Flutter default acceptance prompt', (

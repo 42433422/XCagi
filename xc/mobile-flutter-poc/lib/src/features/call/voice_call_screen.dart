@@ -1,11 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../data/mobile_repository.dart';
+import '../voice/speech_output.dart';
 import '../../models/conversation.dart';
 import '../../platform/speech_recognition_support.dart';
 import '../../policy/avatar_policy.dart';
@@ -99,15 +99,14 @@ class VoiceCallScreen extends StatefulWidget {
 class _VoiceCallScreenState extends State<VoiceCallScreen>
     with WidgetsBindingObserver {
   late final _speech = widget.speech ?? SpeechToText();
-  final _tts = FlutterTts();
+  final _tts = SpeechOutput();
   late final _generation = widget.repository.client.authGeneration;
   late final StreamSubscription<Object?> _account;
   Timer? _ticker, _restart, _watchdog;
   int _seconds = 0, _round = 0, _errors = 0;
   bool _muted = false,
       _speakerOn = true,
-      _ready = false,
-      _speakingReady = false;
+      _ready = false;
   _CallStage _stage = _CallStage.connecting;
   String _heardText = '', _replyText = '', _errorText = '', _progress = '';
   Completer<void>? _interrupt;
@@ -299,43 +298,10 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     final interrupt = _interrupt = Completer<void>();
     bool playing() => _current(round) && _speakerOn && !interrupt.isCompleted;
     try {
-      if (!_speakingReady) {
-        final language =
-            await _tts.setLanguage('zh-CN').timeout(const Duration(seconds: 4));
-        if (language == 0 || language == false) {
-          throw StateError('zh-CN unavailable');
-        }
-        if (!playing()) return;
-        await _tts.setSpeechRate(0.5).timeout(const Duration(seconds: 3));
-        await _tts
-            .awaitSpeakCompletion(true)
-            .timeout(const Duration(seconds: 3));
-        _speakingReady = true;
-      }
-      if (!playing()) return;
-      setState(() => _stage = _CallStage.speaking);
-      // Keep each native utterance bounded and leave full Markdown in the captions.
-      final prose = text
-          .replaceAll(RegExp(r'```[\s\S]*?```'), '代码请查看字幕。')
-          .replaceAllMapped(RegExp(r'!?\[([^\]]+)\]\([^)]+\)'), (m) => m[1]!)
-          .replaceAll('**', '')
-          .trim();
-      var remaining = prose.characters;
-      while (playing() && remaining.isNotEmpty) {
-        var chunk = remaining.take(200).toString();
-        if (chunk.length < remaining.string.length) {
-          final end = chunk.lastIndexOf(RegExp(r'[。！？；\n]'));
-          if (end > 0) chunk = chunk.substring(0, end + 1);
-        }
-        remaining = remaining.skip(chunk.characters.length);
-        final result = await Future.any<dynamic>(
-                [_tts.speak(chunk, focus: true), interrupt.future])
-            .timeout(const Duration(seconds: 90));
-        if (result == 0 || result == false) throw StateError('speech failed');
-      }
+      await _tts.read(text, playing, interrupt.future,
+          onStart: () => setState(() => _stage = _CallStage.speaking));
     } catch (_) {
       if (playing()) {
-        _speakingReady = false;
         setState(() => _errorText = '系统朗读不可用，请查看字幕并检查中文语音设置');
         await _quiet(_tts.stop);
       }

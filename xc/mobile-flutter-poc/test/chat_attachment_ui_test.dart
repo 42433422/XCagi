@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodCall, MethodChannel, StandardMethodCodec;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_models.dart';
@@ -68,6 +70,7 @@ class _Repository extends MobileRepository {
   final turnKeys = <String>[];
   final sentBodies = <String>[];
   final plainBodies = <String>[];
+  Completer<String>? streamed;
   bool watchRun = false;
   int? initialReadStatus;
   @override
@@ -93,6 +96,11 @@ class _Repository extends MobileRepository {
             message: '读取中', body: {'execution_state': 'unknown'});
       }
       return '原附件处理完成';
+    }
+    if (streamed != null) {
+      onProgress?.call('正在执行');
+      onToken?.call('片段');
+      return streamed!.future;
     }
     return '已收到';
   }
@@ -138,6 +146,95 @@ class _Repository extends MobileRepository {
 }
 
 void main() {
+  for (final muted in [false, true]) {
+    testWidgets('reply readout on a narrow phone, muted=$muted', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 740));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const key = 'chat.auto_read_replies';
+      SharedPreferences.setMockInitialValues({if (muted) key: false});
+      final spoken = <String>[];
+      var stops = 0;
+      String? voice;
+      final playing = Completer<int>();
+      const channel = MethodChannel('flutter_tts');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getVoices') {
+          return [
+            {'locale': 'zh-CN', 'name': 'online', 'network_required': '1'},
+            {'locale': 'zh-CN', 'name': 'local', 'network_required': '0'},
+          ];
+        }
+        if (call.method == 'setVoice') voice = call.arguments['name'];
+        if (call.method == 'stop') stops++;
+        if (call.method == 'speak') {
+          spoken.add(call.arguments as String);
+          return playing.future;
+        }
+        return 1;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final repo = _Repository(_Api())..streamed = Completer<String>();
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.light(),
+        home: ChatScreen(
+          conversation: const ConversationItem(
+              id: 'pinned:assistant', type: ConversationType.pinnedAssistant,
+              title: '小X', subtitle: '', timestampText: ''),
+          initialMessages: const [],
+          repository: repo,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip(muted ? '开启自动朗读' : '关闭自动朗读'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '测试');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(repo.plainBodies, ['测试']);
+      expect(spoken, isEmpty);
+      repo.streamed!.complete('**完成**[来源](https://example.test)');
+      await tester.pumpAndSettle();
+      if (muted) {
+        expect(spoken, isEmpty);
+        await tester.tap(find.byTooltip('朗读回复'));
+        await tester.pumpAndSettle();
+      }
+      expect(spoken, ['完成来源']);
+      expect(voice, 'local');
+      expect(find.byTooltip('停止朗读'), findsOneWidget);
+      await tester.tap(find.byTooltip(muted ? '停止朗读' : '关闭自动朗读'));
+      await tester.pumpAndSettle();
+      expect(stops, 1);
+      expect(find.byTooltip('开启自动朗读'), findsOneWidget);
+      expect((await SharedPreferences.getInstance()).getBool(key), isFalse);
+      await tester.tap(find.byTooltip('朗读回复'));
+      await tester.pumpAndSettle();
+      expect(spoken, ['完成来源', '完成来源']);
+      if (muted) {
+        await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('speak.onError', 'Error from TextToSpeech (speak) - -7')),
+          (_) {},
+        );
+        await tester.pump();
+        expect(find.text('无法朗读，请检查系统中文语音设置'), findsOneWidget);
+      } else {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      }
+      await tester.pump();
+      expect(stops, 2);
+      playing.complete(1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(spoken.length, 2);
+      expect(find.byTooltip('停止朗读'), findsNothing);
+    });
+  }
+
   for (final status in [401, 403]) {
     testWidgets('chat denial $status has truthful reason and a safe exit',
         (tester) async {

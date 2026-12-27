@@ -193,6 +193,7 @@ class MessageBubble extends StatelessWidget {
     this.observing = false,
     this.progress,
     this.feedback,
+    this.readout,
     this.relayProgress,
     this.cancellingRelay = false,
     this.onCancelRelay,
@@ -204,6 +205,7 @@ class MessageBubble extends StatelessWidget {
   final bool observing;
   final ValueNotifier<String>? progress;
   final Widget? feedback;
+  final Widget? readout;
   final ConversationItem conversation;
   final bool showAvatar;
   final String userAvatarUrl;
@@ -385,14 +387,15 @@ class MessageBubble extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (!observing && completed)
+                if (!observing && (completed || readout != null))
                   Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
-                      IconButton(
+                      if (readout != null) readout!,
+                      if (completed) IconButton(
                         tooltip: '复制回复',
                         onPressed: () => _copyChatText(context, message.body),
                         icon: Icon(AppIcons.copy, size: 18, color: colors.textSecondary),
                       ),
-                      IconButton(
+                      if (completed) IconButton(
                         tooltip: '引用回复', onPressed: onReply,
                         icon: Icon(Icons.reply_rounded, size: 21, color: colors.textSecondary),
                       ),

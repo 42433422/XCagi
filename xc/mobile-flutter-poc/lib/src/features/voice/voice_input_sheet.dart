@@ -14,10 +14,12 @@ class VoiceInputBar extends StatefulWidget {
   const VoiceInputBar(
       {super.key,
       this.speech,
+      this.beforeListening,
       this.review = false,
       this.onDraft,
       required this.onKeyboard,
       required this.onResult});
+  final Future<void> Function()? beforeListening;
   final bool review;
   final SpeechToText? speech;
   final VoidCallback onKeyboard;
@@ -84,6 +86,8 @@ class _VoiceInputBarState extends State<VoiceInputBar>
     final token = Object();
     setState(() => _session = token);
     try {
+      await widget.beforeListening?.call();
+      if (_session != token) return;
       final granted =
           await const AndroidRecordAudioPermission().ensureGranted();
       if (_session != token) return;
