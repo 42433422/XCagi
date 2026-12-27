@@ -975,12 +975,16 @@ def test_tenant_owned_employee_pack_install_list_and_uninstall(
     row = next(r for r in listed if r["id"] == pack_id)
     assert row["type"] == "employee_pack" and row["tenant_owned"] is True
 
-    for unowned_id, extra in (
-        ("preseed-emp", {}),
-        ("xcagi-host-foundation-employee", {}),
-    ):
-        other = _employee_archive(signed_runtime_mod, tmp_path, unowned_id, extra)
-        assert get_employee_registry(upload_manager.mods_root).install_from_package(str(other))[0]
+    for other_id in ("preseed-emp", "xcagi-host-foundation-employee"):
+        archive = _employee_archive(signed_runtime_mod, tmp_path, other_id)
+        with archive.open("rb") as stream:
+            other_resp = uninstall_client.post(
+                "/api/mod-store/upload",
+                files={"file": (f"{other_id}.xcemp", stream, "application/zip")},
+                headers=_authenticated(uninstall_client, "mod-session-1"),
+            )
+        assert other_resp.status_code == 200 and other_resp.json()["success"] is True
+    ownership.unmark_tenant_owned_pack("preseed-emp")
     ownership.mark_tenant_owned_pack("xcagi-host-foundation-employee")
 
     for protected in ("preseed-emp", "xcagi-host-foundation-employee"):

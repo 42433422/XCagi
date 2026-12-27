@@ -51,7 +51,7 @@ def test_signed_http_install_only_keeps_runtime_unloaded(tmp_path, monkeypatch, 
         receipt = read_verified_install("fixture-mod", mods_root=manager.mods_root)
         assert receipt["signature_verified"] is True
         assert receipt["runtime_status"] == "installed"
-        assert receipt["owner_scope"] == (owner[0] if endpoint == "upload" else "")
+        assert receipt["owner_scope"] == owner[0]
         assert Path(receipt["installed_root"], "logic.py").read_text() == "new"
         assert "fixture-mod" not in [mod.id for mod in manager.list_loaded_mods()]
         if endpoint == "upload":
