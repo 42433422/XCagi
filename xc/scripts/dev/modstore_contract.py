@@ -22,8 +22,7 @@ def contract_root() -> Path:
 
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
-    # Trial manifest read once and checkout URL return type aligned with the implementation.
-    "modstore_server": "f2e093954ae6eff680256121f2795558f24266be",
+    "modstore_server": "64c495fd414ac24b521f399be800c7f90581a31d",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

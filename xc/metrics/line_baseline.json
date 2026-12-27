@@ -1,5 +1,5 @@
 {
-  "lines": 3120532,
+  "lines": 3120626,
   "updated": "2026-12-27",
-  "note": "Preserve independent review on uncertain read results and share read-count formatting"
+  "note": "PR #3592 商店集成修复相对候选增加 94 行（迁移 15、服务端 13、回归测试 67、宿主 -1），相对 main 维护行数净减 852。"
 }

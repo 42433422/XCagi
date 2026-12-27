@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
+from modstore_server import capability_trainer
 from modstore_server.customer_service_tools import json_dumps, json_loads
 from modstore_server.customer_value_classification import parse_datetime
 from modstore_server.integrations.repository_packages import load_repository_module
@@ -79,7 +80,7 @@ def freeze_experiment_policy(spec):
     if offline and (
         not isinstance(offline, dict)
         or offline.get("verdict") != "candidate_for_approval"
-        or offline.get("engine") != "promptfoo@0.126.0"
+        or offline.get("engine") != f"promptfoo@{capability_trainer.PROMPTFOO_VERSION}"
         or offline.get("prompt_sha256")
         != {
             "control": hashlib.sha256(life["control_prompt"].encode()).hexdigest(),

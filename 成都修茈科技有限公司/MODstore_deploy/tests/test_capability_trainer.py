@@ -136,7 +136,8 @@ def test_existing_exam_workflow_uses_protected_main_change_discovery():
         assert workflow["on"]["push"]["branches"] == ["main"]
         assert "pull_request" not in workflow["on"]
         assert "github.ref_protected" in workflow["jobs"]["train"]["if"]
-        assert "github.repository == 'xcagi/XCagi'" in workflow["jobs"]["train"]["if"]
+        assert "github.repository == '42433422/XCagi'" in workflow["jobs"]["train"]["if"]
+        assert "github.repository_id == '1484367460'" in workflow["jobs"]["train"]["if"]
         assert "github.ref == 'refs/heads/main'" in workflow["jobs"]["train"]["if"]
         if path.parent == root / ".github/workflows":
             assert workflow["defaults"]["run"]["working-directory"] == "xc"
