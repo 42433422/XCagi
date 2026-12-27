@@ -231,9 +231,7 @@ export function useSettingsBasics() {
   })
 
   const basicSettingsSummary = computed(() => {
-    const mode =
-      selectedDisplayDeploymentMode.value?.label || (aiMode.value === 'offline' ? t('settings.offline') : t('settings.aiModeOnline'))
-    return `${normalizedAssistantName.value} · ${mode}`
+    return selectedDisplayDeploymentMode.value?.label || (aiMode.value === 'offline' ? t('settings.offline') : t('settings.aiModeOnline'))
   })
 
   async function loadPreferences() {

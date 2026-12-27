@@ -40,6 +40,27 @@ const globalStubs = {
 }
 
 describe('SettingsView.vue', () => {
+  it('switches settings groups on desktop instead of stacking all groups', async () => {
+    const router = makeRouter()
+    await router.push('/settings')
+    const host = document.body.appendChild(document.createElement('div'))
+    const wrapper = mount(SettingsView, { attachTo: host, global: { plugins: [router], stubs: globalStubs } })
+    try {
+      await flushPromises()
+      expect(wrapper.get('#settings-group-account').isVisible()).toBe(true)
+      expect(wrapper.get('#settings-group-intelligence').isVisible()).toBe(false)
+      expect(wrapper.get('#settings-group-about').isVisible()).toBe(false)
+
+      await wrapper.get('a[href="#settings-group-about"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('#settings-group-about').isVisible()).toBe(true)
+      expect(wrapper.get('#settings-group-account').isVisible()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      host.remove()
+    }
+  })
+
   it('shows one admin settings section and preserves expanded details across navigation', async () => {
     vi.stubEnv('VITE_XCMAX_ADMIN_CONSOLE', '1')
     const router = makeRouter()
