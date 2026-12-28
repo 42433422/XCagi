@@ -55,17 +55,22 @@ async def _private_mod_context(request: Request) -> dict[str, Any]:
             await sync_entitlements_from_request(request)
         binding = load_session_private_delivery_binding(sid)
 
-    entitled = {
-        mid
-        for mid in (binding.get("mod_ids") or set())
-        if str(mid).strip() in account_custom and str(mid).strip() not in industry_packs
-    }
     # 客户私有交付身份还必须属于当前账号，不能仅凭同名权益推断。
     username = str(binding.get("username") or "").strip().casefold()
     try:
         market_user_id = int(binding.get("market_user_id") or 0)
     except (TypeError, ValueError):
         market_user_id = 0
+    from app.application.admin_custom_employee_delivery import assigned_custom_mod_ids
+
+    granted_ids = set(binding.get("mod_ids") or set()) | assigned_custom_mod_ids(
+        market_user_id, username
+    )
+    entitled = {
+        mid
+        for mid in granted_ids
+        if str(mid).strip() in account_custom and str(mid).strip() not in industry_packs
+    }
     entitled = {
         mid
         for mid in entitled

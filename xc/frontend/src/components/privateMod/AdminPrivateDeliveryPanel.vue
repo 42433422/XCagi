@@ -3,12 +3,39 @@
     <header class="admin-private-delivery__head">
       <div>
         <h4>客户定制清单与交付状态</h4>
-        <p class="muted">只读查看业务模块与 AI 员工每个节点的阶段、确认和返工记录；行业通用包不在此列。</p>
+        <p class="muted">查看业务模块与 AI 员工每个节点的阶段、确认和返工记录；行业通用包不在此列。</p>
       </div>
       <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="load">
         {{ loading ? '读取中…' : '刷新交付状态' }}
       </button>
     </header>
+    <div class="admin-private-delivery__send" aria-label="直接发送定制员工">
+      <div>
+        <strong>直接发送定制员工</strong>
+        <p class="muted">选择本机已安装的定制员工包，直接发送给该账号；发送后目标账号可在员工工作台使用。</p>
+      </div>
+      <div class="admin-private-delivery__send-row">
+        <select v-model="selectedModId" :disabled="sending || !employees.length">
+          <option value="">{{ employees.length ? '选择定制员工包…' : '本机暂无定制员工包' }}</option>
+          <option v-for="emp in employees" :key="emp.id" :value="emp.id">
+            {{ emp.name }}（{{ emp.id }} · v{{ emp.version }}）{{ emp.sent ? ' · 已发送' : '' }}
+          </option>
+        </select>
+        <input v-model="sendNote" type="text" maxlength="120" placeholder="备注（可选）" :disabled="sending" />
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="!selectedModId || sending"
+          @click="sendEmployee"
+        >
+          {{ sending ? '发送中…' : '发送给该账号' }}
+        </button>
+      </div>
+      <div v-if="sendError" class="admin-entitlements-alert admin-entitlements-alert--soft" role="alert">
+        {{ sendError }}
+      </div>
+      <div v-if="sendMessage" class="admin-private-delivery__send-ok" role="status">{{ sendMessage }}</div>
+    </div>
     <div v-if="error" class="admin-entitlements-alert admin-entitlements-alert--soft" role="status">
       {{ error }}
     </div>
@@ -86,10 +113,23 @@ type Project = {
   stage_labels?: Partial<Record<TrackKey, Record<string, string>>>
 }
 
-const props = defineProps<{ userId: number | null }>()
+type EmployeeOption = {
+  id: string
+  name: string
+  version?: string
+  sent?: boolean
+}
+
+const props = defineProps<{ userId: number | null; username?: string }>()
 const projects = ref<Project[]>([])
 const loading = ref(false)
 const error = ref('')
+const employees = ref<EmployeeOption[]>([])
+const selectedModId = ref('')
+const sendNote = ref('')
+const sending = ref(false)
+const sendError = ref('')
+const sendMessage = ref('')
 const tracks: { key: TrackKey; label: string }[] = [
   { key: 'modules', label: '业务模块' },
   { key: 'employees', label: 'AI 员工' },
@@ -146,6 +186,23 @@ function formatTime(value?: string) {
   const date = new Date(raw)
   return Number.isNaN(date.getTime()) ? raw : date.toLocaleString()
 }
+async function loadEmployees() {
+  if (!props.userId) return
+  try {
+    const body = (await xcmaxAdminApi.listUserCustomEmployees(
+      props.userId,
+      props.username || '',
+    )) as {
+      data?: { employees?: EmployeeOption[] }
+    }
+    employees.value = Array.isArray(body.data?.employees) ? body.data.employees : []
+    if (selectedModId.value && !employees.value.some((emp) => emp.id === selectedModId.value)) {
+      selectedModId.value = ''
+    }
+  } catch {
+    employees.value = []
+  }
+}
 async function load() {
   if (!props.userId) return
   loading.value = true
@@ -161,12 +218,39 @@ async function load() {
   } finally {
     loading.value = false
   }
+  await loadEmployees()
+}
+async function sendEmployee() {
+  if (!props.userId || !selectedModId.value || sending.value) return
+  sending.value = true
+  sendError.value = ''
+  sendMessage.value = ''
+  try {
+    const body = (await xcmaxAdminApi.sendCustomEmployee(props.userId, {
+      mod_id: selectedModId.value,
+      username: props.username || '',
+      note: sendNote.value.trim(),
+    })) as { success?: boolean; data?: { name?: string } }
+    const name = body.data?.name || selectedModId.value
+    sendMessage.value = `已发送「${name}」给 ${props.username || `用户 ${props.userId}`}`
+    sendNote.value = ''
+    await load()
+  } catch (cause) {
+    sendError.value = `发送失败：${cause instanceof Error ? cause.message : String(cause)}`
+  } finally {
+    sending.value = false
+  }
 }
 watch(
   () => props.userId,
   () => {
     projects.value = []
     error.value = ''
+    employees.value = []
+    selectedModId.value = ''
+    sendNote.value = ''
+    sendError.value = ''
+    sendMessage.value = ''
     void load()
   },
   { immediate: true },
@@ -199,6 +283,36 @@ watch(
 .admin-private-delivery__head p {
   margin: 0;
   font-size: 12px;
+}
+.admin-private-delivery__send {
+  margin-bottom: 12px;
+  padding: 10px;
+  border: 1px solid #ead9b8;
+  border-radius: 10px;
+  background: #fff;
+}
+.admin-private-delivery__send p {
+  margin: 4px 0 8px;
+  font-size: 12px;
+}
+.admin-private-delivery__send-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.admin-private-delivery__send-row select {
+  min-width: 220px;
+  flex: 1 1 240px;
+}
+.admin-private-delivery__send-row input {
+  flex: 1 1 160px;
+}
+.admin-private-delivery__send-ok {
+  margin-top: 8px;
+  color: #166534;
+  font-size: 12px;
+  font-weight: 600;
 }
 .admin-private-delivery__empty {
   padding: 18px 10px;

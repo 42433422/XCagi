@@ -1,5 +1,4 @@
 [
-  "/admin/market/users/{user_id}/private-delivery",
   "/api/admin/ai-groups",
   "/api/admin/ai-groups/candidates",
   "/api/admin/ai-groups/{group_id}/members",
@@ -636,6 +635,9 @@
   "/api/xcmax/admin/market/users/{user_id}/entitlements/push",
   "/api/xcmax/admin/market/users/{user_id}/mods",
   "/api/xcmax/admin/market/users/{user_id}/mods/{mod_id}",
+  "/api/xcmax/admin/market/users/{user_id}/private-delivery",
+  "/api/xcmax/admin/market/users/{user_id}/private-delivery/employees",
+  "/api/xcmax/admin/market/users/{user_id}/private-delivery/send-employee",
   "/api/xcmax/admin/market/users/{user_id}/wallet/credit",
   "/api/xcmax/admin/market/wallets",
   "/api/xcmax/admin/modules",

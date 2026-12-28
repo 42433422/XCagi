@@ -68,6 +68,12 @@ def load_session_private_delivery_binding(session_id: str) -> dict[str, Any]:
         return empty
     if not username:
         username = entitlements._session_username_for_entitlements(sid)
+    try:
+        from app.application.admin_custom_employee_delivery import assigned_custom_mod_ids
+
+        mod_ids |= assigned_custom_mod_ids(market_user_id, username)
+    except RECOVERABLE_ERRORS:
+        logger.debug("admin custom employee assignment merge failed", exc_info=True)
     return {
         "mod_ids": mod_ids,
         "market_user_id": market_user_id,
