@@ -40,6 +40,7 @@ from scripts.ci.para_pr_coordination_store import (
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 1800
 MAX_SNAPSHOT_AGE_SECONDS = 300
+_PRE_TRANSFER_REPOSITORY = "xcagi/XCagi"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _TOKEN = re.compile(r"[0-9a-f]{32,128}")
 
@@ -93,13 +94,23 @@ def snapshot_digest(snapshot: dict) -> str:
 def validate_snapshot(
     snapshot: dict, *, now: datetime | None = None, require_complete: bool = False
 ) -> None:
+    _validate_snapshot(snapshot, repository=REPOSITORY, now=now, require_complete=require_complete)
+
+
+def _validate_snapshot(
+    snapshot: dict,
+    *,
+    repository: str,
+    now: datetime | None = None,
+    require_complete: bool = False,
+) -> None:
     if (
         not isinstance(snapshot, dict)
         or type(snapshot.get("schema_version")) is not int
         or snapshot["schema_version"] != 1
     ):
         raise CoordinationBlocked("unsupported or missing snapshot schema")
-    if snapshot.get("repository") != REPOSITORY or snapshot.get("repository_id") != REPOSITORY_ID:
+    if snapshot.get("repository") != repository or snapshot.get("repository_id") != REPOSITORY_ID:
         raise CoordinationBlocked("snapshot repository identity mismatch")
     _sha(snapshot.get("main_sha"), "snapshot main SHA")
     digest = snapshot.get("snapshot_id")
@@ -264,15 +275,19 @@ def _source(snapshot: dict, source_head: str, source_pr: int | None) -> dict | N
 
 
 def validate_state(state: dict, *, _check_size: bool = True) -> None:
+    _validate_state(state, repository=REPOSITORY, _check_size=_check_size)
+
+
+def _validate_state(state: dict, *, repository: str, _check_size: bool = True) -> None:
     if (
         not isinstance(state, dict)
         or type(state.get("schema_version")) is not int
         or state["schema_version"] != 1
     ):
         raise CoordinationBlocked("missing or unsupported engineering state")
-    if state.get("repository") != REPOSITORY or state.get("repository_id") != REPOSITORY_ID:
+    if state.get("repository") != repository or state.get("repository_id") != REPOSITORY_ID:
         raise CoordinationBlocked("state repository identity mismatch")
-    validate_snapshot(state.get("snapshot"))
+    _validate_snapshot(state.get("snapshot"), repository=repository)
     if (
         not isinstance(state.get("claims"), dict)
         or not isinstance(state.get("lifecycle"), dict)
@@ -438,6 +453,46 @@ def refresh_snapshot(state: dict, snapshot: dict, *, now: datetime) -> dict:
         snapshot_id=snapshot["snapshot_id"],
         main_sha=snapshot["main_sha"],
     )
+    return result
+
+
+def _validate_pre_transfer_state(state: dict) -> None:
+    """The legacy alias is never accepted as live authority."""
+    _validate_state(state, repository=_PRE_TRANSFER_REPOSITORY)
+    if state["claims"]:
+        raise CoordinationBlocked(
+            "repository migration with existing lease records requires owner resolution"
+        )
+
+
+def migrate_repository_identity(state: dict, snapshot: dict, *, now: datetime) -> dict:
+    """Bind existing same-ID history to a newly collected canonical snapshot.
+
+    This narrow transfer repair accepts no old lease records, even expired
+    ones. It cannot grant or transfer a lease; normal authority remains strict.
+    """
+    _validate_pre_transfer_state(state)
+    validate_snapshot(snapshot, now=now, require_complete=True)
+    if _time(snapshot["observed_at"], "observed_at") < _time(
+        state["snapshot"]["observed_at"], "observed_at"
+    ):
+        raise CoordinationBlocked("snapshot collection time regressed")
+    result = copy.deepcopy(state)
+    previous_snapshot_id = result["snapshot"]["snapshot_id"]
+    result["repository"] = REPOSITORY
+    result["snapshot"] = copy.deepcopy(snapshot)
+    _event(
+        result,
+        "REPOSITORY_IDENTITY_MIGRATED",
+        now,
+        previous_repository=_PRE_TRANSFER_REPOSITORY,
+        repository=REPOSITORY,
+        repository_id=REPOSITORY_ID,
+        previous_snapshot_id=previous_snapshot_id,
+        snapshot_id=snapshot["snapshot_id"],
+        main_sha=snapshot["main_sha"],
+    )
+    validate_state(result)
     return result
 
 
@@ -813,5 +868,28 @@ class GitHubStateStore(_GitStateStore):
 
     def __init__(self, api: Callable[..., Any]):
         super().__init__(
-            api, new_state=new_state, validate_state=validate_state, prepare_update=_prepare_update
+            api,
+            new_state=new_state,
+            validate_state=validate_state,
+            prepare_update=_prepare_update,
         )
+
+    def read_pre_transfer(self) -> tuple[str, dict]:
+        return self._read(_validate_pre_transfer_state)
+
+    def migrate_repository(
+        self,
+        expected_revision: str,
+        snapshot: dict,
+        *,
+        now: datetime,
+        authorize: Callable[[], None],
+    ) -> str:
+        """Reuse non-forced CAS and strict canonical commit/readback checks."""
+        if not callable(authorize):
+            raise CoordinationBlocked("repository migration requires live authorization")
+        revision, previous = self.read_pre_transfer()
+        if revision != expected_revision:
+            raise CompareAndSwapConflict("state revision changed; reread and recompute")
+        state = migrate_repository_identity(previous, snapshot, now=now)
+        return self._write(expected_revision, state, self.read_pre_transfer, authorize=authorize)
