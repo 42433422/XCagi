@@ -310,3 +310,24 @@ def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkey
     assert pairs(["super_employee.develop"], exact_lookup=True) == [target]
     binding.run.metadata["xiaox_runtime"]["allowed_actions"] = ["employee.context"]
     assert pairs(["super_employee.develop"], exact_lookup=True) == []
+
+
+def test_dense_index_reuses_only_compatible_descriptors_and_requeries_each_turn(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    batches = []
+
+    def embed(texts):
+        batches.append(texts)
+        return [[1.0, 0.0] for _ in texts]
+
+    service = SimpleNamespace(mode="local", embedding_fingerprint=uuid4().hex, embed_cached_local=embed)
+    monkeypatch.setattr("app.infrastructure.llm.embedding_service.get_default_embedding_service", lambda: service)
+    entries = {f"id-{n}": str(n) for n in range(65)}
+    for term in ("first", "second"):
+        assert capability_catalog._semantic_scores(term, entries) == dict.fromkeys(entries, 1.0)
+    assert batches == [["first"], list(entries.values())[:64], ["64"], ["second"]]
+    service.embedding_fingerprint = uuid4().hex
+    assert capability_catalog._semantic_scores("third", {"only": "64"}) == {"only": 1.0}
+    assert batches[-2:] == [["third"], ["64"]]

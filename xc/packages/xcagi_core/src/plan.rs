@@ -132,13 +132,16 @@ pub(crate) fn walk(
 #[cfg(feature = "python")]
 #[pyfunction]
 fn plan_order(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>)> {
-    let (order, error, _, _) = plan_profile(nodes)?;
+    let (order, error, _, _) = plan_profile(nodes, None)?;
     Ok((order, error))
 }
 
 #[cfg(feature = "python")]
-#[pyfunction]
-fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>, usize, usize)> {
+#[pyfunction(signature = (nodes, parents=None))]
+fn plan_profile(
+    nodes: &Bound<'_, PyAny>,
+    parents: Option<&Bound<'_, PyDict>>,
+) -> PyResult<(Vec<usize>, Option<String>, usize, usize)> {
     let py = nodes.py();
     let nodes = nodes.try_iter()?.collect::<PyResult<Vec<_>>>()?;
     let ids = nodes
@@ -202,7 +205,7 @@ fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String
         }
     }
     let mut graph = PlanGraph::new(nodes.len());
-    for (i, parents) in incoming.into_iter().enumerate() {
+    for (i, parents) in incoming.iter().enumerate() {
         graph.discovery.push(i);
         for parent in parents.iter() {
             graph.depend(i, positions.as_any().get_item(parent)?.extract()?);
@@ -210,7 +213,15 @@ fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String
     }
     let edges = graph.waiting.iter().sum();
     let route = match graph.traverse(None) {
-        Ok((order, layers)) => return Ok((order, None, edges, layers)),
+        Ok((order, layers)) => {
+            // Publish only the validated graph, including conditional edges.
+            if let Some(out) = parents {
+                for (id, deps) in ids.iter().zip(incoming) {
+                    out.set_item(id, deps)?;
+                }
+            }
+            return Ok((order, None, edges, layers));
+        }
         Err(path) => path.iter().map(|&i| &ids[i]).collect::<Vec<_>>(),
     };
     let path = PyString::new(py, " -> ").call_method1("join", (route,))?;

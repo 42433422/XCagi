@@ -179,7 +179,7 @@ fn no_reverification_across_tenants_or_while_leased() {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::register;
+pub(crate) use python::{by_step, register};
 #[cfg(feature = "python")]
 mod python {
     use crate::plan::plan_bindings;
@@ -194,7 +194,7 @@ mod python {
     type Obj<'py> = Bound<'py, PyAny>;
     type Checkpoint<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
 
-    fn by_step<'py>(items: &Obj<'py>) -> PyResult<Row<'py>> {
+    pub(crate) fn by_step<'py>(items: &Obj<'py>) -> PyResult<Row<'py>> {
         let latest = PyDict::new(items.py());
         for item in items.try_iter()? {
             let item = item?;

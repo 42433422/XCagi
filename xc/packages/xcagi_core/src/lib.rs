@@ -280,6 +280,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     attention::register(m)?;
     m.add_class::<breaker::BreakerWindow>()?;
     m.add_class::<breaker::BreakerState>()?;
+    m.add_function(wrap_pyfunction!(discovery::discovery_order, m)?)?;
+    m.add_function(wrap_pyfunction!(discovery::merge_recall, m)?)?;
+    m.add_function(wrap_pyfunction!(discovery::dense::descriptor_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(discovery::dense::cosine_similarity, m)?)?;
     m.add_class::<discovery::CapabilityLexicon>()?;
     m.add_class::<envelopes::ResultEnvelopes>()?;
     events::register(m)?;

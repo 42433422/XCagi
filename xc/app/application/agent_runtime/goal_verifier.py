@@ -125,8 +125,7 @@ def _verify_runtime_goal_batch(
     from app.application.agent_runtime.verification_budget import (
         JOB_HEADER,
         VERIFIER_VERSION,
-        active_verification_job_id,
-        phase_deadline,
+        review_window,
     )
     from app.application.tool_execution_deadline import remaining_invocation_seconds
     from app.infrastructure.xiaox.binding import XiaoxBindingError
@@ -279,12 +278,11 @@ def _verify_runtime_goal_batch(
         route.get("upstream_vendor") or ""
     ).strip().casefold() == "xiaomi" and config.model.casefold().startswith("mimo-")
     started = time.monotonic()
-    verification_job = active_verification_job_id(binding.run, runtime)
+    verification_job, persisted_deadline = review_window(binding.run, runtime)
     if runtime.get("verification_budget") and not verification_job:
         return blocked(
             "goal_verification_task_missing", "目标核验没有原任务的持久核验授权，不能消耗预留资源。"
         )
-    persisted_deadline = phase_deadline(binding.run, runtime)
     seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time(), 90.0)
     # Verification can outlast a normal tool RPC; the original task still bounds it.
     capacity = int(config.context_window) - int(config.auto_compact_token_limit or 0)

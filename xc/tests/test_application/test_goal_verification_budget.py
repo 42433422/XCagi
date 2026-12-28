@@ -13,6 +13,7 @@ from app.application.agent_runtime.verification_budget import (
     VERIFIER_VERSION,
     initialize_verification_budget,
     phase_deadline,
+    review_window,
     verification_reserve,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -584,6 +585,24 @@ def test_phase_deadline_uses_original_finite_time_authority(tmp_path, phase, dea
         assert phase_deadline(run, metadata) == expected
         assert json.dumps(metadata, sort_keys=True) == original
         assert db.execute("SELECT body FROM runtime").fetchone()[0] == original
+
+
+@pytest.mark.parametrize("generation", [True, 1.0])
+def test_numerically_equal_generation_cannot_release_verification_budget(generation):
+    from types import SimpleNamespace
+
+    from xcagi_core import goal_review_active
+
+    job = {"job_id": "original", "generation": 1, "state": "running"}
+    run = SimpleNamespace(metadata={JOB_KEY: job})
+    metadata = {
+        "active_phase": "verification", "generation": generation, "deadline_at": 600, "execution_deadline_at": 400
+    }
+    assert review_window(run, metadata) == ("", 400)
+    assert not goal_review_active(job, "original", generation, None)
+    job["generation"], metadata["generation"] = generation, 1
+    assert review_window(run, metadata) == ("", 400)
+    assert not goal_review_active(job, "original", 1, None)
 
 
 def test_phase_deadline_keeps_original_fallback_and_verifier_identity():

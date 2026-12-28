@@ -161,6 +161,26 @@ pub struct Node {
     pub resources: HashMap<String, u32>,
 }
 
+// Codex tools/parallel.rs gates shared versus exclusive calls. Candidate
+// revisions here still run on one original worker, even across disjoint tools.
+pub type ScheduleBound = (Vec<(u64, Vec<String>)>, u64);
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn selection_schedule(rows: Vec<(f64, Vec<String>)>, limit: u64) -> Option<ScheduleBound> {
+    let mut total = 0_u64;
+    let mut schedule = Vec::with_capacity(rows.len());
+    for (seconds, locks) in rows {
+        let ms = (seconds * 1000.0).ceil();
+        if !ms.is_finite() || ms <= 0.0 || ms > limit as f64 {
+            return None;
+        }
+        total = total.saturating_add(ms as u64);
+        let mut resources = vec!["original_worker".to_string()];
+        resources.extend(locks.into_iter().map(|key| format!("exclusive:{key}")));
+        schedule.push((ms as u64, resources));
+    }
+    Some((schedule, total))
+}
+
 fn shape(nodes: &[Node], capacities: &HashMap<String, u32>) -> Result<(), &'static str> {
     let ids: HashMap<_, _> = nodes.iter().map(|n| &n.node_id).zip(0..).collect();
     if ids.len() != nodes.len() {
@@ -1273,6 +1293,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
     m.add_function(wrap_pyfunction!(paired_delta, m)?)?;
     m.add_function(wrap_pyfunction!(signals, m)?)?;
+    m.add_function(wrap_pyfunction!(selection_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(select_plans, m)?)?;
     m.add_function(wrap_pyfunction!(candidate_score, m)?)?;
     m.add("PLAN_WEIGHTS", WEIGHTS.into_py_dict(m.py())?)?;

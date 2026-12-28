@@ -446,43 +446,23 @@ def _project_collaboration_result(employee_id: str, plan: PlanGraph, run: Any) -
 
 
 def _collaboration_receipts(employee_id: str, plan: PlanGraph, run: Any):
-    from xcagi_core import employee_wait, employee_wait_proof
+    from xcagi_core import employee_receipts
 
     from app.application.agent_orchestrator.result_verification import _verified_output_for_call
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
     from app.domain.task_lifecycle.results import execution_result_envelopes
 
-    expected = {node.node_id: node for node in plan.nodes}
     assignment = plan.metadata.get("assignment_protocol") == ASSIGNMENT_PROTOCOL
-    # The last attempt wins, even if a retry invalidated an earlier proof. Include
-    # all original steps, not just the current revision's active subset.
-    latest = {call.step_id: call for call in run.tool_calls} if assignment else {}
-    # Awaiting approval has bound SQL receipts but no final publication.
-    waiting = assignment and run.status == "waiting_user"
-    outputs = None if waiting else (run.final_output or {}).get("node_outputs")
-    outputs = outputs if isinstance(outputs, dict) else {}
-    receipts, candidates = [], {}
-    if (
-        run.plan_id == plan.plan_id
-        and len(run.steps) == len(expected) == len(plan.nodes)
-        and outputs.keys() <= expected.keys()
-    ):
-        for step in run.steps:
-            node, parents = expected.get(step.node_id), list(step.depends_on)
-            if node is None or parents != list(node.depends_on):
-                break
-            output = _verified_output_for_call(run, step, latest.get(step.step_id)) if assignment else step.output
-            published = output if waiting else outputs.get(step.node_id)
-            valid = employee_wait_proof(node, step, output, published, execution_result_envelopes)
-            if valid is None:
-                break
-            if valid:
-                candidates[step.node_id] = published
-            receipts.append((step.node_id, parents, step.status, valid))
-
-    accepted, success, ready = employee_wait(receipts if len(receipts) == len(expected) else [], run.status)
-    admission = ready and assignment and not run.error and child_result_state(run) == "waiting_approval"
-    completed_outputs = {key: row for key, row in candidates.items() if key in accepted}
+    batch = employee_receipts(
+        plan, run, execution_result_envelopes, _verified_output_for_call if assignment else None
+    )
+    if batch is None:
+        expected = {node.node_id: node for node in plan.nodes}
+        latest, completed_outputs, success, ready = {}, {}, False, False
+    else:
+        expected, latest, completed_outputs, success, ready = batch
+    accepted = completed_outputs.keys()
+    admission = ready and not run.error and assignment and child_result_state(run) == "waiting_approval"
     node_results = [
         {
             "node_id": step.node_id,

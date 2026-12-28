@@ -832,3 +832,28 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
         assert repository.get(parent.run_id).status == "running"
     finally:
         set_agent_run_repository_for_tests(None)
+
+
+def test_candidate_schedule_uses_validated_routes_and_original_serial_capacity():
+    from app.application.workflow.workflow_types import Branch, PlanGraph, WorkflowNode
+    from app.infrastructure.xiaox.plan_selection import _schedule
+
+    graph = PlanGraph("p", "compare", nodes=[
+        WorkflowNode("finish", "c", "query", depends_on=["done", "b"]),
+        WorkflowNode("route", "b", "query", next="finish", branches=[Branch("finish")]),
+        WorkflowNode("b", "a", "query", depends_on=["done"]),
+        WorkflowNode("done", "old", "query"),
+    ])
+    child = SimpleNamespace(steps=[SimpleNamespace(node_id="done", status="completed")])
+    revision = SimpleNamespace(contracts={"b": SimpleNamespace(exclusive_resources=["stock"])}, estimated_duration_ms=0)
+    spec = SimpleNamespace(timeout_seconds=0.0015)
+    bridge = SimpleNamespace(action_parameters=XiaoxToolBridge.action_parameters, authorized_action_spec=lambda *_: spec)
+    rows, bound, specs = _schedule(bridge, None, child, graph, revision)
+    assert [r.node_id for r in rows] == ["route", "b", "finish"]
+    assert rows[1].resources == {"original_worker": 1, "exclusive:stock": 1}
+    assert rows[-1].depends_on == ["b", "route"]
+    assert bound == 6 and specs == [spec] * 3
+    spec.timeout_seconds = float("nan")
+    with pytest.raises(XiaoxBindingError) as exc:
+        _schedule(bridge, None, child, graph, revision)
+    assert exc.value.code == "selection_duration_unknown"

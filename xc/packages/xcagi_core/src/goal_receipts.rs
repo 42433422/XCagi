@@ -1,7 +1,7 @@
 //! Codex ext/goal re-reads live state on resume. XCAGI also binds review
 //! attempts to the original response, evidence, route and optional hierarchy.
 use crate::{
-    context::View,
+    context::{Meter, View},
     outcomes::Receipt,
     review_schedule::{reviewable, same_input},
 };
@@ -47,16 +47,34 @@ pub fn verified_receipt<V: View>(
         && scope()?)
 }
 
-pub fn active<V: View>(
+pub fn active<V: Meter>(
     job: &V,
     id: &V,
     generation: &V,
     status: Option<&str>,
 ) -> Result<bool, V::Error> {
-    Ok(job.field("job_id")?.same(id)?
-        && job.field("generation")?.same(generation)?
+    // Python numeric equality alone would grant generation 1 to true or 1.0.
+    let issued = job.field("generation")?;
+    Ok(issued.integer()
+        && generation.integer()
+        && issued.same(generation)?
+        && job.field("job_id")?.same(id)?
         && job.field("state")?.string() == Some("running")
         && status.is_none_or(reviewable))
+}
+
+/// As in Codex model_request::check_budget, decide before sampling. Only
+/// the host's current verification job may spend the reserved interval.
+pub fn review_grant<V: Meter>(job: &V, runtime: &V) -> Result<Option<V>, V::Error> {
+    if runtime.field("active_phase")?.string() != Some("verification") {
+        return Ok(None);
+    }
+    let id = job.field("job_id")?;
+    Ok((id
+        .string()
+        .is_some_and(|s| !s.is_empty() && s.chars().take(161).count() <= 160)
+        && active(job, &id, &runtime.field("generation")?, None)?)
+    .then_some(id))
 }
 
 pub fn settled_rows<T, E, S: AsRef<str>>(

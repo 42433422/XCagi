@@ -3,7 +3,7 @@
 use crate::plan::PlanGraph;
 use indexmap::IndexSet;
 #[cfg(feature = "python")]
-use pyo3::prelude::*;
+use pyo3::{intern, prelude::*, types::PyDict};
 use std::collections::HashSet;
 
 pub type Receipt = (String, Vec<String>, String, bool);
@@ -45,7 +45,6 @@ pub fn employee_wait(mut steps: Vec<Receipt>, status: &str) -> (HashSet<String>,
 /// None invalidates the whole plan binding. A false proof with a valid binding
 /// blocks only this employee and its descendants, preserving sibling receipts.
 #[cfg(feature = "python")]
-#[pyfunction]
 fn employee_wait_proof<'py>(
     node: &Bound<'py, PyAny>,
     step: &Bound<'py, PyAny>,
@@ -96,6 +95,100 @@ fn employee_wait_proof<'py>(
     Ok(Some(true))
 }
 
+// Bind the entire frozen plan before projecting any original SQL output.
+// A follow-up may supersede a call, never the identities of two distinct steps.
+#[cfg(feature = "python")]
+type Batch<'py> = (
+    crate::verification::Row<'py>,
+    crate::verification::Row<'py>,
+    crate::verification::Row<'py>,
+    bool,
+    bool,
+);
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_receipts<'py>(
+    plan: &Bound<'py, PyAny>,
+    run: &Bound<'py, PyAny>,
+    envelopes: &Bound<'py, PyAny>,
+    verify: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Batch<'py>>> {
+    use crate::{context::View, reverify::by_step, runtime_receipts::attr};
+    let py = run.py();
+    let steps = attr!(run, "steps");
+    let Some(expected) = crate::plan::plan_bindings(&steps, &attr!(plan, "nodes"))? else {
+        return Ok(None);
+    };
+    if !attr!(plan, "plan_id").eq(attr!(run, "plan_id"))?
+        || by_step(&steps)?.len() != expected.len()
+    {
+        return Ok(None);
+    }
+    let status = attr!(run, "status");
+    let waiting = verify.is_some() && status.eq("waiting_user")?;
+    let latest = if verify.is_some() {
+        by_step(&attr!(run, "tool_calls"))?
+    } else {
+        PyDict::new(py)
+    };
+    let outputs = if waiting {
+        None
+    } else {
+        attr!(run, "final_output")
+            .get("node_outputs")?
+            .and_then(|x| x.cast_into::<PyDict>().ok())
+    };
+    if let Some(rows) = &outputs {
+        for (id, _) in rows.iter() {
+            if !expected.contains(id)? {
+                return Ok(None);
+            }
+        }
+    }
+    let mut receipts = Vec::with_capacity(expected.len());
+    let candidates = PyDict::new(py);
+    for step in steps.try_iter()? {
+        let step = step?;
+        let id = attr!(step, "node_id");
+        let node = expected.as_any().get_item(&id)?;
+        let parents = attr!(step, "depends_on").extract::<Vec<String>>()?;
+        if parents != attr!(node, "depends_on").extract::<Vec<String>>()? {
+            return Ok(None);
+        }
+        let output = match verify {
+            Some(check) => check.call1((run, &step, latest.get_item(attr!(step, "step_id"))?))?,
+            None => attr!(step, "output"),
+        };
+        let published = match &outputs {
+            _ if waiting => output.clone(),
+            Some(rows) => rows
+                .get_item(&id)?
+                .unwrap_or_else(|| py.None().into_bound(py)),
+            None => py.None().into_bound(py),
+        };
+        let Some(valid) = employee_wait_proof(&node, &step, &output, &published, envelopes)? else {
+            return Ok(None);
+        };
+        if valid {
+            candidates.set_item(&id, published)?;
+        }
+        receipts.push((
+            id.extract()?,
+            parents,
+            attr!(step, "status").extract()?,
+            valid,
+        ));
+    }
+    let (accepted, success, ready) = employee_wait(receipts, status.extract()?);
+    for key in candidates.keys().iter() {
+        if !accepted.contains(key.extract::<&str>()?) {
+            candidates.del_item(key)?;
+        }
+    }
+    Ok(Some((expected, latest, candidates, success, ready)))
+}
+
 /// A selected set is not an independent verdict on the parent goal.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, usize) {
@@ -121,7 +214,7 @@ pub fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, us
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(employee_wait_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_receipts, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait_summary, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait, m)?)
 }

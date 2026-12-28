@@ -1325,11 +1325,7 @@ fn local_phases(
     steps_type: &Value<'_>,
     states: &mut Vec<String>,
 ) -> PyResult<()> {
-    let latest = PyDict::new(run.py());
-    for call in attr!(run, "tool_calls").try_iter()? {
-        let call = call?;
-        latest.set_item(attr!(call, "step_id"), call)?;
-    }
+    let latest = crate::reverify::by_step(&attr!(run, "tool_calls"))?;
     let decision = mapping(meta, "approval_decision")?;
     for step in attr!(run, "steps").try_iter()? {
         let step = step?;

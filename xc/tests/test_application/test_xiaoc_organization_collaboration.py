@@ -72,6 +72,7 @@ def _completed_run(plan):
         "failed",
         "missing",
         "duplicate",
+        "reused_step_id",
         "pending",
         "changed",
         "extra",
@@ -91,6 +92,8 @@ def test_completed_group_status_does_not_override_original_node_receipts(fault):
         run.steps[1].status = "failed"
     elif fault == "missing":
         run.steps.pop()
+    elif fault == "reused_step_id":
+        run.steps[1].step_id = run.steps[0].step_id
     elif fault == "duplicate":
         run.steps[1] = run.steps[0]
     elif fault == "pending":

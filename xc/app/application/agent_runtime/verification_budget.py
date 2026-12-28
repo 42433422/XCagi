@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import parent_headroom, review_reserve
+from xcagi_core import active_time_remaining, parent_headroom, review_reserve, verification_window
 
 from app.application.agent_runtime.verification_budget_init import (  # noqa: F401
     INTERACTIVE_ACTIVE_SECONDS,
@@ -49,31 +49,18 @@ def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
     return reserve
 
 
+def review_window(run: Any, metadata: dict[str, Any]) -> tuple[str, float]:
+    """Bind the grant and phase deadline to the same host observation."""
+    grant, deadline = verification_window(run.metadata.get(JOB_KEY), metadata)
+    return grant or "", deadline
+
+
 def active_verification_job_id(run: Any, metadata: dict[str, Any]) -> str:
-    """A client payload cannot grant access to the host-reserved review resources."""
-    job = run.metadata.get(JOB_KEY) or {}
-    identity = job.get("job_id")
-    if (
-        metadata.get("active_phase") == "verification"
-        and job.get("state") == "running"
-        and isinstance(identity, str)
-        and 0 < len(identity) <= 160
-        and type(job.get("generation")) is int
-        and job["generation"] == metadata.get("generation")
-    ):
-        return identity
-    return ""
+    return review_window(run, metadata)[0]
 
 
 def phase_deadline(run: Any, metadata: dict[str, Any]) -> float:
-    """The execution phase must leave the reserved review time unused."""
-    deadline = metadata.get("deadline_at")
-    if not active_verification_job_id(run, metadata):
-        deadline = metadata.get("execution_deadline_at", deadline)
-    try:
-        return _seconds(deadline)
-    except ValueError:
-        return 0.0
+    return review_window(run, metadata)[1]
 
 
 import copy
@@ -264,25 +251,19 @@ def record_runtime_time(metadata, start: float, stop: float) -> None:
 
 def runtime_time_remaining(run, metadata, *, now=None, verification=False) -> float:
     current = time.time() if now is None else _seconds(now)
-    state = _time_state(dict(metadata))
     extra = []
     if metadata.get("active_started_at") is not None:
         start = _seconds(metadata["active_started_at"])
         extra.append((start, max(start, current)))
-    _, elapsed, reserved = active_time_totals(state, extra)
-    limit = _seconds(
-        (metadata.get("runtime_config") or {}).get("max_active_seconds", state["limit"])
-    )
-    reserve = (
-        0.0
-        if verification
-        else max(
-            _seconds(state["verification_seconds"]),
-            _seconds((metadata.get("verification_budget") or {}).get("seconds", 0)),
-        )
-    )
-    remaining = limit - _seconds(elapsed) - _seconds(reserved) - reserve
-    return min(0.0, remaining) if state.get("legacy_unresolved") and not verification else remaining
+    return ledger_time_remaining(metadata, extra=extra, verification=verification)
+
+
+def ledger_time_remaining(metadata, *, extra=(), verification=False) -> float:
+    """Recovery uses only the original ledger. Live callers add the open interval."""
+    state = _time_state(dict(metadata))
+    limit = (metadata.get("runtime_config") or {}).get("max_active_seconds", state["limit"])
+    promised = 0 if verification else (metadata.get("verification_budget") or {}).get("seconds", 0)
+    return active_time_remaining(state, extra, limit, promised, verification)
 
 
 _OBSERVING_RUN: ContextVar[str | None] = ContextVar("observing_read_run", default=None)
@@ -317,12 +298,12 @@ def _settled_read(run, metadata) -> bool:
 def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
     current = time.time() if now is None else _seconds(now)
     unresolved = (metadata.get("active_budget") or {}).get("legacy_unresolved")
-    if unresolved and not active_verification_job_id(run, metadata):
+    grant, deadline = review_window(run, metadata)
+    if unresolved and not grant:
         from app.infrastructure.xiaox.binding import XiaoxBindingError
 
         raise XiaoxBindingError("time_reconciliation_required", "原任务活动时间待原事实对账")
     # Only draining settled reads can share the remaining review time.
-    deadline = phase_deadline(run, metadata)
     observing = current >= deadline and _settled_read(run, metadata)
     if observing:
         deadline = _seconds(metadata.get("deadline_at", 0))
@@ -330,7 +311,7 @@ def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
         return True
     if not metadata.get("active_budget") and "max_active_seconds" not in (metadata.get("runtime_config") or {}):
         return False
-    review = observing or bool(active_verification_job_id(run, metadata))
+    review = observing or bool(grant)
     return runtime_time_remaining(run, metadata, now=current, verification=review) <= 0
 
 

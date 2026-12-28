@@ -16,7 +16,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import XIAOX_TOOL_NAMES, parallel_read_eligible, publish_contracts, published_digest
+from xcagi_core import (
+    XIAOX_TOOL_NAMES,
+    discovery_order,
+    parallel_read_eligible,
+    publish_contracts,
+    published_digest,
+)
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
 
 from app.application.agent_orchestrator import tool_spec
@@ -456,15 +462,15 @@ class XiaoxToolBridge:
 
         history = capability_history_rates(binding.context, matched) if words else {}
 
-        def rank(key):
-            identity = ".".join(key)
-            return identity not in preferred_actions, -scores.get(identity, 0), -history.get(identity, 0.5), key
+        def ordered_keys(items):
+            keys = list(items)
+            return [keys[i] for i in discovery_order(keys, scores, history, preferred_actions)]
 
         if candidate_limit is not None and candidate_limit <= 0:
             return
         batches: Iterator[dict[tuple[str, str], ToolActionSpecV2] | None]
         if candidates is not None and candidate_limit is not None:
-            ordered = sorted(candidates, key=rank)
+            ordered = ordered_keys(candidates)
             batches = (
                 {key: candidates[key] for key in ordered[index:index + candidate_limit]}
                 for index in range(0, len(ordered), candidate_limit)
@@ -484,7 +490,7 @@ class XiaoxToolBridge:
                     raise_on_unavailable=True, within_scope=within_scope,
                 )
                 # Live projection can only narrow a ranked batch. Count authorized entries only.
-                keys = batch if batch is not None and remaining is not None else sorted(specs, key=rank)
+                keys = batch if batch is not None and remaining is not None else ordered_keys(specs)
                 for key in keys:
                     if key not in specs:
                         continue

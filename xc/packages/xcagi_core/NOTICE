@@ -4,7 +4,7 @@ Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
 XCAGI adapted core/src/{tools/handlers/unified_exec,unified_exec} and utils/pty/src/{pty,process_group}.rs
 for scoped sessions and app-server-protocol/src/protocol/item_builders.rs for receipts.
 cli/src/debug_sandbox.rs and apply-patch remain in the pinned binary.
-Tool identity and approval scope compare core/src/tools/{registry,approvals}.rs.
+Tool identity, approval and search scope compare core/src/tools/{registry,approvals,handlers/tool_search}.rs.
 Child wait signals use core/src/tools/handlers/multi_agents/wait.rs as reference.
 Employee contracts compare core/src/agent/{child_config,control/spawn}.rs,
 core/src/tools/handlers/multi_agents_v2/wait.rs and core/src/tools/parallel.rs.

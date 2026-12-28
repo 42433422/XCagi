@@ -22,6 +22,7 @@ from xcagi_core import (
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     VERIFIER_VERSION,
+    ledger_time_remaining,
     verification_reserve,
 )
 from app.application.tool_execution_deadline import (
@@ -560,10 +561,8 @@ def inventory_recovery_ready(run: Any) -> bool:
             or len(metadata.get("model_requests") or {}) + reserved_calls >= maximum
         ):
             return False
-        if (limit := config.get("max_active_seconds")) is not None:
-            remaining = float(limit) - float(metadata.get("active_seconds") or 0)
-            if remaining <= float((metadata.get("verification_budget") or {}).get("seconds") or 0):
-                return False
+        if config.get("max_active_seconds") is not None and ledger_time_remaining(metadata) <= 0:
+            return False
         if candidate.metadata.get("ai_cost_budget_units") is not None:
             capacity = config.get("context_window")
             if type(capacity) is not int or capacity <= 0:

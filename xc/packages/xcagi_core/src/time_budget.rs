@@ -69,6 +69,23 @@ fn time_seconds(value: &Bound<'_, PyAny>) -> PyResult<f64> {
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+fn verification_window<'py>(
+    job: &Bound<'py, PyAny>,
+    runtime: &Bound<'py, PyAny>,
+) -> PyResult<(Option<Bound<'py, PyAny>>, f64)> {
+    use crate::context::View;
+    let grant = crate::goal_receipts::review_grant(job, runtime)?;
+    let deadline = if grant.is_some() {
+        None
+    } else {
+        runtime.get("execution_deadline_at")?
+    };
+    let deadline = deadline.unwrap_or(runtime.field("deadline_at")?);
+    Ok((grant, time_seconds(&deadline).unwrap_or(0.0)))
+}
+
+#[cfg(feature = "python")]
 fn extend(intervals: &mut Intervals, rows: &Bound<'_, PyAny>) -> PyResult<()> {
     for item in rows.try_iter()? {
         let row = item?;
@@ -140,8 +157,55 @@ fn active_time_totals(
     Ok((measured, total, valid(Some(reserved + legacy))?))
 }
 
+/// Measured activity excludes the unobserved tail. Never lend a review
+/// reserve or unresolved legacy time to a new execution attempt.
+pub fn remaining(
+    limit: f64,
+    elapsed: f64,
+    pending: f64,
+    execution: Option<(f64, f64, bool)>,
+) -> f64 {
+    let available = limit - elapsed - pending;
+    let Some((frozen, promised, unresolved)) = execution else {
+        return available;
+    };
+    let headroom = available - frozen.max(promised);
+    if unresolved {
+        headroom.min(0.0)
+    } else {
+        headroom
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn active_time_remaining(
+    state: &Bound<'_, PyAny>,
+    extra: &Bound<'_, PyAny>,
+    limit: &Bound<'_, PyAny>,
+    promised: &Bound<'_, PyAny>,
+    verification: bool,
+) -> PyResult<f64> {
+    use crate::context::View;
+    // Keep the merged intervals in Rust on read-only budget checks.
+    let (_, elapsed, pending) = active_time_totals(state, extra)?;
+    let limit = time_seconds(limit)?;
+    let execution = if verification {
+        None
+    } else {
+        Some((
+            time_seconds(&state.get_item("verification_seconds")?)?,
+            time_seconds(promised)?,
+            state.field("legacy_unresolved")?.truthy()?,
+        ))
+    };
+    Ok(remaining(limit, elapsed, pending, execution))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(verification_window, m)?)?;
+    m.add_function(wrap_pyfunction!(active_time_remaining, m)?)?;
     m.add_function(wrap_pyfunction!(time_seconds, m)?)?;
     m.add_function(wrap_pyfunction!(interval_union, m)?)?;
     m.add_function(wrap_pyfunction!(active_time_totals, m)?)
@@ -154,4 +218,8 @@ fn overlapped_work_is_charged_once() {
     assert_eq!(work, [[1., 6.]]);
     assert_eq!(duration(&work, true), 5.);
     assert_eq!(merge(&mut vec![[f64::NAN, 2.]]), Err(INVALID));
+    assert_eq!(remaining(20., 5., 3., None), 12.);
+    assert_eq!(remaining(20., 5., 3., Some((10., 8., false))), 2.);
+    assert_eq!(remaining(20., 5., 3., Some((8., 10., true))), 0.);
+    assert_eq!(remaining(20., 5., 3., Some((8., 13., true))), -1.);
 }
