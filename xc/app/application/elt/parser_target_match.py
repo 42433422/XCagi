@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from app.application.elt.errors import EltError
-from app.application.elt.parser_structure import header_match_score
+from app.application.elt.parser_structure import assign_header_pairs
 from app.application.elt.parser_types import ParsedDataset
 
 
@@ -30,28 +30,14 @@ def covers_required_target_fields(
     required_fields = [field for field in get_adapter(target_type).fields if field.required]
     if not required_fields:
         return True
-    pairs = sorted(
-        (
-            (
-                header_match_score(header, (field.key, field.label, *field.aliases)),
-                field_index,
-                header_index,
-            )
-            for field_index, field in enumerate(required_fields)
-            for header_index, header in enumerate(dataset.headers)
-        ),
-        reverse=True,
+    pairs = assign_header_pairs(
+        dataset.headers,
+        [(field.key, field.label, *field.aliases) for field in required_fields],
+        minimum=minimum_score,
+        reverse_ties=True,
+        required_ranks=[0] * len(required_fields),
     )
-    matched_fields: set[int] = set()
-    used_headers: set[int] = set()
-    for score, field_index, header_index in pairs:
-        if score < minimum_score:
-            break
-        if field_index in matched_fields or header_index in used_headers:
-            continue
-        matched_fields.add(field_index)
-        used_headers.add(header_index)
-    return len(matched_fields) == len(required_fields)
+    return len(pairs) == len(required_fields)
 
 
 def row_target_field_coverage(dataset: ParsedDataset, target_type: str) -> tuple[int, int]:

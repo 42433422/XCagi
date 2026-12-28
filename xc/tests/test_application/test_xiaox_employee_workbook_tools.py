@@ -294,3 +294,22 @@ def test_non_ooxml_analysis_keeps_existing_reader_without_zip_audit(tmp_path, mo
     guard.assert_not_called()
     if suffix == ".xls":
         reader.assert_called_once_with(path, header=0)
+
+
+def test_reconciliation_preserves_amount_zero_missing_and_duplicate_keys():
+    from app.application.tools.workflow_tools.excel_operations import compare_frames
+
+    invoices = pd.DataFrame({"id": ["D001", "D002", "D003"], "amount": [1200, 850, 0]})
+    bank = pd.DataFrame({"id": ["D001", "D002", "D004"], "amount": [1180, 850, 110]})
+    expected = {
+        "action": "diff",
+        "only_in_left": {"count": 1},
+        "only_in_right": {"count": 1},
+        "rows_with_value_changes": {"count": 1},
+    }
+    assert compare_frames(invoices, bank, ["id"]) == expected
+    # Duplicate keys represent groups, not silently deduplicated rows.
+    duplicated = pd.concat([invoices.iloc[:1], invoices], ignore_index=True)
+    duplicate_result = compare_frames(duplicated, bank, ["id"])
+    assert duplicate_result["rows_with_value_changes"] == {"count": 2}
+    assert compare_frames(invoices, invoices.copy(), ["id"])["rows_with_value_changes"] == {"count": 0}

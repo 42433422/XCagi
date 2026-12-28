@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.application.elt.parser_structure import header_match_score
+from app.application.elt.parser_structure import assign_header_pairs
 from app.application.elt.parsers import ParsedDataset
 from app.application.elt.preview_confirmation import preview_revision
 from app.application.elt.service_support import dump_json, load_json
@@ -94,28 +94,17 @@ def suggest_mappings(dataset: ParsedDataset, adapter: TargetAdapter) -> list[dic
             (field, (field.key, field.label, *field.aliases, *shared_candidates))
         )
 
-    scored_pairs = sorted(
-        (
-            (
-                header_match_score(header, candidates),
-                0 if field.required else 1,
-                field_index,
-                header_index,
-            )
-            for field_index, (field, candidates) in enumerate(field_candidates)
-            for header_index, header in enumerate(dataset.headers)
-        ),
-        key=lambda item: (-item[0], item[1], item[2], item[3]),
+    pairs = assign_header_pairs(
+        dataset.headers,
+        [candidates for _field, candidates in field_candidates],
+        minimum=0.75,
+        reverse_ties=False,
+        required_ranks=[0 if field.required else 1 for field, _candidates in field_candidates],
     )
-    matched_by_field: dict[int, tuple[str, float]] = {}
-    used_headers: set[int] = set()
-    for score, _required_rank, field_index, header_index in scored_pairs:
-        if score < 0.75:
-            break
-        if field_index in matched_by_field or header_index in used_headers:
-            continue
-        matched_by_field[field_index] = (dataset.headers[header_index], score)
-        used_headers.add(header_index)
+    matched_by_field = {
+        field_index: (dataset.headers[header_index], score)
+        for score, field_index, header_index in pairs
+    }
 
     mappings: list[dict[str, Any]] = []
     transforms_for_type = {

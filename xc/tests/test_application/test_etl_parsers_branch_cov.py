@@ -1637,3 +1637,28 @@ def test_delivery_fingerprints_preserve_legacy_hashes_and_row_identity():
     before = [dict(row.values) for row in rows]
     _attach_delivery_fingerprints(list(reversed(rows)))
     assert [row.values for row in rows] == before
+
+
+def test_native_header_assignment_preserves_unicode_context_and_tie_order():
+    from app.application.elt.parser_structure import assign_header_pairs
+
+    headers = ["客户信息/名称", "名称", "Straße", "客户信息/名称"]
+    fields = [("客户名称",), ("名称",), ("STRASSE",)]
+    assert assign_header_pairs(
+        headers, fields, minimum=0.75, reverse_ties=False, required_ranks=[0, 1, 0]
+    ) == [(0.98, 2, 2), (0.98, 1, 1), (0.95, 0, 0)]
+    assert assign_header_pairs(
+        headers, fields, minimum=0.75, reverse_ties=True, required_ranks=[0, 1, 0]
+    ) == [(0.98, 2, 2), (0.98, 1, 1), (0.95, 0, 3)]
+
+def test_cached_row_classifier_preserves_unicode_and_footer_note_semantics():
+    from app.application.elt.parser_structure import RowClassifier
+
+    classifier = RowClassifier(["客户信息/名称", "数量", "价格"])
+    assert classifier.classify(["名称", "数量", "价格"]) == (True, False, "")
+    assert classifier.classify(["名称", "数量", "价格", "额外", "额外"]) == (False, False, "")
+    assert classifier.classify(["产品", 0, False]) == (False, False, "")
+    assert classifier.classify(["合计", 0]) == (False, True, "")
+    assert classifier.classify(["合", "计", 0]) == (False, True, "合 计 0")
+    assert classifier.classify(["备注：原文\n跨行"]) == (False, True, "备注：原文 跨行")
+    assert classifier.classify(["备注", "原文", "附加资料"]) == (False, False, "")
