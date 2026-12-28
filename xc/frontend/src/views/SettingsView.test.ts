@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import SettingsView from './SettingsView.vue'
+import { bindTutorialRouter, ensureRouteForStepThen } from '@/tutorial/runtime'
 
 vi.mock('@/utils/apiBase', () => ({
   apiFetch: vi.fn().mockResolvedValue({ ok: true, json: async () => ({ success: true, data: {} }) }),
@@ -55,6 +56,34 @@ describe('SettingsView.vue', () => {
       await flushPromises()
       expect(wrapper.get('#settings-group-about').isVisible()).toBe(true)
       expect(wrapper.get('#settings-group-account').isVisible()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      host.remove()
+    }
+  })
+
+  it('reveals the guided tour settings group before highlighting a card', async () => {
+    const router = makeRouter()
+    await router.push('/settings')
+    bindTutorialRouter(router)
+    const host = document.body.appendChild(document.createElement('div'))
+    const wrapper = mount(SettingsView, { attachTo: host, global: { plugins: [router], stubs: globalStubs } })
+    try {
+      await flushPromises()
+      for (const [targetSelector, group] of [
+        ['[data-tutorial-id="settings-intent"]', '#settings-group-intelligence'],
+        ['[data-tutorial-id="settings-basic"]', '#settings-group-system'],
+        ['[data-tour="settings-quick-recharge"]', '#settings-group-intelligence'],
+      ]) {
+        ensureRouteForStepThen({
+          id: 'settings-tour', title: '', description: '', actionType: 'observe',
+          routeName: 'settings', targetSelector,
+        }, () => {})
+        await flushPromises()
+        expect(wrapper.get(group).isVisible()).toBe(true)
+      }
+      expect((wrapper.get('#settings-model-payment').element as HTMLDetailsElement).open).toBe(true)
+      expect((wrapper.get('.settings-model-billing').element as HTMLDetailsElement).open).toBe(true)
     } finally {
       wrapper.unmount()
       host.remove()

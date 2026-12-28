@@ -888,6 +888,8 @@ describe('ChatView interactions', () => {
 
   it('侧边栏切换视图与打开发货记录派发全局事件', async () => {
     const wrapper = await mountChatView()
+    await wrapper.get('[data-tutorial-id="chat-side-panel-toggle"]').trigger('click')
+    await flushPromises()
     const listener = vi.fn()
     window.addEventListener('xcagi:switch-view', listener)
     await wrapper.get('.stub-switch-view').trigger('click')
@@ -1233,6 +1235,8 @@ describe('ChatView interactions', () => {
 
   it('拖动任务面板分隔条与重置会走布局逻辑', async () => {
     const wrapper = await mountChatView()
+    await wrapper.get('[data-tutorial-id="chat-side-panel-toggle"]').trigger('click')
+    await flushPromises()
     expect(wrapper.get('#view-chat').attributes('style')).toContain('--chat-right-pane-width')
     await wrapper.get('.stub-resize-start').trigger('click')
     await wrapper.get('.stub-resize-reset').trigger('click')

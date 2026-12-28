@@ -61,6 +61,24 @@ def test_root_runtime_checks_run_the_host_archive_and_postgres_suites():
         )
 
 
+def test_public_advisor_installs_the_repository_native_core():
+    root = yaml.safe_load((ROOT / ".github/workflows/engineering-checks.yml").read_text())
+    job = root["jobs"]["public-advisor-api"]
+    install = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Install the store and its repository packages"
+    )
+    assert not install.get("if") and not install.get("continue-on-error")
+    commands = install["run"].replace("\\\n", " ").splitlines()
+    command = next(line for line in commands if line.startswith("uv pip install --system "))
+    args = shlex.split(command)
+    assert "$packages/xcagi_core" in args
+    assert ".[web,dev,governance]" in args
+    assert 'packages="$GITHUB_WORKSPACE/xc/packages"' in commands
+    assert (ROOT / "xc/packages/xcagi_core/pyproject.toml").is_file()
+
+
 def test_root_business_workflow_requires_the_original_junit(tmp_path):
     job = yaml.safe_load((ROOT / ".github/workflows/engineering-checks.yml").read_text())["jobs"][
         "runtime-contracts"

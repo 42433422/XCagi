@@ -254,6 +254,7 @@ import { isAdminConsoleSpa } from '@/utils/adminConsoleUrl'
 const compactSettings = isAdminConsoleSpa()
 import { computed, onBeforeUnmount, onMounted, onActivated, ref, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
+import { TUTORIAL_REVEAL_SETTINGS_SECTION } from '@/tutorial/runtime'
 import { useAccountRuntimeStore } from '@/stores/accountRuntime'
 import { readStoredSidebarTheme, applySidebarTheme } from '@/utils/sidebarTheme'
 import HostModBridgeView from '@/components/HostModBridgeView.vue'
@@ -450,8 +451,7 @@ const {
   onAutoLaunchChange,
 } = useSettingsBasics()
 
-function scrollToSettingsSection() {
-  const section = String(route.query.section || '').trim()
+function revealSettingsSection(section: string, tutorial = false) {
   if (!section) return
   nextTick(() => {
     const el = document.getElementById(`settings-${section}`) || document.querySelector(`[data-tutorial-id="settings-${section}"]`)
@@ -463,11 +463,29 @@ function scrollToSettingsSection() {
       const parentDetails = el.closest('details.settings-card')
       if (parentDetails instanceof HTMLDetailsElement) parentDetails.open = true
     }
+    if (tutorial && section === MODEL_SERVICE_SECTION) {
+      const billing = el?.querySelector('details.settings-model-billing')
+      if (billing instanceof HTMLDetailsElement) billing.open = true
+    }
     void nextTick(() => el?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
   })
 }
 
+function scrollToSettingsSection() {
+  revealSettingsSection(String(route.query.section || '').trim())
+}
+
+function revealTutorialSettingsSection(event: Event) {
+  if (route.name !== 'settings') return
+  const section = (event as CustomEvent<unknown>).detail
+  if (typeof section === 'string' && ['intent', 'basic', MODEL_SERVICE_SECTION].includes(section)) {
+    revealSettingsSection(section, true)
+  }
+}
+
 watch(() => route.query.section, scrollToSettingsSection)
+onMounted(() => window.addEventListener(TUTORIAL_REVEAL_SETTINGS_SECTION, revealTutorialSettingsSection))
+onBeforeUnmount(() => window.removeEventListener(TUTORIAL_REVEAL_SETTINGS_SECTION, revealTutorialSettingsSection))
 
 const preparePage = useStartupPageReady(async current => {
   persyLoading.value = true

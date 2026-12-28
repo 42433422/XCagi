@@ -1517,26 +1517,39 @@ class TestSeedIndustryMod:
         assert result["success"] is False
         assert result["status"] == "invalid"
 
-    def test_already_present_load_exception(self, tmp_path: Path, monkeypatch):
+    @pytest.mark.parametrize("outcome", ["false", "exception", "loaded"])
+    @pytest.mark.parametrize("switch", [False, True])
+    def test_already_present_load_result(self, tmp_path: Path, monkeypatch, outcome, switch):
         mods_root_path = tmp_path / "mods"
         dst = mods_root_path / "coating-industry"
         dst.mkdir(parents=True)
         (dst / "manifest.json").write_text('{"id":"coating-industry"}')
+        calls = []
 
         class FakeMM:
             mods_root = str(mods_root_path)
 
             def load_mod(self, mod_id: str) -> bool:
-                raise OSError("load fail")
+                if outcome == "exception":
+                    raise OSError("load fail")
+                return outcome == "loaded"
 
-            def unload_mod(self, mod_id: str) -> bool:
-                return True
+        def deactivate(mod_id, **kwargs):
+            calls.append(mod_id)
+            return [{"mod_id": "old-industry"}]
 
         monkeypatch.setattr("app.infrastructure.mods.mod_manager.get_mod_manager", lambda: FakeMM())
-        result = seed_industry_mod("涂料")
-        assert result["success"] is True
-        assert result["status"] == "already_present"
-        assert result["loaded"] is False
+        monkeypatch.setattr(
+            "app.mod_sdk.industry_seed.deactivate_other_open_industry_mods", deactivate
+        )
+        result = seed_industry_mod("涂料", deactivate_others=switch)
+        loaded = outcome == "loaded"
+        assert result["success"] is loaded
+        assert result["loaded"] is loaded
+        assert result["status"] == ("already_present" if loaded else "seeded_load_failed")
+        assert calls == (["coating-industry"] if loaded and switch else [])
+        assert result["deactivated"] == ([{"mod_id": "old-industry"}] if loaded and switch else [])
+        assert dst.is_dir()
 
     def test_pool_missing(self, tmp_path: Path, monkeypatch):
         mods_root_path = tmp_path / "mods"
