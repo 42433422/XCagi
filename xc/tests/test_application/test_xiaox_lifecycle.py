@@ -64,7 +64,7 @@ def test_replay_checks_saved_receipt_without_rehashing_private_body(monkeypatch)
     from app.infrastructure.xiaox import lifecycle as journal
 
     args = {"params": ["private"]}
-    fact, native = journal._event_fact(_notice("item/completed", type="mcpToolCall", arguments=args))
+    fact, native = journal._event_fact(_notice("item/completed", "completed", type="mcpToolCall", arguments=args))
     args["params"].clear()
     assert native["arguments"]["params"] == ["private"]
     assert "private" not in str(fact)
