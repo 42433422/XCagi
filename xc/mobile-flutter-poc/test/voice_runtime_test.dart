@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'fixtures/speech_probe.dart';
+
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:waveform_flutter/waveform_flutter.dart';
 import 'package:xcagi_flutter_poc/src/data/mobile_repository.dart';
 import 'package:xcagi_flutter_poc/src/features/call/voice_call_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/voice/voice_input_sheet.dart';
@@ -22,6 +26,10 @@ const _conversation = ConversationItem(
 );
 
 class _CallRepository extends MobileRepository {
+  final speech = SpeechProbe();
+  @override
+  SpeechOutput createSpeechOutput() => speech.output();
+
   final pending = Completer<String>();
   final requests = <String>[];
   @override
@@ -46,39 +54,21 @@ class _CallRepository extends MobileRepository {
 
 class _VoiceChannels {
   static const speech = MethodChannel('plugin.csdcorp.com/speech_to_text');
-  static const tts = MethodChannel('flutter_tts');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final speechCalls = <String>[];
-  final ttsCalls = <String>[];
   String? failSpeechMethod;
   bool ready = true;
-  final spoken = <String>[];
-  dynamic rate;
   final locales = <String>[];
-  Completer<int>? speaking;
   Future<void> words(String text, {bool partial = false}) => emit(
       'textRecognition',
       jsonEncode(SpeechRecognitionResult.init(
               [SpeechRecognitionWords(text, null, 1)],
               partial ? ResultType.partial : ResultType.finalResult)
           .toJson()));
-  bool failTtsStop = false;
   Completer<bool>? delayedInitialization;
 
   void install() {
-    messenger.setMockMethodCallHandler(tts, (call) async {
-      ttsCalls.add(call.method);
-      if (call.method == 'setSpeechRate') rate = call.arguments;
-      if (call.method == 'speak') {
-        spoken.add(call.arguments as String);
-        return speaking?.future ?? 1;
-      }
-      if (failTtsStop && call.method == 'stop') {
-        throw PlatformException(code: 'service_unavailable');
-      }
-      return 1;
-    });
     messenger.setMockMethodCallHandler(speech, (call) async {
       speechCalls.add(call.method);
       if (call.method == 'listen') {
@@ -102,7 +92,6 @@ class _VoiceChannels {
 
   void dispose() {
     messenger.setMockMethodCallHandler(speech, null);
-    messenger.setMockMethodCallHandler(tts, null);
   }
 }
 
@@ -160,6 +149,74 @@ void main() {
     return finger;
   }
 
+  final meter = find.byKey(const ValueKey('voice-input-level'));
+  final bars = find.descendant(of: meter, matching: find.byType(WaveFormBar));
+
+  testWidgets('hold meter follows native levels, settles and clears on release',
+      (tester) async {
+    final sent = <String>[];
+    final finger = await hold(tester, sent);
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    final button = find.text('松开发送 · 上滑取消');
+    final position = tester.getCenter(button);
+    expect(tester.getBottomLeft(meter).dy, lessThan(position.dy));
+    double centerHeight() => tester.getSize(bars.at(12)).height;
+    final silent = centerHeight();
+    await channels.emit('notifyStatus', 'listening');
+    await channels.emit('soundLevelChange', ios ? -65.0 : -2.0);
+    await tester.pump();
+    expect(centerHeight(), silent);
+    await channels.emit('soundLevelChange', ios ? -37.0 : 4.0);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 76));
+    final medium = centerHeight();
+    expect(medium, greaterThan(silent));
+    await channels.emit('soundLevelChange', ios ? -15.0 : 11.0);
+    await tester.pump(const Duration(milliseconds: 4));
+    await tester.pump(const Duration(milliseconds: 76));
+    expect(centerHeight(), greaterThan(medium));
+    expect(tester.getSize(bars.at(11)).height, greaterThan(silent));
+    expect(tester.getCenter(button), position);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(bars.evaluate().every((e) => e.size!.height == silent), isTrue);
+    await channels.words('订单', partial: true);
+    await tester.pump();
+    expect(find.text('订单'), findsOneWidget);
+    await finger.up();
+    await tester.pump();
+    expect(meter, findsNothing);
+    await channels.emit('soundLevelChange', 8.0);
+    await channels.words('订单');
+    await tester.pumpAndSettle();
+    expect(meter, findsNothing);
+    expect(sent, ['订单']);
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('dragging to cancel or leaving the app clears voice levels',
+      (tester) async {
+    final sent = <String>[];
+    final finger = await hold(tester, sent);
+    await channels.emit('notifyStatus', 'listening');
+    await channels.emit('soundLevelChange', 9.0);
+    await tester.pump();
+    await finger.moveBy(const Offset(0, -90));
+    await tester.pump();
+    expect(meter, findsNothing);
+    await finger.moveBy(const Offset(0, 90));
+    await tester.pump();
+    expect(tester.getSize(bars.at(12)).height, 4);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(meter, findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await finger.up();
+    await tester.pumpAndSettle();
+    expect(sent, isEmpty);
+  });
+
   testWidgets('partial transcription stays a draft without a native final',
       (tester) async {
     final sent = <String>[], drafts = <String>[];
@@ -205,10 +262,30 @@ void main() {
     repo.pending.complete('迟到的回复');
     await tester.pump();
     expect(repo.requests, ['查询订单']);
-    expect(channels.spoken, isEmpty);
+    expect(repo.speech.played, isEmpty);
     expect(find.text('已静音'), findsOneWidget);
     await tester.tap(find.text('挂断'));
     await tester.pumpAndSettle();
+  });
+
+  test('stopping during synthesis cancels both prefetched clips without playback', () async {
+    final requests = <String>[];
+    final cancelled = <String>[];
+    final ready = Completer<void>();
+    final pending = Completer<Never>();
+    final speech = SpeechOutput((text, cancel) {
+      requests.add(text);
+      cancel.then((_) => cancelled.add(text));
+      if (requests.length == 2) ready.complete();
+      return pending.future;
+    }, play: (_, __) async => fail('cancelled speech must not play'));
+    final read = speech.read('中文' * 100, () => true, Completer<void>().future);
+    await ready.future;
+    await speech.stop();
+    await read;
+    expect(requests.map((s) => s.length), [14, 64]);
+    expect(cancelled, requests);
+    pending.completeError(StateError('late synthesis failure'));
   });
 
   testWidgets('long Mandarin replies speak once per chunk and resume listening',
@@ -221,10 +298,11 @@ void main() {
     await tester.pump();
     repo.pending.complete('**示例**。' * 105);
     await tester.pump();
-    expect(channels.rate, 0.5);
     expect(channels.locales, ['zh_CN', 'zh_CN']);
-    expect(channels.spoken.length, greaterThan(1));
-    expect(channels.spoken.join(), '示例。' * 105);
+    expect(repo.speech.played.length, greaterThan(1));
+    expect(repo.speech.played.first.length, lessThanOrEqualTo(14));
+    expect(repo.speech.played.every((part) => part.length <= 64), isTrue);
+    expect(repo.speech.played.join().replaceAll(' ', ''), '示例' * 105);
     expect(channels.speechCalls.where((c) => c == 'listen'), hasLength(2));
     expect(repo.requests, ['介绍一下产品']);
     await tester.tap(find.text('挂断'));
@@ -234,16 +312,17 @@ void main() {
   testWidgets('background stops playback and requires explicit unmute',
       (tester) async {
     final repo = _CallRepository();
-    channels.speaking = Completer<int>();
+    repo.speech.gate = Completer<void>();
     await openCall(tester, repo);
     await channels.words('朗读');
     repo.pending.complete('内容' * 180);
     await tester.pump();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    channels.speaking!.complete(1);
+    repo.speech.gate!.complete();
+    expect(repo.speech.requested, hasLength(3));
     await tester.pump();
-    expect(channels.spoken, hasLength(1));
+    expect(repo.speech.played, hasLength(1));
     expect(find.text('已静音'), findsOneWidget);
     expect(channels.speechCalls.where((c) => c == 'listen'), hasLength(1));
     await tester.tap(find.text('挂断'));
@@ -260,7 +339,7 @@ void main() {
       await tester.pump();
       expect(repo.requests.last, '测试第$n轮');
       expect(repo.requests, hasLength(n));
-      expect(channels.spoken, hasLength(n));
+      expect(repo.speech.played, hasLength(n));
       expect(channels.locales, hasLength(n + 1));
     }
     await tester.tap(find.text('挂断'));
@@ -287,7 +366,6 @@ void main() {
     testWidgets('$failure ends the call with a usable exit', (tester) async {
       channels.failSpeechMethod = failure;
       channels.ready = failure != 'unavailable';
-      channels.failTtsStop = true;
       await openCall(tester);
       expect(tester.takeException(), isNull);
       expect(find.text('正在接通…'), findsNothing);

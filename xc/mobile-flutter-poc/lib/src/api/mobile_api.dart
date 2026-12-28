@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data' show BytesBuilder;
 import 'package:mime/mime.dart' show lookupMimeType;
 
 import 'package:cryptography/cryptography.dart' show Hmac, SecretKey;

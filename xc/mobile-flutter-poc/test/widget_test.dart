@@ -4,7 +4,9 @@ import 'dart:convert';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
+import 'fixtures/speech_probe.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_models.dart';
@@ -56,12 +58,16 @@ import 'package:xcagi_flutter_poc/src/widgets/we_ui.dart';
 import 'fixtures/ai_group_snapshot.dart';
 import 'fixtures/demo_data.dart';
 
+late SpeechProbe _speech;
+
 void main() {
   final lightLogo = find.image(const AssetImage(appLauncherForegroundAsset));
   TestWidgetsFlutterBinding.ensureInitialized();
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
   setUp(MobileProductSkuConfig.resetRemoteSku);
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    _speech = SpeechProbe();
     // 聊天缓存/待发送队列在 Drift；widget 测试注入内存库，避免真实数据库文件。
     final store = MobileOfflineStore.forExecutor(NativeDatabase.memory());
     await store.ensureReady();
@@ -2574,6 +2580,53 @@ void main() {
     expect(find.text('稍后'), findsNothing);
   });
 
+  testWidgets('login rotates only the last phrase and stops on password entry',
+      (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: AuthScreen()));
+    await tester.pumpAndSettle();
+    final prefix = find.text('让 AI 成为你的');
+    final login = find.text('密码登录');
+    final origin = tester.getRect(prefix);
+    final button = tester.getRect(login);
+    expect(find.text('工作搭档'), findsOneWidget);
+    for (final role in ['会议助手', '创作伙伴', '工作搭档']) {
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.getRect(prefix), origin);
+      expect(tester.getRect(login), button);
+      await tester.pumpAndSettle();
+      expect(find.text(role), findsOneWidget);
+    }
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 8));
+    expect(prefix, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('login respects reduced motion with large text on a small screen',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(const MaterialApp(
+      home: MediaQuery(
+        data: MediaQueryData(
+          disableAnimations: true,
+          textScaler: TextScaler.linear(1.5),
+        ),
+        child: AuthScreen(),
+      ),
+    ));
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('工作搭档'), findsOneWidget);
+    expect(find.text('会议助手'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('login shows a single white wordmark in either host theme', (tester) async {
     for (final dark in [false, true]) {
       await tester.pumpWidget(MaterialApp(
@@ -2632,10 +2685,15 @@ void main() {
 
     await tester.tap(find.text('账号注册'));
     await tester.pumpAndSettle();
-    expect(opened, [
-      Uri.parse('https://xiu-ci.com/market/register?source=xcagi-mobile'),
-    ]);
+    expect(opened, isEmpty);
     expect(find.byType(DesktopToolWebViewScreen), findsNothing);
+    expect(find.text('创建账号'), findsOneWidget);
+    await tester.tap(find.text('自动生成账号和初始密码'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, startsWith('xc_'));
+    expect(tester.widget<TextField>(find.byType(TextField).at(1)).obscureText, isTrue);
+    await tester.tap(find.text('返回登录'));
+    await tester.pumpAndSettle();
 
     expect(find.text('请输入手机号'), findsNothing);
     expect(find.text('验证码'), findsNothing);
@@ -3615,6 +3673,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(_speech.played, isEmpty);
 
     expect(find.text('专属客服'), findsOneWidget);
     expect(find.text('客服在线'), findsOneWidget);
@@ -3630,6 +3689,7 @@ void main() {
 
     expect(find.text('我需要帮助'), findsOneWidget);
     expect(find.text('我来处理'), findsOneWidget);
+    expect(_speech.played, ['我来处理']);
   });
 
   testWidgets('customer service chat follows Flutter dark theme tokens', (
@@ -4056,6 +4116,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(_speech.played, isEmpty);
 
     await tester.tap(find.byTooltip('更多工具'));
     await tester.pumpAndSettle();
@@ -4074,6 +4135,7 @@ void main() {
     expect(repository.groupPostCalls.single['context'], {
       'tool_action': 'dispatch_task',
     });
+    expect(_speech.played, ['收到 开始协作']);
   });
 
   testWidgets('AI group followup sends Flutter default acceptance prompt', (
@@ -5556,6 +5618,8 @@ class _GroupCatalogSessionApi extends MobileApiClient {
 
 class _FakeRealtimeRepository extends MobileRepository {
   _FakeRealtimeRepository({super.client});
+  @override
+  SpeechOutput createSpeechOutput() => _speech.output();
 
   final List<Map<String, String>> gitOperations = [];
   final List<Map<String, Object?>> groupPostCalls = [];

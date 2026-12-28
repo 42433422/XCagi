@@ -273,24 +273,22 @@ describe('industryPresets constants and functions', () => {
   })
 
   describe('getIndustryWelcomeMarkdown', () => {
-    it('returns markdown with welcome intro', () => {
+    it('greets as 小C in natural conversational text', () => {
       const md = getIndustryWelcomeMarkdown('通用')
-      expect(md).toContain(INDUSTRY_PRESETS['通用'].welcomeIntro)
+      expect(md).toContain('你好，我是小C')
+      expect(isIndustryWelcomePlainText(md)).toBe(true)
     })
 
-    it('contains bullet points', () => {
+    it('has no bullet list or stiff prompt tail', () => {
       const md = getIndustryWelcomeMarkdown('通用')
-      expect(md).toContain('- ')
+      expect(md).not.toContain('- ')
+      expect(md).not.toContain('请说出需求')
+      expect(md).not.toContain('业务助手')
     })
 
-    it('contains 请说出需求', () => {
-      const md = getIndustryWelcomeMarkdown('通用')
-      expect(md).toContain('请说出需求')
-    })
-
-    it('works for unknown id (fallback to 通用)', () => {
-      const md = getIndustryWelcomeMarkdown('unknown')
-      expect(md).toContain(INDUSTRY_PRESETS['通用'].welcomeIntro)
+    it('works for industry preset and unknown id fallback', () => {
+      expect(getIndustryWelcomeMarkdown('饰品包装')).toContain('你好，我是小C')
+      expect(getIndustryWelcomeMarkdown('unknown')).toContain('你好，我是小C')
     })
   })
 

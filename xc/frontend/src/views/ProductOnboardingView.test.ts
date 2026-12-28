@@ -157,6 +157,24 @@ describe('ProductOnboardingView.vue', () => {
     wrapper.unmount()
   })
 
+  it('stays on the host-pack configuration step until user confirms even when baseline is ready', async () => {
+    vi.mocked(fetchIndustryBaseline).mockResolvedValue({ baseline_ready: true, groups: [] } as any)
+    const router = makeRouter()
+    await router.push({ path: '/onboarding', query: { step: 'host-pack', company: '示例公司' } })
+    await router.isReady()
+    const wrapper = mount(ProductOnboardingView, {
+      global: { plugins: [router], stubs: { RouterLink: true } },
+    })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('product-onboarding')
+    expect(router.currentRoute.value.query.step).toBe('host-pack')
+    expect(wrapper.text()).toContain('的配置方案')
+    expect(localStorage.getItem(LS_PRODUCT_FLOW_COMPLETED)).not.toBe('1')
+    wrapper.unmount()
+  })
+
   it('waits for user clicks instead of auto-advancing the welcome intro', async () => {
     vi.useFakeTimers()
     try {

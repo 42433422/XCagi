@@ -61,6 +61,7 @@ class _MarketListScreenState extends State<MarketListScreen> {
   bool employees = false, installedOnly = false, loading = true;
   String error = '', working = '';
   List<MarketCapability> items = [];
+  Set<String> nativeModuleIds = {};
   int request = 0, category = 0;
   String _category(MarketCapability item) => _marketCategory(item, employees: employees);
 
@@ -83,6 +84,7 @@ class _MarketListScreenState extends State<MarketListScreen> {
     setState(() {
       loading = true;
       error = '';
+      nativeModuleIds = {};
     });
     try {
       if (generation != repo.client.authGeneration) {
@@ -90,7 +92,25 @@ class _MarketListScreenState extends State<MarketListScreen> {
       }
       final rows = await repo.loadMarketCapabilities(employees: employees);
       if (!mounted || request != id) return;
+      final nativeIds = <String>{};
+      if (!employees && rows.any(installedModule) &&
+          !MobileConversationRuntimePolicy.isAdminAccountKind(repo.client.authenticatedAccountKind)) {
+        try {
+          final nav = await repo.loadWorkbench();
+          if (nav.accountKind == 'enterprise') {
+            nativeIds.addAll((nav.nativeModules ?? const <Map<String, Object?>>[])
+                .map((row) => row['id']).whereType<String>());
+          }
+        } catch (_) {
+          // Keep the market management entry available without claiming native support.
+        }
+      }
+      if (!mounted || request != id) return;
+      if (generation != repo.client.authGeneration) {
+        throw const MobileRepositoryException('账号已切换，请重新打开市场');
+      }
       items = rows;
+      nativeModuleIds = nativeIds;
       if (changed != null) {
         final found = rows.where((e) => e.id == changed.id).firstOrNull;
         final verified = found != null && _installed(found) != _installed(changed);
@@ -279,7 +299,7 @@ class _MarketListScreenState extends State<MarketListScreen> {
     final busy = working.isNotEmpty;
     final installed = _installed(item);
     final manage = busy || loading ? null : () => _detail(item);
-    final native = !employees && installedModule(item) &&
+    final native = !employees && installedModule(item) && nativeModuleIds.contains(item.id) &&
         !MobileConversationRuntimePolicy.isAdminAccountKind(repo.client.authenticatedAccountKind);
     final open = native && manage != null ? () => openModule(context, repo, item) : manage;
     return Material(

@@ -283,7 +283,6 @@ export function useProductOnboardingActions(
   const workspaceEntered = ref(false)
   async function createWorkspace() {
     if (workspaceEntered.value || bootstrapBusy.value || loading.value || finishing.value) return
-    autoEnterAttempted.value = true
     finishing.value = true
     try {
       if (!(await requireAccount())) return
@@ -328,30 +327,6 @@ export function useProductOnboardingActions(
     await nextTick()
     nav.launchFirstAiTask()
   }
-
-  const autoEnterAttempted = ref(false)
-  function maybeAutoEnterWorkspace() {
-    if (autoEnterAttempted.value) return
-    if (state.currentStep.value !== 'host-pack') return
-    if (state.fromTutorial.value || loginRequired.value || !baselineOk.value) return
-    if (loading.value || bootstrapBusy.value || finishing.value || state.companySaving.value) return
-    autoEnterAttempted.value = true
-    void createWorkspace()
-  }
-  watch(
-    () => [
-      state.currentStep.value,
-      baselineOk.value,
-      loginRequired.value,
-      state.fromTutorial.value,
-      loading.value,
-      bootstrapBusy.value,
-      finishing.value,
-      state.companySaving.value,
-    ],
-    () => { maybeAutoEnterWorkspace() },
-    { immediate: true },
-  )
 
   return {
     loginRequired,

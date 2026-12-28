@@ -255,7 +255,7 @@ export function pinnedAvatarText(entry: PinnedImEntry): string {
   return avatarText(entry.display_name)
 }
 
-/** 企业专属客服统一使用管理端小C头像。 */
+/** 企业专属客服统一使用小X头像（管理端小X悬浮球同款男管家图）。 */
 export const ENTERPRISE_CS_AVATAR_SRC = publicAssetUrl('ai-butler-male-avatar-v1.jpg')
 
 /** 账号池持久化头像；无自定义头像时从员工头像池按 id 稳定取图。 */
@@ -279,8 +279,9 @@ export function conversationAvatarSrc(conversation: ImConversationSummary): stri
   )
 }
 
-/** 固定入口：只有普通联系人（如企业专属客服）走账号头像；编制员工在列表层按序取图。 */
+/** 固定入口：企业专属客服固定用小X头像；普通联系人走账号头像；其余编制员工在列表层按序取图。 */
 export function pinnedContactAvatarSrc(entry: PinnedImEntry): string | null {
+  if (isEnterpriseDedicatedContact(entry)) return ENTERPRISE_CS_AVATAR_SRC
   if (
     isSuperEmployeeEntry(entry) ||
     isDutyEmployeeEntry(entry) ||
@@ -324,7 +325,7 @@ export function systemEntryDispatch(entry: SystemEmployeeEntry): string {
   return dutyContactLabel(entry.phone_channel)
 }
 
-export function isEnterpriseDedicatedContact(contact: ImContact): boolean {
+export function isEnterpriseDedicatedContact(contact: { is_enterprise_dedicated_cs?: boolean; username?: string | null }): boolean {
   return Boolean(contact.is_enterprise_dedicated_cs) || String(contact.username || '').trim().toLowerCase() === 'enterprise-cs'
 }
 

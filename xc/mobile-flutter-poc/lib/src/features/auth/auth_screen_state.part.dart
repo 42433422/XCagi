@@ -157,14 +157,7 @@ class _AuthScreenState extends State<AuthScreen> {
                       padding: EdgeInsets.only(
                           top: compact ? 32 : constraints.maxHeight * .12,
                           bottom: compact ? 90 : 145),
-                      child: Text('让 AI 成为你的工作搭档',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontSize: compact ? 22 : 26,
-                              height: 1.35,
-                              fontWeight: FontWeight.w700,
-                              shadows: const [Shadow(blurRadius: 12)])),
+                      child: _LoginTagline(compact: compact),
                     ),
                 ]),
                 if (_passwordPage) _form(colors),
@@ -236,7 +229,7 @@ class _AuthScreenState extends State<AuthScreen> {
       const SizedBox(height: 9),
       OutlinedButton(
         key: const ValueKey('android-register-link'),
-        onPressed: _openRegister,
+        onPressed: _loggingIn ? null : _openRegister,
         style: OutlinedButton.styleFrom(
             minimumSize: const Size.fromHeight(50),
             foregroundColor: Colors.white,
@@ -263,7 +256,7 @@ class _AuthScreenState extends State<AuthScreen> {
                     fontSize: 23)),
             TextButton(
               key: const ValueKey('android-register-link'),
-              onPressed: _openRegister,
+              onPressed: _loggingIn ? null : _openRegister,
               style: TextButton.styleFrom(
                   foregroundColor: colors.brand,
                   padding: const EdgeInsets.symmetric(horizontal: 4)),
@@ -435,7 +428,9 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _openRegister() async {
-    if (await openMarketRegistration(_openExternalUrl)) return;
-    if (mounted) setState(() => _error = '无法打开注册页面，请稍后重试');
+    final signedIn = await openNativeRegistration(Navigator.of(context), _repository,
+        onFirstUse: widget.onFirstUse, openExternalUrl: _openExternalUrl,
+        openLegalDocument: widget.openLegalDocument);
+    if (mounted && signedIn == true) widget.onDone?.call();
   }
 }

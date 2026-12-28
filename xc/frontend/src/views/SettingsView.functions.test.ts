@@ -943,7 +943,7 @@ describe('SettingsView functions – persyFoldMeta computed', () => {
     await nextTick()
     await new Promise((r) => setTimeout(r, 50))
     const vm = wrapper.vm as any
-    expect(vm.persyFoldMeta).toContain('复合身份')
+    expect(vm.persyFoldMeta).not.toContain('复合身份')
     expect(vm.persyFoldMeta).toContain('互动 42')
     wrapper.unmount()
   })
@@ -968,7 +968,8 @@ describe('SettingsView functions – persyFoldMeta computed', () => {
     await nextTick()
     await new Promise((r) => setTimeout(r, 50))
     const vm = wrapper.vm as any
-    expect(vm.persyFoldMeta).toContain('主身份')
+    expect(vm.persyFoldMeta).toContain('互动 5')
+    expect(vm.persyFoldMeta).not.toContain('主身份')
     wrapper.unmount()
   })
 })
@@ -1526,17 +1527,17 @@ describe('SettingsView functions – basicSettingsSummary computed', () => {
     vm.aiMode = 'online'
     vm.assistantName = '小智'
     await nextTick()
-    expect(vm.basicSettingsSummary).toContain('小智')
+    expect(vm.basicSettingsSummary).not.toContain('小智')
     wrapper.unmount()
   })
 
-  it('offline 模式返回助手名与离线模式', async () => {
+  it('offline 模式返回离线模式且不拼接助手名', async () => {
     const wrapper = await mountSettings()
     const vm = wrapper.vm as any
     vm.aiMode = 'offline'
     vm.assistantName = ''
     await nextTick()
-    expect(vm.basicSettingsSummary).toContain('修茈')
+    expect(vm.basicSettingsSummary).not.toContain('修茈')
     wrapper.unmount()
   })
 })
