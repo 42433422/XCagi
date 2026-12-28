@@ -835,9 +835,8 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
 def test_verified_employee_relay_finishes_without_another_native_turn(setup_runtime):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.runtime_receipts import verified_employee_reply
-    from tests.test_application.test_xiaox_runtime_completion import _invoke_receipt_basis
 
-    _, config = setup_runtime
+    invoke, _ = setup_runtime
     row = receipt()
     params = {"employee_id": "accountant", "task": "核对总账。"}
     invocation = {"tool_id": "employee", "action": "execute", "params": params}
@@ -873,8 +872,9 @@ def test_verified_employee_relay_finishes_without_another_native_turn(setup_runt
     request["digest"] = "stale"
     assert not verified_employee_reply(run, [row])
     request["digest"] = canonical_digest([row])
-    result = asyncio.run(_invoke_receipt_basis(
-        config, store, lambda *_: pytest.fail("重复调用模型"), prompt="员工说明"
+    result = asyncio.run(invoke(
+        store, SimpleNamespace(factory=lambda *_: pytest.fail("重复调用模型")),
+        system_prompt="员工说明", completion_mode="auto", runtime_config={"completion_basis": "receipts"},
     ))
     assert result["ok"] and result["output"] == answer["output"], result
     assert store.run.status == store.run.tool_calls[0].status == "completed"

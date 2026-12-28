@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -187,6 +188,41 @@ def test_account_runtime_inputs_uses_short_paths_and_preserves_legacy_state(tmp_
     assert legacy_settings.qualification_file.parent == legacy_ev
 
 
+def test_account_runtime_inputs_windows_ignores_legacy_long_paths(tmp_path, monkeypatch):
+    long_base = tmp_path / "Users" / "Administrator" / "AppData" / "Roaming" / "XCAGI" / "state"
+    long_base.mkdir(parents=True)
+    monkeypatch.setattr(configuration, "get_desktop_state_dir", lambda create=False: str(long_base))
+    monkeypatch.setattr(configuration, "os", types.SimpleNamespace(name="nt", environ=os.environ))
+
+    route = policy.ModelRoute(
+        base_url="https://gateway.example.com/v1",
+        model="deepseek-chat",
+        provider_id="deepseek",
+        upstream_vendor="deepseek",
+        context_window=65536,
+        max_output_tokens=4096,
+    )
+    connection = types.SimpleNamespace(platform_url="https://platform.example.com")
+    prepared = types.SimpleNamespace(connection=connection, route=route)
+    monkeypatch.setattr(configuration, "_account_connection", lambda owner: connection)
+    monkeypatch.setattr(configuration, "validate_demo_destination", lambda conn: None)
+    monkeypatch.setattr(configuration, "enterprise_model_for_actor", lambda owner: None)
+    monkeypatch.setattr(configuration, "_prepared_route", lambda conn, sel: prepared)
+    monkeypatch.setattr(configuration, "_model_route", lambda r: route)
+    host = {"git_sha": "a" * 40, "system": "Windows", "machine": "AMD64"}
+    monkeypatch.setattr(configuration, "qualification_host_identity", lambda: host)
+
+    scope_full = hashlib.sha256(b"https://platform.example.com\x0042").hexdigest()
+    host_key = hashlib.sha256(json.dumps(host, sort_keys=True).encode()).hexdigest()
+    legacy_root = long_base / "codex-runtime" / scope_full
+    (legacy_root / "qualifications" / route.identity / host_key).mkdir(parents=True)
+
+    settings, scope, _, _ = configuration._account_runtime_inputs("42")
+    assert scope == scope_full[:24]
+    assert settings.runtime_root.name == scope_full[:24]
+    assert settings.qualification_file.parent.parent.name == "q"
+
+
 def test_xiaox_transport_uses_short_scope_hash_and_preserves_legacy(tmp_path):
     cfg = transport.XiaoxTransportConfig(
         runtime_root=tmp_path,
@@ -207,6 +243,23 @@ def test_xiaox_transport_uses_short_scope_hash_and_preserves_legacy(tmp_path):
     legacy_dir.mkdir()
     t_legacy = transport.XiaoxTransport(cfg)
     assert t_legacy.runtime_dir == legacy_dir
+
+
+def test_xiaox_transport_windows_ignores_legacy_long_scope(tmp_path, monkeypatch):
+    monkeypatch.setattr(transport, "os", types.SimpleNamespace(name="nt"))
+    cfg = transport.XiaoxTransportConfig(
+        runtime_root=tmp_path,
+        scope_id="acct-42",
+        model="deepseek-chat",
+        provider_url="http://127.0.0.1:8000",
+        provider_token="prov-tok",
+        mcp_url="http://127.0.0.1:8001/mcp",
+        mcp_token="mcp-tok",
+        context_window=65536,
+    )
+    full_hash = hashlib.sha256(b"acct-42").hexdigest()
+    (tmp_path / full_hash).mkdir()
+    assert transport.XiaoxTransport(cfg).runtime_dir == tmp_path / full_hash[:24]
 
 
 def test_qualification_probe_skips_chmod_on_windows(tmp_path, monkeypatch):

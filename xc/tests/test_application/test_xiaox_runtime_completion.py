@@ -570,8 +570,8 @@ _LONG_RECEIPT_TASKS = {
 }
 
 
-def _receipt_basis_store(message):
-    store = Store(goal_kind="reply")
+def _receipt_basis_store(message, kind="reply"):
+    store = Store(goal_kind=kind)
     store.run.message = message
     store.run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto")
     requirements = None
@@ -581,7 +581,7 @@ def _receipt_basis_store(message):
         for item in requirements:
             if item["source_id"] == "request":
                 item.update(source=source, acceptance=source)
-    store.declare_goals(requirements, kind="reply")
+    store.declare_goals(requirements, kind=kind)
     return store
 
 
@@ -600,27 +600,10 @@ class _EvidenceTransport(Transport):
             yield item
 
 
-def _invoke_receipt_basis(config, store, factory, *, prompt="可信员工说明"):
-    return runtime.run_xiaox_agent(
-        run_id=store.run.run_id,
-        task=store.run.message,
-        system_prompt=prompt,
-        config=config,
-        binding_store=store,
-        transport_factory=factory,
-        completion_mode="auto",
-        runtime_config={
-            "provider_id": "qualified-provider",
-            "route_identity": "route-v1",
-            "completion_basis": "receipts",
-        },
-    )
-
-
 def _run_receipt_task(setup_runtime, store, events=None, **opts):
-    _, config = setup_runtime
+    invoke, _ = setup_runtime
     stream = Transport(store, events) if events is not None else _EvidenceTransport(store, **opts)
-    return asyncio.run(_invoke_receipt_basis(config, store, stream.factory)), stream
+    return asyncio.run(invoke(store, stream, completion_mode="auto", runtime_config={"completion_basis": "receipts"})), stream
 
 
 @pytest.mark.parametrize("text", ["", "   \n", None, "查询到 3 条销售记录。"])
@@ -801,3 +784,23 @@ def test_sandbox_link_needs_unambiguous_receipt():
     assert bind_office_links(link, [file]) == f"[下载]({file['uri']})"
     assert "sandbox:" not in bind_office_links(link, [])
     assert "](" not in bind_office_links(link, [file, dict(file, uri="other")])
+
+
+@pytest.mark.parametrize("case", ["recovered", "unmet", "write", "unknown", "pending", "no_progress"])
+def test_receipt_recovery_requires_original_goal_review(setup_runtime, case):
+    from tests.fixtures.xiaox_goal_review import receipt as effect
+
+    store = _receipt_basis_store("交付对账表和催收表", kind="write")
+    failed = receipt(status="unknown" if case == "unknown" else "failed", verified=False, success=False)
+    failed.update(call_id="earlier", read_only=case != "write")
+    failed["receipt"].update(verification={"accepted": False}, pending_approval=case == "pending")
+    store.rows = [effect("first", read_only=False), failed, effect("second", read_only=False)]
+    if case == "no_progress":
+        store.rows.append(store.rows.pop(1))
+    store.review_missing = case == "unmet"
+    result, stream = _run_receipt_task(setup_runtime, store, completed("已交付对账表和催收表。"))
+    assert result["ok"] is (case == "recovered")
+    assert len(stream.inputs) == 1
+    if result["ok"]:
+        assert store.run.metadata["runtime_goal_verification"]["accepted"]
+        assert result["business_receipts"][1]["state"] == "failed"

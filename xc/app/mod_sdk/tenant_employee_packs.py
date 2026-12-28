@@ -61,6 +61,18 @@ def mark_tenant_owned_pack(pack_id: str) -> None:
                 raise OSError("员工包归属记录未能核实")
 
 
+def unmark_tenant_owned_pack(pack_id: str) -> None:
+    pid = str(pack_id or "").strip()
+    path = _record_path()
+    if not pid or not path.exists():
+        return
+    with FileLock(str(path) + ".lock", timeout=5):
+        ids = _read_pack_ids(path)
+        if pid in ids:
+            ids.discard(pid)
+            write_receipt(path, {"pack_ids": sorted(ids)})
+
+
 def annotate_tenant_owned(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """给员工包行补充 ``tenant_owned``，供企业端注册表判断是否本企业员工。"""
     owned = tenant_owned_pack_ids()

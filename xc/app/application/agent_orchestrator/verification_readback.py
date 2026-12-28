@@ -408,6 +408,64 @@ def _employee_admission(run, step, call, output, context) -> dict[str, Any]:
     )
 
 
+def _verify_douyin_readback(step: Any, output: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """Independent read-only readback for Douyin tools; never replays a write action."""
+    from app.application.tools import douyin_tools
+
+    if step.action in {"send", "follow"}:
+        return _report("inconclusive", "result_verifier_unavailable", "host_registry")
+    if step.action == "contacts":
+        from app.application.douyin_reception import account
+        from app.domain.shared_services import kellai_binding_store as wallet
+
+        try:
+            scope, binding = account(context)
+            saved = wallet.chat_contacts(scope, binding)
+        except PermissionError:
+            return _report("inconclusive", "result_read_permission_unavailable", "douyin_contacts_store")
+        if step.params.get("operation") not in (None, "list"):
+            want = str(step.params.get("operation") or "")
+            try:
+                slugs = douyin_tools._slugs(dict(step.params or {}))
+            except ValueError:
+                slugs = []
+            ok = bool(slugs) and (
+                all(s in saved for s in slugs) if want == "add" else all(s not in saved for s in slugs)
+            )
+            if ok:
+                return _report("verified", "result_verified", "douyin_contacts_store", count=len(saved))
+            return _report("inconclusive", "result_readback_mismatch", "douyin_contacts_store")
+        observed = output.get("guests")
+        if isinstance(observed, list) and set(observed) == set(saved):
+            return _report("verified", "result_verified", "douyin_contacts_store", count=len(saved))
+        return _report("inconclusive", "result_readback_mismatch", "douyin_contacts_store")
+
+    try:
+        binding = _douyin_binding(context)
+    except PermissionError:
+        return _report("inconclusive", "result_read_permission_unavailable", "douyin_desktop_status")
+    ack = douyin_tools._invoke_desktop(binding, "status", {}, 20.0, context)
+    if ack.get("success") is not True:
+        return _report("inconclusive", "verification_source_unavailable", "douyin_desktop_status")
+    if step.action == "status":
+        return _report("verified", "result_verified", "douyin_desktop_status", running=ack.get("running"))
+    if step.action == "start":
+        if ack.get("running") is True:
+            return _report("verified", "result_verified", "douyin_desktop_status", running=True)
+        return _report("inconclusive", "result_readback_mismatch", "douyin_desktop_status")
+    if step.action == "stop":
+        if ack.get("running") is False and ack.get("listening") is False:
+            return _report("verified", "result_verified", "douyin_desktop_status", running=False)
+        return _report("inconclusive", "result_readback_mismatch", "douyin_desktop_status")
+    return _report("inconclusive", "result_verifier_unavailable", "host_registry")
+
+
+def _douyin_binding(context: dict[str, Any]) -> str:
+    from app.application.douyin_reception import account
+
+    return account(context)[1]
+
+
 def verify_independent_result(
     *, run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
@@ -495,10 +553,13 @@ def verify_independent_result(
     if not (
         declared or resolved or transaction_reader or surface_action or employee
         or development or employee_assignments or employee_canonical or employee_completion
+        or step.tool_id == "douyin"
     ):
         return _report("inconclusive", "result_verifier_unavailable", "host_registry")
     if not _scope_matches(run, step, call, context):
         return _report("failed", "result_scope_mismatch", "task_scope")
+    if step.tool_id == "douyin":
+        return _verify_douyin_readback(step, output, context)
     if employee and output.get("employee_id", employee) != employee:
         return _report("failed", "result_employee_mismatch", "task_scope")
     try:

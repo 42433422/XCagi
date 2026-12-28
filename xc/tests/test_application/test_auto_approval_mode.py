@@ -13,13 +13,7 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 def _step(tool_id: str = "employee", action: str = "execute", risk: str = "medium") -> AgentStep:
-    return AgentStep(
-        node_id="n1",
-        tool_id=tool_id,
-        action=action,
-        risk=risk,
-        idempotent=False,
-    )
+    return AgentStep(node_id="n1", tool_id=tool_id, action=action, risk=risk, idempotent=False)
 
 
 def test_medium_write_step_still_waits_without_auto_mode():
@@ -133,7 +127,8 @@ def test_primary_admin_policy_uses_live_host_designation_and_full_mode(monkeypat
     assert decide(_step(), ctx, preview=True) is None
 
 
-def test_verified_enterprise_founder_approval_is_scoped_and_revocable(trusted_actor):
+@pytest.mark.parametrize("tenant_id", ["8", 8])
+def test_verified_enterprise_founder_approval_is_scoped_and_revocable(trusted_actor, tenant_id):
     from app.application.tenant_rbac_app_service import bind_verified_market_identity
     from app.db.models import Tenant, User, UserSession
     from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
@@ -149,11 +144,12 @@ def test_verified_enterprise_founder_approval_is_scoped_and_revocable(trusted_ac
     bind_verified_market_identity(user_id=31, market_username="founder", market_user_id=72,
                                   market_is_enterprise=True, market_is_admin=False)
     binding = bind_agent_actor_scope(session_id=owner.session_id, user_id="31")
-    ctx = dict(owner.context, _actor_authorization=binding, chat_approval_mode="full")
+    ctx = dict(owner.context, tenant_id=tenant_id, _actor_authorization=binding, chat_approval_mode="full")
     decide = RunRepair.auto_execution_decision
     for step in (_step("excel_analysis", "export"), _step("generate_office_document"), _step()):
         assert decide(step, ctx, preview=True)["decision"] == "auto_approved"
         assert decide(step, dict(ctx, chat_approval_mode="manual"), preview=True) is None
+        assert decide(step, dict(ctx, tenant_id=9), preview=True) is None
     assert decide(_step("system_maintenance", "enable_startup"), ctx, preview=True) is None
     with owner.factory.begin() as db:
         db.get(UserSession, owner.session_row_id).market_is_enterprise = False

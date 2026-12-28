@@ -50,6 +50,11 @@ contextBridge.exposeInMainWorld('xcagiDesktop', {
     ? (nonce: string) => ipcRenderer.invoke('xcagi:confirm-local-control', nonce) : undefined,
   reception: process.argv.includes('--xcagi-main-workspace')
     ? (data: Record<string, string>) => ipcRenderer.invoke('xcagi:reception', data) : undefined,
+  receptionEvent: (callback: (payload: Record<string, unknown>) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: Record<string, unknown>) => callback(payload)
+    ipcRenderer.on('xcagi:reception-event', listener)
+    return () => { ipcRenderer.removeListener('xcagi:reception-event', listener) }
+  },
   wechatReception: process.argv.includes('--xcagi-main-workspace')
     ? (data: Record<string, unknown>) => ipcRenderer.invoke('xcagi:wechat-reception', data) : undefined,
   wechatEvent: (callback: (payload: Record<string, unknown>) => void) => {

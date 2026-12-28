@@ -408,7 +408,7 @@ def test_reconcile_inbox_releases_stale_watching_rows(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel", ["comment", "guest"])
+@pytest.mark.parametrize("channel", ["comment", "guest", "fan"])
 async def test_public_channel_never_opens_private_chat(monkeypatch, channel):
     from contextlib import nullcontext
 

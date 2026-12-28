@@ -472,9 +472,8 @@ def test_delivery_scope_projection_preserves_saved_identity(context, expected_se
 def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime, corrected):
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
     from app.domain.task_lifecycle.runtime_receipts import employee_numeric_conflicts
-    from tests.test_application.test_xiaox_runtime_completion import _invoke_receipt_basis
 
-    _, config = setup_runtime
+    invoke, _ = setup_runtime
     monthly = "|月份|应有期末|\n|---|---|\n" + "".join(f"|{n}月|{n * 100}|\n" for n in range(1, 13))
     bad = monthly + "\n|季度|应有期末|\n|---|---|\n|一季度|300|\n|二季度（4–6月）|500|\n\n1,000.00 × 25% ≈ 251.00"
     good = bad.replace("月）|500", "月）|600").replace("251.00", "250.00")
@@ -494,7 +493,9 @@ def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime,
     goal = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
     transport = Answers(store)
-    result = asyncio.run(_invoke_receipt_basis(config, store, transport.factory, prompt="复核报表"))
+    result = asyncio.run(invoke(
+        store, transport, system_prompt="复核报表", completion_mode="auto", runtime_config={"completion_basis": "receipts"}
+    ))
     assert len(transport.inputs) == 2 and "numeric_conflict" in transport.inputs[1]
     assert result["ok"] is corrected and bad not in result["output"]
     if corrected:
