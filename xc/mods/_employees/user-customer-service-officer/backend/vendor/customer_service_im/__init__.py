@@ -3,6 +3,7 @@
 from .core import (
     clean_group_title,
     default_im_config,
+    draft_customer_reply,
     handle_im_turn,
     im_status,
     is_excluded_contact,
@@ -16,6 +17,7 @@ from .core import (
 __all__ = [
     "clean_group_title",
     "default_im_config",
+    "draft_customer_reply",
     "handle_im_turn",
     "im_status",
     "is_excluded_contact",
