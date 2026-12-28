@@ -1,6 +1,7 @@
 //! Reconcile by committed identity before considering local order, as in
 //! Codex history/reconciled_retained_context. XCAGI has separate evidence
 //! families and the locked SQL run is the only source of committed ordinals.
+pub mod evidence;
 use indexmap::IndexMap;
 use std::hash::Hash;
 
@@ -445,6 +446,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        evidence::register(m)?;
         m.add_function(wrap_pyfunction!(check_plan, m)?)?;
         m.add_function(wrap_pyfunction!(check_history, m)?)?;
         m.add_function(wrap_pyfunction!(check_results, m)?)?;

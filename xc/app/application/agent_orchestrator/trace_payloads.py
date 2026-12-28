@@ -31,6 +31,11 @@ _MAX_TRACE_LIST_ITEMS = 20
 _MAX_TRACE_DICT_ITEMS = 40
 
 
+def _event_fields(record: Any, *keys: str) -> dict[str, Any]:
+    """Project only the declared public fields. Never publish the full record metadata."""
+    return {key: getattr(record, key) for key in keys}
+
+
 def _trace_safe_value(value: Any, *, depth: int = 0) -> Any:
     # Non-finite numbers are not JSON values; keep the display fact unknown.
     if isinstance(value, float) and not math.isfinite(value):

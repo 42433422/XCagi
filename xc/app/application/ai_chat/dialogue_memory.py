@@ -29,7 +29,14 @@ from app.domain.shared_services.conversation_service import (
     read_chat_metadata,
 )
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
-from app.domain.task_lifecycle.execution_mode import CONVERSATION_KEY
+from app.domain.task_lifecycle.execution_mode import (
+    CONTEXT_KEY,
+    CONVERSATION_KEY,
+    ExecutionModeError,
+    normalize_mode,
+    tighten,
+    turn_mode,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -116,28 +123,11 @@ def apply_turn_execution_mode(
     data: MutableMapping[str, Any], context: MutableMapping[str, Any], text: str = ""
 ) -> str:
     """Resolve the persisted mode; request fields may tighten, only the user may release."""
-    from app.domain.task_lifecycle.execution_mode import (
-        CONTEXT_KEY,
-        ExecutionModeError,
-        normalize_mode,
-        requested_mode_from_text,
-        tighten,
-    )
-
     stored = normalize_mode(data.get(CONVERSATION_KEY))
-    explicit = requested_mode_from_text(text)
-    if stored == "plan" and explicit == "execute":
-        mode = "execute"
-    elif explicit is None:
-        try:
-            mode = tighten(stored, context.get(CONTEXT_KEY))
-        except ExecutionModeError as exc:
-            raise ConversationRevisionError(str(exc)) from exc
-    else:
-        try:
-            mode = tighten(stored, explicit)
-        except ExecutionModeError as exc:
-            raise ConversationRevisionError(str(exc)) from exc
+    try:
+        mode = turn_mode(stored, context.get(CONTEXT_KEY), text)
+    except ExecutionModeError as exc:
+        raise ConversationRevisionError(str(exc)) from exc
     data[CONVERSATION_KEY] = mode
     context[CONTEXT_KEY] = mode
     return mode
@@ -145,11 +135,6 @@ def apply_turn_execution_mode(
 
 def set_execution_mode(context: MutableMapping[str, Any], mode: str) -> str:
     """Explicit host action for entering plan mode or releasing it for one conversation."""
-    from app.domain.task_lifecycle.execution_mode import (
-        CONTEXT_KEY,
-        normalize_mode,
-    )
-
     resolved = normalize_mode(mode)
     key = conversation_key(context)
     if key:
@@ -163,8 +148,6 @@ def set_execution_mode(context: MutableMapping[str, Any], mode: str) -> str:
 
 def attach_execution_mode(context: MutableMapping[str, Any]) -> str:
     """Read-only binding for entry points that do not persist a chat turn."""
-    from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, tighten
-
     key = conversation_key(context)
     if not key:
         context[CONTEXT_KEY] = "execute"

@@ -741,11 +741,10 @@ def test_summarize_output_item_no_text_fields_skipped() -> None:
 
 
 def test_summarize_truncates_long_text() -> None:
-    long_text = "x" * 500
-    result = {"outputs": [{"handler": "h", "output": long_text}]}
-    out = EmployeeAgent._summarize(result)
-    # 单项 output 截断到 300 字符
-    assert len(out) < len(long_text)
+    text = "图😀\ud800" * 500
+    result = {"outputs": [{"handler": "h", "output": text}] * 8}
+    expected = " | ".join([f"[h] {text[:300]}"] * 8)
+    assert EmployeeAgent._summarize(result) == expected[:1200]
 
 
 # ---------------------------------------------------------------------------

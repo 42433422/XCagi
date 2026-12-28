@@ -73,6 +73,10 @@ Provider waits, terminal status, task release and handoff grants also reference
 codex-api/src/sse/responses.rs, core/src/tools/native_tool_review.rs,
 core/src/agent/control/spawn.rs and state/src/runtime/memories.rs. Tenant quotas,
 role and Mod permissions, billing and original child effects remain XCAGI rules.
+For trace and plan decisions XCAGI compared history/src/reconciled_retained_context.rs,
+memories/read/src/citations.rs, core/src/tools/handlers/mod.rs, core/src/session/turn_input.rs,
+core/src/tools/handlers/plan.rs and core/src/agent/status.rs. Employee receipts, Chinese
+execution consent and reference resolution retain the product contracts.
 XCAGI compared core/src/session/mod.rs, ext/goal/src/runtime.rs, core/src/agent/status.rs
 and core/src/session/rollout_reconstruction.rs for pending inputs, budget and terminal events.
 Business fields, per-revision evidence and reservation settlement are XCAGI-specific.

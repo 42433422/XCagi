@@ -143,12 +143,7 @@ def _input_matches(run: Any, contract: SubtaskContract) -> bool:
         resolved = refs.resolve_references(raw, outputs, errors, spec.input_schema if spec else None)
         if errors:
             return False
-        for path, value in deferred:
-            target = resolved
-            for key in path[:-1]:
-                target = target[key]
-            target[path[-1]] = value
-        expected["params"] = resolved
+        expected["params"] = refs.apply_reference_values(resolved, deferred)
     return bool(original == current)
 
 

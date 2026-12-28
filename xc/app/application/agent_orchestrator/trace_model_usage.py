@@ -21,9 +21,14 @@ from .run_models import AgentRun, LLMCall
 from .trace_payloads import (
     _coerce_trace_float,
     _coerce_trace_int,
+    _event_fields,
     _iter_payload_dicts,
     _trace_safe_value,
 )
+
+_ATTEMPT_FIELDS = ("request_group", "attempt", "trace_id", "span_id")
+_RESULT_FIELDS = ("error_code", "provider_response_id", "started_at", "finished_at")
+_TRACE_METADATA = _ATTEMPT_FIELDS + _RESULT_FIELDS
 
 
 def _iter_llm_trace_payloads(
@@ -54,21 +59,8 @@ def _iter_llm_trace_payloads(
                 "total_tokens": usage.get("total_tokens"),
             }
             for key in (
-                "call_id",
-                "callId",
-                "request_id",
-                "requestId",
-                "request_group",
-                "attempt",
-                "trace_id",
-                "span_id",
-                "status",
-                "state",
-                "error",
-                "error_code",
-                "provider_response_id",
-                "started_at",
-                "finished_at",
+                "call_id", "callId", "request_id", "requestId", *_ATTEMPT_FIELDS,
+                "status", "state", "error", *_RESULT_FIELDS,
             ):
                 if key in item:
                     trace[key] = item[key]
@@ -143,16 +135,7 @@ def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
             **({"request_id": request_id} if request_id else {}),
             **{
                 key: _trace_safe_value(trace[key])
-                for key in (
-                    "request_group",
-                    "attempt",
-                    "trace_id",
-                    "span_id",
-                    "error_code",
-                    "provider_response_id",
-                    "started_at",
-                    "finished_at",
-                )
+                for key in _TRACE_METADATA
                 if key in trace
             },
         },
@@ -302,19 +285,11 @@ class ModelUsageRecorder:
             run.add_event(
                 f"llm.{call.status}",
                 f"记录 LLM 调用 {call.provider or call.provider_id}/{call.model}".rstrip("/"),
-                {
-                    "call_id": call.call_id,
-                    "provider_id": call.provider_id,
-                    "provider": call.provider,
-                    "model": call.model,
-                    "prompt_tokens": call.prompt_tokens,
-                    "completion_tokens": call.completion_tokens,
-                    "total_tokens": call.total_tokens,
-                    "latency_ms": call.latency_ms,
-                    "cost_units": call.cost_units,
-                    "billing_status": call.billing_status,
-                    "billing_source": call.billing_source,
-                },
+                _event_fields(
+                    call, "call_id", "provider_id", "provider", "model", "prompt_tokens",
+                    "completion_tokens", "total_tokens", "latency_ms", "cost_units",
+                    "billing_status", "billing_source",
+                ),
             )
             if call.status == "completed" and recorded_llm_usage(call) is None:
                 self.record_usage(run, call)

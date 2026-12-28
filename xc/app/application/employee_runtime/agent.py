@@ -11,10 +11,13 @@ from functools import partialmethod
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import employee_failure, summarize_employee_result
+
 from app.application.agent_runtime.pipeline import memory_capture_enabled
 from app.application.employee_runtime import executor as _ex
 from app.application.employee_runtime.chat_results import conversation_flags
 from app.application.employee_runtime.loader import (
+    EmployeePackNotFound,
     available_pack_summaries,
     build_employee_context,
     company_duty_pack,
@@ -27,11 +30,6 @@ from app.application.employee_runtime.memory import EmployeeMemoryManager, Memor
 from app.application.employee_runtime.office_workers import (
     is_deterministic_office_worker,
     is_trusted_workbook_pack,
-)
-from app.application.employee_runtime.result_builders import (
-    build_blocked_result,
-    build_cognition_failed_result,
-    summarize_employee_result,
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
 from app.application.employee_runtime.risk_gate import gate_action_or_block
@@ -344,16 +342,17 @@ class EmployeeAgent:
                     pack = load_employee_pack_from_disk(employee_id)
                 except (ValueError, OSError) as exc:
                     # Pack lookup happens before any model, tool or business side effect.
-                    detail = str(exc) or f"员工包未安装：{employee_id}"
-                    hints = available_pack_summaries(limit=8)
-                    if hints:
-                        detail = f"{detail}。当前可用员工包（ID（名称））：{'、'.join(hints)}"
-                    logger.info("employee pack pre-execution refusal %s: %s", employee_id, detail)
+                    missing = isinstance(exc, EmployeePackNotFound)
+                    detail = str(exc) if missing else "员工运行失败，请查看服务日志"
+                    if missing and (hints := available_pack_summaries(limit=8)):
+                        detail += f"。当前可用员工包（ID（名称））：{'、'.join(hints)}"
+                    logger.info("employee pack pre-execution refusal %s: %s", employee_id, exc)
                     return PackLookupFailure({
                         "employee_id": employee_id,
                         "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
                         "success": False,
-                        "error_code": "employee_pack_not_found",
+                        "executed_at": datetime.now(UTC).isoformat(),
+                        "error_code": "employee_pack_not_found" if missing else "employee_pack_load_failed",
                         "error": detail,
                         "message": detail,
                         "outcome": "failed",
@@ -479,6 +478,9 @@ class EmployeeAgent:
             )
             from app.domain.employee.trigger_binding import event_repair_limits
 
+            def cognition_failure(reasoning):
+                return self._cognition_failed_result(pack, task, handler_list, reasoning, t0)
+
             chat, context_reply = conversation_flags(payload)
             patch_tokens, patch_steps, _escalate = event_repair_limits(trusted_context)
             if patch_tokens or patch_steps:
@@ -494,16 +496,12 @@ class EmployeeAgent:
                     or continuity_requested(task, payload)
                     or EmployeeOrchestrator().depends_on(employee_id, manifest, config)
                 ):
-                    return self._cognition_failed_result(
-                        pack,
-                        task,
-                        handler_list,
+                    return cognition_failure(
                         {
                             "error_code": "employee_patch_budget_runtime_unsupported",
                             "error": "当前修复执行器不能证明专项预算，需人工核对",
                             "retryable": False,
                         },
-                        t0,
                     )
 
             if not pack_entry and "assignments" in payload:
@@ -543,12 +541,8 @@ class EmployeeAgent:
                     manifest, declared_config, workspace_root, trusted_context
                 )
                 if continuity_gate is None:
-                    return self._cognition_failed_result(
-                        pack,
-                        task,
-                        handler_list,
+                    return cognition_failure(
                         {"error": "员工工具授权门未恢复", "error_code": "gate_required"},
-                        t0,
                     )
                 actions, check = _xiaox_employee_tool_scope(continuity_tools, continuity_gate)
                 narrowed, restricted, _ = narrow_hierarchy_actions(
@@ -581,16 +575,12 @@ class EmployeeAgent:
                     return routed
 
             if _ex._execution_handlers_conflict(handler_list):
-                return self._cognition_failed_result(
-                    pack,
-                    task,
-                    handler_list,
+                return cognition_failure(
                     {
                         "error": "执行器配置包含重复执行或混合 Agent，未执行",
                         "error_code": "employee_runtime_handlers_unsupported",
                         "retryable": False,
                     },
-                    t0,
                 )
 
             if (
@@ -728,7 +718,7 @@ class EmployeeAgent:
                     else _ex._cognition_fhd(config, perceived, memory, task)
                 )
                 if reasoning.get("error") and handler_list != ["direct_python"]:
-                    return self._cognition_failed_result(pack, task, handler_list, reasoning, t0)
+                    return cognition_failure(reasoning)
 
             agent_tools = (
                 []
@@ -768,7 +758,7 @@ class EmployeeAgent:
                 result = {
                     "task": task,
                     "handlers": handler_list,
-                    "outputs": [receipt],
+                    "outputs": [{"handler": "collaboration_context", **receipt} if context_reply else receipt],
                     "reply_mode": "collaboration_context" if context_reply else "interactive_chat",
                     "summary": "collaboration context"
                     if context_reply
@@ -867,28 +857,17 @@ class EmployeeAgent:
                 "executed_at": datetime.now(UTC).isoformat(),
             }
 
-    # ---- 结果构造（与历史结构一致） ----
-    def _blocked_result(
-        self,
-        pack: dict[str, Any],
-        task: str,
-        handler_list: list[str],
-        gate: dict[str, Any],
-        t0: float,
-    ) -> dict[str, Any]:
-        return build_blocked_result(self.employee_id, pack, task, handler_list, gate, t0)
-
-    def _cognition_failed_result(
-        self,
-        pack: dict[str, Any],
-        task: str,
-        handler_list: list[str],
-        reasoning: dict[str, Any],
-        t0: float,
-    ) -> dict[str, Any]:
-        return build_cognition_failed_result(
-            self.employee_id, pack, task, handler_list, reasoning, t0
+    def _failed_result(self, pack, task, handler_list, evidence, t0, *, blocked):
+        return employee_failure(
+            self.employee_id, pack, task, handler_list, evidence, blocked,
+            (round((time.perf_counter() - t0) * 1000, 3), datetime.now(UTC).isoformat()),
         )
+
+    def _blocked_result(self, pack, task, handler_list, gate, t0):
+        return self._failed_result(pack, task, handler_list, gate, t0, blocked=True)
+
+    def _cognition_failed_result(self, pack, task, handler_list, reasoning, t0):
+        return self._failed_result(pack, task, handler_list, reasoning, t0, blocked=False)
 
 
 def restore_xiaox_employee_gate(

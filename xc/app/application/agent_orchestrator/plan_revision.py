@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import (
+    reference_sites,
     revision_calls,
     revision_coverage,
     revision_dependencies,
@@ -23,7 +24,10 @@ from xcagi_core import (
     revision_roots,
 )
 
-from app.application.agent_orchestrator.param_references import validate_plan_references
+from app.application.agent_orchestrator.param_references import (
+    apply_reference_values,
+    validate_plan_references,
+)
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, active_plan_steps
 from app.application.workflow.workflow_types import (
     Branch,
@@ -143,34 +147,23 @@ def _contracts(plan: PlanGraph) -> dict[str, dict[str, Any]]:
 
 
 def _references(value: Any) -> list[tuple[str, str]]:
-    if isinstance(value, dict):
-        return [item for child in value.values() for item in _references(child)]
-    if isinstance(value, list):
-        return [item for child in value for item in _references(child)]
-    if not isinstance(value, str):
-        return []
-    return [(match[2], match[3]) for match in _REFERENCE.finditer(value)]
+    return [
+        (match[2], match[3])
+        for _, text in reference_sites(value, False)
+        for match in _REFERENCE.finditer(text)
+    ]
 
 
 def _map_references(value: Any, sources: dict[str, str], *, semantic: bool = False) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _map_references(child, sources, semantic=semantic) for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [_map_references(child, sources, semantic=semantic) for child in value]
-    if isinstance(value, str):
-        return _REFERENCE.sub(
-            lambda match: (
-                "{{"
-                + ("" if semantic else match[1])
-                + sources.get(match[2], match[2])
-                + match[3].strip()
-                + "}}"
-            ),
-            value,
-        )
-    return copy.deepcopy(value)
+    def remap(match):
+        prefix = "" if semantic else match[1]
+        source = sources.get(match[2], match[2])
+        return "{{" + prefix + source + match[3].strip() + "}}"
+
+    updates = (
+        (path, _REFERENCE.sub(remap, text)) for path, text in reference_sites(value, False)
+    )
+    return apply_reference_values(copy.deepcopy(value), updates)
 
 
 def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> FailureImpact:

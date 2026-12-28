@@ -307,6 +307,36 @@ pub const IDENTITY: [&str; 10] = [
     "authenticated_local_user_id",
 ];
 
+/// Validate the full lexical stream. None denotes a unique-row selection,
+/// never a positional index. Reject malformed tokens before any dispatch.
+pub fn reference_tokens(
+    tokens: Vec<(String, String, String)>,
+    limit: usize,
+) -> Result<Vec<Option<String>>, &'static str> {
+    let mut path = Vec::new();
+    let last = tokens.len().saturating_sub(1);
+    for (i, (index, field, invalid)) in tokens.into_iter().enumerate() {
+        if !invalid.is_empty() {
+            return Err("");
+        }
+        if !index.is_empty() {
+            if index.chars().count() > limit || !index.chars().all(|ch| digit(ch) == Some('0')) {
+                return Err("引用的下标无法唯一确定");
+            }
+            path.push(None);
+        } else if !path.is_empty()
+            || i == last
+            || !matches!(
+                field.as_str(),
+                "node_outputs" | "outputs" | "steps" | "nodes"
+            )
+        {
+            path.push(Some(field));
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -323,10 +353,22 @@ mod python {
     type Obj<'py> = Bound<'py, PyAny>;
     type Site<'py> = (Bound<'py, PyTuple>, Obj<'py>);
 
+    #[pyfunction]
+    fn reference_tokens(
+        tokens: Vec<(String, String, String)>,
+        limit: usize,
+    ) -> PyResult<Vec<Option<String>>> {
+        super::reference_tokens(tokens, limit).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     /// Walk in input order. Shared subtrees can appear at distinct paths; an
     /// actual cycle must never exhaust the native stack or suppress a check.
-    #[pyfunction]
-    fn reference_sites<'py>(value: &Obj<'py>, unresolved: bool) -> PyResult<Vec<Site<'py>>> {
+    #[pyfunction(signature = (value, unresolved, target=None))]
+    fn reference_sites<'py>(
+        value: &Obj<'py>,
+        unresolved: bool,
+        target: Option<&str>,
+    ) -> PyResult<Vec<Site<'py>>> {
         let py = value.py();
         let mut stack = vec![(Some(value.clone()), None, 0)];
         let mut active = HashSet::new();
@@ -344,7 +386,11 @@ mod python {
             let start = stack.len();
             if let Ok(text) = item.cast::<PyString>() {
                 let text = text.to_string_lossy();
-                if text.contains("{{") || (!unresolved && text.contains("}}")) {
+                if let Some(token) = target {
+                    if text.contains(token) && !path.is_empty() {
+                        return Ok(vec![(PyTuple::new(py, &path)?, item)]);
+                    }
+                } else if text.contains("{{") || (!unresolved && text.contains("}}")) {
                     hits.push((PyTuple::new(py, &path)?, item));
                 }
                 continue;
@@ -352,13 +398,20 @@ mod python {
             if let Ok(map) = item.cast::<PyDict>() {
                 for (key, child) in map.iter() {
                     if !unresolved || !key.eq(intern!(py, "_runtime_context"))? {
+                        let key = if target.is_some() {
+                            key.str()?.into_any()
+                        } else {
+                            key
+                        };
                         stack.push((Some(child), Some(key), path.len()));
                     }
                 }
-            } else if let Ok(items) = item.cast::<PyList>() {
-                for (i, child) in items.iter().enumerate() {
+            } else if item.is_instance_of::<PyList>()
+                || (target.is_some() && item.is_instance_of::<PyTuple>())
+            {
+                for (i, child) in item.try_iter()?.enumerate() {
                     stack.push((
-                        Some(child),
+                        Some(child?),
                         Some(i.into_pyobject(py)?.into_any()),
                         path.len(),
                     ));
@@ -631,6 +684,7 @@ mod python {
         m.add("QUERY_IDENTITY_FIELDS", PyFrozenSet::new(m.py(), IDENTITY)?)?;
         m.add_function(wrap_pyfunction!(bind_tool_arguments, m)?)?;
         m.add_function(wrap_pyfunction!(reference_sites, m)?)?;
+        m.add_function(wrap_pyfunction!(reference_tokens, m)?)?;
         m.add_function(wrap_pyfunction!(numeric_bound_error, m)?)?;
         m.add_function(wrap_pyfunction!(string_constraint_error, m)?)?;
         m.add_function(wrap_pyfunction!(normalize_field, m)?)

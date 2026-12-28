@@ -693,8 +693,108 @@ fn employee_historical_task<'py>(task: &Bound<'py, PyDict>) -> PyResult<Bound<'p
         aggregate,completion_condition,handoff_ids,steps,compression_strategy,compression_count,compressed_summary))
 }
 
+/// Preserve output order and the two independent character budgets. A missing
+/// output list is different from an empty one, which has no handler evidence.
+pub fn handler_summary<V: crate::context::View>(
+    result: &V,
+    mut emit: impl FnMut(Option<V>, V, usize) -> Result<usize, V::Error>,
+) -> Result<Option<V>, V::Error> {
+    let outputs = result.field("outputs")?;
+    let Some(rows) = outputs.list() else {
+        let summary = result.field("summary")?;
+        return Ok(summary.truthy()?.then_some(summary));
+    };
+    let mut remaining: usize = 1200;
+    for row in rows.filter(V::is_object) {
+        for key in ["output", "summary", "error"] {
+            let value = row.field(key)?;
+            if value.truthy()? {
+                let used = emit(row.get("handler")?, value, remaining)?;
+                if used >= remaining {
+                    return Ok(None);
+                }
+                remaining -= used;
+                break;
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn summarize_employee_result<'py>(result: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    // JSON escapes can leave lone surrogates. Slice host Unicode without UTF-8 conversion.
+    use pyo3::types::PySlice;
+    let py = result.py();
+    let mut parts = Vec::new();
+    let mut separator = "";
+    let fallback = handler_summary(result, |name, text, remaining| {
+        let handler = name.unwrap_or_else(|| intern!(py, "?").clone().into_any());
+        let slice = |limit: usize| PySlice::new(py, 0, limit as isize, 1);
+        let name = handler.str()?.get_item(slice(remaining))?;
+        let output = text.str()?.get_item(slice(remaining.min(300)))?;
+        let part = intern!(py, "{}[{}] {}")
+            .call_method1("format", (separator, name, output))?
+            .get_item(slice(remaining))?;
+        separator = " | ";
+        let used = part.len()?;
+        parts.push(part);
+        Ok(used)
+    })?;
+    match fallback {
+        Some(value) => Ok(value.str()?.into_any()),
+        None => intern!(py, "").call_method1("join", (parts,)),
+    }
+}
+
+// Codex agent/status.rs retains the original terminal error. XCAGI also
+// distinguishes a denied operation from a failure during cognition.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_failure<'py>(
+    employee_id: &Bound<'py, PyAny>,
+    pack: &Bound<'py, PyDict>,
+    task: &Bound<'py, PyAny>,
+    handlers: &Bound<'py, PyAny>,
+    evidence: &Bound<'py, PyDict>,
+    blocked: bool,
+    timing: (f64, Bound<'py, PyString>),
+) -> PyResult<Bound<'py, PyDict>> {
+    use crate::memory_graph::object;
+    let py = pack.py();
+    let pack =
+        object!(py; id: pack.as_any().get_item("pack_id")?, version: pack.get_item("version")?);
+    let detail = object!(py; task: task, handlers: handlers, outputs: PyList::empty(py));
+    let result = object!(py;
+        employee_id: employee_id, pack: pack, duration_ms: timing.0,
+        result: &detail, executed_at: timing.1, success: false,
+    );
+    if blocked {
+        detail.set_item("summary", "blocked by risk middleware")?;
+        detail.set_item("risk_gate", evidence)?;
+        result.set_item("blocked_by_risk_gate", true)?;
+    } else {
+        let error = dict_field!(evidence, "error");
+        detail.set_item("summary", "cognition failed")?;
+        detail.set_item("cognition_error", &error)?;
+        let message = if error.is_truthy()? {
+            error.str()?
+        } else {
+            intern!(py, "employee cognition failed").clone()
+        };
+        result.set_item("error", message)?;
+        for key in ["error_code", "retryable"] {
+            result.set_item(key, evidence.get_item(key)?)?;
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(employee_failure, m)?)?;
+    m.add_function(wrap_pyfunction!(summarize_employee_result, m)?)?;
     m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;
     m.add_function(wrap_pyfunction!(employee_continuity_scope, m)?)?;
     m.add_function(wrap_pyfunction!(employee_continuity_receipt, m)?)?;
