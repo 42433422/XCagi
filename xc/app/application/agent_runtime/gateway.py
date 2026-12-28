@@ -57,7 +57,6 @@ from app.infrastructure.xiaox.binding import (
 )
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
-    CLI_TRANSPORT,
     NATIVE_TRANSPORT,
     RuntimePolicyError,
     RuntimeSettings,
@@ -495,7 +494,7 @@ async def run_runtime_task_async(
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
-            parent.metadata["runtime_transport"] = CLI_TRANSPORT if native_workspace else settings.runtime_transport
+            parent.metadata["runtime_transport"] = settings.runtime_transport
             if native_workspace:
                 parent.metadata["runtime_native_workspace"] = True
                 developer_instructions += (

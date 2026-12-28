@@ -7,12 +7,13 @@ This is protocol acceptance, never a real-model deployment qualification receipt
 from __future__ import annotations
 
 import json
+import re
+import shlex
+import subprocess
 
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
 
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import gateway
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -20,13 +21,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_report_coverage,
 )
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
-from app.infrastructure.xiaox.policy import (
-    CLI_TRANSPORT,
-    QUALIFICATION_CHECKS,
-    ModelRoute,
-    RuntimeSettings,
-    qualification_host_identity,
-)
+from app.infrastructure.xiaox.policy import CLI_TRANSPORT, NATIVE_TRANSPORT
 from tests.fixtures import xiaox_http_runtime as fixture
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
@@ -90,9 +85,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             tmp_path, server.url, native=native, model="fixture-model", provider_id="integration-fixture"
         )
         if native:
-            from app.infrastructure.xiaox import transport
-
-            monkeypatch.setattr(transport, "_RuntimeClient", lambda *_: pytest.fail("CLI spawned"))
+            _forbid_app_server(monkeypatch)
         route = settings.route
         # Keep one complete review request reserved inside the original budget
         # while execution settles its smaller actual usage.
@@ -255,7 +248,12 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     assert len(repository.list_recent()) == 1
 
 
-@pytest.mark.skipif(gateway.sys.platform not in {"darwin", "linux"}, reason="Requires native POSIX sandbox")
+def _forbid_app_server(monkeypatch):
+    from app.infrastructure.xiaox import transport
+
+    monkeypatch.setattr(transport, "_RuntimeClient", lambda *_: pytest.fail("CLI spawned"))
+
+
 def _assert_single_dispatcher(requests):
     names = {
         tool.get("name") for request in requests
@@ -265,56 +263,115 @@ def _assert_single_dispatcher(requests):
     assert names.isdisjoint({"spawn_agent", "wait_agent", "send_input", "resume_agent", "close_agent"})
 
 
-def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monkeypatch):
+@pytest.mark.skipif(gateway.sys.platform not in {"darwin", "linux"}, reason="Requires native POSIX sandbox")
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
+def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monkeypatch, native):
+    if native:
+        _forbid_app_server(monkeypatch)
     actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
     repository, _, budget = fixture.cli_host(actor, tmp_path, monkeypatch)
-    upstream, requests, events = FastAPI(), [], []
-    commands = [
-        "printf 'draft\\n' > report.txt",
-        "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: report.txt\n@@\n-draft\n+verified\n*** End Patch\nPATCH",
-        "cat report.txt",
-    ]
+    upstream, requests, events, connections = FastAPI(), [], [], []
+    commands = {
+        0: "printf 'draft\\n' > report.txt",
+        1: "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: report.txt\n@@\n-draft\n+verified\n*** End Patch\nPATCH",
+        2: "cat report.txt",
+    }
+
+    def output(index):
+        [receipt] = [
+            item["output"] for item in requests[index + 1]["input"]
+            if item["type"] == "function_call_output" and item["call_id"] == f"call-workspace-{index}"
+        ]
+        return receipt
+
+    @upstream.get("/network-check")
+    def probe():
+        connections.append(True)
+        return "reachable"
 
     @upstream.post("/v1/responses")
     async def respond(request: Request):
         body = await request.json()
         index = len(requests)
         requests.append(body)
-        if index < len(commands):
+        if index in commands:
             target = fixture.tool_target(body["tools"], "exec_command")
-            args = json.dumps({"cmd": commands[index], "login": False})
-            item = fixture.function_call(f"workspace-{index}", target, args)
-        elif index == len(commands):
+            args = {"cmd": commands[index], "login": False}
+            if native and index == 1:
+                args.update(yield_time_ms=0)
+            if index == 5:
+                args.update(tty=True, yield_time_ms=100)
+            item = fixture.function_call(f"workspace-{index}", target, json.dumps(args))
+        elif index == 6:
+            target = fixture.tool_target(body["tools"], "write_stdin")
+            session = re.search(r"Process running with session ID (\d+)", output(5))
+            assert session, output(5)
+            args = {"session_id": int(session[1]), "chars": "check\n", "yield_time_ms": 5000}
+            item = fixture.function_call("workspace-6", target, json.dumps(args))
+        elif index in (3, 7):
             target = fixture.tool_target(body["tools"], "request_input")
-            item = fixture.function_call("workspace-confirm", target, '{"question":"确认内容？"}')
+            question = "确认内容？" if index == 3 else "请确认交付方式。"
+            item = fixture.function_call(f"confirm-{index}", target, json.dumps({"question": question}))
         else:
-            item = fixture.message(index, "确认内容？")
+            item = fixture.message(index, "确认内容？" if index == 4 else "请确认交付方式。")
         return fixture.model_stream(index, item, body["model"])
 
-    with LocalRuntimeServer(upstream) as server:
-        settings = fixture.cli_settings(tmp_path, server.url, model="fixture-model", provider_id="local-files")
+    def invoke(turn_id, task, **kwargs):
         result = gateway.run_runtime_task(
-            task="在本任务目录创建草稿，修改、回读后向我确认内容", settings=settings,
-            system_prompt="只在本任务目录修改报告。", completion_mode="auto",
-            runtime_context={**actor.context, "turn_id": "local-edit", "ai_cost_budget_units": budget},
-            _interactive_chat=True, on_event=events.append,
+            task=task, settings=settings, system_prompt="只在本任务目录修改报告。", completion_mode="auto",
+            runtime_context={**actor.context, "turn_id": turn_id, "ai_cost_budget_units": budget},
+            on_event=events.append, **kwargs,
         )
-    assert result.get("needs_user_input"), (len(requests), result.get("error_code"), result.get("error"))
-    parent = repository.get(result["run_id"])
-    assert parent.status == "waiting_user"
-    assert parent.metadata["runtime_transport"] == CLI_TRANSPORT
+        assert result.get("needs_user_input"), (len(requests), result.get("error_code"), result.get("error"))
+        parent = repository.get(result["run_id"])
+        assert parent.status == "waiting_user"
+        assert parent.metadata["runtime_transport"] == (NATIVE_TRANSPORT if native else CLI_TRANSPORT)
+        assert parent.metadata["runtime_native_workspace"] is True
+        return parent
+
+    with LocalRuntimeServer(upstream) as server:
+        options = {"model": "fixture-model", "provider_id": "local-files"}
+        settings = fixture.cli_settings(tmp_path, server.url, native=native, **options)
+        first = invoke("local-edit", "在本任务目录创建草稿，修改、回读后向我确认内容", _interactive_chat=True)
+        assert len(requests) == 5
+        thread_id = first.metadata["xiaox_runtime"]["thread_id"]
+        assert thread_id.startswith("xcagi-") is native
+        report, = settings.runtime_root.glob("*/workspace/report.txt")
+        outside = report.parent.parent / "sentinel"
+        outside.write_text("sentinel-contents")
+        # The same probe must reach this live loopback listener outside the sandbox.
+        probe_cmd = ["/usr/bin/curl", "-qsS", "--noproxy", "*", "--max-time", "3", server.url + "/network-check"]
+        subprocess.run(probe_cmd, check=True, capture_output=True, timeout=5)
+        assert connections == [True]
+        # Block on real PTY input so only write_stdin with the reported ID can complete this command.
+        commands[5] = (
+            'read -r answer && test "$answer" = check && cat report.txt; '
+            "cat ../sentinel || echo read-denied; "
+            "(echo bad > ../sentinel) || echo write-denied; "
+            f"{shlex.join(probe_cmd)}; test $? = 7 && echo network-denied"
+        )
+        if not native:
+            # A saved CLI thread remains a CLI thread after the host default switches.
+            settings = fixture.cli_settings(tmp_path, server.url, native=True, **options)
+        resumed = invoke(
+            "local-resume", "已确认，请复核后再问我交付方式。",
+            run_id=first.run_id, answer_to_waiting_input=True,
+        )
+    assert resumed.run_id == first.run_id and resumed.metadata["xiaox_runtime"]["thread_id"] == thread_id
+    assert resumed.metadata["runtime_interactive_budget"] == first.metadata["runtime_interactive_budget"]
+    assert len(requests) == len(resumed.llm_calls) == 9
     _assert_single_dispatcher(requests)
     # A scripted model still requests confirmation after a sandbox denial.
     # Check each original command before inferring a missing patch event.
     for index, expected in enumerate(("Process exited with code 0", "M report.txt", "verified")):
-        outputs = [
-            item["output"] for item in requests[index + 1]["input"]
-            if item["type"] == "function_call_output" and item["call_id"] == f"call-workspace-{index}"
-        ]
-        assert len(outputs) == 1 and expected in outputs[0], (commands[index], outputs)
-    assert any(
+        assert expected in output(index), (commands[index], output(index))
+    reply = output(6)
+    assert "verified" in reply and "Process exited with code 0" in reply, reply
+    assert "read-denied" in reply and "sentinel-contents" not in reply, reply
+    assert "write-denied" in reply and outside.read_text() == "sentinel-contents", reply
+    assert "network-denied" in reply and connections == [True], reply
+    assert sum(
         e["method"] == "item/completed" and e["payload"]["item"]["type"] == "fileChange"
         for e in events
-    )
-    report, = settings.runtime_root.glob("*/workspace/report.txt")
+    ) == 1
     assert report.read_text() == "verified\n"

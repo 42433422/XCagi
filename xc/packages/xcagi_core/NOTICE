@@ -1,6 +1,9 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted core/src/{tools/handlers/unified_exec,unified_exec} and utils/pty/src/{pty,process_group}.rs
+for scoped sessions and app-server-protocol/src/protocol/item_builders.rs for receipts.
+cli/src/debug_sandbox.rs and apply-patch remain in the pinned binary.
 XCAGI adapted catalog ordering and compared usage limits and call pairing in
 core/src/session/{model_catalog_settings,turn}.rs and core/src/context_manager/normalize.rs.
 Workflow admission adapts core/src/tools/parallel.rs using Tokio 1.52.3 (MIT, sync only).

@@ -117,13 +117,32 @@ impl Sampling {
         snapshot: Option<Value>,
         injected: &[Value],
     ) -> Result<Self> {
+        Self::open_bound(
+            scope,
+            thread,
+            model,
+            instructions,
+            (tools, false),
+            snapshot,
+            injected,
+        )
+    }
+    pub fn open_bound(
+        scope: &str,
+        thread: &str,
+        model: &str,
+        instructions: &str,
+        (tools, workspace): (Value, bool),
+        snapshot: Option<Value>,
+        injected: &[Value],
+    ) -> Result<Self> {
         let history = match snapshot {
             Some(saved) if injected.is_empty() => {
-                History::restore(scope, thread, model, false, saved)?
+                History::restore(scope, thread, model, workspace, saved)?
             }
             Some(_) => return Err(ORDER.into()),
             None => {
-                let mut h = History::new(scope, thread, model, false)?;
+                let mut h = History::new(scope, thread, model, workspace)?;
                 h.inject(injected)?;
                 h
             }
@@ -217,6 +236,12 @@ impl Sampling {
             return Err(TOOL.into());
         };
         self.history.preflight(&output)?;
+        // Validate the entire batch before even its first MCP side effect.
+        for call in &self.calls {
+            if call.kind == ToolKind::Workspace {
+                crate::workspace::validate(&call.name, &call.parsed)?;
+            }
+        }
         self.output = output;
         self.notices = notices.into();
         self.phase = Phase::Dispatch;
@@ -240,11 +265,7 @@ impl Sampling {
             .iter_mut()
             .find(|s| s.call.call_id == call_id && s.completion.is_none())
             .ok_or(TOOL)?;
-        slot.completion = Some(
-            slot.call
-                .mcp_completed(result, duration_ms)
-                .map_err(|_| TOOL)?,
-        );
+        slot.completion = Some(slot.call.completed(result, duration_ms).map_err(|_| TOOL)?);
         if group.iter().any(|s| s.completion.is_none()) {
             self.phase = Phase::Await(group);
             return Ok(());
@@ -300,7 +321,7 @@ impl Sampling {
                 Phase::Dispatch => {
                     if let Some(call) = self.calls.pop_front() {
                         match call.kind {
-                            ToolKind::Mcp => {
+                            ToolKind::Mcp | ToolKind::Workspace => {
                                 let mut group = vec![call];
                                 if limit > 1
                                     && !self.calls.is_empty()
@@ -315,7 +336,7 @@ impl Sampling {
                                     }
                                 }
                                 for item in &group {
-                                    let params = item.mcp_started().map_err(|_| TOOL)?;
+                                    let params = item.started().map_err(|_| TOOL)?;
                                     self.notices.push_back(
                                         json!({"method":"item/started","params":params}),
                                     );
@@ -335,7 +356,6 @@ impl Sampling {
                                 }
                                 continue;
                             }
-                            ToolKind::Workspace => return Err(TOOL.into()),
                         }
                     }
                     let follow_up = !self.replies.is_empty();
@@ -350,10 +370,16 @@ impl Sampling {
                     self.phase = Phase::Sample;
                 }
                 Phase::Started(group) => {
+                    let workspace =
+                        matches!(group.as_slice(), [call] if call.kind == ToolKind::Workspace);
                     let mut commands = Vec::with_capacity(group.len());
                     let mut pending = Vec::with_capacity(group.len());
                     for call in group {
-                        commands.push(json!({"name":call.name,"arguments":call.parsed,"meta":call.metadata()}));
+                        commands.push(if workspace {
+                            json!({"name":call.name,"arguments":call.parsed,"callId":call.call_id})
+                        } else {
+                            json!({"name":call.name,"arguments":call.parsed,"meta":call.metadata()})
+                        });
                         pending.push(Invocation {
                             call,
                             completion: None,
@@ -361,7 +387,10 @@ impl Sampling {
                     }
                     self.phase = Phase::Await(pending);
                     return if commands.len() == 1 {
-                        Ok(("mcp", commands.pop().ok_or(ORDER)?))
+                        Ok((
+                            if workspace { "workspace" } else { "mcp" },
+                            commands.pop().ok_or(ORDER)?,
+                        ))
                     } else {
                         Ok(("mcp_batch", Value::Array(commands)))
                     };
@@ -391,12 +420,17 @@ mod host {
         ) -> PyResult<Self> {
             let mut args = parse(options)?;
             let saved = args.get_mut("snapshot").map(Value::take);
-            Self::open(
+            let workspace = match args.get("workspace") {
+                None => false,
+                Some(Value::Bool(enabled)) => *enabled,
+                _ => return Err(PyValueError::new_err(ORDER)),
+            };
+            Self::open_bound(
                 scope,
                 thread,
                 model,
                 instructions,
-                args["tools"].take(),
+                (args["tools"].take(), workspace),
                 saved,
                 args["items"]
                     .as_array()
@@ -490,6 +524,73 @@ mod host {
                 .map_err(PyValueError::new_err)
         }
     }
+}
+
+#[test]
+fn workspace_is_bound_exclusive_and_receipted_once() {
+    let tools = json!([{"name":"task_evidence","inputSchema":{"type":"object"}}]);
+    let start = |workspace| {
+        let mut s =
+            Sampling::open_bound("s", "t", "m", "", (tools.clone(), workspace), None, &[]).unwrap();
+        s.begin("turn", Some("task"), None, None, 65536, 2).unwrap();
+        let (_, request) = s.advance().unwrap();
+        for name in ["exec_command", "write_stdin"] {
+            assert_eq!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == name),
+                workspace
+            );
+        }
+        s
+    };
+    let finish = |s: &mut Sampling, output: Value| {
+        let event = json!({"type":"response.completed","response":{"status":"completed","model":"m",
+            "output":output,"usage":{"input_tokens":9,"output_tokens":3}}});
+        s.line(&format!("data: {event}"))?;
+        s.line("")?;
+        s.finish()
+    };
+    let call = json!({"type":"function_call","name":"exec_command","call_id":"a","arguments":r#"{"cmd":"pwd"}"#});
+    let follow = json!({"type":"function_call","name":"write_stdin","call_id":"b","arguments":r#"{"session_id":1,"chars":""}"#});
+    assert!(finish(&mut start(false), json!([call])).is_err());
+    for invalid in [
+        json!({"type":"function_call_output","call_id":"a","output":"fake"}),
+        json!({"type":"function_call","name":"write_stdin","call_id":"b","arguments":"{}"}),
+    ] {
+        let mut s = start(true);
+        assert!(finish(&mut s, json!([call, invalid])).is_err());
+        assert!(s.advance().is_err());
+    }
+    let mut s = start(true);
+    finish(&mut s, json!([call, follow])).unwrap();
+    assert_eq!(
+        s.advance().unwrap().1["method"],
+        "thread/tokenUsage/updated"
+    );
+    for id in ["a", "b"] {
+        let (_, start) = s.advance_with(4, |_, _, _, _| panic!()).unwrap();
+        assert_eq!(start["method"], "item/started");
+        assert_eq!(start["params"]["item"]["type"], "commandExecution");
+        let (kind, command) = s.advance().unwrap();
+        assert_eq!(kind, "workspace");
+        assert_eq!(command["callId"], id);
+        s.receipt(id,&json!({"status":"completed","cwd":".","processId":null,"exitCode":0,"output":"verified"}),1).unwrap();
+        let (_, end) = s.advance().unwrap();
+        assert_eq!(end["method"], "item/completed");
+        assert_eq!(end["params"]["item"]["id"], id);
+    }
+    let (_, next) = s.advance().unwrap();
+    assert_eq!(
+        next["input"][3],
+        json!({"type":"function_call_output","call_id":"a","output":"verified"})
+    );
+    let saved = s.history.snapshot();
+    assert!(History::restore("s", "t", "m", false, saved.clone()).is_err());
+    assert!(History::restore("s", "t", "m", true, saved).is_ok());
+    assert!(finish(&mut s, json!([call])).is_err());
 }
 
 #[cfg(test)]

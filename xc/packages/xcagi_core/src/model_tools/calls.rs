@@ -90,7 +90,7 @@ impl ModelToolContract {
                     item_id: row["id"].as_str().unwrap_or(call).into(),
                     name: name.into(),
                     arguments: raw.as_str().ok_or(Arguments)?.into(),
-                    parsed: if kind == ToolKind::Mcp {
+                    parsed: if kind != ToolKind::Plan {
                         parsed.json()?
                     } else {
                         Value::Null
@@ -115,6 +115,58 @@ impl ModelCall {
     }
     pub fn output(&self, text: &str) -> Value {
         self.response(Value::String(text.into()))
+    }
+
+    // app-server-protocol/src/protocol/item_builders.rs. Proposals supply
+    // only the command. Status, output and process identity come from the host.
+    fn workspace_item(&self, status: &str, reply: &Value, duration: Option<i64>) -> Value {
+        let item = if self.name == "exec_command" && crate::workspace::patch(&self.parsed).is_some()
+        {
+            json!({"type":"fileChange","id":self.call_id,"status":status,"changes":[]})
+        } else {
+            let cwd = reply["cwd"]
+                .as_str()
+                .or_else(|| self.parsed["workdir"].as_str())
+                .unwrap_or(".");
+            let source = if self.name == "write_stdin" {
+                "unifiedExecInteraction"
+            } else {
+                "unifiedExecStartup"
+            };
+            json!({"type":"commandExecution","id":self.call_id,"status":status,"source":source,
+                "command":self.parsed["cmd"].as_str().unwrap_or(&self.name),"cwd":cwd,
+                "commandActions":[],"aggregatedOutput":reply["output"],"exitCode":reply["exitCode"],
+                "processId":reply["processId"],"durationMs":duration})
+        };
+        json!({"threadId":self.thread_id,"turnId":self.turn_id,"item":item})
+    }
+
+    pub(crate) fn started(&self) -> Result<Value> {
+        if self.kind == ToolKind::Workspace {
+            Ok(self.workspace_item("inProgress", &Value::Null, None))
+        } else {
+            self.mcp_started()
+        }
+    }
+
+    pub(crate) fn completed(&self, reply: &Value, duration_ms: u64) -> Result<(Value, Value)> {
+        if self.kind != ToolKind::Workspace {
+            return self.mcp_completed(reply, duration_ms);
+        }
+        let Some(status @ ("completed" | "failed" | "declined")) = reply["status"].as_str() else {
+            return Err(Response);
+        };
+        let output = reply["output"].as_str().ok_or(Response)?;
+        if !reply["cwd"].is_string()
+            || !reply
+                .get("exitCode")
+                .is_some_and(|v| v.is_null() || v.is_i64())
+            || !matches!(reply.get("processId"), Some(Value::String(_) | Value::Null))
+        {
+            return Err(Response);
+        }
+        let item = self.workspace_item(status, reply, i64::try_from(duration_ms).ok());
+        Ok((item, self.output(output)))
     }
 
     fn item(&self, status: &str, result: Value, duration: Option<i64>) -> Result<Value> {

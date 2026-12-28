@@ -789,8 +789,11 @@ def test_native_workspace_pins_permissions_and_rejects_expanded_sandbox(config):
     assert settings["features"]["shell_tool"] and settings["features"]["unified_exec"]
     assert settings["shell_environment_policy"]["inherit"] == "core"
     profile = settings["default_permissions"]
+    filesystem = {":minimal": "read", ":workspace_roots": "write"}
+    if sys.platform == "darwin":
+        filesystem.update({"/private/tmp": "none", "/private/var/tmp": "none"})
     assert settings["permissions"][profile] == {
-        "filesystem": {":minimal": "read", ":workspace_roots": "write"}, "network": {"enabled": False}
+        "filesystem": filesystem, "network": {"enabled": False}
     }
     assert thread_binding("a", "t", "m", True) != thread_binding("a", "t", "m", False)
     for resume in (None, "t"):

@@ -112,7 +112,9 @@ class XiaoxTransportConfig:
         ):
             raise ValueError("Xiaox requires an explicit scope, model and scoped credentials")
         if self.sampling_limits is not None:
-            if self.native_workspace or len(self.sampling_limits) != 2 or any(
+            if self.native_workspace and (sys.platform not in {"darwin", "linux"} or self.codex_bin is not None):
+                raise ValueError("Workspace sampling requires the pinned sandbox")
+            if len(self.sampling_limits) != 2 or any(
                 type(v) is not int or v <= 0 for v in self.sampling_limits
             ):
                 raise ValueError("Invalid scoped sampling policy")
@@ -220,6 +222,7 @@ class XiaoxTransport:
         self._scope_hash = scope_hash
         self._sampling_open = False
         self._sampler: Sampling | None = None
+        self._workspace = None
 
     def _prepare(self, binary: Path | None = None) -> Path:
         for directory in (self.runtime_dir, self.workspace, self.runtime_dir / "tmp"):
@@ -229,8 +232,15 @@ class XiaoxTransport:
                 )
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         policy = self.config._policy
-        if binary is not None and self.config.native_workspace and sys.platform == "linux":
-            policy = linux_reexec(str(binary)) + policy
+        if self.config.native_workspace:
+            if sys.platform == "darwin":
+                # Codex Seatbelt adds implicit global scratch grants even for :minimal.
+                policy = "".join(
+                    f'permissions.xcagi-task.filesystem."{path}" = "none"\n'
+                    for path in ("/private/tmp", "/private/var/tmp")
+                ) + policy
+            if binary is not None and (sys.platform == "linux" or self.config.sampling_limits):
+                policy = linux_reexec(str(binary)) + policy
         _write_private(self.runtime_dir / "config.toml", policy)
         return self.runtime_dir / "launch.json"
 
@@ -238,7 +248,7 @@ class XiaoxTransport:
         try:
             if CODEX_PROTOCOL_VERSION != CODEX_RUNTIME_VERSION:
                 raise XiaoxTransportError("xiaox_sdk_version_mismatch", "Runtime protocol mismatch")
-            if self.config.sampling_limits:
+            if self.config.sampling_limits and not self.config.native_workspace:
                 self._prepare()
                 self._sampling_open = True
                 return self
@@ -256,9 +266,15 @@ class XiaoxTransport:
                 raise XiaoxTransportError(
                     "xiaox_runtime_unavailable", "Pinned Xiaox runtime is unavailable"
                 )
-            if sys.platform == "linux":
+            if sys.platform == "linux" or self.config.sampling_limits:
                 binary_path = binary_path.resolve(strict=True)
             plan_path = self._prepare(binary_path)
+            if self.config.sampling_limits:
+                from xcagi_core import WorkspaceSession
+
+                self._workspace = WorkspaceSession(binary_path, self.runtime_dir)
+                self._sampling_open = True
+                return self
             if sys.platform == "win32":
                 self._job = WindowsRuntimeJob()
             self._client = _RuntimeClient(
@@ -407,7 +423,8 @@ class XiaoxTransport:
         thread = resume or "xcagi-" + secrets.token_hex(16)
         if path.is_symlink() or not thread.startswith("xcagi-") or bool(resume) != path.is_file():
             raise XiaoxTransportError("xiaox_scope_mismatch", "Missing or conflicting thread binding")
-        options = {"items": wire_history(thread, history)["items"] if history else []}
+        options = {"items": wire_history(thread, history)["items"] if history else [],
+                   "workspace": self._workspace is not None}
         try:
             if resume:
                 options["snapshot"] = json.loads(path.read_text(encoding="utf-8"))
@@ -452,6 +469,15 @@ class XiaoxTransport:
                 elif kind in {"mcp", "mcp_batch"}:
                     commands = json.loads(data)
                     await call_tools(self.config, [commands] if kind == "mcp" else commands, sampler)
+                elif kind == "workspace" and self._workspace is not None:
+                    action = json.loads(data)
+                    loop = asyncio.get_running_loop()
+                    start = loop.time()
+                    receipt = await asyncio.to_thread(
+                        self._workspace.execute, action["name"], json.dumps(action["arguments"]),
+                        max(1, int(self.config.turn_timeout_seconds * 1000)),
+                    )
+                    sampler.settle(action["callId"], receipt, int((loop.time() - start) * 1000))
                 elif kind == "checkpoint":
                     self._checkpoint(data)
                     terminal = {"id": self.turn_id, "status": "completed", "items": []}
@@ -598,9 +624,15 @@ class XiaoxTransport:
                 await self.close()
             self.turn_id = ""
 
+    async def _close_workspace(self):
+        workspace, self._workspace = self._workspace, None
+        if workspace is not None:
+            await asyncio.to_thread(workspace.close)
+
     async def interrupt(self) -> None:
         if self.turn_id:
             self._sampling_open = False
+            await self._close_workspace()
         if self._client is not None and self.turn_id:
             await self._call(
                 self._client.request, "turn/interrupt",
@@ -671,6 +703,7 @@ class XiaoxTransport:
     async def close(self) -> None:
         self._sampling_open = False
         self._sampler = None
+        await self._close_workspace()
         client, self._client = self._client, None
         job, self._job = self._job, None
         if client is not None:

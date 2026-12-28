@@ -123,7 +123,8 @@ impl History {
         if self.items.is_empty() {
             return Err(INVALID);
         }
-        let (tools, offered) = declarations(tools)?;
+        let (tools, offered) =
+            declarations(tools, self.binding["permissions"] == super::WORKSPACE)?;
         let mut body = json!({"model":self.binding["model"],"instructions":instructions,
             "input":&self.items[self.start..],"tools":tools,"tool_choice":"auto",
             "parallel_tool_calls":true,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
@@ -295,7 +296,7 @@ fn boundary(items: &[Value], index: usize) -> bool {
 
 // core/src/tools/handlers/plan_spec.rs: update_plan is local and cannot
 // mint an MCP capability. Transport credentials never enter function specs.
-fn declarations(raw: &Value) -> Result<(Vec<Value>, ModelToolContract)> {
+fn declarations(raw: &Value, workspace: bool) -> Result<(Vec<Value>, ModelToolContract)> {
     let mut names = HashSet::new();
     let mut tools = Vec::new();
     for row in raw.as_array().ok_or(TOOL)? {
@@ -317,9 +318,12 @@ fn declarations(raw: &Value) -> Result<(Vec<Value>, ModelToolContract)> {
         return Err(TOOL);
     }
     tools.push(crate::model_tools::plan_tool());
+    if workspace {
+        tools.extend(crate::workspace::tools());
+    }
     Ok((
         tools,
-        ModelToolContract::new(names.into_iter().collect(), false),
+        ModelToolContract::new(names.into_iter().collect(), workspace),
     ))
 }
 

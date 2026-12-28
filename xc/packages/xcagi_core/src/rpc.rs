@@ -224,7 +224,6 @@ impl Client {
         cwd: &std::path::Path,
         env: HashMap<String, String>,
     ) -> io::Result<(Arc<Self>, Child)> {
-        use std::os::unix::process::CommandExt;
         if !binary.is_absolute() || !cwd.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -234,15 +233,7 @@ impl Client {
             .env_clear()
             .envs(env)
             .args(["app-server", "--listen", "stdio://"]);
-        // SAFETY: after fork, use only async-signal-safe setsid and errno.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        crate::workspace::process::private_session(&mut command, false);
         Self::spawn(&mut command)
     }
 

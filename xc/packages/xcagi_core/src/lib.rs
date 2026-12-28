@@ -101,6 +101,7 @@ pub mod verification;
 pub mod wire;
 pub mod workbook;
 pub mod workbook_write;
+pub mod workspace;
 pub use stream::delta_channel;
 
 fn digest_text(s: &str) -> bool {
@@ -305,6 +306,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     manifest::register(m)?;
     runtime_receipts::register(m)?;
     wire::register(m)?;
+    workspace::register(m)?;
     m.add_class::<rpc::RuntimeRouter>()?;
     selection::register(m)?;
     migration::register(m)?;
