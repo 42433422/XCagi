@@ -362,7 +362,8 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
 
     message = str(body.get("message") or "").strip()
     contact = str(body.get("contact") or "对方").strip()[:80] or "对方"
-    if not message:
+    files_in = body.get("files")
+    if not message and not files_in:
         return {"action": "skip", "reason": "未识别到有效文字消息"}
     raw_history = body.get("history")
     history = [str(item) for item in raw_history] if isinstance(raw_history, list) else []
@@ -387,13 +388,23 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
                 handle_fn = getattr(mod, "handle_wechat", None)
                 if callable(route_fn) and callable(handle_fn) and await asyncio.to_thread(route_fn, uid, contact):
                     llm = _campus_llm_caller(request, context, contact, uid)
-                    out = await handle_fn(uid, contact, message, history, llm)
+                    msg_for_bridge = message or "[文件消息]"
+                    if files_in:
+                        try:
+                            out = await handle_fn(uid, contact, msg_for_bridge, history, llm, files=files_in)
+                        except TypeError:
+                            out = await handle_fn(uid, contact, msg_for_bridge, history, llm)
+                    else:
+                        out = await handle_fn(uid, contact, message, history, llm)
                     if out and out.get("queued"):
                         return {"action": "queued", "reason": "员工包已受理并写入外发队列", "queued_ids": out.get("queued_ids") or []}
                     if out and out.get("reply"):
                         return {"action": "send", "reply": str(out["reply"]), "event": str(body.get("event") or ""), "status": "已生成回复"}
             except Exception as exc:  # noqa: BLE001 - 桥接包异常时回落原有客服/小X链路
                 logger.warning("wechat_bridge 入站处理跳过 contact=%s：%s", contact, str(exc)[:120])
+
+    if not message and files_in:
+        return {"action": "skip", "reason": "文件消息未匹配到已绑定的收文件员工包"}
 
     is_group = bool(body.get("is_group")) or user_cs_im_bridge.looks_like_group(contact)
     cs_out = await user_cs_im_bridge.reply_wechat(

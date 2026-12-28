@@ -16,7 +16,7 @@ import docx
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
-from . import ingest, outbox_svc, store
+from . import ingest, outbox_svc, profiles, store
 
 
 def _clean_name(name: str) -> str:
@@ -53,44 +53,45 @@ def next_order_no(user_id: int, wb, order_date: str) -> str:
 
 
 def _mode_spec(user_id: int, unit: str, model: str) -> float | None:
-    conn = store.connect(user_id)
-    try:
-        rows = conn.execute(
-            "SELECT spec, COUNT(*) AS n FROM shipment_items WHERE unit=? AND model<>'' AND ABS(spec)>0 AND (model=? OR model LIKE ?) AND is_return=0 GROUP BY spec ORDER BY n DESC LIMIT 1",
-            (unit, model, model + "(%"),
-        ).fetchall()
-        return float(rows[0]["spec"]) if rows and rows[0]["spec"] is not None else None
-    finally:
-        conn.close()
+    return profiles.spec_info(user_id, unit, model)[0]
 
 
 def resolve_items(user_id: int, unit: str, raw_items: list[dict[str, Any]]) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
     for raw in raw_items or []:
-        model = ingest.clean_model(raw.get("model"))
+        model_disp = re.sub(r"\s+", "", str(raw.get("model") or "")).replace("：", ":")
+        model_key = profiles.model_match_key(model_disp)
         name = str(raw.get("name") or "").strip()
-        qty = float(raw.get("qty") if raw.get("qty") is not None else 1)
-        if qty == 0:
-            continue
+        qty_in = raw.get("qty")
+        qty = float(qty_in) if qty_in is not None and qty_in != "" else None
         spec = raw.get("spec")
-        spec_f = float(spec) if spec is not None and spec != "" else None
+        spec_given = spec is not None and spec != ""
+        spec_f = float(spec) if spec_given else None
+        spec_src = "用户指定规格" if spec_given else ""
         kg_in = raw.get("kg")
         kg_f = float(kg_in) if kg_in is not None and kg_in != "" else None
+        unit_name = str(raw.get("unit_name") or "件")
         price_in = raw.get("price")
         price_val = None
         price_src = ""
         src_ref = ""
+        lk: dict[str, Any] = {}
+        rec_spec = None
         if price_in is not None and price_in != "":
             price_val = float(price_in)
             price_src = "用户指定单价"
             src_ref = "对话中指定单价"
-            if not name:
-                lk0 = ingest.lookup_price(user_id, unit, model=model)
-                if lk0.get("found"):
-                    name = lk0["record"].get("name") or ""
+            lk0 = ingest.lookup_price(user_id, unit, model=model_key or model_disp)
+            if lk0.get("found"):
+                rec0 = lk0["record"]
+                if not name:
+                    name = rec0.get("name") or ""
+                rec_spec = rec0.get("specification")
         else:
-            lk = ingest.lookup_price(user_id, unit, model=model, name=name, spec=spec_f)
+            lk = ingest.lookup_price(user_id, unit, model=model_key or model_disp, name=name, spec=spec_f)
+            if not lk.get("found") and model_disp != (model_key or ""):
+                lk = ingest.lookup_price(user_id, unit, model=model_disp, name=name, spec=spec_f)
             if lk.get("found"):
                 rec = lk["record"]
                 price_val = float(rec["price"])
@@ -98,23 +99,41 @@ def resolve_items(user_id: int, unit: str, raw_items: list[dict[str, Any]]) -> d
                 src_ref = f"{rec['source_file']}[{rec['source_sheet']}]行{rec['source_row']}"
                 if not name:
                     name = rec["name"]
-                if spec_f is None and rec["specification"]:
-                    spec_f = float(rec["specification"])
+                rec_spec = rec.get("specification")
+
+        if spec_f is None and kg_f is not None and qty:
+            spec_f = round(kg_f / qty, 4)
+            spec_src = "按总KG÷桶数换算"
         if spec_f is None:
-            spec_f = _mode_spec(user_id, unit, model)
-        if kg_f is None and spec_f is not None:
-            kg_f = store.d2(qty * spec_f)
-        if kg_f is None and spec_f is None:
-            missing.append({"model": model, "name": name, "reason": "缺规格/KG，无法计算总重"})
+            msp, msrc = profiles.spec_info(user_id, unit, model_key or model_disp)
+            if msp:
+                spec_f, spec_src = msp, msrc
+        if spec_f is None and rec_spec:
+            spec_f = float(rec_spec)
+            spec_src = "报价/成交记录规格"
+        if qty is None and kg_f is not None and spec_f:
+            qty = round(kg_f / spec_f, 4)
+        if qty is None:
+            qty = 1.0
+        if qty == 0:
+            continue
+        if spec_f is not None:
+            kg_use = store.d2(qty * spec_f)
+        elif kg_f is not None:
+            kg_use = store.d2(kg_f)
+        else:
+            kg_use = None
+        if kg_use is None:
+            missing.append({"model": model_disp, "name": name, "reason": "缺规格/KG，无法计算总重"})
             continue
         if price_val is None:
-            missing.append({"model": model, "name": name, "reason": "未查到报价或成交价", "candidates": lk.get("candidates", []) if not price_in else []})
+            missing.append({"model": model_disp, "name": name, "reason": "未查到报价或成交价", "candidates": lk.get("candidates", []) if not price_in else []})
             continue
-        amount = store.d2(kg_f * price_val)
+        amount = store.d2(kg_use * price_val)
         items.append({
-            "model": model, "name": name, "qty": qty, "spec": spec_f, "kg": store.d2(kg_f),
-            "price": price_val, "amount": amount, "note": str(raw.get("note") or "").strip(),
-            "price_source": price_src, "price_ref": src_ref,
+            "model": model_disp, "match_model": model_key, "name": name, "qty": qty, "spec": spec_f, "kg": kg_use,
+            "price": price_val, "amount": amount, "note": str(raw.get("note") or "").strip(), "unit_name": unit_name,
+            "spec_source": spec_src, "price_source": price_src, "price_ref": src_ref,
         })
     return {"ok": not missing, "items": items, "missing": missing}
 
@@ -142,6 +161,7 @@ def render_delivery_note(
     order_date: str,
     items: list[dict[str, Any]],
     out_path: Path,
+    sales_owner: str | None = None,
 ) -> dict[str, Any]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_path, out_path)
@@ -151,7 +171,7 @@ def render_delivery_note(
     # header row and column mapping from template header labels
     hr = 3
     for r in range(1, 10):
-        if any(v and "型号" in str(v) for v in (ws.cell(r, c).value for c in range(1, 13))):
+        if any(v and "型号" in re.sub(r"\s+", "", str(v)) for v in (ws.cell(r, c).value for c in range(1, 13))):
             hr = r
             break
     cols: dict[str, int] = {}
@@ -195,16 +215,18 @@ def render_delivery_note(
             else:
                 item_end = r - 1
             break
-    total_row = None
-    for r in range(hr + 1, ws.max_row + 1):
-        fv = ws.cell(r, cols["amt"]).value
-        if isinstance(fv, str) and "SUM(" in fv.upper():
-            total_row = r
-    lbl_row = next((r for r in range(hr + 1, ws.max_row + 1) if "大" in str(ws.cell(r, 1).value or "") and "写" in str(ws.cell(r, 1).value or "")), total_row)
-    if total_row is None:
-        total_row = (lbl_row or (item_end + 1)) + (1 if lbl_row and lbl_row == sum_qty_row else 0)
     if sum_qty_row is None:
         sum_qty_row = item_end + 1
+    # Bound label/total lookup near this sheet's first 合计 row: some workbooks stack a second
+    # delivery-note template below row 27 (e.g. 侯雪梅 rows 27..44); never cross into it.
+    lbl_row = next(
+        (
+            r for r in range(sum_qty_row, min(ws.max_row or 0, sum_qty_row + 3) + 1)
+            if "大" in str(ws.cell(r, 1).value or "") and "写" in str(ws.cell(r, 1).value or "")
+        ),
+        None,
+    )
+    total_row = lbl_row or sum_qty_row
 
     n_items = len(items)
     capacity = item_end - item_start + 1
@@ -224,8 +246,7 @@ def render_delivery_note(
         item_end += extra
         sum_qty_row += extra
         total_row += extra
-        if lbl_row:
-            lbl_row += extra
+        lbl_row = (lbl_row + extra) if lbl_row else None
 
     # clear item rows
     clear_cols = {cols[k] for k in ("model", "name", "qty", "spec", "kg", "price", "amt", "note") if k in cols}
@@ -254,32 +275,47 @@ def render_delivery_note(
     ws.cell(sum_qty_row, cols["qty"]).value = _to_int_if_int(float(total_qty))
     ws.cell(total_row, cols["amt"]).value = total_amt
     if lbl_row:
-        # write RMB uppercase in name column merged slot (D..H)
         ws.cell(lbl_row, cols["name"]).value = store.rmb_upper(total_amt)
     elif cols["amt"] - 1 > 0:
         ws.cell(total_row, cols["name"]).value = store.rmb_upper(total_amt)
 
-    # update A2 meta line preserving template labels/spacing
+    # update A2 meta line preserving template labels/spacing (supports both 日期：... and bare YYYY年MM月DD日)
     a2_orig = str(ws.cell(2, 1).value or "")
     try:
         dt_obj = dt.date.fromisoformat(order_date)
-        date_cn = f"{dt_obj.year}年{dt_obj.month:02d}月{dt_obj.day:02d}日" if dt_obj.month >= 10 else f"{dt_obj.year}年{dt_obj.month}月{dt_obj.day}日"
+        date_cn = f"{dt_obj.year}年{dt_obj.month:02d}月{dt_obj.day:02d}日"
     except ValueError:
         date_cn = order_date
     s = a2_orig
-    if re.search(r"日期[：:]", s):
-        s = re.sub(r"日期\s*[:：]\s*\S+", f"日期：{date_cn}", s)
+    if re.search(r"日期\s*[:：]", s):
+        s = re.sub(r"(日期\s*[:：]\s*)(?:\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}[-./]\d{1,2}[-./]\d{1,2}|\S+)", lambda m: m.group(1) + date_cn, s, count=1)
+    elif re.search(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", s):
+        s = re.sub(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", date_cn, s, count=1)
+    elif re.search(r"订单编号", s):
+        s = re.sub(r"(\s*订单编号)", f"   日期：{date_cn}\\1", s, count=1)
     else:
         s = (s.rstrip() + f"   日期：{date_cn}")
-    if re.search(r"订单编号[：:]", s):
-        s = re.sub(r"订单编号\s*[:：]\s*\S+", f"订单编号：{order_no}", s)
+    if re.search(r"订单编号\s*[:：]", s):
+        s = re.sub(r"(订单编号\s*[:：]\s*)\S+", lambda m: m.group(1) + order_no, s, count=1)
     else:
         s = (s.rstrip() + f"   订单编号：{order_no}")
     if contact_person and re.search(r"联系人\s*[:：]", s):
-        s = re.sub(r"联系人\s*[:：]\s*[^\s]+", f"联系人：{contact_person}", s)
-    if unit_buyer and re.search(r"购货单位[（(]乙方[)）]\s*[:：]", s):
-        s = re.sub(r"(购货单位[（(]乙方[)）]\s*[:：]\s*)\S+", lambda m: m.group(1) + unit_buyer, s, count=1)
+        s = re.sub(r"(联系人\s*[:：]\s*)[^\s]+", lambda m: m.group(1) + contact_person, s, count=1)
+    if unit_buyer:
+        if re.search(r"购货单位(?:[（(]乙方[)）])?\s*[:：]", s):
+            s = re.sub(r"(购货单位(?:[（(]乙方[)）])?\s*[:：]\s*)[^\s]+", lambda m: m.group(1) + unit_buyer, s, count=1)
+        else:
+            s = f"购货单位：{unit_buyer}   {s}"
     ws.cell(2, 1).value = s
+
+    owner_written = None
+    if sales_owner:
+        for rr in range((lbl_row or total_row) + 1, min(ws.max_row or 0, (lbl_row or total_row) + 10) + 1):
+            av = str(ws.cell(rr, 1).value or "")
+            if "销售负责人" in av:
+                ws.cell(rr, 1).value = re.sub(r"(销售负责人\s*[:：]\s*)[^\s]+", lambda m: m.group(1) + sales_owner, av, count=1)
+                owner_written = av
+                break
 
     wb.save(out_path)
     wb.close()
@@ -303,12 +339,13 @@ def render_delivery_note(
     return {
         "ok": True, "file": str(out_path), "sheet": dn_sheet,
         "item_start": item_start, "item_rows": [item_start + i for i in range(n_items)],
-        "total_row": total_row, "total_qty": total_qty, "total_kg": total_kg, "total_amount": total_amt,
-        "a2": s, "readback_verified": rb_ok, "readback_rows": rb_rows, "rmb_upper": store.rmb_upper(total_amt),
+        "sum_qty_row": sum_qty_row, "lbl_row": lbl_row, "total_row": total_row,
+        "total_qty": total_qty, "total_kg": total_kg, "total_amount": total_amt,
+        "a2": s, "owner_line": owner_written, "readback_verified": rb_ok, "readback_rows": rb_rows, "rmb_upper": store.rmb_upper(total_amt),
     }
 
 
-def _append_to_ledger_copy(user_id: int, src_path: str, unit: str, order_no: str, order_date: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+def _append_to_ledger_copy(user_id: int, src_path: str, unit: str, order_no: str, order_date: str, items: list[dict[str, Any]], ledger_tag: str | None = None) -> dict[str, Any]:
     src = Path(src_path)
     src_hash_before = store.sha256_file(src)
     ldir = store.data_root(user_id) / "ledger_copies"
@@ -317,8 +354,8 @@ def _append_to_ledger_copy(user_id: int, src_path: str, unit: str, order_no: str
     if not lc_path.exists():
         shutil.copy2(src, lc_path)
 
-    # use cached numeric values (data_only=True) to locate chain columns/last detail row, edit on formula-preserving workbook
-    wb_v = load_workbook(lc_path, data_only=True)
+    # openpyxl clears formula <v> caches when saving the copy, so chain columns/last original row must be located from the pristine src
+    wb_v = load_workbook(src, data_only=True)
     target_sn = None
     best_score = -1
     cols_info = None
@@ -349,10 +386,19 @@ def _append_to_ledger_copy(user_id: int, src_path: str, unit: str, order_no: str
     wb = load_workbook(lc_path)
     ws = wb[target_sn]
     last_idx = max((idx for idx in range(len(rows)) if ci["chain_ok"](rows[idx]) and not any("合计" in str(x) for x in rows[idx][:5] if isinstance(x, str))), default=(ci["header_row"] or 0))
-    last_excel_row = last_idx + 1
-    template_styles = {c: copy(ws.cell(last_excel_row, c)._style) for c in range(1, 18)}
-    row_height = ws.row_dimensions[last_excel_row].height
-    factory_tag = ws.cell(last_excel_row, 1).value if ci["date"] > 0 and ws.cell(last_excel_row, 1).value and not str(ws.cell(last_excel_row, 1).value).startswith("=SUM") else None
+    src_last_excel_row = last_idx + 1
+    template_styles = {c: copy(ws.cell(src_last_excel_row, c)._style) for c in range(1, 18)}
+    row_height = ws.row_dimensions[src_last_excel_row].height
+    factory_tag = ws.cell(src_last_excel_row, 1).value if ci["date"] > 0 and ws.cell(src_last_excel_row, 1).value and not str(ws.cell(src_last_excel_row, 1).value).startswith("=SUM") else None
+    last_excel_row = src_last_excel_row
+    c_ono_chk = ci["order_no"] + 1
+    c_mdl_chk = ci["model"] + 1
+    while last_excel_row + 1 <= (ws.max_row or 0):
+        nr = last_excel_row + 1
+        if ws.cell(nr, c_ono_chk).value is not None and ws.cell(nr, c_mdl_chk).value is not None:
+            last_excel_row = nr
+        else:
+            break
 
     insert_at = last_excel_row + 1
     if insert_at <= (ws.max_row or 0):
@@ -386,8 +432,9 @@ def _append_to_ledger_copy(user_id: int, src_path: str, unit: str, order_no: str
             ws.cell(r, c)._style = stl
         if row_height:
             ws.row_dimensions[r].height = row_height
-        if factory_tag is not None and ci["date"] > 0:
-            ws.cell(r, 1).value = factory_tag
+        tag_use = ledger_tag or factory_tag
+        if tag_use is not None and ci["date"] > 0:
+            ws.cell(r, 1).value = tag_use
         ws.cell(r, c_date).value = d_obj
         ws.cell(r, c_ono).value = order_no
         ws.cell(r, c_model).value = it["model"] or None
@@ -398,7 +445,7 @@ def _append_to_ledger_copy(user_id: int, src_path: str, unit: str, order_no: str
         ws.cell(r, c_p).value = it["price"]
         ws.cell(r, c_a).value = it["amount"]
         if it.get("note"):
-            ws.cell(r, c_note).value = it["note"]
+            ws.cell(r, c_note).value = str(it["note"])[:120]
 
     wb.save(lc_path)
     wb.close()
@@ -429,8 +476,15 @@ def create_delivery(
     request_id: str | None = None,
     to_target: str | None = None,
     allow_draft_partial: bool = False,
+    buyer_override: str | None = None,
+    sales_owner: str | None = None,
+    order_mode: str = "legacy",
 ) -> dict[str, Any]:
-    found = ingest.find_unit_workbook(source_dir, unit_query)
+    am = profiles.alias_meta(user_id, unit_query)
+    hint = profiles.workbook_hint(user_id, unit_query)
+    found = ingest.find_unit_workbook(source_dir, hint or unit_query)
+    if not found.get("ok") and hint != unit_query:
+        found = ingest.find_unit_workbook(source_dir, unit_query)
     if not found.get("ok"):
         return found
     unit = found["stem"]
@@ -462,14 +516,20 @@ def create_delivery(
     if not dn_sheet:
         wb.close()
         return {"ok": False, "error": f"{unit}工作簿中未找到送货单模板 sheet"}
-    _, buyer_from_tpl = None, ingest.parse_buyer_info(wb, dn_sheet)
-    buyer_name, contact_tpl = buyer_from_tpl
-    if not order_no:
-        order_no = existing["order_no"] if existing else next_order_no(user_id, wb, order_date)
+    buyer_tpl, contact_tpl = ingest.parse_buyer_info(wb, dn_sheet)
+    buyer_name = buyer_override or am.get("buyer") or buyer_tpl or unit
+    contact_use = profiles.resolve_contact(user_id, unit, contact_person, contact_tpl)
+    owner_use = sales_owner or (store.get_kv(user_id, f"sales_owner:{dn_sheet}", "") or None)
+    if existing:
+        order_no = existing["order_no"]
+    elif not order_no:
+        order_no = profiles.alloc_order_no(user_id, source_dir, order_date) if order_mode == "video" else next_order_no(user_id, wb, order_date)
+    elif order_mode == "video":
+        profiles.alloc_order_no(user_id, source_dir, order_date, explicit=order_no)
     wb.close()
 
     order_no = str(order_no).strip()
-    # uniqueness check on confirmed orders
+    # uniqueness check on confirmed orders (re-rendering a draft keeps its order_no & replaces its row)
     conn = store.connect(user_id)
     try:
         dup = conn.execute("SELECT request_id, unit, status FROM orders WHERE order_no=? AND status='confirmed'", (order_no,)).fetchone()
@@ -478,12 +538,15 @@ def create_delivery(
             return {"ok": False, "error": f"订单编号「{order_no}」已在「{dup['unit']}」确认入账，禁止重复单号重复记账。", "duplicate_order_no": True}
     finally:
         conn.close()
+    profiles.alloc_order_no(user_id, source_dir, order_date, explicit=order_no)
 
     out_dir = store.data_root(user_id) / "deliveries"
     out_path = out_dir / f"{_clean_name(unit)}_送货单_{_clean_name(order_no)}.xlsx"
-    render = render_delivery_note(user_id, found["path"], dn_sheet, buyer_name, contact_person or contact_tpl, order_no, order_date, items, out_path)
+    render = render_delivery_note(user_id, found["path"], dn_sheet, buyer_name, contact_use, order_no, order_date, items, out_path, sales_owner=owner_use)
     if not render.get("ok"):
         return render
+    ledger_tag_use = am.get("ledger_tag") or ""
+    store.set_kv(user_id, f"order_meta:{order_no}", {"ledger_tag": ledger_tag_use, "buyer": buyer_name, "contact": contact_use, "source_path": found["path"]})
 
     status = "confirmed" if confirm else "draft"
     ledger_res: dict[str, Any] = {}
@@ -492,12 +555,12 @@ def create_delivery(
             "INSERT OR REPLACE INTO orders(order_no,request_id,unit,contact_person,order_date,items_json,total_qty,total_kg,total_amount,status,dn_file,created_at,confirmed_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                order_no, rid, unit, contact_person or contact_tpl, order_date, json.dumps(items, ensure_ascii=False),
+                order_no, rid, unit, contact_use, order_date, json.dumps(items, ensure_ascii=False),
                 render["total_qty"], render["total_kg"], render["total_amount"], status, str(out_path), store.now(), store.now() if confirm else 0.0,
             ),
         )
     if confirm:
-        ledger_res = _append_to_ledger_copy(user_id, found["path"], unit, order_no, order_date, items)
+        ledger_res = _append_to_ledger_copy(user_id, found["path"], unit, order_no, order_date, items, ledger_tag=ledger_tag_use or None)
         if not ledger_res.get("ok"):
             return {"ok": False, "error": "送货单已生成，但写入台账副本失败：" + str(ledger_res.get("error")), "dn_file": str(out_path)}
         with store.closing_connect(user_id) as conn:
@@ -528,6 +591,7 @@ def create_delivery(
 
     return {
         "ok": True, "order_no": order_no, "request_id": rid, "unit": unit, "buyer": buyer_name,
+        "contact_person": contact_use, "sales_owner_line": render.get("owner_line"),
         "order_date": order_date, "status": status, "dn_file": str(out_path), "sheet_used": dn_sheet,
         "items": items, "total_qty": render["total_qty"], "total_kg": render["total_kg"],
         "total_amount": render["total_amount"], "rmb_upper": render["rmb_upper"],
@@ -557,7 +621,8 @@ def confirm_order(user_id: int, source_dir: str, unit_query: str, order_no: str 
     if not wb_unit.get("ok"):
         return {"ok": False, "error": wb_unit.get("error")}
     found_path = wb_unit["path"]
-    ledger_res = _append_to_ledger_copy(user_id, found_path, row["unit"], row["order_no"], row["order_date"], items)
+    om = store.get_kv(user_id, f"order_meta:{row['order_no']}", {}) or {}
+    ledger_res = _append_to_ledger_copy(user_id, found_path, row["unit"], row["order_no"], row["order_date"], items, ledger_tag=om.get("ledger_tag") or None)
     if not ledger_res.get("ok"):
         return ledger_res
     with store.closing_connect(user_id) as conn:

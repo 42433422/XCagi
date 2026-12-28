@@ -14,7 +14,10 @@ _VENDOR = str(Path(__file__).resolve().parent.parent / "vendor")
 if _VENDOR not in sys.path:
     sys.path.insert(0, _VENDOR)
 
-from wuxinghua_acct import __version__, billing, brain, ingest, outbox_svc, store, templates_svc  # noqa: E402
+from wuxinghua_acct import (  # noqa: E402
+    __version__, billing, brain, discount_sheet, inbound_files, ingest, label_svc,
+    materials_svc, outbox_svc, store, templates_svc,
+)
 from wuxinghua_acct.plib_common import export_price_summary  # noqa: E402
 
 
@@ -56,10 +59,32 @@ def run(payload: dict[str, Any] | None = None, ctx: dict[str, Any] | None = None
             llm_call=_make_llm_adapter(ctx),
             session_key=str(payload.get("session_key") or payload.get("conversation_id") or "default"),
             session_in=sess_in,
+            files=payload.get("files"),
         )
         r["employee_id"] = "wuxinghua-accountant"
         r["version"] = __version__
         return r
+
+    if op in ("make_labels", "labels"):
+        base = str(payload.get("source_dir") or store.get_kv(uid, "source_dir", brain.DEFAULT_SOURCE_DIR))
+        specs = payload.get("specs")
+        if not specs and payload.get("message"):
+            specs = label_svc.parse_labels_from_message(uid, base, str(payload["message"]), {})
+        return label_svc.generate_labels(uid, base, list(specs or []), confirmed_print=bool(payload.get("confirm_print")), printer_name=payload.get("printer"))
+
+    if op == "discount_summary":
+        base = str(payload.get("source_dir") or store.get_kv(uid, "source_dir", brain.DEFAULT_SOURCE_DIR))
+        return discount_sheet.generate_discount_summary(uid, base, entries=payload.get("entries") or [])
+
+    if op == "material_summary":
+        base = str(payload.get("source_dir") or store.get_kv(uid, "source_dir", brain.DEFAULT_SOURCE_DIR))
+        if payload.get("supplier"):
+            return materials_svc.query_supplier(base, uid, str(payload["supplier"]), month=payload.get("month"))
+        return materials_svc.monthly_summary(uid, base, int(payload.get("month") or 12), int(payload.get("year") or 2026))
+
+    if op == "wechat_files":
+        base = str(payload.get("source_dir") or store.get_kv(uid, "source_dir", brain.DEFAULT_SOURCE_DIR))
+        return inbound_files.handle_inbound_files(uid, base, payload.get("files") or [], str(payload.get("message") or ""))
 
     if op == "status":
         base = store.get_kv(user_id=uid, key="source_dir", default=brain.DEFAULT_SOURCE_DIR)
@@ -180,12 +205,22 @@ async def handle_wechat(
     message: str,
     history: list[Any] | None = None,
     llm_caller: Any = None,
+    files: Any = None,
 ) -> dict[str, Any]:
-    """处理已路由到本 Mod 的微信来信：确定性内核先算，自由问答可选走宿主异步 llm_caller，结果统一入 outbox。"""
+    """处理已路由到本 Mod 的微信来信：确定性内核先算，支持收 Excel 文件解析→草稿→确认入账与发标签图，结果统一入 outbox。"""
     msg = str(message or "").strip()
+    if files:
+        base = str(store.get_kv(user_id=user_id, key="source_dir", default=brain.DEFAULT_SOURCE_DIR) or brain.DEFAULT_SOURCE_DIR)
+        fr = inbound_files.handle_inbound_files(user_id, base, files, msg, from_wechat=True)
+        reply = str(fr.get("reply") or "已收到文件。").strip()
+        q = outbox_svc.enqueue(user_id, str(contact), reply, None, source="wuxinghua_wechat_in_file")
+        return {"ok": True, "queued": True, "action": "queued", "queued_ids": [q.get("id")], "reply": reply, "intent": "wechat_inbound_file"}
+
     r = brain.chat(user_id, msg, session_key=f"wechat:{contact}")
     reply = str(r.get("reply") or "").strip()
-    files = [f for f in (r.get("files") or []) if Path(str(f)).is_file()]
+    out_files = [f for f in (r.get("files") or []) if Path(str(f)).is_file()]
+    if r.get("intent") == "label_wechat_send":
+        out_files = []
     # 自由闲聊兜底且宿主提供异步模型时，补一次自然表达（不用于算钱/查账结论）
     if callable(llm_caller) and r.get("intent") in ("llm_fallback", "fallback_menu") and len(msg) >= 2:
         try:
@@ -196,8 +231,8 @@ async def handle_wechat(
             pass
     if not reply:
         reply = "已收到，我这边处理好了再回复您。"
-    q = outbox_svc.enqueue(user_id, str(contact), reply, files[:3], source="wuxinghua_wechat_in")
-    return {"ok": True, "queued": True, "action": "queued", "queued_ids": [q.get("id")], "reply": reply}
+    q = outbox_svc.enqueue(user_id, str(contact), reply, out_files[:3], source="wuxinghua_wechat_in")
+    return {"ok": True, "queued": True, "action": "queued", "queued_ids": [q.get("id")], "reply": reply, "intent": r.get("intent"), "files": out_files}
 
 
 def outbox_claim(user_id: int) -> dict | None:

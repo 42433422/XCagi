@@ -17,12 +17,22 @@
   - 入站：宿主 `wechat_reception.py` 通用桥仅在 `route_contact` 命中且非群聊时调用 `handle_wechat`；结果写入本包 `outbox` 并返回 `{"action": "queued"}`。
   - 出站：共享桌面微信 outbox 泵经宿主 `campus_outbox_claim` 兜底领取本包队列项，发送结果经 `campus_outbox_ack` 路由回本包 `outbox_ack`（仍需目标在桌面 `wechat-allowlist.json` 允许名单内才会真实发送）。
 
+- **视频全流程扩展**（均先草稿/预览、显式确认后才写 Mod 副本，桌面与源目录原文件 sha256 不变）：
+  - 抬头别名映射：`金汉武/金汉武家私` → 台账《侯雪梅.xlsx》（台账 A 列记 `金汉武`、单据抬头 `金汉武家私`），`迎扬/迎扬电视墙家私` → 《迎扬李总.xlsx》；逗号/顿号多行与「N桶」解析，规格按指定或同型号历史众数换算，多轮「第1行规格22」沿用同一草稿单号且不入账；联系人/销售负责人继承原模板。原版单号为 `YY-月份3位码(如012)+当月5位流水+A`（如 `26-01200090A`），跨客户当月递增，可用「设置单号起始 N」或「订单编号 26-…」指定衔接。`D:\...` Windows 路径在本机 macOS 上如实提示不存在并给出目录映射方法，不伪报导入。
+  - 折点彩色应收汇总（《侯雪梅.xlsx》`26年回款`）：对话或 `op=discount_summary` 生成「金汉武/名品 90% 折点、不返点全额相加」Mod 副本，保留原彩色区块与预置行（不 `insert_rows` 以免错位右侧区块），另附「折点应收汇总」彩色汇总页并回读校验。
+  - 材料采购应付闭环（《26年材料总表.xlsx》）：材料入库（桶×规格×单价或总额、贾总已付同记已付净结存不变）→草稿→「确认材料入账」写 Mod 材料副本；「付材料款」冲减已付/余款/结存；查供应商材料余款、`X月材料月结汇总` 导出与多次增量回读一致。原表 `2026年应付款` 月份列仅到 9 月，超出的月份金额并入小计并在备注与回复中如实注明。
+  - 标签（BarTender 工作流）：从《侯雪梅.xlsx》`色漆编号` 读色漆编号↔名称映射；配比哑光默认 `1:0.5:0.2`、亮光默认 `1:0.8:0.2`，生产日期（当天或指定）、净重、检验员自动填充；单张/多张或「按刚才的单做标签」生成 87.5×60mm（1033×709px @300DPI）1:1 版式 PNG、精确页尺寸合并 PDF、BarTender Excel 数据源（`标签数据` sheet 25 列）与 XML Script。「确认打印标签」才调系统 `lp`（无 `lp`/无打印机如实报未出纸）；「把标签发给 <联系人>」经现有 outbox 发 PNG。
+  - 微信收发文件：宿主 `wechat_reception.py` 桥透传 `body.files`（`handle_wechat(..., files=...)`），只读解析发来的 `.xlsx`（自动按文件名在 Downloads/Desktop/Documents 与可配置 `wechat_inbox_dirs` 只读查找），出草稿预览→回复「确认入账」写入客户台账 Mod 副本或 Mod 收单登记簿；源 Excel sha256 校验不改动。
+
 ## 成熟组件复用与许可证
 
 - Excel 模板克隆与台账副本写入：`openpyxl`（锁定测试版本 `3.1.5`，参考仓库 https://foss.heptapod.net/openpyxl/openpyxl ，许可证 MIT）。
 - Word 对账单解析与行样式克隆：`python-docx`（锁定测试版本 `1.2.0`，参考仓库 https://github.com/python-openxml/python-docx ，许可证 MIT）。
+- 标签 1:1 位图渲染：`Pillow`（测试版本 `13.0.0`，参考仓库 https://github.com/python-pillow/Pillow ，许可证 MIT-CMU）。
+- 标签精确 87.5×60mm 页尺寸 PDF 拼版：`reportlab`（测试版本 `5.0.0`，参考仓库 https://github.com/MrBitBucket/reportlab-mirror ，许可证 BSD-3-Clause）。
+- BarTender 选型说明：现场 BarTender `.btw` 为闭源二进制格式，且标签版式是固定现场模板；不开源生态中没有可离线直接改写 `.btw` 模板的维护中开源库，故不改写 `.btw` 二进制，而以 Pillow/reportlab 按现场 1:1 版式直出可校验 PNG/PDF，同时导出 BarTender 标准 `Database Field` Excel 数据源与 XML Script 供现场 BarTender 导入打印。
 - 选择原因：直接复用桌面既有 `.xlsx`/`.docx` 文件与合并单元格/样式结构，确定性高且可逐格回读验证；产品侧仅保留账号隔离、确认闸、口径规则与来源追溯薄层代码。
 
 ## 测试
 
-在 `xc/` 下运行：`pytest tests/test_wuxinghua_accountant.py tests/test_wechat_reception.py`。
+在 `xc/` 下运行：`pytest tests/test_wuxinghua_accountant.py tests/test_wuxinghua_gaps.py tests/test_wechat_reception.py`（依赖桌面业务文件的用例在无对应桌面文件的机器上自动跳过，且测试全程隔离 `XCAGI_DATA_DIR`）。

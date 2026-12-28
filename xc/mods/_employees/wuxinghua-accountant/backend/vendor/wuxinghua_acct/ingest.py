@@ -334,7 +334,7 @@ def find_dn_sheet(wb) -> str | None:
 def parse_buyer_info(wb, dn_sheet: str) -> tuple[str, str]:
     ws = wb[dn_sheet]
     a2 = str(ws.cell(2, 1).value or "")
-    m_b = re.search(r"购货单位[（(]乙方[)）]\s*[:：]\s*([^\s]+)", a2)
+    m_b = re.search(r"购货单位(?:[（(]乙方[)）])?\s*[:：]\s*([^\s]+)", a2)
     m_c = re.search(r"联系人\s*[:：]\s*([^\s]+)", a2)
     buyer = m_b.group(1).strip() if m_b else ""
     contact = m_c.group(1).strip() if m_c else ""

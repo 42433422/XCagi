@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from . import billing, ingest, outbox_svc, qa_multi_doc, qa_product_lib, qa_sales_shipment, qa_statements, reconcile, store, templates_svc
+from . import billing, ingest, outbox_svc, profiles, qa_multi_doc, qa_product_lib, qa_sales_shipment, qa_statements, reconcile, store, templates_svc
 from .plib_common import ensure_imported, export_price_summary
 
 DEFAULT_SOURCE_DIR = "/Users/a4243342/Desktop/2026.10月综合系列"
@@ -61,6 +61,9 @@ def _known_unit_names(source_dir: str) -> list[str]:
 
 
 def _detect_unit_query(source_dir: str, msg: str, sess: dict[str, Any] | None = None, allow_last: bool = False) -> str:
+    am = profiles.match_alias_in_text(0, msg)
+    if am:
+        return am["query"]
     for n in _known_unit_names(source_dir):
         if n in msg:
             if n in ("新旺", "博旺"):
@@ -118,14 +121,28 @@ def _fmt_delivery_draft(res: dict[str, Any], extra_note: str = "") -> tuple[str,
     lines = [
         f"已按「{res['unit']}」原版式送货单模板（工作表「{res['sheet_used']}」）生成送货单草稿，单号 **{res['order_no']}**，日期 {res['order_date']}（当前状态：草稿，**尚未写入台账**，桌面原始文件未改动）：",
     ]
+    meta_parts = []
+    if res.get("buyer"):
+        meta_parts.append(f"抬头购货单位：{res['buyer']}")
+    if res.get("contact_person"):
+        meta_parts.append(f"联系人：{res['contact_person']}")
+    if meta_parts:
+        lines.append("｜".join(meta_parts))
     for i, it in enumerate(res.get("items", []), 1):
+        un = it.get("unit_name") or "件"
+        u_txt = f"{it['qty']:g} {un}" if un == "桶" else f"{it['qty']:g} 件"
+        spec_src = f"；规格：{it['spec_source']}" if it.get("spec_source") else ""
         lines.append(
-            f"{i}. 型号 {it['model'] or '（无）'}｜{it['name']}｜{it['qty']:g} 件 × {it['spec']:g} = {store.fmt_money(it['kg'])} KG｜"
-            f"单价 {store.fmt_money(it['price'])} 元（{it['price_source']}{('：' + it['price_ref']) if it['price_ref'] else ''}）｜金额 {store.fmt_money(it['amount'])} 元"
+            f"{i}. 型号 {it['model'] or '（无）'}｜{it['name']}｜{u_txt} × {it['spec']:g} = {store.fmt_money(it['kg'])} KG｜"
+            f"单价 {store.fmt_money(it['price'])} 元（{it['price_source']}{('：' + it['price_ref']) if it['price_ref'] else ''}{spec_src}）｜金额 {store.fmt_money(it['amount'])} 元"
         )
-    lines.append(f"合计：{res['total_qty']:g} 件、{store.fmt_money(res['total_kg'])} KG，金额 **{store.fmt_money(res['total_amount'])} 元**，大写：{res['rmb_upper']}。")
+    all_bucket = all((it.get("unit_name") or "件") == "桶" for it in res.get("items", []))
+    tot_u = "桶" if all_bucket else "件"
+    lines.append(f"合计：{res['total_qty']:g} {tot_u}、{store.fmt_money(res['total_kg'])} KG，金额 **{store.fmt_money(res['total_amount'])} 元**，大写：{res['rmb_upper']}。")
+    if re.match(r"^\d{2}-\d{3}00001A$", str(res.get("order_no") or "")):
+        lines.append("提示：本月份在源台账与 Mod 记录中尚无历史单号，系统默认从当月第 1 单起排；如需衔接现场当前流水号，可回复「设置单号起始 90」（或直接发「订单编号 26-01200090A」指定本单编号）。")
     lines.append(f"送货单文件：{res['dn_file']}")
-    lines.append(f"回读校验：{res.get('dn_readback_verified')}。请核对明细与单价：确认无误回复「确认入账」（确认后才追加到该客户台账工作副本）；如需同时微信发给某人，回复「确认并发给 微信昵称」。")
+    lines.append(f"回读校验：{res.get('dn_readback_verified')}。可回复「第1行规格22」「第2行规格24」「联系人改成李总」调整（沿用本单号重新出草稿）；确认无误回复「确认入账」（确认后才追加到该客户台账工作副本）；如需同时微信发给某人，回复「确认并发给 微信昵称」。")
     if extra_note:
         lines.append(extra_note)
     return "\n".join(lines), [res["dn_file"]]
@@ -149,6 +166,7 @@ def chat(
     session_key: str = "default",
     session_in: dict[str, Any] | None = None,
     persist: bool = True,
+    files: Any = None,
 ) -> dict[str, Any]:
     msg = (message or "").strip()
     sess = dict(session_in) if session_in is not None else _load_sess(user_id, session_key)
@@ -162,10 +180,10 @@ def chat(
         nonlocal reply, intent, files
         reply = text
         intent = intent_name or intent
-        for f in list(f_list or []) + re.findall(r'(/[^\s\n【】]+?\.(?:xlsx|docx))', reply):
+        for f in list(f_list or []) + re.findall(r'(/[^\s\n【】（）()]+?\.(?:xlsx|docx|pdf|png))', reply):
             fp = Path(str(f))
             # only auto-attach files produced inside this Mod's own data directory
-            if fp.is_file() and str(fp.resolve()).startswith(str(store.data_root(user_id).resolve())) and str(fp) not in files:
+            if fp.is_file() and str(fp.resolve()).startswith(str(store.data_root(user_id).resolve())) and str(fp) not in files and len(files) < 12:
                 files.append(str(fp))
         sess["last_reply"] = reply[:800]
         sess.setdefault("history", []).append({"u": msg[:300], "a": reply[:400]})
@@ -173,6 +191,8 @@ def chat(
             _save_sess(user_id, session_key, sess)
         return {"ok": True, "reply": reply, "response": reply, "intent": intent, "files": files, "session_key": session_key, "session": sess}
 
+    if not msg and files:
+        msg = "请处理发来的 Excel 文件并入账"
     if not msg:
         return done("请告诉我您要做什么：查单价、开送货单、确认入账、出对账单、登记收款、导入产品库、核对出货/材料/销售或做单据模板。", "empty")
 
@@ -183,6 +203,9 @@ def chat(
         if raw.startswith("设置源目录") or raw.startswith("source_dir"):
             p = raw.replace("设置源目录", "", 1).replace("source_dir", "", 1).strip(" ：:=")
             if not Path(p).is_dir():
+                if re.search(r"^[A-Za-z]:[\\/]", p):
+                    from . import biz_ext as _bx
+                    return done(_bx.try_chat(user_id, p, base, sess)["reply"], "config_win_path")
                 return done(f"目录不存在或未找到：{p}（请给完整绝对路径）", "config_error")
             store.set_kv(user_id, "source_dir", p)
             sess["source_dir"] = p
@@ -213,7 +236,13 @@ def chat(
         return done(plib_hit, "product_lib")
 
     # 1) explicit directory import / scan commands
-    if ("导入" in msg and ("目录" in msg or "/导入" in msg or "/Users/" in msg) and not any(k in msg for k in ("怎么", "请写出", "能不能", "多少个", "预览", "结构", "为什么"))):
+    if ("导入" in msg and ("目录" in msg or "/导入" in msg or "/Users/" in msg or re.search(r"[A-Za-z]:[\\/]", msg)) and not any(k in msg for k in ("怎么", "请写出", "能不能", "多少个", "预览", "结构", "为什么"))):
+        m_win = re.search(r"[A-Za-z]:[\\/][^\s，。；]+", msg)
+        if m_win:
+            from . import biz_ext as _bx
+            d_win = _bx.try_chat(user_id, msg, base, sess)
+            if d_win:
+                return done(d_win["reply"], d_win.get("intent") or "import_dir")
         m_dir = re.search(r"(/(?:Users|private|Volumes|tmp)/[^\s，。；]+)", msg) or re.search(r"(?<![\w/])(/[^\s，。；]+)", msg)
         target_dir = m_dir.group(1) if m_dir else base
         if Path(target_dir).is_file():
@@ -237,6 +266,13 @@ def chat(
         md = qa_multi_doc.answer_multi_doc(user_id, base, msg, sess)
         if md:
             return done(md, "multi_doc_exam")
+
+    # 3.5) video full-workflow extensions (strict self-identifying gates inside biz_ext; never steals QA/exams)
+    if files or ("请写出" not in msg and "采分点" not in msg and "模板是否存在" not in msg):
+        from . import biz_ext as _biz_ext
+        ext = _biz_ext.try_chat(user_id, msg, base, sess, llm_call=llm_call, files=files)
+        if ext:
+            return done(ext["reply"], ext.get("intent") or "biz_ext", ext.get("files") or [])
 
     # 4) confirmation gate for delivery drafts (explicit user action)
     m_confirm_send = re.search(r"确认并发给\s*([^\s，。]+)", msg)
@@ -339,7 +375,8 @@ def chat(
             return done(f"已确认客户是「{unit_q}」。请把发货明细发我，例如：`6821AA 10件×28KG，单价9；6827B 5件×25KG`（单价省略时我按报价优先自动查，查不到会如实问您，绝不瞎填）。", "delivery_need_items")
         src_note = _ensure_biz_data(user_id, base)
         od = _parse_date_cn(msg)
-        res = billing.create_delivery(user_id, base, unit_q, raw_items, order_date=od or None, confirm=False, request_id=None)
+        from .order_parse import parse_contact as _parse_contact
+        res = billing.create_delivery(user_id, base, unit_q, raw_items, order_date=od or None, contact_person=_parse_contact(msg), confirm=False, request_id=None, order_mode="video")
         if not res.get("ok"):
             miss = res.get("missing") or []
             m_lines = [f"送货单**未生成**：{res.get('error', '')}（遵循铁律：缺单价或缺规格时不编造）。"]
@@ -352,6 +389,13 @@ def chat(
         sess["last_draft_order_no"] = res["order_no"]
         sess["last_draft_unit"] = res["unit"]
         sess["last_unit"] = res["unit"]
+        draft_rec = {
+            "order_no": res["order_no"], "unit_query": unit_q,
+            "raw_items": [{"model": it["model"], "name": it["name"], "qty": it["qty"], "spec": it["spec"], "price": it["price"], "unit_name": it.get("unit_name")} for it in res["items"]],
+            "order_date": res["order_date"], "contact": res.get("contact_person"), "ts": store.now(),
+        }
+        sess["last_draft"] = draft_rec
+        store.set_kv(user_id, "last_draft_session", draft_rec)
         txt, fls = _fmt_delivery_draft(res)
         return done(src_note + txt, "delivery_draft", fls)
 
@@ -499,5 +543,8 @@ def _help_text() -> str:
         "· 导入源目录：/导入 /Users/a4243342/Desktop/2026.10月综合系列\n"
         "· 设置源目录：/设置源目录 <绝对路径>\n"
         "· 微信绑定（默认空名单，绝不抢校园/客服消息）：绑定微信 昵称、解绑微信 昵称、微信状态\n"
-        "· 产品库/模板考卷：支持多客户产品库批量导入规则与报价优先查价、16 类单据模板复用/缺失通用草稿、业务对话 12 题多轮对账与差异核查。"
+        "· 产品库/模板考卷：支持多客户产品库批量导入规则与报价优先查价、16 类单据模板复用/缺失通用草稿、业务对话 12 题多轮对账与差异核查。\n"
+        "· 五星花视频全流程扩展：金汉武/迎扬别名开单与桶规格换算、第1行规格22多轮改单、设置单号起始 N、折点汇总（26年回款90%）、"
+        "材料入库/付材料款/贾总已付（先草稿再「确认材料入账」写 Mod 材料副本）、供应商材料余款与月结汇总、"
+        "色漆编号查询与 87.5×60mm 标签 PNG/PDF/BarTender 数据源（「确认打印标签」才打印、「把标签发给 联系人」微信发图）、微信收 Excel 草稿确认入账。"
     )
