@@ -1,5 +1,5 @@
 {
-  "lines": 3132397,
+  "lines": 3132424,
   "updated": "2026-12-29",
-  "note": "用户 2026-12-28 明确指令「全部补上」五星花视频工作流缺口（别名/多轮改单、折点汇总、材料应付闭环、BarTender 标签、微信收发 Excel）。棘轮口径净增 459 行：新增 hermetic 单测 tests/test_wuxinghua_gaps.py 约 390 行（CI 无桌面文件自动 skip）、Mod README 组件许可证与边界记录 +12、CHANGELOG +1、入口 wuxinghua_accountant.py 新 op 与 handle_wechat files 参数 +30、宿主 wechat_reception.py 桥 files 透传与纯文件未绑定保护净增约 26 行。新增业务内核位于 vendor/wuxinghua_acct/ 不计入棘轮；本迭代为补齐用户指定的全新业务能力，无对应可删旧模块。"
+  "note": "用户明确指令「全部补上」五星花视频全流程；本轮为修复 live 实测发现跨轮 last_draft_order_no 残留旧单号导致确认失败新增 stale session 回归测试 1 项（test_wuxinghua_gaps.py 非 vendor 测试行 +29 行），其余修改均在 vendor/ 内不计入棘轮。"
 }
