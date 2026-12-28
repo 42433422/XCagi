@@ -154,8 +154,73 @@ fn reserve_turn_retry(metadata: &Row<'_>, evidence: bool) -> PyResult<bool> {
 #[pymethods]
 impl AgentTurn {
     #[new]
-    fn py_new(thread: String) -> Self {
-        Self::new(thread)
+    #[pyo3(signature = (thread, limits=None))]
+    fn py_new(thread: String, limits: Option<&Row<'_>>) -> PyResult<Self> {
+        Ok(match limits {
+            Some(limits) => Self::session(
+                thread,
+                dict_field!(limits, "execution").extract()?,
+                dict_field!(limits, "repair").extract()?,
+            ),
+            None => Self::new(thread),
+        })
+    }
+
+    #[pyo3(name = "begin")]
+    fn py_begin(&mut self, error: &Bound<'_, PyType>) -> PyResult<Option<usize>> {
+        match self.begin() {
+            Ok(next) => Ok(next),
+            Err(code) => Err(PyErr::from_value(
+                error.call1((code, "原任务修复轮次预算已耗尽，未确认完成"))?,
+            )),
+        }
+    }
+
+    fn review_channel<'py>(
+        &mut self,
+        state: &Row<'py>,
+        channel: &'py str,
+        signature: &Obj<'py>,
+        revision: &Obj<'py>,
+        facts: &Obj<'py>,
+        needs_action: bool,
+    ) -> PyResult<Option<String>> {
+        let duplicate = dict_field!(state, "last_review_signature").eq(signature)?;
+        let same_input = needs_action && dict_field!(state, "input_revision").eq(revision)?;
+        let unchanged = same_input
+            && crate::verification::child(state, "repair")?.map_or(Ok(false), |repair| {
+                dict_field!(&repair, "preserved_receipts").eq(facts)
+            })?;
+        Ok(self
+            .recovery(channel, duplicate, unchanged)
+            .map(str::to_owned))
+    }
+
+    fn direct_reply(
+        &mut self,
+        numeric: bool,
+        missing_file: bool,
+        evidence: bool,
+        raw_sql: bool,
+        reserve: &Obj<'_>,
+    ) -> PyResult<&'static str> {
+        self.direct(numeric, missing_file, evidence, raw_sql, |e| {
+            reserve.call1((e,))?.is_truthy()
+        })
+    }
+
+    fn compensation<'py>(
+        &mut self,
+        review: &Row<'py>,
+        read: &Obj<'py>,
+    ) -> PyResult<Option<Obj<'py>>> {
+        self.compensate(
+            dict_field!(review, "status").extract().unwrap_or_default(),
+            || {
+                let feedback = read.call0()?;
+                Ok((!feedback.is_none()).then_some(feedback))
+            },
+        )
     }
 
     #[getter]
@@ -304,12 +369,13 @@ impl AgentTurn {
 
     /// Query the existing request ledger and child receipt grammar directly.
     /// Unknown effects take precedence even over a pending user correction.
-    fn follow_up(
-        &self,
-        progress: &Row<'_>,
-        rows: &Obj<'_>,
-        steps: &Obj<'_>,
-    ) -> PyResult<(&'static str, bool)> {
+    fn follow_up<'py>(
+        &mut self,
+        progress: &Row<'py>,
+        rows: &Obj<'py>,
+        steps: &Obj<'py>,
+        hierarchy: &Obj<'py>,
+    ) -> PyResult<(&'static str, bool, Option<Obj<'py>>)> {
         let window = dict_field!(progress, "user_feedback_window");
         let feedback = window.is_truthy()? && field!(&window, "received")?.is_truthy()?;
         let mut held = crate::request::model_unsettled(progress, false)?
@@ -334,14 +400,19 @@ impl AgentTurn {
                 }
             }
         }
-        Ok((
-            match self.next_turn(feedback, held) {
-                Next::Hold => "hold",
-                Next::Resume => "resume",
-                Next::Review => "review",
-            },
-            feedback,
-        ))
+        Ok(match self.next_turn(feedback, held) {
+            Next::Hold => ("hold", feedback, None),
+            Next::Resume => ("resume", true, None),
+            Next::Review => {
+                let tree = hierarchy.call0()?;
+                if tree.is_truthy()? {
+                    self.recovery("hierarchy_incomplete", false, false);
+                    ("hierarchy_incomplete", true, Some(tree))
+                } else {
+                    ("review", false, None)
+                }
+            }
+        })
     }
 }
 

@@ -25,9 +25,12 @@ const DELTA: &str = "item/agentMessage/delta";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Phase {
+    Ready,
     Running,
     Readback,
     Completed,
+    Drained,
+    Reviewing,
     Stopped,
 }
 
@@ -44,6 +47,8 @@ pub struct AgentTurn {
     turn_id: String,
     phase: Phase,
     messages: TurnMessages,
+    attempt: usize,
+    limit: usize,
 }
 
 impl AgentTurn {
@@ -53,7 +58,35 @@ impl AgentTurn {
             turn_id: String::new(),
             phase: Phase::Running,
             messages: TurnMessages::default(),
+            attempt: 1,
+            limit: 1,
         }
+    }
+
+    /// Start an execution on one thread. The durable admission check still
+    /// runs on every iteration, including when resuming a previous checkpoint.
+    pub fn session(thread: String, execution: usize, repair: usize) -> Self {
+        Self {
+            attempt: 0,
+            limit: execution.saturating_add(repair),
+            phase: Phase::Ready,
+            ..Self::new(thread)
+        }
+    }
+
+    pub fn begin(&mut self) -> Result<Option<usize>, &'static str> {
+        if self.phase != Phase::Ready {
+            return Ok(None);
+        }
+        if self.attempt >= self.limit {
+            self.phase = Phase::Stopped;
+            return Err("react_repair_budget_exhausted");
+        }
+        self.attempt += 1;
+        self.phase = Phase::Running;
+        self.turn_id.clear();
+        self.messages = TurnMessages::default();
+        Ok(Some(self.attempt))
     }
 
     pub fn needs_lease(method: &str) -> bool {
@@ -133,21 +166,103 @@ impl AgentTurn {
         if !settled || self.turn_id.is_empty() || self.messages.unsettled() {
             return None;
         }
-        if self.phase == Phase::Readback {
-            self.phase = Phase::Completed;
+        if matches!(self.phase, Phase::Readback | Phase::Completed) {
+            self.phase = Phase::Drained;
         }
-        (self.phase == Phase::Completed).then(|| self.messages.response())
+        (self.phase == Phase::Drained).then(|| self.messages.response())
     }
 
     /// Supersession is independent of whether the next request may start.
-    pub fn next_turn(&self, feedback: bool, held: bool) -> Next {
-        if self.phase != Phase::Completed || held {
+    pub fn next_turn(&mut self, feedback: bool, held: bool) -> Next {
+        if self.phase != Phase::Drained {
+            return Next::Hold;
+        }
+        if held {
+            self.phase = Phase::Stopped;
             Next::Hold
         } else if feedback {
+            self.phase = Phase::Ready;
             Next::Resume
         } else {
+            self.phase = Phase::Reviewing;
             Next::Review
         }
+    }
+
+    /// Never consume an allowance for a raw SQL refusal. The admission
+    /// callback writes to the same SQL checkpoint as model verification.
+    pub fn direct<E>(
+        &mut self,
+        numeric: bool,
+        missing_file: bool,
+        needs_evidence: bool,
+        raw_sql: bool,
+        reserve: impl FnOnce(bool) -> Result<bool, E>,
+    ) -> Result<&'static str, E> {
+        if self.phase != Phase::Reviewing {
+            return Ok("hold");
+        }
+        let action = if numeric {
+            if self.repair(reserve(false)?) {
+                "correct"
+            } else {
+                "numeric_conflict"
+            }
+        } else if needs_evidence && raw_sql {
+            "raw_sql_refused"
+        } else if (needs_evidence || missing_file) && self.repair(reserve(true)?) {
+            "request_evidence"
+        } else if needs_evidence {
+            "tool_evidence_missing"
+        } else {
+            "deliver"
+        };
+        if self.phase == Phase::Reviewing {
+            self.phase = Phase::Stopped;
+        }
+        Ok(action)
+    }
+
+    pub fn recovery<'a>(
+        &mut self,
+        channel: &'a str,
+        duplicate: bool,
+        unchanged_business: bool,
+    ) -> Option<&'a str> {
+        let channel = crate::progress::recovery(channel, duplicate, unchanged_business)?;
+        self.repair(true).then_some(channel)
+    }
+
+    /// Only consult the durable repair checkpoint after a negative review.
+    /// A late result cannot revive a stopped or already resumed execution.
+    pub fn compensate<T, E>(
+        &mut self,
+        verdict: &str,
+        read: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        if self.phase != Phase::Reviewing {
+            return Ok(None);
+        }
+        let feedback = if verdict == "needs_work" {
+            read()?
+        } else {
+            None
+        };
+        self.repair(feedback.is_some());
+        Ok(feedback)
+    }
+
+    /// A compensation is legal only once and only for the inspected answer.
+    fn repair(&mut self, authorized: bool) -> bool {
+        if self.phase != Phase::Reviewing {
+            return false;
+        }
+        self.phase = if authorized {
+            Phase::Ready
+        } else {
+            Phase::Stopped
+        };
+        authorized
     }
 }
 
@@ -182,12 +297,71 @@ fn only_the_original_turn_can_finish_a_pending_reply() {
         turn.next_turn(true, blocks_follow_up("waiting_approval")),
         Next::Hold
     );
-    assert_eq!(
-        turn.next_turn(true, blocks_follow_up("completed")),
-        Next::Resume
-    );
-    assert_eq!(
-        turn.next_turn(false, blocks_follow_up("completed")),
-        Next::Review
-    );
+    assert_eq!(turn.next_turn(true, false), Next::Hold);
+    assert!(!turn.repair(true));
+}
+
+#[test]
+fn continuation_requires_drained_evidence_and_preserves_budget() {
+    let mut turn = AgentTurn::session("thread".into(), 2, 1);
+    for i in 1..=3 {
+        assert_eq!(turn.begin(), Ok(Some(i)));
+        assert!(turn.turn_id().is_empty());
+        assert_eq!(turn.begin(), Ok(None));
+        turn.bind("thread", &i.to_string()).unwrap();
+        turn.terminal("completed", false);
+        assert_eq!(turn.next_turn(true, false), Next::Hold);
+        assert_eq!(turn.drain(&i.to_string(), true), Some(""));
+        if i == 1 {
+            assert_eq!(turn.next_turn(true, false), Next::Resume);
+        } else {
+            assert_eq!(turn.next_turn(false, false), Next::Review);
+            if i == 2 {
+                assert_eq!(turn.recovery("reply", false, true), Some("reply"));
+            } else {
+                assert_eq!(
+                    turn.compensate("needs_work", || Ok::<_, ()>(Some("retry"))),
+                    Ok(Some("retry"))
+                );
+                assert_eq!(
+                    turn.compensate("needs_work", || -> Result<Option<()>, ()> { panic!() }),
+                    Ok(None)
+                );
+            }
+        }
+        assert!(!turn.repair(true));
+    }
+    assert_eq!(turn.begin(), Err("react_repair_budget_exhausted"));
+    assert_eq!(turn.begin(), Ok(None));
+}
+
+#[test]
+fn refusals_do_not_spend_retries_or_reopen_a_settled_turn() {
+    let mut turn = AgentTurn::session("t".into(), 2, 0);
+    for i in 1..=2 {
+        assert_eq!(turn.begin(), Ok(Some(i)));
+        turn.bind("t", "x").unwrap();
+        turn.terminal("completed", false);
+        turn.drain("x", true);
+        assert_eq!(turn.next_turn(false, false), Next::Review);
+        let decision = turn.direct(false, false, true, i == 2, |evidence| {
+            assert!(i == 1 && evidence);
+            Ok::<_, ()>(true)
+        });
+        assert_eq!(
+            decision,
+            Ok(if i == 1 {
+                "request_evidence"
+            } else {
+                "raw_sql_refused"
+            })
+        );
+        assert_eq!(
+            turn.direct(false, true, false, false, |_| -> Result<bool, ()> {
+                panic!()
+            }),
+            Ok("hold")
+        );
+    }
+    assert_eq!(turn.begin(), Ok(None));
 }

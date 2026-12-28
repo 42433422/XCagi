@@ -16,7 +16,7 @@ from typing import Callable
 
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from xcagi_core import dispatch_intervals, learning_snapshot, recovery_read_available
+from xcagi_core import dispatch_intervals, learning_snapshot, recovery_read_available, renewal_delay
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
@@ -325,21 +325,19 @@ class AgentTaskDispatcher:
                 # Database startup, migration, or a transient outage must not
                 # escape the daemon thread as an unhandled exception.
                 logger.exception("agent task dispatcher cycle failed; retrying")
-                # Keep a small backoff even when storage fails before renewal.
-                delay = max(0.02, self._renewal_budget(max(1.0, self._poll_seconds)))
+                delay = self._renewal_budget(failed=True)
             else:
-                delay = self._renewal_budget(self._poll_seconds)
+                delay = self._renewal_budget()
             if self._stop.is_set() and not self._active_count():
                 continue
             self._wake.wait(timeout=delay)
             self._wake.clear()
 
-    def _renewal_budget(self, delay: float) -> float:
+    def _renewal_budget(self, *, failed: bool = False) -> float:
         with self._active_lock:
-            if not self._active:
-                return delay
-            due = min(worker.next_heartbeat_at for worker in self._active.values())
-        return min(delay, max(0.0, due - time.monotonic()))
+            due = min((worker.next_heartbeat_at for worker in self._active.values()), default=None)
+        remaining = None if due is None else due - time.monotonic()
+        return renewal_delay(self._poll_seconds, failed, remaining)
 
     def _dispatch_available(self) -> None:
         assert_shared_task_storage(self._run_repo, self._execution_repo)
@@ -354,7 +352,7 @@ class AgentTaskDispatcher:
                 break
             # Earlier claims can become due while the next SQL preflight runs.
             # Renew before spending another claim's latency on the same sweep.
-            if self._renewal_budget(self._poll_seconds) == 0:
+            if self._renewal_budget() == 0:
                 self._prune_and_heartbeat()
             assert_shared_task_storage(self._run_repo, self._execution_repo)
             owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"

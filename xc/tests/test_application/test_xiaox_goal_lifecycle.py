@@ -18,6 +18,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 from app.infrastructure.xiaox import XiaoxTransportError
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import add_answer_goal, cite_review_sources
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import (
     fixture_goal_review,
@@ -70,18 +71,11 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     state.script = script
 
     def review(prompt):
-        from tests.fixtures.xiaox_goal_review import cite_review_sources
-
         report = fixture_goal_review(prompt, kind="read")
         sources = prompt["source_batch"]
         answer = next(row for row in sources if row["source_id"].startswith("answer:"))
         assert "first 和 second" in answer["text"]
-        report["goals"].append({
-            **report["goals"][0],
-            "goal_id": "product-names",
-            "source_id": answer["source_id"],
-            "source": "first 和 second",
-        })
+        add_answer_goal(report, "product-names", answer["source_id"], "first 和 second")
         return cite_review_sources(report, sources)
 
     state.review = review
@@ -532,6 +526,25 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
         assert parent.to_dict() == frozen
 
 
+def _await_product_name(state):
+    state.script = lambda _binding, _text: state.bridge.invoke(
+        state.token, "request_input", {"question": "请确认产品名称。"}
+    )["question"]
+    waiting = asyncio.run(state.invoke())
+    return state.repository.get(waiting["run_id"])
+
+
+def _answer_product_name(state, parent, turn_id):
+    return asyncio.run(
+        state.invoke(
+            run_id=parent.run_id,
+            task="first",
+            answer_to_waiting_input=True,
+            runtime_context={**state.actor.context, "turn_id": turn_id},
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("gate", "after_grant"),
     [
@@ -547,11 +560,7 @@ def test_clarification_answer_does_not_consume_an_independent_gate(
     goal_runtime, monkeypatch, gate, after_grant
 ):
     state = goal_runtime
-    state.script = lambda _binding, _text: state.bridge.invoke(
-        state.token, "request_input", {"question": "请确认产品名称。"}
-    )["question"]
-    waiting = asyncio.run(state.invoke())
-    parent = state.repository.get(waiting["run_id"])
+    parent = _await_product_name(state)
     if gate in {"waiting_auth", "unknown"}:
         parent.status = "queued"
         state.repository.save(parent)
@@ -575,14 +584,7 @@ def test_clarification_answer_does_not_consume_an_independent_gate(
     question = copy.deepcopy(parent.metadata["xiaox_runtime"]["waiting_input"])
     contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
 
-    result = asyncio.run(
-        state.invoke(
-            run_id=parent.run_id,
-            task="first",
-            answer_to_waiting_input=True,
-            runtime_context={**state.actor.context, "turn_id": "answer-with-independent-gate"},
-        )
-    )
+    result = _answer_product_name(state, parent, "answer-with-independent-gate")
 
     saved = state.repository.get(parent.run_id)
     assert not result["ok"] and not result["business_completed"]
@@ -598,11 +600,7 @@ def test_independent_gate_after_answer_commit_prevents_synchronous_continuation(
     goal_runtime, monkeypatch, gate
 ):
     state = goal_runtime
-    state.script = lambda _binding, _text: state.bridge.invoke(
-        state.token, "request_input", {"question": "请确认产品名称。"}
-    )["question"]
-    waiting = asyncio.run(state.invoke())
-    original = state.repository.get(waiting["run_id"])
+    original = _await_product_name(state)
     contract = copy.deepcopy(original.metadata["runtime_goal_contract"])
     update = XiaoxBindingStore.update
     gated = []
@@ -618,14 +616,7 @@ def test_independent_gate_after_answer_commit_prevents_synchronous_continuation(
         return binding
 
     monkeypatch.setattr(XiaoxBindingStore, "update", update_then_gate)
-    result = asyncio.run(
-        state.invoke(
-            run_id=original.run_id,
-            task="first",
-            answer_to_waiting_input=True,
-            runtime_context={**state.actor.context, "turn_id": "gate-after-original-answer"},
-        )
-    )
+    result = _answer_product_name(state, original, "gate-after-original-answer")
 
     saved = state.repository.get(original.run_id)
     assert len(gated) == 1

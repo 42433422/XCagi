@@ -1,14 +1,19 @@
 //! Like Codex stage-one jobs, only expired leases may be reclaimed. XCAGI
 //! also binds the current worker generation and tenant before any write.
-use crate::{task::task_state, verification::Row};
+use crate::task::task_state;
+#[cfg(feature = "python")]
+use crate::verification::Row;
+#[cfg(feature = "python")]
 use pyo3::{
     intern,
     prelude::*,
     types::{PyInt, PyList},
 };
 
+#[cfg(feature = "python")]
 type Value<'py> = Bound<'py, PyAny>;
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn valid_claim(owner: &Value<'_>, count: &Value<'_>) -> PyResult<bool> {
     Ok(owner.is_truthy()? && count.is_exact_instance_of::<PyInt>() && count.gt(0)?)
@@ -18,6 +23,45 @@ fn leased(state: &str) -> bool {
     task_state("execution", state) == Some("running")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Candidate<T> {
+    Approval,
+    Ready(T),
+    Skip,
+}
+
+/// Targeting narrows work, never approval expiry. Read availability only
+/// for in-scope rows and the lease only for recoveries.
+pub fn candidate<T, E>(
+    state: &str,
+    targeted: bool,
+    ready: impl FnOnce() -> Result<Option<T>, E>,
+    expired: impl FnOnce() -> Result<bool, E>,
+) -> Result<Candidate<T>, E> {
+    let recover = match state {
+        "waiting_approval" => return Ok(Candidate::Approval),
+        _ if !targeted => return Ok(Candidate::Skip),
+        "queued" => false,
+        value if leased(value) => true,
+        _ => return Ok(Candidate::Skip),
+    };
+    match ready()? {
+        Some(value) if !recover || expired()? => Ok(Candidate::Ready(value)),
+        _ => Ok(Candidate::Skip),
+    }
+}
+
+/// A new generation displaces the old one even if the worker ID is reused.
+pub fn live_claim<E>(
+    state: &str,
+    same_owner: impl FnOnce() -> Result<bool, E>,
+    same_generation: impl FnOnce() -> Result<bool, E>,
+    unexpired: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    Ok(leased(state) && same_owner()? && same_generation()? && unexpired()?)
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 fn owns_lease(
     row: &Value<'_>,
@@ -25,19 +69,25 @@ fn owns_lease(
     count: &Value<'_>,
     now: &Value<'_>,
 ) -> PyResult<bool> {
-    if !valid_claim(owner, count)?
-        || !row.getattr("state")?.extract::<&str>().is_ok_and(leased)
-        || !row.getattr("lease_owner")?.eq(owner)?
-        || !row.getattr("execution_count")?.eq(count)?
-    {
+    if !valid_claim(owner, count)? {
         return Ok(false);
     }
-    let expiry = row.getattr("lease_expires_at")?;
-    Ok(expiry.is_truthy()? && expiry.gt(now)?)
+    let py = row.py();
+    let state = row.getattr(intern!(py, "state"))?;
+    live_claim(
+        state.extract().unwrap_or(""),
+        || row.getattr(intern!(py, "lease_owner"))?.eq(owner),
+        || row.getattr(intern!(py, "execution_count"))?.eq(count),
+        || {
+            let expiry = row.getattr(intern!(py, "lease_expires_at"))?;
+            Ok(expiry.is_truthy()? && expiry.gt(now)?)
+        },
+    )
 }
 
 // Approvals are observed globally, even for a targeted claim. They can
 // only expire to rejection, so they can never join this poll's candidates.
+#[cfg(feature = "python")]
 #[pyfunction]
 fn dispatch_candidates<'py>(
     rows: &Row<'py>,
@@ -61,29 +111,26 @@ fn dispatch_candidates<'py>(
     let state_key = intern!(py, "state");
     for (id, row) in rows.iter() {
         let state = row.getattr(state_key)?;
-        let recovered = match state.extract::<&str>() {
-            Ok("waiting_approval") => {
+        let ready = || -> PyResult<_> {
+            if !tenant.is_none() && !row.getattr(intern!(py, "tenant_id"))?.eq(tenant)? {
+                return Ok(None);
+            }
+            let available = row.getattr(intern!(py, "available_at"))?;
+            Ok(available.le(now)?.then_some(available))
+        };
+        let expired = || {
+            let expiry = row.getattr(intern!(py, "lease_expires_at"))?;
+            Ok(expiry.is_truthy()? && expiry.le(now)?)
+        };
+        let targeted = target.as_ref().is_none_or(|v| v.is(&row));
+        let available = match candidate(state.extract().unwrap_or(""), targeted, ready, expired)? {
+            Candidate::Approval => {
                 approvals.append(row)?;
                 continue;
             }
-            _ if target.as_ref().is_some_and(|v| !v.is(&row)) => continue,
-            Ok("queued") => false,
-            Ok(s) if leased(s) => true,
-            _ => continue,
+            Candidate::Skip => continue,
+            Candidate::Ready(at) => at,
         };
-        if !tenant.is_none() && !row.getattr(intern!(py, "tenant_id"))?.eq(tenant)? {
-            continue;
-        }
-        let available = row.getattr(intern!(py, "available_at"))?;
-        if !available.le(now)? {
-            continue;
-        }
-        if recovered {
-            let expiry = row.getattr(intern!(py, "lease_expires_at"))?;
-            if !expiry.is_truthy()? || !expiry.le(now)? {
-                continue;
-            }
-        }
         // The unique run key breaks ties after priority and timestamps.
         selected.append((
             row.getattr(intern!(py, "priority"))?,
@@ -101,8 +148,8 @@ fn dispatch_candidates<'py>(
 }
 
 /// A renewal must come no later than halfway through the shortest lease.
-#[pyfunction]
-fn dispatch_intervals(
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn dispatch_intervals(
     poll: f64,
     lease: f64,
     heartbeat: f64,
@@ -121,9 +168,53 @@ fn dispatch_intervals(
     )
 }
 
+/// Cap idle sleeps by the earliest live heartbeat. An outage still needs a
+/// short backoff even when an overdue renewal would otherwise busy-loop.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn renewal_delay(poll: f64, failed: bool, remaining: Option<f64>) -> f64 {
+    let budget = if failed { poll.max(1.0) } else { poll };
+    let delay = remaining.map_or(budget, |due| budget.min(due.max(0.0)));
+    if failed {
+        delay.max(0.02)
+    } else {
+        delay
+    }
+}
+
+#[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(renewal_delay, m)?)?;
     m.add_function(wrap_pyfunction!(valid_claim, m)?)?;
     m.add_function(wrap_pyfunction!(owns_lease, m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_intervals, m)?)
+}
+
+#[test]
+fn approval_expiry_is_global_and_claims_are_fenced() {
+    let due = || Ok::<_, ()>(Some(1));
+    assert_eq!(
+        candidate("waiting_approval", false, due, || panic!()),
+        Ok(Candidate::Approval)
+    );
+    let hidden = || -> Result<Option<i32>, ()> { panic!("outside requested run") };
+    assert_eq!(
+        candidate("queued", false, hidden, || panic!()),
+        Ok(Candidate::Skip)
+    );
+    assert_eq!(
+        candidate("queued", true, due, || panic!()),
+        Ok(Candidate::Ready(1))
+    );
+    for state in ["claimed", "running"] {
+        let ready = |expired| candidate(state, true, due, || Ok(expired));
+        assert_eq!(ready(false), Ok(Candidate::Skip));
+        assert_eq!(ready(true), Ok(Candidate::Ready(1)));
+        assert_eq!(
+            live_claim(state, || Ok(true), || Ok(false), || panic!()),
+            Ok::<_, ()>(false)
+        );
+    }
+    assert_eq!(renewal_delay(10.0, false, Some(0.25)), 0.25);
+    assert_eq!(renewal_delay(0.1, true, Some(-0.1)), 0.02);
 }

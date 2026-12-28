@@ -45,8 +45,7 @@ mod dimensions;
 #[cfg(feature = "python")]
 mod discovery;
 pub mod dispatch;
-#[cfg(feature = "python")]
-mod dispatcher;
+pub mod dispatcher;
 pub mod employee;
 pub mod employee_catalog;
 pub mod employee_spawn;
@@ -60,8 +59,7 @@ mod events;
 #[cfg(feature = "python")]
 mod evolution;
 pub mod execution;
-#[cfg(feature = "python")]
-mod executor;
+pub mod executor;
 #[cfg(feature = "python")]
 mod failure;
 #[cfg(feature = "python")]
@@ -95,8 +93,7 @@ pub mod permission;
 #[cfg(feature = "python")]
 mod persy;
 pub mod plan;
-#[cfg(feature = "python")]
-mod progress;
+pub mod progress;
 #[cfg(feature = "python")]
 mod projection;
 pub mod provider;

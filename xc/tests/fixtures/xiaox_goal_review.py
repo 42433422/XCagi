@@ -120,14 +120,24 @@ def review(*goals, violations=None, feedback="", feedback_disposition="none"):
     }
 
 
+def add_answer_goal(report, goal_id, source_id, answer):
+    """Match a clarification to the same evidence as the original reviewed goal."""
+    goal = {**report["goals"][0], "goal_id": goal_id, "source_id": source_id, "source": answer}
+    report["goals"].append(goal)
+
+
+def matching_sources(item, source_batch):
+    return [
+        span
+        for span in source_batch
+        if span["source_id"] == item["source_id"] and item["source"] in span["text"]
+    ]
+
+
 def cite_review_sources(report, source_batch):
     """Bind each synthetic judgement to its unique original excerpt in the verifier request."""
     for item in report["goals"]:
-        matches = [
-            span
-            for span in source_batch
-            if span["source_id"] == item["source_id"] and item["source"] in span["text"]
-        ]
+        matches = matching_sources(item, source_batch)
         assert len(matches) == 1, f"Expected a unique source excerpt for {item['goal_id']}"
         item["source_span_ids"] = [matches[0]["span_id"]]
     return report

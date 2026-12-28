@@ -585,25 +585,21 @@ def _receipt_basis_store(message, kind="reply"):
     return store
 
 
-class _EvidenceTransport(Transport):
-    def __init__(self, store, *, receipt_after=None, unavailable_reply=None):
-        super().__init__(store)
-        self.receipt_after = receipt_after
-        self.first = "昨天上了 3 个新品，分别是甲、乙、丙。" if unavailable_reply else "企业客户总数：0。文件已写入并读回确认。"
-        self.answer = unavailable_reply or "企业客户总数：42。文件部分未执行，未创建文件。"
-
-    async def stream_turn(self, text, **kwargs):
-        if len(self.inputs) == self.receipt_after:
-            self.store.rows = [receipt()]
-        self.events = completed(self.answer if self.inputs else self.first)
-        async for item in super().stream_turn(text, **kwargs):
-            yield item
-
-
-def _run_receipt_task(setup_runtime, store, events=None, **opts):
+def _run_receipt_task(setup_runtime, store, events=None, *, receipt_after=None, unavailable_reply=None):
     invoke, _ = setup_runtime
-    stream = Transport(store, events) if events is not None else _EvidenceTransport(store, **opts)
-    return asyncio.run(invoke(store, stream, completion_mode="auto", runtime_config={"completion_basis": "receipts"})), stream
+
+    def evidence(index, _text, _feedback):
+        if index == receipt_after:
+            store.rows = [receipt()]
+        if index:
+            return completed(unavailable_reply or "企业客户总数：42。文件部分未执行，未创建文件。")
+        if unavailable_reply:
+            return completed("昨天上了 3 个新品，分别是甲、乙、丙。")
+        return completed("企业客户总数：0。文件已写入并读回确认。")
+
+    stream = Transport(store, events, script=evidence if events is None else None)
+    result = invoke(store, stream, completion_mode="auto", runtime_config={"completion_basis": "receipts"})
+    return asyncio.run(result), stream
 
 
 @pytest.mark.parametrize("text", ["", "   \n", None, "查询到 3 条销售记录。"])

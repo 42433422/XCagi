@@ -195,24 +195,26 @@ def input_revision(run: Any) -> str:
     return canonical_digest(revision)
 
 
-def requires_actions(state: dict[str, Any]) -> bool:
-    return any(
-        task["evidence"] == "host_receipt" and not task["completed"]
-        for task in (state.get("repair") or {}).get("tasks", [])
-    )
+requires_actions = core.requires_actions
+
+
+def _review_evidence(run: Any, rows: list[dict[str, Any]], output: str | None) -> tuple[str, str, list[str]]:
+    revision, facts = input_revision(run), receipt_facts(rows)
+    return canonical_digest({"input": revision, "facts": facts, "reply": output}), revision, facts
 
 
 def review_signature(run: Any, rows: list[dict[str, Any]], output: str) -> str:
-    # A genuinely revised reply may satisfy a reply goal without another tool.
-    # Only an identical candidate under the same original input/evidence is a
-    # duplicate review; new prose still consumes the existing verification budget.
-    return canonical_digest(
-        {
-            "input": input_revision(run),
-            "facts": receipt_facts(rows),
-            "reply": output,
-        }
-    )
+    return _review_evidence(run, rows, output)[0]
+
+
+def recovery_channel(
+    turn: core.AgentTurn, run: Any, rows: list[dict[str, Any]], output: str | None, *, business: bool, structured: bool
+) -> str | None:
+    """Use one snapshot for duplicate replies and unchanged business evidence."""
+    state = run.metadata["xiaox_runtime"][CONTROL_KEY]
+    actions = requires_actions(state)
+    channel = output_channel(output or "") if not structured and (business or actions) else "reply"
+    return turn.review_channel(state, channel, *_review_evidence(run, rows, output), actions)
 
 
 def ensure_control(metadata: dict[str, Any], max_calls: int) -> dict[str, Any]:

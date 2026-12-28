@@ -549,6 +549,14 @@ def test_only_known_internal_envelope_shapes_are_classified(body, channel):
     assert output_channel(body) == channel
 
 
+def test_damaged_repair_cannot_clear_the_business_receipt_requirement():
+    from app.domain.task_lifecycle.react_progress import requires_actions
+
+    with pytest.raises(TypeError):
+        requires_actions({"repair": "invalid"})
+    assert requires_actions({"repair": {"tasks": [{"evidence": "host_receipt", "completed": False}]}})
+
+
 def test_corrupt_saved_budget_is_rejected_instead_of_replenished():
     metadata = {}
     saved = ensure_control(metadata, 24)

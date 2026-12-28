@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -52,10 +53,6 @@ class Store:
         self.review_missing = False
         self.reviews = []
         self._binding_exists = metadata is not None
-        contract = build_goal_contract(self.run)
-        self.run.metadata.update(
-            runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
-        )
         self.run.metadata["xiaox_runtime"] = {"generation": 0}
         self.declare_goals(requirements, kind=goal_kind)
         self.repository = SimpleNamespace(get=self.get_run)
@@ -67,7 +64,7 @@ class Store:
                 **copy.deepcopy(metadata.get("model_requests") or {}),
             }
 
-    def declare_goals(self, requirements=None, *, kind=None):
+    def declare_goals(self, requirements=None, *, kind=None, context_evidence=None):
         """Declare a fresh test input before simulated business/SDK history exists."""
         metadata = self.run.metadata["xiaox_runtime"]
         assert not metadata.get("calls") and not metadata.get("thread_id")
@@ -84,7 +81,9 @@ class Store:
         contract = build_goal_contract(
             self.run,
             attachments=request.get("attachments"),
-            context_evidence=request.get("context_evidence"),
+            context_evidence=(
+                request.get("context_evidence") if context_evidence is None else context_evidence
+            ),
         )
         self.run.metadata.update(
             runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
@@ -235,20 +234,35 @@ def event(method, payload=None, *, thread_id="thread-one", turn_id="turn-one", i
     }
 
 
-def completed(text="已整理"):
+def completed(
+    text="已整理", *, thread_id="thread-one", turn_id="turn-one", message_id="message-one",
+    item_id=None,
+):
+    identity = {"thread_id": thread_id, "turn_id": turn_id}
+    message = {"id": message_id, "type": "agentMessage", "text": text}
     return [
-        event("turn/started", {"turn": {"id": "turn-one", "status": "inProgress"}}),
-        event(
-            "item/completed", {"item": {"id": "message-one", "type": "agentMessage", "text": text}}
-        ),
-        event("turn/completed", {"turn": {"id": "turn-one", "status": "completed"}}),
+        event("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}}, **identity),
+        event("item/completed", {"item": message}, item_id=item_id, **identity),
+        event("turn/completed", {"turn": {"id": turn_id, "status": "completed"}}, **identity),
     ]
 
 
+def bind_local_server(monkeypatch, state, configure=None):
+    @contextmanager
+    def server(app):
+        state.servers.append(app)
+        if configure:
+            configure(app)
+        yield SimpleNamespace(url="http://127.0.0.1:19113")
+
+    monkeypatch.setattr(gateway, "LocalRuntimeServer", server)
+
+
 class Transport:
-    def __init__(self, store, events=None, *, hang=False, error=None):
+    def __init__(self, store, events=None, *, hang=False, error=None, script=None):
         self.store = store
         self.events = completed() if events is None else events
+        self.script = script
         self.hang = hang
         self.error = error
         self.inputs = []
@@ -280,6 +294,9 @@ class Transport:
         return thread_id
 
     async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
+        if self.script is not None:
+            # Read the same pre-turn inputs as the host, before recording this turn.
+            self.events = self.script(len(self.inputs), text, goal_feedback)
         self.inputs.append(text if goal_feedback is None else goal_feedback)
         self.schemas.append(output_schema)
         self.active.set()
@@ -496,18 +513,6 @@ def setup_gateway(trusted_actor, tmp_path, monkeypatch):
         context={**actor.context, "turn_id": "request-one"},
     )
 
-    class Server:
-        url = "http://127.0.0.1:19113"
-
-        def __init__(self, app):
-            state.servers.append(app)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return None
-
     async def run(**kwargs):
         state.calls.append(kwargs)
         store, run_id = kwargs["binding_store"], kwargs["run_id"]
@@ -575,7 +580,7 @@ def setup_gateway(trusted_actor, tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(gateway, "get_agent_run_repository", lambda: repository)
-    monkeypatch.setattr(gateway, "LocalRuntimeServer", Server)
+    bind_local_server(monkeypatch, state)
     monkeypatch.setattr(gateway, "run_xiaox_agent", run)
 
     async def invoke(**kwargs):

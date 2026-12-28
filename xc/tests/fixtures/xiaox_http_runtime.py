@@ -49,9 +49,11 @@ from app.infrastructure.xiaox.policy import (
     qualification_host_identity,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import matching_sources
 from tests.fixtures.xiaox_goal_review import response as goal_review_response
 from tests.fixtures.xiaox_posix_runtime import pinned_cli
 from tests.fixtures.xiaox_qualification import qualified_local_route, synthetic_qualification
+from tests.fixtures.xiaox_runtime import bind_local_server, completed
 
 
 def cli_settings(tmp_path, url, **provider):
@@ -177,6 +179,20 @@ def mock_provider(monkeypatch, respond):
             self._http = httpx.MockTransport(respond)
 
     monkeypatch.setattr(qualification, "IndependentModelTransport", LocalProvider)
+
+
+class _LocalTransport:
+    def __init__(self, config):
+        self.config = config
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return None
+
+    async def interrupt(self):
+        return None
 
 
 def use_model_transport(app, handler):
@@ -434,18 +450,6 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
         ),
     )
 
-    class Server:
-        url = "http://127.0.0.1:19113"
-
-        def __init__(self, app):
-            state.servers.append(app)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return None
-
     async def runtime(**kwargs):
         # Only external runtime I/O is replaced. SQL admission, authentication,
         # generation fencing and HTTP lifecycle handlers remain production code.
@@ -481,7 +485,7 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(gateway, "runtime_settings", lambda: state.settings)
-    monkeypatch.setattr(gateway, "LocalRuntimeServer", Server)
+    bind_local_server(monkeypatch, state)
     monkeypatch.setattr(gateway, "run_xiaox_agent", runtime)
     assert not hasattr(AgentOrchestrator, "start_run"), "retired natural-language entry remains"
 
@@ -568,14 +572,10 @@ def fixture_goal_review(
         return ["response"] if goal_kind == "reply" else verified
 
     def report(goals):
-        # Echo only the verifier's unique, verbatim source binding. Leave
-        # ambiguous or missing excerpts unbound for the real host to reject.
+        # Leave ambiguous or missing excerpts unbound for host validation.
         for goal in goals:
-            matches = [
-                span["span_id"]
-                for span in prompt.get("source_batch") or []
-                if span["source_id"] == goal["source_id"] and goal["source"] in span["text"]
-            ]
+            sources = matching_sources(goal, prompt.get("source_batch") or [])
+            matches = [source["span_id"] for source in sources]
             if len(matches) == 1:
                 goal["source_span_ids"] = matches
         return {"goals": goals, "violations": [], "uncovered_sources": [], "feedback": feedback}
@@ -597,8 +597,6 @@ def fixture_goal_review(
             for row in obligations
         ]
         return report(goals)
-    if evidence_ids is None:
-        evidence_ids = ["response"] if kind == "reply" else verified
     return report(
         [
             {
@@ -607,7 +605,7 @@ def fixture_goal_review(
                 "source": source or prompt["original_request"]["text"],
                 "kind": kind,
                 "status": status,
-                "evidence_ids": evidence_ids,
+                "evidence_ids": goal_evidence(kind),
                 "reason": "Explicit synthetic model review of this test's declared original goal",
             }
         ]
@@ -815,19 +813,6 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             )
         return httpx.Response(200, headers=headers, json=reply)
 
-    class Server:
-        url = "http://127.0.0.1:19113"
-
-        def __init__(self, app):
-            state.servers.append(app)
-            use_model_transport(app, upstream)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return None
-
     def loopback(request):
         # Route through the actual model gateway: grant authentication, debit,
         # original deadline and usage settlement are not replaced by this fixture.
@@ -851,16 +836,10 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             state.admissions.append(copy.deepcopy(binding.run))
         return actual_prepare(binding, history=history, repository=repository)
 
-    class Transport:
+    class Transport(_LocalTransport):
         def __init__(self, config):
-            self.config = config
+            super().__init__(config)
             state.transports.append(self)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
 
         async def start_thread(self, *, developer_instructions, history=None):
             self.history = copy.deepcopy(history or [])
@@ -868,9 +847,6 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
 
         async def resume_thread(self, thread_id, *, developer_instructions):
             return thread_id
-
-        async def interrupt(self):
-            return None
 
         async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
             bridge = state.servers[-1].state.xiaox_tool_bridge
@@ -953,21 +929,11 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                     }:
                         break
                 reply = state.reply
-            for method, payload in (
-                ("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}}),
-                (
-                    "item/completed",
-                    {"item": {"id": item_id, "type": "agentMessage", "text": reply}},
-                ),
-                ("turn/completed", {"turn": {"id": turn_id, "status": "completed"}}),
+            for notification in completed(
+                reply, thread_id="dynamic-chat-fixture", turn_id=turn_id,
+                message_id=item_id, item_id=item_id,
             ):
-                yield {
-                    "method": method,
-                    "payload": payload,
-                    "thread_id": "dynamic-chat-fixture",
-                    "turn_id": turn_id,
-                    "item_id": item_id if method.startswith("item/") else None,
-                }
+                yield notification
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setenv(
@@ -980,7 +946,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
     )
     monkeypatch.setattr(openai, "OpenAI", client)
     monkeypatch.setattr(goal_admission, "prepare_runtime_goal", prepare_goal)
-    monkeypatch.setattr(gateway, "LocalRuntimeServer", Server)
+    bind_local_server(monkeypatch, state, lambda app: use_model_transport(app, upstream))
     monkeypatch.setattr(gateway, "run_xiaox_agent", xiaox_runtime.run_xiaox_agent)
     monkeypatch.setattr("app.infrastructure.xiaox.XiaoxTransport", Transport)
     monkeypatch.setattr(
@@ -1169,18 +1135,8 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     state.resume_count = 0
     state.native_turns = []
     from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
-    from tests.fixtures.xiaox_runtime import completed
 
-    class Transport:
-        def __init__(self, config):
-            self.config = config
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
-
+    class Transport(_LocalTransport):
         async def start_thread(self, **_options):
             pytest.fail("A completed child must resume the original thread")
 
@@ -1198,17 +1154,10 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
             state.native_turns.append(turn_id)
             answers = getattr(state, "answers", ["原客户已创建并核验"])
             answer = answers[min(len(state.native_turns) - 1, len(answers) - 1)]
-            for event in completed(answer):
-                event.update(thread_id="original-thread", turn_id=turn_id)
-                payload = event["payload"]
-                if "turn" in payload:
-                    payload["turn"]["id"] = turn_id
-                if "item" in payload:
-                    payload["item"]["id"] = f"{turn_id}-message"
-                yield event
-
-        async def interrupt(self):
-            return None
+            for notification in completed(
+                answer, thread_id="original-thread", turn_id=turn_id, message_id=f"{turn_id}-message"
+            ):
+                yield notification
 
     async def resumed_runtime(**kwargs):
         return await run_xiaox_agent(**kwargs, transport_factory=Transport)

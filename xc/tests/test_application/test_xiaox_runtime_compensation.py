@@ -257,30 +257,28 @@ def test_verifier_feedback_completes_missing_work_in_same_thread(setup_runtime):
     store = _recovered_review()
     original = copy.deepcopy(store.run.metadata["runtime_goal_contract"])
 
-    class CorrectingTransport(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            if not self.inputs:
-                assert text and goal_feedback is None
-                assert "继续核对原始目标" not in text
-            else:
-                assert text is None
-                assert "继续核对原始目标" in goal_feedback
-                # The second SDK turn supplies only the missing read; the first
-                # call keeps its original persisted receipt and identity.
-                missing = receipt(child_run_id="second-child", child_task_id="second-task")
-                missing["call_id"] = "missing-read"
-                missing["receipt"]["tool_calls"][0]["call_id"] = "second-child-call"
-                missing["params"] = {"query": "remaining-original-records"}
-                missing["fingerprint"] = canonical_digest(
-                    {"tool_id": "sales", "action": "query", "params": missing["params"]}
-                )
-                missing["receipt"]["tool_calls"][0]["output"]["row_count"] = 2
-                store.rows.append(missing)
-                store.review_missing = False
-            async for item in super().stream_turn(text, goal_feedback=goal_feedback):
-                yield item
+    def correct(index, text, goal_feedback):
+        if index == 0:
+            assert text and goal_feedback is None
+            assert "继续核对原始目标" not in text
+        else:
+            assert text is None
+            assert "继续核对原始目标" in goal_feedback
+            # The second SDK turn supplies only the missing read; the first
+            # call keeps its original persisted receipt and identity.
+            missing = receipt(child_run_id="second-child", child_task_id="second-task")
+            missing["call_id"] = "missing-read"
+            missing["receipt"]["tool_calls"][0]["call_id"] = "second-child-call"
+            missing["params"] = {"query": "remaining-original-records"}
+            missing["fingerprint"] = canonical_digest(
+                {"tool_id": "sales", "action": "query", "params": missing["params"]}
+            )
+            missing["receipt"]["tool_calls"][0]["output"]["row_count"] = 2
+            store.rows.append(missing)
+            store.review_missing = False
+        return completed()
 
-    transport = CorrectingTransport(store)
+    transport = Transport(store, script=correct)
     result = asyncio.run(invoke(store, transport))
     assert result["business_completed"] is True and result["ok"] is True, result
     assert len(transport.inputs) == 2 and len(transport.started) == 1

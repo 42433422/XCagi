@@ -81,7 +81,7 @@ def _queue_snapshot(db: Session, row: AgentTaskExecutionRecord, run_id: str, sta
     )
 
 
-def _owned_claim(query: Any, owner: str, count: int | None) -> Any:
+def owned_claim(query: Any, owner: str, count: int | None) -> Any:
     """Apply the generation fence. The caller tests expiry at its final write."""
     from app.db.models.agent import AgentTaskExecutionRecord as Row
 
@@ -828,7 +828,7 @@ class SQLAlchemyTaskExecutionRepository:
         with self.transaction() as db:
             from app.db.models.agent import AgentTaskExecutionRecord
 
-            owned = _owned_claim(
+            owned = owned_claim(
                 db.query(AgentTaskExecutionRecord).filter_by(run_id=str(run_id or "")),
                 str(owner_id or ""), execution_count,
             )
@@ -836,7 +836,9 @@ class SQLAlchemyTaskExecutionRepository:
             if connection.dialect.name == "sqlite":
                 _begin_poll_write(db)
             elif connection.dialect.name == "postgresql":
-                if owned.with_for_update(skip_locked=True).one_or_none() is None:
+                # A locked known claim is retryable (55P03). An absent or
+                # superseded claim must return False and stop renewal.
+                if owned.with_for_update(nowait=True).one_or_none() is None:
                     return False
 
             # Connection checkout and writer contention count against the lease.
@@ -992,7 +994,7 @@ class SQLAlchemyTaskExecutionRepository:
             if approval_actor is not None:
                 query = query.filter(intact_approval(db))
             if require_claim:
-                query = _owned_claim(query, str(owner_id or ""), execution_count).filter(
+                query = owned_claim(query, str(owner_id or ""), execution_count).filter(
                     AgentTaskExecutionRecord.lease_expires_at > now
                 )
             # Ownership must be checked by the UPDATE itself. Reading the owner
@@ -1032,7 +1034,7 @@ class SQLAlchemyTaskExecutionRepository:
             # Verify ownership before reading history. Waiting for either row
             # consumes the lease; fence the effect with a fresh clock afterwards.
             _begin_queue_write(db)
-            query = _owned_claim(
+            query = owned_claim(
                 db.query(AgentTaskExecutionRecord).filter_by(run_id=str(run_id or "")),
                 owner_id, execution_count,
             )

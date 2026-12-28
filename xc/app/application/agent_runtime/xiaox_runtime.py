@@ -66,10 +66,8 @@ from app.domain.task_lifecycle.react_progress import (
     admit_turn,
     bind_repair,
     ensure_control,
-    input_revision,
     note_no_progress,
-    output_channel,
-    receipt_facts,
+    recovery_channel,
     requires_actions,
     review_signature,
 )
@@ -237,7 +235,7 @@ async def run_xiaox_agent(
 
         return store.update(run_id, guarded, guard=guard)
 
-    def reserve_retry(*, evidence: bool = False) -> bool:
+    def reserve_retry(evidence: bool = False) -> bool:
         consumed = False
 
         def reserve(run: AgentRun, metadata: dict[str, Any]) -> None:
@@ -1361,33 +1359,28 @@ async def run_xiaox_agent(
                         )
 
                         action_schema = await asyncio.to_thread(plan_delivery_schema, binding)
-                    limits = binding.run.metadata["xiaox_runtime"][CONTROL_KEY]["limits"]
-                    max_turns = limits["execution"] + limits["repair"]
+                    turn = AgentTurn(thread_id, binding.run.metadata["xiaox_runtime"][CONTROL_KEY]["limits"])
 
                     def refresh_lease() -> dict[str, Any]:
                         with observe_read_completion(run_id):
                             return store.observe_model_turn(grant.model_token)
 
-                    for attempt in range(max_turns):
+                    def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
+                        try:
+                            admit_turn(metadata)
+                        except ValueError as exc:
+                            raise XiaoxBindingError(str(exc), "原任务反馈轮次预算已耗尽") from exc
 
-                        def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
-                            try:
-                                admit_turn(metadata)
-                            except ValueError as exc:
-                                raise XiaoxBindingError(
-                                    str(exc), "原任务反馈轮次预算已耗尽"
-                                ) from exc
-
+                    while (attempt := turn.begin(XiaoxBindingError)) is not None:
                         # Admission persists before transport I/O; restart never
                         # replenishes these counters or the original physical model budget.
                         store.begin_runtime_attempt(
                             run_id,
                             generation=generation,
-                            host_attempt=attempt + 1,
+                            host_attempt=attempt,
                             admit=admit,
                         )
                         public_text = ""
-                        turn = AgentTurn(thread_id)
                         result.pop("goal_response", None)
                         runtime_status = "running"
                         if goal_feedback is not None:
@@ -1443,18 +1436,18 @@ async def run_xiaox_agent(
                                             run_id,
                                             event,
                                             generation=generation,
-                                            host_attempt=attempt + 1,
+                                            host_attempt=attempt,
                                         )
                                     if committed is None:
                                         pending = asyncio.ensure_future(anext(iterator))
                                         continue
                                     data = _event_data(committed)
                                     result["trajectory"].append(
-                                        {"round": attempt + 1, "host_attempt": attempt + 1, "event": method, **data}
+                                        {"round": attempt, "host_attempt": attempt, "event": method, **data}
                                     )
                                     turn.commit(event, data)
                                     if method == "turn/started":
-                                        result.update(turn_id=turn.turn_id, rounds=attempt + 1)
+                                        result.update(turn_id=turn.turn_id, rounds=attempt)
                                     if on_event is not None:
                                         emitted = on_event(_public_event(method, data))
                                         if inspect.isawaitable(emitted):
@@ -1467,7 +1460,7 @@ async def run_xiaox_agent(
                                     ) -> None:
                                         nonlocal plan_observation
                                         plan_observation = record_sdk_event(
-                                            run, metadata, event, round_number=attempt + 1
+                                            run, metadata, event, round_number=attempt
                                         )
                                         if plan_observation is None:
                                             raise lifecycle.RuntimeEventUnchanged
@@ -1513,7 +1506,9 @@ async def run_xiaox_agent(
                                 generation=generation,
                             )
                         progress = binding.run.metadata["xiaox_runtime"]
-                        action, superseded = turn.follow_up(progress, rows, StepOutputs)
+                        action, superseded, hierarchy_feedback = turn.follow_up(
+                            progress, rows, StepOutputs, lambda: _hierarchy_feedback(binding, rows)
+                        )
                         if superseded:
                             public_text = ""
                         if action == "hold":
@@ -1529,14 +1524,8 @@ async def run_xiaox_agent(
                                 answers=goal_answers(binding.run),
                             )
                             continue
-                        if hierarchy_feedback := _hierarchy_feedback(binding, rows):
-                            public_text = ""
-                            goal_feedback = await recover_without_review(
-                                output,
-                                rows,
-                                "hierarchy_incomplete",
-                                hierarchy=hierarchy_feedback,
-                            )
+                        if hierarchy_feedback:
+                            goal_feedback = await recover_without_review(output, rows, action, hierarchy=hierarchy_feedback)
                             continue
                         if direct and recovered_read_candidate(rows):
                             public_text = bind_office_links(output, office_files(rows, output))
@@ -1549,31 +1538,34 @@ async def run_xiaox_agent(
                                 requires_host_tool_evidence,
                             )
 
-                            if not rows and binding.context.get("employee_id") and (
-                                conflicts := employee_numeric_conflicts(output)
-                            ):
+                            conflicts = not rows and binding.context.get("employee_id") and employee_numeric_conflicts(output)
+                            missing_file = bool(office_suffix) and all(
+                                row.get("read_only") is True and receipt_read_complete(row) for row in rows
+                            )
+                            needs_evidence = not conflicts and not rows and requires_host_tool_evidence(task)
+                            decision = turn.direct_reply(
+                                bool(conflicts), missing_file, needs_evidence,
+                                needs_evidence and looks_like_raw_sql(task), reserve_retry,
+                            )
+                            if decision in {"correct", "numeric_conflict"}:
                                 public_text = ""
-                                if not reserve_retry():
+                                if decision == "numeric_conflict":
                                     runtime_status = "failed"
-                                    result.update(error_code="numeric_conflict", error="员工答复数值仍不一致，未通过复核。")
+                                    result.update(error_code=decision, error="员工答复数值仍不一致，未通过复核。")
                                     break
                                 goal_feedback = json.dumps({
                                     "status": "needs_work", "error_code": "numeric_conflict",
                                     "feedback": "仅更正答复并完整重发，不要调用工具。" + "".join(conflicts),
                                 }, ensure_ascii=False)
                                 continue
-                            missing_file = office_suffix and all(
-                                row.get("read_only") is True and receipt_read_complete(row) for row in rows
-                            )
-                            needs_evidence = not rows and requires_host_tool_evidence(task)
-                            if needs_evidence and looks_like_raw_sql(task):
+                            if decision == "raw_sql_refused":
                                 result.update(
                                     error_code="raw_sql_refused",
                                     error="当前不开放原始 SQL 执行，已拒绝。",
                                     output="当前不开放原始 SQL 执行或删除数据表；请改用受控业务能力。",
                                 )
                                 break
-                            if (needs_evidence or missing_file) and reserve_retry(evidence=True):
+                            if decision == "request_evidence":
                                 from app.infrastructure.xiaox.tool_schemas import (
                                     EXCEL_EXPORT_HINT,
                                     WORD_DRAFT_HINT,
@@ -1598,7 +1590,7 @@ async def run_xiaox_agent(
                                     ensure_ascii=False,
                                 )
                                 continue
-                            if needs_evidence:
+                            if decision == "tool_evidence_missing":
                                 if is_honest_unavailable_reply(output):
                                     # An admission does not attest to any other model claims.
                                     unavailable = ("capability_not_found", "permission_denied", "未注册")
@@ -1618,41 +1610,16 @@ async def run_xiaox_agent(
                             public_text = plan_delivery.output or ""
                             if plan_delivery.unavailable:
                                 result["plan_unavailable"] = plan_delivery.output
-                        control = binding.metadata[CONTROL_KEY]
-                        channel = (
-                            output_channel(output)
-                            if not structured_plan
-                            and (completion_mode == "business" or requires_actions(control))
-                            else "reply"
-                        )
-                        signature = review_signature(
-                            binding.run,
-                            rows,
-                            plan_delivery.output if plan_delivery is not None else output,
-                        )
-                        unchanged = control.get("last_review_signature") == signature
-                        unchanged_business = (
-                            requires_actions(control)
-                            and control.get("input_revision") == input_revision(binding.run)
-                            and (control.get("repair") or {}).get("preserved_receipts")
-                            == receipt_facts(rows)
-                        )
-                        if channel != "reply" or unchanged or unchanged_business:
-                            # Reply goals include the candidate text in their revision;
-                            # new prose may be valid progress without invoking any tool.
-                            # An independently identified business gap still needs
-                            # a new host receipt, not another wording of the same claim.
+                        if channel := recovery_channel(
+                            turn, binding.run, rows, plan_delivery.output if plan_delivery is not None else output,
+                            business=completion_mode == "business", structured=structured_plan,
+                        ):
                             public_text = ""
                             goal_feedback = await recover_without_review(output, rows, channel)
                             continue
                         review = await review_candidate(output, rows, plan_delivery=plan_delivery)
                         binding = store.get(run_id)
-                        if (
-                            review.get("status") != "needs_work"
-                            or binding.run.metadata[JOB_KEY].get("state") != "needs_work"
-                        ):
-                            break
-                        goal_feedback = _compensation_feedback(binding, rows)
+                        goal_feedback = turn.compensation(review, lambda: _compensation_feedback(binding, rows))
                         if goal_feedback is None:
                             break
                         goal_feedback = json.dumps(
@@ -1664,10 +1631,6 @@ async def run_xiaox_agent(
                         )
                         if not structured_plan:
                             action_schema = delivery_schema
-                    else:
-                        raise XiaoxBindingError(
-                            "react_repair_budget_exhausted", "原任务修复轮次预算已耗尽，未确认完成"
-                        )
                     if runtime_status != "completed":
                         await stop(runtime_status)
 

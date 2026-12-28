@@ -17,6 +17,7 @@ from app.application.ai_chat.queued_chat_delivery import (
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 from tests.fixtures.backend_ci_isolation import conversation_storage as conversation_storage
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import add_answer_goal, cite_review_sources
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
@@ -69,20 +70,11 @@ def test_sync_clarification_result_requires_its_own_committed_delivery(
     state.inventory_kind = "reply"
 
     def review(prompt):
-        from tests.fixtures.xiaox_goal_review import cite_review_sources
-
         report = fixture_goal_review(prompt, kind="reply")
         sources = prompt["source_batch"]
         answer = next(row for row in sources if row["source_id"].startswith("answer:"))
         assert "请按可售数量口径解释。" in answer["text"]
-        report["goals"].append(
-            {
-                **report["goals"][0],
-                "goal_id": "clarification",
-                "source_id": answer["source_id"],
-                "source": "请按可售数量口径解释。",
-            }
-        )
+        add_answer_goal(report, "clarification", answer["source_id"], "请按可售数量口径解释。")
         return cite_review_sources(report, sources)
 
     state.review = review
@@ -480,11 +472,8 @@ def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime,
     assert len(employee_numeric_conflicts(bad)) == 2
     assert employee_numeric_conflicts(good) == []
 
-    class Answers(Transport):
-        async def stream_turn(self, text, **kwargs):
-            self.events = completed(good if corrected and self.inputs else bad)
-            async for part in super().stream_turn(text, **kwargs):
-                yield part
+    def answers(index, _text, _feedback):
+        return completed(good if corrected and index else bad)
 
     store = Store(goal_kind="reply")
     run = store.run
@@ -492,7 +481,7 @@ def test_employee_numeric_conflict_retries_once_before_completion(setup_runtime,
                         runtime_completion_mode="auto")
     goal = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
-    transport = Answers(store)
+    transport = Transport(store, script=answers)
     result = asyncio.run(invoke(
         store, transport, system_prompt="复核报表", completion_mode="auto", runtime_config={"completion_basis": "receipts"}
     ))

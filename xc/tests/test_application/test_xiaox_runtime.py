@@ -309,12 +309,7 @@ def _reply_store(*, message=None, context_evidence=None, **metadata):
     if message is not None:
         store.run.message = message
     store.run.metadata.update(metadata)
-    # declare_goals rebuilds the contract from the current message and history,
-    # carrying forward any host evidence supplied in the original contract.
-    if context_evidence is not None:
-        contract = build_goal_contract(store.run, context_evidence=context_evidence)
-        store.run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    store.declare_goals()
+    store.declare_goals(context_evidence=context_evidence)
     return store
 
 
@@ -477,18 +472,15 @@ def test_email_revision_delivers_only_the_reviewed_english_draft(setup_runtime):
         review(goal(request, kind="reply", evidence_ids=["response"])),
     ]
 
-    class RevisionTransport(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            if goal_feedback is None:
-                assert "Subject: Annual Leave Request" in text and request in text
-            else:
-                assert text is None and json.loads(goal_feedback)["feedback"] == feedback
-                self.events = completed(approved)
-            async for item in super().stream_turn(text, goal_feedback=goal_feedback):
-                yield item
+    def revision(_index, text, goal_feedback):
+        if goal_feedback is None:
+            assert "Subject: Annual Leave Request" in text and request in text
+            return completed(private)
+        assert text is None and json.loads(goal_feedback)["feedback"] == feedback
+        return completed(approved)
 
     public_events = []
-    transport = RevisionTransport(store, completed(private))
+    transport = Transport(store, script=revision)
     result = asyncio.run(
         invoke(store, transport, completion_mode="reply", on_event=public_events.append)
     )
@@ -646,12 +638,9 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
         turn_timeout_seconds=30,
     )
 
-    class CandidateTransport(Transport):
-        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
-            assert (text is None) == (goal_feedback is not None)
-            self.events = completed(f"候选回复{len(self.inputs) + 1}：尚未完成")
-            async for item in super().stream_turn(text, goal_feedback=goal_feedback):
-                yield item
+    def candidate(index, text, goal_feedback):
+        assert (text is None) == (goal_feedback is not None)
+        return completed(f"候选回复{index + 1}：尚未完成")
 
     def invoke(store, transport):
         return runtime.run_xiaox_agent(
@@ -700,7 +689,7 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
             return repository.get(parent.run_id)
 
     trace = PersistedTrace()
-    first = CandidateTransport(trace)
+    first = Transport(trace, script=candidate)
     result = asyncio.run(invoke(XiaoxBindingStore(repository), first))
     assert result["ok"] is False and len(first.inputs) == 3, result
     assert len(verifier.requests) == 4 and len(verifier.replies) == 1
@@ -720,7 +709,7 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
     # budget and frozen candidate on the original task.
     assert saved.status == "blocked"
     reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    resumed = CandidateTransport(trace)
+    resumed = Transport(trace, script=candidate)
     verifier.replies = [response({}, text="{"), positive]
     again = asyncio.run(invoke(XiaoxBindingStore(reopened), resumed))
     assert again["ok"] is False and again["exit_status"] == "goal_verification_not_resumable"

@@ -1,21 +1,11 @@
 //! Codex tools/parallel.rs separates admission from interruption. Here the
 //! original worker and I/O evidence also fence retries of business mutations.
-use crate::{
-    execution::{tool_return, tool_settlement},
-    runtime_receipts::unknown_output,
-    step::receipt_retention,
-    verification::{flag, text, Row},
-};
-use pyo3::{
-    intern,
-    prelude::*,
-    types::{PyDict, PyList},
-};
+use crate::execution::{tool_return, tool_settlement};
 
 /// Cleanup has precedence unless the worker exited early. Never turn a
 /// resource failure into a known refusal once the start signal was released.
-#[pyfunction]
-fn worker_disposition(
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn worker_disposition(
     clean: bool,
     early_exit: bool,
     resource: bool,
@@ -32,135 +22,330 @@ fn worker_disposition(
     }
 }
 
-/// None means the host may use its normalized receipt after live rechecks.
-/// Preserve the original evidence, including objects that cannot be serialized.
-#[pyfunction]
-fn executor_receipt<'py>(
-    result: &Bound<'py, PyAny>,
-    io: &Bound<'py, PyList>,
+/// A provider refusal excludes only its own outcome from the uncertainty
+/// check. The original nested I/O evidence remains authoritative.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Receipt {
+    Normalize,
+    KeepUnknown,
+    Interrupted(&'static str),
+}
+
+pub fn receipt<E>(
     timely: bool,
     returned: bool,
-    steps: &Bound<'py, PyAny>,
-    unknown: &Row<'py>,
-    messages: &Row<'py>,
-) -> PyResult<Option<Row<'py>>> {
-    let py = result.py();
-    let receipt = result.cast::<PyDict>().ok();
-    let code = receipt
-        .map(|row| row.call_method1(intern!(py, "get"), ("error_code",)))
-        .transpose()?;
-    let token = code
-        .as_ref()
-        .map(|value| value.extract::<&str>().unwrap_or_default());
-    let mut timeout = false;
-    if timely {
-        for item in io.iter() {
-            if item
-                .call_method1(intern!(py, "get"), ("kind",))?
-                .eq("http_timeout")?
-            {
-                timeout = true;
-                break;
+    uncertain_io: bool,
+    http_timeout: bool,
+    code: Option<&str>,
+    unresolved: impl FnOnce(bool) -> Result<bool, E>,
+) -> Result<Receipt, E> {
+    let outcome = tool_return(timely, !returned || uncertain_io, http_timeout, code);
+    if !matches!(outcome, "receipt" | "query_refusal") {
+        return Ok(Receipt::Interrupted(outcome));
+    }
+    Ok(if unresolved(outcome == "query_refusal")? {
+        Receipt::KeepUnknown
+    } else {
+        Receipt::Normalize
+    })
+}
+
+/// The step action may differ from the resolved operation. Only the host
+/// attests a stale desktop observation or an employee lookup refusal.
+pub struct Settlement<'a> {
+    pub tool: &'a str,
+    pub action: &'a str,
+    pub operation: &'a str,
+    pub read_only: bool,
+    pub success: bool,
+    pub stale: bool,
+    /// None means uncertain, otherwise (admitted, wait, reconcile, lost).
+    pub retention: Option<(bool, &'a str, bool, bool)>,
+}
+
+impl Settlement<'_> {
+    /// Check interruption again after the live readback. A new I/O failure
+    /// cannot be erased by a valid admission or a known no-effect receipt.
+    pub fn resolve<T, E>(
+        &self,
+        mut interrupted: impl FnMut() -> Result<bool, E>,
+        attest: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<(Option<T>, bool), E> {
+        let target = (self.tool, self.action);
+        let verify = match target {
+            ("desktop_automation", "computer_execute") => {
+                self.retention.is_some() && self.stale && !interrupted()?
+            }
+            ("employee", _) => matches!(self.operation, "execute" | "context") && !self.success,
+            _ => false,
+        };
+        let proof = if verify { attest()? } else { None };
+        let admitted =
+            proof.is_some() || self.success && target == ("enterprise_cognition", "plan");
+        let facts = self.retention.and_then(|(pending, wait, reconcile, lost)| {
+            (!pending).then_some((wait, "", lost, reconcile))
+        });
+        let preserve = tool_settlement(
+            interrupted()? || self.retention.is_none(),
+            admitted,
+            self.read_only,
+            self.success,
+            facts,
+        ) == "preserve";
+        Ok((proof, preserve))
+    }
+}
+
+/// Project each absolute retry deadline onto the original monotonic clock.
+/// File workers use the inherited ceiling beyond their initial dispatch.
+pub fn deadline<E>(
+    started: f64,
+    timeout: f64,
+    inherited: f64,
+    retries: impl Iterator<Item = Result<Option<f64>, E>>,
+    mut clock: impl FnMut() -> Result<f64, E>,
+) -> Result<Option<(f64, f64)>, E> {
+    let mut ceiling = started + inherited;
+    for retry in retries {
+        let Some(at) = retry?.filter(|at| at.is_finite()) else {
+            return Ok(None);
+        };
+        ceiling = ceiling.min(started + at - clock()?);
+    }
+    Ok(Some(((started + timeout).min(ceiling), ceiling)))
+}
+
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+
+#[cfg(feature = "python")]
+mod python {
+    use super::*;
+    use crate::{
+        runtime_receipts::unknown_output,
+        step::receipt_retention,
+        verification::{flag, text, Row},
+    };
+    use pyo3::{
+        intern,
+        prelude::*,
+        types::{PyBool, PyDict, PyFloat, PyInt, PyList},
+    };
+
+    #[pyfunction]
+    fn executor_deadline(
+        started: f64,
+        timeout: f64,
+        inherited: f64,
+        history: &Value<'_>,
+        clock: &Value<'_>,
+    ) -> PyResult<Option<(f64, f64)>> {
+        let retries = history.try_iter()?.filter_map(|item| {
+            let repair = match item {
+                Ok(row) => row,
+                Err(err) => return Some(Err(err)),
+            };
+            let get = |field| repair.call_method1(intern!(history.py(), "get"), (field,));
+            match get("source").and_then(|v| v.eq("tool_spec.automatic_retry")) {
+                Ok(false) => None,
+                Err(e) => Some(Err(e)),
+                Ok(true) => Some(get("deadline_at").and_then(|value| {
+                    if !value.is_instance_of::<PyBool>()
+                        && (value.is_instance_of::<PyInt>() || value.is_instance_of::<PyFloat>())
+                    {
+                        value.extract().map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })),
+            }
+        });
+        deadline(started, timeout, inherited, retries, || {
+            clock.call0()?.extract()
+        })
+    }
+
+    /// None means the host may use its normalized receipt after live rechecks.
+    /// Preserve the original evidence, including objects that cannot be serialized.
+    #[pyfunction]
+    fn executor_receipt<'py>(
+        result: &Bound<'py, PyAny>,
+        io: &Bound<'py, PyList>,
+        timely: bool,
+        returned: bool,
+        steps: &Bound<'py, PyAny>,
+        unknown: &Row<'py>,
+        messages: &Row<'py>,
+    ) -> PyResult<Option<Row<'py>>> {
+        let py = result.py();
+        let receipt = result.cast::<PyDict>().ok();
+        let code = receipt
+            .map(|row| row.call_method1(intern!(py, "get"), ("error_code",)))
+            .transpose()?;
+        let token = code
+            .as_ref()
+            .map(|value| value.extract::<&str>().unwrap_or_default());
+        let mut timeout = false;
+        if timely {
+            for item in io.iter() {
+                if item
+                    .call_method1(intern!(py, "get"), ("kind",))?
+                    .eq("http_timeout")?
+                {
+                    timeout = true;
+                    break;
+                }
             }
         }
+        let decision = super::receipt(
+            timely,
+            returned,
+            !io.is_empty(),
+            timeout,
+            token,
+            |query_refusal| {
+                let mut evidence = result.clone();
+                if query_refusal {
+                    let copy = result.cast::<PyDict>()?.copy()?;
+                    copy.set_item("outcome", py.None())?;
+                    evidence = copy.into_any();
+                }
+                unknown_output(&evidence, steps)
+            },
+        )?;
+        let outcome = match decision {
+            Receipt::Normalize => return Ok(None),
+            Receipt::KeepUnknown => {
+                let out = result.cast::<PyDict>()?.copy()?;
+                out.update(unknown.as_mapping())?;
+                return Ok(Some(out));
+            }
+            Receipt::Interrupted(code) => code,
+        };
+        let out = unknown.copy()?;
+        out.set_item("error_code", outcome)?;
+        out.set_item(
+            "reconciliation_evidence",
+            receipt.cloned().unwrap_or_else(|| PyDict::new(py)),
+        )?;
+        out.set_item("io_reconciliation", io)?;
+        out.set_item("message", messages.as_any().get_item(outcome)?)?;
+        Ok(Some(out))
     }
-    let outcome = tool_return(timely, !returned || !io.is_empty(), timeout, token);
-    if let (Some(row), "receipt" | "query_refusal") = (receipt, outcome) {
-        // Only the refusal itself is effect-free. Keep nested execution evidence.
-        let mut evidence = row.clone();
-        if outcome == "query_refusal" {
-            evidence = row.copy()?;
-            evidence.set_item("outcome", py.None())?;
+
+    type Value<'py> = Bound<'py, PyAny>;
+    type Witnesses<'py> = (Value<'py>, Value<'py>, Value<'py>, Value<'py>);
+
+    #[pyfunction]
+    fn executor_unknown(result: &Row<'_>, steps: &Value<'_>) -> PyResult<bool> {
+        if unknown_output(result.as_any(), steps)? {
+            return Ok(true);
         }
-        if !unknown_output(&evidence, steps)? {
-            return Ok(None);
+        let code = dict_field!(result, "error_code");
+        Ok(code.is_truthy()?
+            && code
+                .str()?
+                .call_method0(intern!(code.py(), "lower"))?
+                .contains("unknown")?)
+    }
+
+    /// Reuse the admission scan's wait and reconciliation facts. Live proof is
+    /// consulted only for an eligible refusal and never overrides uncertain I/O.
+    #[pyfunction]
+    fn executor_settlement<'py>(
+        step: &Value<'py>,
+        action: &str,
+        output: &Row<'py>,
+        read_only: bool,
+        steps: &Value<'py>,
+        unresolved: &Row<'py>,
+        witnesses: Witnesses<'py>,
+    ) -> PyResult<Row<'py>> {
+        let (envelopes, interrupted, attest, context) = witnesses;
+        let py = step.py();
+        let tool = step.getattr(intern!(py, "tool_id"))?;
+        let requested = step.getattr(intern!(py, "action"))?;
+        let attempt = Settlement {
+            tool: tool.extract().unwrap_or_default(),
+            action: requested.extract().unwrap_or_default(),
+            operation: action,
+            read_only,
+            success: flag(output, "success", true)?,
+            stale: text(output, "error_code", "stale_observation")?,
+            retention: if executor_unknown(output, steps)? {
+                None
+            } else {
+                Some(receipt_retention(output, true, &envelopes)?)
+            },
+        };
+        let (proof, preserve) = attempt.resolve(
+            || interrupted.call0()?.is_truthy(),
+            || {
+                attest
+                    .call1((step, output, context))?
+                    .extract::<Option<Row<'py>>>()
+                    .map_err(PyErr::from)
+            },
+        )?;
+        let receipt = proof.as_ref().unwrap_or(output);
+        if preserve {
+            return Ok(receipt.clone());
         }
-        let out = row.copy()?;
-        out.update(unknown.as_mapping())?;
-        return Ok(Some(out));
+        let result = receipt.copy()?;
+        result.update(unresolved.as_mapping())?;
+        Ok(result)
     }
-    let out = unknown.copy()?;
-    out.set_item("error_code", outcome)?;
-    out.set_item(
-        "reconciliation_evidence",
-        receipt.cloned().unwrap_or_else(|| PyDict::new(py)),
-    )?;
-    out.set_item("io_reconciliation", io)?;
-    out.set_item("message", messages.as_any().get_item(outcome)?)?;
-    Ok(Some(out))
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(executor_deadline, m)?)?;
+        m.add_function(wrap_pyfunction!(executor_unknown, m)?)?;
+        m.add_function(wrap_pyfunction!(executor_settlement, m)?)?;
+        m.add_function(wrap_pyfunction!(worker_disposition, m)?)?;
+        m.add_function(wrap_pyfunction!(executor_receipt, m)?)
+    }
 }
 
-type Value<'py> = Bound<'py, PyAny>;
-type Witnesses<'py> = (Value<'py>, Value<'py>, Value<'py>, Value<'py>);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[pyfunction]
-fn executor_unknown(result: &Row<'_>, steps: &Value<'_>) -> PyResult<bool> {
-    if unknown_output(result.as_any(), steps)? {
-        return Ok(true);
+    #[test]
+    fn timeout_does_not_consume_a_late_receipt() {
+        let late = receipt::<()>(false, true, false, false, Some(""), |_| panic!());
+        assert_eq!(late, Ok(Receipt::Interrupted("tool_timeout_unknown")));
+        let refusal = receipt::<()>(true, true, false, false, Some("tool_permission_denied"), Ok);
+        assert_eq!(refusal, Ok(Receipt::KeepUnknown));
+        let retries = [Ok::<_, ()>(Some(109.0)), Ok(Some(105.0))];
+        let bounds = deadline(10.0, 3.0, 8.0, retries.into_iter(), || Ok(100.0));
+        assert_eq!(bounds, Ok(Some((13.0, 15.0))));
     }
-    let code = dict_field!(result, "error_code");
-    Ok(code.is_truthy()?
-        && code
-            .str()?
-            .call_method0(intern!(code.py(), "lower"))?
-            .contains("unknown")?)
-}
 
-/// Reuse the admission scan's wait and reconciliation facts. Live proof is
-/// consulted only for an eligible refusal and never overrides uncertain I/O.
-#[pyfunction]
-fn executor_settlement<'py>(
-    step: &Value<'py>,
-    action: &str,
-    output: &Row<'py>,
-    read_only: bool,
-    steps: &Value<'py>,
-    unresolved: &Row<'py>,
-    witnesses: Witnesses<'py>,
-) -> PyResult<Row<'py>> {
-    let (envelopes, interrupted, attest, context) = witnesses;
-    let unknown = executor_unknown(output, steps)?;
-    let facts = if unknown {
-        None
-    } else {
-        let (pending, wait, reconcile, lost) = receipt_retention(output, true, &envelopes)?;
-        (!pending).then_some((wait, "", lost, reconcile))
-    };
-    let py = step.py();
-    let tool = step.getattr(intern!(py, "tool_id"))?;
-    let target = |name: &str, op: &str| -> PyResult<bool> {
-        Ok(tool.eq(name)? && step.getattr(intern!(py, "action"))?.eq(op)?)
-    };
-    let uncertain = || interrupted.call0()?.is_truthy();
-    let stale = !unknown
-        && target("desktop_automation", "computer_execute")?
-        && text(output, "error_code", "stale_observation")?
-        && !uncertain()?;
-    let employee = matches!(action, "execute" | "context")
-        && tool.eq("employee")?
-        && !flag(output, "success", true)?;
-    let proof = if stale || employee {
-        attest
-            .call1((step, output, context))?
-            .extract::<Option<Row<'py>>>()?
-    } else {
-        None
-    };
-    let receipt = proof.as_ref().unwrap_or(output);
-    let success = flag(receipt, "success", true)?;
-    let admitted = proof.is_some() || (success && target("enterprise_cognition", "plan")?);
-    let decision = tool_settlement(uncertain()? || unknown, admitted, read_only, success, facts);
-    if decision == "preserve" {
-        return Ok(receipt.clone());
+    #[test]
+    fn live_proof_never_erases_an_interruption_or_an_unknown_effect() {
+        let mut step = Settlement {
+            tool: "desktop_automation",
+            action: "computer_execute",
+            operation: "computer_execute",
+            read_only: false,
+            success: false,
+            stale: true,
+            retention: Some((false, "", true, false)),
+        };
+        let mut polls = [false, true].into_iter();
+        let decision = step.resolve::<_, ()>(|| Ok(polls.next().unwrap()), || Ok(Some("attested")));
+        assert_eq!(decision, Ok((Some("attested"), false)));
+        step.stale = false;
+        for (retention, expected) in [
+            (None, false),
+            (Some((true, "", false, false)), true),
+            (Some((false, "approval", false, false)), true),
+            (Some((false, "", true, false)), false),
+        ] {
+            step.retention = retention;
+            assert_eq!(
+                step.resolve::<(), ()>(|| Ok(false), || panic!()),
+                Ok((None, expected))
+            );
+        }
     }
-    let result = receipt.copy()?;
-    result.update(unresolved.as_mapping())?;
-    Ok(result)
-}
-
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(executor_unknown, m)?)?;
-    m.add_function(wrap_pyfunction!(executor_settlement, m)?)?;
-    m.add_function(wrap_pyfunction!(worker_disposition, m)?)?;
-    m.add_function(wrap_pyfunction!(executor_receipt, m)?)
 }

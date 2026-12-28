@@ -10,6 +10,7 @@ from xcagi_core import QUERY_IDENTITY_FIELDS as _QUERY_IDENTITY_FIELDS
 from xcagi_core import (
     bind_tool_arguments,
     employee_scope_matches,
+    executor_deadline,
     executor_receipt,
     executor_settlement,
     executor_unknown,
@@ -851,19 +852,12 @@ def execute_with_tool_deadline(
     from app.application.tool_execution_deadline import remaining_invocation_seconds
 
     started = time.monotonic()
-    ceiling = started + remaining_invocation_seconds(math.inf)
-    for repair in step.repair_history:
-        if repair.get("source") != "tool_spec.automatic_retry":
-            continue
-        value = repair.get("deadline_at")
-        if (
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or not math.isfinite(value)
-        ):
-            return _tool_failure("invalid_tool_retry_deadline", retryable=False)
-        ceiling = min(ceiling, started + value - time.time())
-    deadline = min(started + timeout, ceiling)
+    bounds = executor_deadline(
+        started, timeout, remaining_invocation_seconds(math.inf), step.repair_history, lambda: time.time()
+    )
+    if bounds is None:
+        return _tool_failure("invalid_tool_retry_deadline", retryable=False)
+    deadline, ceiling = bounds
     if deadline <= started:
         return _expired_deadline()
     timeout = deadline - started
@@ -872,6 +866,7 @@ def execute_with_tool_deadline(
     file_deadlines = isinstance(executor, AgentToolExecutor) and uses_elt_file_deadlines(
         step.tool_id, step.action, step.params or {}
     )
+    invocation_limit = ceiling if file_deadlines else deadline
     context = dict(
         runtime_context,
         timeout_seconds=timeout,
@@ -923,7 +918,7 @@ def execute_with_tool_deadline(
         with tool_execution_slot(
             f"{step.tool_id}.{step.action}", tenant_id=str(tenant_id)
         ) as record_result:
-            with invocation_deadline(ceiling if file_deadlines else deadline) as invocation:
+            with invocation_deadline(invocation_limit) as invocation:
                 if time.monotonic() >= deadline:
                     return _expired_deadline()
                 spec = get_tool_action_spec(step.tool_id, step.action)
@@ -940,7 +935,7 @@ def execute_with_tool_deadline(
                     if callable(bounded)
                     else executor.execute(step, runtime_context=context)
                 )
-                completed_in_time = time.monotonic() <= (ceiling if file_deadlines else deadline)
+                completed_in_time = time.monotonic() <= invocation_limit
             # Keep the original receipt for timeout and uncertain-I/O evidence.
             normalized = (
                 normalize_tool_execution_result(step, result, context)

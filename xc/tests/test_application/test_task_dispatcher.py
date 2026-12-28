@@ -4,6 +4,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
@@ -34,6 +35,16 @@ def actor(trusted_actor, monkeypatch):
         "app.application.customer_app_service.get_customers_session", principal.factory
     )
     return principal
+
+
+@contextmanager
+def _drain_on_exit(dispatcher, *releases, timeout=2):
+    try:
+        yield
+    finally:
+        for release in releases:
+            release.set()
+        dispatcher.stop(timeout=timeout)
 
 
 def _memory_dispatcher(**options):
@@ -88,16 +99,23 @@ def test_dispatcher_rejects_missing_persisted_plan(actor):
     assert executor.contexts == []
 
 
-@pytest.fixture
-def plan_admission(actor):
+def _sql_repositories(factory):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
+
+    return (
+        SQLAlchemyAgentRunRepository(session_factory=factory),
+        SQLAlchemyTaskExecutionRepository(session_factory=factory),
+    )
+
+
+@pytest.fixture
+def plan_admission(actor):
     from app.application.workflow.workflow_types import plan_from_dict
 
-    repo = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    repo, queue = _sql_repositories(actor.factory)
     service = AgentOrchestrator(repository=repo)
 
     def submit(task_id, *, enqueue=True, persist=True):
@@ -174,10 +192,23 @@ class _ConcurrentExecutor:
         return {"success": True, "data": [], "total": 0, "raw": raw}
 
 
-@pytest.mark.parametrize("operation", ["claim", "heartbeat"])
-def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, operation):
+def _block_diagnostic_import(monkeypatch, entered, release, imports):
     import builtins
 
+    original_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "app.application.agent_orchestrator.run_diagnostics":
+            imports.append(name)
+            entered.set()
+            assert release.wait(timeout=10)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+
+
+@pytest.mark.parametrize("operation", ["claim", "heartbeat"])
+def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, operation):
     from app.application.agent_orchestrator import run_diagnostics
 
     repository, queue = InMemoryAgentRunRepository(), InMemoryTaskExecutionRepository()
@@ -201,7 +232,7 @@ def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, oper
         worker_release.wait(timeout=10)
 
     monkeypatch.setattr(dispatcher, "_execute_claim", execute)
-    original_heartbeat, original_import = queue.heartbeat, builtins.__import__
+    original_heartbeat = queue.heartbeat
     imports = []
 
     def heartbeat(*args, **kwargs):
@@ -210,22 +241,15 @@ def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, oper
             renewed.set()
         return result
 
-    def blocked_import(name, *args, **kwargs):
-        if name == "app.application.agent_orchestrator.run_diagnostics":
-            imports.append(name)
-            entered.set()
-            assert import_release.wait(timeout=10)
-        return original_import(name, *args, **kwargs)
-
     monkeypatch.setattr(queue, "heartbeat", heartbeat)
-    try:
+    with _drain_on_exit(dispatcher, import_release, worker_release):
         if operation == "heartbeat":
             # Establish the original live worker before blocking the next scan.
             dispatcher._last_diagnostic_scan = time.monotonic()
             dispatcher._dispatch_available()
             assert worker_started.wait(timeout=2)
         dispatcher._last_diagnostic_scan = float("-inf")
-        monkeypatch.setattr(builtins, "__import__", blocked_import)
+        _block_diagnostic_import(monkeypatch, entered, import_release, imports)
         dispatcher.start()
         assert entered.wait(timeout=2)
         if operation == "claim":
@@ -240,15 +264,9 @@ def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, oper
             assert queue.get(run.run_id).heartbeat_at != before
         assert imports == ["app.application.agent_orchestrator.run_diagnostics"]
         assert dispatcher._diagnostic_worker.is_alive()
-    finally:
-        import_release.set()
-        worker_release.set()
-        dispatcher.stop(timeout=2)
 
 
 def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
-    import builtins
-
     from app.application.agent_orchestrator import run_diagnostics
 
     entered, release = threading.Event(), threading.Event()
@@ -256,17 +274,9 @@ def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
     dispatcher = _memory_dispatcher(poll_seconds=0.02)
     monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
     monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **kw: scans.append(kw))
-    original_import = builtins.__import__
 
-    def blocked_import(name, *args, **kwargs):
-        if name == "app.application.agent_orchestrator.run_diagnostics":
-            imports.append(name)
-            entered.set()
-            assert release.wait(timeout=10)
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", blocked_import)
-    try:
+    _block_diagnostic_import(monkeypatch, entered, release, imports)
+    with _drain_on_exit(dispatcher, release):
         dispatcher.start()
         assert entered.wait(timeout=2)
         stopped, worker = dispatcher._stop, dispatcher._diagnostic_worker
@@ -282,9 +292,6 @@ def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
         assert scans == []
         assert imports == ["app.application.agent_orchestrator.run_diagnostics"]
         assert dispatcher._diagnostic_continue is False
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 def _stub_recovery_scans(monkeypatch, first, *, real_feedback=False):
@@ -323,16 +330,23 @@ def _stub_recovery_scans(monkeypatch, first, *, real_feedback=False):
     return delivered, counts
 
 
-def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
+def _blocked_recovery(monkeypatch, captured=None):
     entered, release = threading.Event(), threading.Event()
 
-    def blocked(**_kwargs):
+    def blocked(**options):
+        if captured is not None:
+            captured.append(options["stopped"])
         entered.set()
         release.wait(timeout=5)
 
     delivered, counts = _stub_recovery_scans(monkeypatch, blocked)
+    return entered, release, delivered, counts
+
+
+def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
+    entered, release, delivered, counts = _blocked_recovery(monkeypatch)
     dispatcher = _memory_dispatcher()
-    try:
+    with _drain_on_exit(dispatcher, release):
         dispatcher._recover_outcomes()
         assert entered.wait(timeout=2)
         assert delivered.wait(timeout=2), "one stalled observer starved independent recovery"
@@ -345,9 +359,6 @@ def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
         before = time.monotonic()
         dispatcher.stop(timeout=0.05)
         assert time.monotonic() - before < 0.5
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 def test_recovery_scan_deadline_requests_cooperative_stop_without_cancelling_peers(monkeypatch):
@@ -359,7 +370,7 @@ def test_recovery_scan_deadline_requests_cooperative_stop_without_cancelling_pee
 
     delivered, counts = _stub_recovery_scans(monkeypatch, cancellable)
     dispatcher = _memory_dispatcher(recovery_timeout_seconds=0.03)
-    try:
+    with _drain_on_exit(dispatcher):
         dispatcher._recover_outcomes()
         assert delivered.wait(timeout=2) and observed.wait(timeout=2)
         worker = dispatcher._outcome_workers["goal_verification"].thread
@@ -370,20 +381,12 @@ def test_recovery_scan_deadline_requests_cooperative_stop_without_cancelling_pee
         assert dispatcher._stop.is_set() is False
         dispatcher._recover_outcomes()
         assert counts == dict.fromkeys(counts, 1)
-    finally:
-        dispatcher.stop(timeout=2)
 
 
 def test_uncancellable_scan_keeps_its_bounded_slot_after_deadline(monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-
-    def uncancellable(**_):
-        entered.set()
-        release.wait(timeout=5)
-
-    delivered, counts = _stub_recovery_scans(monkeypatch, uncancellable)
+    entered, release, delivered, counts = _blocked_recovery(monkeypatch)
     dispatcher = _memory_dispatcher(recovery_timeout_seconds=0.03)
-    try:
+    with _drain_on_exit(dispatcher, release):
         dispatcher._recover_outcomes()
         assert entered.wait(timeout=2) and delivered.wait(timeout=2)
         assert scenarios._wait_until(
@@ -397,9 +400,6 @@ def test_uncancellable_scan_keeps_its_bounded_slot_after_deadline(monkeypatch):
         health = dispatcher.snapshot()["recovery_observers"]["goal_verification"]
         assert health["running"] is True
         assert dispatcher._stop.is_set() is False
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 def test_recovery_defect_is_isolated_and_does_not_spin(monkeypatch):
@@ -408,14 +408,12 @@ def test_recovery_defect_is_isolated_and_does_not_spin(monkeypatch):
 
     delivered, counts = _stub_recovery_scans(monkeypatch, defect)
     dispatcher = _memory_dispatcher()
-    try:
+    with _drain_on_exit(dispatcher):
         dispatcher._recover_outcomes()
         assert delivered.wait(timeout=2), "a faulty observer killed other recovery paths"
         for _ in range(5):
             dispatcher._recover_outcomes()
         assert counts == dict.fromkeys(counts, 1)
-    finally:
-        dispatcher.stop(timeout=2)
 
 
 def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
@@ -429,7 +427,7 @@ def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
 
     monkeypatch.setattr(threading.Thread, "start", start)
     dispatcher = _memory_dispatcher()
-    try:
+    with _drain_on_exit(dispatcher):
         dispatcher._recover_outcomes()
         assert delivered.wait(timeout=2)
         dispatcher._recover_outcomes()
@@ -437,22 +435,13 @@ def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
         assert all(counts[key] == 1 for key in counts if key != "goal")
         health = dispatcher.snapshot()["recovery_observers"]["goal_verification"]
         assert health["running"] is False and health["error_type"] == "RuntimeError"
-    finally:
-        dispatcher.stop(timeout=2)
 
 
 def test_restart_does_not_revive_or_replace_stopped_inflight_observer(monkeypatch):
-    entered, release = threading.Event(), threading.Event()
     captured = []
-
-    def blocked(*, stopped, **_):
-        captured.append(stopped)
-        entered.set()
-        release.wait(timeout=5)
-
-    delivered, counts = _stub_recovery_scans(monkeypatch, blocked)
+    entered, release, delivered, counts = _blocked_recovery(monkeypatch, captured)
     dispatcher = _memory_dispatcher(poll_seconds=0.02)
-    try:
+    with _drain_on_exit(dispatcher, release):
         dispatcher.start()
         assert entered.wait(timeout=2) and delivered.wait(timeout=2)
         dispatcher.stop(timeout=0.1)
@@ -461,9 +450,6 @@ def test_restart_does_not_revive_or_replace_stopped_inflight_observer(monkeypatc
         assert dispatcher.snapshot()["running"] is True
         assert captured[0]() is True, "restart cleared the old scan's stop signal"
         assert counts["goal"] == 1
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 @pytest.mark.parametrize("kind", ["verification", "outcome"])
@@ -502,7 +488,7 @@ def test_stalled_original_readback_does_not_starve_another_run_of_same_kind(monk
         if kind == "verification"
         else module.reconcile_pending_outcomes
     )
-    try:
+    with _drain_on_exit(dispatcher, release):
         assert (
             scan(
                 repository=dispatcher._run_repo,
@@ -526,15 +512,12 @@ def test_stalled_original_readback_does_not_starve_another_run_of_same_kind(monk
             dispatcher._submit_recovery_read(kind, "after-stop", lambda: None, dispatcher._stop)
             is False
         )
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 def test_stalled_readbacks_keep_a_bounded_number_of_slots():
     dispatcher = _memory_dispatcher(max_workers=2)
     release = threading.Event()
-    try:
+    with _drain_on_exit(dispatcher, release):
         for index in range(2):
             assert dispatcher._submit_recovery_read(
                 "verification", str(index), lambda: release.wait(timeout=5), dispatcher._stop
@@ -544,9 +527,6 @@ def test_stalled_readbacks_keep_a_bounded_number_of_slots():
                 "verification", str(index), lambda: pytest.fail("capacity leak"), dispatcher._stop
             )
         assert dispatcher.snapshot()["recovery_readbacks"] == 2
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 def test_dispatcher_runs_two_tasks_concurrently_with_stable_idempotency_keys(actor) -> None:
@@ -560,7 +540,7 @@ def test_dispatcher_runs_two_tasks_concurrently_with_stable_idempotency_keys(act
     dispatcher = _plan_dispatcher(run_repository, queue, lambda: executor, workers=2)
 
     dispatcher.start()
-    try:
+    with _drain_on_exit(dispatcher, executor.release, timeout=5):
         # Cold workflow imports can outlast a short polling window in a fresh process.
         assert executor.two_started.wait(timeout=30), scenarios._startup_failure_details(run_repository, runs)
         assert dispatcher.snapshot()["active_count"] == 2
@@ -573,9 +553,6 @@ def test_dispatcher_runs_two_tasks_concurrently_with_stable_idempotency_keys(act
             timeout=30,
         )
         assert all(run_repository.get(run.run_id).status == "completed" for run in runs)
-    finally:
-        executor.release.set()
-        dispatcher.stop()
 
     assert executor.max_active == 2
     assert sorted(str(context["task_id"]) for context in executor.contexts) == [
@@ -671,13 +648,11 @@ def test_dispatcher_restart_claims_expired_lease_and_completes_idempotent_task(a
     dispatcher = _plan_dispatcher(repository, queue, lambda: executor, workers=1)
 
     dispatcher.start()
-    try:
+    with _drain_on_exit(dispatcher, timeout=5):
         assert scenarios._wait_until(
             lambda: (receipt := queue.get(run.run_id)) is not None and receipt.state == "succeeded",
             timeout=30,
         )
-    finally:
-        dispatcher.stop()
 
     execution = queue.get(run.run_id)
     recovered = repository.get(run.run_id)
@@ -707,7 +682,7 @@ def test_timeout_unknown_releases_worker_slot_and_prevents_repair_replay(monkeyp
         queue.enqueue(run)
     dispatcher = _plan_dispatcher(repository, queue, DeadlineExecutor, workers=1)
     dispatcher.start()
-    try:
+    with _drain_on_exit(dispatcher, timeout=5):
         assert scenarios._wait_until(
             lambda: all(
                 queue.get(run.run_id).state == "unknown"
@@ -725,8 +700,6 @@ def test_timeout_unknown_releases_worker_slot_and_prevents_repair_replay(monkeyp
             assert stored.steps[0].attempt_count == 1
             with pytest.raises(ValueError):
                 scenarios._orchestrator_factory(repository, DeadlineExecutor()).retry_run(run.run_id)
-    finally:
-        dispatcher.stop()
 
 
 @pytest.mark.parametrize("open_effect", [False, True])
@@ -825,7 +798,7 @@ def test_dispatcher_serializes_coordinator_startup(monkeypatch, concurrent_actio
 
     monkeypatch.setattr(threading.Thread, "start", delayed_start)
     monkeypatch.setattr(dispatcher, "_dispatch_available", lambda: None)
-    try:
+    with _drain_on_exit(dispatcher, release, timeout=5):
         with ThreadPoolExecutor(max_workers=2) as callers:
             first = callers.submit(dispatcher.start)
             assert entered.wait(3)
@@ -840,9 +813,6 @@ def test_dispatcher_serializes_coordinator_startup(monkeypatch, concurrent_actio
             second.result(timeout=3)
         assert len(launches) == 1
         assert dispatcher.snapshot()["running"] is (concurrent_action == "start")
-    finally:
-        release.set()
-        dispatcher.stop()
     assert all(not thread.is_alive() for thread in launches)
 
 
@@ -858,11 +828,9 @@ def test_dispatcher_retries_start_after_thread_creation_fails(monkeypatch):
             dispatcher.start()
     dispatcher.stop()
     monkeypatch.setattr(dispatcher, "_dispatch_available", lambda: None)
-    try:
+    with _drain_on_exit(dispatcher, timeout=5):
         dispatcher.start()
         assert dispatcher.snapshot()["running"]
-    finally:
-        dispatcher.stop()
 
 
 def test_worker_start_failure_leaves_fenced_claim_recoverable_and_peers_available(monkeypatch):
@@ -888,7 +856,7 @@ def test_worker_start_failure_leaves_fenced_claim_recoverable_and_peers_availabl
 
     monkeypatch.setattr(dispatcher, "_execute_claim", execute)
     monkeypatch.setattr(threading.Thread, "start", fail_first)
-    try:
+    with _drain_on_exit(dispatcher, release):
         dispatcher._dispatch_available()
         original = queue.get(first.run_id)
         assert original.state == "running"
@@ -908,9 +876,6 @@ def test_worker_start_failure_leaves_fenced_claim_recoverable_and_peers_availabl
         assert recovered.execution_count == original.execution_count + 1
         assert recovered.recovery_count == 1
         assert recovered.run_id == first.run_id
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 @pytest.mark.parametrize("cancel_restart", [False, True])
@@ -933,7 +898,7 @@ def test_restart_during_drain_preserves_old_stop_and_latest_intent(monkeypatch, 
             resumed.set()
 
     monkeypatch.setattr(dispatcher, "_execute_claim", execute)
-    try:
+    with _drain_on_exit(dispatcher, release):
         dispatcher.start()
         assert entered.wait(2)
         generation = dispatcher._stop
@@ -956,9 +921,6 @@ def test_restart_during_drain_preserves_old_stop_and_latest_intent(monkeypatch, 
             assert resumed.wait(2)
             assert generation.is_set() and dispatcher.snapshot()["running"]
             assert calls == [first.run_id, second.run_id]
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
 
 
 def test_stop_drains_original_worker_lease_without_claiming_new_work(monkeypatch):
@@ -984,7 +946,7 @@ def test_stop_drains_original_worker_lease_without_claiming_new_work(monkeypatch
         return result
 
     monkeypatch.setattr(queue, "heartbeat", heartbeat)
-    try:
+    with _drain_on_exit(dispatcher, release):
         dispatcher.start()
         assert entered.wait(2)
         other = repository.save(AgentRun("u", "next"))
@@ -994,9 +956,6 @@ def test_stop_drains_original_worker_lease_without_claiming_new_work(monkeypatch
         assert dispatcher.snapshot()["running"] is False
         assert renewed.wait(2)
         assert queue.get(other.run_id).state == "queued"
-    finally:
-        release.set()
-        dispatcher.stop(timeout=2)
     assert dispatcher.snapshot()["active_count"] == 0
     assert dispatcher.snapshot()["draining"] is False
 
@@ -1010,11 +969,10 @@ def test_worker_heartbeat_fault_isolated_to_original_claim(
 
     from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
-    from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository, task_dispatcher
+    from app.application.agent_orchestrator import task_dispatcher
     from app.application.agent_orchestrator import task_execution_sql_repository as sql_queue
 
-    runs = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
-    queue = sql_queue.SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    runs, queue = _sql_repositories(admission_sessions)
     dispatcher = _claim_dispatcher(
         monkeypatch, runs, queue, max_workers=2, lease_seconds=4, heartbeat_seconds=2
     )
@@ -1049,7 +1007,7 @@ def test_worker_heartbeat_fault_isolated_to_original_claim(
         return result
 
     monkeypatch.setattr(queue, "heartbeat", heartbeat)
-    try:
+    with _drain_on_exit(dispatcher, release, timeout=5):
         dispatcher._dispatch_available()
         first = queue.get(failed.run_id)
         second = queue.get(healthy.run_id)
@@ -1087,9 +1045,6 @@ def test_worker_heartbeat_fault_isolated_to_original_claim(
             # A slow ACK must leave the next attempt due before the SQL lease expires.
             dispatcher._prune_and_heartbeat()
             assert queue.get(failed.run_id).lease_expires_at > current.lease_expires_at
-    finally:
-        release.set()
-        dispatcher.stop(timeout=5)
 
 
 @pytest.mark.parametrize("fault_site", ["claim", "storage_check"])
@@ -1098,13 +1053,9 @@ def test_dispatcher_retries_pool_timeout_without_duplicate_claim(
 ):
     from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
-    from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository, task_dispatcher
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
+    from app.application.agent_orchestrator import task_dispatcher
 
-    runs = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    runs, queue = _sql_repositories(admission_sessions)
     run = runs.save(AgentRun("worker-test", "pool timeout during admission"))
     queue.enqueue(run)
     dispatcher = _claim_dispatcher(monkeypatch, runs, queue, max_workers=1, poll_seconds=0.02)
@@ -1130,7 +1081,7 @@ def test_dispatcher_retries_pool_timeout_without_duplicate_claim(
 
     monkeypatch.setattr(target, name, fail_once)
     monkeypatch.setattr(dispatcher, "_execute_claim", hold_claim)
-    try:
+    with _drain_on_exit(dispatcher, release, timeout=5):
         dispatcher.start()
         assert faulted.wait(5)
         assert received.wait(10), "original coordinator did not recover"
@@ -1139,9 +1090,6 @@ def test_dispatcher_retries_pool_timeout_without_duplicate_claim(
         assert stored is not None
         assert stored.execution_count == 1 and stored.recovery_count == 0
         assert deliveries == [(run.run_id, 1, stored.lease_owner)]
-    finally:
-        release.set()
-        dispatcher.stop(timeout=5)
 
 
 def test_fast_backlog_yields_to_coordinator_between_bounded_admission_sweeps(monkeypatch):
