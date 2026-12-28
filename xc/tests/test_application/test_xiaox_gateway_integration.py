@@ -207,6 +207,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     calls = runtime["model_requests"].values()
     expected = 4 + int(pre_receipt)
     assert len(requests) == len(saved.llm_calls) == len(calls) == expected
+    _assert_single_dispatcher(requests)
     assert sum(bool(body.get("tools")) for body in requests) == 4
     assert all(not call.get("inventory_job_id") for call in calls)
     assert {entry["state"] for entry in calls} == {"completed"}
@@ -241,6 +242,15 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
 
 
 @pytest.mark.skipif(gateway.sys.platform not in {"darwin", "linux"}, reason="Requires native POSIX sandbox")
+def _assert_single_dispatcher(requests):
+    names = {
+        tool.get("name") for request in requests
+        for group in request.get("tools", ())
+        for tool in (group, *group.get("tools", ()))
+    }
+    assert names.isdisjoint({"spawn_agent", "wait_agent", "send_input", "resume_agent", "close_agent"})
+
+
 def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monkeypatch):
     actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
     repository, _, budget = fixture.cli_host(actor, tmp_path, monkeypatch)
@@ -277,6 +287,7 @@ def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monk
         )
     assert result.get("needs_user_input"), (len(requests), result.get("error_code"), result.get("error"))
     assert repository.get(result["run_id"]).status == "waiting_user"
+    _assert_single_dispatcher(requests)
     # A scripted model still requests confirmation after a sandbox denial.
     # Check each original command before inferring a missing patch event.
     for index, expected in enumerate(("Process exited with code 0", "M report.txt", "verified")):

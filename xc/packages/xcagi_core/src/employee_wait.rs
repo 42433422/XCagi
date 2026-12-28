@@ -2,13 +2,14 @@
 //! complete a handoff. Observing them never schedules or retries a child.
 use crate::plan::PlanGraph;
 use indexmap::IndexSet;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::HashSet;
 
-type Receipt = (String, Vec<String>, String, bool);
+pub type Receipt = (String, Vec<String>, String, bool);
 
-#[pyfunction]
-fn employee_wait(steps: Vec<Receipt>, status: &str) -> (HashSet<String>, bool, bool) {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_wait(mut steps: Vec<Receipt>, status: &str) -> (HashSet<String>, bool, bool) {
     let mut accepted = HashSet::new();
     let index: IndexSet<_> = steps.iter().map(|row| row.0.as_str()).collect();
     if steps.is_empty() || index.len() != steps.len() {
@@ -25,13 +26,14 @@ fn employee_wait(steps: Vec<Receipt>, status: &str) -> (HashSet<String>, bool, b
             }
         }
     }
+    drop(index);
     let Ok(order) = graph.order() else {
         return (accepted, false, false);
     };
     for i in order {
-        let (id, parents, state, verified) = &steps[i];
+        let (id, parents, state, verified) = &mut steps[i];
         if state == "completed" && *verified && parents.iter().all(|p| accepted.contains(p)) {
-            accepted.insert(id.clone());
+            accepted.insert(std::mem::take(id));
         } else if !matches!(state.as_str(), "pending" | "waiting_user") {
             waiting = false;
         }
@@ -41,8 +43,8 @@ fn employee_wait(steps: Vec<Receipt>, status: &str) -> (HashSet<String>, bool, b
 }
 
 /// A selected set is not an independent verdict on the parent goal.
-#[pyfunction]
-fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, usize) {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, usize) {
     let mut verified = 0;
     let states = receipts
         .into_iter()
@@ -63,7 +65,33 @@ fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, usize)
     )
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_wait_summary, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait, m)?)
+}
+
+#[test]
+fn downstream_waits_for_verified_parents() {
+    let item =
+        |name: &str, parents, verified| (name.to_owned(), parents, "completed".into(), verified);
+    for accepted in [false, true] {
+        let work = vec![
+            item("report", vec!["sales".into()], true),
+            item("sales", vec![], accepted),
+        ];
+        let (completed, done, waiting) = employee_wait(work, "completed");
+        assert_eq!(
+            (completed.len(), done, waiting),
+            (if accepted { 2 } else { 0 }, accepted, false)
+        );
+        assert_eq!(
+            employee_wait_summary(vec![("completed".into(), accepted)]),
+            if accepted {
+                ("completed", 1)
+            } else {
+                ("unknown", 0)
+            }
+        );
+    }
 }

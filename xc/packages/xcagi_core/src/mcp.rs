@@ -25,7 +25,6 @@ fn input(required: Option<&[&str]>, fields: Value, closed: bool) -> Value {
 
 // The regular MCP catalog is also the ordered allowlist for the scoped bridge.
 // Live business actions and the separate screen catalog cannot add entries.
-#[cfg(feature = "python")]
 pub(crate) static BRIDGE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(catalog);
 
 pub fn catalog() -> Value {

@@ -156,6 +156,7 @@ def test_environment_and_configuration_do_not_inherit_host_authority(config, mon
         assert settings["features"][feature] is False
     assert settings["features"]["skip_host_skill_discovery"] is True
     assert settings["agents"]["enabled"] is False
+    assert "multi_agent" not in settings["features"]
     assert settings["tools"]["experimental_request_user_input"]["enabled"] is False
     assert settings["tools"]["update_plan"]["enabled"] is True
     assert settings["web_search"] == "disabled"

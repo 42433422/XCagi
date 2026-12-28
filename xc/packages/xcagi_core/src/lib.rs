@@ -51,10 +51,8 @@ pub mod dispatch;
 mod dispatcher;
 pub mod employee;
 pub mod employee_catalog;
-#[cfg(feature = "python")]
-mod employee_spawn;
-#[cfg(feature = "python")]
-mod employee_wait;
+pub mod employee_spawn;
+pub mod employee_wait;
 #[cfg(feature = "python")]
 mod envelopes;
 #[cfg(feature = "python")]
@@ -127,8 +125,7 @@ mod review_batches;
 #[cfg(feature = "python")]
 mod review_schedule;
 mod risk;
-#[cfg(feature = "python")]
-mod rpc;
+pub mod rpc;
 #[cfg(feature = "python")]
 mod run_result;
 #[cfg(feature = "python")]
@@ -154,8 +151,7 @@ mod traffic;
 pub mod tutorial;
 #[cfg(feature = "python")]
 mod verification;
-#[cfg(feature = "python")]
-mod wire;
+pub mod wire;
 pub mod workbook;
 pub mod workbook_write;
 pub use stream::delta_channel;

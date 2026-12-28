@@ -46,6 +46,35 @@ class CollaborationPlanError(ValueError):
         self.code = code
 
 
+def _task_ids(scope: dict, protocol: str, names: list[str]) -> dict[str, str]:
+    return {name: "task_" + canonical_digest([scope, protocol, name])[:32] for name in names}
+
+
+def _employee_node_factory(action: str):
+    """Bind a registered capability once per plan. Execution policy is per assignment."""
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    spec = get_tool_action_spec("employee", action)
+    if spec is None:
+        message = "员工执行能力未注册" if action == "execute" else "员工上下文能力未注册"
+        raise CollaborationPlanError(message)
+
+    def build(node_id: str, params: dict, parents: list[str], description: str) -> WorkflowNode:
+        risk, idempotent = spec.risk, spec.idempotent
+        if action == "execute":
+            from app.application.workflow.planning_graph_policy import effective_execution_policy
+
+            risk, idempotent = effective_execution_policy(
+                "employee", action, params, risk=risk, idempotent=idempotent
+            )
+        return WorkflowNode(
+            node_id, "employee", action, params,
+            risk=risk, idempotent=idempotent, description=description, depends_on=parents,
+        )
+
+    return build
+
+
 def _assignment_lineage(plan_id: str, parent: str, context: dict[str, Any]) -> dict[str, str]:
     """Dispatch and readback derive the same child IDs from the parent, never from a proposal."""
     task = context.get("task_id") or parent
@@ -229,15 +258,8 @@ class EmployeeOrchestrator:
         if not exec_order:
             return None
 
-        task_ids = {
-            worker: "task_" + canonical_digest([scope, "context", worker])[:32]
-            for worker in exec_order
-        }
-        from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-
-        context_spec = get_tool_action_spec("employee", "context")
-        if context_spec is None:
-            raise CollaborationPlanError("员工上下文能力未注册")
+        task_ids = _task_ids(scope, "context", exec_order)
+        build = _employee_node_factory("context")
         nodes: list[WorkflowNode] = []
         for node_eid in exec_order:
             if groups:
@@ -260,31 +282,20 @@ class EmployeeOrchestrator:
             if skill_id is not None and skill_id not in owners:
                 raise CollaborationPlanError("员工技能无承接者", "employee_dependency_missing")
             employee = owners[skill_id] if skill_id is not None else node_eid
-            nodes.append(
-                WorkflowNode(
-                    node_id=task_ids[node_eid],
-                    tool_id="employee",
-                    action="context",
-                    risk=context_spec.risk,
-                    idempotent=context_spec.idempotent,
-                    params={
-                        "employee_id": employee,
-                        "task": (
-                            task if include_root and node_eid == root else f"上游协作：{node_eid}"
-                        ),
-                        "input": {
-                            **({"management_skill_id": skill_id} if skill_id is not None else {}),
-                            "invoke_mode": "collaboration_context",
-                            "source": "employee_collaboration",
-                            "client_surface": "employee_runtime",
-                            "root_employee_id": eid,
-                            **({"management_context_source": "declared_duties"} if groups else {}),
-                        },
-                    },
-                    depends_on=[task_ids[dependency] for dependency in direct_deps],
-                    description=f"员工协作节点 {node_eid}",
-                )
-            )
+            params = {
+                "employee_id": employee,
+                "task": task if include_root and node_eid == root else f"上游协作：{node_eid}",
+                "input": {
+                    **({"management_skill_id": skill_id} if skill_id is not None else {}),
+                    "invoke_mode": "collaboration_context",
+                    "source": "employee_collaboration",
+                    "client_surface": "employee_runtime",
+                    "root_employee_id": eid,
+                    **({"management_context_source": "declared_duties"} if groups else {}),
+                },
+            }
+            parents = [task_ids[dependency] for dependency in direct_deps]
+            nodes.append(build(task_ids[node_eid], params, parents, f"员工协作节点 {node_eid}"))
         metadata = {
             "root_employee_id": eid,
             "include_root": include_root,
@@ -307,8 +318,6 @@ class EmployeeOrchestrator:
         employee_id: str, task: str, assignments: list[dict[str, Any]], scope: dict[str, Any]
     ) -> PlanGraph:
         from app.application.agent_orchestrator.param_references import validate_plan_references
-        from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-        from app.application.workflow.planning_graph_policy import effective_execution_policy
 
         if not isinstance(assignments, list) or not 1 <= len(assignments) <= 256:
             raise CollaborationPlanError("拆分提案须包含 1 至 256 个独立任务")
@@ -319,13 +328,8 @@ class EmployeeOrchestrator:
         local_ids = [item.task_id for item in proposals]
         if len(set(local_ids)) != len(local_ids):
             raise CollaborationPlanError("拆分提案 task_id 不能重复")
-        task_ids = {
-            local_id: "task_" + canonical_digest([scope, ASSIGNMENT_PROTOCOL, local_id])[:32]
-            for local_id in local_ids
-        }
-        spec = get_tool_action_spec("employee", "execute")
-        if spec is None:
-            raise CollaborationPlanError("员工执行能力未注册")
+        task_ids = _task_ids(scope, ASSIGNMENT_PROTOCOL, local_ids)
+        build = _employee_node_factory("execute")
         nodes = []
         contracts = {}
         for proposal in proposals:
@@ -340,21 +344,7 @@ class EmployeeOrchestrator:
             except ValueError as exc:
                 raise CollaborationPlanError(str(exc)) from exc
             task_id = task_ids[proposal.task_id]
-            risk, idempotent = effective_execution_policy(
-                "employee", "execute", params, risk=spec.risk, idempotent=spec.idempotent
-            )
-            nodes.append(
-                WorkflowNode(
-                    node_id=task_id,
-                    tool_id="employee",
-                    action="execute",
-                    risk=risk,
-                    idempotent=idempotent,
-                    params=params,
-                    depends_on=parents,
-                    description=proposal.objective,
-                )
-            )
+            nodes.append(build(task_id, params, parents, proposal.objective))
             contracts[task_id] = {
                 **contract,
                 "task_id": task_id,

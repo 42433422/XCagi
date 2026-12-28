@@ -1,5 +1,6 @@
 //! Codex 0.171.0 app-server-protocol v1 and v2/{thread,thread_data,turn,item}.
 //! Check wire shapes here. The host owns the scoped identity and pinned policy.
+#[cfg(feature = "python")]
 use pyo3::{
     exceptions::PyValueError,
     intern,
@@ -116,7 +117,7 @@ fn thread(row: &Value) -> bool {
         && list(&row["turns"], turn)
 }
 
-pub(crate) fn validate(method: &str, result: &Value) -> bool {
+pub fn validate(method: &str, result: &Value) -> bool {
     if !result.is_object() {
         return false;
     }
@@ -146,6 +147,7 @@ pub(crate) fn validate(method: &str, result: &Value) -> bool {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn wire_history<'py>(thread_id: &str, history: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
     let py = history.py();
@@ -171,6 +173,7 @@ fn wire_history<'py>(thread_id: &str, history: &Bound<'py, PyAny>) -> PyResult<B
     Ok(params)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(signature=(thread_id, text=None, feedback=None, schema=None))]
 fn wire_turn<'py>(
     py: Python<'py>,
@@ -202,9 +205,9 @@ fn wire_turn<'py>(
 }
 
 const PROVIDER: &str = "xcmax_gateway";
-const PROTOCOL: &str = "0.171.0";
+pub const PROTOCOL: &str = "0.171.0";
 const APPROVAL: &str = "never";
-const WORKSPACE: &str = "xcagi-task";
+pub const WORKSPACE: &str = "xcagi-task";
 const ISOLATED: &str = r#"default_permissions = "xcagi-task"
 allow_login_shell = false
 shell_environment_policy.inherit = "core"
@@ -214,8 +217,7 @@ permissions.xcagi-task.network.enabled = false"#;
 
 /// Codex ModelProviderInfo and McpServerConfig. Credentials stay in launcher
 /// environment variables. Tool approval only admits the request to the host.
-#[pyfunction]
-fn wire_config(
+pub fn wire_config(
     model: &str,
     window: u64,
     limit: Option<u64>,
@@ -223,7 +225,7 @@ fn wire_config(
     mcp: &str,
     tools: Vec<String>,
     workspace: bool,
-) -> PyResult<String> {
+) -> Result<String, &'static str> {
     use std::fmt::Write;
     let mut seen = std::collections::HashSet::new();
     if tools.is_empty()
@@ -231,7 +233,7 @@ fn wire_config(
             .iter()
             .any(|name| crate::mcp::BRIDGE.get(name).is_none() || !seen.insert(name))
     {
-        return Err(PyValueError::new_err("Invalid bridge tool list"));
+        return Err("Invalid bridge tool list");
     }
     // JSON strings are TOML basic strings except for the unescaped DEL byte.
     let quote = |s: &str| Value::from(s).to_string().replace('\x7f', "\\u007f");
@@ -272,7 +274,7 @@ memories.use_memories = false
     for name in "api_key_model_discovery api_key_cyber_access_programs shell_snapshot \
         apply_patch_freeform default_mode_request_user_input goals view_image browser_use \
         computer_use image_generation code_mode apps plugins remote_plugin hooks memories memory_tool \
-        multi_agent multi_agent_v2 request_permissions_tool skill_search skill_mcp_dependency_install \
+        multi_agent_v2 request_permissions_tool skill_search skill_mcp_dependency_install \
         search_tool tool_search".split_ascii_whitespace() {
         writeln!(config, "features.{name} = false").unwrap();
     }
@@ -316,6 +318,22 @@ default_tools_approval_mode = "prompt"
     Ok(config)
 }
 
+#[cfg(feature = "python")]
+#[pyfunction(name = "wire_config")]
+fn py_wire_config(
+    model: &str,
+    window: u64,
+    limit: Option<u64>,
+    provider: &str,
+    mcp: &str,
+    tools: Vec<String>,
+    workspace: bool,
+) -> PyResult<String> {
+    wire_config(model, window, limit, provider, mcp, tools, workspace)
+        .map_err(PyValueError::new_err)
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 fn thread_binding<'py>(
     py: Python<'py>,
@@ -338,6 +356,7 @@ fn thread_binding<'py>(
     Ok(row)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn wire_thread<'py>(
     py: Python<'py>,
@@ -371,6 +390,7 @@ fn wire_thread<'py>(
     }
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn wire_thread_id<'py>(
     cwd: &Bound<'py, PyString>,
@@ -414,9 +434,10 @@ fn wire_thread_id<'py>(
     Ok(None)
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
-    m.add_function(wrap_pyfunction!(wire_config, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wire_config, m)?)?;
     m.add_function(wrap_pyfunction!(thread_binding, m)?)?;
     m.add_function(wrap_pyfunction!(wire_thread, m)?)?;
     m.add_function(wrap_pyfunction!(wire_thread_id, m)?)?;
