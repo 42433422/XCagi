@@ -607,6 +607,29 @@ def test_failed_settlement_recovers_only_original_sql_receipt(memory_dir, monkey
     assert turn_status(key, "original") == "completed"
 
 
+def test_previous_execution_identity_recovers_original_sql_receipt(memory_dir, monkeypatch):
+    context = _context("identity-settlement", "original", _execution_identity="old")
+    message = "处理原任务"
+    assert prepare_chat_turn(message, context) is None
+    payload = {"success": True, "run_id": "identity-original-run", "response": "原结果已完成"}
+    assert _persist_original_result(monkeypatch, context, message, payload)["status"] == "saved"
+
+    def fail_write(*args, **kwargs):
+        raise OSError(errno.EIO, "injected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory, "_write", fail_write)
+        with pytest.raises(OSError):
+            settle_chat_turn(message, context, payload, "completed")
+
+    retry = dict(context, _execution_identity="new")
+    replay = prepare_chat_turn(message, retry, previous_execution_identity="old")
+    assert replay["data"]["replay"] is True
+    assert replay["execution_state"] == "completed"
+    assert replay["run_id"] == "identity-original-run"
+    assert replay["response"] == "原结果已完成"
+
+
 def test_failed_settlement_recovery_remains_unknown_while_sql_unavailable(memory_dir, monkeypatch):
     import sqlite3
 
