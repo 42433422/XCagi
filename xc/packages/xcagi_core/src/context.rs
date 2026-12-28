@@ -495,16 +495,13 @@ pub fn request_context_capacity<V: Meter>(
     let receipt = request.field("_context_input_receipt")?;
     let observed = receipt.field("observed_at")?;
     let basis = receipt.field("basis")?;
-    let kind = request.field("gateway_kind")?;
     let current = receipt.field("count")?.count(0)?;
     let measured = route.is_some()
         && attempt.is_some()
         && request_id.nonblank()?
         && request.field("state")?.equals("completed")?
         && request.field("model_identity_verified")?.is_true()
-        && (kind.equals("responses")?
-            || (kind.equals("market")? || kind.equals("litellm")?)
-                && request.field("gateway_attempts_verified")?.is_true())
+        && crate::provider::observed_attempt(&request)?
         && basis.equals("responses.usage.input_tokens")?
         && matches!((&current,usage(&request.field("usage")?,false)?),(Some(n),Some(u)) if V::compare(n,&u.prompt_tokens)? == Equal)
         && observed.timestamp()?;

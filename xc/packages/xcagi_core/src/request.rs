@@ -443,6 +443,80 @@ pub fn original_request<V: View>(
             && current.same(expected)?))
 }
 
+/// A retry hint on a missing record cannot fence an earlier in-flight POST.
+/// The only retry proof is the failure of that exact request with retry_safe=true.
+pub fn receipt_status<V: View>(row: &V, key: &str) -> Result<(&'static str, bool), V::Error> {
+    if !row.is_object() {
+        return Ok(("invalid_response", false));
+    }
+    if row.field("client_request_id")?.string() != Some(key) {
+        return Ok(("identity_mismatch", false));
+    }
+    Ok(match row.field("state")?.string() {
+        Some("completed") => ("completed", false),
+        Some("processing") => ("processing", false),
+        Some("settling") => ("settling", false),
+        Some("not_found") => ("not_found", false),
+        Some("receipt_missing") => ("receipt_missing", false),
+        Some("failed") => ("failed", row.field("retry_safe")?.is_true()),
+        _ => ("terminal_unverified", false),
+    })
+}
+
+/// Only the original marketplace request may be polled. A posted inventory
+/// charge can recover its missing response, never another charge or rejection.
+pub fn receipt_due<V: crate::outcomes::Receipt>(
+    key: &str,
+    call: &V,
+    due: impl FnOnce(V) -> Result<bool, V::Error>,
+) -> Result<Option<bool>, V::Error> {
+    if !(8..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+        || !call.field("gateway_kind")?.equals("market")?
+    {
+        return Ok(None);
+    }
+    let repair = crate::goal_admission::missing_inventory(call)?;
+    if !repair && !matches!(call.field("state")?.string(), Some("reserved" | "unknown")) {
+        return Ok(None);
+    }
+    if let Some(at) = call.get("reconciliation_after")? {
+        if !due(at)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(repair))
+}
+
+/// Reserve one poll or schedule a changed pending state under the same SQL CAS.
+pub fn poll_delay<V: View>(
+    metadata: &V,
+    call: &V,
+    expected: &V,
+    next: Option<&str>,
+) -> Result<Option<u16>, V::Error> {
+    if !expected.is_object() || !original_request(metadata, call, expected)? {
+        return Ok(None);
+    }
+    let current = call.field("gateway_receipt_state")?;
+    if let Some(state) = next {
+        if !matches!(call.field("state")?.string(), Some("reserved" | "unknown"))
+            || current.string() == Some(state)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(
+        if next.or(current.string()) == Some("receipt_missing") {
+            300
+        } else {
+            30
+        },
+    ))
+}
+
 #[test]
 fn verification_budget_and_late_receipts_stay_with_the_original_request() {
     use serde_json::json;
@@ -470,7 +544,34 @@ fn verification_budget_and_late_receipts_stay_with_the_original_request() {
         remediation_budget(8000, 4000, 8000, None),
         Some((8000, 4000))
     );
-    let call = json!({"state":"unknown","attempt":2});
+    let mut proof = json!({"client_request_id":"req","state":"not_found","retry_safe":true});
+    assert_eq!(
+        receipt_status(&&proof, "req").unwrap(),
+        ("not_found", false)
+    );
+    proof["state"] = "failed".into();
+    assert_eq!(receipt_status(&&proof, "req").unwrap(), ("failed", true));
+    assert_eq!(
+        receipt_status(&&proof, "other").unwrap(),
+        ("identity_mismatch", false)
+    );
+    let call = json!({"state":"unknown","attempt":2,"gateway_kind":"market"});
+    assert_eq!(
+        receipt_due("req-0001", &&call, |_| unreachable!()).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        receipt_due("req/0001", &&call, |_| unreachable!()).unwrap(),
+        None
+    );
+    assert_eq!(
+        poll_delay(&&meta, &&call, &&call, Some("receipt_missing")).unwrap(),
+        Some(300)
+    );
+    assert_eq!(
+        poll_delay(&&meta, &&call, &&json!({"attempt":1}), None).unwrap(),
+        None
+    );
     assert!(original_request(&&meta, &&call, &&call).unwrap());
     assert!(!original_request(&&meta, &&call, &&json!({"state":"unknown","attempt":1})).unwrap());
     assert!(!original_request(&&json!({"coordinator_active":true}), &&call, &&call).unwrap());

@@ -147,6 +147,139 @@ pub fn settled<V: Receipt>(
     Ok(call.field(body)?.same(&raw)? && call.field(stamp)?.same(&digest(&raw)?)?)
 }
 
+const REVIEW: &str = "runtime_goal_verification_task";
+const INVENTORY: &str = "runtime_goal_inventory_task";
+const PIN: &str = "model_checkpoint_request_id";
+const REVIEW_SOURCE: &str = "independent_goal_verification";
+const INVENTORY_SOURCE: &str = "independent_goal_inventory";
+
+/// Preserve the difference between an absent optional record and a damaged
+/// persisted mapping. Reading the latter must stop recovery at the original gate.
+pub trait CheckpointFields: Receipt + crate::context::Meter {
+    fn read(&self, key: &'static str) -> Result<Self, Self::Error> {
+        self.field(key)
+    }
+    fn optional(&self, key: &'static str) -> Result<Self, Self::Error> {
+        if self.truthy()? {
+            self.read(key)
+        } else {
+            Ok(self.null())
+        }
+    }
+    fn has_pin(&self) -> Result<bool, Self::Error> {
+        Ok(self.get(PIN)?.is_some())
+    }
+}
+impl CheckpointFields for &serde_json::Value {}
+
+/// Codex rollout_reconstruction::select_input_compaction rejects an incomplete
+/// newest boundary. A marked SQL claim likewise cannot fall back to older work.
+pub fn checkpoint_claim<V: CheckpointFields>(
+    meta: &V,
+    review: bool,
+    replay: bool,
+    lookup: impl Fn(&V) -> Result<V, V::Error>,
+    delivery: impl FnOnce(&V) -> Result<bool, V::Error>,
+) -> Result<(&'static str, Option<V>), V::Error> {
+    let queued = meta.field("_xiaox_queued_request")?;
+    if !replay && !queued.optional("state")?.equals("queued")? {
+        return Ok(("", None));
+    }
+    let current = meta.field("runtime_current_request_key")?;
+    let admitted = lookup(&current)?;
+    if !replay {
+        let target = lookup(&queued.optional("request_key")?)?;
+        if !queued.has_pin()? && !admitted.has_pin()? && !target.has_pin()? {
+            return Ok(("", None));
+        }
+    }
+    let id = admitted.optional(PIN)?;
+    if replay && (!review || (id.is_null() && !queued.has_pin()?)) {
+        return Ok(("", None));
+    }
+    let same = id.is_string()
+        && id.truthy()?
+        && id.same(&queued.optional(PIN)?)?
+        && current.same(&queued.optional("request_key")?)?;
+    let source = admitted.optional("source")?;
+    if replay {
+        return Ok(if same && source.equals(REVIEW_SOURCE)? {
+            ("", Some(id))
+        } else {
+            ("replay", None)
+        });
+    }
+    if !same || !admitted.field("state")?.equals("queued")? {
+        return Ok(("identity", None));
+    }
+    let job = meta
+        .field(if review { REVIEW } else { INVENTORY })?
+        .optional("job_id")?;
+    if !job.truthy()? || !admitted.field("digest")?.same(&job)? {
+        return Ok(("changed", None));
+    }
+    if review && source.equals(REVIEW_SOURCE)? {
+        return Ok((REVIEW_SOURCE, None));
+    }
+    if !review && source.equals(INVENTORY_SOURCE)? && !meta.marked(REVIEW)? {
+        let contract = meta.field("runtime_goal_contract")?;
+        if contract.is_object() && contract.truthy()? && !delivery(&contract)? {
+            return Ok((INVENTORY_SOURCE, None));
+        }
+    }
+    Ok(("phase", None))
+}
+
+pub fn recovery_exhausted<V: CheckpointFields>(
+    call: &V,
+    job: impl FnOnce(&'static str) -> Result<V, V::Error>,
+) -> Result<bool, V::Error> {
+    let (key, field) = if call.read("purpose")?.equals("verification")? {
+        (REVIEW, "attempts")
+    } else {
+        (INVENTORY, "recovery_count")
+    };
+    let count = job(key)?.read(field)?;
+    Ok(count.clone().count(0)?.is_none() || count.count(3)?.is_some())
+}
+
+pub fn checkpoint_kind<V: CheckpointFields>(
+    meta: &V,
+    call: &V,
+    idle: impl FnOnce() -> Result<bool, V::Error>,
+    delivery: impl FnOnce(&V) -> Result<bool, V::Error>,
+) -> Result<&'static str, V::Error> {
+    if !call.read("gateway_kind")?.equals("market")? || !call.marked("receipt_endpoint")? {
+        return Ok("");
+    }
+    match call.field("purpose")?.string() {
+        Some("verification") => Ok("verification"),
+        Some("execution")
+            if !meta.marked(REVIEW)?
+                && !delivery(&meta.field("runtime_goal_contract")?)?
+                && idle()? =>
+        {
+            Ok("inventory")
+        }
+        _ => Ok(""),
+    }
+}
+
+pub fn failed_wait<V: CheckpointFields>(result: &V, id: &V, call: &V) -> Result<bool, V::Error> {
+    if !result.read("pending_model_checkpoint")?.same(id)?
+        || !call.read("state")?.equals("failed")?
+        || !call.field("gateway_receipt_state")?.equals("completed")?
+    {
+        return Ok(false);
+    }
+    if call.field("reconciled_rejection")?.is_object() {
+        return Ok(true);
+    }
+    let state = call.field("reconciled_response")?.optional("status")?;
+    state.hash_check()?;
+    Ok(matches!(state.string(), Some("failed" | "incomplete")))
+}
+
 /// Only a terminal generation may resume a review. Inventory work belongs
 /// to a pre-turn phase. The host provides its serialized phase/batch marker
 /// and the original runtime ledger, only when that branch is reached.
@@ -508,10 +641,6 @@ mod python {
         }
         Ok(None)
     }
-    #[pyfunction]
-    fn missing_reconciled_inventory_response(call: &Row<'_>) -> PyResult<bool> {
-        super::missing_inventory(call.as_any())
-    }
     /// Like Codex select_input_compaction, resume only at the current complete
     /// boundary. XCAGI requires a matching job generation, phase and input.
     #[pyfunction]
@@ -564,9 +693,101 @@ mod python {
     fn settled_checkpoint(call: &Row<'_>, kind: &str, digest: &Value<'_>) -> PyResult<bool> {
         super::settled(call.as_any(), kind, |value| digest.call1((value,)))
     }
+    impl super::CheckpointFields for Value<'_> {
+        fn read(&self, key: &'static str) -> PyResult<Self> {
+            if self.is_instance_of::<PyDict>() {
+                crate::context::View::field(self, key)
+            } else {
+                self.call_method1("get", (key,))
+            }
+        }
+        fn has_pin(&self) -> PyResult<bool> {
+            Ok(self.is_truthy()? && self.contains(super::PIN)?)
+        }
+    }
+    #[pyfunction]
+    fn checkpoint_claim<'py>(
+        meta: &Row<'py>,
+        review: bool,
+        replay: bool,
+        delivery: &Value<'py>,
+    ) -> PyResult<(&'static str, Option<Value<'py>>)> {
+        let requests = dict_field!(meta, "runtime_requests");
+        super::checkpoint_claim(
+            meta.as_any(),
+            review,
+            replay,
+            |key| {
+                if requests.is_truthy()? {
+                    crate::agent_turn::read_field(&requests, key)
+                } else {
+                    Ok(meta.py().None().into_bound(meta.py()))
+                }
+            },
+            |contract| delivery.call1((contract,))?.is_truthy(),
+        )
+    }
+
+    #[pyfunction]
+    fn checkpoint_exhausted<'py>(meta: &Row<'py>, call: &Value<'py>) -> PyResult<bool> {
+        super::recovery_exhausted(call, |key| meta.as_any().get_item(key))
+    }
+
+    #[pyfunction]
+    fn checkpoint_kind<'py>(
+        meta: &Row<'py>,
+        call: &Value<'py>,
+        idle: &Value<'py>,
+        delivery: &Value<'py>,
+        version: &Value<'py>,
+    ) -> PyResult<&'static str> {
+        let kind = super::checkpoint_kind(
+            meta.as_any(),
+            call.as_any(),
+            || idle.call0()?.is_truthy(),
+            |contract| Ok(contract.is_truthy()? && delivery.call1((contract,))?.is_truthy()?),
+        )?;
+        let job = match kind {
+            "verification" => super::REVIEW,
+            "inventory" => super::INVENTORY,
+            _ => return Ok(""),
+        };
+        let Some(job) = meta.get_item(job)? else {
+            return Ok("");
+        };
+        if !job.is_truthy()? {
+            return Ok("");
+        }
+        let runtime = meta.as_any().get_item("xiaox_runtime")?;
+        Ok(
+            if checkpoint_matches(
+                job.cast::<PyDict>()?,
+                runtime.cast::<PyDict>()?,
+                call.cast::<PyDict>()?,
+                version,
+            )? {
+                kind
+            } else {
+                ""
+            },
+        )
+    }
+
+    #[pyfunction]
+    fn failed_checkpoint<'py>(
+        result: &Value<'py>,
+        id: &Value<'py>,
+        call: &Value<'py>,
+    ) -> PyResult<bool> {
+        super::failed_wait(result, id, call)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(checkpoint_claim, m)?)?;
+        m.add_function(wrap_pyfunction!(checkpoint_exhausted, m)?)?;
+        m.add_function(wrap_pyfunction!(checkpoint_kind, m)?)?;
+        m.add_function(wrap_pyfunction!(failed_checkpoint, m)?)?;
         m.add_function(wrap_pyfunction!(original_model_response, m)?)?;
-        m.add_function(wrap_pyfunction!(missing_reconciled_inventory_response, m)?)?;
         m.add_function(wrap_pyfunction!(checkpoint_matches, m)?)?;
         m.add_function(wrap_pyfunction!(settled_checkpoint, m)?)?;
         m.add_function(wrap_pyfunction!(segment_proof_error, m)?)?;
@@ -598,5 +819,20 @@ fn pinned_replay_and_late_response_require_original_witnesses() {
             .unwrap(),
             !pinned
         );
+    }
+}
+
+#[test]
+fn recovery_counter_rejects_bool_and_exhausted_attempts() {
+    use serde_json::json;
+    let call = &json!({"purpose":"verification"});
+    for (attempts, expected) in [
+        (json!(2), false),
+        (json!(3), true),
+        (json!(false), true),
+        (json!(-1), true),
+    ] {
+        let job = &json!({"attempts":attempts});
+        assert_eq!(recovery_exhausted(&call, |_| Ok(job)).unwrap(), expected);
     }
 }

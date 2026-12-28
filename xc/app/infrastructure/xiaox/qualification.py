@@ -25,7 +25,12 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from httpx_sse import EventSource
-from xcagi_core import MAX_PROBE_CALLS, QualificationLedger, settle_child_cost
+from xcagi_core import (
+    MAX_PROBE_CALLS,
+    QualificationLedger,
+    settle_child_cost,
+    single_gateway_attempt,
+)
 
 from app.build_identity import build_identity
 from app.infrastructure.llm.response_completion import strict_json_loads
@@ -328,15 +333,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                 ):
                     raise _QualificationError("runtime_model_account_overdue")
             upstream.raise_for_status()
-            names = ("x-litellm-attempted-retries", "x-litellm-attempted-fallbacks")
-            if (route.gateway_kind != "market" or route.provider_id == "litellm") and any(
-                upstream.headers.get_list(name) != ["0"] for name in names
-            ):
-                raise _QualificationError("runtime_upstream_attempts_unverified")
-            if route.gateway_kind == "market" and (
-                upstream.headers.get_list("x-xcmax-upstream-attempts") != ["1"]
-                or upstream.headers.get_list("x-xcmax-upstream-fallbacks") != ["0"]
-            ):
+            if not single_gateway_attempt(route.gateway_kind, upstream.headers, route.provider_id):
                 raise _QualificationError("runtime_upstream_attempts_unverified")
             observation["single_attempt"] = True
             output, size, deltas, events_seen, terminal = [], 0, 0, 0, None

@@ -265,6 +265,73 @@ fn sample_cost<'py>(
 }
 
 #[pyfunction]
+fn model_receipt_status(row: &Obj<'_>, key: &str) -> PyResult<(&'static str, bool)> {
+    super::receipt_status(row, key)
+}
+
+#[pyfunction]
+fn receipt_candidate<'py>(
+    key: &Obj<'py>,
+    call: &Obj<'py>,
+    fields: &Obj<'py>,
+    now: &Obj<'py>,
+) -> PyResult<Option<(bool, Obj<'py>, Row<'py>)>> {
+    let (Ok(key), Ok(row)) = (key.extract::<&str>(), call.cast::<PyDict>()) else {
+        return Ok(None);
+    };
+    let Some(repair) = super::receipt_due(key, call, |at| {
+        Ok(crate::review_schedule::valid_recovery_time(&at)? && at.le(now.call0()?)?)
+    })?
+    else {
+        return Ok(None);
+    };
+    let endpoint = dict_field!(row, "receipt_endpoint");
+    let Some(scope) = child(row, "receipt_scope")? else {
+        return Ok(None);
+    };
+    if !endpoint.is_instance_of::<PyString>() || !endpoint.is_truthy()? {
+        return Ok(None);
+    }
+    let frozen = PyDict::new(call.py());
+    for key in fields.try_iter()? {
+        let key = key?;
+        let Some(value) = scope.get_item(&key)? else {
+            return Ok(None);
+        };
+        if !value.is_instance_of::<PyString>() || !value.is_truthy()? {
+            return Ok(None);
+        }
+        frozen.set_item(key, value)?;
+    }
+    Ok(Some((repair, endpoint, frozen)))
+}
+
+#[pyfunction(signature=(metadata,key,expected,now,next=None))]
+fn claim_receipt<'py>(
+    metadata: &Row<'py>,
+    key: &str,
+    expected: &Obj<'py>,
+    now: &Obj<'py>,
+    next: Option<&str>,
+) -> PyResult<Option<Row<'py>>> {
+    let Some(calls) = child(metadata, "model_requests")? else {
+        return Ok(None);
+    };
+    let Some(call) = calls.get_item(key)? else {
+        return Ok(None);
+    };
+    let Some(delay) = super::poll_delay(metadata.as_any(), &call, expected, next)? else {
+        return Ok(None);
+    };
+    let row = call.cast_into::<PyDict>()?;
+    if let Some(state) = next {
+        row.set_item("gateway_receipt_state", state)?;
+    }
+    row.set_item("reconciliation_after", now.call0()?.add(delay)?)?;
+    Ok(Some(row))
+}
+
+#[pyfunction]
 fn original_request(
     metadata: &Row<'_>,
     id: &str,
@@ -760,6 +827,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(super::remediation_budget, m)?)?;
     m.add_function(wrap_pyfunction!(verify_sample, m)?)?;
     m.add_function(wrap_pyfunction!(sample_cost, m)?)?;
+    m.add_function(wrap_pyfunction!(model_receipt_status, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_candidate, m)?)?;
+    m.add_function(wrap_pyfunction!(claim_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(original_request, m)?)?;
     m.add_function(wrap_pyfunction!(reserve_sample, m)?)?;
     m.add_function(wrap_pyfunction!(claim_model_tool, m)?)?;

@@ -46,6 +46,7 @@ from xcagi_core import (
     response_usage,
     retain_model_response,
     sample_cost,
+    single_gateway_attempt,
     verify_sample,
 )
 from xcagi_core import portable_fallback_body as _portable_fallback_body
@@ -82,7 +83,12 @@ from app.infrastructure.xiaox.model_tool_contract import (
     _validated_tool_frames,
     run_model_tools,
 )
-from app.infrastructure.xiaox.policy import ModelRoute, QualificationHostChanged, RuntimePolicyError
+from app.infrastructure.xiaox.policy import (
+    ModelRoute,
+    QualificationHostChanged,
+    RuntimePolicyError,
+    receipt_endpoint,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -100,10 +106,6 @@ _REFUSALS = {
     ),
     retry_policy.MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
     retry_policy.MODEL_SCHEMA_REJECTED: ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
-}
-_ATTEMPT_PROOF = {
-    "market": {"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"},
-    "litellm": {"x-litellm-attempted-retries": "0", "x-litellm-attempted-fallbacks": "0"},
 }
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
@@ -352,11 +354,6 @@ def _claim(
             if budget_exceeded_payload(run, additional_cost_units=required, scope="xiaox_model"):
                 raise HTTPException(402, "Task model budget is insufficient")
             run.metadata["reserved_cost_units"] = reserved
-            endpoint = ""
-            if route.gateway_kind == "market":
-                address = httpx.URL(route.base_url)
-                root = address.raw_path.rstrip(b"/").removesuffix(b"/v1")
-                endpoint = str(address.copy_with(raw_path=root + b"/api/llm/chat/requests/"))
             calls[request_id] = {
                 "state": "reserved",
                 **frozen_context_fields(
@@ -377,7 +374,7 @@ def _claim(
                     name: getattr(route, name)
                     for name in PlatformModelReceiptScope.__dataclass_fields__
                 },
-                "receipt_endpoint": endpoint,
+                "receipt_endpoint": receipt_endpoint(route.base_url) if route.gateway_kind == "market" else "",
                 **({"observation": observation} if observation else {}),
                 "purpose": "verification" if verification_job else "execution",
                 **({"request_digest": request_digest} if request_digest else {}),
@@ -1188,18 +1185,15 @@ async def forward_responses(request: Request):
             )
             headers_ms = round((time.monotonic() - attempt_started) * 1000, 1)
             await update_call(response_headers_ms=headers_ms)
-            proof = _ATTEMPT_PROOF.get(route.gateway_kind)
-            if proof and upstream.status_code < 300:
-                verified = all(
-                    upstream.headers.get_list(name) == [value] for name, value in proof.items()
-                )
-                await update_call(gateway_attempts_verified=verified)
-                if not verified:
-                    raise ModelGatewayContractError(
-                        "gateway_attempts_unverified",
-                        "Gateway did not prove zero hidden retries and fallbacks",
-                    )
             if upstream.status_code < 300:
+                verified = single_gateway_attempt(route.gateway_kind, upstream.headers)
+                if verified is not None:
+                    await update_call(gateway_attempts_verified=verified)
+                    if not verified:
+                        raise ModelGatewayContractError(
+                            "gateway_attempts_unverified",
+                            "Gateway did not prove zero hidden retries and fallbacks",
+                        )
                 break
             slot_failure = httpx.HTTPStatusError(
                 "Qualified gateway rejected request", request=outbound, response=upstream

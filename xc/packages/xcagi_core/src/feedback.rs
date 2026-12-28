@@ -79,11 +79,7 @@ pub fn audit<K, V: Record + Receipt>(
             }
             inventory_seen = true;
         } else if execution {
-            let qualified = match call.field("gateway_kind")?.string() {
-                Some("responses") => true,
-                Some("market" | "litellm") => call.yes("gateway_attempts_verified")?,
-                _ => false,
-            };
+            let qualified = crate::provider::observed_attempt(&call)?;
             let id = call.field("route_identity")?;
             if !completed
                 || !qualified

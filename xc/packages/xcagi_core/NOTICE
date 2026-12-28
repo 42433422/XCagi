@@ -3,6 +3,8 @@ Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
 XCAGI adapted catalog ordering and compared usage limits and call pairing in
 core/src/session/{model_catalog_settings,turn}.rs and core/src/context_manager/normalize.rs.
+Recovery compares codex-client/src/retry.rs, core/src/session/mod.rs,
+core/src/session/rollout_reconstruction.rs and ext/goal/src/runtime.rs.
 XCAGI compared protocol/src/plan_tool.rs, core/src/session/rollout_reconstruction.rs
 and core/src/tools/context.rs. Host records preserve XCAGI revisions, original
 employee scope, independent delivery evidence and the frozen pytest collection.

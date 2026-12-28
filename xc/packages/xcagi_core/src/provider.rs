@@ -6,6 +6,49 @@ mod responses;
 pub mod routing;
 pub use responses::Responses;
 
+/// A provider may retry internally even with Codex transport retries disabled.
+/// Market qualification also checks the nested LiteLLM adapter, whereas the
+/// durable marketplace receipt attests to the outer gateway only.
+pub fn single_attempt<E>(
+    kind: &str,
+    probe_provider: Option<&str>,
+    mut exact: impl FnMut(&str, &str) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let market = kind == "market";
+    if kind == "litellm" || probe_provider.is_some_and(|id| !market || id == "litellm") {
+        if !exact("x-litellm-attempted-retries", "0")?
+            || !exact("x-litellm-attempted-fallbacks", "0")?
+        {
+            return Ok(Some(false));
+        }
+    } else if !market {
+        return Ok(None);
+    }
+    Ok(Some(
+        !market
+            || exact("x-xcmax-upstream-attempts", "1")?
+                && exact("x-xcmax-upstream-fallbacks", "0")?,
+    ))
+}
+
+pub fn observed_attempt<V: crate::context::View>(call: &V) -> Result<bool, V::Error> {
+    let kind = call.field("gateway_kind")?;
+    Ok(kind.equals("responses")?
+        || (kind.equals("market")? || kind.equals("litellm")?)
+            && call.field("gateway_attempts_verified")?.is_true())
+}
+
+#[test]
+fn probe_requires_the_nested_adapter_but_direct_execution_has_no_proxy() {
+    let check = |kind, id| {
+        single_attempt(kind, id, |key, _| Ok::<_, ()>(key.starts_with("x-xcmax"))).unwrap()
+    };
+    assert_eq!(check("market", None), Some(true));
+    assert_eq!(check("market", Some("litellm")), Some(false));
+    assert_eq!(check("litellm", None), Some(false));
+    assert_eq!(check("responses", None), None);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamError {
     EventTooLarge,
@@ -807,8 +850,21 @@ mod python {
         Ok(matches)
     }
 
+    #[pyfunction(signature=(kind,headers,probe_provider=None))]
+    fn single_gateway_attempt(
+        kind: &str,
+        headers: &Obj<'_>,
+        probe_provider: Option<&str>,
+    ) -> PyResult<Option<bool>> {
+        super::single_attempt(kind, probe_provider, |key, expected| {
+            let items = headers.call_method1(intern!(headers.py(), "get_list"), (key,))?;
+            Ok(items.len()? == 1 && items.get_item(0)?.eq(expected)?)
+        })
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::routing::python::register(m)?;
+        m.add_function(wrap_pyfunction!(single_gateway_attempt, m)?)?;
         m.add_class::<PyGatewayAttempts>()?;
         m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
         m.add_class::<EventSequence>()

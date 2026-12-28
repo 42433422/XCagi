@@ -18,6 +18,7 @@ from app.infrastructure.billing.model_reservation import (
     reserve_model_usage,
     settle_model_usage,
 )
+from app.infrastructure.xiaox import model_gateway
 from app.infrastructure.xiaox.model_gateway import (
     MODEL_PATH,
     _finish,
@@ -29,6 +30,10 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import qualify_gateway_route, use_model_transport
 from tests.fixtures.xiaox_model_gateway import gateway as gateway
 from tests.fixtures.xiaox_model_gateway import post as post
+
+
+def _first_attempt(store):
+    return next(iter(store.binding.metadata["model_requests"].values()))
 
 
 def test_stream_byte_limit_counts_original_proposals_and_terminal_together():
@@ -101,7 +106,7 @@ def test_wallet_reserved_before_io_and_actual_usage_settles_once(gateway, stream
     assert len(calls) == 1
     assert ledger.get_model_wallet("71")["balance_units"] == 98
     assert store.run.llm_calls[0].total_tokens == 2000
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     settle_model_usage(row["usage_key"], row["usage"])
     assert ledger.get_model_wallet("71")["balance_units"] == 98
     [entry] = ledger.list_model_usage_entries(run_id=store.run.run_id)
@@ -115,7 +120,7 @@ def test_event_budget_caps_wire_output_and_rejects_an_oversized_followup(gateway
     client, store, calls, _, _ = gateway
     store.binding.context["_employee_event_binding"] = {"max_patch_budget_tokens": 4000}
     assert post(client).status_code == 200
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     assert row["patch_token_reservation"] == 4000
     assert 0 < json.loads(calls[0].content)["max_output_tokens"] < 4000
     assert post(client, input="x" * 2100).status_code == 402
@@ -130,6 +135,12 @@ def test_missing_or_wrong_audience_never_contacts_provider(gateway):
         == 403
     )
     assert not calls
+
+
+def _assert_denied_before_io(client, calls, *statuses, balance=100, **body):
+    assert post(client, **body).status_code in statuses
+    assert not calls
+    assert ledger.get_model_wallet("71")["balance_units"] == balance
 
 
 @pytest.mark.parametrize(
@@ -149,9 +160,7 @@ def test_missing_or_wrong_audience_never_contacts_provider(gateway):
 )
 def test_route_and_tools_cannot_be_changed_by_model(gateway, body):
     client, _, calls, _, _ = gateway
-    assert post(client, **body).status_code in {400, 403, 409}
-    assert not calls
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    _assert_denied_before_io(client, calls, 400, 403, 409, **body)
 
 
 @pytest.mark.parametrize(
@@ -167,9 +176,7 @@ def test_route_and_tools_cannot_be_changed_by_model(gateway, body):
 def test_budget_denies_before_network_or_wallet_debit(gateway, budget):
     client, store, calls, _, _ = gateway
     store.run.metadata.update(budget)
-    assert post(client).status_code == 402
-    assert not calls
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    _assert_denied_before_io(client, calls, 402)
     assert not store.binding.metadata.get("model_requests")
     assert all(store.run.metadata[key] is value for key, value in budget.items())
 
@@ -177,9 +184,7 @@ def test_budget_denies_before_network_or_wallet_debit(gateway, budget):
 def test_insufficient_wallet_does_not_call_model(gateway):
     client, _, calls, _, _ = gateway
     ledger.set_model_wallet_balance("71", 1)
-    assert post(client).status_code == 402
-    assert not calls
-    assert ledger.get_model_wallet("71")["balance_units"] == 1
+    _assert_denied_before_io(client, calls, 402, balance=1)
 
 
 def test_missing_usage_is_unknown_and_blocks_next_call(gateway):
@@ -246,9 +251,7 @@ def test_rate_limited_model_retries_respect_budget_disconnect_and_billing(
         sleeps.append(delay)
         return connected
 
-    monkeypatch.setattr(
-        "app.infrastructure.xiaox.model_gateway._wait_for_model_retry", wait_for_retry
-    )
+    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", wait_for_retry)
 
     provider.rate_limit(app, calls, response, refusals=1 if header else 2, retry_after=header)
     result = post(client)
@@ -329,9 +332,7 @@ def test_local_model_admission_retry_never_reserves_or_dispatches_while_waiting(
 
     monkeypatch.setattr(model_admission, "model_call_slot", slot)
     monkeypatch.setattr(model_admission, "admit_model_call", admit)
-    monkeypatch.setattr(
-        "app.infrastructure.xiaox.model_gateway._wait_for_model_retry", wait
-    )
+    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", wait)
     result = post(client)
     assert result.status_code == expected
     assert len(attempts) == expected_admissions
@@ -432,18 +433,14 @@ def test_settlement_storage_failure_reports_native_status_without_redispatch(
 def test_another_task_token_cannot_use_this_private_gateway(gateway):
     client, _, calls, _, app = gateway
     app.state.xiaox_run_id = "another-parent"
-    assert post(client).status_code == 403
-    assert not calls
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    _assert_denied_before_io(client, calls, 403)
 
 
 def test_child_budget_hold_is_counted_before_model_admission(gateway):
     client, store, calls, _, _ = gateway
     store.run.metadata.update(ai_cost_budget_units=40, reserved_cost_units=10)
-    assert post(client).status_code == 402
-    assert not calls
+    _assert_denied_before_io(client, calls, 402)
     assert store.run.metadata["reserved_cost_units"] == 10
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
 
 
 def test_revocation_after_reservation_before_io_releases_unused_hold(gateway):
@@ -451,10 +448,8 @@ def test_revocation_after_reservation_before_io_releases_unused_hold(gateway):
     store.revoke_when(
         lambda: ledger.get_model_wallet("71")["balance_units"] < 100, "cancelled before sending"
     )
-    assert post(client).status_code == 409
-    assert not calls
+    _assert_denied_before_io(client, calls, 409)
     assert store.run.metadata["reserved_cost_units"] == 0
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
     assert not store.binding.metadata.get("model_reconciliation_required")
 
 
@@ -485,7 +480,7 @@ def test_final_authority_and_deadline_fence_output_after_real_usage_settlement(
     assert received.status_code == (200 if stream else 409 if stop == "revoked" else 408)
     assert "stopped-before-release" not in received.text
     assert settled and len(calls) == 1
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     assert row["state"] == "completed" and row["usage"]["total_tokens"] == 2000
     assert store.run.metadata["reserved_cost_units"] == 0
     assert not store.binding.metadata.get("model_reconciliation_required")
@@ -589,7 +584,7 @@ def test_wrong_or_missing_response_model_cannot_drive_tools(gateway, model, stre
     assert received.status_code == (200 if stream else 502)
     assert "never-visible" not in received.text
     assert len(calls) == 1
-    attempt = next(iter(store.binding.metadata["model_requests"].values()))
+    attempt = _first_attempt(store)
     assert attempt["state"] == "failed" and attempt["model_identity_verified"] is False
     assert attempt["diagnostic"]["failure_kind"] == "model_identity_mismatch"
     assert store.run.llm_calls[0].metadata["observed_model"] == model
@@ -680,7 +675,7 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
     provider.mock(app, calls, handler)
     received = post(client, stream=stream)
     assert len(calls) == 1
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     if proof == "zero":
         assert received.status_code == 200 and "qualified-only" in received.text
         assert row["state"] == "completed" and row["gateway_attempts_verified"] is True
@@ -722,7 +717,7 @@ def test_stream_tool_frames_wait_for_final_model_and_usage_proof(gateway, first_
     assert received.status_code == 200 and "requires reconciliation" in received.text
     assert "must-not-escape" not in received.text
     assert len(calls) == 1
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     assert row["state"] == ("unknown" if first_identity is None else "failed")
 
 
@@ -755,7 +750,7 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
     assert received.status_code == (200 if stream or has_usage and not terminal_has_tool else 502)
     assert "failed-turn-proposal" not in received.text
     assert len(calls) == 1
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     if not has_usage:
         assert row["state"] == "unknown"
         assert ledger.get_model_wallet("71")["balance_units"] == 68
@@ -811,7 +806,7 @@ def test_unadvertised_native_or_forged_tool_proposals_never_reach_runtime(gatewa
         else "invalid response" in received.text
     )
     assert '"output"' not in received.text
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     detail = row["diagnostic"]["response_item"]
     kind = item["type"]
     assert detail["item_type"] == ("unrecognized" if kind == "private_item" else kind)
@@ -847,7 +842,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
     assert '"type": "response.completed"' not in received.text
     assert "Model stream requires reconciliation" in received.text
     assert phase not in received.text
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     assert row["state"] == "unknown"
     assert row["diagnostic"]["output_started"] is True
     assert row["diagnostic"]["stream_phase"] == phase
@@ -875,22 +870,26 @@ def test_real_responses_namespace_and_flat_mcp_call_formats_are_allowed(gateway,
     assert post(client).status_code == 200
 
 
-def test_tenant_limit_denies_before_gateway_io_and_reflects_actual_receipt(gateway):
-    from app.infrastructure.billing.tenant_budget import configure_budget, read_budget
+def _deny_below_context_budget(client, calls, app, **options):
+    from app.infrastructure.billing.tenant_budget import configure_budget
 
-    client, store, calls, _, app = gateway
     ceiling = ledger.estimate_llm_cost_units(
         total_tokens=app.state.xiaox_model_route.context_window
     )
     configure_budget("1", "owner", ceiling - 1, 0)
-    assert post(client).status_code == 429
+    assert post(client, **options).status_code == 429
     assert not calls
+    return ceiling
+
+
+def test_tenant_limit_denies_before_gateway_io_and_reflects_actual_receipt(gateway):
+    from app.infrastructure.billing.tenant_budget import configure_budget, read_budget
+
+    client, store, calls, _, app = gateway
+    ceiling = _deny_below_context_budget(client, calls, app)
     assert read_budget("1")["reserved_units"] == 0
     assert ledger.get_model_wallet("71")["balance_units"] == 100
-    assert (
-        next(iter(store.binding.metadata["model_requests"].values()))["error_code"]
-        == "tenant_budget_exceeded"
-    )
+    assert _first_attempt(store)["error_code"] == "tenant_budget_exceeded"
     configure_budget("1", "owner", ceiling, 1)
     assert post(client).status_code == 200
     assert read_budget("1")["settled_units"] == 2

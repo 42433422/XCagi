@@ -78,6 +78,8 @@ Excel 公式复用 [LibreOffice Calc](https://github.com/LibreOffice/core)（MPL
 
 模型路由沿用上述 Codex 版本 core/src/session/model_catalog_settings.rs 的目录首匹配规则，以及 session/turn.rs 对限额的单独处理。XCAGI Rust 内核只在账户授权范围内选择，预留复核费用，同容量候选均有足够样本时才按已结算任务结果排序。资格证书逐份核对原始证据，宿主保留文件读取、摘要与严格 JSON 解码。
 
+回执恢复参考上述 Codex 版本中 codex-client/src/retry.rs 的尝试上限、core/src/session/mod.rs 的用量记录、rollout_reconstruction.rs 的完整检查点选择和 ext/goal/src/runtime.rs 的恢复前复查。XCAGI Rust 内核统一核对网关尝试次数、原请求、接管期限和目标预算。宿主在原事务中复核所有权并条件更新，缺少结算凭据时不得重复扣费。
+
 验收账本由 [rusqlite 0.44.0](https://github.com/rusqlite/rusqlite)（MIT，内置 SQLite 3.55.0）管理。沿用上述 Codex 版本的 state/src/sqlite.rs、sqlite/busy_retry.rs 的独立只读连接与即时写事务。小型本地账本复用调用方线程，不另启异步运行时。参照 core/src/codex_thread.rs 核对原轮次，XCAGI 还核对重启前后步骤顺序、业务原件及后代版本。
 
 队列首次领取、反馈和待结算判断参考同版本 core/src/session/inject.rs 与 core/src/agent/control/execution.rs。定时任务参考 state/src/runtime/reclamation.rs，Rust 按原顺序检查到期时间，唤醒后重新读取岗位权限与任务。

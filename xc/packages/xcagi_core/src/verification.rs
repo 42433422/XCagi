@@ -1,5 +1,6 @@
 //! Codex FunctionCallOutputPayload.success is transport metadata. XCAGI also
 //! requires positive evidence for the exact scope, after host authentication.
+pub mod recovery;
 use crate::{context::Meter, surface::Source};
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashSet, convert::Infallible};
@@ -597,6 +598,7 @@ mod python {
         )
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::recovery::host::register(m)?;
         m.add_function(wrap_pyfunction!(readback_routes, m)?)?;
         m.add_function(wrap_pyfunction!(readback_policy, m)?)?;
         m.add_function(wrap_pyfunction!(preview_proof, m)?)?;

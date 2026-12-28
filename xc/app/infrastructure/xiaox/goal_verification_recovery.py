@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import copy
-import math
 import time
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
+from xcagi_core import (
+    goal_recovery_decision,
+    goal_recovery_review,
+    goal_recovery_stop,
+    goal_recovery_worker,
+    stale_checkpoint,
+)
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -36,7 +42,7 @@ def recover_abandoned_goal_verification(
         _identity,
         compensable_verification,
         interrupted_verification,
-        review_input_identity,
+        report_intact,
         verify_artifact_bytes,
     )
     from app.application.agent_runtime.verification_budget import (
@@ -63,17 +69,11 @@ def recover_abandoned_goal_verification(
     )
     job_key = INVENTORY_KEY if inventory else JOB_KEY
     kind = "inventory" if inventory else "verification"
-    resumable_states = {"running", "frozen"} if inventory else {"pending", "needs_work"}
     job = observed.run.metadata.get(job_key) or {}
     current_time = time.time() if now is None else now
     if (
         observed.run.status not in {"planning", "running", "retrying"}
-        or job.get("state")
-        not in (
-            {"running", "frozen"}
-            if inventory
-            else {"running", "pending", "needs_work", "verified", "blocked"}
-        )
+        or not stale_checkpoint(observed.run.metadata, JOB_KEY, INVENTORY_KEY)
         or job.get("generation") != metadata.get("generation")
         or not metadata.get("coordinator_active")
         or (not claimed and float(metadata.get("expires_at") or 0) > current_time)
@@ -81,30 +81,11 @@ def recover_abandoned_goal_verification(
         return False
     pending = observed.run.metadata.get("_xiaox_queued_request") or {}
     requests = observed.run.metadata.get("runtime_requests") or {}
-    admitted = [
-        key
-        for key, request in requests.items()
-        if request.get("state") == "admitted"
-        and isinstance(request.get("turn_id"), str)
-        and key == canonical_digest({"turn_id": request["turn_id"], "owner": observed.run.user_id})
-    ]
-    if len(admitted) != 1:
-        return False
-    worker_key = admitted[0]
-    if claimed and (
-        pending.get("state") != "queued"
-        or pending.get("generation", -1) + 1 != metadata.get("generation")
-        or worker_key
-        != canonical_digest(
-            {
-                "turn_id": pending.get("worker_turn_id"),
-                "owner": observed.run.user_id,
-            }
-        )
-        or (requests.get(pending.get("request_key")) or {}).get("state") != "queued"
-    ):
-        return False
-    if not claimed and pending.get("state") == "queued":
+    worker_key = goal_recovery_worker(
+        requests, pending, metadata, claimed,
+        lambda turn: canonical_digest({"turn_id": turn, "owner": observed.run.user_id}),
+    )
+    if worker_key is None:
         return False
     store._validate_authority(observed.run, metadata)
     store._validate_control(observed.run)
@@ -140,7 +121,7 @@ def recover_abandoned_goal_verification(
             # Recheck current authority/control within the original transaction.
             raise denied
 
-    def recover(run: AgentRun, current: dict[str, Any]) -> None:
+    def recover(run: AgentRun, current: dict[str, Any]) -> bool:
         checkpoint = run.metadata.get(job_key) or {}
         if (
             current.get("generation") != metadata.get("generation")
@@ -161,52 +142,36 @@ def recover_abandoned_goal_verification(
         current_rows = _current_rows(current)
         if not inventory and checkpoint["state"] != "running":
             report = run.metadata.get("runtime_goal_verification") or {}
-            if (
-                report.get("verifier_version") != VERIFIER_VERSION
-                or report.get("report_digest") != checkpoint.get("report_digest")
-                or report.get("report_digest")
-                != canonical_digest(
-                    {key: value for key, value in report.items() if key != "report_digest"}
-                )
-                or review_input_identity(report) != review_input_identity(checkpoint)
-                or (
-                    checkpoint["state"] == "verified"
-                    and (
-                        not goal_report_coverage(
-                            run.metadata["runtime_goal_contract"],
-                            current_rows,
-                            checkpoint["output"],
-                            goal_answers(run),
-                            report,
-                        )["completed"]
-                        or not hierarchy_report_verified(run.metadata, current_rows, report)
-                    )
-                )
-            ):
+
+            def complete():
+                return goal_report_coverage(
+                    run.metadata["runtime_goal_contract"], current_rows, checkpoint["output"],
+                    goal_answers(run), report,
+                )["completed"] and hierarchy_report_verified(run.metadata, current_rows, report)
+
+            if not goal_recovery_review(checkpoint, report, VERIFIER_VERSION, report_intact, complete):
                 raise XiaoxBindingError("goal_verification_changed", "原核验结论或证据已变化")
         accumulated = float(current.get("active_seconds") or 0)
         started = float(current.get("active_started_at") or last_observed)
-        stopped = min(last_observed, float(current.get("deadline_at") or last_observed))
-        if (
-            not all(math.isfinite(value) for value in (accumulated, started, stopped))
-            or accumulated < 0
-        ):
+        stopped = goal_recovery_stop(
+            accumulated, started, last_observed, float(current.get("deadline_at") or last_observed)
+        )
+        if stopped is None:
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务活跃预算记录无效")
         fold_runtime_time(store.repository, run, current)
-        record_runtime_time(current, started, max(started, stopped))
+        record_runtime_time(current, started, stopped)
         current.pop("active_started_at", None)
         if not inventory:
             interrupted_verification(run, current, cancelled=False)
         checkpoint["next_attempt_at"] = 0
         limit = float((current.get("runtime_config") or {}).get("max_active_seconds") or 0)
-        if checkpoint["state"] != "verified" and (
-            not math.isfinite(limit) or limit <= 0 or current["active_seconds"] >= limit
-        ):
+        exhausted, retryable, message = goal_recovery_decision(
+            inventory, checkpoint["state"], limit, current["active_seconds"]
+        )
+        if exhausted:
             checkpoint.update(state="blocked", terminal_code="runtime_budget_exhausted")
-        compensating = checkpoint.get("state") == "needs_work"
-        if compensating and not compensable_verification(run, current_rows):
+        if checkpoint["state"] == "needs_work" and not compensable_verification(run, current_rows):
             raise XiaoxBindingError("goal_verification_changed", "原核验缺口或剩余预算已变化")
-        retryable = checkpoint.get("state") in resumable_states
         interrupted_code = f"goal_{kind}_interrupted"
         current.update(
             revoked=True,
@@ -214,18 +179,6 @@ def recover_abandoned_goal_verification(
             token_hashes={},
             close_reason=interrupted_code,
         )
-        if inventory:
-            message = (
-                "原独立核验资料已保留，将在原任务继续。"
-                if retryable
-                else "原核验资料已保留，原任务预算已耗尽。"
-            )
-        else:
-            message = (
-                "原业务回执已保留，独立核验将在原任务继续。"
-                if retryable
-                else "原业务回执已保留，独立核验的原任务预算已耗尽。"
-            )
         result = {
             **base_runtime_result(run.run_id),
             "execution_state": "blocked",
@@ -298,65 +251,69 @@ def recover_abandoned_goal_verification(
                 "generation": current["generation"],
             },
         )
+        return retryable
 
     def requeue(run: AgentRun) -> None:
         checkpoint = run.metadata[job_key]
-        if checkpoint["state"] in resumable_states:
-            compensating = checkpoint["state"] == "needs_work"
-            key = (
-                f"{checkpoint['job_id']}_{checkpoint['generation']}"
-                if inventory
-                else f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
-            )
-            if key in run.metadata["runtime_requests"]:
-                raise XiaoxBindingError("binding_conflict", "原核验恢复请求已存在")
-            if inventory:
-                checkpoint["recovery_count"] += 1
-            run.metadata["runtime_requests"][key] = {
-                "digest": checkpoint["job_id"],
-                "state": "admitted",
-                "created_at": utc_now_iso(),
-                "source": f"independent_goal_{'compensation' if compensating else kind}",
-            }
-            stage_queued_request(
-                run,
-                key,
-                {
-                    "task": run.message,
-                    "input_data": copy.deepcopy(run.metadata.get("_xiaox_input_data")),
-                    "history": copy.deepcopy(run.metadata.get("_xiaox_history")),
-                    "answer_to_waiting_input": False,
-                },
-            )
+        compensating = checkpoint["state"] == "needs_work"
+        key = (
+            f"{checkpoint['job_id']}_{checkpoint['generation']}"
+            if inventory
+            else f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
+        )
+        if key in run.metadata["runtime_requests"]:
+            raise XiaoxBindingError("binding_conflict", "原核验恢复请求已存在")
+        if inventory:
+            checkpoint["recovery_count"] += 1
+        run.metadata["runtime_requests"][key] = {
+            "digest": checkpoint["job_id"],
+            "state": "admitted",
+            "created_at": utc_now_iso(),
+            "source": f"independent_goal_{'compensation' if compensating else kind}",
+        }
+        stage_queued_request(
+            run,
+            key,
+            {
+                "task": run.message,
+                "input_data": copy.deepcopy(run.metadata.get("_xiaox_input_data")),
+                "history": copy.deepcopy(run.metadata.get("_xiaox_history")),
+                "answer_to_waiting_input": False,
+            },
+        )
 
-    if claimed:
-        from app.application.agent_orchestrator.task_models import task_from_run
-        from app.application.aiopen.service import api_key_execution_publication_scope
-        from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
-        from app.domain.task_lifecycle.control import SessionBook
+    if inventory and not claimed:
 
-        # Retire the lost owner before staging its original continuation. Both
-        # legal state edges commit under the same existing queue lease/SQL
-        # transaction; a failed second CAS rolls the parked receipt back too.
-        previous = store.get(run_id).run
-        current = copy.deepcopy(previous)
-        with (
-            time_budget_write(run_id),
-            api_key_execution_publication_scope(
-                current.metadata.get("runtime_context") or {}
-            ) as credential_current,
-            store.repository.transaction() as db,
-        ):
-            # Control commands acquire this run row before publishing a cancel
-            # or pause. Hold the same queue -> run lock order while rechecking
-            # controls, including commands that do not change the run payload.
-            locked = (
-                db.query(AgentRunRecord)
-                .filter(AgentRunRecord.run_id == run_id)
-                .update({AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False)
-            )
-            if locked != 1:
-                raise XiaoxBindingError("binding_missing", "原核验任务已不存在")
+        def restore_inventory(run, current):
+            recover(run, current)
+
+        store.update(run_id, restore_inventory, guard=publication_guard)
+        return True
+
+    from app.application.aiopen.service import api_key_execution_publication_scope
+    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+
+    def lock_run(db: Session) -> None:
+        locked = db.query(AgentRunRecord).filter_by(run_id=run_id).update(
+            {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+        )
+        if locked != 1:
+            raise XiaoxBindingError("binding_missing", "原核验任务已不存在")
+
+    previous = store.get(run_id).run if claimed else binding.run
+    current = copy.deepcopy(previous)
+    context = (current if claimed else previous).metadata.get("runtime_context") or {}
+    with (
+        time_budget_write(run_id),
+        api_key_execution_publication_scope(context) as credential_current,
+        store.repository.transaction() as db,
+    ):
+        if claimed:
+            from app.application.agent_orchestrator.task_models import task_from_run
+            from app.domain.task_lifecycle.control import SessionBook
+
+            # The queue owns its lease first. Lock the run before reading control effects.
+            lock_run(db)
             task = task_from_run(current)
             queued = db.get(AgentTaskExecutionRecord, run_id)
             if queued is None or (
@@ -368,43 +325,22 @@ def recover_abandoned_goal_verification(
             if SessionBook(db).get("agent", task.tenant_id, run_id).get("effects"):
                 raise XiaoxBindingError("reconciliation_required", "原业务效果尚未核对，未恢复队列")
             publication_guard(db, current, current.metadata["xiaox_runtime"], credential_current)
-            recover(current, current.metadata["xiaox_runtime"])
-            if not inventory and not fence_time_observations(db, current):
-                raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
-            if not store.repository.save_if_unchanged_in_session(db, current, previous):
-                raise XiaoxBindingError("binding_conflict", "原核验执行权已变化，未恢复队列")
-            if current.metadata[job_key]["state"] in resumable_states:
-                parked = copy.deepcopy(current)
-                requeue(current)
-                if not store.repository.save_if_unchanged_in_session(db, current, parked):
-                    raise XiaoxBindingError("binding_conflict", "原核验队列已变化，恢复事务已回滚")
-    elif inventory:
-        store.update(run_id, recover, guard=publication_guard)
-    else:
-        previous = binding.run
-        current = copy.deepcopy(previous)
-        from app.application.aiopen.service import api_key_execution_publication_scope
-        from app.db.models.agent import AgentRunRecord
-
-        with (
-            time_budget_write(run_id),
-            api_key_execution_publication_scope(
-                previous.metadata.get("runtime_context") or {}
-            ) as credential_current,
-            store.repository.transaction() as db,
-        ):
-            recover(current, current.metadata["xiaox_runtime"])
-            if not fence_time_observations(db, current):
-                raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
-            locked = db.query(AgentRunRecord).filter_by(run_id=run_id).update(
-                {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
-            )
-            if locked != 1:
-                raise XiaoxBindingError("binding_missing", "原核验任务已不存在")
+        retryable = recover(current, current.metadata["xiaox_runtime"])
+        if not inventory and not fence_time_observations(db, current):
+            raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
+        if not claimed:
+            # Direct publication rechecks the original authority under the lock.
+            lock_run(db)
             store._validate_control(previous)
-            # Recover modifies only the candidate; recheck the original authority
-            # under the same transaction before publishing that candidate.
             publication_guard(db, previous, previous.metadata["xiaox_runtime"], credential_current)
-            if not store.repository.save_if_unchanged_in_session(db, current, previous):
-                raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
+        if not store.repository.save_if_unchanged_in_session(db, current, previous):
+            if claimed:
+                raise XiaoxBindingError("binding_conflict", "原核验执行权已变化，未恢复队列")
+            raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
+        if claimed and retryable:
+            # A failed second CAS rolls back the parked receipt in the same transaction.
+            parked = copy.deepcopy(current)
+            requeue(current)
+            if not store.repository.save_if_unchanged_in_session(db, current, parked):
+                raise XiaoxBindingError("binding_conflict", "原核验队列已变化，恢复事务已回滚")
     return True

@@ -8,19 +8,24 @@ import pytest
 from app.application.market_llm.protocols import Connection
 from app.infrastructure.billing import model_usage as ledger
 from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
+from tests.test_application.test_xiaox_model_gateway import _first_attempt, post
 from tests.test_application.test_xiaox_model_gateway import gateway as gateway
-from tests.test_application.test_xiaox_model_gateway import post
+from tests.test_application.test_xiaox_model_gateway_settlement import (
+    _attempt_headers,
+    _platform_receipt,
+)
 from tests.test_application.test_xiaox_model_gateway_settlement import (
     market_gateway as market_gateway,
 )
 
 
-def _interrupted(gateway):
+def _interrupted(gateway, *, blocked=True):
     client, store, calls, response, _, control = gateway
     control["status"] = 503
     assert post(client, model="enterprise/local-agent").status_code == 502
     key, original = next(iter(store.binding.metadata["model_requests"].items()))
-    store.run.status = "blocked"
+    if blocked:
+        store.run.status = "blocked"
     return store, calls, response, key, original
 
 
@@ -38,42 +43,40 @@ def _mock_reads(monkeypatch, read, connection=None):
     )
 
 
-def _settled_reads(monkeypatch, key, terminal, *, upper):
+def _settled_reads(monkeypatch, key, terminal, *, upper, defect=None, verify_owner=False):
     reads = []
-    headers = {"X-XCMax-Upstream-Attempts": "1", "X-XCMax-Upstream-Fallbacks": "0"}
 
     def read(request):
         reads.append(request)
         assert request.method == "GET" and request.url.path.endswith("/" + key)
-        return httpx.Response(
-            200,
-            json={
-                "state": "completed",
-                "client_request_id": key,
-                "response": terminal,
-                "headers": headers if upper else {k.lower(): v for k, v in headers.items()},
-            },
-        )
+        if verify_owner:
+            assert request.headers["authorization"] == "Bearer original-account-session"
+        payload = {"state": "completed", "client_request_id": key}
+        if defect == "settling":
+            payload["state"] = "settling"
+        elif defect in {"context_rejection", "unreleased_context_rejection"}:
+            payload["rejection"] = {
+                "code": "CODEX_UPSTREAM_CONTEXT_LIMIT",
+                "provider": "enterprise",
+                "model": "local-agent",
+                "response_model": terminal["model"],
+                "key_source": "platform",
+                "config_revision": "rev-1",
+                "billing_status": "released" if defect == "context_rejection" else "held",
+            }
+        else:
+            headers = {} if defect == "unverified_attempts" else _attempt_headers(upper=upper)
+            payload.update(response=terminal, headers=headers)
+        return httpx.Response(200, json=payload)
 
     _mock_reads(monkeypatch, read)
     return reads
 
 
 def _original_billing_receipt(key, usage):
-    return {
-        "schema": "xcmax.responses-billing.v1",
-        "provider": "enterprise",
-        "model": "local-agent",
-        "key_source": "platform",
-        "config_revision": "rev-1",
-        "client_request_id": key,
-        "request_id": "original-platform-request",
-        "hold_no": "original-hold",
-        "billed": True,
-        "charge_amount": "0.02",
-        "billing_status": "settled",
-        "usage": usage,
-    }
+    return _platform_receipt(
+        key, usage, model="local-agent", request_id="original-platform-request", hold_no="original-hold"
+    )
 
 
 @pytest.mark.parametrize(
@@ -179,45 +182,7 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
             receipt.pop("hold_no")
     if defect == "missing_usage":
         payload.pop("usage")
-    headers = {"X-XCMax-Upstream-Attempts": "1", "X-XCMax-Upstream-Fallbacks": "0"}
-    if defect == "unverified_attempts":
-        headers.clear()
-    reads = []
-
-    def read(request):
-        reads.append(request)
-        assert request.method == "GET" and request.url.path.endswith("/" + key)
-        assert request.headers["authorization"] == "Bearer original-account-session"
-        if defect == "settling":
-            return httpx.Response(200, json={"state": "settling", "client_request_id": key})
-        if defect in {"context_rejection", "unreleased_context_rejection"}:
-            return httpx.Response(
-                200,
-                json={
-                    "state": "completed",
-                    "client_request_id": key,
-                    "rejection": {
-                        "code": "CODEX_UPSTREAM_CONTEXT_LIMIT",
-                        "provider": "enterprise",
-                        "model": "local-agent",
-                        "response_model": response["model"],
-                        "key_source": "platform",
-                        "config_revision": "rev-1",
-                        "billing_status": "released" if defect == "context_rejection" else "held",
-                    },
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "state": "completed",
-                "client_request_id": key,
-                "response": payload,
-                "headers": headers,
-            },
-        )
-
-    _mock_reads(monkeypatch, read)
+    reads = _settled_reads(monkeypatch, key, payload, upper=True, defect=defect, verify_owner=True)
     if defect == "active_during_settlement":
         from app.infrastructure.billing import model_reservation
 
@@ -326,10 +291,7 @@ def test_missing_draft_slows_only_original_reads_and_still_settles_once(
         state = ["receipt_missing", next_state, "completed"][len(reads) - 1]
         payload = {"client_request_id": key, "state": state}
         if state == "completed":
-            payload.update(
-                response=terminal,
-                headers={"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"},
-            )
+            payload.update(response=terminal, headers=_attempt_headers())
         return httpx.Response(200, json=payload)
 
     _mock_reads(monkeypatch, read)
@@ -448,10 +410,7 @@ def test_original_receipt_guard_never_dispatches_or_releases_unknown(
 
     from app.application.agent_runtime.configuration import RuntimeSetupError
 
-    client, store, calls, _, _, control = market_gateway
-    control["status"] = 503
-    assert post(client, model="enterprise/local-agent").status_code == 502
-    key, call = next(iter(store.binding.metadata["model_requests"].items()))
+    store, calls, _, key, call = _interrupted(market_gateway, blocked=False)
     if defect == "missing_endpoint":
         call.pop("receipt_endpoint")
     if defect == "active_owner":
@@ -499,7 +458,7 @@ def test_quota_exhaustion_without_an_authorized_backup_never_spends_retry_calls(
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
     assert len(calls) == 1
-    call = next(iter(store.binding.metadata["model_requests"].values()))
+    call = _first_attempt(store)
     assert call["state"] == "failed" and call["usage"]["total_tokens"] == 0
     assert call["diagnostic"]["failure_kind"] == "model_quota_exhausted"
     assert not store.binding.metadata["model_reconciliation_required"]

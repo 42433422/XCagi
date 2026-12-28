@@ -27,6 +27,10 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import qualify_gateway_route, use_model_transport
 from tests.fixtures.xiaox_model_gateway import gateway as gateway
 from tests.fixtures.xiaox_model_gateway import post
+from tests.test_application.test_xiaox_model_gateway import (
+    _deny_below_context_budget,
+    _first_attempt,
+)
 
 
 def test_connect_failure_retries_on_same_route_and_charges_each_attempt_once(gateway):
@@ -57,7 +61,7 @@ def test_429_rejection_retries_with_original_task_deadline(gateway):
     provider.rate_limit(app, calls, response, retry_after="0")
     assert post(client).status_code == 200 and len(calls) == 2
     assert store.binding.metadata["deadline_at"] == deadline
-    first = next(iter(store.binding.metadata["model_requests"].values()))
+    first = _first_attempt(store)
     assert first["diagnostic"]["failure_kind"] == "rate_limited"
     assert first["diagnostic"]["outcome"] == "not_started"
     assert "runtime_failure_kind" not in store.run.metadata
@@ -163,6 +167,28 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
         assert [run.run_id for run in store.repository.list_recent()] == [parent.run_id]
 
 
+def _platform_receipt(key, usage, *, model, request_id, hold_no):
+    return {
+        "schema": "xcmax.responses-billing.v1",
+        "provider": "enterprise",
+        "model": model,
+        "key_source": "platform",
+        "config_revision": "rev-1",
+        "client_request_id": key,
+        "request_id": request_id,
+        "hold_no": hold_no,
+        "billed": True,
+        "charge_amount": "0.02",
+        "billing_status": "settled",
+        "usage": usage,
+    }
+
+
+def _attempt_headers(*, upper=False):
+    headers = {"X-XCMax-Upstream-Attempts": "1", "X-XCMax-Upstream-Fallbacks": "0"}
+    return headers if upper else {k.lower(): v for k, v in headers.items()}
+
+
 @pytest.fixture
 def market_gateway(gateway, monkeypatch):
     client, store, calls, response, app = gateway
@@ -192,27 +218,16 @@ def market_gateway(gateway, monkeypatch):
         if control["status"] != 200:
             extra = {"json": control["body"]} if control.get("body") else {}
             return httpx.Response(control["status"], **extra)
-        headers = (
-            {"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"}
-            if control["attempts"]
-            else {}
-        )
+        headers = _attempt_headers() if control["attempts"] else {}
         payload = dict(response)
         if control["receipt"]:
-            payload["xcagi"] = {
-                "schema": "xcmax.responses-billing.v1",
-                "provider": "enterprise",
-                "model": json.loads(request.content)["model"].removeprefix("enterprise/"),
-                "key_source": "platform",
-                "config_revision": "rev-1",
-                "client_request_id": request_id,
-                "request_id": "platform-" + request_id,
-                "hold_no": "hold-" + request_id,
-                "billed": True,
-                "charge_amount": "0.02",
-                "billing_status": "settled",
-                "usage": response["usage"],
-            }
+            payload["xcagi"] = _platform_receipt(
+                request_id,
+                response["usage"],
+                model=json.loads(request.content)["model"].removeprefix("enterprise/"),
+                request_id="platform-" + request_id,
+                hold_no="hold-" + request_id,
+            )
         return provider.reply(b'"stream":true' in request.content, payload, list(headers.items()))
 
     provider.mock(app, calls, handler)
@@ -288,7 +303,7 @@ def test_market_409_records_bounded_upstream_error_for_reconciliation(market_gat
     control["body"] = {"code": "concurrent_limit", "message": "account has a pending request"}
     assert post(client, model="enterprise/local-agent").status_code == 502
     assert len(calls) == 1
-    call = next(iter(store.binding.metadata["model_requests"].values()))
+    call = _first_attempt(store)
     assert call["state"] == "unknown"
     assert call["diagnostic"]["upstream_error"] == (
         '{"code":"concurrent_limit","message":"account has a pending request"}'
@@ -328,14 +343,9 @@ def test_model_request_timeout_defaults_above_legacy_60s(monkeypatch):
 
 
 def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
-    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "240")
-    assert model_request_timeout_seconds() == 240.0
-    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "5")
-    assert model_request_timeout_seconds() == 30.0
-    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "9999")
-    assert model_request_timeout_seconds() == 600.0
-    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "abc")
-    assert model_request_timeout_seconds() == 300.0
+    for raw, seconds in (("240", 240.0), ("5", 30.0), ("9999", 600.0), ("abc", 300.0)):
+        monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raw)
+        assert model_request_timeout_seconds() == seconds
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
@@ -366,7 +376,7 @@ def test_request_trace_and_phase_limits_follow_the_same_run(gateway, monkeypatch
         monkeypatch.setenv(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", str(seconds))
     assert post(client).status_code == 200
     assert calls[0].extensions["timeout"] == {"connect": 2, "pool": 3, "write": 4, "read": 5}
-    row = next(iter(store.binding.metadata["model_requests"].values()))
+    row = _first_attempt(store)
     assert row["trace_id"] == store.run.to_dict()["trace_id"]
     assert row["provider_response_id"] == "resp_1"
     assert row["response_headers_ms"] <= row["duration_ms"]
@@ -418,7 +428,7 @@ def test_real_http_slow_headers_and_body_share_bounded_phase_deadlines(
         assert len(expired_budgets) == 1
         assert 0 < expired_budgets[0] <= 0.1
         assert received == ["/v1/responses"]
-        row = next(iter(store.binding.metadata["model_requests"].values()))
+        row = _first_attempt(store)
         assert row["state"] == "unknown"
         assert row["diagnostic"]["request_phase"] == slow_phase
         assert store.binding.metadata["model_reconciliation_required"]
@@ -459,15 +469,13 @@ def test_authorized_fallback_preserves_payload_budget_and_sticks_to_effective_ro
     ]
 
     def respond(request):
-        body = json.loads(request.content)
-        calls.append(body)
-        if body["model"] == primary.model:
+        if calls[-1]["model"] == primary.model:
             if failure == "connect":
                 raise httpx.ConnectError("not sent", request=request)
             return httpx.Response(429)
         return httpx.Response(200, json={**response, "model": backup.response_model})
 
-    use_model_transport(app, respond)
+    provider.mock(app, calls, respond, decode=True)
     assert post(client, input=history).status_code == 200
     assert [item["model"] for item in calls] == [primary.model, backup.model]
     assert calls[0]["input"] == history and calls[0]["tools"] == []
@@ -681,12 +689,7 @@ def test_enterprise_limit_is_reserved_before_market_io_and_preserves_wallet(mark
     from app.infrastructure.billing.tenant_budget import configure_budget, read_budget
 
     client, _, calls, _, app, control = market_gateway
-    ceiling = ledger.estimate_llm_cost_units(
-        total_tokens=app.state.xiaox_model_route.context_window
-    )
-    configure_budget("1", "owner", ceiling - 1, 0)
-    assert post(client, model="enterprise/local-agent").status_code == 429
-    assert not calls
+    ceiling = _deny_below_context_budget(client, calls, app, model="enterprise/local-agent")
     assert ledger.get_model_wallet("71")["balance_units"] == 100
     configure_budget("1", "owner", ceiling, 1)
     control["receipt"] = False

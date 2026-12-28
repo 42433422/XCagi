@@ -155,6 +155,17 @@ def _positive(value: Any, name: str, maximum: int) -> int:
     return value
 
 
+def receipt_endpoint(base: str, *, platform: bool = False) -> str:
+    """Only a model API base includes the /v1 suffix. Keep the account root exact."""
+    import httpx
+
+    url = httpx.URL(base)
+    root = url.raw_path.rstrip(b"/")
+    if not platform:
+        root = root.removesuffix(b"/v1")
+    return str(url.copy_with(raw_path=root + b"/api/llm/chat/requests/"))
+
+
 def independent_gateway_url(raw: str) -> str:
     url = urlsplit(raw)
     host = (url.hostname or "").lower().rstrip(".")

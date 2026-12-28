@@ -11,8 +11,10 @@ import time
 from typing import TYPE_CHECKING
 
 import httpx
+from xcagi_core import model_receipt_status
 
 from app.infrastructure.modstore_transport import httpx_sync_client
+from app.infrastructure.xiaox.policy import receipt_endpoint
 
 if TYPE_CHECKING:
     from app.infrastructure.xiaox.policy import ModelRoute
@@ -28,17 +30,18 @@ def _check_qualification_receipt(
             diagnostic["reason"] = reason
         return receipt
 
-    def release(reason: str) -> dict:
-        if time.time() < previous.get("pending_receipt_until", float("inf")):
-            return unresolved(reason, pending)
-        if diagnostic is not None:
-            diagnostic["reason"] = reason
+    def reconciled(*, quota=False, retry_safe=False):
+        expired = not quota and time.time() >= previous.get("pending_receipt_until", float("inf"))
+        if retry_safe:
+            unresolved("terminal_unverified", pending)
+            if not expired:
+                return pending
         return {
             **previous,
             "pending_request_id": None,
             "reconciled_request_id": key,
-            "error_code": "runtime_qualification_receipt_unavailable",
-            "receipt_timeout_released": previous.get("automatic_receipt_retry_used") is not True,
+            "receipt_timeout_released": expired and previous.get("automatic_receipt_retry_used") is not True,
+            "error_code": "runtime_model_quota_exhausted" if quota else "runtime_qualification_receipt_unavailable",
         }
 
     key = previous.get("pending_request_id")
@@ -48,9 +51,7 @@ def _check_qualification_receipt(
         or not re.fullmatch(r"[a-f0-9]{32}", key)
     ):
         return unresolved("invalid_binding", previous)
-    url = httpx.URL(route.base_url)
-    prefix = url.raw_path.rstrip(b"/").removesuffix(b"/v1")
-    url = url.copy_with(raw_path=prefix + f"/api/llm/chat/requests/{key}".encode())
+    url = httpx.URL(receipt_endpoint(route.base_url) + key)
     pending = (
         {**previous, "error_code": "runtime_qualification_receipt_unknown"}
         if time.time() >= previous.get("pending_receipt_until", float("inf"))
@@ -78,24 +79,11 @@ def _check_qualification_receipt(
         return unresolved("read_unavailable", pending)
     except ValueError:
         return unresolved("invalid_response", pending)
-    if not isinstance(payload, dict):
-        return unresolved("invalid_response", pending)
-    if payload.get("client_request_id") != key:
-        return unresolved("identity_mismatch", pending)
-    # A status label alone (including a legacy age-derived failure) is not a receipt.
-    state = payload.get("state")
+    state, retry_safe = model_receipt_status(payload, key)
+    if retry_safe:
+        return reconciled(retry_safe=True)
     if state != "completed":
-        # Only an original failed/no-result ledger record can prove no execution.
-        # Missing rows cannot fence a delayed POST, even with a legacy retry hint.
-        if state == "failed" and payload.get("retry_safe") is True:
-            return release("terminal_unverified")
-        if state in ("processing", "settling"):
-            return unresolved(state, pending)
-        if state == "not_found":
-            return unresolved("not_found", pending)
-        if state == "receipt_missing":
-            return unresolved("receipt_missing", pending)
-        return unresolved("terminal_unverified", pending)
+        return unresolved("terminal_unverified" if state == "failed" else state, pending)
     rejection = payload.get("rejection")
     if isinstance(rejection, dict):
         from app.infrastructure.llm.retry_policy import verified_refusal
@@ -118,17 +106,6 @@ def _check_qualification_receipt(
             _market_receipt(terminal, route, key)
         except _QualificationError:
             return unresolved("proof_unverified", pending)
-    quota = isinstance(rejection, dict) and rejection["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
-    return {
-        **previous,
-        "pending_request_id": None,
-        "reconciled_request_id": key,
-        "receipt_timeout_released": (
-            not quota
-            and time.time() >= previous.get("pending_receipt_until", float("inf"))
-            and previous.get("automatic_receipt_retry_used") is not True
-        ),
-        "error_code": "runtime_model_quota_exhausted"
-        if quota
-        else "runtime_qualification_receipt_unavailable",
-    }
+    return reconciled(
+        quota=isinstance(rejection, dict) and rejection["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+    )
