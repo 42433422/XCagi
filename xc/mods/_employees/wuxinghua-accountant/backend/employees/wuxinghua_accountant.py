@@ -50,7 +50,14 @@ def run(payload: dict[str, Any] | None = None, ctx: dict[str, Any] | None = None
     op = str(payload.get("op") or ctx.get("action") or "chat").strip()
 
     if op == "chat":
-        msg = str(payload.get("message") or payload.get("text") or payload.get("input") or "").strip()
+        msg = str(
+            payload.get("message")
+            or payload.get("text")
+            or payload.get("input")
+            or payload.get("task")
+            or payload.get("user_request")
+            or ""
+        ).strip()
         sess_in = payload.get("session") if isinstance(payload.get("session"), dict) and payload.get("stateless_session") else None
         r = brain.chat(
             uid,

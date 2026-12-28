@@ -319,3 +319,18 @@ def test_host_outbox_claim_ack_routes_bridge_and_campus(monkeypatch):
     assert ack_b["from"] == "bridge" and events[-1] == ("bridge", "wx-1", True)
     ack_c = asyncio.run(wechat_reception.campus_outbox_ack({"user_id": 1}, {"id": "campus-9", "ok": False}))
     assert ack_c["from"] == "campus" and events[-1] == ("campus", "campus-9")
+
+
+def test_chat_accepts_xiaoc_task_and_user_request_payload(pack_mod, monkeypatch):
+    seen = []
+
+    def fake_chat(uid, msg, **kwargs):
+        seen.append((uid, msg))
+        return {"ok": True, "reply": msg}
+
+    monkeypatch.setattr(pack_mod.brain, "chat", fake_chat)
+    out = pack_mod.run({"task": "查一下 M001 单价", "user_id": 7}, {"user_id": 7})
+    out2 = pack_mod.run({"user_request": "列出全部产品", "user_id": 7}, {"user_id": 7})
+    assert out["reply"] == "查一下 M001 单价"
+    assert out2["reply"] == "列出全部产品"
+    assert seen == [(7, "查一下 M001 单价"), (7, "列出全部产品")]
