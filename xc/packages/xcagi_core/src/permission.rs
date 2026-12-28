@@ -211,6 +211,23 @@ fn retained_tool_result<'py>(
     Ok(Some(result))
 }
 
+/// A decimal login can name a different account. Use the host's Unicode
+/// decimal table and compare every supplied owner before considering roles.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn memory_owner_matches(actor: &Bound<'_, PyAny>, claims: &Bound<'_, PyList>) -> PyResult<bool> {
+    let py = actor.py();
+    let owner = actor.getattr(intern!(py, "id"))?.str()?;
+    let name = actor.getattr(intern!(py, "username"))?.str()?;
+    let numeric = name.call_method0(intern!(py, "isdecimal"))?.is_truthy()?;
+    for claim in claims.iter() {
+        if !claim.eq(&owner)? && (numeric || !claim.eq(&name)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A local platform overview does not promote the mirrored ERP role.
 /// Desktop operations have their own host consent, never a full-chat grant.
 #[cfg(feature = "python")]
@@ -827,6 +844,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(replay_scope_denial, m)?)?;
     m.add_function(wrap_pyfunction!(retained_tool_result, m)?)?;
     m.add_function(wrap_pyfunction!(approval_subject_denial, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_owner_matches, m)?)?;
     m.add_function(wrap_pyfunction!(tool_session_granted, m)?)?;
     m.add_function(wrap_pyfunction!(tool_effect_summary, m)?)?;
     m.add_function(wrap_pyfunction!(execution_scope_matches, m)?)?;

@@ -342,6 +342,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(contract_samples::default_fixture, m)?)?;
     m.add_function(wrap_pyfunction!(output_schemas::output_schemas, m)?)?;
     time_budget::register(m)?;
+    m.add_function(wrap_pyfunction!(schema::clone_contract, m)?)?;
     m.add_function(wrap_pyfunction!(schema::type_matches, m)?)?;
     m.add_function(wrap_pyfunction!(schema::allows_empty_value, m)?)?;
     m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;

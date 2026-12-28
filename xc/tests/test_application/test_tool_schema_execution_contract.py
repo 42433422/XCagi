@@ -601,3 +601,21 @@ def test_mcp_dispatch_uses_the_same_exact_schema_guard(monkeypatch):
     result = registry.call_mcp_tool("mcp__sample", "submit", {"value": "wrong"})
     assert result["error_code"] == "mcp_arguments_invalid"
     dispatch.assert_not_called()
+
+
+def test_contract_clone_preserves_only_internal_aliases_and_mod_copy_hooks():
+    from xcagi_core import clone_contract
+
+    shared = [{"enum": [True, 1, None, 2**96]}]
+    schema = {"a": shared, "b": shared}
+    shared.append(schema)
+    first, second = clone_contract(schema), clone_contract(schema)
+    assert first["a"] is first["b"] and first["a"][1] is first
+    first["a"][0]["enum"].clear()
+    assert second["b"][0]["enum"] == shared[0]["enum"] == [True, 1, None, 2**96]
+
+    class Custom(dict):
+        def __deepcopy__(self, memo):
+            return {"copied": True}
+
+    assert clone_contract({"mod": [Custom()]}) == {"mod": [{"copied": True}]}

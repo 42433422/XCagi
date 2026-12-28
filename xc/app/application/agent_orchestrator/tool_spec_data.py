@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from json import loads as _loads
 from typing import Any
 
-from xcagi_core import contract_samples, output_schemas
+from xcagi_core import clone_contract, contract_samples, output_schemas
 from xcagi_core import input_schemas as _input_schemas
 
 from app.application.excel_export_limits import (
@@ -100,9 +99,6 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
     **_groups["desktop"],
 }
 
-_SHIPMENT_PRODUCTS_SCHEMA = deepcopy(
-    _SPECIAL_INPUT_SCHEMAS[("shipment_records", "create")]["properties"]["products"]
-)
 _ELT_FILE_PATHS = _SPECIAL_INPUT_SCHEMAS[("elt_import", "preview")]["properties"]["file_paths"]
 _ELT_PREVIEW_REVISION = _SPECIAL_INPUT_SCHEMAS[("elt_import", "execute")]["properties"]["preview_revision"]
 _SPECIAL_INPUT_SCHEMAS[("elt_import", "execute")]["properties"]["file_paths"] = _ELT_FILE_PATHS
@@ -124,19 +120,19 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
     schemas = {}
     for tool, action, schema in catalog["actions"]:
         if "header_row" in schema["properties"]:
-            schema["properties"]["header_row"] = deepcopy(EXCEL_HEADER_ROW)
+            schema["properties"]["header_row"] = clone_contract(EXCEL_HEADER_ROW)
         schemas[(tool, action)] = schema
     for action in ("query", "statistics"):
         # Retain the host's query exclusions and statistics verification fields.
-        schema = deepcopy(_SPECIAL_INPUT_SCHEMAS[("excel_analysis", action)])
-        schema["properties"].update(deepcopy(catalog["shared"]))
+        schema = clone_contract(_SPECIAL_INPUT_SCHEMAS[("excel_analysis", action)])
+        schema["properties"].update(clone_contract(catalog["shared"]))
         if action == "statistics":
-            schema["properties"]["query_expression"] = deepcopy(
+            schema["properties"]["query_expression"] = clone_contract(
                 _SPECIAL_INPUT_SCHEMAS[("excel_analysis", "query")]["properties"]["query_expression"]
             )
         schemas[("excel_analysis", action)] = schema
 
-    employee = deepcopy(_SPECIAL_INPUT_SCHEMAS[("employee", "execute")])
+    employee = clone_contract(_SPECIAL_INPUT_SCHEMAS[("employee", "execute")])
     employee["allOf"] = workbook_employee_conditions()
     schemas[("employee", "execute")] = employee
     return schemas

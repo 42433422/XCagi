@@ -1,6 +1,6 @@
 //! Codex wait_agent observes a wakeup. Only the frozen parent and original
 //! SQL call can establish that the assigned employee performed this work.
-use crate::context::View;
+use crate::context::{Meter, View};
 use crate::cost::{remaining, Units};
 use crate::outcomes::Receipt;
 use crate::plan::{required, Record};
@@ -227,6 +227,47 @@ pub fn plan<R: Record>(
     Ok(true)
 }
 
+/// A Codex wait notification only wakes the parent. Require the version,
+/// action and original child binding before promoting or replacing a goal.
+pub fn hierarchy_bound_receipt<R: Record + Receipt + Meter>(
+    call: &R,
+    capability: &R,
+    version: R,
+    repair: bool,
+) -> Result<bool, R::Error> {
+    use crate::runtime_receipts::{bound_ids, Binding};
+    let (Some(revision), Some(current)) = (
+        call.field("hierarchy_plan_version")?.count(1)?,
+        version.count(1)?,
+    ) else {
+        return Ok(false);
+    };
+    let receipt = call.field("receipt")?;
+    let expected = if repair { "failed" } else { "completed" };
+    if R::compare(&revision, &current)?.is_gt()
+        || !call.field("state")?.equals(expected)?
+        || !receipt.field("status")?.equals(expected)?
+        || !capability.field("tool_id")?.is_string()
+        || !capability.field("action")?.is_string()
+        || !same!(call, capability; tool_id action)
+        || !call.field("child_task_id")?.is_string()
+        || !call.field("child_run_id")?.is_string()
+        || !bound_ids(call, &receipt, Binding::Complete)?
+    {
+        return Ok(false);
+    }
+    if repair {
+        let fingerprint = call.field("fingerprint")?;
+        // Nested execution envelopes must still prove absence of effects.
+        Ok(fingerprint.is_string()
+            && fingerprint.truthy()?
+            && receipt.yes("definitive_failure")?
+            && !receipt.marked("artifacts")?)
+    } else {
+        Ok(receipt.yes("success")? && receipt.yes("verified")?)
+    }
+}
+
 pub fn child_settled<R: Record>(row: &R) -> Result<bool, R::Error> {
     if !row.field("state")?.equals("completed")? {
         return Ok(false);
@@ -318,6 +359,16 @@ mod python {
     use crate::verification::Row;
     use pyo3::{prelude::*, types::PyList};
     type Value<'py> = Bound<'py, PyAny>;
+
+    #[pyfunction]
+    fn hierarchy_bound_receipt<'py>(
+        call: &Value<'py>,
+        capability: &Value<'py>,
+        version: Value<'py>,
+        repair: bool,
+    ) -> PyResult<bool> {
+        super::hierarchy_bound_receipt(call, capability, version, repair)
+    }
 
     #[pyfunction]
     fn subtask_limit<'py>(
@@ -426,6 +477,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
         m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
         m.add_function(wrap_pyfunction!(super::subtask_stopped, m)?)?;

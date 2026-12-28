@@ -182,13 +182,11 @@ def test_direct_adapter_rejects_before_loading_generator_or_labels():
 def test_agent_clarification_and_schema_accept_actual_kg(weight):
     from jsonschema import validate
 
-    from app.application.agent_orchestrator.tool_spec_data import (
-        _SHIPMENT_PRODUCTS_SCHEMA,
-    )
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
     product = {"name": "p", "unit_price": 2, **weight}
     assert missing_shipment_fields({"unit_name": "customer", "products": [product]}) == []
-    validate([product], _SHIPMENT_PRODUCTS_SCHEMA)
+    validate([product], get_tool_action_spec("shipment_records", "create").input_schema["properties"]["products"])
     assert missing_shipment_fields(
         {"unit_name": "customer", "products": [{**product, "tin_spec": 0}]}
     )
@@ -431,12 +429,10 @@ def test_structured_invalid_explicit_value_is_not_erased_by_kg(key, bad):
 def test_schema_and_shared_validator_support_same_explicit_aliases(fields):
     from jsonschema import validate
 
-    from app.application.agent_orchestrator.tool_spec_data import (
-        _SHIPMENT_PRODUCTS_SCHEMA,
-    )
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
     product = {"name": "p", "unit_price": 3, **fields}
-    validate([product], _SHIPMENT_PRODUCTS_SCHEMA)
+    validate([product], get_tool_action_spec("shipment_records", "create").input_schema["properties"]["products"])
     assert missing_shipment_fields({"unit_name": "张三", "products": [product]}) == []
 
 

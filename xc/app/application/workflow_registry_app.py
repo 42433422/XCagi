@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.domain.workflow_tool_action import _normalize_action
+
 
 def get_workflow_tool_registry(
     runtime_context: dict[str, Any] | None = None, *, include_aiopen: bool = False
@@ -15,12 +17,6 @@ def get_workflow_tool_registry(
     from app.services.tools_execution.registry import get_workflow_tool_registry as resolve
 
     return resolve(runtime_context, include_aiopen=include_aiopen)
-
-
-def _normalize_action(action: str, params: dict[str, Any] | None = None) -> str:
-    from app.services.tools_execution.registry import _normalize_action as normalize
-
-    return normalize(action, params)
 
 
 __all__ = ["_normalize_action", "get_workflow_tool_registry"]

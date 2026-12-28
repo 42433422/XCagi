@@ -617,6 +617,18 @@ impl ModelToolContract {
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(normalize_action, m)?)?;
+    let aliases = PyDict::new(m.py());
+    for (name, keys) in WORKFLOW {
+        for k in *keys {
+            aliases.set_item(k, name)?;
+        }
+    }
+    m.add("ACTION_ALIASES", aliases)?;
+    m.add(
+        "CANONICAL_ACTIONS",
+        PySet::new(m.py(), WORKFLOW.iter().map(|pair| pair.0))?,
+    )?;
     m.add_class::<ModelToolContract>()
 }
 
@@ -714,4 +726,86 @@ fn reject_ambiguous_arguments_before_releasing_frames() {
     ));
     response["output"][0]["arguments"] = json!(r#"{"a":[{"k":1,"\u006b":2}]}"#);
     assert!(matches!(tools.validate_response(&response), Err(Arguments)));
+}
+
+// Follow Codex's exact registered ToolName for MCP. Only XCAGI workflow
+// operations participate in the host's action vocabulary.
+const WORKFLOW: &[(&str, &[&str])] = &[
+    ("view", &[]),
+    ("list", &[]),
+    ("query", &["查找", "查询", "搜索", "search", "find"]),
+    ("create", &["add", "新增", "添加", "create"]),
+    ("update", &["modify", "edit", "更新"]),
+    ("delete", &["删除", "remove", "del"]),
+    (
+        "batch_delete",
+        &["删除批量", "batch-delete", "batch_delete"],
+    ),
+    ("import", &["导入"]),
+    ("export", &["导出"]),
+    ("analyze", &["分析"]),
+    ("extract", &["提取"]),
+    ("preview", &[]),
+    ("execute", &["执行", "exec", "run"]),
+    ("read", &["读取", "读", "read"]),
+    ("write", &["写入", "写", "write"]),
+];
+
+pub fn workflow_action(tool: &str, action: &str, nested: &str) -> String {
+    fn canonical(s: &str) -> Option<&'static str> {
+        WORKFLOW
+            .iter()
+            .find(|(name, aliases)| *name == s || aliases.contains(&s))
+            .map(|x| x.0)
+    }
+    let raw = crate::runtime_receipts::trim(action);
+    if tool.starts_with("mcp__") {
+        return raw.to_owned();
+    }
+    if raw.is_empty() {
+        return "view".to_owned();
+    }
+    let lower = raw.to_lowercase();
+    canonical(&lower)
+        .or_else(|| canonical(&crate::runtime_receipts::trim(nested).to_lowercase()))
+        .map_or(lower, str::to_owned)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(signature=(action, params=None, *, tool_id=""))]
+fn normalize_action(
+    action: &Bound<'_, PyAny>,
+    params: Option<&Bound<'_, PyAny>>,
+    tool_id: &str,
+) -> PyResult<String> {
+    let mcp = tool_id.starts_with("mcp__");
+    if !mcp && !action.is_truthy()? {
+        return Ok("view".into());
+    }
+    let raw = action.str()?;
+    let outer = workflow_action(tool_id, raw.to_str()?, "");
+    if let Some(p) = params.filter(|_| !mcp && !WORKFLOW.iter().any(|(s, _)| *s == outer)) {
+        if p.is_truthy()? {
+            let nested = p.call_method1("get", ("action",))?;
+            if nested.is_truthy()? {
+                return Ok(workflow_action(
+                    tool_id,
+                    raw.to_str()?,
+                    nested.str()?.to_str()?,
+                ));
+            }
+        }
+    }
+    Ok(outer)
+}
+
+#[test]
+fn workflow_names_are_distinct_from_provider_names() {
+    assert_eq!(workflow_action("mcp__sales", " Run ", "delete"), "Run");
+    assert_eq!(workflow_action("sales", "Run", "delete"), "execute");
+    assert_eq!(
+        workflow_action("sales", "other", " 删除批量 "),
+        "batch_delete"
+    );
+    assert_eq!(workflow_action("sales", "", "delete"), "view");
 }

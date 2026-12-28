@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal
 
-from xcagi_core import AIOPEN_OUTPUT, tool_action_policy
+from xcagi_core import AIOPEN_OUTPUT, clone_contract, tool_action_policy
 from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
 from xcagi_core import default_fixture as _default_fixture
 from xcagi_core import receipt_permission as _receipt_permission
@@ -174,12 +174,12 @@ def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> No
         input_schema = tool.get("inputSchema")
         if not isinstance(input_schema, dict):
             input_schema = {"type": "object", "properties": {}}
-        input_schema = deepcopy(input_schema)
+        input_schema = clone_contract(input_schema)
         raw_required = input_schema.get("required")
         required = list(raw_required) if isinstance(raw_required, list) else []
         required_params = [str(item) for item in required]
         risk, idempotent = _aiopen_tool_risk(action)
-        fixture = deepcopy(_SPECIAL_TOOL_CONTRACTS.get(("aiopen", action))) or _default_fixture(
+        fixture = clone_contract(_SPECIAL_TOOL_CONTRACTS.get(("aiopen", action))) or _default_fixture(
             "aiopen", action, input_schema, output_schema
         )
         registered = specs.get(("aiopen", action))
@@ -233,7 +233,7 @@ def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> No
             prior,
             description=description,
             input_schema=input_schema,
-            output_schema=deepcopy(output_schema),
+            output_schema=clone_contract(output_schema),
             required_params=required_params,
             contract_samples=fixture,
         )
@@ -311,12 +311,6 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
     return cached[1]
 
 
-def _contract_action(tool_id: str, action: str, params: dict[str, Any] | None = None) -> str:
-    if tool_id.startswith("mcp__"):
-        return str(action).strip()
-    return _normalize_tool_action(str(action or "view"), params)
-
-
 def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
     input_schemas = {**_SPECIAL_INPUT_SCHEMAS, **workbook_input_schemas()}
     specs: dict[tuple[str, str], ToolActionSpecV2] = {}
@@ -328,7 +322,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
         for action, action_meta in actions.items():
             if not isinstance(action_meta, dict):
                 continue
-            normalized_action = _contract_action(tool_id, action)
+            normalized_action = _normalize_tool_action(action, tool_id=tool_id)
             identity = (tool_id, normalized_action)
             if identity in specs:
                 raise ValueError(f"Duplicate capability identity: {tool_id}.{normalized_action}")
@@ -343,7 +337,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 identity,
                 declared_output if isinstance(declared_output, dict) else _DEFAULT_OUTPUT_SCHEMA,
             )
-            input_schema = deepcopy(input_schema)
+            input_schema = clone_contract(input_schema)
             required_params.extend(str(x) for x in input_schema.get("required") or [])
             required_params = list(dict.fromkeys(required_params))
             input_schema["required"] = list(required_params)
@@ -380,19 +374,19 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 action=normalized_action,
                 description=description,
                 input_schema=input_schema,
-                output_schema=deepcopy(output_schema),
+                output_schema=clone_contract(output_schema),
                 timeout_seconds=int(action_meta.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS),
                 retry=dict(action_meta.get("retry") or DEFAULT_RETRY),
                 required_params=required_params,
                 availability=str(
                     action_meta.get("availability") or tool_meta.get("availability") or "shared"
                 ),
-                contract_samples=deepcopy(contract_samples),
+                contract_samples=clone_contract(contract_samples),
                 version=str(action_meta.get("version") or "2"),
                 owner_mod_id=str(
                     action_meta.get("owner_mod_id") or tool_meta.get("owner_mod_id") or ""
                 ),
-                policy=deepcopy(access.pop("policy")),
+                policy=clone_contract(access.pop("policy")),
                 **access,
             )
             specs[identity] = spec
@@ -401,7 +395,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
 
 def get_tool_action_spec(tool_id: str, action: str) -> ToolActionSpecV2 | None:
     normalized_tool_id = str(tool_id or "").strip()
-    normalized_action = _contract_action(normalized_tool_id, action)
+    normalized_action = _normalize_tool_action(action, tool_id=normalized_tool_id)
     specs = build_tool_specs_v2(tool_id=normalized_tool_id)
     return specs.get((normalized_tool_id, normalized_action))
 
@@ -505,7 +499,7 @@ def validate_tool_result(
     result: dict[str, Any] | None,
 ) -> ToolValidationResult:
     normalized_tool_id = str(tool_id or "").strip()
-    normalized_action = _contract_action(normalized_tool_id, action)
+    normalized_action = _normalize_tool_action(action, tool_id=normalized_tool_id)
     spec = get_tool_action_spec(normalized_tool_id, normalized_action)
     if spec is None:
         return _unknown_action(normalized_tool_id, normalized_action)
@@ -571,7 +565,7 @@ def validate_tool_call(
             error_code="schema_validation_failed",
             message="工具参数必须是 object",
         )
-    normalized_action = _contract_action(normalized_tool_id, action, params)
+    normalized_action = _normalize_tool_action(action, params, tool_id=normalized_tool_id)
     spec = resolved_spec or get_tool_action_spec(normalized_tool_id, normalized_action)
     if spec is None or (spec.tool_id, spec.action) != (normalized_tool_id, normalized_action):
         return _unknown_action(normalized_tool_id, normalized_action)

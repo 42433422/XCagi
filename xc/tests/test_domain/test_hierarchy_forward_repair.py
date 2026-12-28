@@ -269,6 +269,16 @@ def test_no_effect_proof_must_be_definitive_consistent_and_bound(change):
     rejects("hierarchy_replacement_unsafe", lambda: repair(original(), {"original_call": call}))
 
 
+def test_equal_aliases_cannot_hide_numeric_substitutions_in_no_effect_proof():
+    first = failed_call()
+    flag, execution = failed_call(), failed_call()
+    flag["receipt"]["definitive_failure"] = 1
+    execution["receipt"]["execution"]["committed"] = 0
+    for alias in (failed_call(version=True), flag, execution):
+        assert first == alias
+        rejects("hierarchy_replacement_unsafe", lambda alias=alias: repair(original(), {"a": first, "b": alias}))
+
+
 def test_missing_or_conflicting_alias_evidence_cannot_authorize_repair():
     previous, first = original(), failed_call()
     rejects("hierarchy_replacement_unsafe", lambda: repair(previous, {}))

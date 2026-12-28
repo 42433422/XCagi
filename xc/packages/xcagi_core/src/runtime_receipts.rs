@@ -31,7 +31,7 @@ fn exact(pattern: &str) -> Regex {
     Regex::new(&format!(r"\A(?:{body})\z")).expect("literal receipt grammar")
 }
 
-fn trim(value: &str) -> &str {
+pub(crate) fn trim(value: &str) -> &str {
     value.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
@@ -126,13 +126,13 @@ pub fn employee_brief(message: &str) -> Option<(&str, String)> {
     Some((trim(matched.get(1)?.as_str()), brief))
 }
 
-enum Binding {
+pub(crate) enum Binding {
     Complete,
     Failed,
     Display,
 }
 
-fn bound_ids<R: Record>(row: &R, receipt: &R, mode: Binding) -> Result<bool, R::Error> {
+pub(crate) fn bound_ids<R: Record>(row: &R, receipt: &R, mode: Binding) -> Result<bool, R::Error> {
     for (parent, key) in [("child_run_id", "run_id"), ("child_task_id", "task_id")] {
         let actual = receipt.field(key)?;
         if matches!(mode, Binding::Display) && !actual.truthy()? {
