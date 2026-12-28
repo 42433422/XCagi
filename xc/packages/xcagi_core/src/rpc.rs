@@ -10,9 +10,10 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, Sender},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -329,15 +330,13 @@ impl Client {
             .map_err(|_| io::ErrorKind::ConnectionAborted)?
             .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
-    pub fn read_turn(&self, thread: &str, turn: &str, attempt: usize) -> io::Result<TurnRead> {
-        if thread.trim().is_empty() || turn.trim().is_empty() || attempt > 2 {
-            return Ok(TurnRead::Missing);
+    pub fn terminal_read(self: &Arc<Self>, budget: Duration) -> TerminalRead {
+        TerminalRead {
+            client: Arc::clone(self),
+            deadline: Instant::now() + budget.min(Duration::from_secs(5)),
+            state: Mutex::new(ReadState::Ready),
+            changed: Condvar::new(),
         }
-        let data = self.reply(
-            "thread/read",
-            json!({"threadId":thread,"includeTurns":true}),
-        )?;
-        original_turn(&data, thread, turn, attempt)
     }
     pub fn call(&self, method: &str, params: Value) -> io::Result<Value> {
         let data = self.reply(method, params)?;
@@ -427,6 +426,9 @@ impl Client {
     }
     /// Validate exactly one JSON value without rounding numbers from the host.
     pub fn request(&self, method: &str, params: &str) -> io::Result<Inbox<Vec<u8>>> {
+        Ok(self.send_request(method, params)?.1)
+    }
+    fn send_request(&self, method: &str, params: &str) -> io::Result<(u64, Inbox<Vec<u8>>)> {
         if params.contains(['\r', '\n']) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -444,8 +446,132 @@ impl Client {
             self.close();
             return Err(err);
         }
-        Ok(rx)
+        Ok((id, rx))
     }
+}
+
+#[derive(PartialEq)]
+enum ReadState {
+    Ready,
+    Waiting,
+    Sent(u64),
+    Closed,
+}
+
+/// The optional snapshot belongs to exactly one turn. Closing its waiter must
+/// never interrupt another RPC or cause the owner to replay the original task.
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "xcagi_core", frozen))]
+pub struct TerminalRead {
+    client: Arc<Client>,
+    deadline: Instant,
+    state: Mutex<ReadState>,
+    changed: Condvar,
+}
+
+impl TerminalRead {
+    pub fn cancel(&self) {
+        let prior = std::mem::replace(&mut *self.state.lock().unwrap(), ReadState::Closed);
+        if let ReadState::Sent(id) = prior {
+            self.client.router.lock().unwrap().pending.remove(&id);
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn resolve(&self, thread: &str, turn: &str) -> io::Result<TurnRead> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if *state != ReadState::Ready || thread.trim().is_empty() || turn.trim().is_empty() {
+                return Ok(TurnRead::Missing);
+            }
+            *state = ReadState::Waiting;
+        }
+        let result = self.read(thread, turn);
+        self.cancel();
+        result
+    }
+
+    fn read(&self, thread: &str, turn: &str) -> io::Result<TurnRead> {
+        let request = json!({"threadId":thread,"includeTurns":true}).to_string();
+        for attempt in 0.. {
+            if Instant::now() >= self.deadline || *self.state.lock().unwrap() == ReadState::Closed {
+                break;
+            }
+            // Do not hold the cancellation mutex while writing to a child.
+            let (id, inbox) = self.client.send_request("thread/read", &request)?;
+            {
+                let mut state = self.state.lock().unwrap();
+                if *state == ReadState::Closed {
+                    self.client.router.lock().unwrap().pending.remove(&id);
+                    break;
+                }
+                *state = ReadState::Sent(id);
+            }
+            let Ok(Some(data)) =
+                inbox.recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            let reply = original_turn(&data, thread, turn, attempt)?;
+            let mut state = self.state.lock().unwrap();
+            if *state == ReadState::Closed || Instant::now() >= self.deadline {
+                break;
+            }
+            let TurnRead::Retry(delay) = reply else {
+                return Ok(reply);
+            };
+            if delay >= self.deadline.saturating_duration_since(Instant::now()) {
+                break;
+            }
+            *state = ReadState::Waiting;
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, delay, |s| *s == ReadState::Waiting)
+                .unwrap();
+            if *state == ReadState::Closed {
+                break;
+            }
+        }
+        Ok(TurnRead::Missing)
+    }
+}
+
+#[test]
+fn cancelled_snapshot_drops_only_its_own_reply() {
+    let client = Arc::new(Client::default());
+    let read = client.terminal_read(Duration::from_secs(1));
+    let (id, expired) = client
+        .router
+        .lock()
+        .unwrap()
+        .reserve("thread/read".into())
+        .unwrap();
+    let (live, pending) = client
+        .router
+        .lock()
+        .unwrap()
+        .reserve("turn/interrupt".into())
+        .unwrap();
+    *read.state.lock().unwrap() = ReadState::Sent(id);
+    read.cancel();
+    assert!(expired.try_recv().is_err());
+    for id in [id, live] {
+        client
+            .router
+            .lock()
+            .unwrap()
+            .route(json!({"id":id,"result":{}}).to_string().into_bytes())
+            .unwrap();
+    }
+    assert!(pending.try_recv().unwrap().is_some());
+    assert_eq!(read.resolve("t", "a").unwrap(), TurnRead::Missing);
+    assert_eq!(
+        client
+            .terminal_read(Duration::ZERO)
+            .resolve("t", "a")
+            .unwrap(),
+        TurnRead::Missing
+    );
+    assert_eq!(client.router.lock().unwrap().serial, live);
 }
 
 #[cfg(feature = "python")]
@@ -459,11 +585,7 @@ mod python {
         prelude::*,
         types::PyBytes,
     };
-    use std::{
-        ffi::OsString,
-        path::PathBuf,
-        time::{Duration, Instant},
-    };
+    use std::{ffi::OsString, path::PathBuf};
 
     impl From<RouteError> for PyErr {
         fn from(err: RouteError) -> Self {
@@ -474,6 +596,32 @@ mod python {
                 }
                 RouteError::Invalid => PyValueError::new_err("Invalid runtime frame"),
             }
+        }
+    }
+
+    #[pymethods]
+    impl TerminalRead {
+        fn receive<'py>(
+            &self,
+            py: Python<'py>,
+            thread: &str,
+            turn: &str,
+            error: &Bound<'py, PyAny>,
+        ) -> PyResult<Option<Bound<'py, PyAny>>> {
+            use pyo3::types::IntoPyDict;
+            match py.detach(|| self.resolve(thread, turn))? {
+                TurnRead::Foreign => Err(PyErr::from_value(error.call(
+                    ("xiaox_scope_mismatch", "Readback belongs to another thread"),
+                    Some(&[("outcome_unknown", true)].into_py_dict(py)?),
+                )?)),
+                TurnRead::Terminal(raw) => {
+                    Ok(Some(py.import("json")?.call_method1("loads", (raw,))?))
+                }
+                TurnRead::Missing | TurnRead::Retry(_) => Ok(None),
+            }
+        }
+        fn close(&self) {
+            self.cancel();
         }
     }
 
@@ -569,27 +717,11 @@ mod python {
             })?;
             Ok(Mailbox(Mutex::new(inbox)))
         }
-        fn read_turn<'py>(
-            &self,
-            py: Python<'py>,
-            thread: &str,
-            turn: &str,
-            attempt: usize,
-            error: &Bound<'py, PyAny>,
-        ) -> PyResult<(Option<f64>, Option<Bound<'py, PyAny>>)> {
-            use pyo3::types::IntoPyDict;
-            match py.detach(|| self.0.read_turn(thread, turn, attempt))? {
-                TurnRead::Foreign => Err(PyErr::from_value(error.call(
-                    ("xiaox_scope_mismatch", "Readback belongs to another thread"),
-                    Some(&[("outcome_unknown", true)].into_py_dict(py)?),
-                )?)),
-                TurnRead::Retry(wait) => Ok((Some(wait.as_secs_f64()), None)),
-                TurnRead::Terminal(raw) => Ok((
-                    None,
-                    Some(py.import("json")?.call_method1("loads", (raw,))?),
-                )),
-                TurnRead::Missing => Ok((None, None)),
-            }
+        fn terminal_read(&self, timeout: f64) -> PyResult<TerminalRead> {
+            Ok(self.0.terminal_read(
+                Duration::try_from_secs_f64(timeout)
+                    .map_err(|_| PyValueError::new_err("Invalid timeout"))?,
+            ))
         }
         fn handshake(&self, py: Python<'_>, workspace: bool) -> io::Result<bool> {
             py.detach(|| self.0.handshake(workspace))

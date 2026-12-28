@@ -181,10 +181,7 @@ pub(crate) fn receipt_agreement<'py>(
     Ok(Some(state))
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
-    (1..=160).contains(&id.len()) && id.bytes().all(valid)
-}
+use crate::manifest::valid_id;
 
 #[pyfunction]
 fn verified_files<'py>(

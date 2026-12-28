@@ -59,10 +59,14 @@ def thread():
       "updatedAt":1,"cwd":os.getcwd(),"ephemeral":False,"modelProvider":"xcmax_gateway",
       "preview":"","source":"unknown","status":{"type":"idle"},"turns":[]}
 read_count = 0
+late_snapshot = None
 for line in sys.stdin:
     msg = json.loads(line)
     with log.open("a") as out:
         out.write(json.dumps(msg) + "\\n")
+    if late_snapshot:
+        send(late_snapshot)
+        late_snapshot = None
     method = msg.get("method")
     if method == "initialize":
         reply(userAgent="xiaox/0.171.0")
@@ -94,7 +98,7 @@ for line in sys.stdin:
             item("item/agentMessage/delta", itemId="message-1", delta=draft)
             if mode == "delta-only":
                 finish()
-        elif mode == "late-message":
+        elif mode in ("late-message", "delayed-snapshot"):
             item("item/started", item=message(""))
             finish()
         elif mode == "approval":
@@ -108,7 +112,10 @@ for line in sys.stdin:
         read_count += 1
         pending = mode == "still-running-receipt" or (mode == "late-terminal-receipt" and read_count == 1)
         saved["turns"] = [turn("inProgress" if pending else "completed", message("readback reply"))]
-        reply(thread=saved)
+        if mode == "delayed-snapshot":
+            late_snapshot = {"id":msg["id"], "result":{"thread":saved}}
+        else:
+            reply(thread=saved)
     elif msg.get("id") == "approval-1":
         finish()
 """.replace("LOG_PATH", repr(str(log)))

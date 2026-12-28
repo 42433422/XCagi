@@ -15,17 +15,17 @@ import sys
 import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
+    Compaction,
     RuntimeRouter,
     TurnItems,
     TurnMessages,
-    compact_notice,
     notice_scope,
     project_notice,
     thread_binding,
@@ -96,6 +96,7 @@ class XiaoxTransportConfig:
     timeout_seconds: float = 60.0
     turn_timeout_seconds: float = 180.0
     native_workspace: bool = False
+    _policy: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not Path(self.runtime_root).is_absolute():
@@ -105,15 +106,17 @@ class XiaoxTransportConfig:
             for v in (self.scope_id, self.model, self.provider_token, self.mcp_token)
         ):
             raise ValueError("Xiaox requires an explicit scope, model and scoped credentials")
-        _endpoint(self.provider_url, loopback_only=True)
-        _endpoint(self.mcp_url, loopback_only=False)
-        if type(self.context_window) is not int or self.context_window <= 0:
-            raise ValueError("Xiaox context capacity must be supplied by the model route")
-        limit = self.auto_compact_token_limit
-        if limit is not None and (type(limit) is not int or not 0 < limit < self.context_window):
-            raise ValueError("Xiaox compaction threshold must fit the model context")
-        if not self.mcp_tools or len(set(self.mcp_tools) & set(XIAOX_TOOL_NAMES)) != len(self.mcp_tools):
-            raise ValueError("Xiaox may only expose the controlled business bridge tools")
+        # Freeze exactly the tool list checked by the native launcher.
+        object.__setattr__(self, "mcp_tools", tuple(self.mcp_tools or ()))
+        sizes = (self.context_window, self.auto_compact_token_limit)
+        if self.context_window is None or any(type(n) is not int or n < 0 for n in sizes if n is not None):
+            raise ValueError("Xiaox context sizes must be unsigned integers")
+        policy = wire_config(
+            self.model, self.context_window, self.auto_compact_token_limit,
+            _endpoint(self.provider_url, loopback_only=True),
+            _endpoint(self.mcp_url, loopback_only=False), self.mcp_tools, self.native_workspace,
+        )
+        object.__setattr__(self, "_policy", policy)
         for value in (self.timeout_seconds, self.turn_timeout_seconds):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Xiaox timeouts must be positive and finite")
@@ -212,13 +215,7 @@ class XiaoxTransport:
                     "xiaox_scope_invalid", "Runtime directory is not isolated"
                 )
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        cfg = self.config
-        policy = wire_config(
-            cfg.model, cfg.context_window, cfg.auto_compact_token_limit,
-            _endpoint(cfg.provider_url, loopback_only=True),
-            _endpoint(cfg.mcp_url, loopback_only=False), cfg.mcp_tools, cfg.native_workspace,
-        )
-        _write_private(self.runtime_dir / "config.toml", policy)
+        _write_private(self.runtime_dir / "config.toml", self.config._policy)
         return self.runtime_dir / "launch.json"
 
     async def __aenter__(self) -> XiaoxTransport:
@@ -329,7 +326,7 @@ class XiaoxTransport:
         self._streaming = True
         return client, subscription
 
-    async def _next_notice(self, client, subscription, project, turn, state):
+    async def _next_notice(self, client, subscription, project):
         # The turn deadline, not the short RPC timeout, covers real model latency.
         notice = await self._call(
             client.next_notification, subscription, timeout=self.config.turn_timeout_seconds, outcome_unknown=True
@@ -337,7 +334,7 @@ class XiaoxTransport:
         if notice is None:
             raise XiaoxTransportError("xiaox_connection_lost", "Notification EOF", outcome_unknown=True)
         try:
-            return project(self.thread_id, turn, state, notice["method"], notice["params"])
+            return project(notice["method"], notice["params"])
         except (TypeError, ValueError) as exc:
             code = str(exc) if isinstance(exc, ValueError) else "xiaox_invalid_event"
             raise XiaoxTransportError(code, "Invalid runtime notification", outcome_unknown=True) from exc
@@ -372,25 +369,19 @@ class XiaoxTransport:
 
     async def _read_terminal_turn(self, turn_id: str) -> dict[str, Any] | None:
         """Read the original scoped turn, never start a second execution."""
+        timeout = min(self.config.timeout_seconds, 5.0)
+        read = self._client._router.terminal_read(timeout)
         try:
-            async with asyncio.timeout(min(self.config.timeout_seconds, 5.0)):
-                attempt = 0
-                while True:
-                    delay, terminal = await self._call(
-                        self._client._router.read_turn,
-                        self.thread_id, turn_id, attempt, XiaoxTransportError,
-                        outcome_unknown=True,
-                    )
-                    if delay is None:
-                        return terminal
-                    await asyncio.sleep(delay)
-                    attempt += 1
+            return await self._call(
+                read.receive, self.thread_id, turn_id, XiaoxTransportError,
+                timeout=timeout, outcome_unknown=True,
+            )
         except XiaoxTransportError as exc:
             if exc.code == "xiaox_scope_mismatch":
                 raise
-        except TimeoutError:
-            pass
-        return None
+            return None
+        finally:
+            read.close()
 
     def _event(self, method, payload, **extra):
         return dict(method=method, thread_id=self.thread_id, turn_id=self.turn_id, payload=payload, **extra)
@@ -440,10 +431,11 @@ class XiaoxTransport:
                     raise XiaoxTransportError(
                         "xiaox_invalid_event", "Runtime started an invalid turn", outcome_unknown=True
                     ) from exc
+                project = partial(project_notice, self.thread_id, self.turn_id, observations)
                 yield self._event("turn/started", payload)
                 while True:
                     try:
-                        event = await self._next_notice(client, subscription, project_notice, self.turn_id, observations)
+                        event = await self._next_notice(client, subscription, project)
                     except XiaoxTransportError as exc:
                         if exc.code not in {"xiaox_connection_lost", "xiaox_request_failed", "xiaox_timeout"}:
                             raise
@@ -514,21 +506,15 @@ class XiaoxTransport:
     async def compact_thread(self) -> dict[str, str]:
         """Force compaction and observe completion, not merely its ACK."""
         client, subscription = self._subscribe()
-        compact_turn = compact_item_id = ""
+        project = Compaction(self.thread_id).notice
         completed = False
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 await self._call(client.request, "thread/compact/start", {"threadId": self.thread_id}, outcome_unknown=True)
-                while True:
-                    compact_turn, compact_item_id, completed = await self._next_notice(
-                        client, subscription, compact_notice, compact_turn, compact_item_id
-                    )
-                    if completed:
-                        return {
-                            "thread_id": self.thread_id,
-                            "turn_id": compact_turn,
-                            "item_id": compact_item_id,
-                        }
+                while (receipt := await self._next_notice(client, subscription, project)) is None:
+                    pass
+                completed = True
+                return receipt
         except TimeoutError:
             raise XiaoxTransportError(
                 "xiaox_timeout",

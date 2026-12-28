@@ -205,6 +205,9 @@ def test_environment_and_configuration_do_not_inherit_host_authority(config, mon
         {"mcp_tools": ("api_call",)},
         {"mcp_tools": ("execute_action", "execute_action")},
         {"context_window": 0},
+        {"context_window": True},
+        {"auto_compact_token_limit": 32768},
+        {"auto_compact_token_limit": 0},
         {"scope_id": ""},
     ],
 )
@@ -776,3 +779,28 @@ def test_native_workspace_pins_permissions_and_rejects_expanded_sandbox(config):
     assert wire_thread_id("/task", "m", dict(reply, activePermissionProfile=None), True) is None
     for patch in ({"networkAccess": True}, {"writableRoots": ["/"]}, {"excludeSlashTmp": False}):
         assert wire_thread_id("/task", "m", dict(reply, sandbox={**sandbox, **patch}), True) is None
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_snapshot_can_expire_without_stealing_the_next_reply(config, fake_runtime, cancel):
+    async with _started(config, fake_runtime) as (runtime, log):
+        owner = runtime._client
+        async with aclosing(runtime.stream_turn("delayed-snapshot")) as stream:
+            assert (await anext(stream))["method"] == "turn/started"
+            assert (await anext(stream))["method"] == "item/started"
+            assert (await anext(stream))["terminal_readback_pending"]
+            if not cancel:
+                runtime.config = replace(runtime.config, timeout_seconds=0.25)
+            pending = asyncio.create_task(anext(stream))
+            async with asyncio.timeout(2):
+                while '"thread/read"' not in log.read_text():
+                    await asyncio.sleep(0.01)
+                if cancel:
+                    pending.cancel()
+                with pytest.raises(asyncio.CancelledError if cancel else StopAsyncIteration):
+                    await pending
+        assert runtime._client is owner and not runtime._streaming
+        runtime.config = config
+        # The peer sends the old snapshot immediately before this acknowledgement.
+        assert (await runtime.compact_thread())["item_id"] == "compact-1"
+        assert _methods(log).count("thread/read") == _methods(log).count("turn/start") == 1

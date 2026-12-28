@@ -141,6 +141,8 @@ impl View for Obj<'_> {
             return Ok(None);
         };
         cached!(obj, get_item, key;
+            checks artifact_id sha256 draft_sha256 evidence child_results calls child_run_id xiaox_result reply_completed
+            candidate_id policy_version strategy_digest basis_digest
             threadId turnId itemId item turn id status type content text input tools prompt
             previous_response_id usage prompt_tokens completion_tokens input_tokens output_tokens
             total_tokens _native_context_config generation window compact_at route_identity

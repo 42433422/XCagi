@@ -44,11 +44,9 @@ pub mod employee_catalog;
 pub mod employee_spawn;
 pub mod employee_wait;
 pub mod envelopes;
-#[cfg(feature = "python")]
-mod evaluation;
+pub mod evaluation;
 pub mod events;
-#[cfg(feature = "python")]
-mod evolution;
+pub mod evolution;
 pub mod execution;
 pub mod executor;
 pub mod failure;
@@ -59,14 +57,11 @@ pub mod goal_receipts;
 #[cfg(feature = "python")]
 mod hierarchy;
 pub mod history;
-#[cfg(feature = "python")]
-mod host;
+pub mod host;
 pub mod input_schemas;
-#[cfg(feature = "python")]
-mod learning;
+pub mod learning;
 pub mod lifecycle;
-#[cfg(feature = "python")]
-mod manifest;
+pub mod manifest;
 pub mod mcp;
 pub mod memory;
 pub mod memory_graph;
@@ -83,8 +78,7 @@ pub mod progress;
 #[cfg(feature = "python")]
 mod projection;
 pub mod provider;
-#[cfg(feature = "python")]
-mod quality;
+pub mod quality;
 pub mod queue;
 pub mod queue_state;
 pub mod recall;
@@ -407,7 +401,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EMPLOYEE_TOOLS_JSON", employee_catalog::TOOLS)?;
     m.add_function(wrap_pyfunction!(employee_catalog::employee_models, m)?)?;
     m.add_function(wrap_pyfunction!(recovery::python::project_notice, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery::python::compact_notice, m)?)?;
+    m.add_class::<recovery::Compaction>()?;
     m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)
 }
 

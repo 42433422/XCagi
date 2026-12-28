@@ -394,13 +394,19 @@ pub fn wire_config(
     workspace: bool,
 ) -> Result<String, &'static str> {
     use std::fmt::Write;
+    if window == 0 {
+        return Err("Xiaox context capacity must be supplied by the model route");
+    }
+    if limit.is_some_and(|limit| limit == 0 || limit >= window) {
+        return Err("Xiaox compaction threshold must fit the model context");
+    }
     let mut seen = std::collections::HashSet::new();
     if tools.is_empty()
         || tools
             .iter()
             .any(|name| crate::mcp::BRIDGE.get(name).is_none() || !seen.insert(name))
     {
-        return Err("Invalid bridge tool list");
+        return Err("Xiaox may only expose the controlled business bridge tools");
     }
     // JSON strings are TOML basic strings except for the unescaped DEL byte.
     let quote = |s: &str| Value::from(s).to_string().replace('\x7f', "\\u007f");
@@ -483,6 +489,17 @@ default_tools_approval_mode = "prompt"
         .unwrap();
     }
     Ok(config)
+}
+
+#[test]
+fn native_config_validates_context_and_bridge_before_launch() {
+    let policy =
+        |window, limit, tools| wire_config("model", window, limit, "provider", "mcp", tools, false);
+    for (window, limit) in [(0, None), (128, Some(0)), (128, Some(128))] {
+        assert!(policy(window, limit, vec!["execute_read".into()]).is_err());
+    }
+    assert!(policy(128, None, vec!["execute_read".into(); 2]).is_err());
+    assert!(policy(128, None, vec!["execute_read".into()]).is_ok());
 }
 
 #[cfg(feature = "python")]

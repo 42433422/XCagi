@@ -253,6 +253,89 @@ fn an_interrupted_tool_is_observed_but_only_a_unique_final_item_can_settle_it() 
     assert!(items.unsettled());
 }
 
+/// Codex v2 reports ContextCompaction as an item, separately from the
+/// start acknowledgement. Only a successful terminal for that turn commits it.
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "xcagi_core"))]
+pub struct Compaction {
+    thread: String,
+    turn: String,
+    item: String,
+    done: bool,
+}
+
+impl Compaction {
+    pub fn new(thread: String) -> Self {
+        Self {
+            thread,
+            turn: String::new(),
+            item: String::new(),
+            done: false,
+        }
+    }
+
+    pub fn accept<V: View>(
+        &mut self,
+        method: &str,
+        payload: &V,
+    ) -> Result<Result<bool, &'static str>, V::Error> {
+        const INVALID: &str = "xiaox_invalid_event";
+        let fields = Fields::parse(payload)?;
+        if self.done || self.thread.trim().is_empty() {
+            return Ok(Err(INVALID));
+        }
+        match fields.scope(&self.thread, &self.turn) {
+            Err(code) => return Ok(Err(code)),
+            Ok(id) if self.turn.is_empty() => self.turn = id.to_owned(),
+            _ => {}
+        }
+        if method == "item/completed" {
+            let Some(row) = fields.item.filter(View::is_object) else {
+                return Ok(Err(INVALID));
+            };
+            if row.field("type")?.string() == Some("contextCompaction") {
+                let value = row.field("id")?;
+                let Some(id) = value.string() else {
+                    return Ok(Err(INVALID));
+                };
+                if id.chars().count() > 256 || (!self.item.is_empty() && self.item != id) {
+                    return Ok(Err(INVALID));
+                }
+                id.clone_into(&mut self.item);
+            }
+        } else if method == "turn/completed" {
+            let Some(row) = fields.record.filter(View::is_object) else {
+                return Ok(Err(INVALID));
+            };
+            if self.item.is_empty() || row.field("status")?.string() != Some("completed") {
+                return Ok(Err("xiaox_compaction_failed"));
+            }
+            self.done = true;
+        }
+        Ok(Ok(self.done))
+    }
+
+    pub fn receipt(&self) -> Option<[(&'static str, &str); 3]> {
+        self.done.then_some([
+            ("thread_id", &self.thread),
+            ("turn_id", &self.turn),
+            ("item_id", &self.item),
+        ])
+    }
+}
+
+#[test]
+fn compaction_requires_its_own_item_and_final_turn() {
+    use serde_json::json;
+    let mut state = Compaction::new("t".into());
+    let step = json!({"threadId":"t","turnId":"a","item":{"id":"i","type":"contextCompaction"}});
+    let end = json!({"threadId":"t","turn":{"id":"a","status":"completed"}});
+    assert_eq!(state.accept("item/completed", &&step).unwrap(), Ok(false));
+    assert!(state.receipt().is_none());
+    assert_eq!(state.accept("turn/completed", &&end).unwrap(), Ok(true));
+    assert_eq!(state.receipt().unwrap()[2].1, "i");
+    assert!(state.accept("turn/completed", &&end).unwrap().is_err());
+}
+
 #[cfg(feature = "python")]
 pub(crate) mod python {
     use super::*;
@@ -309,39 +392,24 @@ pub(crate) mod python {
         Ok(Some(event))
     }
 
-    #[pyfunction]
-    pub fn compact_notice(
-        thread: &str,
-        expected: &str,
-        mut item: String,
-        method: &str,
-        payload: &Bound<'_, PyDict>,
-    ) -> PyResult<(String, String, bool)> {
-        let turn = notice_scope(thread, expected, payload)?;
-        let done = method == "turn/completed";
-        if method == "item/completed" {
-            let value = dict_field!(payload, "item");
-            let row = value.cast::<PyDict>()?;
-            if dict_field!(row, "type").extract::<&str>().ok() == Some("contextCompaction") {
-                let id = dict_field!(row, "id");
-                let id: &str = id.extract()?;
-                if id.chars().count() > 256 || (!item.is_empty() && item != id) {
-                    return Err(PyValueError::new_err(INVALID));
-                }
-                item = id.to_owned();
-            }
+    #[pymethods]
+    impl Compaction {
+        #[new]
+        fn from_thread(thread: String) -> Self {
+            Self::new(thread)
         }
-        if done {
-            let value = dict_field!(payload, "turn");
-            if item.is_empty()
-                || dict_field!(value.cast::<PyDict>()?, "status")
-                    .extract::<&str>()
-                    .ok()
-                    != Some("completed")
-            {
-                return Err(PyValueError::new_err("xiaox_compaction_failed"));
-            }
+
+        fn notice<'py>(
+            &mut self,
+            method: &str,
+            payload: &Bound<'py, PyDict>,
+        ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            use pyo3::types::IntoPyDict;
+            self.accept(method, payload.as_any())?
+                .map_err(PyValueError::new_err)?;
+            self.receipt()
+                .map(|receipt| receipt.into_py_dict(payload.py()))
+                .transpose()
         }
-        Ok((turn, item, done))
     }
 }
