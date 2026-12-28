@@ -15,10 +15,8 @@ macro_rules! dict_field {
 
 pub mod actionable;
 pub mod admission;
-#[cfg(feature = "python")]
-mod agent_thread;
-#[cfg(feature = "python")]
-mod agent_turn;
+pub mod agent_thread;
+pub mod agent_turn;
 #[cfg(feature = "python")]
 mod arguments;
 pub mod attention;
@@ -101,8 +99,7 @@ pub mod plan;
 mod progress;
 #[cfg(feature = "python")]
 mod projection;
-#[cfg(feature = "python")]
-mod provider;
+pub mod provider;
 #[cfg(feature = "python")]
 mod quality;
 pub mod queue;

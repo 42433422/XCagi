@@ -73,6 +73,7 @@ from app.domain.task_lifecycle.react_progress import (
     requires_actions,
     review_signature,
 )
+from app.domain.task_lifecycle.results import StepOutputs
 from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
 from app.infrastructure.xiaox import lifecycle
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
@@ -1363,15 +1364,9 @@ async def run_xiaox_agent(
                     limits = binding.run.metadata["xiaox_runtime"][CONTROL_KEY]["limits"]
                     max_turns = limits["execution"] + limits["repair"]
 
-                    def refresh_lease() -> None:
+                    def refresh_lease() -> dict[str, Any]:
                         with observe_read_completion(run_id):
-                            store.observe_model_turn(grant.model_token)
-
-                    def prior_item(turn_id, identity, item):
-                        ledger = store.get(run_id).metadata.get("lifecycle") or {}
-                        previous = (ledger.get("turns") or {}).get(turn_id, {})
-                        prior = (previous.get("items") or {}).get(identity, {})
-                        return prior.get("type") == item.get("type"), lifecycle.native_snapshot_item_terminal(item)
+                            return store.observe_model_turn(grant.model_token)
 
                     for attempt in range(max_turns):
 
@@ -1438,7 +1433,7 @@ async def run_xiaox_agent(
                                         "原生事件传输中断，原业务效果待核对",
                                         outcome_unknown=True,
                                     ) from None
-                                method = turn.observe(event, refresh_lease, prior_item, XiaoxBindingError)
+                                method = turn.observe(event, refresh_lease, XiaoxBindingError)
                                 if method in lifecycle.METHODS:
                                     # Commit native identity and monotonic lifecycle facts
                                     # before projecting text or progress to any consumer.
@@ -1504,7 +1499,7 @@ async def run_xiaox_agent(
                             break
                         # No delta-only message or unfinished tool can authorize an answer.
                         completed = store.get(run_id).run.metadata["xiaox_runtime"]
-                        if lifecycle.native_item_completion_missing(completed) or (output := turn.response()) is None:
+                        if (output := turn.response(completed)) is None:
                             result["native_item_completion_missing"] = True
                             break
                         public_text = output
@@ -1518,20 +1513,12 @@ async def run_xiaox_agent(
                                 generation=generation,
                             )
                         progress = binding.run.metadata["xiaox_runtime"]
-                        received_feedback = (progress.get("user_feedback_window") or {}).get("received")
-                        if received_feedback:
-                            public_text = ""  # Never publish the superseded answer.
-                        if (
-                            outcomes.model_unsettled(progress)
-                            or runtime_budget_stop_reason(progress)
-                            or progress.get("waiting_input")
-                            or any(
-                                outcomes.receipt_state(row) in (outcomes.WAITING_STATES | outcomes.ACTIVE_STATES | {"unknown"})
-                                for row in rows
-                            )
-                        ):
+                        action, superseded = turn.follow_up(progress, rows, StepOutputs)
+                        if superseded:
+                            public_text = ""
+                        if action == "hold":
                             break
-                        if received_feedback:
+                        if action == "resume":
                             # Refresh this thread from durable answers after the native turn closes.
                             goal_feedback = None
                             text = _input_text(

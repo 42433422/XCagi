@@ -555,7 +555,7 @@ class XiaoxBindingStore:
             raise XiaoxBindingError("token_invalid", "运行凭据不属于此调用通道")
         return binding
 
-    def observe_model_turn(self, token: str) -> None:
+    def observe_model_turn(self, token: str) -> dict[str, Any]:
         """Poll live authority and project child time without taking a publication lock."""
         binding = self._token_binding(token, "model")
         run, metadata = binding.run, binding.metadata
@@ -564,6 +564,7 @@ class XiaoxBindingStore:
         fold_runtime_time(self.repository, run, metadata, initialize=False)
         self._validate_grant(run, metadata, None)
         self._check_model_stop(metadata)
+        return metadata
 
     @staticmethod
     def _check_model_stop(metadata: dict[str, Any]) -> None:

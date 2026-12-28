@@ -91,17 +91,8 @@ def test_expired_parent_deadline_blocks_network_and_reservation(gateway):
 
 
 def test_cancellation_between_retries_stops_before_second_provider_attempt(gateway):
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-
     client, store, calls, _, app = gateway
-    original = store.authenticate
-
-    def authenticate(token, audience="mcp"):
-        if calls:
-            raise XiaoxBindingError("cancelled", "task stopped")
-        return original(token, audience)
-
-    store.authenticate = authenticate
+    store.revoke_when(lambda: calls, "task stopped")
     provider.mock(app, calls, lambda _: httpx.Response(429, headers={"retry-after": "0"}))
     assert post(client).status_code == 409 and len(calls) == 1
     assert ledger.get_model_wallet("71")["balance_units"] == 100

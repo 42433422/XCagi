@@ -148,7 +148,7 @@ fn bound_ids(row: &Dict<'_>, receipt: &Dict<'_>, mode: Binding) -> PyResult<bool
 }
 
 #[pyfunction(signature=(row,receipt,complete,steps=None))]
-fn receipt_agreement<'py>(
+pub(crate) fn receipt_agreement<'py>(
     row: &Dict<'py>,
     receipt: &Dict<'py>,
     complete: bool,

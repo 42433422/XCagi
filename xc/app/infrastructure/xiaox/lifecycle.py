@@ -75,11 +75,6 @@ def _native_status(kind: str, native: dict[str, Any], started: bool = False) -> 
     return core.observation_status(kind, started, status)
 
 
-def native_snapshot_item_terminal(item: dict[str, Any]) -> bool:
-    kind = item.get("type")
-    return isinstance(kind, str) and _native_status(kind, item) is not None
-
-
 class RuntimeEventUnchanged(Exception):
     """An existing observation needs no SQL write or repeated public notification."""
 

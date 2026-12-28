@@ -1,50 +1,89 @@
-//! Codex codex-api/src/sse/responses.rs processes typed Responses events.
-//! XCAGI must admit the provider identity before any output and release tools
-//! only after checking their final snapshot, billing and renewed authorization.
+//! Codex codex-api/src/sse/responses.rs and core/src/session/turn.rs separate
+//! output events from the terminal snapshot. XCAGI also requires the original
+//! provider identity, settlement and fresh authorization before tool release.
 use crate::stream::delta_channel;
-use crate::verification::Row;
-use pyo3::exceptions::PyValueError;
-use pyo3::{
-    intern,
-    prelude::*,
-    types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple, PyType},
-};
 
-type Progress = (&'static str, Py<PyString>);
-type Batch = (Vec<Py<PyBytes>>, Vec<Progress>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamError {
+    EventTooLarge,
+    InvalidSequence,
+    SequenceConflict,
+    IdentityMissing,
+    CustomTool,
+    TerminalMismatch,
+    BufferLimit,
+    UnverifiedTools,
+}
 
-/// The first frame selects strict ordering or an unnumbered stream. MiMo can
-/// start numbering late and omit or reset numbers on tool and terminal frames.
-#[derive(Default)]
-#[pyclass(module = "xcagi_core")]
-struct EventSequence {
-    #[pyo3(get)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ordering {
+    Unnumbered,
+    Original,
+    Renumber(u128),
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stage {
+    pub channel: Option<&'static str>,
+    pub terminal: bool,
+    pub item_done: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum End {
+    Open,
+    Pending(&'static str),
+    Completed,
+    Verified,
+    Rejected,
+    Closed,
+}
+
+pub type Batch<F, T> = (Vec<F>, Vec<(&'static str, T)>);
+
+/// The host owns parsing, durable identity checks and I/O. Store the original
+/// frames and text, so even a large tool stream needs no second encoding.
+pub struct ModelStream<F = Vec<u8>, T = String> {
     phase: &'static str,
-    #[pyo3(get)]
     frame: usize,
     identified: bool,
     holding: bool,
-    verified: bool,
+    end: End,
     held_bytes: usize,
-    frames: Vec<Py<PyBytes>>,
-    progress: Vec<Progress>,
+    frames: Vec<F>,
+    progress: Vec<(&'static str, T)>,
     mimo: bool,
     unnumbered: bool,
-    last: Option<(Py<PyAny>, Py<PyAny>)>,
+    last: Option<(u128, String)>,
 }
 
-#[pymethods]
-impl EventSequence {
-    #[new]
-    fn new(vendor: &str) -> Self {
+impl<F, T> ModelStream<F, T> {
+    pub fn new(vendor: &str) -> Self {
         Self {
             phase: "first_event",
+            frame: 0,
+            identified: false,
+            holding: false,
+            end: End::Open,
+            held_bytes: 0,
+            frames: Vec::new(),
+            progress: Vec::new(),
             mimo: vendor == "xiaomi",
-            ..Self::default()
+            unnumbered: false,
+            last: None,
         }
     }
 
-    fn reading(&mut self) {
+    pub fn phase(&self) -> &'static str {
+        self.phase
+    }
+
+    pub fn frame(&self) -> usize {
+        self.frame
+    }
+
+    pub fn reading(&mut self) {
         self.phase = if self.frame == 0 {
             "first_event"
         } else {
@@ -52,394 +91,757 @@ impl EventSequence {
         };
     }
 
-    /// Neither a comment with a retained SSE ID nor a duplicate renews the idle deadline.
-    fn receive<'py>(
-        &mut self,
-        event: &Bound<'py, PyAny>,
-        limit: usize,
-        decode: &Bound<'py, PyAny>,
-        digest: &Bound<'py, PyAny>,
-        error: &Bound<'_, PyType>,
-    ) -> PyResult<Option<Row<'py>>> {
-        let py = event.py();
-        let data = event.getattr(intern!(py, "data"))?;
-        if !data.is_truthy()?
-            && event.getattr("event")?.eq("message")?
-            && (event.getattr("id")?.is_truthy()? || !event.getattr("retry")?.is_none())
-        {
-            return Ok(None);
+    pub fn begin(&mut self, bytes: usize, limit: usize) -> Result<(), StreamError> {
+        if self.end != End::Open {
+            return Err(StreamError::TerminalMismatch);
         }
         self.frame += 1;
         self.phase = "event_shape";
-        if data.extract::<&str>()?.len() > limit {
-            return Err(PyErr::from_value(error.call1((
-                "model_event_too_large",
-                "Model event exceeded its byte budget",
-            ))?));
+        if bytes > limit {
+            return Err(StreamError::EventTooLarge);
         }
-        let payload = decode
-            .call1((data,))?
-            .cast_into::<PyDict>()
-            .map_err(|_| PyValueError::new_err("Invalid model event"))?;
-        if !self.accept(&payload, digest, error)? {
-            return Ok(None);
-        }
-        self.phase = "event_identity";
-        Ok(Some(payload))
+        Ok(())
     }
 
-    /// The host calls this only after its awaited SQL identity check succeeds.
-    fn stage_event(
+    /// Only a byte-equivalent canonical receipt may repeat at the same offset.
+    /// MiMo can start numbering late and omit or reset subsequent offsets.
+    pub fn sequence(
         &mut self,
-        payload: &Row<'_>,
-        kind: &Bound<'_, PyAny>,
-        validate: &Bound<'_, PyAny>,
-        reject_custom: &Bound<'_, PyAny>,
-        error: &Bound<'_, PyType>,
-    ) -> PyResult<(Option<&'static str>, bool, bool)> {
-        let py = payload.py();
-        self.identified |= payload.contains(intern!(py, "response"))?;
-        if !self.identified {
-            return Err(PyErr::from_value(error.call1((
-                "model_identity_missing",
-                "Gateway streamed output before its model identity",
-            ))?));
-        }
-        kind.hash()?;
-        let name = kind.str()?;
-        let kind = name.to_str()?;
-        let done = kind == "response.output_item.done";
-        let tool = if done || kind == "response.output_item.added" {
-            self.phase = "delta_item";
-            let item = dict_field!(payload, "item");
-            validate.call1((&item,))?;
-            dict_field!(item.cast::<PyDict>()?, "type").eq("function_call")?
+        number: Option<u128>,
+        digest: impl Into<String>,
+    ) -> Result<Ordering, StreamError> {
+        let order = if number.is_none() && self.last.is_none() {
+            self.unnumbered = true;
+            Ordering::Unnumbered
+        } else if self.mimo {
+            let next = self.last.as_ref().map_or(0, |(n, _)| n + 1);
+            self.last = Some((next, String::new()));
+            Ordering::Renumber(next)
         } else {
-            false
+            let n = number
+                .filter(|_| !self.unnumbered)
+                .ok_or(StreamError::InvalidSequence)?;
+            let digest = digest.into();
+            if let Some((last, previous)) = &self.last {
+                if *last == n && *previous == digest {
+                    return Ok(Ordering::Duplicate);
+                }
+                if last.checked_add(1) != Some(n) {
+                    return Err(StreamError::SequenceConflict);
+                }
+            }
+            self.last = Some((n, digest));
+            Ordering::Original
         };
-        if kind.starts_with("response.custom_tool_call_input.") {
-            return Err(PyErr::from_value(reject_custom.call0()?));
-        }
-        let channel = self.stage(kind, tool, &dict_field!(payload, "delta"));
-        let terminal = matches!(
-            kind,
-            "response.completed" | "response.failed" | "response.incomplete"
-        );
-        Ok((channel, terminal, done))
+        self.phase = "event_identity";
+        Ok(order)
     }
 
-    fn finish(
+    /// Supply identity only after the host has authenticated and recorded it.
+    pub fn identify(&mut self, authenticated: bool) -> Result<(), StreamError> {
+        self.identified |= authenticated;
+        if !self.identified {
+            return Err(StreamError::IdentityMissing);
+        }
+        Ok(())
+    }
+
+    pub fn stage(
         &mut self,
         kind: &str,
-        response: &Row<'_>,
-        validate: &Bound<'_, PyAny>,
-        tools: &Bound<'_, PyAny>,
-        error: &Bound<'_, PyType>,
-    ) -> PyResult<()> {
-        self.phase = "terminal_output";
-        validate.call1((response,))?;
-        let status = dict_field!(response, "status");
-        if !status
-            .str()?
-            .eq(kind.strip_prefix("response.").unwrap_or_default())
-        {
-            return Err(PyErr::from_value(error.call1((
-                "model_terminal_state_invalid",
-                "Gateway terminal event does not match its response state",
-            ))?));
+        tool: bool,
+        delta: Option<T>,
+    ) -> Result<Stage, StreamError> {
+        if self.end != End::Open {
+            return Err(StreamError::TerminalMismatch);
         }
-        if status.eq("completed")? {
-            self.verify_tools(response, tools)?;
+        if !self.identified {
+            return Err(StreamError::IdentityMissing);
         }
-        self.phase = "settlement";
-        Ok(())
-    }
-
-    // Reuse the original byte frames and Unicode pieces. No re-encoding at release.
-    fn stage(&mut self, kind: &str, tool: bool, delta: &Bound<'_, PyAny>) -> Option<&'static str> {
-        self.verified = false;
+        if kind.starts_with("response.custom_tool_call_input.") {
+            return Err(StreamError::CustomTool);
+        }
         self.holding |= tool || kind.starts_with("response.function_call_arguments.");
-        let channel = delta_channel(kind)?;
-        let text = delta.cast::<PyString>().ok()?;
-        if text.len().ok()? == 0 {
-            return None;
+        let mut channel = None;
+        if let (Some(name), Some(piece)) = (delta_channel(kind), delta) {
+            if self.holding {
+                self.progress.push((name, piece));
+            } else {
+                channel = Some(name);
+            }
         }
-        if !self.holding {
-            return Some(channel);
-        }
-        self.progress.push((channel, text.clone().unbind()));
-        None
+        self.end = match kind {
+            "response.completed" => End::Pending("completed"),
+            "response.failed" => End::Pending("failed"),
+            "response.incomplete" => End::Pending("incomplete"),
+            _ => End::Open,
+        };
+        Ok(Stage {
+            channel,
+            terminal: self.end != End::Open,
+            item_done: kind == "response.output_item.done",
+        })
     }
 
-    fn verify_tools(
+    pub fn terminal(&mut self, kind: &str, status: &str) -> Result<(), StreamError> {
+        self.phase = "terminal_output";
+        let expected = std::mem::replace(&mut self.end, End::Closed);
+        if !matches!(expected, End::Pending(s) if s == status && kind.strip_prefix("response.") == Some(s))
+        {
+            return Err(StreamError::TerminalMismatch);
+        }
+        self.end = if status == "completed" {
+            End::Completed
+        } else {
+            End::Rejected
+        };
+        Ok(())
+    }
+
+    pub fn verify_tools<E>(
         &mut self,
-        response: &Bound<'_, PyDict>,
-        validate: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        if self.holding {
-            self.frames = validate
-                .call1((std::mem::take(&mut self.frames), response))?
-                .extract()?;
-            self.verified = true;
+        validate: impl FnOnce(Vec<F>) -> Result<Vec<F>, E>,
+    ) -> Result<(), E> {
+        if self.holding && self.end == End::Completed {
+            self.end = End::Closed;
+            self.frames = validate(std::mem::take(&mut self.frames))?;
+            self.end = End::Verified;
         }
         Ok(())
     }
 
-    fn forward(
+    /// Pass a settlement only after the usage ledger and session have been
+    /// checked. A terminal rejection discards the entire held proposal.
+    pub fn forward(
         &mut self,
-        frame: Bound<'_, PyBytes>,
+        frame: F,
+        size: usize,
         settled: Option<bool>,
         limit: usize,
-        error: &Bound<'_, PyType>,
-    ) -> PyResult<Batch> {
-        // Only the original terminal failure can escape a rejected proposal.
+    ) -> Result<Batch<F, T>, StreamError> {
+        if !self.identified {
+            return Err(StreamError::IdentityMissing);
+        }
+        let end = self.end;
+        match (end, settled) {
+            (End::Open, None) => {}
+            (End::Completed | End::Verified, Some(_)) | (End::Rejected, Some(false)) => {
+                self.end = End::Closed
+            }
+            _ => return Err(StreamError::TerminalMismatch),
+        }
         if !self.holding || settled == Some(false) {
             self.frames.clear();
             self.progress.clear();
-            return Ok((vec![frame.unbind()], Vec::new()));
+            return Ok((vec![frame], Vec::new()));
         }
-        let size = frame.as_bytes().len();
         if size > limit.saturating_sub(self.held_bytes) {
-            return Err(PyErr::from_value(error.call1((
-                "model_tool_stream_too_large",
-                "Model tool stream exceeded its bounded buffer",
-            ))?));
+            return Err(StreamError::BufferLimit);
         }
         self.held_bytes += size;
-        self.frames.push(frame.unbind());
+        self.frames.push(frame);
         if settled.is_none() {
             return Ok((Vec::new(), Vec::new()));
         }
-        if !self.verified {
-            return Err(PyErr::from_value(error.call1((
-                "model_tool_stream_conflict",
-                "Streamed tool facts were not verified",
-            ))?));
+        if end != End::Verified {
+            return Err(StreamError::UnverifiedTools);
         }
         Ok((
             std::mem::take(&mut self.frames),
             std::mem::take(&mut self.progress),
         ))
     }
-
-    /// Use the same digest as persisted receipts. Retain just one digest and
-    /// the exact integer, including provider offsets beyond machine precision.
-    fn accept(
-        &mut self,
-        event: &Bound<'_, PyDict>,
-        digest: &Bound<'_, PyAny>,
-        error: &Bound<'_, PyType>,
-    ) -> PyResult<bool> {
-        let py = event.py();
-        let key = intern!(py, "sequence_number");
-        let supplied = event.get_item(key)?;
-        if supplied.is_none() && self.last.is_none() {
-            self.unnumbered = true;
-            return Ok(true);
-        }
-        let number = if self.mimo {
-            let next = match &self.last {
-                None => 0_i32.into_pyobject(py)?.into_any(),
-                Some((last, _)) => last.bind(py).add(1)?,
-            };
-            event.set_item(key, &next)?;
-            next
-        } else {
-            supplied.unwrap_or_else(|| py.None().into_bound(py))
-        };
-        let current = digest.call1((event,))?;
-        if !self.mimo {
-            if self.unnumbered || !number.is_exact_instance_of::<PyInt>() || number.lt(0)? {
-                return Err(PyErr::from_value(error.call1((
-                    "model_event_sequence_invalid",
-                    "Model event sequence is missing or invalid",
-                ))?));
-            }
-            if let Some((last, previous)) = &self.last {
-                if number.eq(last)? && current.eq(previous)? {
-                    return Ok(false);
-                }
-                if !number.eq(last.bind(py).add(1)?)? {
-                    return Err(PyErr::from_value(error.call1((
-                        "model_event_sequence_conflict",
-                        "Model event is conflicting, missing or out of order",
-                    ))?));
-                }
-            }
-        }
-        self.last = Some((number.unbind(), current.unbind()));
-        Ok(true)
-    }
 }
 
-// Codex codex-client/src/retry.rs caps physical attempts. Local admission
-// refusals never touch the network and share a separate cap across routes.
-const ATTEMPTS: usize = 3;
-type Obj<'py> = Bound<'py, PyAny>;
-
-#[pyclass(module = "xcagi_core")]
-struct GatewayAttempts {
-    #[pyo3(get)]
+/// Codex codex-client/src/retry.rs caps physical requests. Local admission
+/// refusals never touch the network and share a separate cap across routes.
+pub struct GatewayAttempts {
+    identities: Vec<String>,
     index: usize,
-    identities: Py<PyList>,
+    attempt: usize,
     denials: usize,
 }
 
-#[pymethods]
 impl GatewayAttempts {
-    #[new]
-    fn new(
-        primary: &Obj<'_>,
-        routes: &Bound<'_, PyTuple>,
-        authorized: &Obj<'_>,
-        active: &Obj<'_>,
-        error: &Bound<'_, PyType>,
-    ) -> PyResult<Self> {
-        let identities = PyList::empty(routes.py());
-        if (1..=ATTEMPTS).contains(&routes.len()) && routes.get_item(0)?.eq(primary)? {
-            for route in routes.iter() {
-                identities.append(route.getattr(intern!(routes.py(), "identity"))?)?;
-            }
+    pub const LIMIT: usize = 3;
+
+    pub fn new(
+        identities: Vec<String>,
+        authorized: &[String],
+        active: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        if !(1..=Self::LIMIT).contains(&identities.len()) || identities != authorized {
+            return Err("Authorized model routes no longer match this task");
         }
-        if identities.is_empty() || !identities.eq(authorized)? {
-            return Err(PyErr::from_value(error.call1((
-                409,
-                "Authorized model routes no longer match this task",
-            ))?));
-        }
-        if !authorized.contains(active)? {
-            return Err(PyErr::from_value(error.call1((
-                409,
-                "The task's effective model route is no longer authorized",
-            ))?));
-        }
+        let index = identities
+            .iter()
+            .position(|id| Some(id.as_str()) == active)
+            .ok_or("The task's effective model route is no longer authorized")?;
         Ok(Self {
-            index: authorized.call_method1("index", (active,))?.extract()?,
-            identities: identities.unbind(),
+            identities,
+            index,
+            attempt: 0,
             denials: 0,
         })
     }
 
-    #[getter]
-    fn identity<'py>(&self, py: Python<'py>) -> PyResult<Obj<'py>> {
-        self.identities.bind(py).get_item(self.index)
+    pub fn index(&self) -> usize {
+        self.index
+    }
+    pub fn identity(&self) -> &str {
+        &self.identities[self.index]
     }
 
-    #[classattr]
-    const LIMIT: usize = ATTEMPTS;
+    pub fn begin(&mut self) -> Option<usize> {
+        if self.attempt == Self::LIMIT {
+            return None;
+        }
+        self.attempt += 1;
+        Some(self.attempt)
+    }
 
-    fn defer(
+    pub fn defer<E>(
         &mut self,
-        after: &str,
-        delay: &Obj<'_>,
-        remaining: &Obj<'_>,
-        deadline: f64,
-    ) -> PyResult<(f64, bool)> {
+        delay: impl FnOnce(usize) -> Result<f64, E>,
+        remaining: impl FnOnce() -> Result<f64, E>,
+    ) -> Result<(f64, bool), E> {
         self.denials += 1;
-        let wait = delay.call1((self.denials, after))?.extract()?;
-        Ok((
-            wait,
-            self.denials < ATTEMPTS && remaining.call1((deadline,))?.gt(wait)?,
-        ))
+        let wait = delay(self.denials)?;
+        Ok((wait, self.denials < Self::LIMIT && remaining()? > wait))
     }
 
-    // Verify original history both when planning and after the asynchronous
-    // wait. Provider-bound material may only retry on its existing route.
-    fn retryable(&self, attempt: usize, scope: &str, body: &Row<'_>) -> PyResult<bool> {
-        let portable = self.can_switch(body)?;
-        Ok(attempt < ATTEMPTS && (scope == "any" || (scope == "portable" && portable)))
+    pub fn retryable(&self, scope: &str, portable: bool) -> bool {
+        self.attempt < Self::LIMIT
+            && (scope == "any" || (scope == "portable" && self.can_switch(portable)))
     }
 
-    fn advance(&mut self, body: &Row<'_>) -> PyResult<bool> {
-        let switch = self.can_switch(body)?;
+    fn can_switch(&self, portable: bool) -> bool {
+        self.index + 1 < self.identities.len() && portable
+    }
+
+    /// Re-evaluate the original history after backoff. Provider-bound material
+    /// may only retry on its original route.
+    pub fn advance(&mut self, portable: bool) -> bool {
+        let switch = self.can_switch(portable);
         self.index += usize::from(switch);
-        Ok(switch)
+        switch
     }
 }
+#[cfg(feature = "python")]
+pub(crate) use python::register;
 
-impl GatewayAttempts {
-    fn can_switch(&self, body: &Row<'_>) -> PyResult<bool> {
-        Ok(self.index + 1 < self.identities.bind(body.py()).len()
-            && crate::request::portable_fallback_body(body)?)
+#[cfg(feature = "python")]
+mod python {
+    use super::*;
+    use crate::verification::Row;
+    use pyo3::exceptions::PyValueError;
+    use pyo3::{
+        intern,
+        prelude::*,
+        types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple, PyType},
+    };
+
+    type Obj<'py> = Bound<'py, PyAny>;
+
+    impl StreamError {
+        fn exception(self, error: &Bound<'_, PyType>) -> PyErr {
+            let args = match self {
+                Self::EventTooLarge => (
+                    "model_event_too_large",
+                    "Model event exceeded its byte budget",
+                ),
+                Self::IdentityMissing => (
+                    "model_identity_missing",
+                    "Gateway streamed output before its model identity",
+                ),
+                Self::InvalidSequence => (
+                    "model_event_sequence_invalid",
+                    "Model event sequence is missing or invalid",
+                ),
+                Self::SequenceConflict => (
+                    "model_event_sequence_conflict",
+                    "Model event is conflicting, missing or out of order",
+                ),
+                Self::TerminalMismatch => (
+                    "model_terminal_state_invalid",
+                    "Gateway terminal event does not match its response state",
+                ),
+                Self::BufferLimit => (
+                    "model_tool_stream_too_large",
+                    "Model tool stream exceeded its bounded buffer",
+                ),
+                Self::UnverifiedTools => (
+                    "model_tool_stream_conflict",
+                    "Streamed tool facts were not verified",
+                ),
+                Self::CustomTool => ("item_type_not_allowed", "custom_tool_call"),
+            };
+            error
+                .call1(args)
+                .map(PyErr::from_value)
+                .unwrap_or_else(|err| err)
+        }
     }
-}
 
-fn identity(value: &Obj<'_>) -> PyResult<bool> {
-    Ok(value.is_instance_of::<PyString>()
-        && (1..=256).contains(&value.len()?)
-        && value
-            .call_method0(intern!(value.py(), "isprintable"))?
-            .is_truthy()?)
-}
+    #[pyclass(module = "xcagi_core")]
+    struct EventSequence {
+        inner: ModelStream<Py<PyBytes>, Py<PyString>>,
+        // An upstream counter can start above u128. Only its distance from the
+        // first event is needed. Keep that origin exact without re-encoding it.
+        origin: Option<Py<PyAny>>,
+    }
 
-// Persist the observed provider before deciding whether to publish its output.
-// Only a reconciled, host-validated receipt may supply the original identity.
-#[pyfunction]
-fn provider_identity(
-    call: &Row<'_>,
-    response: &Row<'_>,
-    expected: &Obj<'_>,
-    terminal: bool,
-    digest: &Obj<'_>,
-    reason: &Obj<'_>,
-    error: &Bound<'_, PyType>,
-) -> PyResult<bool> {
-    let py = call.py();
-    let reconciled = expected.is_none();
-    let id = dict_field!(response, "id");
-    if !reconciled {
-        if terminal {
+    fn text(delta: &Obj<'_>) -> Option<Py<PyString>> {
+        let piece = delta.cast::<PyString>().ok()?;
+        (piece.len().ok()? != 0).then(|| piece.clone().unbind())
+    }
+
+    #[pymethods]
+    impl EventSequence {
+        #[new]
+        fn new(vendor: &str) -> Self {
+            Self {
+                inner: ModelStream::new(vendor),
+                origin: None,
+            }
+        }
+
+        #[getter]
+        fn phase(&self) -> &'static str {
+            self.inner.phase()
+        }
+
+        #[getter]
+        fn frame(&self) -> usize {
+            self.inner.frame()
+        }
+
+        fn reading(&mut self) {
+            self.inner.reading();
+        }
+
+        /// Neither a comment with a retained SSE ID nor a duplicate renews the idle deadline.
+        fn receive<'py>(
+            &mut self,
+            event: &Obj<'py>,
+            limit: usize,
+            decode: &Obj<'py>,
+            digest: &Obj<'py>,
+            error: &Bound<'_, PyType>,
+        ) -> PyResult<Option<Row<'py>>> {
+            let py = event.py();
+            let data = event.getattr(intern!(py, "data"))?;
+            if !data.is_truthy()?
+                && event.getattr("event")?.eq("message")?
+                && (event.getattr("id")?.is_truthy()? || !event.getattr("retry")?.is_none())
+            {
+                return Ok(None);
+            }
+            self.inner
+                .begin(data.extract::<&str>()?.len(), limit)
+                .map_err(|e| e.exception(error))?;
+            let payload = decode
+                .call1((data,))?
+                .cast_into::<PyDict>()
+                .map_err(|_| PyValueError::new_err("Invalid model event"))?;
+            let key = intern!(py, "sequence_number");
+            let supplied = payload.get_item(key)?;
+            let receipt = if !self.inner.mimo && (supplied.is_some() || self.inner.last.is_some()) {
+                digest.call1((&payload,))?.extract::<String>()?
+            } else {
+                String::new()
+            };
+            let number = match supplied {
+                None => None,
+                Some(_) if self.inner.mimo => Some(0),
+                Some(n) => {
+                    if !n.is_exact_instance_of::<PyInt>() || n.lt(0)? {
+                        return Err(StreamError::InvalidSequence.exception(error));
+                    }
+                    let origin = self.origin.get_or_insert_with(|| n.clone().unbind());
+                    let offset = n
+                        .sub(origin.bind(py))?
+                        .extract::<u128>()
+                        .map_err(|_| StreamError::SequenceConflict.exception(error))?;
+                    Some(offset)
+                }
+            };
+            match self
+                .inner
+                .sequence(number, receipt)
+                .map_err(|e| e.exception(error))?
+            {
+                Ordering::Duplicate => return Ok(None),
+                Ordering::Renumber(next) => {
+                    payload.set_item(key, next)?;
+                    // The canonical encoder also rejects malformed Unicode.
+                    digest
+                        .call1((&payload,))
+                        .inspect_err(|_| self.inner.phase = "event_shape")?;
+                }
+                _ => {}
+            }
+            Ok(Some(payload))
+        }
+
+        /// The host calls this only after its awaited SQL identity check succeeds.
+        fn stage_event(
+            &mut self,
+            payload: &Row<'_>,
+            kind: &Obj<'_>,
+            validate: &Obj<'_>,
+            reject_custom: &Obj<'_>,
+            error: &Bound<'_, PyType>,
+        ) -> PyResult<(Option<&'static str>, bool, bool)> {
+            self.inner
+                .identify(payload.contains(intern!(payload.py(), "response"))?)
+                .map_err(|e| e.exception(error))?;
+            kind.hash()?;
+            let name = kind.str()?;
+            let kind = name.to_str()?;
+            let tool = if matches!(
+                kind,
+                "response.output_item.done" | "response.output_item.added"
+            ) {
+                self.inner.phase = "delta_item";
+                let item = dict_field!(payload, "item");
+                validate.call1((&item,))?;
+                dict_field!(item.cast::<PyDict>()?, "type").eq("function_call")?
+            } else {
+                false
+            };
+            let stage = match self
+                .inner
+                .stage(kind, tool, text(&dict_field!(payload, "delta")))
+            {
+                Err(StreamError::CustomTool) => {
+                    return Err(PyErr::from_value(reject_custom.call0()?))
+                }
+                result => result.map_err(|e| e.exception(error))?,
+            };
+            Ok((stage.channel, stage.terminal, stage.item_done))
+        }
+
+        fn finish(
+            &mut self,
+            kind: &str,
+            response: &Row<'_>,
+            validate: &Obj<'_>,
+            tools: &Obj<'_>,
+            error: &Bound<'_, PyType>,
+        ) -> PyResult<()> {
+            self.inner.phase = "terminal_output";
+            validate.call1((response,))?;
+            let status = dict_field!(response, "status");
+            self.inner
+                .terminal(kind, status.str()?.to_str()?)
+                .map_err(|e| e.exception(error))?;
+            if status.eq("completed")? {
+                self.verify_tools(response, tools)?;
+            }
+            self.inner.phase = "settlement";
+            Ok(())
+        }
+
+        // Compatibility API for a caller that already validated the event.
+        fn stage(
+            &mut self,
+            kind: &str,
+            tool: bool,
+            delta: &Obj<'_>,
+        ) -> PyResult<Option<&'static str>> {
+            self.inner.identified = true;
+            self.inner
+                .stage(kind, tool, text(delta))
+                .map(|s| s.channel)
+                .map_err(|e| PyValueError::new_err(format!("{e:?}")))
+        }
+
+        fn verify_tools(&mut self, response: &Row<'_>, validate: &Obj<'_>) -> PyResult<()> {
+            // The low-level stage/verify API receives an already-validated
+            // final snapshot, without a decoded SSE envelope.
+            if self.inner.frame == 0 && self.inner.end == End::Open {
+                self.inner.end = End::Completed;
+            }
+            self.inner
+                .verify_tools(|frames| validate.call1((frames, response))?.extract())
+        }
+
+        fn forward(
+            &mut self,
+            frame: Bound<'_, PyBytes>,
+            settled: Option<bool>,
+            limit: usize,
+            error: &Bound<'_, PyType>,
+        ) -> PyResult<Batch<Py<PyBytes>, Py<PyString>>> {
+            let size = frame.as_bytes().len();
+            self.inner
+                .forward(frame.unbind(), size, settled, limit)
+                .map_err(|e| e.exception(error))
+        }
+    }
+
+    #[pyclass(name = "GatewayAttempts", module = "xcagi_core")]
+    struct PyGatewayAttempts(GatewayAttempts);
+
+    #[pymethods]
+    impl PyGatewayAttempts {
+        #[new]
+        fn new(
+            primary: &Obj<'_>,
+            routes: &Bound<'_, PyTuple>,
+            authorized: &Obj<'_>,
+            active: &Obj<'_>,
+            error: &Bound<'_, PyType>,
+        ) -> PyResult<Self> {
+            let mut ids = Vec::new();
+            if (1..=GatewayAttempts::LIMIT).contains(&routes.len())
+                && routes.get_item(0)?.eq(primary)?
+            {
+                for route in routes.iter() {
+                    ids.push(route.getattr(intern!(routes.py(), "identity"))?.extract()?);
+                }
+            }
+            let authorized = authorized
+                .cast::<PyList>()
+                .ok()
+                .and_then(|v| v.extract::<Vec<String>>().ok())
+                .unwrap_or_default();
+            match GatewayAttempts::new(ids, &authorized, active.extract::<&str>().ok()) {
+                Ok(state) => Ok(Self(state)),
+                Err(message) => Err(PyErr::from_value(error.call1((409, message))?)),
+            }
+        }
+
+        #[getter]
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        #[getter]
+        fn index(&self) -> usize {
+            self.0.index()
+        }
+
+        #[classattr]
+        const LIMIT: usize = GatewayAttempts::LIMIT;
+
+        fn begin(&mut self) -> Option<usize> {
+            self.0.begin()
+        }
+
+        fn defer(
+            &mut self,
+            after: &str,
+            delay: &Obj<'_>,
+            remaining: &Obj<'_>,
+            deadline: f64,
+        ) -> PyResult<(f64, bool)> {
+            self.0.defer(
+                |n| delay.call1((n, after))?.extract(),
+                || remaining.call1((deadline,))?.extract(),
+            )
+        }
+
+        fn retryable(&self, scope: &str, body: &Row<'_>) -> PyResult<bool> {
+            Ok(self.0.retryable(scope, self.portable(body)?))
+        }
+
+        fn advance(&mut self, body: &Row<'_>) -> PyResult<bool> {
+            Ok(self.0.advance(self.portable(body)?))
+        }
+    }
+
+    impl PyGatewayAttempts {
+        fn portable(&self, body: &Row<'_>) -> PyResult<bool> {
+            Ok(self.0.can_switch(true) && crate::request::portable_fallback_body(body)?)
+        }
+    }
+
+    fn identity(value: &Obj<'_>) -> PyResult<bool> {
+        Ok(value.is_instance_of::<PyString>()
+            && (1..=256).contains(&value.len()?)
+            && value
+                .call_method0(intern!(value.py(), "isprintable"))?
+                .is_truthy()?)
+    }
+
+    // Persist the observed provider before deciding whether to publish its output.
+    // Only a reconciled, host-validated receipt may supply the original identity.
+    #[pyfunction]
+    fn provider_identity(
+        call: &Row<'_>,
+        response: &Row<'_>,
+        expected: &Obj<'_>,
+        terminal: bool,
+        digest: &Obj<'_>,
+        reason: &Obj<'_>,
+        error: &Bound<'_, PyType>,
+    ) -> PyResult<bool> {
+        let py = call.py();
+        let reconciled = expected.is_none();
+        let id = dict_field!(response, "id");
+        if !reconciled {
+            if terminal {
+                call.set_item(
+                    intern!(py, "provider_response_digest"),
+                    digest.call1((response,))?,
+                )?;
+            }
+            let prior = dict_field!(call, "provider_response_id");
+            if prior.is_truthy()? && !id.eq(&prior)? {
+                return Err(PyErr::from_value(error.call1((
+                    "model_response_identity_conflict",
+                    "Original response identity changed",
+                ))?));
+            }
+        }
+        let model = if reconciled {
+            response.as_any().get_item("model")?
+        } else {
+            let value = dict_field!(response, "model");
+            if identity(&value)? {
+                value
+            } else {
+                response.py().None().into_bound(response.py())
+            }
+        };
+        let matches = reconciled || model.eq(expected)?;
+        call.set_item(intern!(py, "observed_model"), model)?;
+        call.set_item(intern!(py, "model_identity_verified"), matches)?;
+        if reconciled {
+            call.set_item(intern!(py, "gateway_attempts_verified"), true)?;
+            call.set_item(
+                intern!(py, "termination_reason"),
+                reason.call1((response,))?,
+            )?;
             call.set_item(
                 intern!(py, "provider_response_digest"),
                 digest.call1((response,))?,
             )?;
         }
-        let prior = dict_field!(call, "provider_response_id");
-        if prior.is_truthy()? && !id.eq(&prior)? {
-            return Err(PyErr::from_value(error.call1((
-                "model_response_identity_conflict",
-                "Original response identity changed",
-            ))?));
+        if identity(&id)? {
+            call.set_item(intern!(py, "provider_response_id"), id)?;
         }
-    }
-    let model = if reconciled {
-        response.as_any().get_item("model")?
-    } else {
-        let value = dict_field!(response, "model");
-        if identity(&value)? {
-            value
-        } else {
-            response.py().None().into_bound(response.py())
+        if terminal && !reconciled {
+            call.set_item(
+                intern!(py, "termination_reason"),
+                reason.call1((response,))?,
+            )?;
         }
-    };
-    let matches = reconciled || model.eq(expected)?;
-    call.set_item(intern!(py, "observed_model"), model)?;
-    call.set_item(intern!(py, "model_identity_verified"), matches)?;
-    if reconciled {
-        call.set_item(intern!(py, "gateway_attempts_verified"), true)?;
-        call.set_item(
-            intern!(py, "termination_reason"),
-            reason.call1((response,))?,
-        )?;
-        call.set_item(
-            intern!(py, "provider_response_digest"),
-            digest.call1((response,))?,
-        )?;
+        Ok(matches)
     }
-    if identity(&id)? {
-        call.set_item(intern!(py, "provider_response_id"), id)?;
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<PyGatewayAttempts>()?;
+        m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
+        m.add_class::<EventSequence>()
     }
-    if terminal && !reconciled {
-        call.set_item(
-            intern!(py, "termination_reason"),
-            reason.call1((response,))?,
-        )?;
-    }
-    Ok(matches)
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<GatewayAttempts>()?;
-    m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
-    m.add_class::<EventSequence>()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use StreamError::*;
+
+    #[test]
+    fn strict_offsets_deduplicate_only_identical_receipts() {
+        let mut stream: ModelStream = ModelStream::new("openai");
+        let start = 1 << 88;
+        assert_eq!(
+            stream.sequence(Some(start), "event"),
+            Ok(Ordering::Original)
+        );
+        assert_eq!(
+            stream.sequence(Some(start), "event"),
+            Ok(Ordering::Duplicate)
+        );
+        assert_eq!(stream.sequence(Some(start), "other"), Err(SequenceConflict));
+        assert_eq!(
+            stream.sequence(Some(start + 2), "next"),
+            Err(SequenceConflict)
+        );
+        assert_eq!(stream.sequence(None, ""), Err(InvalidSequence));
+        let mut mimo: ModelStream = ModelStream::new("xiaomi");
+        assert_eq!(mimo.sequence(None, ""), Ok(Ordering::Unnumbered));
+        for (i, n) in [Some(123), None, Some(0)].into_iter().enumerate() {
+            assert_eq!(mimo.sequence(n, ""), Ok(Ordering::Renumber(i as u128)));
+        }
+    }
+
+    #[test]
+    fn only_verified_settled_tool_frames_can_leave_once() {
+        for (accepted, verified) in [(false, false), (true, false), (true, true)] {
+            let mut stream = ModelStream::new("openai");
+            assert_eq!(
+                stream.stage("response.output_text.delta", false, Some("x")),
+                Err(IdentityMissing)
+            );
+            stream.identify(true).unwrap();
+            stream
+                .stage("response.output_item.added", true, None)
+                .unwrap();
+            assert_eq!(
+                stream.forward("tool", 4, None, 12).unwrap(),
+                Batch::default()
+            );
+            let text = stream
+                .stage("response.output_text.delta", false, Some("x"))
+                .unwrap();
+            assert_eq!(text.channel, None);
+            assert_eq!(
+                stream.forward("text", 4, None, 12).unwrap(),
+                Batch::default()
+            );
+            let kind = if accepted {
+                "response.completed"
+            } else {
+                "response.failed"
+            };
+            assert!(stream.stage(kind, false, None).unwrap().terminal);
+            let status = kind.strip_prefix("response.").unwrap();
+            stream.terminal(kind, status).unwrap();
+            if verified {
+                stream.verify_tools(Ok::<_, ()>).unwrap();
+            }
+            let release = stream.forward("end", 3, Some(accepted), 12);
+            if !accepted {
+                assert_eq!(release, Ok((vec!["end"], vec![])));
+            } else if verified {
+                assert_eq!(
+                    release,
+                    Ok((vec!["tool", "text", "end"], vec![("reply", "x")]))
+                );
+            } else {
+                assert_eq!(release, Err(UnverifiedTools));
+            }
+            assert_eq!(
+                stream.forward("end", 3, Some(accepted), 12),
+                Err(TerminalMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn retries_share_a_route_budget_but_refusals_do_not_spend_attempts() {
+        let routes = vec!["first".into(), "next".into()];
+        assert!(GatewayAttempts::new(routes.clone(), &routes, Some("other")).is_err());
+        let mut state = GatewayAttempts::new(routes.clone(), &routes, Some("first")).unwrap();
+        assert_eq!(state.begin(), Some(1));
+        for expected in [true, true, false] {
+            let (_, allowed) = state.defer::<()>(|_| Ok(1.0), || Ok(2.0)).unwrap();
+            assert_eq!(allowed, expected);
+        }
+        assert!(!state.retryable("portable", false));
+        assert!(state.retryable("portable", true));
+        assert!(!state.advance(false));
+        assert_eq!(state.identity(), "first");
+        assert_eq!(state.begin(), Some(2));
+        assert!(state.advance(true));
+        assert!(!state.retryable("portable", true));
+        assert!(state.retryable("any", false));
+        assert_eq!(state.begin(), Some(3));
+        assert!(!state.retryable("any", true));
+        assert_eq!(state.begin(), None);
+    }
 }

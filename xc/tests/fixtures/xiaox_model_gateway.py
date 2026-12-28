@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.infrastructure.billing import model_usage as ledger
+from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.model_gateway import MODEL_PATH, router
 from app.infrastructure.xiaox.policy import ModelRoute
 from tests.fixtures.xiaox_http_runtime import use_model_transport
@@ -42,9 +43,17 @@ class Store:
         assert run_id == self.run.run_id
         return self.binding
 
-    def authenticate(self, token, audience="mcp"):
-        from app.infrastructure.xiaox.binding import XiaoxBindingError
+    def revoke_when(self, condition, reason):
+        authenticate = self.authenticate
 
+        def check_authority(token, audience="mcp"):
+            if condition():
+                raise XiaoxBindingError("cancelled", reason)
+            return authenticate(token, audience)
+
+        self.authenticate = check_authority
+
+    def authenticate(self, token, audience="mcp"):
         if token != "model-secret" or audience != "model":
             raise XiaoxBindingError("token_invalid", "wrong audience")
         return self.binding

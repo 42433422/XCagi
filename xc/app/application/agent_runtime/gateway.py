@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from xcagi_core import thread_owner_patch
+from xcagi_core import thread_identity, thread_owner_patch
 
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -356,20 +356,7 @@ async def run_runtime_task_async(
         else:
             # Authorization revisions and mutable tool configuration must not
             # turn a repeated client request into a new executable task.
-            seed = {
-                key: context.get(key)
-                for key in (
-                    "tenant_id",
-                    "mod_id",
-                    "active_mod_id",
-                    "employee_id",
-                    "parent_run_id",
-                    "node_id",
-                    "step_id",
-                    "turn_id",
-                )
-            }
-            seed["owner"] = owner
+            seed = thread_identity(context, owner, request=True)
             if _task_id is not None:
                 seed["task_id"] = _task_id
             # The request ID is a persistence and billing protocol, not a brand.

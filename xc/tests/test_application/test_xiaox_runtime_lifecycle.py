@@ -441,3 +441,39 @@ def test_native_error_does_not_override_unsettled_usage(setup_runtime):
         setup_runtime, _failed_turn("rateLimitExceeded"), model_reconciliation_required=True
     )
     assert result["failure_kind"] == "model_usage_unknown"
+
+
+def test_readback_and_publication_require_the_same_authenticated_attempt():
+    from xcagi_core import AgentTurn
+
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    turn = AgentTurn("thread")
+    event = {"thread_id": "thread", "turn_id": "turn", "method": "turn/started"}
+    turn.observe(event, dict, XiaoxBindingError)
+    turn.commit(dict(event, method="turn/completed", terminal_readback_pending=True), {"status": "completed"})
+    item = {"id": "m", "type": "agentMessage", "text": "verified"}
+    snapshot = dict(event, method="item/completed", observation_source="native_snapshot", payload={"item": item})
+    row = {"type": "agentMessage", "native_status": "inProgress"}
+    ledger = {"thread_id": "thread", "generation": 1, "host_attempt": 1, "native_status": "completed", "items": {"m": row}}
+    attempt = {"turn_id": "turn", "generation": 1, "host_attempt": 1}
+    valid = {"runtime_attempt": attempt, "lifecycle": {"turns": {"turn": ledger}}}
+    for key, value in (("generation", 2), ("host_attempt", 2), ("turn_id", "old"), ("host_attempt", None)):
+        stale = dict(valid, runtime_attempt={**attempt, key: value})
+        with pytest.raises(XiaoxBindingError, match="回读"):
+            turn.observe(snapshot, stale.copy, XiaoxBindingError)
+        assert turn.response(stale) is None
+    ledger["thread_id"] = "other"
+    with pytest.raises(XiaoxBindingError, match="回读"):
+        turn.observe(snapshot, valid.copy, XiaoxBindingError)
+    ledger["thread_id"] = "thread"
+    item["status"] = None
+    with pytest.raises(XiaoxBindingError, match="回读"):
+        turn.observe(snapshot, valid.copy, XiaoxBindingError)
+    del item["status"]
+    turn.observe(snapshot, valid.copy, XiaoxBindingError)
+    turn.commit(snapshot, {"item_type": "agentMessage", "item_id": "m", "status": "completed"})
+    assert turn.response(valid) is None
+    row["native_status"] = "completed"
+    assert turn.response(stale) is None
+    assert turn.response(valid) == "verified"

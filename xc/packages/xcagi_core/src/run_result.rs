@@ -7,20 +7,8 @@ use pyo3::{
 
 mod publication;
 
-const WAITING: &[&str] = &[
-    "waiting_user",
-    "waiting_approval",
-    "pending_approval",
-    "waiting_auth",
-];
-const ACTIVE: &[&str] = &[
-    "queued",
-    "planning",
-    "running",
-    "retrying",
-    "submitted",
-    "accepted",
-];
+use crate::agent_turn::{ACTIVE, WAITING};
+pub(crate) use publication::runtime_budget_stop_reason;
 type Value<'py> = Bound<'py, PyAny>;
 
 // Peers can verify a navigation read, but cannot settle another operation's

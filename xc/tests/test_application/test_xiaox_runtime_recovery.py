@@ -14,12 +14,14 @@ import pytest
 
 from app.application.agent_runtime import gateway, goal_verifier
 from app.application.agent_runtime.chat import runtime_chat_payload
+from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, canonical_digest
 from app.infrastructure.xiaox import XiaoxTransportError
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import goal, review
+from tests.fixtures.xiaox_runtime import Store, Transport, completed, receipt
 from tests.fixtures.xiaox_runtime import setup_gateway as setup_gateway
-from tests.test_application.test_xiaox_runtime import Store, Transport, completed, receipt
-from tests.test_application.test_xiaox_runtime import setup_runtime as setup_runtime
+from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 
 
 class ShutdownTransport(Transport):
@@ -31,6 +33,14 @@ class ShutdownTransport(Transport):
         self.store.log.append("interrupt")
         if self.interrupt_error:
             raise self.interrupt_error
+
+
+def _capture_browser_releases(monkeypatch):
+    released = []
+    monkeypatch.setattr(
+        "app.application.tools.mcp.registry.release_run_browser_sessions", released.append
+    )
+    return released
 
 
 def _revocation_outage(*_args, **_kwargs):
@@ -132,8 +142,6 @@ def test_paused_verification_resumes_only_its_frozen_candidate(setup_runtime, mo
 
 
 def test_third_recoverable_verification_failure_is_terminal(setup_runtime, monkeypatch):
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
     invoke, _ = setup_runtime
     store = Store(rows=[receipt()])
     original_verifier = goal_verifier.verify_runtime_goal
@@ -218,12 +226,6 @@ def test_recovered_missing_goals_reach_next_execution_only_with_a_review_budget(
     monkeypatch,
     verification_calls_remaining,
 ):
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        build_goal_contract,
-        canonical_digest,
-    )
-    from tests.test_application.test_xiaox_goal_verifier import goal, review
-
     invoke, _ = setup_runtime
     store = Store(rows=[receipt()])
     store.run.message = "整理销售数据并说明统计口径"
@@ -316,10 +318,7 @@ def test_unexpected_task_error_finalizes_original_run_before_propagating(
     )
     transport = Transport(store)
     failure = TypeError("injected private callback bug")
-    released = []
-    monkeypatch.setattr(
-        "app.application.tools.mcp.registry.release_run_browser_sessions", released.append
-    )
+    released = _capture_browser_releases(monkeypatch)
 
     def broken_callback(*_args, **_kwargs):
         raise failure
@@ -378,10 +377,7 @@ def test_finalization_storage_failure_still_releases_owned_coordinator(
     failure = RuntimeError("injected finalization storage outage")
     close, snapshot = store.close, store.receipt_snapshot
     releases = []
-    browsers = []
-    monkeypatch.setattr(
-        "app.application.tools.mcp.registry.release_run_browser_sessions", browsers.append
-    )
+    browsers = _capture_browser_releases(monkeypatch)
 
     def close_with_failure(run_id, reason, *, generation, release_coordinator):
         releases.append(release_coordinator)
@@ -557,10 +553,7 @@ def test_stale_coordinator_cleanup_cannot_revoke_a_new_generation(setup_runtime,
     invoke, _ = setup_runtime
     store = Store(goal_kind="reply")
     transport = ShutdownTransport(store)
-    released = []
-    monkeypatch.setattr(
-        "app.application.tools.mcp.registry.release_run_browser_sessions", released.append
-    )
+    released = _capture_browser_releases(monkeypatch)
 
     def replace_generation(event):
         if event["method"] == "turn/started":

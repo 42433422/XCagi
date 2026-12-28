@@ -1079,7 +1079,7 @@ async def forward_responses(request: Request):
                 )
             return measured
 
-        for attempt in range(1, attempts.LIMIT + 1):
+        while (attempt := attempts.begin()) is not None:
             attempt_started = time.monotonic()
             request_id = "model_" + uuid.uuid4().hex
             usage_key = f"xiaox:{binding.run_id}:{request_id}"
@@ -1266,7 +1266,7 @@ async def forward_responses(request: Request):
                 retry_policy.retry_after_seconds(upstream.headers.get("retry-after"))
                 if upstream.status_code == 429 else None
             )
-            if attempts.retryable(attempt, retry, requested_body):
+            if attempts.retryable(retry, requested_body):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     await close_attempt()

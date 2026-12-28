@@ -11,7 +11,11 @@ from fastapi import Request
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
 
 from app.infrastructure.billing import model_usage as ledger
-from app.infrastructure.billing.model_reservation import settle_model_usage
+from app.infrastructure.billing.model_reservation import (
+    ModelReservationError,
+    reserve_model_usage,
+    settle_model_usage,
+)
 from app.infrastructure.xiaox.model_gateway import (
     MODEL_PATH,
     _finish,
@@ -441,17 +445,10 @@ def test_child_budget_hold_is_counted_before_model_admission(gateway):
 
 
 def test_revocation_after_reservation_before_io_releases_unused_hold(gateway):
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-
     client, store, calls, _, _ = gateway
-    authenticate = store.authenticate
-
-    def revoked(token, audience="mcp"):
-        if ledger.get_model_wallet("71")["balance_units"] < 100:
-            raise XiaoxBindingError("cancelled", "cancelled before sending")
-        return authenticate(token, audience)
-
-    store.authenticate = revoked
+    store.revoke_when(
+        lambda: ledger.get_model_wallet("71")["balance_units"] < 100, "cancelled before sending"
+    )
     assert post(client).status_code == 409
     assert not calls
     assert store.run.metadata["reserved_cost_units"] == 0
@@ -464,17 +461,9 @@ def test_revocation_after_reservation_before_io_releases_unused_hold(gateway):
 def test_final_authority_and_deadline_fence_output_after_real_usage_settlement(
     gateway, monkeypatch, stream, stop
 ):
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-
     client, store, calls, response, _app = gateway
     response["output"] = [provider.tool_call("stopped-before-release")]
-    authenticate = store.authenticate
     settled = False
-
-    def current_authority(token, audience="mcp"):
-        if settled and stop == "revoked":
-            raise XiaoxBindingError("cancelled", "revoked while model response was pending")
-        return authenticate(token, audience)
 
     def settle_then_stop(usage_key, usage):
         nonlocal settled
@@ -484,7 +473,9 @@ def test_final_authority_and_deadline_fence_output_after_real_usage_settlement(
             store.binding.metadata["deadline_at"] = time.time() - 1
         return receipt
 
-    store.authenticate = current_authority
+    store.revoke_when(
+        lambda: settled and stop == "revoked", "revoked while model response was pending"
+    )
     monkeypatch.setattr(
         "app.infrastructure.billing.model_reservation.settle_model_usage", settle_then_stop
     )
@@ -518,12 +509,19 @@ def test_gateway_error_is_reported_to_existing_circuit_breaker(gateway, monkeypa
     assert failures == [503]
 
 
-def test_market_unused_reservation_retries_same_refund_then_settles_once(gateway, monkeypatch):
-    from app.infrastructure.billing.model_reservation import (
-        ModelReservationError,
-        reserve_model_usage,
+def _reserve_model_call(usage_key):
+    reserve_model_usage(
+        usage_key=usage_key,
+        run_id="run",
+        user_id="71",
+        provider_id="local",
+        model="model",
+        token_ceiling=32000,
     )
+    return {"prompt_tokens": 1500, "completion_tokens": 500, "total_tokens": 2000}
 
+
+def test_market_unused_reservation_retries_same_refund_then_settles_once(gateway, monkeypatch):
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "market")
     monkeypatch.setattr(
         "app.infrastructure.billing.model_usage_ledger._apply_market_wallet_debit",
@@ -539,15 +537,7 @@ def test_market_unused_reservation_retries_same_refund_then_settles_once(gateway
         return ("refund_pending", {}) if len(requests) == 1 else ("refunded", {"hold_no": "H"})
 
     monkeypatch.setattr(ledger, "_apply_market_wallet_refund", release)
-    reserve_model_usage(
-        usage_key="reserved",
-        run_id="run",
-        user_id="71",
-        provider_id="local",
-        model="model",
-        token_ceiling=32000,
-    )
-    usage = {"prompt_tokens": 1500, "completion_tokens": 500, "total_tokens": 2000}
+    usage = _reserve_model_call("reserved")
     with pytest.raises(ModelReservationError):
         settle_model_usage("reserved", usage)
     entry = ledger.list_model_usage_entries(run_id="run")[0]
@@ -563,17 +553,7 @@ def test_market_unused_reservation_retries_same_refund_then_settles_once(gateway
 def test_concurrent_usage_replays_refund_local_wallet_only_once(gateway):
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.infrastructure.billing.model_reservation import reserve_model_usage
-
-    reserve_model_usage(
-        usage_key="concurrent",
-        run_id="run",
-        user_id="71",
-        provider_id="local",
-        model="model",
-        token_ceiling=32000,
-    )
-    usage = {"prompt_tokens": 1500, "completion_tokens": 500, "total_tokens": 2000}
+    usage = _reserve_model_call("concurrent")
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(lambda _: settle_model_usage("concurrent", usage), range(8)))
     assert all(row["cost_units"] == 2 for row in rows)

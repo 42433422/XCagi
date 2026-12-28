@@ -257,7 +257,7 @@ fn budget_message(code: &str) -> Option<&'static str> {
 }
 
 #[pyfunction]
-fn runtime_budget_stop_reason(metadata: Option<&Row<'_>>) -> PyResult<String> {
+pub(crate) fn runtime_budget_stop_reason(metadata: Option<&Row<'_>>) -> PyResult<String> {
     if let Some(metadata) = metadata {
         for key in ["tool_call_limit", "model_call_limit"] {
             if let Some(limit) = crate::verification::child(metadata, key)? {

@@ -339,7 +339,7 @@ fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
 // Historical read projections tolerate non-record entries. Grant and
 // execution boundaries must continue to surface corrupt request rows.
 #[pyfunction(signature=(metadata, *, strict=true))]
-fn model_unsettled(metadata: &Row<'_>, strict: bool) -> PyResult<bool> {
+pub(crate) fn model_unsettled(metadata: &Row<'_>, strict: bool) -> PyResult<bool> {
     if dict_field!(metadata, "model_reconciliation_required").is_truthy()? {
         return Ok(true);
     }
