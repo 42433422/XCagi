@@ -24,7 +24,7 @@ _DEFAULT_EXCLUDE_CONTACTS = [
     "服务通知",
     "QQ邮箱提醒",
 ]
-_DEFAULT_GROUP_KEYWORDS = ["客户", "客服", "售后", "咨询", "对接", "服务群", "交流群"]
+_DEFAULT_GROUP_KEYWORDS = ["客户", "客服", "售后", "咨询", "对接", "服务群", "交流群", "AI"]
 _DEFAULT_EXCLUDE_GROUP_KEYWORDS = ["家人", "家庭", "亲友", "同学", "老乡", "闺蜜", "兄弟", "姐妹", "游戏", "娱乐"]
 
 _SENSITIVE_RE = re.compile(r"密码|验证码|密钥|passcode|password|secret|api[_ -]?key|access[_ -]?token", re.I)
@@ -129,9 +129,10 @@ def is_target_group(title: Any, cfg: dict[str, Any] | None = None) -> bool:
         return True
     if c.get("wechat_all_groups"):
         return True
-    if any(k and k in clean for k in (c.get("exclude_group_keywords") or [])):
+    low = clean.lower()
+    if any(k and k.lower() in low for k in (c.get("exclude_group_keywords") or [])):
         return False
-    return any(k and k in clean for k in (c.get("wechat_group_keywords") or []))
+    return any(k and k.lower() in low for k in (c.get("wechat_group_keywords") or []))
 
 
 def is_explicit_contact(title: Any, cfg: dict[str, Any] | None = None) -> bool:
@@ -159,8 +160,6 @@ def match_target(title: Any, is_group: bool, in_allow: bool = False, cfg: dict[s
     if is_excluded_contact(title, c):
         return False
     if is_group:
-        if name_matches(title, c.get("wechat_groups") or []):
-            return True
         return is_target_group(title, c)
     return private_allowed(title, c, in_allow=in_allow)
 
@@ -266,7 +265,7 @@ def _scene_prompt(channel: str, scene: str, contact: str, limit: int, form_url: 
         return base + (
             f"当前场景：{channel_label}群「{contact}」值守。对话记录里「对方：」后面的内容可能带有群成员昵称或包含多人对话，请结合上下文理解。\n"
             "群聊值守纪律（很重要）：只有最新消息明显是在找客服、咨询产品/价格/合作、提需求、报故障问题，或明确接你上一句回答的话时，才 should_reply=true；"
-            "如果只是群友之间闲聊、寒暄、发表情包、发广告、或者你刚才已经回过同一句话，必须 should_reply=false 且 reply 为空字符串，绝不插嘴刷屏。"
+            "如果只是群友之间闲聊、寒暄、发表情包、发广告、互相讨论 AI 技术/工具/行业资讯（没有点名找客服或问我们的产品服务），或者你刚才已经回过同一句话，必须 should_reply=false 且 reply 为空字符串，绝不插嘴刷屏。"
             "回复群里不要 @ 任何人。"
         )
     extra = (
