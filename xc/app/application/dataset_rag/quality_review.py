@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from app.application.dataset_rag.access_policy import (
@@ -15,6 +16,9 @@ from app.application.dataset_rag.models import DatasetAccessContext, _clean_key
 from app.application.dataset_rag.query_gaps import DatasetQueryGapStore
 from app.application.dataset_rag.repository import DatasetRepository
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+
+logger = logging.getLogger(__name__)
 
 
 class DatasetQualityReview:
@@ -132,7 +136,8 @@ class DatasetQualityReview:
         removed = self._query_gaps.clear(dataset_id=dataset_key, tenant_id=tenant_key)
         return {"success": True, "dataset_id": dataset_key, "removed": removed}
 
-    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> None:
+    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> bool:
+        """Return False on an exception; True does not certify a durable write."""
         try:
             self._query_gaps.record(
                 dataset_id=_clean_key(dataset_id, default="default"),
@@ -140,4 +145,6 @@ class DatasetQualityReview:
                 query=query,
             )
         except RECOVERABLE_ERRORS:
-            pass
+            logger.warning("Knowledge gap recording unconfirmed")
+            return False
+        return True

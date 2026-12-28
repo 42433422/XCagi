@@ -671,6 +671,49 @@ void main() {
     await requestDone;
   });
 
+  for (final status in [
+    HttpStatus.badGateway,
+    HttpStatus.serviceUnavailable,
+    HttpStatus.gatewayTimeout,
+    HttpStatus.ok,
+  ]) {
+    test('non-JSON response preserves gateway failure status: $status',
+        () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final httpClient = HttpClient();
+      addTearDown(() => httpClient.close(force: true));
+      addTearDown(() => server.close(force: true));
+      final requestDone = server.first.then((request) async {
+        request.response.statusCode = status;
+        request.response.headers.contentType = ContentType.html;
+        request.response.headers.set('Retry-After', '7');
+        request.response.write('<html>temporary response</html>');
+        await request.response.close();
+      });
+      final api = MobileApiClient(
+        config: MobileApiConfig(
+          baseUrl: 'http://${server.address.address}:${server.port}/',
+        ),
+        sessionStore: MemoryMobileSessionStore(const MobileSessionData()),
+        httpClient: httpClient,
+      );
+      if (status == HttpStatus.ok) {
+        await expectLater(api.getJson(XcagiMobileEndpoints.health),
+            throwsA(isA<FormatException>()));
+      } else {
+        await expectLater(
+          api.getJson(XcagiMobileEndpoints.health),
+          throwsA(isA<MobileApiException>()
+              .having((e) => e.statusCode, 'status', status)
+              .having((e) => e.message, 'message', 'HTTP $status')
+              .having((e) => e.retryAfterSeconds, 'retry-after', 7)
+              .having((e) => e.body, 'body', isEmpty)),
+        );
+      }
+      await requestDone;
+    });
+  }
+
   test('logout survives restart with configured bootstrap credentials', () async {
     const config = MobileApiConfig(accessToken: 'bootstrap', sessionId: 'bootstrap-session',
         marketAccessToken: 'bootstrap-market', marketRefreshToken: 'bootstrap-refresh');

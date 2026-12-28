@@ -125,7 +125,7 @@ class DatasetAnswers:
         vector: VectorIndexService,
         query: Callable[..., dict[str, Any]],
         multi_query: Callable[..., dict[str, Any]],
-        record_gap: Callable[[str, str, str], None],
+        record_gap: Callable[[str, str, str], bool | None],
         recheck_anchors: Callable[..., list[dict[str, Any]]],
         sheet_evidence: Callable[..., tuple[str, list[dict[str, Any]]]] | None = None,
     ) -> None:
@@ -259,7 +259,10 @@ class DatasetAnswers:
             and not calc_items
             and not (result.get("index") or {}).get("vector_retrieval_incomplete")
         ):
-            self._record_query_gap(dataset_id, query, str(result.get("tenant_id") or tenant_id))
+            if self._record_query_gap(
+                dataset_id, query, str(result.get("tenant_id") or tenant_id)
+            ) is False:
+                synthesized["query_gap_recording_unconfirmed"] = True
         return synthesized
 
     def multi_query(
@@ -436,6 +439,8 @@ class DatasetAnswers:
             payload["query_rewritten"] = True
         if failures:
             payload["failed_datasets"] = failures
+        if any(result.get("query_gap_recording_unconfirmed") for _, result in results):
+            payload["query_gap_recording_unconfirmed"] = True
         return payload
 
     def _pool_retrieve(
@@ -583,7 +588,8 @@ class DatasetAnswers:
             "vector_retrieval_incomplete"
         ):
             for dataset_id, resolved_tenant in low_relevance_scopes:
-                self._record_query_gap(dataset_id, query, resolved_tenant)
+                if self._record_query_gap(dataset_id, query, resolved_tenant) is False:
+                    answer["query_gap_recording_unconfirmed"] = True
         return answer
 
     def _prepare_answer_prompt(
@@ -722,7 +728,10 @@ class DatasetAnswers:
                 and result.get("chunks")
                 and result.get("answer_grounded") is False
             ):
-                self._record_query_gap(dataset_id, query, str(result.get("tenant_id") or tenant_id))
+                if self._record_query_gap(
+                    dataset_id, query, str(result.get("tenant_id") or tenant_id)
+                ) is False:
+                    result["query_gap_recording_unconfirmed"] = True
             return result
 
         # Share the existing bounded ASGI worker pool and retain request context.
@@ -746,6 +755,11 @@ class DatasetAnswers:
                 "grounding": result.get("grounding", 0.0),
                 "answer_grounded": result.get("answer_grounded", False),
                 "chunk_count": len(result.get("chunks") or []),
+                **(
+                    {"query_gap_recording_unconfirmed": True}
+                    if result.get("query_gap_recording_unconfirmed")
+                    else {}
+                ),
                 **({"computed_facts": calc_items} if calc_items else {}),
                 **(
                     {"vector_retrieval_incomplete": True}
