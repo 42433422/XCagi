@@ -203,7 +203,7 @@ class AgentClient {
   }
 }
 
-function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: string, csrf: string, activeModId: string, timeoutMs = 100_000): Promise<Data> {
+function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: string, csrf: string, activeModId: string, timeoutMs = 100_000, sessionId = ''): Promise<Data> {
   return new Promise((resolve, reject) => {
     const payload = method === 'POST' ? Buffer.from(JSON.stringify(body)) : undefined
     const signature = createHmac('sha256', desktopWorkspaceToken)
@@ -214,6 +214,7 @@ function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: s
         ...(method === 'POST' && payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
         'X-XCAGI-Local-Admin': signature,
         ...(method === 'POST' ? { 'X-CSRF-Token': csrf } : {}),
+        ...(sessionId ? { 'X-Session-ID': sessionId } : {}),
         'Cookie': cookie,
         ...(activeModId ? { 'X-XCAGI-Active-Mod-Id': activeModId } : {}),
       },
@@ -234,8 +235,18 @@ function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: s
   })
 }
 
-function postModel(body: Data, cookie: string, csrf: string, activeModId: string): Promise<Data> {
-  return callBackend('POST', MODEL_PATH, body, cookie, csrf, activeModId, 120_000)
+function fetchBackendCsrf(): Promise<string> {
+  return new Promise(resolve => {
+    const req = httpRequest({ host: '127.0.0.1', port: DEFAULT_PORT, path: '/api/health', method: 'GET' }, res => {
+      const raw = res.headers['set-cookie'] || []
+      const line = raw.map(v => String(v)).find(v => v.startsWith('csrf_token='))
+      res.resume()
+      resolve(line ? decodeURIComponent(line.split(';')[0].split('=')[1] || '') : '')
+    })
+    req.setTimeout(5000, () => req.destroy())
+    req.on('error', () => resolve(''))
+    req.end()
+  })
 }
 
 export function wechatReception(admin: WebContents, live: () => boolean, recover: () => Promise<void>, session?: Session, owner?: WebContents) {
@@ -285,13 +296,63 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (changed || log) emit()
   }
 
-  async function sessionAuth(): Promise<{ cookie: string; csrf: string }> {
+  let cachedSid = ''
+  let cachedCsrf = ''
+  const wxAuthFile = () => join(app.getPath('userData'), 'wechat-reception-auth.json')
+  const sharedAuthFile = () => join(app.getPath('userData'), 'douyin-reception-auth.json')
+
+  async function readAuthFile(filePath: string): Promise<{ sid: string; csrf: string }> {
+    try {
+      const j = JSON.parse(await fs.readFile(filePath, 'utf8')) as { sid?: string; csrf?: string }
+      return { sid: String(j.sid || ''), csrf: String(j.csrf || '') }
+    } catch { return { sid: '', csrf: '' } }
+  }
+
+  async function persistWxAuth(): Promise<void> {
+    if (!cachedSid) return
+    await fs.writeFile(wxAuthFile(), JSON.stringify({ sid: cachedSid, csrf: cachedCsrf }), { mode: 0o600 }).catch(() => {})
+  }
+
+  // 后台接待自持会话（cookie+CSRF+HMAC 仍完整走原校验）：UI 登录态登出或清 cookie 不影响后台收发
+  async function sessionAuth(excludeSid = ''): Promise<{ cookie: string; csrf: string; sid: string }> {
+    if (excludeSid && cachedSid === excludeSid) { cachedSid = ''; cachedCsrf = '' }
     const source = session ?? admin.session
-    const cookies = await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` })
-    const cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ')
-    const csrf = decodeURIComponent(cookies.find(c => c.name === 'csrf_token')?.value || '')
-    if (!cookies.some(c => c.name === 'session_id') || !csrf) throw new Error('本机登录会话不可用，请重新登录小X')
-    return { cookie, csrf }
+    try {
+      const cookies = await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` })
+      const uiSid = cookies.find(c => c.name === 'session_id' || c.name === 'admin_session_id')?.value || ''
+      const uiCsrf = decodeURIComponent(cookies.find(c => c.name === 'csrf_token')?.value || '')
+      if (uiSid && uiCsrf && uiSid !== excludeSid) {
+        cachedSid = uiSid
+        cachedCsrf = uiCsrf
+        void persistWxAuth()
+      }
+    } catch { /* UI cookie 罐不可读时继续用持久缓存 */ }
+    if (!cachedSid || cachedSid === excludeSid) {
+      for (const f of [wxAuthFile(), sharedAuthFile()]) {
+        const saved = await readAuthFile(f)
+        if (saved.sid && saved.sid !== excludeSid) { cachedSid = saved.sid; if (saved.csrf) cachedCsrf = saved.csrf; break }
+      }
+      void persistWxAuth()
+    }
+    if (!cachedSid) throw new Error('本机登录会话不可用，请重新登录小X')
+    if (!cachedCsrf || cachedCsrf === excludeSid) cachedCsrf = await fetchBackendCsrf()
+    if (!cachedCsrf) throw new Error('本机登录会话缺少 CSRF token')
+    return { cookie: `session_id=${cachedSid}; csrf_token=${cachedCsrf}`, csrf: cachedCsrf, sid: cachedSid }
+  }
+
+  async function callBackendAuthed(method: 'GET' | 'POST', path: string, body: Data, modId: string, timeoutMs = 100_000): Promise<Data> {
+    let failedSid = ''
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const auth = await sessionAuth(failedSid)
+      try {
+        return await callBackend(method, path, body, auth.cookie, auth.csrf, modId, timeoutMs, auth.sid)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : ''
+        if (!/\b401\b|CSRF|请先登录/.test(msg) || attempt === 1) throw err
+        failedSid = auth.sid
+      }
+    }
+    throw new Error('本机登录会话校验未通过')
   }
 
   async function activeModId(): Promise<string> {
@@ -523,12 +584,11 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     setStatus(`收到「${title}」新消息，正在处理…`, `收到「${title}」：${incoming.text.slice(0, 24)}`)
     let decision: Data = {}
     try {
-      const auth = await sessionAuth()
-      decision = await postModel({
+      decision = await callBackendAuthed('POST', MODEL_PATH, {
         action: 'reply', event: randomUUID(), contact: title,
         is_group: /[（(]\d{1,3}[）)]\s*$/.test(title.trim()) || /群聊|交流群|工作群|同学群/.test(cleanTitle(title)),
         message: incoming.text, history: incoming.history,
-      }, auth.cookie, auth.csrf, await activeModId())
+      }, await activeModId(), 120_000)
     } catch (error) {
       const msg = error instanceof Error ? error.message : '模型接口异常'
       const tries = (attemptCounts.get(fp) || 0) + 1
@@ -576,9 +636,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   }
 
   async function pumpOutbox(allow: string[]): Promise<string | null> {
-    const auth = await sessionAuth()
     const modId = await activeModId()
-    const res = await callBackend('GET', OUTBOX_PATH, {}, auth.cookie, auth.csrf, modId, 25_000)
+    const res = await callBackendAuthed('GET', OUTBOX_PATH, {}, modId, 25_000)
     const item = (res.item && typeof res.item === 'object') ? res.item as Data : null
     if (!item || !item.id) return null
     const id = String(item.id)
@@ -586,13 +645,13 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     const text = String(item.text || '')
     const files = Array.isArray(item.files) ? item.files.map(String).filter(Boolean) : []
     if (!target || !allowMatch(target, allow)) {
-      await callBackend('POST', OUTBOX_ACK_PATH, { id, ok: false, error: `目标「${target}」不在微信接待名单内，已拦截`, detail: '' }, auth.cookie, auth.csrf, modId, 25_000)
+      await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: false, error: `目标「${target}」不在微信接待名单内，已拦截`, detail: '' }, modId, 25_000)
       addLog(`拦截非名单外发目标：${target}`)
       return `已拦截非名单外发目标：${target}`
     }
     setStatus(`校园业务员正在给「${target}」发送消息/文件…`, `外发队列出队给「${target}」（文字${text ? '1' : '0'}条、文件${files.length}个）`)
     const out = await deliverTextAndFiles(target, text, files)
-    await callBackend('POST', OUTBOX_ACK_PATH, { id, ok: out.ok, detail: out.detail, error: out.error }, auth.cookie, auth.csrf, modId, 25_000)
+    await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: out.ok, detail: out.detail, error: out.error }, modId, 25_000)
     if (out.ok) {
       setStatus(`已主动发送给「${target}」`, `给「${target}」主动发送成功：${out.detail.slice(0, 40)}`)
       return `已主动发送给「${target}」：${out.detail.slice(0, 24)}`
