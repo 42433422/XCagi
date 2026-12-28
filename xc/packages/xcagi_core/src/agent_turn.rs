@@ -218,7 +218,7 @@ impl AgentTurn {
         } else {
             "deliver"
         };
-        if self.phase == Phase::Reviewing {
+        if self.phase == Phase::Reviewing && action != "deliver" {
             self.phase = Phase::Stopped;
         }
         Ok(action)
@@ -365,4 +365,29 @@ fn refusals_do_not_spend_retries_or_reopen_a_settled_turn() {
         );
     }
     assert_eq!(turn.begin(), Ok(None));
+}
+
+#[test]
+fn direct_delivery_keeps_review_open_for_compensation() {
+    let mut turn = AgentTurn::session("t".into(), 2, 0);
+    assert_eq!(turn.begin(), Ok(Some(1)));
+    turn.bind("t", "x").unwrap();
+    turn.terminal("completed", false);
+    turn.drain("x", true);
+    assert_eq!(turn.next_turn(false, false), Next::Review);
+    assert_eq!(
+        turn.direct(false, false, false, false, |_| -> Result<bool, ()> {
+            panic!()
+        }),
+        Ok("deliver")
+    );
+    assert_eq!(
+        turn.compensate("needs_work", || Ok::<_, ()>(Some("retry"))),
+        Ok(Some("retry"))
+    );
+    assert_eq!(
+        turn.compensate("needs_work", || -> Result<Option<()>, ()> { panic!() }),
+        Ok(None)
+    );
+    assert_eq!(turn.begin(), Ok(Some(2)));
 }

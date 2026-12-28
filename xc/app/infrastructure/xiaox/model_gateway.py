@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
-from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL_STATES
+from xcagi_core import RESPONSES_TERMINAL_STATES as _TERMINAL_STATES
 from xcagi_core import (
     EventSequence,
     GatewayAttempts,

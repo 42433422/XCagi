@@ -903,3 +903,70 @@ async def test_native_stream_only_commits_a_delivered_turn(config, monkeypatch, 
         assert not (runtime.runtime_dir / "config.toml").exists()
     async with XiaoxTransport(options) as resumed:
         assert await resumed.resume_thread(thread) == thread
+
+
+async def test_native_model_read_timeout_uses_turn_deadline(config, monkeypatch):
+    import httpx
+    from app.infrastructure.xiaox import sampling_io
+
+    captured = []
+    original = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        captured.append(kwargs["timeout"])
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content="data: test\n\n"
+            )
+        )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sampling_io.httpx, "AsyncClient", client)
+    assert [line async for line in sampling_io.model_lines(config, "{}")] == ["data: test", ""]
+    assert captured[0].connect == config.timeout_seconds
+    assert captured[0].read == config.turn_timeout_seconds
+
+
+async def test_native_mcp_read_timeout_uses_turn_deadline(config, monkeypatch):
+    import httpx2
+    import mcp
+    from mcp.client import streamable_http
+    from app.infrastructure.xiaox import sampling_io
+
+    captured = []
+    session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock())
+    session.call_tool.return_value.model_dump_json = lambda **kwargs: "{}"
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        captured.append(kwargs["timeout"])
+        yield object()
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        yield ()
+
+    @asynccontextmanager
+    async def new_session(*args, **kwargs):
+        captured.append(kwargs["read_timeout_seconds"])
+        yield session
+
+    monkeypatch.setattr(httpx2, "AsyncClient", client)
+    monkeypatch.setattr(streamable_http, "streamable_http_client", stream)
+    monkeypatch.setattr(mcp, "ClientSession", new_session)
+    sampler = Mock()
+    name = next(iter(config.mcp_tools))
+    await sampling_io.call_tools(config, [{"name": name, "arguments": {}, "meta": {"callId": "c"}}], sampler)
+    assert captured[0].connect == config.timeout_seconds
+    assert captured[0].read == captured[1] == config.turn_timeout_seconds
+    sampler.settle.assert_called_once()
+    async with sampling_io._session(config):
+        pass
+    assert captured[2].connect == captured[2].read == captured[3] == config.timeout_seconds
+
+
+def test_native_ledger_terminal_states_are_not_provider_states():
+    from xcagi_core import MODEL_TERMINAL_STATES, RESPONSES_TERMINAL_STATES
+
+    assert MODEL_TERMINAL_STATES == {"completed", "failed", "cancelled"}
+    assert RESPONSES_TERMINAL_STATES == {"completed", "failed", "incomplete"}

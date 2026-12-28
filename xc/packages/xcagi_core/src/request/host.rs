@@ -820,7 +820,7 @@ fn gateway_completion(response: &Obj<'_>) -> PyResult<Option<super::Failure>> {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
-        "MODEL_TERMINAL_STATES",
+        "RESPONSES_TERMINAL_STATES",
         pyo3::types::PyFrozenSet::new(m.py(), super::TERMINAL_STATES)?,
     )?;
     m.add("MODEL_CALL_LIMIT", super::MODEL_CALL_LIMIT)?;

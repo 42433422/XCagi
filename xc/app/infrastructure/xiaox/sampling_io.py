@@ -21,7 +21,8 @@ async def _no_redirect(response):
 
 
 @asynccontextmanager
-async def _session(config):
+async def _session(config, *, read_timeout=None):
+    read_timeout = config.timeout_seconds if read_timeout is None else read_timeout
     try:
         import httpx2
         from mcp import ClientSession
@@ -30,13 +31,13 @@ async def _session(config):
         async with (
             httpx2.AsyncClient(
                 headers={"Authorization": "Bearer " + config.mcp_token},
-                timeout=config.timeout_seconds,
+                timeout=httpx2.Timeout(config.timeout_seconds, read=read_timeout),
                 trust_env=False,
                 follow_redirects=False,
                 event_hooks={"response": [_no_redirect]},
             ) as client,
             streamable_http_client(config.mcp_url, http_client=client) as streams,
-            ClientSession(*streams, read_timeout_seconds=config.timeout_seconds) as session,
+            ClientSession(*streams, read_timeout_seconds=read_timeout) as session,
         ):
             await session.initialize()
             yield session
@@ -68,7 +69,7 @@ async def call_tools(config, commands, sampler):
             "xiaox_tool_contract_invalid", "Invalid scoped MCP call", outcome_unknown=True
         )
 
-    async with _session(config) as session:
+    async with _session(config, read_timeout=config.turn_timeout_seconds) as session:
         async def invoke(cmd):
             start = time.monotonic()
             reply = await session.call_tool(cmd["name"], cmd["arguments"], meta=cmd["meta"])
@@ -110,7 +111,8 @@ async def model_lines(config, body: str) -> AsyncIterator[str]:
     try:
         async with (
             httpx.AsyncClient(
-                trust_env=False, follow_redirects=False, timeout=config.timeout_seconds
+                trust_env=False, follow_redirects=False,
+                timeout=httpx.Timeout(config.timeout_seconds, read=config.turn_timeout_seconds)
             ) as client,
             client.stream(
                 "POST", config.provider_url.rstrip("/") + "/responses",
