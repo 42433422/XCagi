@@ -1,265 +1,529 @@
-//! Use Codex RawResponseCompletedEvent's single-request usage semantics.
-//! TokenUsage::percent_of_context_window_remaining is an estimate, not a receipt.
+//! Codex RawResponseCompletedEvent records one physical response. A history
+//! estimate is not an observation of today's remaining context.
+use serde_json::Value;
+use std::convert::Infallible;
+
+#[cfg(feature = "python")]
 use pyo3::{
     intern,
     prelude::*,
     types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString},
 };
-
+#[cfg(feature = "python")]
 type Obj<'py> = Bound<'py, PyAny>;
 
-// Reuse the same keys across every message part and receipt.
-macro_rules! field {
-    ($obj:expr, $key:literal) => {{
-        let py = $obj.py();
-        match $obj.cast::<PyDict>() {
-            Ok(dict) => dict.get_item(intern!(py, $key))?,
-            Err(_) => None,
-        }
-        .unwrap_or_else(|| py.None().into_bound(py))
-    }};
+/// Borrow the original JSON or Python tree. Absent keys remain distinct
+/// from explicit nulls for APIs with legacy defaults.
+pub trait View: Clone {
+    type Error;
+    fn get(&self, key: &'static str) -> Result<Option<Self>, Self::Error>;
+    #[inline(always)]
+    fn field(&self, key: &'static str) -> Result<Self, Self::Error> {
+        Ok(self.get(key)?.unwrap_or_else(|| self.null()))
+    }
+    fn null(&self) -> Self;
+    fn is_null(&self) -> bool;
+    fn is_object(&self) -> bool;
+    fn is_string(&self) -> bool;
+    fn string(&self) -> Option<&str>;
+    fn truthy(&self) -> Result<bool, Self::Error>;
+    fn is_true(&self) -> bool;
+    fn same(&self, other: &Self) -> Result<bool, Self::Error>;
+    fn equals(&self, text: &'static str) -> Result<bool, Self::Error>;
+    fn first(&self) -> Result<Option<Self>, Self::Error>;
+    fn any(
+        &self,
+        check: impl FnMut(Self) -> Result<bool, Self::Error>,
+    ) -> Result<bool, Self::Error>;
+    fn every(
+        &self,
+        mut check: impl FnMut(Self) -> Result<bool, Self::Error>,
+    ) -> Result<bool, Self::Error> {
+        let mut seen = false;
+        let invalid = self.any(|item| {
+            seen = true;
+            Ok(!check(item)?)
+        })?;
+        Ok(seen && !invalid)
+    }
+    fn push_children(&self, stack: &mut Vec<Self>);
 }
 
-fn count<'py>(value: Obj<'py>, minimum: i32) -> PyResult<Obj<'py>> {
-    if value.is_exact_instance_of::<PyInt>() && value.ge(minimum)? {
-        Ok(value)
-    } else {
-        Ok(value.py().None().into_bound(value.py()))
+impl View for &Value {
+    type Error = Infallible;
+    fn get(&self, key: &'static str) -> Result<Option<Self>, Infallible> {
+        Ok(Value::get(self, key))
     }
-}
-
-fn plain(body: &Obj<'_>) -> PyResult<bool> {
-    let py = body.py();
-    if field!(body, "tools").is_truthy()?
-        || field!(body, "prompt").is_truthy()?
-        || field!(body, "previous_response_id").is_truthy()?
-    {
-        return Ok(false);
+    fn null(&self) -> Self {
+        &Value::Null
     }
-    let input = field!(body, "input");
-    let Ok(messages) = input.cast::<PyList>() else {
-        return Ok(input.is_instance_of::<PyString>());
-    };
-    for message in messages.iter() {
-        let Ok(object) = message.cast::<PyDict>() else {
-            return Ok(false);
-        };
-        if let Some(kind) = object.get_item(intern!(py, "type"))? {
-            if !kind.eq(intern!(py, "message"))? {
-                return Ok(false);
+    fn is_null(&self) -> bool {
+        Value::is_null(self)
+    }
+    fn is_object(&self) -> bool {
+        Value::is_object(self)
+    }
+    fn is_string(&self) -> bool {
+        Value::is_string(self)
+    }
+    fn string(&self) -> Option<&str> {
+        self.as_str()
+    }
+    fn truthy(&self) -> Result<bool, Infallible> {
+        Ok(match self {
+            Value::Null => false,
+            Value::Bool(v) => *v,
+            Value::Number(v) => v.as_f64() != Some(0.0),
+            Value::String(v) => !v.is_empty(),
+            Value::Array(v) => !v.is_empty(),
+            Value::Object(v) => !v.is_empty(),
+        })
+    }
+    fn is_true(&self) -> bool {
+        self.as_bool() == Some(true)
+    }
+    fn same(&self, other: &Self) -> Result<bool, Infallible> {
+        Ok(self == other)
+    }
+    fn equals(&self, text: &'static str) -> Result<bool, Infallible> {
+        Ok(self.as_str() == Some(text))
+    }
+    fn first(&self) -> Result<Option<Self>, Infallible> {
+        Ok(self.as_array().and_then(|v| v.first()))
+    }
+    fn any(
+        &self,
+        mut check: impl FnMut(Self) -> Result<bool, Infallible>,
+    ) -> Result<bool, Infallible> {
+        if let Some(list) = self.as_array() {
+            for item in list {
+                if check(item)? {
+                    return Ok(true);
+                }
             }
         }
-        let content = field!(message, "content");
-        if content.is_instance_of::<PyString>() {
-            continue;
-        }
-        let Some(parts) = content.cast::<PyList>().ok().filter(|p| !p.is_empty()) else {
-            return Ok(false);
-        };
-        for part in parts.iter() {
-            let kind = field!(part, "type");
-            if !(kind.eq(intern!(py, "input_text"))? || kind.eq(intern!(py, "output_text"))?)
-                || !field!(part, "text").is_instance_of::<PyString>()
-            {
-                return Ok(false);
-            }
+        Ok(false)
+    }
+    fn push_children(&self, stack: &mut Vec<Self>) {
+        match self {
+            Value::Array(v) => stack.extend(v),
+            Value::Object(v) => stack.extend(v.values()),
+            _ => {}
         }
     }
-    Ok(!messages.is_empty())
 }
 
-#[pyfunction]
-fn frozen_context_fields<'py>(
-    route_id: &Obj<'py>,
-    window: &Obj<'py>,
-    metadata: &Obj<'py>,
-    body: &Obj<'py>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let py = metadata.py();
-    let config = field!(metadata, "_native_context_config");
-    let generation = field!(metadata, "generation");
-    let bound = field!(config, "generation");
-    let size = field!(config, "window");
-    let compact = count(field!(config, "compact_at"), 1)?;
-    let valid = field!(config, "route_identity").eq(route_id)?
-        && generation.is_exact_instance_of::<PyInt>()
-        && bound.is_exact_instance_of::<PyInt>()
-        && bound.eq(generation)?
-        && size.is_exact_instance_of::<PyInt>()
-        && size.eq(window)?
-        && !compact.is_none()
-        && compact.lt(window)?;
-    let out = PyDict::new(py);
-    out.set_item(intern!(py, "_context_window"), window)?;
-    out.set_item(intern!(py, "_context_compact_at"), valid.then_some(compact))?;
-    let kind = if plain(body)? {
-        "text"
-    } else {
-        "mixed_or_unknown"
-    };
-    out.set_item(intern!(py, "_context_input_kind"), kind)?;
-    Ok(out)
+// Avoid creating Python strings for every field of every message part.
+// Every intern! site has one compile-time literal. Dynamic keys bypass the cache.
+#[cfg(feature = "python")]
+macro_rules! cached {
+    ($obj:expr, $method:ident, $name:expr, $($key:ident),+) => {
+        match $name {
+            $(stringify!($key)=>$obj.$method(intern!($obj.py(),stringify!($key))),)+
+            _=>$obj.$method($name)
+        }
+    }
 }
 
-#[pyfunction]
-fn request_context_capacity<'py>(
-    request_id: &Obj<'py>,
-    request: &Obj<'py>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let py = request.py();
-    let raw = field!(request, "route_identity");
-    let route = raw
-        .extract::<&str>()
-        .ok()
-        .filter(|id| crate::digest_text(id));
-    let window = if route.is_some() {
-        count(field!(request, "_context_window"), 1)?
-    } else {
-        py.None().into_bound(py)
-    };
-    let compact = count(field!(request, "_context_compact_at"), 1)?;
-    let valid = !window.is_none() && !compact.is_none() && compact.lt(&window)?;
-    let usage = field!(request, "usage");
-    let receipt = field!(request, "_context_input_receipt");
-    let current = count(field!(receipt, "count"), 0)?;
-    let observed = field!(receipt, "observed_at");
-    let attempt = count(field!(request, "attempt"), 1)?;
-    let kind = field!(request, "gateway_kind");
-    let verified = PyBool::new(py, true);
-    let basis = field!(receipt, "basis");
-    let completed = count(field!(usage, "completion_tokens"), 0)?;
-    let total = count(field!(usage, "total_tokens"), 0)?;
-    let measured = route.is_some()
-        && !attempt.is_none()
-        && request_id.is_instance_of::<PyString>()
-        && request_id.call_method0("strip")?.is_truthy()?
-        && field!(request, "state").eq("completed")?
-        && field!(request, "model_identity_verified").is(verified)
-        && (kind.eq("responses")?
-            || (kind.eq("market")? || kind.eq("litellm")?)
-                && field!(request, "gateway_attempts_verified").is(verified))
-        && basis.eq("responses.usage.input_tokens")?
-        && !current.is_none()
-        && current.eq(count(field!(usage, "prompt_tokens"), 0)?)?
-        && !completed.is_none()
-        && !total.is_none()
-        && total.ge(current.add(completed)?)?
-        && (observed.is_exact_instance_of::<PyInt>() || observed.is_exact_instance_of::<PyFloat>())
-        && observed.gt(0)?
-        && observed.lt(253_402_300_800i64)?;
-    // Use arbitrary precision integer division and Python's six-place rounding.
-    let ratio = if measured
-        && !window.is_none()
-        && current.le(&window)?
-        && field!(request, "_context_input_kind").eq("text")?
-    {
-        Some(current.div(&window)?.call_method1("__round__", (6,))?)
+#[cfg(feature = "python")]
+impl View for Obj<'_> {
+    type Error = PyErr;
+    #[inline(always)]
+    fn get(&self, key: &'static str) -> PyResult<Option<Self>> {
+        let Ok(obj) = self.cast::<PyDict>() else {
+            return Ok(None);
+        };
+        cached!(
+            obj,
+            get_item,
+            key,
+            type,
+            content,
+            text,
+            input,
+            tools,
+            prompt,
+            previous_response_id,
+            usage,
+            prompt_tokens,
+            completion_tokens,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            _native_context_config,
+            generation,
+            window,
+            compact_at,
+            route_identity,
+            _context_window,
+            _context_compact_at,
+            attempt,
+            _context_input_receipt,
+            observed_at,
+            basis,
+            gateway_kind,
+            count,
+            state,
+            model_identity_verified,
+            gateway_attempts_verified,
+            _context_input_kind
+        )
+    }
+    fn null(&self) -> Self {
+        self.py().None().into_bound(self.py())
+    }
+    fn is_null(&self) -> bool {
+        self.is_none()
+    }
+    fn is_object(&self) -> bool {
+        self.is_instance_of::<PyDict>()
+    }
+    fn is_string(&self) -> bool {
+        self.is_instance_of::<PyString>()
+    }
+    fn string(&self) -> Option<&str> {
+        self.extract().ok()
+    }
+    fn truthy(&self) -> PyResult<bool> {
+        self.is_truthy()
+    }
+    fn is_true(&self) -> bool {
+        self.is(PyBool::new(self.py(), true))
+    }
+    fn same(&self, other: &Self) -> PyResult<bool> {
+        self.eq(other)
+    }
+    #[inline(always)]
+    fn equals(&self, text: &'static str) -> PyResult<bool> {
+        cached!(
+            self,
+            eq,
+            text,
+            input_text,
+            output_text,
+            message,
+            completed,
+            responses,
+            market,
+            litellm,
+            text
+        )
+    }
+    fn first(&self) -> PyResult<Option<Self>> {
+        match self.cast::<PyList>() {
+            Ok(items) if !items.is_empty() => items.get_item(0).map(Some),
+            _ => Ok(None),
+        }
+    }
+    fn any(&self, mut check: impl FnMut(Self) -> PyResult<bool>) -> PyResult<bool> {
+        if let Ok(list) = self.cast::<PyList>() {
+            for item in list {
+                if check(item)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    fn push_children(&self, stack: &mut Vec<Self>) {
+        if let Ok(values) = self.cast::<PyDict>() {
+            stack.extend(values.iter().map(|(_, v)| v))
+        } else if let Ok(list) = self.cast::<PyList>() {
+            stack.extend(list.iter())
+        }
+    }
+}
+use std::cmp::Ordering::{self, Equal, Greater, Less};
+
+/// Host counts can exceed machine width. Use the original numeric type for
+/// validation, addition, comparison and the final six-decimal projection.
+pub trait Meter: View {
+    type Count;
+    fn integer(&self) -> bool;
+    fn nonblank(&self) -> Result<bool, Self::Error>;
+    fn count(self, minimum: u64) -> Result<Option<Self::Count>, Self::Error>;
+    fn timestamp(&self) -> Result<bool, Self::Error>;
+    fn sum(a: &Self::Count, b: &Self::Count) -> Result<Option<Self::Count>, Self::Error>;
+    fn compare(a: &Self::Count, b: &Self::Count) -> Result<Ordering, Self::Error>;
+    fn ratio(a: &Self::Count, b: &Self::Count) -> Result<f64, Self::Error>;
+}
+
+const END_OF_TIME: u64 = 253_402_300_800;
+
+impl Meter for &Value {
+    type Count = u64;
+    fn nonblank(&self) -> Result<bool, Self::Error> {
+        Ok(self.string().is_some_and(|s| {
+            s.chars()
+                .any(|c| !c.is_whitespace() && !matches!(c, '\u{1c}'..='\u{1f}'))
+        }))
+    }
+    fn integer(&self) -> bool {
+        self.is_i64() || self.is_u64()
+    }
+    fn count(self, min: u64) -> Result<Option<u64>, Infallible> {
+        Ok(self.as_u64().filter(|n| *n >= min))
+    }
+    fn timestamp(&self) -> Result<bool, Infallible> {
+        Ok(self
+            .as_f64()
+            .is_some_and(|t| t > 0.0 && t < END_OF_TIME as f64))
+    }
+    fn sum(a: &u64, b: &u64) -> Result<Option<u64>, Infallible> {
+        Ok(a.checked_add(*b))
+    }
+    fn compare(a: &u64, b: &u64) -> Result<Ordering, Infallible> {
+        Ok(a.cmp(b))
+    }
+    fn ratio(a: &u64, b: &u64) -> Result<f64, Infallible> {
+        let value = *a as f64 / *b as f64;
+        Ok(format!("{value:.6}")
+            .parse()
+            .expect("formatted finite ratio"))
+    }
+}
+
+#[cfg(feature = "python")]
+impl Meter for Obj<'_> {
+    type Count = Self;
+    fn nonblank(&self) -> Result<bool, Self::Error> {
+        Ok(self.is_string()
+            && self
+                .call_method0(intern!(self.py(), "strip"))?
+                .is_truthy()?)
+    }
+    fn integer(&self) -> bool {
+        self.is_exact_instance_of::<PyInt>()
+    }
+    fn count(self, min: u64) -> PyResult<Option<Self>> {
+        Ok((self.integer() && self.ge(min)?).then_some(self))
+    }
+    fn timestamp(&self) -> PyResult<bool> {
+        Ok((self.integer() || self.is_exact_instance_of::<PyFloat>())
+            && self.gt(0)?
+            && self.lt(END_OF_TIME)?)
+    }
+    fn sum(a: &Self, b: &Self) -> PyResult<Option<Self>> {
+        a.add(b).map(Some)
+    }
+    fn compare(a: &Self, b: &Self) -> PyResult<Ordering> {
+        a.compare(b)
+    }
+    fn ratio(a: &Self, b: &Self) -> PyResult<f64> {
+        a.div(b)?
+            .call_method1(intern!(a.py(), "__round__"), (6,))?
+            .extract()
+    }
+}
+
+fn plain<V: View>(body: &V) -> Result<bool, V::Error> {
+    for field in ["tools", "prompt", "previous_response_id"] {
+        if body.field(field)?.truthy()? {
+            return Ok(false);
+        }
+    }
+    let input = body.field("input")?;
+    Ok(input.is_string()
+        || input.every(|message| {
+            if let Some(kind) = message.get("type")? {
+                if !kind.equals("message")? {
+                    return Ok(false);
+                }
+            }
+            let content = message.field("content")?;
+            Ok(content.is_string()
+                || content.every(|part| {
+                    let kind = part.field("type")?;
+                    Ok((kind.equals("input_text")? || kind.equals("output_text")?)
+                        && part.field("text")?.is_string())
+                })?)
+        })?)
+}
+
+fn threshold<V: Meter>(window: Option<&V::Count>, value: V) -> Result<Option<V::Count>, V::Error> {
+    if let (Some(size), Some(at)) = (window, value.count(1)?) {
+        if V::compare(&at, size)? == Less {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+pub struct Frozen<V, N> {
+    pub _context_window: V,
+    pub _context_compact_at: Option<N>,
+    pub _context_input_kind: &'static str,
+}
+
+pub fn frozen_context_fields<V: Meter>(
+    route_id: V,
+    window: V,
+    metadata: V,
+    body: V,
+) -> Result<Frozen<V, V::Count>, V::Error> {
+    let config = metadata.field("_native_context_config")?;
+    let generation = metadata.field("generation")?;
+    let bound = config.field("generation")?;
+    let size = config.field("window")?;
+    let valid = config.field("route_identity")?.same(&route_id)?
+        && generation.integer()
+        && bound.integer()
+        && bound.same(&generation)?
+        && size.integer()
+        && size.same(&window)?;
+    let compact = if valid {
+        threshold::<V>(size.count(1)?.as_ref(), config.field("compact_at")?)?
     } else {
         None
     };
-    let out = PyDict::new(py);
-    out.set_item(intern!(py, "scope"), "last_execution_request")?;
-    out.set_item(intern!(py, "unit"), "tokens")?;
-    out.set_item(intern!(py, "request_id"), request_id)?;
-    out.set_item(intern!(py, "attempt"), attempt)?;
-    out.set_item(intern!(py, "route_identity"), route)?;
-    out.set_item(intern!(py, "window_capacity"), window)?;
-    out.set_item(intern!(py, "auto_compact_at"), valid.then_some(compact))?;
-    out.set_item(intern!(py, "recent_input"), measured.then_some(current))?;
-    out.set_item(intern!(py, "recent_input_ratio"), ratio)?;
-    out.set_item(intern!(py, "usage_basis"), measured.then_some(basis))?;
-    out.set_item(intern!(py, "observed_at"), measured.then_some(observed))?;
-    out.set_item(
-        intern!(py, "status"),
-        if measured { "observed" } else { "unknown" },
-    )?;
-    out.set_item(intern!(py, "current_remaining"), py.None())?;
-    Ok(out)
+    Ok(Frozen {
+        _context_window: window,
+        _context_compact_at: compact,
+        _context_input_kind: if plain(&body)? {
+            "text"
+        } else {
+            "mixed_or_unknown"
+        },
+    })
 }
 
-// Adapt Codex ResponseCompletedUsage to XCAGI's alternate field names.
-// Keep integer precision and distinguish an absent measurement from a real zero.
-#[pyfunction]
-fn response_usage<'py>(response: &Obj<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let py = response.py();
-    let usage = field!(response, "usage");
-    macro_rules! tokens {
-        ($name:literal, $alias:literal) => {{
-            let mut value = field!(usage, $name);
-            if value.is_none() {
-                value = field!(usage, $alias);
+pub struct Usage<N> {
+    pub prompt_tokens: N,
+    pub completion_tokens: N,
+    pub total_tokens: N,
+}
+
+fn usage<V: Meter>(row: &V, aliases: bool) -> Result<Option<Usage<V::Count>>, V::Error> {
+    let read = |key, alias| {
+        if aliases {
+            let value = row.field(alias)?;
+            if !value.is_null() {
+                return value.count(0);
             }
-            count(value, 0)?
-        }};
-    }
-    let prompt = tokens!("input_tokens", "prompt_tokens");
-    let output = tokens!("output_tokens", "completion_tokens");
-    if prompt.is_none() || output.is_none() {
-        return Ok(None);
-    }
-    let sum = prompt.add(&output)?;
-    let total = field!(usage, "total_tokens");
-    let total = if total.is_none() {
-        sum
-    } else if total.is_exact_instance_of::<PyInt>() && total.ge(sum)? {
-        total
-    } else {
+        }
+        row.field(key)?.count(0)
+    };
+    let Some(input) = read("prompt_tokens", "input_tokens")? else {
         return Ok(None);
     };
-    let out = PyDict::new(py);
-    out.set_item(intern!(py, "prompt_tokens"), prompt)?;
-    out.set_item(intern!(py, "completion_tokens"), output)?;
-    out.set_item(intern!(py, "total_tokens"), total)?;
-    Ok(Some(out))
+    let Some(output) = read("completion_tokens", "output_tokens")? else {
+        return Ok(None);
+    };
+    let Some(sum) = V::sum(&input, &output)? else {
+        return Ok(None);
+    };
+    let total = row.field("total_tokens")?;
+    let total = if aliases && total.is_null() {
+        sum
+    } else {
+        let Some(total) = total.count(0)? else {
+            return Ok(None);
+        };
+        if V::compare(&total, &sum)? == Less {
+            return Ok(None);
+        }
+        total
+    };
+    Ok(Some(Usage {
+        prompt_tokens: input,
+        completion_tokens: output,
+        total_tokens: total,
+    }))
 }
 
+pub fn response_usage<V: Meter>(response: V) -> Result<Option<Usage<V::Count>>, V::Error> {
+    usage(&response.field("usage")?, true)
+}
+
+pub struct Capacity<V, N> {
+    pub scope: &'static str,
+    pub unit: &'static str,
+    pub request_id: V,
+    pub attempt: Option<N>,
+    pub route_identity: Option<V>,
+    pub window_capacity: Option<N>,
+    pub auto_compact_at: Option<N>,
+    pub recent_input: Option<N>,
+    pub recent_input_ratio: Option<f64>,
+    pub usage_basis: Option<V>,
+    pub observed_at: Option<V>,
+    pub status: &'static str,
+    pub current_remaining: Option<N>,
+}
+
+pub fn request_context_capacity<V: Meter>(
+    request_id: V,
+    request: V,
+) -> Result<Capacity<V, V::Count>, V::Error> {
+    let raw = request.field("route_identity")?;
+    let route = raw.string().is_some_and(crate::digest_text).then_some(raw);
+    let window = if route.is_some() {
+        request.field("_context_window")?.count(1)?
+    } else {
+        None
+    };
+    let compact = threshold::<V>(window.as_ref(), request.field("_context_compact_at")?)?;
+    let attempt = request.field("attempt")?.count(1)?;
+    let receipt = request.field("_context_input_receipt")?;
+    let observed = receipt.field("observed_at")?;
+    let basis = receipt.field("basis")?;
+    let kind = request.field("gateway_kind")?;
+    let current = receipt.field("count")?.count(0)?;
+    let measured = route.is_some()
+        && attempt.is_some()
+        && request_id.nonblank()?
+        && request.field("state")?.equals("completed")?
+        && request.field("model_identity_verified")?.is_true()
+        && (kind.equals("responses")?
+            || (kind.equals("market")? || kind.equals("litellm")?)
+                && request.field("gateway_attempts_verified")?.is_true())
+        && basis.equals("responses.usage.input_tokens")?
+        && matches!((&current,usage(&request.field("usage")?,false)?),(Some(n),Some(u)) if V::compare(n,&u.prompt_tokens)? == Equal)
+        && observed.timestamp()?;
+    let current = current.filter(|_| measured);
+    let ratio = match (&current, &window) {
+        (Some(n), Some(w))
+            if V::compare(n, w)? != Greater
+                && request.field("_context_input_kind")?.equals("text")? =>
+        {
+            Some(V::ratio(n, w)?)
+        }
+        _ => None,
+    };
+    Ok(Capacity {
+        scope: "last_execution_request",
+        unit: "tokens",
+        request_id,
+        attempt,
+        route_identity: route,
+        window_capacity: window,
+        auto_compact_at: compact,
+        recent_input: current,
+        recent_input_ratio: ratio,
+        usage_basis: measured.then_some(basis),
+        observed_at: measured.then_some(observed),
+        status: if measured { "observed" } else { "unknown" },
+        current_remaining: None,
+    })
+}
 // Codex associates a clarification with pending input on the same turn.
 // XCAGI additionally retains business fields and distinguishes topic changes.
-const SPECIAL: [&str; 5] = ["greeting", "goodbye", "help", "confirmation", "negation"];
-const LOW: [&str; 5] = [
+pub const SPECIAL: [&str; 5] = ["greeting", "goodbye", "help", "confirmation", "negation"];
+pub const LOW: [&str; 5] = [
     "products",
     "customers",
     "shipments",
     "materials",
     "template_query",
 ];
-const HIGH: [&str; 4] = [
+pub const HIGH: [&str; 4] = [
     "shipment_generate",
     "wechat_send",
     "print_label",
     "price_list",
 ];
 
-#[pyfunction]
-fn pending_adoption<'py>(
-    next: Option<&str>,
-    pending: &Obj<'py>,
-    reasons: &Obj<'py>,
-) -> PyResult<(bool, Obj<'py>, Obj<'py>)> {
-    let py = pending.py();
-    let (adopt, reason) = if pending.is_none() {
-        (true, intern!(py, "NEW_TASK"))
-    } else if next.is_some_and(|i| SPECIAL.contains(&i)) {
-        (false, intern!(py, "SPECIAL_INTENT_PRESERVED"))
-    } else {
-        let intent = pending.getattr(intern!(py, "intent"))?;
-        let previous = intent.extract::<Option<&str>>()?;
-        if previous == next {
-            (true, intern!(py, "MERGE_SLOTS"))
-        } else if pending.getattr(intern!(py, "turn_count"))?.ge(3)? {
-            (true, intern!(py, "SWITCH_REQUESTED"))
-        } else if previous.is_some_and(|i| LOW.contains(&i))
-            && next.is_some_and(|i| HIGH.contains(&i))
-        {
-            (true, intern!(py, "LOW_PRIORITY_SWITCH"))
-        } else {
-            (false, intern!(py, "INTENT_PRESERVED"))
-        }
-    };
-    Ok((adopt, reasons.getattr(reason)?, pending.clone()))
-}
-
-fn slot_spec(intent: &str) -> &'static [(&'static str, &'static str)] {
+pub fn slot_spec(intent: &str) -> &'static [(&'static str, &'static str)] {
     match intent {
         "shipment_generate" => &[
             ("unit_name", "请问要发货给哪个客户呢？"),
@@ -275,29 +539,8 @@ fn slot_spec(intent: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (intent, slots=None))]
-fn intent_slots<'py>(
-    py: Python<'py>,
-    intent: Option<&str>,
-    slots: Option<&Bound<'py, PyDict>>,
-) -> PyResult<Bound<'py, PyList>> {
-    let missing = PyList::empty(py);
-    for &(key, _) in slot_spec(intent.unwrap_or_default()) {
-        if let Some(values) = slots {
-            if let Some(value) = values.get_item(key)? {
-                if value.is_truthy()? {
-                    continue;
-                }
-            }
-        }
-        missing.append(key)?;
-    }
-    Ok(missing)
-}
-
-#[pyfunction]
-fn intent_question(intent: Option<&str>, slot: &str) -> String {
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn intent_question(intent: Option<&str>, slot: &str) -> String {
     slot_spec(intent.unwrap_or_default())
         .iter()
         .find(|(name, text)| *name == slot && !text.is_empty())
@@ -307,15 +550,191 @@ fn intent_question(intent: Option<&str>, slot: &str) -> String {
         )
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    use pyo3::types::PyFrozenSet;
-    m.add("SPECIAL_INTENTS", PyFrozenSet::new(m.py(), SPECIAL)?)?;
-    m.add("LOW_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), LOW)?)?;
-    m.add("HIGH_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), HIGH)?)?;
-    m.add_function(wrap_pyfunction!(pending_adoption, m)?)?;
-    m.add_function(wrap_pyfunction!(intent_slots, m)?)?;
-    m.add_function(wrap_pyfunction!(intent_question, m)?)?;
-    m.add_function(wrap_pyfunction!(response_usage, m)?)?;
-    m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
-    m.add_function(wrap_pyfunction!(request_context_capacity, m)?)
+/// Resolve lazily. A special intent never reads pending slots, and a
+/// continuation of the same intent never reads the switch counter.
+pub fn pending_adoption<E, S: AsRef<str>>(
+    next: Option<&str>,
+    pending: bool,
+    previous: impl FnOnce() -> Result<Option<S>, E>,
+    switch: impl FnOnce() -> Result<bool, E>,
+) -> Result<(bool, &'static str), E> {
+    if !pending {
+        return Ok((true, "NEW_TASK"));
+    }
+    if next.is_some_and(|i| SPECIAL.contains(&i)) {
+        return Ok((false, "SPECIAL_INTENT_PRESERVED"));
+    }
+    let old = previous()?;
+    let previous = old.as_ref().map(AsRef::as_ref);
+    Ok(if previous == next {
+        (true, "MERGE_SLOTS")
+    } else if switch()? {
+        (true, "SWITCH_REQUESTED")
+    } else if previous.is_some_and(|i| LOW.contains(&i)) && next.is_some_and(|i| HIGH.contains(&i))
+    {
+        (true, "LOW_PRIORITY_SWITCH")
+    } else {
+        (false, "INTENT_PRESERVED")
+    })
+}
+
+pub fn intent_slots<E>(
+    intent: Option<&str>,
+    mut present: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<Vec<&'static str>, E> {
+    let mut missing = Vec::new();
+    for &(key, _) in slot_spec(intent.unwrap_or_default()) {
+        if !present(key)? {
+            missing.push(key);
+        }
+    }
+    Ok(missing)
+}
+
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use super::{intent_question, Obj, HIGH, LOW, SPECIAL};
+    use pyo3::{intern, prelude::*, types::PyDict};
+    // Reuse projected dictionary keys across receipts as well.
+    macro_rules! project {
+        ($py:expr, $value:ident, $($field:ident),+) => {{
+            let out=PyDict::new($py);
+            $(out.set_item(intern!($py,stringify!($field)),$value.$field)?;)+
+            out
+        }};
+    }
+    #[pyfunction]
+    fn frozen_context_fields<'py>(
+        route_id: Obj<'py>,
+        window: Obj<'py>,
+        metadata: Obj<'py>,
+        body: Obj<'py>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let py = body.py();
+        let result = super::frozen_context_fields(route_id, window, metadata, body)?;
+        Ok(project!(
+            py,
+            result,
+            _context_window,
+            _context_compact_at,
+            _context_input_kind
+        ))
+    }
+    #[pyfunction]
+    fn response_usage<'py>(response: Obj<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = response.py();
+        let Some(result) = super::response_usage(response)? else {
+            return Ok(None);
+        };
+        Ok(Some(project!(
+            py,
+            result,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens
+        )))
+    }
+    #[pyfunction]
+    fn request_context_capacity<'py>(
+        request_id: Obj<'py>,
+        request: Obj<'py>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let py = request.py();
+        let result = super::request_context_capacity(request_id, request)?;
+        Ok(project!(
+            py,
+            result,
+            scope,
+            unit,
+            request_id,
+            attempt,
+            route_identity,
+            window_capacity,
+            auto_compact_at,
+            recent_input,
+            recent_input_ratio,
+            usage_basis,
+            observed_at,
+            status,
+            current_remaining
+        ))
+    }
+    #[pyfunction]
+    fn pending_adoption<'py>(
+        next: Option<&str>,
+        pending: Obj<'py>,
+        reasons: &Obj<'py>,
+    ) -> PyResult<(bool, Obj<'py>, Obj<'py>)> {
+        let py = pending.py();
+        let (adopt, reason) = super::pending_adoption(
+            next,
+            !pending.is_none(),
+            || {
+                pending
+                    .getattr(intern!(py, "intent"))?
+                    .extract::<Option<pyo3::pybacked::PyBackedStr>>()
+            },
+            || pending.getattr(intern!(py, "turn_count"))?.ge(3),
+        )?;
+        Ok((
+            adopt,
+            cached!(
+                reasons,
+                getattr,
+                reason,
+                NEW_TASK,
+                SPECIAL_INTENT_PRESERVED,
+                MERGE_SLOTS,
+                SWITCH_REQUESTED,
+                LOW_PRIORITY_SWITCH,
+                INTENT_PRESERVED
+            )?,
+            pending,
+        ))
+    }
+    #[pyfunction(signature=(intent, slots=None))]
+    fn intent_slots(
+        intent: Option<&str>,
+        slots: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Vec<&'static str>> {
+        super::intent_slots(intent, |key| match slots {
+            Some(s) => s.get_item(key)?.map_or(Ok(false), |v| v.is_truthy()),
+            None => Ok(false),
+        })
+    }
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        use pyo3::types::PyFrozenSet;
+        m.add("SPECIAL_INTENTS", PyFrozenSet::new(m.py(), SPECIAL)?)?;
+        m.add("LOW_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), LOW)?)?;
+        m.add("HIGH_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), HIGH)?)?;
+        m.add_function(wrap_pyfunction!(pending_adoption, m)?)?;
+        m.add_function(wrap_pyfunction!(intent_slots, m)?)?;
+        m.add_function(wrap_pyfunction!(intent_question, m)?)?;
+        m.add_function(wrap_pyfunction!(response_usage, m)?)?;
+        m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
+        m.add_function(wrap_pyfunction!(request_context_capacity, m)?)
+    }
+}
+#[cfg(test)]
+#[test]
+fn context_observation_requires_original_route_and_usage() {
+    use serde_json::json;
+    let request_id = json!("r");
+    let mut row = json!({
+        "route_identity": "a".repeat(64), "state": "completed", "attempt": 1,
+        "gateway_kind": "market", "model_identity_verified": true, "gateway_attempts_verified": true,
+        "_context_window": 128, "_context_input_kind": "text",
+        "_context_input_receipt": {"count": 1, "observed_at": 42, "basis": "responses.usage.input_tokens"},
+        "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}
+    });
+    let result = request_context_capacity(&request_id, &row).unwrap();
+    assert_eq!(result.recent_input_ratio, Some(0.007812));
+    assert_eq!(result.current_remaining, None);
+    row["gateway_attempts_verified"] = json!(false);
+    assert!(request_context_capacity(&request_id, &row)
+        .unwrap()
+        .recent_input
+        .is_none());
 }

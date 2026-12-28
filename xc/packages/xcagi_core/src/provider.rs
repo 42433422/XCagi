@@ -40,6 +40,59 @@ enum End {
     Closed,
 }
 
+/// Coalesce only visible deltas. Held tool frames reach this buffer after
+/// settlement and reauthorization. Limits count Unicode characters, not bytes.
+#[derive(Default)]
+struct Display {
+    reasoning: String,
+    reply: String,
+    last: f64,
+}
+
+impl Display {
+    fn publish(
+        &mut self,
+        now: f64,
+        piece: Option<(&str, &str)>,
+    ) -> Option<std::collections::BTreeMap<&'static str, String>> {
+        if let Some((channel, text)) = piece {
+            let target = match channel {
+                "reply" => &mut self.reply,
+                "reasoning" => &mut self.reasoning,
+                _ => return None,
+            };
+            // A single provider chunk can greatly exceed the preview capacity.
+            if let Some((offset, _)) = text.char_indices().rev().nth(3999) {
+                target.clear();
+                target.push_str(&text[offset..]);
+            } else {
+                target.push_str(text);
+                if let Some((offset, _)) = target.char_indices().rev().nth(3999) {
+                    target.drain(..offset);
+                }
+            }
+            if now - self.last < 0.8
+                && self.reasoning.chars().count() + self.reply.chars().count() < 120
+            {
+                return None;
+            }
+        }
+        if self.reasoning.is_empty() && self.reply.is_empty() {
+            return None;
+        }
+        self.last = now;
+        Some(
+            [
+                ("reasoning", std::mem::take(&mut self.reasoning)),
+                ("reply", std::mem::take(&mut self.reply)),
+            ]
+            .into_iter()
+            .filter(|(_, s)| !s.is_empty())
+            .collect(),
+        )
+    }
+}
+
 pub type Batch<F, T> = (Vec<F>, Vec<(&'static str, T)>);
 
 /// The host owns parsing, durable identity checks and I/O. Store the original
@@ -51,6 +104,7 @@ pub struct ModelStream<F = Vec<u8>, T = String> {
     holding: bool,
     end: End,
     held_bytes: usize,
+    display: Display,
     frames: Vec<F>,
     progress: Vec<(&'static str, T)>,
     mimo: bool,
@@ -67,12 +121,21 @@ impl<F, T> ModelStream<F, T> {
             holding: false,
             end: End::Open,
             held_bytes: 0,
+            display: Display::default(),
             frames: Vec::new(),
             progress: Vec::new(),
             mimo: vendor == "xiaomi",
             unnumbered: false,
             last: None,
         }
+    }
+
+    pub fn publish(
+        &mut self,
+        now: f64,
+        piece: Option<(&str, &str)>,
+    ) -> Option<std::collections::BTreeMap<&'static str, String>> {
+        self.display.publish(now, piece)
     }
 
     pub fn phase(&self) -> &'static str {
@@ -414,6 +477,15 @@ mod python {
         #[getter]
         fn frame(&self) -> usize {
             self.inner.frame()
+        }
+
+        #[pyo3(signature=(now, piece=None))]
+        fn publish(
+            &mut self,
+            now: f64,
+            piece: Option<(&str, &str)>,
+        ) -> Option<std::collections::BTreeMap<&'static str, String>> {
+            self.inner.publish(now, piece)
         }
 
         fn reading(&mut self) {
@@ -844,4 +916,27 @@ mod tests {
         assert!(!state.retryable("any", true));
         assert_eq!(state.begin(), None);
     }
+}
+
+#[test]
+fn display_flushes_by_count_time_or_terminal_without_splitting_unicode() {
+    let mut stream = ModelStream::<Vec<u8>, String>::new("");
+    assert!(stream.publish(0.1, Some(("reply", "片"))).is_none());
+    let result = stream
+        .publish(0.2, Some(("reasoning", &"文".repeat(119))))
+        .unwrap();
+    assert_eq!(result["reply"], "片");
+    assert_eq!(result["reasoning"].chars().count(), 119);
+    assert_eq!(
+        stream.publish(2., Some(("reply", "一"))).unwrap()["reply"],
+        "一"
+    );
+    assert!(stream.publish(2.1, Some(("reply", "二三"))).is_none());
+    let tail = stream
+        .publish(2.2, Some(("reply", &"🎯".repeat(3999))))
+        .unwrap();
+    assert_eq!(tail["reply"], format!("三{}", "🎯".repeat(3999)));
+    assert!(stream.publish(2.3, Some(("reply", "结束"))).is_none());
+    assert_eq!(stream.publish(2.3, None).unwrap()["reply"], "结束");
+    assert!(stream.publish(2.3, None).is_none());
 }

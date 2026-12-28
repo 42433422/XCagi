@@ -7,6 +7,7 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import AgentStep
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 from app.application.agent_orchestrator.tool_spec import (
     _default_fixture,
     _string_constraint_error,
@@ -16,6 +17,7 @@ from app.application.agent_orchestrator.tool_spec import (
     validate_tool_result,
     validate_tool_spec_fixtures,
 )
+from app.db.models.permission import DEFAULT_PERMISSIONS
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -742,17 +744,34 @@ def test_get_tool_action_spec_normalizes_action_alias() -> None:
     assert spec.action == "execute"
 
 
-def test_agent_tool_executor_validates_before_registered_dispatch() -> None:
-    step = AgentStep(
+def _dispatch(**options):
+    return patch("app.application.facades.tools_facade.execute_registered_workflow_tool", **options)
+
+
+def _office_step(node_id="write", **options):
+    return AgentStep(
+        node_id=node_id,
+        tool_id="generate_office_document",
+        action="execute",
+        params={"user_request": "Generate a contract", "output_format": "docx"},
+        **options,
+    )
+
+
+def _product_read_step(params):
+    return AgentStep(
         node_id="n1",
         tool_id="business_db",
         action="read",
-        params={},
+        params=params,
         risk="low",
         idempotent=True,
     )
 
-    with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as execute:
+
+def test_agent_tool_executor_validates_before_registered_dispatch() -> None:
+    step = _product_read_step({})
+    with _dispatch() as execute:
         result = AgentToolExecutor().execute(step, runtime_context={"run_id": "run_1"})
 
     assert result["success"] is False
@@ -761,19 +780,8 @@ def test_agent_tool_executor_validates_before_registered_dispatch() -> None:
 
 
 def test_agent_tool_executor_enforces_registered_output_schema() -> None:
-    step = AgentStep(
-        node_id="n1",
-        tool_id="generate_office_document",
-        action="execute",
-        params={"user_request": "Generate a contract", "output_format": "docx"},
-        risk="medium",
-        idempotent=False,
-    )
-
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "file_name": "contract.docx"},
-    ) as execute:
+    step = _office_step("n1", risk="medium", idempotent=False)
+    with _dispatch(return_value={"success": True, "file_name": "contract.docx"}) as execute:
         result = AgentToolExecutor().execute(
             step, runtime_context={"run_id": "run_1", "idempotency_key": "output-schema-contract"}
         )
@@ -789,14 +797,9 @@ def test_agent_tool_executor_enforces_registered_output_schema() -> None:
 
 @pytest.mark.parametrize("key", [None, "", "   "])
 def test_non_idempotent_tool_requires_stable_identity_before_any_effect(key) -> None:
-    step = AgentStep(
-        node_id="write",
-        tool_id="generate_office_document",
-        action="execute",
-        params={"user_request": "Generate a contract", "output_format": "docx"},
-    )
+    step = _office_step()
     context = {"run_id": "original-run", "idempotency_key": key}
-    with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as dispatch:
+    with _dispatch() as dispatch:
         result = AgentToolExecutor().execute(step, runtime_context=context)
     dispatch.assert_not_called()
     assert result["error_code"] == "task_identity_required"
@@ -824,17 +827,9 @@ def test_executor_retains_known_wait_across_process_memory_loss(
         receipt["execution"] = {"outcome": "unknown", "committed": False}
     elif unknown == "code":
         receipt["error_code"] = "tool_timeout_unknown"
-    step = AgentStep(
-        node_id="write",
-        tool_id="generate_office_document",
-        action="execute",
-        params={"user_request": "Generate a contract", "output_format": "docx"},
-    )
+    step = _office_step()
     context = {"tenant_id": "421", "run_id": "original-run", "idempotency_key": "known-wait"}
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value=receipt,
-    ) as dispatch:
+    with _dispatch(return_value=receipt) as dispatch:
         first = AgentToolExecutor().execute(step, runtime_context=context)
         permissions.drop_process_idempotency_memory()
         replay = AgentToolExecutor().execute(step, runtime_context=context)
@@ -851,19 +846,8 @@ def test_executor_retains_known_wait_across_process_memory_loss(
 def test_agent_tool_executor_rejects_non_object_tool_result(trusted_actor, monkeypatch) -> None:
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["product.view"])
-    step = AgentStep(
-        node_id="n1",
-        tool_id="business_db",
-        action="read",
-        params={"entity": "products"},
-        risk="low",
-        idempotent=True,
-    )
-
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value="not-json-object",
-    ):
+    step = _product_read_step({"entity": "products"})
+    with _dispatch(return_value="not-json-object"):
         result = AgentToolExecutor().execute(
             step, runtime_context={**actor.context, "run_id": "run_1"}
         )
@@ -932,10 +916,7 @@ def test_schema_failure_only_releases_a_certain_read_claim(
                 budget.uncertain.append({"kind": "http_timeout", "method": "GET"})
         return raw_output
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        side_effect=output,
-    ) as dispatch:
+    with _dispatch(side_effect=output) as dispatch:
         result = execute_with_tool_deadline(
             executor, step, runtime_context=context, timeout_seconds=60
         )
@@ -968,20 +949,19 @@ def test_schema_failure_only_releases_a_certain_read_claim(
         dispatch.assert_called_once()
 
 
+def _analysis_step(writes):
+    params = {"file_path": "source.xlsx"}
+    if writes:
+        params["output_json"] = "analysis.json"
+    return AgentStep(node_id="analyze", tool_id="excel_analyzer", action="analyze", params=params)
+
+
 @pytest.mark.parametrize("writes", [False, True])
 def test_conditional_read_identity_matches_the_validated_params(trusted_actor, writes):
     actor = trusted_actor(permissions=["tool.excel_analyzer.analyze"])
-    step = AgentStep(
-        node_id="analyze",
-        tool_id="excel_analyzer",
-        action="analyze",
-        params={"file_path": "source.xlsx", **({"output_json": "analysis.json"} if writes else {})},
-    )
+    step = _analysis_step(writes)
     with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
-            return_value={"success": True, "file_path": "source.xlsx"},
-        ) as dispatch,
+        _dispatch(return_value={"success": True, "file_path": "source.xlsx"}) as dispatch,
         patch("app.application.agent_orchestrator.task_dispatcher.note_open_effect") as marker,
     ):
         result = AgentToolExecutor().execute(step, runtime_context=actor.context)
@@ -1015,12 +995,7 @@ def test_conditional_read_preserves_transport_and_schema_receipt_contracts(
 
     monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "claims.sqlite"))
     actor = trusted_actor(permissions=["tool.excel_analyzer.analyze"])
-    step = AgentStep(
-        node_id="analyze",
-        tool_id="excel_analyzer",
-        action="analyze",
-        params={"file_path": "source.xlsx", **({"output_json": "analysis.json"} if writes else {})},
-    )
+    step = _analysis_step(writes)
     context = {**actor.context, "run_id": "original-run", "idempotency_key": "original-analysis"}
     raw = {"success": True, "outcome": "known", "reconciliation_required": False}
     if failure.endswith("unknown"):
@@ -1028,8 +1003,7 @@ def test_conditional_read_preserves_transport_and_schema_receipt_contracts(
     if failure == "unknown":
         raw["file_path"] = "source.xlsx"
     with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
+        _dispatch(
             side_effect=httpx.ConnectError("connection unavailable")
             if failure == "transport"
             else None,
@@ -1123,8 +1097,6 @@ def test_template_permissions_use_elt_codes(monkeypatch):
 def test_template_permissions_match_seeded_elt_codes(monkeypatch):
     """模板工具声明的权限必须真实存在于种子权限，否则改名后无人能通过鉴权。"""
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    from app.db.models.permission import DEFAULT_PERMISSIONS
-
     seeded = {item["code"] for item in DEFAULT_PERMISSIONS}
     for tool_id, action in (
         ("template_preview", "list"),
@@ -1145,8 +1117,6 @@ def test_business_clear_permissions_use_edit_codes(monkeypatch):
 
 
 def test_business_db_read_materials_accepts_material_view(trusted_actor, monkeypatch):
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["material.view"])
 
@@ -1158,8 +1128,6 @@ def test_business_db_read_materials_accepts_material_view(trusted_actor, monkeyp
 
 
 def test_shipment_order_generate_keeps_owned_tenant_authority(trusted_actor, monkeypatch):
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     spec = get_tool_action_spec("shipment_orders", "generate")
     assert spec.permission == "shipment.create"
@@ -1190,8 +1158,6 @@ def test_shipment_order_generate_keeps_owned_tenant_authority(trusted_actor, mon
 def test_shipment_action_permissions_use_the_live_seeded_business_grant(
     trusted_actor, monkeypatch, tool_id, action, permission
 ):
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-    from app.db.models.permission import DEFAULT_PERMISSIONS
     from app.services.tools_execution.registry import get_workflow_tool_registry
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")

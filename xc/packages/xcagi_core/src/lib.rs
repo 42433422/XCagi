@@ -29,8 +29,7 @@ mod complexity;
 mod condense;
 #[cfg(feature = "python")]
 mod configuration;
-#[cfg(feature = "python")]
-mod context;
+pub mod context;
 #[cfg(feature = "python")]
 mod continuation;
 pub mod contract_samples;
@@ -83,8 +82,7 @@ pub mod memory;
 pub mod memory_graph;
 #[cfg(feature = "python")]
 mod migration;
-#[cfg(feature = "python")]
-mod model_tools;
+pub mod model_tools;
 pub mod outcomes;
 pub mod output_schemas;
 pub mod permission;
@@ -106,8 +104,7 @@ mod record;
 pub mod recovery;
 pub mod relations;
 pub mod repair;
-#[cfg(feature = "python")]
-mod request;
+pub mod request;
 #[cfg(feature = "python")]
 mod reverify;
 pub mod review_batches;

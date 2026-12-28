@@ -27,9 +27,11 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
+from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL_STATES
 from xcagi_core import (
     EventSequence,
     GatewayAttempts,
+    gateway_completion,
     gateway_rejection,
     gateway_settlement,
     gateway_terminal,
@@ -161,9 +163,6 @@ async def _wait_for_model_retry(request: Request, delay: float) -> bool:
             pass
         return False
     return True
-
-
-_TERMINAL_STATES = frozenset({"completed", "incomplete", "failed"})
 
 
 _encode_schema = partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
@@ -1303,15 +1302,17 @@ async def forward_responses(request: Request):
             return usage
 
         async def check_completion(response, output_started=False):
-            status, reason = response["status"], termination_reason(response)
-            if status == "completed" and reason in {"completed", "tool_calls"}:
+            rejection = gateway_completion(response)
+            if rejection is None:
                 return True
+            reason, withheld = rejection
+            status = response["status"]
             error = ModelGatewayContractError(
                 f"model_response_{status if status != 'completed' else reason}",
                 f"Gateway response ended as {reason}",
             )
             await record_failure(error, output_started=output_started)
-            if any(item.get("type") == "function_call" for item in response.get("output", [])):
+            if withheld:
                 raise error
             return False
 
@@ -1343,27 +1344,13 @@ async def forward_responses(request: Request):
             reject_custom = partial(
                 _ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call"
             )
-            delta_buffer = {"reasoning": "", "reply": ""}
-            delta_last = 0.0
 
-            async def flush_deltas() -> None:
-                nonlocal delta_last
-                delta_payload = {key: text for key, text in delta_buffer.items() if text}
-                if not delta_payload:
-                    return
-                for key in delta_buffer:
-                    delta_buffer[key] = ""
-                delta_last = time.monotonic()
-
-                try:
-                    await record_event("runtime.model.delta", request_id=request_id, **delta_payload)
-                except BOUNDARY_ERRORS:
-                    pass
-
-            async def publish(channel: str, piece: str) -> None:
-                delta_buffer[channel] = (delta_buffer[channel] + piece)[-4000:]
-                if sum(map(len, delta_buffer.values())) >= 120 or time.monotonic() - delta_last >= 0.8:
-                    await flush_deltas()
+            async def publish(piece: tuple[str, str] | None = None) -> None:
+                if delta := stream.publish(time.monotonic(), piece):
+                    try:
+                        await record_event("runtime.model.delta", request_id=request_id, **delta)
+                    except BOUNDARY_ERRORS:
+                        pass
 
             try:
                 # The parent owns the execution lease. A live stream uses its existing
@@ -1394,9 +1381,9 @@ async def forward_responses(request: Request):
                             reject_custom, ModelGatewayContractError
                         )
                         if channel:
-                            await publish(channel, payload["delta"])
+                            await publish((channel, payload["delta"]))
                         if ending:
-                            await flush_deltas()
+                            await publish()
                             # Held frames are strict-decoded before our own JSON encoding.
                             response = payload.get("response") or {}
                             stream.finish(
@@ -1416,9 +1403,9 @@ async def forward_responses(request: Request):
                             frame, completed if terminal else None, limit, ModelGatewayContractError
                         )
                         for channel, piece in progress:
-                            await publish(channel, piece)
+                            await publish((channel, piece))
                         if progress:
-                            await flush_deltas()
+                            await publish()
                         for item_frame in frames:
                             output_visible = True
                             yield item_frame

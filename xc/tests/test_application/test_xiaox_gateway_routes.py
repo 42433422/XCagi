@@ -3,31 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 from dataclasses import replace
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
-from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import configuration, gateway
 from app.application.agent_runtime import model_feedback as routing
-from app.infrastructure.xiaox.policy import (
-    CODEX_VERSION,
-    QUALIFICATION_CHECKS,
-    ModelRoute,
-    RuntimeSettings,
-    qualification_host_identity,
-)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_qualification import synthetic_qualification
-from tests.fixtures.xiaox_runtime import (
-    setup_gateway as setup_gateway,
-)
+from tests.fixtures.xiaox_runtime import setup_gateway as setup_gateway
 from tests.test_application.test_xiaox_account_configuration import account as account
+
+
+def _resume(state, first, turn_id, **options):
+    context = {**state.context, "turn_id": turn_id}
+    return asyncio.run(
+        state.invoke(run_id=first["run_id"], runtime_context=context, **options)
+    )
 
 
 def test_missing_receipt_allows_start_but_changed_route_still_denied(setup_gateway):
@@ -35,12 +28,8 @@ def test_missing_receipt_allows_start_but_changed_route_still_denied(setup_gatew
     first = asyncio.run(state.invoke(settings=replace(state.settings, qualification_file=None)))
     assert len(state.calls) == 1
     changed_route = replace(state.settings.route, model="other-model")
-    result = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"],
-            runtime_context={**state.context, "turn_id": "answer-two"},
-            settings=replace(state.settings, route=changed_route),
-        )
+    result = _resume(
+        state, first, "answer-two", settings=replace(state.settings, route=changed_route)
     )
     assert result["error_code"] == "runtime_changed" and len(state.calls) == 1
 
@@ -74,12 +63,7 @@ def test_fallback_authorization_is_persisted_before_execution_and_keeps_thread_m
             runtime_effective_model_route=fallback.route.identity
         ),
     )
-    resumed = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"],
-            runtime_context={**state.context, "turn_id": "resume-with-fallback"},
-        )
-    )
+    resumed = _resume(state, first, "resume-with-fallback")
     binding = store.get(first["run_id"])
     assert resumed["run_id"] == first["run_id"] and len(state.calls) == 2
     assert binding.thread_id == "thread-fixture"
@@ -111,11 +95,7 @@ def test_resume_cannot_change_frozen_fallback_authorization(setup_gateway, chang
                 ]
 
         state.calls[0]["binding_store"].update(first["run_id"], change_binding)
-    denied = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"], runtime_context={**state.context, "turn_id": "changed-fallback"}
-        )
-    )
+    denied = _resume(state, first, "changed-fallback")
     assert denied["error_code"] == "runtime_changed" and len(state.calls) == 1
 
 
@@ -132,11 +112,7 @@ def test_legacy_task_only_migrates_its_original_single_route(setup_gateway, add_
     store.update(first["run_id"], old_binding)
     if add_fallback:
         state.settings = replace(state.settings, authorized_fallbacks=(_fallback_settings(state),))
-    resumed = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"], runtime_context={**state.context, "turn_id": "legacy-resume"}
-        )
-    )
+    resumed = _resume(state, first, "legacy-resume")
     binding = store.get(first["run_id"])
     if add_fallback:
         assert resumed["error_code"] == "runtime_changed" and len(state.calls) == 1
@@ -190,11 +166,7 @@ def test_resume_rechecks_route_authority_inside_the_sql_claim(setup_gateway, mon
         return original(store, run_id, mutate, **kwargs)
 
     monkeypatch.setattr(gateway.XiaoxBindingStore, "update", update)
-    denied = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"], runtime_context={**state.context, "turn_id": "changed-at-claim"}
-        )
-    )
+    denied = _resume(state, first, "changed-at-claim")
     assert changed and denied["error_code"] == "runtime_changed"
     assert len(state.calls) == 1
 

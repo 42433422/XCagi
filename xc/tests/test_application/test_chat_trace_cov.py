@@ -216,14 +216,24 @@ def test_model_trace_identity_and_charge(trace, estimate, expected, monkeypatch)
         assert {field: getattr(result, field) for field in expected} == expected
 
 
+def _recorded_usage(status="unmetered", *, cost_units=0, usage_id="u1"):
+    entry = {
+        "billing_status": status,
+        "billing_source": "est",
+        "cost_units": cost_units,
+        "usage_id": usage_id,
+        "usage_key": "k1",
+    }
+    return patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry)
+
+
 class TestAppendLlmCallsToRun:
     def test_skips_duplicate_calls(self, repo):
         run = _make_run()
         # Pre-populate run.llm_calls with a call so its signature is in existing
-        pre_call = LLMCall(
-            provider_id="openai",
+        pre_call = _usage_call(
+            identified=False,
             provider="openai",
-            model="gpt-4",
             prompt_tokens=10,
             completion_tokens=5,
             total_tokens=15,
@@ -232,38 +242,21 @@ class TestAppendLlmCallsToRun:
         run.llm_calls.append(pre_call)
         # The same request was decoded again as a distinct object.
         dup_call = replace(pre_call, metadata={})
-        entry = {
-            "billing_status": "unmetered",
-            "billing_source": "est",
-            "cost_units": 0,
-            "usage_id": "u1",
-            "usage_key": "k1",
-        }
-        with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
+        with _recorded_usage():
             ct._append_llm_calls_to_run(run, [dup_call])
         # The duplicate should be skipped
         assert len(run.llm_calls) == 1
 
     def test_adds_new_calls_and_refreshes_metadata(self, repo):
         run = _make_run()
-        call = LLMCall(
-            provider_id="openai",
+        call = _usage_call(
+            identified=False,
             provider="openai",
-            model="gpt-4",
             prompt_tokens=100,
             completion_tokens=50,
             total_tokens=150,
         )
-        with patch(
-            "app.infrastructure.billing.model_usage.record_model_usage",
-            return_value={
-                "billing_status": "metered",
-                "billing_source": "est",
-                "cost_units": 10,
-                "usage_id": "uid1",
-                "usage_key": "k1",
-            },
-        ):
+        with _recorded_usage("metered", cost_units=10, usage_id="uid1"):
             ct._append_llm_calls_to_run(run, [call])
         assert run.metadata["llm_call_count"] == 1
         assert run.metadata["llm_model"] == "gpt-4"
@@ -637,10 +630,7 @@ class TestAttachChatTraceRun:
 
     def test_attaches_run_id_on_success(self, repo):
         payload = {"success": True, "response": "done"}
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             result = ct.attach_chat_trace_run(payload, message="q", user_id="u1")
         assert "run_id" in result
 
@@ -648,20 +638,14 @@ class TestAttachChatTraceRun:
 class TestCreateChatTraceRun:
     def test_waiting_user_status(self, repo):
         payload = {"requires_token": True, "message": "需要授权", "token_name": "api_key"}
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             run = ct.create_chat_trace_run(payload, message="test", user_id="u1")
         assert run.status == "waiting_user"
         assert any(e.event_type == "step.waiting_user" for e in run.events)
 
     def test_failed_status(self, repo):
         payload = {"success": False, "message": "error occurred", "error": "crashed"}
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             run = ct.create_chat_trace_run(payload, message="test", user_id="u1")
         assert run.status == "failed"
         assert any(e.event_type == "run.failed" for e in run.events)
@@ -678,24 +662,12 @@ class TestCreateChatTraceRun:
                 "completion_tokens": 30,
             },
         }
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
+        with (
+            patch.object(ct, "get_agent_run_repository", return_value=repo),
+            _recorded_usage(),
+            patch("app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=5),
         ):
-            with patch(
-                "app.infrastructure.billing.model_usage.record_model_usage",
-                return_value={
-                    "billing_status": "unmetered",
-                    "billing_source": "est",
-                    "cost_units": 0,
-                    "usage_id": "u1",
-                    "usage_key": "k1",
-                },
-            ):
-                with patch(
-                    "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=5
-                ):
-                    run = ct.create_chat_trace_run(payload, message="test", user_id="u2")
+            run = ct.create_chat_trace_run(payload, message="test", user_id="u2")
         assert run.status == "completed"
 
     def test_with_rag_chunks(self, repo):
@@ -704,10 +676,7 @@ class TestCreateChatTraceRun:
             "chunks": [{"text": "chunk1", "chunk_index": 0}],
             "response": "ok",
         }
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             run = ct.create_chat_trace_run(payload, message="search query", user_id="u3")
         assert run.status == "completed"
 

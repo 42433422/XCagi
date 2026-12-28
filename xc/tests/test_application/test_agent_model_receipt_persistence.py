@@ -34,6 +34,23 @@ def writer(tmp_path):
     yield from _connection(tmp_path)
 
 
+def _snapshots(repo, run, other=None):
+    repo.save(run)
+    reader = repo if other is None else other
+    return reader.get(run.run_id), repo.get(run.run_id)
+
+
+def _provider_trace(call_id, *, model="model-a", prompt=10, completion=4, cost=5):
+    return {
+        "call_id": call_id,
+        "model": model,
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "cost_units": cost,
+    }
+
+
 @pytest.mark.parametrize("second_call", [False, True])
 def test_sql_stale_writer_keeps_settled_model_receipts_and_costs(repo, writer, second_call):
     run = AgentRun(user_id="owner", message="original request", status="running")
@@ -43,32 +60,15 @@ def test_sql_stale_writer_keeps_settled_model_receipts_and_costs(repo, writer, s
         "ai_cost_budget_units": 100,
         "ai_cost_units_total": 11,
     }
-    repo.save(run)
-    stale = writer.get(run.run_id)
-    current = repo.get(run.run_id)
-    first = LLMCall(
-        call_id="original-request",
-        model="model-a",
-        prompt_tokens=10,
-        completion_tokens=4,
-        total_tokens=14,
-        cost_units=5,
-    )
+    stale, current = _snapshots(repo, run, writer)
+    first = LLMCall(**_provider_trace("original-request"))
     current.llm_calls.append(first)
     current.metadata.update(ai_cost_units_total=16, model_wallet_balance_units=90)
     repo.save(current)
     stale.metadata.update(context_note="late callback", model_wallet_balance_units=40)
     if second_call:
-        stale.llm_calls.append(
-            LLMCall(
-                call_id="another-request",
-                model="model-b",
-                prompt_tokens=3,
-                completion_tokens=6,
-                total_tokens=9,
-                cost_units=7,
-            )
-        )
+        trace = _provider_trace("another-request", model="model-b", prompt=3, completion=6, cost=7)
+        stale.llm_calls.append(LLMCall(**trace))
         stale.metadata["ai_cost_units_total"] = 18
     writer.save(stale)
     saved = repo.get(run.run_id)
@@ -123,9 +123,7 @@ def test_sql_model_receipts_survive_legal_context_updates(repo, writer, context_
         "turn_id": "original-turn",
         "_mod_authorization": authorization,
     }
-    repo.save(run)
-    stale = writer.get(run.run_id)
-    current = repo.get(run.run_id)
+    stale, current = _snapshots(repo, run, writer)
     current.llm_calls.append(LLMCall(call_id="metered-call", total_tokens=14, cost_units=5))
     current.metadata["ai_cost_units_total"] = 5
     repo.save(current)
@@ -146,22 +144,12 @@ def test_sql_model_receipts_survive_legal_context_updates(repo, writer, context_
 
 
 def test_sql_redecoded_model_receipt_reuses_original_observation(repo, tmp_path, monkeypatch):
-
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     recorder = ModelUsageRecorder(_record_llm_usage_entry, refresh_ai_budget_metadata)
     run = AgentRun(user_id="owner", message="same provider request", status="running")
-    trace = {
-        "call_id": "same-request",
-        "provider": "fixture",
-        "model": "model-a",
-        "prompt_tokens": 10,
-        "completion_tokens": 4,
-        "total_tokens": 14,
-        "cost_units": 5,
-    }
-    repo.save(run)
-    first, repeated = repo.get(run.run_id), repo.get(run.run_id)
+    trace = {**_provider_trace("same-request"), "provider": "fixture"}
+    first, repeated = _snapshots(repo, run)
     recorder.append(first, _extract_llm_calls({"llm_trace": trace}))
     recorder.append(
         repeated, _extract_llm_calls({"llm_trace": {**trace, "observation": "redelivered"}})
@@ -197,8 +185,7 @@ def test_sql_late_model_ledger_receipt_completes_original_observation(repo, tmp_
     def unavailable(**kwargs):
         raise ConnectionError("ledger unavailable")
 
-    repo.save(run)
-    unrecorded, late = repo.get(run.run_id), repo.get(run.run_id)
+    unrecorded, late = _snapshots(repo, run)
     with monkeypatch.context() as failed_ledger:
         failed_ledger.setattr(model_usage, "record_model_usage", unavailable)
         recorder.append(unrecorded, _extract_llm_calls({"llm_trace": trace}))
@@ -263,8 +250,7 @@ def test_sql_model_final_output_projects_all_retained_receipts(repo, terminal, s
 
     recorder = ModelUsageRecorder(lambda run, call: None, refresh_ai_budget_metadata)
     run = AgentRun(user_id="owner", message="model observations", status="running")
-    repo.save(run)
-    first, stale = repo.get(run.run_id), repo.get(run.run_id)
+    first, stale = _snapshots(repo, run)
     recorder.append(first, [LLMCall(call_id="first-call", total_tokens=14, cost_units=5)])
     recorder.finalize(first)
     if terminal:

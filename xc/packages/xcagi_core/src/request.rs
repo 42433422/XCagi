@@ -1,506 +1,215 @@
-//! Codex protocol/src/models.rs ResponseItem and ContentItem boundaries.
-//! Portability inspects the original history. A text budget uses a separate view.
-use crate::model_tools::ModelToolContract;
-use crate::verification::{child, flag, text, Row};
-use pyo3::{
-    intern,
-    prelude::*,
-    types::{IntoPyDict, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyType},
-};
+//! Responses and Chat share one terminal classifier. As in Codex
+//! codex-api/src/sse/responses.rs, explicit failure and refusal evidence
+//! outranks generated text. XCAGI accounts for usage even on rejected output.
+use crate::context::View;
 
-fn tag(item: &Bound<'_, PyDict>, strict: bool) -> PyResult<Option<String>> {
-    let Some(value) = item.get_item(intern!(item.py(), "type"))? else {
-        return Ok(None);
-    };
-    if strict && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyDict>()) {
-        value.hash()?; // Match the original rejection of unhashable discriminators.
-    }
-    Ok((!value.is_none()).then(|| value.extract().unwrap_or_default()))
+pub fn normal_finish(reason: Option<&str>) -> bool {
+    reason.is_some_and(|s| {
+        ["stop", "end_turn", "stop_sequence"].iter().any(|v| {
+            s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+                .eq_ignore_ascii_case(v)
+        })
+    })
 }
 
-/// Only original, self-contained tool exchanges can move to another route.
-/// Arguments and output strings are business data, never parsed as provider IDs.
-#[pyfunction]
-pub(crate) fn portable_fallback_body(body: &Bound<'_, PyDict>) -> PyResult<bool> {
-    let py = body.py();
-    for key in ["prompt", "conversation", "previous_response_id"] {
-        if let Some(value) = body.get_item(key)? {
-            if value.is_truthy()? {
-                return Ok(false);
-            }
-        }
-    }
-    let Some(history) = body.get_item(intern!(py, "input"))? else {
-        return Ok(true);
+pub fn incomplete<V: View>(response: &V) -> Result<bool, V::Error> {
+    let Some(first) = response.field("choices")?.first()? else {
+        return Ok(false);
     };
-    // Pair top-level outputs before checking the nested wire shape. Function
-    // declarations may arrive in any order. Never reinterpret JSON strings.
-    if let Ok(items) = history.cast::<PyList>() {
-        let calls = PySet::empty(py)?;
-        let mut outputs = Vec::new();
-        for item in items.iter() {
-            let Ok(item) = item.cast::<PyDict>() else {
-                continue;
-            };
-            let kind = item.get_item(intern!(py, "type"))?;
-            let kind = kind.as_ref().and_then(|x| x.extract::<&str>().ok());
-            if let Some(name @ ("function_call" | "function_call_output")) = kind {
-                let id = item
-                    .get_item(intern!(py, "call_id"))?
-                    .filter(|v| v.is_instance_of::<PyString>());
-                if name == "function_call" {
-                    if let Some(id) = id {
-                        calls.add(id)?;
-                    }
-                } else if let Some(id) = id {
-                    outputs.push(id);
-                } else {
-                    return Ok(false);
-                }
-            }
-        }
-        for id in outputs {
-            if !calls.contains(id)? {
-                return Ok(false);
-            }
-        }
-    }
-    let mut todo = vec![(history, 0)];
-    let mut path = Vec::new();
-    while let Some((value, depth)) = todo.pop() {
-        if let Ok(items) = value.cast::<PyList>() {
-            enter(&mut path, depth, value.as_ptr() as usize)?;
-            todo.extend(items.iter().rev().map(|item| (item, depth + 1)));
-            continue;
-        }
-        let Ok(item) = value.cast::<PyDict>() else {
-            if value.is_none()
-                || value.is_instance_of::<PyString>()
-                || value.is_instance_of::<PyInt>()
-                || value.is_instance_of::<PyFloat>()
-            {
-                continue;
-            }
-            return Ok(false);
-        };
-        enter(&mut path, depth, value.as_ptr() as usize)?;
-        let start = todo.len();
-        for (key, child) in item.iter() {
-            let key = key.extract::<&str>().unwrap_or_default();
-            let private = matches!(
-                key,
-                "encrypted_content"
-                    | "encrypted_function_args"
-                    | "file_id"
-                    | "container_id"
-                    | "approval_request_id"
-            );
-            if private && child.is_truthy()? {
-                return Ok(false);
-            }
-            todo.push((child, depth + 1));
-        }
-        todo[start..].reverse();
-        let kind = tag(item, true)?;
-        match kind.as_deref() {
-            None => {
-                let role = dict_field!(item, "role");
-                role.hash()?;
-                let role = role.extract::<&str>().ok();
-                if !matches!(role, Some("system" | "developer" | "user" | "assistant"))
-                    || !item.contains(intern!(py, "content"))?
-                {
-                    return Ok(false);
-                }
-            }
-            Some(
-                "message"
-                | "input_text"
-                | "output_text"
-                | "function_call"
-                | "function_call_output"
-                | "refusal",
-            ) => {}
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
+    let Some(reason) = first.get("finish_reason")? else {
+        return Ok(false);
+    };
+    Ok(!(normal_finish(reason.string())
+        || reason.string() == Some("tool_calls")
+            && first.field("message")?.field("tool_calls")?.truthy()?))
 }
 
-// Iterative traversal accepts repeated containers but not a cyclic input.
-fn enter(path: &mut Vec<usize>, depth: usize, id: usize) -> PyResult<()> {
-    path.truncate(depth);
-    if path.contains(&id) {
-        return Err(pyo3::exceptions::PyRecursionError::new_err(
-            "Cyclic model input",
-        ));
-    }
-    path.push(id);
-    Ok(())
-}
-
-type Obj<'py> = Bound<'py, PyAny>;
-
-/// Copy containers, never media or ciphertext. Walk iteratively so a nested
-/// content array does not consume the Rust stack.
-fn budget_view<'py>(value: &Obj<'py>) -> PyResult<Obj<'py>> {
-    fn copy<'py>(
-        value: &Obj<'py>,
-        todo: &mut Vec<(Obj<'py>, usize, usize)>,
-        depth: usize,
-    ) -> PyResult<Option<Obj<'py>>> {
-        let result = if let Ok(item) = value.cast::<PyDict>() {
-            item.copy()?.into_any()
-        } else if let Ok(items) = value.cast::<PyList>() {
-            items.get_slice(0, items.len()).into_any()
-        } else {
-            return Ok(None);
-        };
-        todo.push((result.clone(), depth, value.as_ptr() as usize));
-        Ok(Some(result))
-    }
-    let mut todo = Vec::new();
-    let root = copy(value, &mut todo, 0)?.unwrap_or_else(|| value.clone());
-    let mut path = Vec::new();
-    while let Some((node, depth, id)) = todo.pop() {
-        enter(&mut path, depth, id)?;
-        if let Ok(items) = node.cast::<PyList>() {
-            for (index, item) in items.iter().enumerate() {
-                if let Some(child) = copy(&item, &mut todo, depth + 1)? {
-                    items.set_item(index, child)?;
-                }
-            }
-        } else if let Ok(item) = node.cast::<PyDict>() {
-            let opaque = match tag(item, false)?.as_deref() {
-                Some("input_image") => Some("image_url"),
-                Some("input_file") => Some("file_data"),
-                Some("reasoning" | "compaction") => Some("encrypted_content"),
-                _ => None,
-            };
-            if let Some(key) = opaque {
-                if item.contains(key)? {
-                    item.del_item(key)?;
-                }
-            }
-            for (key, entry) in item.iter() {
-                if let Some(child) = copy(&entry, &mut todo, depth + 1)? {
-                    item.set_item(key, child)?;
-                }
-            }
+pub fn termination<V: View>(response: &V) -> Result<&'static str, V::Error> {
+    let error = response.field("error")?;
+    match error.field("code")?.string() {
+        Some("rate_limit_exceeded" | "rate_limit_error" | "too_many_requests") => {
+            return Ok("rate_limited")
         }
+        Some("content_filter" | "content_policy_violation" | "refusal") => return Ok("refused"),
+        _ => (),
     }
-    Ok(root)
-}
-
-/// Codex codex-api/src/common.rs::ResponsesApiRequest and TextControls.
-/// Preserve the CLI's field order. Trace metadata never authorizes routing,
-/// storage, or retries. Check the installed API schema without copying its keys.
-#[pyfunction]
-fn prepare_provider_request<'py>(
-    value: &Obj<'py>,
-    route: (&str, Obj<'py>, bool, bool),
-    fields: &Row<'_>,
-    tools: &ModelToolContract,
-    encode_schema: &Obj<'_>,
-    http: &Bound<'_, PyType>,
-) -> PyResult<(Row<'py>, Row<'py>)> {
-    let (model, capacity, xiaomi, litellm) = route;
-    let py = value.py();
-    let reject = |status: u16, reason: &str| Err(PyErr::from_value(http.call1((status, reason))?));
-    let pinned = || reject(409, "The model route is pinned to this task");
-    let Ok(source) = value.cast::<PyDict>() else {
-        return pinned();
-    };
-    if let Some(requested) = source.get_item(intern!(py, "model"))? {
-        if requested.ne(model)? {
-            return pinned();
-        }
-    }
-    let body = source.copy()?;
-    if body.contains("client_metadata")? {
-        body.del_item("client_metadata")?;
-    }
-    for (key, _) in body.iter() {
-        if !fields.contains(&key)? && key.ne("stream")? {
-            return reject(
-                400,
-                "Unsupported Responses fields or provider routing controls",
-            );
-        }
-    }
-    for name in ["background", "conversation", "previous_response_id"] {
-        if let Some(v) = body.get_item(name)? {
-            if v.is_truthy()? {
-                return reject(400, "Remote conversation storage is not enabled");
-            }
-        }
-    }
-    let maximum = body.call_method1(intern!(py, "setdefault"), ("max_output_tokens", &capacity))?;
-    body.set_item("model", model)?;
-    if xiaomi && model.starts_with("mimo-") {
-        mimo_schema(&body, encode_schema, http)?;
-    }
-    let declarations = body
-        .get_item("tools")?
-        .unwrap_or_else(|| PyList::empty(py).into_any());
-    let selected = tools.select(&declarations, http)?;
-    if !maximum.is_exact_instance_of::<PyInt>() || maximum.le(0)? || maximum.gt(&capacity)? {
-        return reject(400, "Requested output exceeds the qualified model capacity");
-    }
-    body.set_item("store", false)?;
-    body.set_item("tools", selected)?;
-    if litellm {
-        body.set_item("num_retries", 0)?;
-        body.set_item("disable_fallbacks", true)?;
-    }
-    let budget = prepare_request_input(&body, xiaomi)?;
-    Ok((body, budget))
-}
-
-/// MiMo accepts a JSON object. Keep the full requested schema in the prompt,
-/// never mutate the original schema or change validation of host proposals.
-fn mimo_schema(body: &Row<'_>, encode: &Obj<'_>, http: &Bound<'_, PyType>) -> PyResult<()> {
-    let Some(options) = child(body, "text")? else {
-        return Ok(());
-    };
-    let Some(format) = child(&options, "format")? else {
-        return Ok(());
-    };
-    if !text(&format, "type", "json_schema")? {
-        return Ok(());
-    }
-    let mut prompt = dict_field!(body, "instructions");
-    if !prompt.is_truthy()? {
-        prompt = intern!(body.py(), "").clone().into_any();
-    }
-    let schema = dict_field!(&format, "schema");
-    if !prompt.is_instance_of::<PyString>()
-        || !schema.is_instance_of::<PyDict>()
-        || !text(schema.cast()?, "type", "object")?
+    let choice = response
+        .field("choices")?
+        .first()?
+        .unwrap_or_else(|| response.null());
+    let message = choice.field("message")?;
+    let output = response.field("output")?;
+    if message.field("refusal")?.truthy()?
+        || output.any(|row| {
+            row.field("content")?
+                .any(|part| Ok(part.field("type")?.string() == Some("refusal")))
+        })?
     {
-        return Err(PyErr::from_value(http.call1((
-            400,
-            "MiMo structured output requires an object schema",
-        ))?));
+        return Ok("refused");
     }
-    let options = options.copy()?;
-    options.set_item("format", [("type", "json_object")].into_py_dict(body.py())?)?;
-    body.set_item("text", options)?;
-    let prompt = prompt.add("\n\nReturn only a JSON object conforming to this JSON Schema:\n")?;
-    body.set_item("instructions", prompt.add(encode.call1((schema,))?)?)
-}
-
-/// MiMo omits unsupported top-level history items on its own wire copy only.
-#[pyfunction]
-fn prepare_request_input<'py>(
-    prepared: &Bound<'py, PyDict>,
-    xiaomi: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let py = prepared.py();
-    if xiaomi {
-        if let Some(input) = prepared.get_item("input")? {
-            if let Ok(items) = input.cast::<PyList>() {
-                let filtered = PyList::empty(py);
-                for item in items.iter() {
-                    if let Ok(dict) = item.cast::<PyDict>() {
-                        if matches!(
-                            tag(dict, true)?.as_deref(),
-                            Some("reasoning" | "compaction")
-                        ) {
-                            continue;
-                        }
-                    }
-                    filtered.append(item)?;
-                }
-                prepared.set_item("input", filtered)?;
-            }
-        }
-    }
-    let fields = PyDict::new(py);
-    for key in ["input", "instructions", "tools", "text", "prompt"] {
-        if let Some(value) = prepared.get_item(key)? {
-            let text = if matches!(key, "input" | "prompt") {
-                budget_view(&value)?
-            } else {
-                value
-            };
-            fields.set_item(key, text)?;
-        }
-    }
-    Ok(fields)
-}
-
-/// Admission and late settlement must agree about every other request.
-#[pyfunction]
-fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
-    unsettled(calls, true)
-}
-
-// Historical read projections tolerate non-record entries. Grant and
-// execution boundaries must continue to surface corrupt request rows.
-#[pyfunction(signature=(metadata, *, strict=true))]
-pub(crate) fn model_unsettled(metadata: &Row<'_>, strict: bool) -> PyResult<bool> {
-    if dict_field!(metadata, "model_reconciliation_required").is_truthy()? {
-        return Ok(true);
-    }
-    let calls = dict_field!(metadata, "model_requests");
-    Ok(calls.is_truthy()? && unsettled(calls.cast()?, strict)?)
-}
-
-fn unsettled(calls: &Row<'_>, strict: bool) -> PyResult<bool> {
-    for (_, call) in calls.iter() {
-        let state = match call.cast::<PyDict>() {
-            Ok(row) => dict_field!(row, "state"),
-            Err(_) if !strict => continue,
-            Err(_) => call.call_method1("get", ("state",))?,
-        };
-        state.hash()?; // Corrupt, unhashable states must still stop admission.
-        if matches!(state.extract::<&str>(), Ok("reserved" | "unknown")) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// A terminal model attempt is immutable even when the same request returns
-/// through both the provider stream and late receipt reconciliation.
-#[pyfunction]
-pub(crate) fn gateway_terminal(call: &Row<'_>) -> PyResult<bool> {
-    let state = dict_field!(call, "state");
-    state.hash()?;
-    Ok(state.eq(intern!(call.py(), "completed"))? || state.eq(intern!(call.py(), "failed"))?)
-}
-
-/// Inside the existing run CAS, return None for unaccounted usage, true for
-/// an already charged attempt and false for the first accounting projection.
-/// The host retains the ledger write and publishes only after this CAS commits.
-#[pyfunction]
-fn gateway_settlement(
-    metadata: &Row<'_>,
-    call: &Row<'_>,
-    state: &Obj<'_>,
-    usage_key: &Obj<'_>,
-    settled: &Obj<'_>,
-    usage: &Obj<'_>,
-    now: &Obj<'_>,
-) -> PyResult<Option<bool>> {
-    let terminal = gateway_terminal(call)?;
-    if !terminal {
-        let state = if settled.is_truthy()? {
-            state
-        } else {
-            intern!(call.py(), "unknown").as_any()
-        };
-        let finished = now.call0()?;
-        call.set_item(intern!(call.py(), "state"), state)?;
-        call.set_item(intern!(call.py(), "usage_key"), usage_key)?;
-        call.set_item(intern!(call.py(), "finished_at"), finished)?;
-    }
-    let hold = intern!(call.py(), "model_reconciliation_required");
-    if settled.is_none() || usage.is_none() {
-        if !terminal {
-            metadata.set_item(hold, true)?;
-        }
-        return Ok(None);
-    }
-    let calls = metadata
-        .as_any()
-        .get_item(intern!(metadata.py(), "model_requests"))?;
-    metadata.set_item(hold, model_requests_unsettled(calls.cast()?)?)?;
-    Ok(Some(terminal))
-}
-
-/// Retain only authorized, completed read-only responses. A terminal reread
-/// may fill missing evidence, never replace the original payload or digest.
-#[pyfunction]
-fn retain_model_response(
-    call: &Row<'_>,
-    state: &str,
-    verification: &Obj<'_>,
-    inventory: &Obj<'_>,
-    digest: &Obj<'_>,
-    error: &Bound<'_, PyType>,
-) -> PyResult<()> {
-    if state != "completed" || !text(call, "state", "completed")? {
-        return Ok(());
-    }
-    let (key, proof, response) = if text(call, "purpose", "verification")? {
-        (
-            "verification_response",
-            "verification_response_digest",
-            verification,
-        )
-    } else if text(call, "purpose", "execution")?
-        && dict_field!(call, "inventory_job_id").is_truthy()?
-        && flag(call, "model_identity_verified", true)?
-    {
-        ("inventory_response", "inventory_response_digest", inventory)
+    let details = response.field("incomplete_details")?;
+    let reason = if details.is_object() {
+        details.field("reason")?
     } else {
-        return Ok(());
+        choice.field("finish_reason")?
     };
-    if response.is_none() {
-        return Ok(());
-    }
-    let hash = digest.call1((response,))?;
-    let recorded = call.get_item(proof)?;
-    let original = call.get_item(key)?;
-    if matches!(&recorded, Some(v) if !v.eq(&hash)?)
-        || matches!(&original, Some(v) if !digest.call1((v,))?.eq(&hash)?)
-    {
-        return Err(PyErr::from_value(error.call1((
-            format!("{key}_conflict"),
-            "A settled independent review response cannot change",
-        ))?));
-    }
-    if original.is_none() {
-        call.set_item(key, response)?;
-    }
-    if recorded.is_none() {
-        call.set_item(proof, hash)?;
-    }
-    Ok(())
+    let status = response.field("status")?;
+    Ok(match reason.string() {
+        Some("length" | "max_tokens" | "max_output_tokens" | "model_length") => "truncated",
+        Some("content_filter" | "refusal" | "safety" | "blocked") => "refused",
+        _ if matches!(status.string(), Some("failed" | "cancelled")) || error.truthy()? => "failed",
+        Some("tool_calls" | "tool_use" | "function_call") => {
+            if message.field("tool_calls")?.truthy()? || message.field("function_call")?.truthy()? {
+                "tool_calls"
+            } else {
+                "unknown"
+            }
+        }
+        other if status.string() == Some("completed") || normal_finish(other) => {
+            if has_call(&output)? {
+                "tool_calls"
+            } else {
+                "completed"
+            }
+        }
+        _ => "unknown",
+    })
 }
 
-/// Codex retries rate limits under a deadline. XCAGI additionally distinguishes
-/// a proven refusal from a potentially billable attempt and binds plan refusals
-/// to the platform. Return the trusted code, zero-usage proof and retry scope.
-#[pyfunction]
-fn gateway_rejection(
+fn has_call<V: View>(output: &V) -> Result<bool, V::Error> {
+    output.any(|item| Ok(item.field("type")?.string() == Some("function_call")))
+}
+
+pub type Failure = (&'static str, bool);
+/// A failed text-only response may be observed. A failed tool proposal
+/// must never pass the release boundary, even with a valid usage receipt.
+pub fn completion<V: View>(response: &V) -> Result<Option<Failure>, V::Error> {
+    let reason = termination(response)?;
+    if response.field("status")?.string() == Some("completed")
+        && matches!(reason, "completed" | "tool_calls")
+    {
+        return Ok(None);
+    }
+    Ok(Some((reason, has_call(&response.field("output")?)?)))
+}
+
+pub fn capabilities<V: View>(body: &V) -> Result<Vec<&'static str>, V::Error> {
+    let mut found = Vec::new();
+    if matches!(
+        body.field("text")?.field("format")?.field("type")?.string(),
+        Some("json_schema" | "json_object")
+    ) {
+        found.push("schema");
+    }
+    if body.field("tools")?.truthy()? {
+        found.push("tools");
+    }
+    let mut stack = vec![body.clone()];
+    while let Some(node) = stack.pop() {
+        if node.is_object()
+            && matches!(
+                node.field("type")?.string(),
+                Some("input_image" | "image_url")
+            )
+        {
+            found.push("vision");
+            break;
+        }
+        node.push_children(&mut stack);
+    }
+    Ok(found)
+}
+
+pub const TERMINAL_STATES: [&str; 3] = ["completed", "incomplete", "failed"];
+pub fn rejected<'a>(
     status: i32,
     market: bool,
     platform: bool,
-    envelope: &Obj<'_>,
-    codes: (&str, &str, &str, &str),
-) -> PyResult<(Option<String>, bool, &'static str)> {
-    let (plan, quota, context, schema) = codes;
+    code: &'a str,
+    safe: bool,
+    (plan, quota, context, schema): (&str, &str, &str, &str),
+) -> (Option<&'a str>, bool, &'static str) {
     let definite = (400..500).contains(&status) && status != 408 && !(market && status == 409);
     let retry = if status == 429 { "any" } else { "" };
-    let detail = match envelope.cast::<PyDict>() {
-        Ok(row) if market => child(row, "detail")?,
-        _ => None,
-    };
-    let Some(detail) = detail else {
-        return Ok((None, definite, retry));
-    };
-    let value = dict_field!(&detail, "code");
-    let code = value.extract::<&str>().unwrap_or_default();
     let scope = match status {
-        403 if platform && code == plan && flag(&detail, "retry_safe", true)? => "portable",
-        429 if code == quota => "portable",
-        422 | 429 if [quota, context, schema].contains(&code) => retry,
-        _ => return Ok((None, definite, retry)),
+        403 if market && platform && code == plan && safe => "portable",
+        429 if market && code == quota => "portable",
+        422 | 429 if market && [quota, context, schema].contains(&code) => retry,
+        _ => return (None, definite, retry),
     };
-    Ok((Some(code.to_owned()), definite, scope))
+    (Some(code), definite, scope)
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(gateway_terminal, m)?)?;
-    m.add_function(wrap_pyfunction!(gateway_settlement, m)?)?;
-    m.add_function(wrap_pyfunction!(gateway_rejection, m)?)?;
-    m.add_function(wrap_pyfunction!(model_unsettled, m)?)?;
-    m.add_function(wrap_pyfunction!(model_requests_unsettled, m)?)?;
-    m.add_function(wrap_pyfunction!(retain_model_response, m)?)?;
-    m.add_function(wrap_pyfunction!(portable_fallback_body, m)?)?;
-    m.add_function(wrap_pyfunction!(prepare_request_input, m)?)?;
-    m.add_function(wrap_pyfunction!(prepare_provider_request, m)?)
+#[derive(Debug, PartialEq)]
+pub enum Accounting {
+    Pending,
+    AlreadyPosted,
+    Post,
+}
+pub fn settlement(terminal: bool, receipt: bool, usage: bool) -> Accounting {
+    if !receipt || !usage {
+        Accounting::Pending
+    } else if terminal {
+        Accounting::AlreadyPosted
+    } else {
+        Accounting::Post
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) use host::{gateway_terminal, model_unsettled, portable_fallback_body, register};
+#[cfg(feature = "python")]
+mod host;
+
+#[test]
+fn a_usage_receipt_does_not_authorize_a_failed_tool_call() {
+    use crate::provider::ModelStream;
+    use serde_json::{json, Value};
+    let mut stream = ModelStream::<Value, String>::new("vendor");
+    stream.identify(true).unwrap();
+    let kind = "response.function_call_arguments.done";
+    stream.stage(kind, true, None).unwrap();
+    assert!(stream
+        .forward(json!({"type":kind}), 20, None, 1024)
+        .unwrap()
+        .0
+        .is_empty());
+    let response = json!({"status":"failed","usage":{"input_tokens":4},
+        "output":[{"type":"function_call","name":"read"}]});
+    stream.stage("response.failed", false, None).unwrap();
+    stream.terminal("response.failed", "failed").unwrap();
+    assert_eq!(completion(&&response).unwrap(), Some(("failed", true)));
+    assert_eq!(settlement(false, true, true), Accounting::Post);
+    assert_eq!(settlement(true, true, true), Accounting::AlreadyPosted);
+    assert_eq!(settlement(false, false, true), Accounting::Pending);
+    stream
+        .verify_tools::<()>(|_| panic!("rejected frames cannot reach tools"))
+        .unwrap();
+    assert_eq!(
+        stream
+            .forward(response.clone(), 100, Some(false), 1024)
+            .unwrap()
+            .0,
+        [response]
+    );
+    assert!(stream.stage("response.completed", false, None).is_err());
+}
+
+#[test]
+fn plan_replay_requires_explicit_platform_consent() {
+    let codes = ("plan", "quota", "capacity", "schema");
+    for (market, platform, safe) in [
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let (_, definite, scope) = rejected(403, market, platform, "plan", safe, codes);
+        assert!(definite);
+        assert_eq!(scope == "portable", market && platform && safe);
+    }
+    assert_eq!(
+        rejected(409, true, true, "plan", true, codes),
+        (None, false, "")
+    );
 }
