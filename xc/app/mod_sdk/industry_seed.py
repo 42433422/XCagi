@@ -10,6 +10,8 @@ from typing import Any
 
 from app.mod_sdk.industry_baseline import _dedupe, load_industry_baseline_document
 from app.mod_sdk.industry_seed_refresh import refresh_installed_industry_mods_from_bundle
+from fastapi import HTTPException
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -407,7 +409,7 @@ async def _install_one_industry_seed_with_fallback(
             "status": "catalog_failed",
             "message": catalog.message or result.get("message"),
         }
-    except RECOVERABLE_ERRORS as exc:
+    except RECOVERABLE_ERRORS + (HTTPException,) as exc:
         return {
             **result,
             "success": False,
