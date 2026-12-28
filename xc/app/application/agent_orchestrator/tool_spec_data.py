@@ -4,6 +4,7 @@ from copy import deepcopy
 from json import loads as _loads
 from typing import Any
 
+from xcagi_core import contract_samples, output_schemas
 from xcagi_core import input_schemas as _input_schemas
 
 from app.application.excel_export_limits import (
@@ -19,6 +20,20 @@ from app.domain.shared_services.tools_workflow_business_db import (
     BUSINESS_READ_ID_LIMIT,
 )
 from app.domain.task_lifecycle.subtask_contract import EmployeeAssignment
+
+DEFAULT_TIMEOUT_SECONDS = 60
+DEFAULT_RETRY = {"max_attempts": 0}
+_catalog = _loads(output_schemas())
+_DEFAULT_OUTPUT_SCHEMA = _catalog["default"]
+_SPECIAL_OUTPUT_SCHEMAS = {
+    (tool, action): schema
+    for tool, actions in _catalog["tools"].items()
+    for action, schema in actions.items()
+}
+del _catalog
+_SPECIAL_TOOL_CONTRACTS = {
+    (tool, action): samples for tool, action, samples in _loads(contract_samples())
+}
 
 
 def _native_groups():

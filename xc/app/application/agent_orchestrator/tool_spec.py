@@ -25,6 +25,7 @@ from app.application.agent_orchestrator.tool_spec_data import (
     _SPECIAL_TOOL_CONTRACTS,
     DEFAULT_RETRY,
     DEFAULT_TIMEOUT_SECONDS,
+    workbook_input_schemas,
 )
 from app.domain.workflow_tool_action import _normalize_action as _normalize_tool_action
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -317,10 +318,6 @@ def _contract_action(tool_id: str, action: str, params: dict[str, Any] | None = 
 
 
 def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
-    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
-        workbook_input_schemas,
-    )
-
     input_schemas = {**_SPECIAL_INPUT_SCHEMAS, **workbook_input_schemas()}
     specs: dict[tuple[str, str], ToolActionSpecV2] = {}
     for tool_id, tool_meta in registry.items():

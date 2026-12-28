@@ -4,13 +4,13 @@ from time import perf_counter
 from unittest.mock import patch
 
 import pytest
+from xcagi_core import string_constraint_error as _string_constraint_error
 
 from app.application.agent_orchestrator.run_models import AgentStep
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 from app.application.agent_orchestrator.tool_spec import (
     _default_fixture,
-    _string_constraint_error,
     build_tool_specs_v2,
     get_tool_action_spec,
     validate_tool_call,
@@ -1191,7 +1191,7 @@ def test_dynamic_mod_examples_keep_schema_order_and_isolate_mutable_defaults():
 def test_employee_identity_and_workbook_conditions_agree(field):
     from xcagi_core import employee_payload, requested_employee
 
-    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
+    from app.application.agent_orchestrator.tool_spec_data import (
         workbook_input_schemas,
     )
     from app.domain.workbook_write_contract import WORKBOOK_WRITE_INPUT, WORKBOOK_WRITER
