@@ -21,27 +21,14 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from xcagi_core import QUALIFICATION_CHECKS as QUALIFICATION_CHECKS
+
 from app.infrastructure.llm.response_completion import strict_json_loads, termination_reason
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
 
 CODEX_VERSION = "0.171.0"
 NATIVE_TRANSPORT = "xcagi-responses-v1"
 CLI_TRANSPORT = "codex-app-server"
-QUALIFICATION_CHECKS = (
-    "responses_stream",
-    "multi_turn_tools",
-    "openai_network_denied",
-    "business_receipt_verified",
-    # These require observed upstream evidence, not merely a pinned request.model.
-    "upstream_failover_disabled",
-    "response_model_identity",
-    # One real run on this exact route/version must force local compaction,
-    # restart the runtime, resume the same task and prove no effect was replayed.
-    "forced_compaction_restart_same_task_no_replay",
-    # A completed first step must be read back before the dependent second step
-    # is executed in the resumed process, then independently verified again.
-    "multi_step_restart_continuation",
-)
 
 
 class RuntimePolicyError(ValueError):
@@ -403,7 +390,6 @@ def _message_text(response: dict, separator: str = "") -> str:
 def vision_observation_verified(observed: dict, route: ModelRoute) -> bool:
     from PIL import Image
 
-    from app.infrastructure.llm.response_completion import termination_reason
     from app.infrastructure.xiaox.model_gateway import response_usage
 
     encoded, response = observed.get("vision_image"), observed.get("vision_response")

@@ -161,3 +161,32 @@ Linux workspace policy follows linux-sandbox/src/{linux_run_main,bwrap}.rs for t
 XCAGI adapted the summary flow in core/src/compact.rs and compared queue admission
 with core/src/session/inject.rs and core/src/agent/control/execution.rs, and due scans
 with state/src/runtime/reclamation.rs. XCAGI retains the transcript and original receipts.
+XCAGI followed state/src/sqlite.rs and state/src/sqlite/busy_retry.rs for isolated
+readback and write acquisition, and core/src/codex_thread.rs for matching the original
+turn. XCAGI additionally checks ordered receipts, source revisions and the restart PID.
+
+SQLite 3.55.0 (public domain). MIT dependencies of this integration:
+rusqlite 0.44.0 and libsqlite3-sys 0.41.0
+fallible-iterator-0.3.0 — Copyright (c) 2015 The rust-openssl-verify Developers
+fallible-streaming-iterator-0.1.9 — Copyright (c) 2016 The fallible-streaming-iterator Developers
+smallvec-1.16.7 — Copyright (c) 2018 The Servo Project Developers
+bitflags-2.13.2 — Copyright (c) 2014 The Rust Project Developers
+Copyright (c) 2014 The rusqlite developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

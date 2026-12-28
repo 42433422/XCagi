@@ -176,6 +176,9 @@ class EmployeeCronJob:
     # 失败重试
     max_retries: int = 0
     retry_count: int = 0
+    _utc_slot: tuple[datetime, datetime] | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
     next_retry_at: datetime | None = None
     pending_execution: dict[str, str] = field(default_factory=dict)
     # 来源标记（env / manifest）
@@ -536,7 +539,8 @@ def _deadline_window(*, waiting: bool) -> tuple[float, list[str]]:
         if not _auto_cron_enabled():
             return 60.0, []
         _ensure_jobs_locked()
-        return employee_cron_window(_jobs, UTC, datetime.now(UTC), waiting)
+        jobs = (job for job in _jobs.values() if job.enabled and not job.running)
+        return employee_cron_window(jobs, UTC, ZoneInfo, datetime.now(UTC), waiting)
 
 
 def _seconds_until_next_due() -> float:
@@ -560,7 +564,7 @@ def _scheduler_loop() -> None:
             due = _due_job_ids()
         except RECOVERABLE_ERRORS as exc:
             _last_error = f"scheduler discovery unavailable: {type(exc).__name__}"
-            logger.exception("employee scheduler tick unavailable")
+            logger.warning("employee scheduler tick unavailable (%s)", type(exc).__name__)
             if _stop_event.wait(30):
                 break
             continue
@@ -568,10 +572,8 @@ def _scheduler_loop() -> None:
         if len(due) > 1:
             try:
                 candidates = discover_due_candidates(due, get_agent_run_repository())
-            except RECOVERABLE_ERRORS:
-                logger.warning(
-                    "batch cron discovery unavailable; retrying individual jobs", exc_info=True
-                )
+            except RECOVERABLE_ERRORS as exc:
+                logger.warning("batch discovery unavailable (%s), checking jobs separately", type(exc).__name__)
         for job_id in due:
             if _stop_event.is_set():
                 break
@@ -588,7 +590,7 @@ def _scheduler_loop() -> None:
                     current = _jobs.get(job_id)
                     if current is not None and current.enabled:
                         current.next_retry_at = datetime.now(UTC) + timedelta(seconds=60)
-                logger.warning("employee cron job failed job_id=%s: %s", job_id, exc)
+                logger.warning("employee cron admission unavailable (%s)", type(exc).__name__)
     logger.info("employee scheduler loop stopped")
 
 

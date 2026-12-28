@@ -3,7 +3,7 @@
 use pyo3::{
     intern,
     prelude::*,
-    types::{PyBool, PyDict, PyInt, PyString},
+    types::{PyBool, PyDict, PyInt, PyString, PyTuple},
 };
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -88,35 +88,42 @@ fn employee_cron_deadline<'py>(job: &Bound<'py, PyAny>) -> PyResult<Option<Bound
 #[cfg(feature = "python")]
 #[pyfunction(name = "employee_cron_window")]
 fn py_cron_window<'py>(
-    jobs: &Bound<'py, PyDict>,
+    jobs: &Bound<'py, PyAny>,
     utc: &Bound<'py, PyAny>,
+    zoneinfo: &Bound<'py, PyAny>,
     now: &Bound<'py, PyAny>,
     waiting: bool,
 ) -> PyResult<(f64, Vec<Bound<'py, PyAny>>)> {
     let py = jobs.py();
     let deadline = |job: &Bound<'py, PyAny>| -> PyResult<Option<Bound<'py, PyAny>>> {
-        if !job.getattr(intern!(py, "enabled"))?.is_truthy()?
-            || job.getattr(intern!(py, "running"))?.is_truthy()?
-        {
-            return Ok(None);
-        }
         let Some(time) = employee_cron_deadline(job)? else {
             return Ok(None);
         };
-        // Never compare local wall times across a DST fold.
-        if time.getattr(intern!(py, "tzinfo"))?.is(utc) {
-            Ok(Some(time))
-        } else {
-            time.call_method1(intern!(py, "astimezone"), (utc,))
-                .map(Some)
+        // Equal local clocks may denote different instants during a DST fold.
+        // Keep one immutable ZoneInfo conversion per job, keyed by slot identity.
+        let key = intern!(py, "_utc_slot");
+        if let Some(cache) = job.getattr_opt(key)?.filter(|c| !c.is_none()) {
+            let pair = cache.cast::<PyTuple>()?;
+            if pair.get_item(0)?.is(&time) {
+                return pair.get_item(1).map(Some);
+            }
         }
+        let tz = time.getattr(intern!(py, "tzinfo"))?;
+        if tz.is(utc) {
+            return Ok(Some(time));
+        }
+        let normalized = time.call_method1(intern!(py, "astimezone"), (utc,))?;
+        if tz.get_type().is(zoneinfo) {
+            job.setattr(key, (time, &normalized))?;
+        }
+        Ok(Some(normalized))
     };
-    let slots = jobs.iter().filter_map(|(_, job)| {
-        deadline(&job)
+    let slots = jobs.try_iter()?.filter_map(|item| {
+        item.and_then(|job| Ok(deadline(&job)?.map(|time| (job, time))))
             .transpose()
-            .map(|slot| slot.map(|time| (job, time)))
     });
-    let (first, due) = employee_cron_window(slots, waiting, |t| t.le(now), |t, first| t.lt(first))?;
+    let (first, mut due) =
+        employee_cron_window(slots, waiting, |t| t.le(now), |t, first| t.lt(first))?;
     let delay = match first {
         Some(time) => time
             .sub(now)?
@@ -125,11 +132,10 @@ fn py_cron_window<'py>(
             .clamp(1.0, 60.0),
         None => 60.0,
     };
-    let ids = due
-        .iter()
-        .map(|job| job.getattr(intern!(py, "job_id")))
-        .collect::<PyResult<_>>()?;
-    Ok((delay, ids))
+    for job in &mut due {
+        *job = job.getattr(intern!(py, "job_id"))?;
+    }
+    Ok((delay, due))
 }
 
 // A confirmed SQL admission releases the slot even on business failure.

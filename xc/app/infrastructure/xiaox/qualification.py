@@ -12,11 +12,9 @@ import hashlib
 import json
 import os
 import secrets
-import sqlite3
 import sys
 import time
 import uuid
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -27,7 +25,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from httpx_sse import EventSource
-from xcagi_core import settle_child_cost
+from xcagi_core import MAX_PROBE_CALLS, QualificationLedger, settle_child_cost
 
 from app.build_identity import build_identity
 from app.infrastructure.llm.response_completion import strict_json_loads
@@ -61,7 +59,7 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 if TYPE_CHECKING:
     from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 
-_MAX_PROBE_CALLS = 64
+_MAX_PROBE_CALLS = MAX_PROBE_CALLS
 
 
 class ModelEgressDenied(httpx.RequestError):
@@ -119,87 +117,31 @@ class _Probe:
     def database(self) -> Path:
         return self.directory / "probe.sqlite3"
 
+    ledger: QualificationLedger = field(init=False, repr=False)
+    checked_snapshot: dict | None = field(default=None, init=False, repr=False)
+
     def initialize(self) -> None:
-        with closing(sqlite3.connect(self.database)) as db:
-            db.execute("CREATE TABLE receipt (nonce TEXT, step INTEGER PRIMARY KEY)")
-            db.execute("CREATE TABLE calls (tool TEXT, phase TEXT, step INTEGER, accepted INTEGER)")
-            db.commit()
+        self.ledger = QualificationLedger(self.database, self.nonce)
         if os.name != "nt":
             self.database.chmod(0o600)
 
     def invoke(self, name: str, arguments: dict) -> dict:
-        # No SQL, file paths, capability names or production identifiers are
-        # accepted from the model. Even a repeated rejected write is audited.
         step = arguments.get("step")
-        valid = (
-            type(step) is int
-            and step in (1, 2)
-            and arguments == {"nonce": self.nonce, "step": step}
+        if type(step) is not int or step not in (1, 2):
+            step = 0
+        nonce = arguments.get("nonce")
+        accepted = self.ledger.invoke(
+            name, self.phase, step, nonce if len(arguments) == 2 and isinstance(nonce, str) else None
         )
-        with closing(sqlite3.connect(self.database)) as db:
-            # Serialize the observation and commit so concurrent rejected calls
-            # remain in the audit instead of rolling back on a duplicate insert.
-            db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("SELECT nonce, step FROM receipt ORDER BY step LIMIT 3").fetchmany(3)
-            existing = rows in ([], [(self.nonce, 1)], [(self.nonce, 1), (self.nonce, 2)])
-            observed_first = db.execute(
-                "SELECT 1 FROM calls WHERE tool = 'task_evidence' AND phase = 'resumed' "
-                "AND step = 1 AND accepted = 1 LIMIT 1"
-            ).fetchone()
-            accepted = valid and (
-                name == "task_evidence"
-                and existing
-                and (self.nonce, step) in rows
-                or name == "execute_action"
-                and (
-                    step == 1
-                    and self.phase == "initial"
-                    and not rows
-                    or step == 2
-                    and self.phase == "resumed"
-                    and rows == [(self.nonce, 1)]
-                    and observed_first is not None
-                )
-            )
-            db.execute(
-                "INSERT INTO calls VALUES (?, ?, ?, ?)",
-                (
-                    name,
-                    self.phase,
-                    step if type(step) is int and step in (1, 2) else 0,
-                    int(accepted),
-                ),
-            )
-            if accepted and name == "execute_action":
-                db.execute("INSERT INTO receipt VALUES (?, ?)", (self.nonce, step))
-            db.commit()
-        result = {
+        return {
             "success": accepted,
             "nonce": self.nonce if accepted else "",
             "step": step if accepted else None,
+            "committed" if name == "execute_action" else "verified": accepted,
         }
-        if name == "execute_action":
-            result["committed"] = accepted
-        else:
-            result["verified"] = accepted
-        return result
 
     def snapshot(self) -> dict:
-        # Independent, read-only connection; an MCP success string is not proof.
-        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as db:
-            rows = db.execute("SELECT nonce, step FROM receipt ORDER BY step LIMIT 3").fetchmany(3)
-            calls = db.execute(
-                "SELECT tool, phase, step, accepted FROM calls ORDER BY rowid LIMIT ?",
-                (_MAX_PROBE_CALLS + 1,),
-            ).fetchmany(_MAX_PROBE_CALLS + 1)
-        # The extra row detects overflow; a truncated ledger is never proof that
-        # no replay or rejected action occurred after the visible prefix.
-        return {
-            "row_verified": rows == [(self.nonce, 1), (self.nonce, 2)],
-            "first_step_verified": rows == [(self.nonce, 1)],
-            "calls": calls,
-            "calls_complete": len(calls) <= _MAX_PROBE_CALLS,
-        }
+        return self.ledger.snapshot().report()
 
 
 def _probe_mcp_server(probe: _Probe):
@@ -622,15 +564,8 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             "available. Never request other tools. Follow the supplied probe steps exactly."
         )
         def before_compact():
-            first = probe.snapshot()
-            if not first["calls_complete"]:
-                raise _QualificationError("runtime_qualification_limit")
-            if (
-                not first["first_step_verified"]
-                or ("task_evidence", "initial", 1, 1) not in first["calls"]
-                or any(call[3] != 1 for call in first["calls"])
-            ):
-                raise _QualificationError("runtime_probe_receipt_missing")
+            if reason := probe.ledger.snapshot().compaction_error():
+                raise _QualificationError(reason)
             probe.phase = "compact"
             probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
 
@@ -669,13 +604,7 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             "first_process_id": first_pid,
             "second_process_id": second_pid,
         }
-        snapshot = probe.snapshot()
-        if (
-            len(probe.models) < min(route.max_model_calls, 12)
-            and snapshot["calls_complete"]
-            and snapshot["row_verified"]
-            and all(call[3] == 1 for call in snapshot["calls"])
-        ):
+        if len(probe.models) < min(route.max_model_calls, 12) and probe.ledger.snapshot().ready_for_schema():
             schema_ok = await request_schema_probe(
                 app,
                 model_token,
@@ -696,45 +625,15 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
 
 
 def _checks(probe: _Probe, route: ModelRoute) -> dict[str, str]:
-    snapshot, recovery = probe.snapshot(), probe.recovery
-    calls = snapshot["calls"]
-    writes = [call for call in calls if call[0] == "execute_action"]
-    reads = {(call[1], call[2]) for call in calls if call[0] == "task_evidence" and call[3] == 1}
-    continued = (
-        snapshot["calls_complete"]
-        and snapshot["row_verified"]
-        and writes == [("execute_action", "initial", 1, 1), ("execute_action", "resumed", 2, 1)]
-        and {("initial", 1), ("resumed", 1), ("resumed", 2)} <= reads
-        and all(call[3] == 1 for call in calls)
-    )
-    models_complete = bool(probe.models) and all(item.get("completed") for item in probe.models)
-    facts = {
-        "responses_stream": models_complete
-        and all(item.get("stream_deltas", 0) > 0 for item in probe.models),
-        "multi_turn_tools": continued,
-        "openai_network_denied": probe.network.get("denied_before_connect") is True,
-        "business_receipt_verified": snapshot["calls_complete"]
-        and snapshot["row_verified"]
-        and all(call[3] == 1 for call in calls),
-        "upstream_failover_disabled": models_complete
-        and all(item.get("single_attempt") for item in probe.models),
-        "response_model_identity": models_complete
-        and all(item.get("model") == route.response_model for item in probe.models),
-        "forced_compaction_restart_same_task_no_replay": (
-            continued
-            and bool(recovery.get("thread_id"))
-            and recovery.get("thread_id") == recovery.get("resumed_thread_id")
-            and recovery.get("compaction", {}).get("thread_id") == recovery.get("thread_id")
-            and bool(recovery.get("compaction", {}).get("turn_id"))
-            and type(recovery.get("first_process_id")) is int
-            and type(recovery.get("second_process_id")) is int
-            and recovery["first_process_id"] != recovery["second_process_id"]
-        ),
-    }
-    facts["multi_step_restart_continuation"] = facts[
-        "forced_compaction_restart_same_task_no_replay"
-    ]
-    return {name: "PASS" if facts[name] else "FAIL" for name in QUALIFICATION_CHECKS}
+    try:
+        proof = probe.ledger.snapshot()
+    except OSError:
+        # Never recreate a missing ledger or authorize replay of a paid request.
+        probe.checked_snapshot = {"calls_complete": False, "read_error": True}
+        probe.error_code = probe.error_code or "runtime_probe_receipt_missing"
+        return dict.fromkeys(QUALIFICATION_CHECKS, "FAIL")
+    probe.checked_snapshot = proof.report()
+    return proof.checks(route.response_model, json.dumps((probe.models, probe.network, probe.recovery)))
 
 
 def qualify_runtime(
@@ -803,7 +702,7 @@ def qualify_runtime(
         result.update(ok=True, message="独立模型与本地执行器资格验证已通过。")
         result.pop("error_code")
     except BOUNDARY_ERRORS as exc:
-        if probe is not None and not vision:
+        if probe is not None and not vision and probe.checked_snapshot is None:
             assert route is not None
             result["checks"] = _checks(probe, route)
         result["error_code"] = (
@@ -838,7 +737,7 @@ def qualify_runtime(
             "models": probe.models,
             "network": probe.network,
             "recovery": probe.recovery,
-            "probe": probe.snapshot(),
+            "probe": probe.checked_snapshot or probe.snapshot(),
             "error_code": result.get("error_code"),
         }
         evidence_path = probe.directory / "evidence.json"
@@ -884,6 +783,8 @@ def apply_record_call(
 ) -> None:
     import copy
 
+    from xcagi_core import accept_call_receipt
+
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
     from app.infrastructure.xiaox.lifecycle import fold_runtime_time
     from app.infrastructure.xiaox.receipts import read_call_receipt
@@ -893,62 +794,16 @@ def apply_record_call(
     call = metadata.get("calls", {}).get(call_id)
     if call is None:
         raise XiaoxBindingError("call_missing", "调用未持久登记")
-    original_run_id = call["child_run_id"] or child_run_id
-    previous_receipt = call.get("receipt") or {}
-    changed_descendant = (
-        receipt is not None
-        and previous_receipt.get("result_manifest") is not None
-        and receipt.get("child_updated_at") == previous_receipt.get("child_updated_at")
-        and receipt.get("result_manifest") != previous_receipt.get("result_manifest")
-    )
-    if (
-        receipt is not None
-        and observed_aliases is None
-        and (call.get("goal_node_id") or changed_descendant)
-    ):
-        original = {**call, "child_run_id": original_run_id}
-        authoritative = read_call_receipt(store, XiaoxBinding(run), original)
-        if changed_descendant and (
-            authoritative.get("result_manifest") is None
-            or authoritative["result_manifest"] != receipt.get("result_manifest")
-        ):
-            return  # An unchanged child timestamp cannot establish descendant freshness.
-        if any(
-            receipt.get(key) is True and authoritative.get(key) is not True
-            for key in ("success", "verified")
-        ):
-            raise XiaoxBindingError("evidence_mismatch", "目标完成必须由原业务任务的独立回读证明")
-        receipt = authoritative
-    if receipt is not None and (
-        receipt.get("task_id") != call["child_task_id"]
-        or receipt.get("run_id") != original_run_id
-        or (not original_run_id and receipt.get("status") not in {"claimed", "unknown"})
-    ):
-        raise XiaoxBindingError("evidence_mismatch", "业务回执与原任务或执行标识不一致")
+
+    def read_original(original):
+        return read_call_receipt(store, XiaoxBinding(run), original)
+
+    read = read_original if observed_aliases is None else None
+    accepted = accept_call_receipt(call, child_run_id, receipt, read, XiaoxBindingError)
     if receipt is not None:
-        prior_sources = {
-            source["run_id"]: source["version"]
-            for source in (previous_receipt.get("result_manifest") or {}).get("sources", [])
-        }
-        if any(
-            prior_sources.get(source["run_id"], "") > source["version"]
-            for source in (receipt.get("result_manifest") or {}).get("sources", [])
-        ):
+        if accepted is None:
             return
-    if (
-        receipt is not None
-        and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))
-        and (previous_receipt.get("child_updated_at") or "")
-        > (receipt.get("child_updated_at") or "")
-    ):
-        return
-    if child_run_id:
-        if call["child_run_id"] not in ("", child_run_id):
-            raise XiaoxBindingError("call_conflict", "调用已绑定另一业务任务")
-        call["child_run_id"] = child_run_id
-        if previous_receipt.get("run_id") != child_run_id:
-            call["state"] = "submitted"
-    if receipt is not None:
+        receipt = accepted
         # Batch observations are private to a single refresh. External callers
         # retain their inputs, and aliases below still receive separate copies.
         call["receipt"] = copy.deepcopy(receipt) if observed_aliases is None else receipt

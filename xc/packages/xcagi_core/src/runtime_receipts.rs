@@ -148,6 +148,179 @@ fn bound_ids<R: Record>(row: &R, receipt: &R, mode: Binding) -> Result<bool, R::
     Ok(true)
 }
 
+/// Each source has its own revision clock. The last recorded version wins
+/// for duplicate IDs, but every incoming row must be current.
+pub fn stale_sources<K, V, E, I: IntoIterator<Item = Result<(K, V), E>>>(
+    previous: I,
+    current: I,
+    mut versions: impl crate::history::Index<K, V, E>,
+    older: impl Fn(Option<V>, V) -> Result<bool, E>,
+) -> Result<bool, E> {
+    for pair in previous {
+        let (id, version) = pair?;
+        versions.put(id, version)?;
+    }
+    for pair in current {
+        let (id, version) = pair?;
+        if older(versions.lookup(&id)?, version)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "python")]
+fn source_versions<'py>(
+    manifest: Value<'py>,
+) -> PyResult<impl Iterator<Item = PyResult<(Value<'py>, Value<'py>)>>> {
+    let py = manifest.py();
+    let sources = if manifest.is_truthy()? {
+        manifest
+            .cast::<PyDict>()?
+            .get_item(intern!(py, "sources"))?
+            .map(|v| v.try_iter())
+            .transpose()?
+    } else {
+        None
+    };
+    let run = intern!(py, "run_id");
+    let version = intern!(py, "version");
+    Ok(sources.into_iter().flatten().map(move |source| {
+        let source = source?;
+        Ok((source.get_item(run)?, source.get_item(version)?))
+    }))
+}
+
+// Codex codex_thread.rs fences updates to the expected turn. A business
+// child can also change through descendants without advancing its own clock.
+pub enum ReceiptUpdate<R> {
+    Accept(R),
+    Stale,
+    Unverified,
+    Foreign,
+}
+
+pub fn original_receipt<R: Record>(
+    original: &R,
+    before: &R,
+    previous: &R,
+    mut row: R,
+    read: Option<impl FnOnce() -> Result<R, R::Error>>,
+) -> Result<ReceiptUpdate<R>, R::Error> {
+    use ReceiptUpdate::*;
+    if let Some(read) = read {
+        let manifest = row.field("result_manifest")?;
+        let changed = !previous.is_null()
+            && before.same(&row.field("child_updated_at")?)?
+            && manifest.different(previous)?;
+        if changed || original.field("goal_node_id")?.truthy()? {
+            let authority = read()?;
+            let confirmed = authority.field("result_manifest")?;
+            if changed && (confirmed.is_null() || confirmed.different(&manifest)?) {
+                return Ok(Stale);
+            }
+            for key in ["success", "verified"] {
+                if row.field(key)?.is_true() && !authority.field(key)?.is_true() {
+                    return Ok(Unverified);
+                }
+            }
+            row = authority;
+        }
+    }
+    if !bound_ids(original, &row, Binding::Failed)?
+        || (!original.field("child_run_id")?.truthy()?
+            && !matches!(row.field("status")?.string(), Some("claimed" | "unknown")))
+    {
+        return Ok(Foreign);
+    }
+    Ok(Accept(row))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(signature=(call,child_id,receipt,read,error))]
+fn accept_call_receipt<'py>(
+    call: &Dict<'py>,
+    child_id: &Value<'py>,
+    mut receipt: Option<Dict<'py>>,
+    read: Option<&Value<'py>>,
+    error: &Value<'py>,
+) -> PyResult<Option<Dict<'py>>> {
+    let reject = |code: &str, msg: &str| error.call1((code, msg)).map(PyErr::from_value);
+    let py = call.py();
+    let bound = call.as_any().get_item(intern!(py, "child_run_id"))?;
+    let prior = dict_field!(call, "receipt");
+    let prior = prior
+        .cast_into::<PyDict>()
+        .unwrap_or_else(|_| PyDict::new(py));
+    if let Some(row) = receipt {
+        let original = if bound.is_truthy()? {
+            call.clone()
+        } else {
+            let copy = call.copy()?;
+            copy.set_item("child_run_id", child_id)?;
+            copy
+        };
+        let before = dict_field!(&prior, "child_updated_at");
+        let previous = dict_field!(&prior, "result_manifest");
+        use ReceiptUpdate::*;
+        let source = &original;
+        let read = read.map(|read| move || read.call1((source.copy()?,)));
+        let verified =
+            original_receipt(original.as_any(), &before, &previous, row.into_any(), read)?;
+        let row = match verified {
+            Accept(value) => value.cast_into::<PyDict>()?,
+            Stale => return Ok(None),
+            Unverified => {
+                return Err(reject(
+                    "evidence_mismatch",
+                    "目标完成必须由原业务任务的独立回读证明",
+                )?)
+            }
+            Foreign => {
+                return Err(reject(
+                    "evidence_mismatch",
+                    "业务回执与原任务或执行标识不一致",
+                )?)
+            }
+        };
+        if stale_sources(
+            source_versions(previous)?,
+            source_versions(dict_field!(&row, "result_manifest"))?,
+            PyDict::new(py),
+            |old, new| {
+                old.unwrap_or_else(|| intern!(py, "").clone().into_any())
+                    .gt(new)
+            },
+        )? {
+            return Ok(None);
+        }
+        let after = dict_field!(&row, "child_updated_at");
+        let clock = |value: Value<'py>| -> PyResult<_> {
+            Ok(if value.is_truthy()? {
+                value
+            } else {
+                intern!(call.py(), "").clone().into_any()
+            })
+        };
+        if (after.is_truthy()? || !dict_field!(&row, "status").eq(intern!(py, "unknown"))?)
+            && clock(before)?.gt(clock(after)?)?
+        {
+            return Ok(None);
+        }
+        receipt = Some(row);
+    }
+    if child_id.is_truthy()? {
+        if bound.ne("")? && bound.ne(child_id)? {
+            return Err(reject("call_conflict", "调用已绑定另一业务任务")?);
+        }
+        call.set_item("child_run_id", child_id)?;
+        if dict_field!(&prior, "run_id").ne(child_id)? {
+            call.set_item("state", "submitted")?;
+        }
+    }
+    Ok(receipt)
+}
+
 fn pending(label: Option<&str>) -> bool {
     matches!(
         label,
@@ -1367,6 +1540,7 @@ fn continuation_refusal(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     reads::register(m)?;
+    m.add_function(wrap_pyfunction!(accept_call_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(reservation_settled, m)?)?;
     m.add_function(wrap_pyfunction!(models_closed, m)?)?;
     m.add_function(wrap_pyfunction!(continuation_refusal, m)?)?;

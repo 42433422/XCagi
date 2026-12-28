@@ -454,6 +454,23 @@ def test_due_job_ids_tz_cache_hit(deadlines):
     assert deadlines._due_job_ids() == ["tz2", "tz1"]
 
 
+def test_cached_deadline_handles_dst_fold_and_changed_retry(deadlines):
+    early = datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"))
+    late = early.replace(fold=1)
+    job = _timed_job("fold", next_run_at=early)
+    deadlines._jobs[job.job_id] = job
+    with patch.object(deadlines, "datetime") as clock:
+        clock.now.return_value = early.astimezone(UTC)
+        assert deadlines._due_job_ids() == ["fold"]
+        job.next_retry_at = late
+        assert deadlines._seconds_until_next_due() == 60.0
+        assert deadlines._due_job_ids() == []
+        job.next_retry_at = None
+        assert deadlines._due_job_ids() == ["fold"]
+        job.enabled = False
+        assert deadlines._due_job_ids() == []
+
+
 def test_due_job_ids_invalid_timezone_falls_back_to_utc(deadlines):
     past = datetime.now(UTC) - timedelta(seconds=10)
     deadlines._jobs["bad_tz"] = _timed_job("bad_tz", timezone="Invalid/Timezone", next_run_at=past)
@@ -488,6 +505,21 @@ def test_deadline_window_preserves_microsecond_boundary_and_frozen_slot(deadline
     assert retry.next_run_at == now
 
 
+def test_failed_admission_logs_only_failure_class(deadlines, monkeypatch, caplog):
+    stop = threading.Event()
+    monkeypatch.setattr(deadlines, "_stop_event", stop)
+    monkeypatch.setattr(deadlines, "_last_error", "")
+    job = _timed_job("private-job", next_run_at=datetime.now(UTC))
+    deadlines._jobs[job.job_id] = job
+    with (
+        patch.object(stop, "wait", side_effect=[False, True]),
+        patch.object(deadlines, "run_employee_cron_job", side_effect=OSError("private-message")),
+    ):
+        deadlines._scheduler_loop()
+    assert job.next_retry_at is not None
+    assert "OSError" in caplog.text and "private-" not in caplog.text
+
+
 def test_scheduler_loop_stop_event_already_set():
     stop = threading.Event()
     stop.set()
@@ -509,38 +541,25 @@ def test_scheduler_loop_runs_then_stops():
         due.assert_called_once_with()
 
 
-def test_start_employee_scheduler_thread_already_alive():
-    with mod._lock:
-        mod._jobs.clear()
-
-    alive_thread = MagicMock(spec=threading.Thread)
-    alive_thread.is_alive.return_value = True
-
-    orig_thread = mod._thread
-    mod._thread = alive_thread
-
-    try:
-        status = mod.start_employee_scheduler()
-        assert mod._started is True
-    finally:
-        mod._thread = orig_thread
+def test_start_employee_scheduler_thread_already_alive(deadlines, monkeypatch):
+    alive = MagicMock(spec=threading.Thread)
+    alive.is_alive.return_value = True
+    monkeypatch.setenv("XCAGI_EMPLOYEE_SCHEDULER", "1")
+    monkeypatch.setattr(deadlines, "_thread", alive)
+    monkeypatch.setattr(deadlines, "_stop_event", threading.Event())
+    monkeypatch.setattr(deadlines, "_started", False)
+    status = deadlines.start_employee_scheduler()
+    assert deadlines._started and status["running"] and not status["stopping"]
+    alive.start.assert_not_called()
 
 
-def test_start_employee_scheduler_no_enabled_jobs():
-
-    disabled_job = _timed_job("dis", enabled=False)
-
-    with (
-        patch.object(mod, "_configured_jobs", return_value={"dis": disabled_job}),
-        patch.object(mod, "_discover_manifest_jobs", return_value={}),
-    ):
-        with mod._lock:
-            mod._jobs.clear()
-            mod._thread = None
-
-        status = mod.start_employee_scheduler()
-
-    assert mod._started is False
+def test_start_employee_scheduler_no_enabled_jobs(deadlines, monkeypatch):
+    monkeypatch.setenv("XCAGI_EMPLOYEE_SCHEDULER", "1")
+    monkeypatch.setattr(deadlines, "_thread", None)
+    monkeypatch.setattr(deadlines, "_started", True)
+    deadlines._jobs["dis"] = _timed_job("dis", enabled=False)
+    assert not deadlines.start_employee_scheduler()["running"]
+    assert not deadlines._started and deadlines._thread is None
 
 
 def test_apply_job_outcome_disabled_skips_next_run_at():

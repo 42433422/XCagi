@@ -810,8 +810,8 @@ def test_audit_receipt_rejects_rotated_parent_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("AUDIT_LOG_PATH", str(path))
     loads = json.loads
 
-    def rotate(line):
-        record = loads(line)
+    def rotate(line, **options):
+        record = loads(line, **options)
         directory.rename(tmp_path / "previous")
         directory.mkdir()
         path.write_bytes(b'{"audit_id":2}\n')

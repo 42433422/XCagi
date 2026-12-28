@@ -1,5 +1,6 @@
 //! Like Codex ModelProviderInfo::validate, check the frozen provider before use.
 //! Only an exact historical binding can supersede a prior paid probe.
+pub mod ledger;
 use crate::{
     context::{Meter, View},
     outcomes::Receipt,
@@ -212,6 +213,7 @@ mod python {
         super::failure_state(row.as_any(), code)
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::ledger::host::register(m)?;
         m.add_function(wrap_pyfunction!(market_route_contract, m)?)?;
         m.add_function(wrap_pyfunction!(qualification_superseded, m)?)?;
         m.add_function(wrap_pyfunction!(qualification_probe, m)?)?;
