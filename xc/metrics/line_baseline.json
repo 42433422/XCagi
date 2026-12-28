@@ -1,5 +1,5 @@
 {
-  "lines": 3145219,
+  "lines": 3148115,
   "updated": "2026-12-29",
-  "note": "Merge upstream daily changelog #3640 (138 lines). Since dffbada633 main adds 916 lines through 2fb6053ab4, trace/employee retirement removes 18; total +898."
+  "note": "Incorporate main 547d4bac27 accounting employee Mod and authorized delivery (#3637), +2896 from upstream. Full main sync +3812, core work -18. Branch delta vs main +13737 including Rust runtime and tests."
 }
