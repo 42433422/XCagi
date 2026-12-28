@@ -1,6 +1,7 @@
 import { AbilityConstant, Want, common } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { url } from '@kit.ArkTS';
+import { media } from '@kit.MediaKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
@@ -140,6 +141,75 @@ class WorkspaceFiles implements MethodCallHandler {
   }
 }
 
+// audioplayers has no HarmonyOS implementation. AVPlayer only receives a private clip.
+class SpeechAudio implements MethodCallHandler {
+  private current?: MethodResult;
+  private player?: media.AVPlayer;
+  private file?: fileIo.File;
+  private cacheDir: string;
+
+  constructor(cacheDir: string) {
+    this.cacheDir = cacheDir;
+  }
+
+  onMethodCall(call: MethodCall, result: MethodResult): void {
+    if (call.method === 'stop') {
+      this.finish();
+      result.success(null);
+      return;
+    }
+    if (call.method !== 'play') {
+      result.notImplemented();
+      return;
+    }
+    const path: ESObject = call.argument('path');
+    if (typeof path !== 'string' || !path.startsWith(this.cacheDir + '/xc-speech-') ||
+        !/^xc-speech-[A-Za-z0-9_-]+\/reply\.(wav|mp3)$/.test(path.slice(this.cacheDir.length + 1))) {
+      result.error('speech_file', '无效的语音文件', null);
+      return;
+    }
+    this.finish();
+    this.current = result;
+    const fail = (): void => {
+      if (this.current === result) this.finish(true);
+    };
+    media.createAVPlayer().then((player: media.AVPlayer) => {
+      if (this.current !== result) {
+        player.release().catch(() => {});
+        return;
+      }
+      this.player = player;
+      player.on('error', fail);
+      player.on('stateChange', (state: media.AVPlayerState) => {
+        if (this.current !== result) return;
+        if (state === 'initialized') player.prepare().catch(fail);
+        if (state === 'prepared') player.play().catch(fail);
+        if (state === 'completed') this.finish();
+        if (state === 'error') fail();
+      });
+      const file = fileIo.openSync(path as string, fileIo.OpenMode.READ_ONLY);
+      this.file = file;
+      player.fdSrc = { fd: file.fd };
+    }).catch(fail);
+  }
+
+  finish(failed: boolean = false): void {
+    const result = this.current;
+    this.current = undefined;
+    const file = this.file;
+    this.file = undefined;
+    const player = this.player;
+    this.player = undefined;
+    if (player) {
+      player.release().catch(() => {}).finally(() => {
+        if (file) fileIo.closeSync(file);
+      });
+    }
+    if (failed) result?.error('speech_audio', '语音播放失败', null);
+    else result?.success(null);
+  }
+}
+
 export default class EntryAbility extends FlutterAbility implements MethodCallHandler {
   private deepLinkChannel?: MethodChannel;
   private workspaceChannel?: MethodChannel;
@@ -148,6 +218,8 @@ export default class EntryAbility extends FlutterAbility implements MethodCallHa
   private pendingRoute?: string;
   private routesReady = false;
   private speech?: XcagiSpeech;
+  private speechAudio?: SpeechAudio;
+  private speechAudioChannel?: MethodChannel;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.pendingRoute = this.routeFromWant(want);
@@ -171,6 +243,7 @@ export default class EntryAbility extends FlutterAbility implements MethodCallHa
   }
 
   onBackground(): void {
+    this.speechAudio?.finish();
     this.speech?.setForeground(false);
     super.onBackground();
   }
@@ -181,6 +254,9 @@ export default class EntryAbility extends FlutterAbility implements MethodCallHa
     flutterEngine.getPlugins()?.add(new XcagiPlatformPlugin())
     flutterEngine.getPlugins()?.add(new XcagiScanPlugin(this.context))
     const messenger = flutterEngine.getDartExecutor().getBinaryMessenger();
+    this.speechAudio = new SpeechAudio(this.context.cacheDir);
+    this.speechAudioChannel = new MethodChannel(messenger, 'xcagi/speech_audio');
+    this.speechAudioChannel.setMethodCallHandler(this.speechAudio);
     this.speech = new XcagiSpeech(this.context, new MethodChannel(messenger, 'plugin.csdcorp.com/speech_to_text'));
     this.deviceAuth = new DeviceAuthentication(this.context);
     this.biometricChannel = new MethodChannel(messenger, 'xcagi/biometric');
@@ -192,6 +268,10 @@ export default class EntryAbility extends FlutterAbility implements MethodCallHa
   }
 
   cleanUpFlutterEngine(flutterEngine: FlutterEngine): void {
+    this.speechAudio?.finish();
+    this.speechAudioChannel?.setMethodCallHandler(null);
+    this.speechAudio = undefined;
+    this.speechAudioChannel = undefined;
     this.speech?.close();
     this.speech = undefined;
     this.deviceAuth?.close();

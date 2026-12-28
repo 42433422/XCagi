@@ -3,7 +3,7 @@ part of 'ai_group_screens.dart';
 // part 文件：群聊页主状态（生命周期、渲染与消息收发）。
 
 // 群聊页状态类。
-class _AiGroupChatScreenState extends _AiGroupChatStateBase {
+class _AiGroupChatScreenState extends _AiGroupChatStateBase with ReplyReadout<AiGroupChatScreen> {
   @override
   void initState() {
     super.initState();
@@ -11,6 +11,7 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
       context,
       explicit: widget.repository,
     );
+    bindReadout(_repository);
     _group = widget.initialGroup;
     _future = _load();
   }
@@ -72,6 +73,7 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
                 ],
               ),
               actions: [
+                readoutSwitch,
                 IconButton(
                   tooltip: '群成员',
                   onPressed: _showMembers,
@@ -115,7 +117,9 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
                                           dispatchMode: _pendingDispatchMode,
                                         );
                                       }
+                                      final item = _messages[index];
                                       return _GroupMessageBubble(
+                                        readout: _spoken(item) ? readoutButton(item.id, item.body) : null,
                                         message: _messages[index],
                                         userAvatarUrl: _userAvatarSource,
                                         onReply: () => _replyToGroupMessage(
@@ -130,6 +134,7 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
                       ),
                       if (_voiceMode && !_sending)
                         VoiceInputBar(
+                          beforeListening: stopReading,
                           review: _reviewVoice,
                           onKeyboard: () => setState(() => _voiceMode = false),
                           onResult: (text) {
@@ -190,6 +195,10 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
     _scrollToBottom();
   }
 
+  bool _spoken(AiGroupMessage item) => item.role == AiGroupMessageRole.ai &&
+      item.body.trim().isNotEmpty && !const {'pending','running','streaming','failed','queued','cancelled'}
+          .contains(item.status.toLowerCase());
+
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (_sending) return;
@@ -223,6 +232,7 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
       _pendingDispatchMode = selectedMode == GroupWorkMode.dispatch ||
           selectedMode == GroupWorkMode.bugfix;
     });
+    beginReadout(local.id);
     _scrollToBottom();
 
     try {
@@ -243,6 +253,10 @@ class _AiGroupChatScreenState extends _AiGroupChatStateBase {
         },
       );
       if (!mounted) return;
+      final known = _messages.map((m) => m.id).toSet();
+      final fresh = result.messages.where((item) => _spoken(item) && known.add(item.id))
+          .map((item) => (id:item.id, text:item.body)).toList();
+      readNew(local.id, fresh);
       setState(() {
         _messages = _messages
             .where((message) => !message.id.startsWith('local-'))

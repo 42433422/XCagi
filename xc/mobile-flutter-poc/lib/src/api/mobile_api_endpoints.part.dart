@@ -1,6 +1,7 @@
 part of 'mobile_api.dart';
 
 class XcagiMobileEndpoints {
+  static const speechAudio = 'api/tts/audio';
   static const rootHealth = 'api/health';
   static const base = 'api/mobile/v1';
   static const health = '$base/health';
@@ -11,6 +12,7 @@ class XcagiMobileEndpoints {
   static const authOidcExchange = '$base/auth/oidc/exchange';
   static const authRefresh = '$base/auth/refresh';
   static const legacyAuthRegister = 'api/auth/register';
+  static const registerEmailCode = 'api/auth/send-register-code';
   /// 与桌面端 / 员工工作台共用的统一员工目录。
   static const employeeDirectory = 'api/platform-shell/employee-directory';
   static const lanAccessRequests = 'api/lan/access-requests';

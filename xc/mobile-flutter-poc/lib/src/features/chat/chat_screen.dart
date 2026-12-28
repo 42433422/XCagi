@@ -41,6 +41,7 @@ import '../devtools/branch_detail_screen.dart';
 import '../devtools/diff_viewer_screen.dart';
 import '../devtools/timeline_screen.dart';
 import '../voice/voice_input_sheet.dart';
+import '../voice/reply_readout.dart';
 import '../tasks/task_list_screen.dart';
 import '../../policy/mobile_runtime_policy.dart';
 
@@ -127,6 +128,7 @@ class _ChatScreenState extends _ChatStateActions
     _syncFlyerChat();
     _repository = widget.repository ?? MobileRepositoryScope.maybeRead(context);
     _chatGeneration = _repository?.client.authGeneration ?? 0;
+    bindReadout(_repository);
     _controller.addListener(_scheduleChatDraftSave);
     _attachmentSessionSubscription = _repository?.client.sessionChanges
         .listen((_) {
@@ -492,6 +494,9 @@ class _ChatScreenState extends _ChatStateActions
     final toolCalls = _toolCallsFor(original);
     return MessageBubble(
       message: original,
+      readout: original.role == ChatRole.assistant && original.status == ChatDeliveryStatus.sent &&
+          original.body.trim().isNotEmpty && !original.terminalFailure && !_chatInvalidated
+          ? readoutButton(original.id, original.body) : null,
       progress: _activeAssistantId == original.id ? _replyPhase : null,
       observing: _watchers.containsKey(original.turnId),
       conversation: widget.conversation,
@@ -552,21 +557,27 @@ class _ChatScreenState extends _ChatStateActions
         bottom: false,
         child: Column(
           children: [
-            WeTopBar(
-              title: _resolvedTitle, height: 60, floating: true, showBack: true,
-              actions: [
-                for (final (icon, label, handler) in [
-                  if (coreAssistant && _repository != null) (Icons.history_rounded, '历史对话', _history),
-                  if (_usesTaskChat && _repository != null) (AppIcons.tasks, '任务工作区', _openTaskWorkspace),
-                  (AppIcons.video, '通话', _openCallOptions),
-                  (AppIcons.more, '更多', _openProfileOrTools),
-                ])
-                  IconButton(
-                    onPressed: _chatScopeCurrent ? handler : null, tooltip: label,
-                    icon: Icon(icon, size: 22, weight: 360), color: colors.textPrimary,
-                  ),
-              ],
-            ),
+            LayoutBuilder(builder: (context, constraints) {
+              final actionWidth = ((constraints.maxWidth - 142) / 5).clamp(32.0, 48.0);
+              return WeTopBar(
+                title: _resolvedTitle, height: 60, floating: true, showBack: true,
+                actions: [
+                  if (!_chatInvalidated && widget.conversation.type != ConversationType.systemNotification)
+                    SizedBox(width: actionWidth, child: readoutSwitch),
+                  for (final (icon, label, handler) in [
+                    if (coreAssistant && _repository != null) (Icons.history_rounded, '历史对话', _history),
+                    if (_usesTaskChat && _repository != null) (AppIcons.tasks, '任务工作区', _openTaskWorkspace),
+                    (AppIcons.video, '通话', _openCallOptions),
+                    (AppIcons.more, '更多', _openProfileOrTools),
+                  ])
+                    SizedBox(width: actionWidth, child: IconButton(
+                      padding: EdgeInsets.zero,
+                      onPressed: _chatScopeCurrent ? handler : null, tooltip: label,
+                      icon: Icon(icon, size: 22, weight: 360), color: colors.textPrimary,
+                    )),
+                ],
+              );
+            }),
             Expanded(
               child: Chat(
                 chatController: _flyerChatController,
@@ -615,6 +626,7 @@ class _ChatScreenState extends _ChatStateActions
             else
               if (_voiceMode && !_sending)
                 VoiceInputBar(
+                  beforeListening: stopReading,
                   review: _reviewVoice,
                   onKeyboard: () => setState(() => _voiceMode = false),
                   onDraft: (text) {

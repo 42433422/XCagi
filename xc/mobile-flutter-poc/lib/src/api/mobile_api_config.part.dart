@@ -208,6 +208,7 @@ class MobileAuthHeaderPolicy {
     const publicPaths = {
       '/api/auth/login',
       '/api/auth/register',
+      '/${XcagiMobileEndpoints.registerEmailCode}',
       '/api/auth/login-with-phone-code',
       '/${XcagiMobileEndpoints.authLogin}',
       '/${XcagiMobileEndpoints.authRegister}',

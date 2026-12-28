@@ -64,6 +64,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
       _ => '账号或连接已变更，请返回会话列表重新打开。',
     };
     _streamTokenBatcher.clear();
+    stopReading();
     _chatInvalidated = true;
     _chatEpoch++;
     _draftTimer?.cancel();
@@ -333,6 +334,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
     _replyTo = null;
     final now = DateTime.now().microsecondsSinceEpoch;
     final assistantId = 'assistant-$now';
+    beginReadout(assistantId);
     final outgoing =
         quoted == null ? text : '引用「${_take(quoted.body, 200)}」\n\n$text';
     final turnId = 'mobile-$now-${Random.secure().nextInt(1 << 32).toRadixString(16)}';
@@ -707,6 +709,7 @@ abstract class _ChatStateMessaging extends _ChatStateHelpers {
 
   void _deleteMessageAt(int index) {
     if (!_chatScopeCurrent || index < 0 || index >= _messages.length) return;
+    stopReading();
     late final ChatMessage removed;
     setState(() {
       removed = _messages[index];
