@@ -287,6 +287,109 @@ async def test_manual_takeover_stops_ai_and_preserves_operator_provenance(
     assert manual.operator_user_id == 99
 
 
+def _mock_low_risk_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_completion(messages, **kwargs):
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": "请在官方下载页选择对应平台的安装包。 [1]",
+                                "summary": "客户咨询下载安装",
+                                "confidence": 0.92,
+                                "risk_level": "low",
+                                "transfer_reason": "",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+
+
+async def test_passive_manual_reply_idle_resumes_ai(cs_db, monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
+
+    from app.utils.time import utc_now_naive
+
+    svc, cs_id, conversation_id = _conversation(cs_db)
+    automation = EnterpriseCsAutomationService(cs_db)
+    automation.note_manual_reply(conversation_id, operator_user_id=99)
+    svc.cs_reply(conversation_id, "人工回复一句", origin="manual", operator_user_id=99)
+    cs_db.execute(
+        ImMessage.__table__.update()
+        .where(ImMessage.conversation_id == conversation_id, ImMessage.origin == "manual")
+        .values(created_at=utc_now_naive() - timedelta(seconds=300))
+    )
+    cs_db.commit()
+    _mock_low_risk_reply(monkeypatch)
+
+    customer_message = svc.send_message(
+        conversation_id, 7, "如何下载安装 XCAGI？", origin="customer"
+    )["message"]
+    result = await _handle_customer_turn(cs_db, conversation_id, customer_message)
+
+    assert result.get("action") is not None and result.get("reason") != "human_mode"
+    state = automation.public_state(conversation_id)
+    assert state["cs_mode"] == "ai" and state["cs_status"] == "ai_active"
+    origins = [m["origin"] for m in svc.list_messages(conversation_id, cs_id, limit=20)]
+    assert "ai" in origins
+
+
+async def test_passive_manual_reply_within_window_stays_human(cs_db, monkeypatch: pytest.MonkeyPatch):
+    from unittest.mock import AsyncMock
+
+    svc, _cs_id, conversation_id = _conversation(cs_db)
+    automation = EnterpriseCsAutomationService(cs_db)
+    automation.note_manual_reply(conversation_id, operator_user_id=99)
+    svc.cs_reply(conversation_id, "正在打字跟进", origin="manual", operator_user_id=99)
+    provider = AsyncMock()
+    monkeypatch.setattr("app.infrastructure.llm.invoke.chat_completion_openai_format", provider)
+
+    customer_message = svc.send_message(conversation_id, 7, "怎么下载？", origin="customer")["message"]
+    result = await _handle_customer_turn(cs_db, conversation_id, customer_message)
+
+    assert result["reason"] == "human_mode"
+    assert automation.public_state(conversation_id)["cs_mode"] == "human"
+    provider.assert_not_awaited()
+
+
+async def test_explicit_human_takeover_reason_does_not_auto_resume(cs_db, monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from app.utils.time import utc_now_naive
+
+    svc, _cs_id, conversation_id = _conversation(cs_db)
+    automation = EnterpriseCsAutomationService(cs_db)
+    automation.set_mode(conversation_id, "human", operator_user_id=99, reason="管理员人工接管")
+    svc.cs_reply(conversation_id, "人工接管中", origin="manual", operator_user_id=99)
+    cs_db.execute(
+        ImMessage.__table__.update()
+        .where(ImMessage.conversation_id == conversation_id, ImMessage.origin == "manual")
+        .values(created_at=utc_now_naive() - timedelta(seconds=600))
+    )
+    cs_db.commit()
+    provider = AsyncMock()
+    monkeypatch.setattr("app.infrastructure.llm.invoke.chat_completion_openai_format", provider)
+
+    customer_message = svc.send_message(conversation_id, 7, "怎么下载？", origin="customer")["message"]
+    result = await _handle_customer_turn(cs_db, conversation_id, customer_message)
+
+    assert result["reason"] == "human_mode"
+    assert automation.public_state(conversation_id)["cs_mode"] == "human"
+    provider.assert_not_awaited()
+
+
 async def test_unsupported_model_retains_message_and_records_safe_failure(cs_db, monkeypatch):
     import httpx
 

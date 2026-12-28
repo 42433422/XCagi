@@ -4,10 +4,201 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import logging
 import re
 import uuid
-from typing import Any
+from typing import Any, Awaitable, Callable
+
+_CAMPUS_EMPLOYEE_ID = "campus-sales-employee"
+_CAMPUS_MODULE: Any = None
+
+
+def _campus_module() -> Any:
+    """按宿主标准员工包加载器定位「校园业务员」包并加载其直接运行模块。"""
+    global _CAMPUS_MODULE
+    if _CAMPUS_MODULE is not None:
+        return _CAMPUS_MODULE
+    from app.application.employee_runtime.loader import resolve_pack_dir
+
+    pdir = resolve_pack_dir(_CAMPUS_EMPLOYEE_ID)
+    if not pdir:
+        raise RuntimeError(f"{_CAMPUS_EMPLOYEE_ID} 员工包未找到")
+    module_path = pdir / "backend" / "employees" / "campus_sales_employee.py"
+    spec = importlib.util.spec_from_file_location("_xcagi_pack_campus_sales_employee", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法加载校园业务员运行模块")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _CAMPUS_MODULE = mod
+    return _CAMPUS_MODULE
+
+
+def campus_role_for_contact(user_id: int, contact: str) -> str | None:
+    try:
+        return _campus_module().route_role(int(user_id or 0), str(contact or ""))
+    except Exception as exc:  # noqa: BLE001 - 员工包未就绪不影响其它名单联系人原链路
+        logger.warning("校园业务员联系人角色识别跳过：%s", exc)
+        return None
+
+
+def _campus_llm_caller(
+    request: Any, context: dict[str, Any], contact: str, user_id: int
+) -> Callable[[str, str], Awaitable[str]]:
+    """复用宿主模型客户端做单轮 system+user 补全（不走 agent 运行时，省 token 且无短闲聊字数限制）。"""
+    from app.domain.shared_services.conversation.modstore_adapter import (
+        create_modstore_openai_client_from_request,
+    )
+    from app.infrastructure.llm.client import llm_client_factory_scope, request_llm_mode
+    from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
+
+    async def _call(system_prompt: str, user_prompt: str) -> str:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        client = PersonaLlmClient(temperature=0.3, max_tokens=1800)
+        with (
+            request_llm_mode("normal"),
+            llm_client_factory_scope(lambda: create_modstore_openai_client_from_request(request)),
+        ):
+            res = await asyncio.wait_for(client.chat_completion(messages), timeout=110)
+        choices = res.get("choices") or [] if isinstance(res, dict) else []
+        text = ""
+        if choices and isinstance(choices[0], dict):
+            text = str((choices[0].get("message") or {}).get("content") or "").strip()
+        text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
+        if not text:
+            raise RuntimeError("校园业务员模型未返回文本")
+        return text
+
+    return _call
+
+
+async def _generate_campus_reply(
+    request: Any, context: dict[str, Any], body: dict[str, Any], contact: str, message: str, role: str, uid: int
+) -> dict[str, Any]:
+    try:
+        mod = _campus_module()
+        if not bool(mod.status_snapshot(uid)["config"].get("auto_reply_enabled", True)):
+            return {"action": "skip", "reason": "校园业务员自动回复已暂停"}
+    except Exception as exc:  # noqa: BLE001
+        return {"action": "skip", "reason": f"校园业务员状态读取失败：{str(exc)[:80]}"}
+    history = body.get("history") if isinstance(body.get("history"), list) else []
+    llm = _campus_llm_caller(request, context, contact, uid)
+    out = await mod.handle_wechat_turn(
+        uid,
+        contact,
+        role,
+        message,
+        history,
+        llm,
+        is_group=bool(body.get("is_group")),
+    )
+    if out.get("queued"):
+        return {"action": "queued", "reason": "校园业务员已受理并写入外发队列", "queued_ids": out.get("queued_ids") or []}
+    return {"action": "skip", "reason": str(out.get("reason") or "校园业务员本轮无外发"), "queued": False}
+
+
+async def campus_outbox_claim(context: dict[str, Any]) -> dict[str, Any]:
+    uid = int(context.get("user_id") or 0)
+    item = await asyncio.to_thread(_campus_module().outbox_claim, uid)
+    return {"item": item}
+
+
+async def campus_outbox_ack(context: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    uid = int(context.get("user_id") or 0)
+    return await asyncio.to_thread(
+        _campus_module().outbox_ack,
+        uid,
+        str(body.get("id") or ""),
+        bool(body.get("ok")),
+        str(body.get("detail") or ""),
+        str(body.get("error") or ""),
+    )
+
+
+MOMENT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif"}
+
+
+def validate_moment_request(body: dict[str, Any]) -> dict[str, Any]:
+    """校验朋友圈发布参数：可见范围只允许 private/public，图片限定格式与已存在文件。"""
+    from pathlib import Path
+
+    text = str(body.get("text") or body.get("caption") or "").strip()
+    if len(text) > 1800:
+        raise ValueError("朋友圈文案过长（上限 1800 字）")
+    visibility = str(body.get("visibility") or "public").strip().lower()
+    if visibility not in ("private", "public"):
+        raise ValueError("visibility 仅支持 private（仅自己可见）或 public（公开）")
+    raw_images = body.get("images") if isinstance(body.get("images"), list) else body.get("image_paths")
+    raw_images = raw_images if isinstance(raw_images, list) else []
+    if len(raw_images) > 9:
+        raise ValueError("朋友圈图片最多 9 张")
+    images: list[str] = []
+    for item in raw_images:
+        p = Path(str(item or "").strip()).expanduser()
+        if not p.name or p.suffix.lower() not in MOMENT_IMAGE_EXTS:
+            raise ValueError(f"非支持的朋友圈图片格式：{item}")
+        if not p.is_file():
+            raise ValueError(f"图片文件不存在：{item}")
+        images.append(str(p.resolve()))
+    keys = [str(k) for k in body.get("file_keys", []) if str(k).strip()] if isinstance(body.get("file_keys"), list) else []
+    if not text and not images and not keys:
+        raise ValueError("朋友圈文案与图片不能同时为空")
+    return {"text": text, "images": images, "visibility": visibility, "file_keys": keys}
+
+
+async def campus_control(request: Any, context: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    uid = int(context.get("user_id") or 0)
+    op = str(body.get("op") or "status").strip()
+    mod = _campus_module()
+    if op == "status":
+        return await asyncio.to_thread(mod.status_snapshot, uid)
+    if op == "post_moment":
+        try:
+            spec = validate_moment_request(body)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return await asyncio.to_thread(
+            mod.queue_moment, uid, spec["text"], spec["images"], spec["visibility"], spec["file_keys"]
+        )
+    if op == "moment_status":
+        item_id = str(body.get("id") or body.get("item_id") or "")
+        return await asyncio.to_thread(mod.moment_status, uid, item_id)
+    if op == "queue_message":
+        return await asyncio.to_thread(
+            mod.queue_message,
+            uid,
+            str(body.get("target") or ""),
+            str(body.get("text") or ""),
+            body.get("file_keys") if isinstance(body.get("file_keys"), list) else None,
+            body.get("files") if isinstance(body.get("files"), list) else None,
+        )
+    if op == "run_deliverables":
+        return await asyncio.to_thread(
+            mod.run_deliverables,
+            uid,
+            bool(body.get("to_client", True)),
+            bool(body.get("background", True)),
+            bool(body.get("redeliver_cover", False)),
+        )
+    if op == "retry_failed":
+        ids = body.get("item_ids") if isinstance(body.get("item_ids"), list) else None
+        return await asyncio.to_thread(mod.retry_failed, uid, ids)
+    if op == "set_flags":
+        flags = {k: body[k] for k in ("auto_reply_enabled", "proactive_enabled") if k in body}
+        return await asyncio.to_thread(mod.update_flags, uid, flags)
+    if op == "proactive_tick":
+        llm = _campus_llm_caller(request, context, "proactive", uid)
+        return await mod.proactive_tick(uid, llm, force=bool(body.get("force", True)))
+    if op == "chat":
+        text = str(body.get("message") or body.get("text") or "").strip()
+        if not text:
+            return {"ok": True, "reply": mod.status_text(uid), "files": []}
+        llm = _campus_llm_caller(request, context, "campus-sales-chat", uid)
+        return await mod.chat_reply(uid, text, llm)
+    return {"ok": False, "error": f"未知操作：{op}"}
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +215,8 @@ def build_wechat_prompt(contact: str, message: str, history: list[str], is_group
         f"{history_block}对方最新发来：{message[:_MAX_MESSAGE]}\n\n"
         "请用自然、真诚的中文口语直接回复对方（1到3句，不要Markdown、不要代码块、不要解释你是模型，"
         "只输出要发给对方的那句话）。这里只做聊天对话，不要执行电脑操作，也不要调用有副作用的工具。"
+        "涉及转账/红包/收付款时严格区分对方付给我们（收钱）与我们付给对方（发钱），只说上下文和最新消息里明确出现的金额与状态，"
+        "没有明确写「已收款/已到账」时绝不可声称钱已到账。"
     )
 
 
@@ -102,11 +295,30 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
         return {"action": "skip", "reason": "未识别到有效文字消息"}
     raw_history = body.get("history")
     history = [str(item) for item in raw_history] if isinstance(raw_history, list) else []
-    prompt = build_wechat_prompt(contact, message, history, bool(body.get("is_group")))
+    uid = int(context.get("user_id") or 0)
+    from app.application import user_cs_im_bridge
+
+    if user_cs_im_bridge.is_explicit_wechat_contact(contact):
+        cs_first = await user_cs_im_bridge.reply_wechat(
+            request, context, contact=contact, message=message, history=history, is_group=bool(body.get("is_group"))
+        )
+        if cs_first is not None:
+            return cs_first
+    campus_role = campus_role_for_contact(uid, contact)
+    if campus_role:
+        return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
+
+    is_group = bool(body.get("is_group")) or user_cs_im_bridge.looks_like_group(contact)
+    cs_out = await user_cs_im_bridge.reply_wechat(
+        request, context, contact=contact, message=message, history=history, is_group=is_group
+    )
+    if cs_out is not None:
+        return cs_out
+    prompt = build_wechat_prompt(contact, message, history, is_group)
     chat_body = XcagiCompatChatBody(
         message=prompt,
         source="wechat_auto",
-        context=_safe_context(context, contact, message, bool(body.get("is_group"))),
+        context=_safe_context(context, contact, message, is_group),
     )
     try:
         result = await asyncio.wait_for(execute_compat_chat(request, chat_body), timeout=90)
@@ -123,7 +335,7 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
             contact,
             message,
             reply,
-            bool(body.get("is_group")),
+            is_group,
         )
     except Exception:  # noqa: BLE001 - 记忆写入失败不影响已生成的回复
         logger.warning("微信接待记忆写入失败 contact=%s", contact)

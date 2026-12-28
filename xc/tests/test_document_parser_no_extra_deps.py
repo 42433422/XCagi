@@ -102,3 +102,44 @@ def test_xlsx_merge_cells_still_extract_values(tmp_path: Path) -> None:
     assert "[sheet 台账]" in text
     assert "客户\t数量" in text
     assert meta["sheet_count"] == 1
+
+
+def test_xlsx_chunk_long_cell_keeps_distinct_tail_within_budget(tmp_path: Path) -> None:
+    parser = _parser(tmp_path)
+    for tail in ("APPROVED", "REJECTED"):
+        path = tmp_path / f"{tail}.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Records"
+        ws.append(["ID", "Decision"])
+        for size in (149, 150, 151):
+            ws.append(["record", "X" * size])
+        ws.append(["record", "X" * 150 + tail])
+        wb.save(path)
+        wb.close()
+        text, _, _ = parser._extract_xlsx_text(path)
+        chunks = parser._split_text(text, strategy="fixed", chunk_size=500, chunk_overlap=50)
+        body = "\n".join(chunk.text for chunk in chunks)
+        for size in (149, 150, 151):
+            assert f"B={'X' * size}\n" in body + "\n"
+        assert f"B={'X' * 150}{tail}" in body
+        assert ("REJECTED" if tail == "APPROVED" else "APPROVED") not in body
+
+
+def test_xlsx_chunk_reports_unindexed_unicode_and_wide_cells(tmp_path: Path) -> None:
+    path = tmp_path / "wide.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Records"
+    ws.append(["record", "汉" * 450 + "末尾"])
+    ws.append(["record", *["X" * 151] * 9])
+    wb.save(path)
+    wb.close()
+    parser = _parser(tmp_path)
+    text, _, _ = parser._extract_xlsx_text(path)
+    chunks = parser._split_text(text, strategy="fixed", chunk_size=500, chunk_overlap=50)
+    body = "\n".join(chunk.text for chunk in chunks)
+    assert f"B={'汉' * 450}…[未索引后续 2 字符]" in body
+    assert "末尾" not in body
+    assert "J=" + "X" * 150 + "…[未索引后续 1 字符]" in body
+    assert any("末尾" in text[c.char_start:c.char_end] for c in chunks)

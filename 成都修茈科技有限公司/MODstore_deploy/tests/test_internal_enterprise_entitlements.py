@@ -143,3 +143,22 @@ def test_cs_turn_uses_platform_only_and_hides_metering(client, monkeypatch):
     assert not send.await_args.kwargs["allow_fallback"]
     send.return_value = {"ok": False}
     assert client.post(endpoint, json=data, headers=headers).status_code == 503
+
+
+def test_cs_turn_uses_provided_employee_system_prompt(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from modstore_server.services import llm
+
+    monkeypatch.setenv("XCAGI_MARKET_INTERNAL_API_KEY", "test-bridge")
+    monkeypatch.setattr(llm, "resolve_platform_bench_llm", lambda: ("litellm", "company"))
+    send = AsyncMock(return_value={"ok": True, "content": "{}"})
+    monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", send)
+    reply = client.post(
+        "/api/internal/cs-intake/enterprise-reply",
+        json={"prompt": "你好", "system_prompt": "用户客服员工统一人设"},
+        headers={"X-Internal-Api-Key": "test-bridge"},
+    )
+    assert reply.status_code == 200
+    assert send.await_args.args[2][0] == {"role": "system", "content": "用户客服员工统一人设"}
+    assert send.await_args.args[2][1] == {"role": "user", "content": "你好"}
