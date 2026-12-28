@@ -1,5 +1,5 @@
 {
-  "lines": 3121478,
-  "updated": "2026-12-27",
-  "note": "Use keyed Rust queue selection and retain one isolated copy per in-memory transition"
+  "lines": 3133452,
+  "updated": "2026-12-29",
+  "note": "私有交付 AI 员工轨改版为粘土头像员工入职档案卡（仅前端模板/脚本/样式与对应测试更新）"
 }

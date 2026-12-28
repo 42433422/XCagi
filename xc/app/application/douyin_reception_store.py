@@ -62,6 +62,9 @@ def connect():
     db.execute("""CREATE TABLE IF NOT EXISTS reply_full (
         scope TEXT, channel TEXT, event TEXT, reply TEXT, stamp TEXT,
         PRIMARY KEY(scope, channel, event))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS style_feedback (
+        scope TEXT, fid TEXT, kind TEXT, message TEXT, reply TEXT, note TEXT, stamp TEXT,
+        PRIMARY KEY(scope, fid))""")
     return db
 
 
@@ -136,6 +139,11 @@ def exchange(key, action, message="", reply=""):
                 (*key, reply),
             ).fetchone()
         if action == "admit":
+            if key[1] == "comment" and db.execute(
+                "SELECT 1 FROM replies WHERE scope=? AND channel='comment' AND message=? AND state='visible' LIMIT 1",
+                (key[0], message),
+            ).fetchone():
+                return 0
             return db.execute(
                 "INSERT OR IGNORE INTO replies VALUES (?,?,?,'processing',?,'',?)",
                 (*key, message, datetime.now(UTC).isoformat()),
@@ -169,6 +177,8 @@ def exchange(key, action, message="", reply=""):
             "SELECT 1 FROM replies WHERE scope=? AND channel=? AND event=?", key
         ).fetchone():
             raise ExistingReply("这条来信已有发送记录，未重复提交，请核对原会话")
+        if key[1] == "comment":
+            return []
         return db.execute(
             """SELECT message, reply FROM replies WHERE scope=? AND channel=? AND state='visible'
                              ORDER BY stamp DESC LIMIT 8""",

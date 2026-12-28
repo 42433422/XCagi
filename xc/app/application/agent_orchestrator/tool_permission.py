@@ -670,9 +670,10 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
         }
         # Do not migrate historical ledgers or decode another tenant's receipts.
         if conn is not None:
-            kind = "effect_kind" if _has_effect_kind(conn) else "null"
             rows = conn.execute(
-                f"select scope_key, fingerprint, owner, inflight, output_json, {kind} from tool_idempotency"
+                "select scope_key, fingerprint, owner, inflight, output_json, effect_kind from tool_idempotency"
+                if _has_effect_kind(conn)
+                else "select scope_key, fingerprint, owner, inflight, output_json, null from tool_idempotency"
             )
         else:
             rows = list(_IDEMPOTENCY.items())

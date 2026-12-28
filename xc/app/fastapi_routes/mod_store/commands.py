@@ -72,11 +72,25 @@ class LocalCommands:
                         activate = False
         except RECOVERABLE_ERRORS:
             self._logger.warning("mod store install body parse skipped", exc_info=True)
+        from .requests import request_owner_scope
+
+        owner_scope = request_owner_scope(request)
         if download_path:
             return await self._install(
-                pkg_id, version, activate=activate, authorization=authorization, download_path=download_path
+                pkg_id,
+                version,
+                activate=activate,
+                authorization=authorization,
+                download_path=download_path,
+                owner_scope=owner_scope,
             )
-        return await self._install(pkg_id, version, activate=activate, authorization=authorization)
+        return await self._install(
+            pkg_id,
+            version,
+            activate=activate,
+            authorization=authorization,
+            owner_scope=owner_scope,
+        )
 
     async def install_industry_seed(self, request: Request) -> ModStoreInstallResult:
         """L2：从 industry-seeds 池安装所选行业中性 Mod；池缺失时 Catalog 兜底。"""

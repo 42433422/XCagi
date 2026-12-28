@@ -202,27 +202,44 @@ abstract class _RepoPairingAuthBase extends _RepoGroupsBase {
     _requireAuthGeneration(committedGeneration);
   }
 
-  Future<void> register({
+  Future<RegistrationResult> register({
     required String username,
     required String password,
-    required String email,
-    required String industryId,
-    required String budgetRange,
+    String email = '',
+    String verificationCode = '',
   }) async {
-    if (username.trim().isEmpty || password.isEmpty) {
-      throw const MobileRepositoryException('用户名和密码不能为空');
+    if (username.trim().runes.length < 2 || username.trim().runes.length > 64) {
+      throw const MobileRepositoryException('账号需为 2 至 64 个字符');
     }
+    if (password.runes.length < 6) {
+      throw const MobileRepositoryException('密码至少需要 6 个字符');
+    }
+    if (email.trim().isNotEmpty && !RegExp(r'^[0-9]{6}$').hasMatch(verificationCode.trim())) {
+      throw const MobileRepositoryException('请输入邮件中的 6 位验证码');
+    }
+    final generation = _client.beginLoginAttempt();
     final response = await _client.register(
-      username: username,
-      password: password,
-      email: email,
-      industryId: industryId,
-      budgetRange: budgetRange,
-      accountKind: 'enterprise',
+      username: username, password: password,
+      email: email, verificationCode: verificationCode,
     );
+    _requireAuthGeneration(generation);
     if (!response.success) {
       throw MobileRepositoryException(response.message.ifEmpty('注册失败，请稍后重试'));
     }
+    final data = response.data;
+    if (data?['registered'] == true && data?['authenticated'] == false &&
+        data?['next_action'] == 'select_plan') {
+      return RegistrationResult.selectPlan;
+    }
+    if (data?['authenticated'] == false || (data?['access_token'] ?? '').toString().trim().isEmpty) {
+      throw const MobileRepositoryException('未收到登录凭证，请返回登录页尝试登录');
+    }
+    final saved = await _client.persistLoginSession(data,
+        fallbackUsername: username.trim(), fallbackAccountKind: 'enterprise',
+        authGeneration: generation);
+    if (saved == null) throw const MobileRepositoryException('登录状态已变更，请重试');
+    _requireAuthGeneration(saved);
+    return RegistrationResult.signedIn;
   }
 
   Future<void> sendPhoneCode(String phone) async {
@@ -260,3 +277,5 @@ abstract class _RepoPairingAuthBase extends _RepoGroupsBase {
     _requireAuthGeneration(committedGeneration);
   }
 }
+
+enum RegistrationResult { signedIn, selectPlan }

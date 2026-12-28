@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'fixtures/speech_probe.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_models.dart';
@@ -54,6 +56,9 @@ class _Api extends MobileApiClient {
 
 class _Repository extends MobileRepository {
   _Repository(_Api api) : super(client: api);
+  final speech = SpeechProbe();
+  @override
+  SpeechOutput createSpeechOutput() => speech.output();
 
   // These widget tests exercise tool admission, not the native SQLite
   // executor. Avoid opening a platform isolate in the fake-async zone.
@@ -68,6 +73,7 @@ class _Repository extends MobileRepository {
   final turnKeys = <String>[];
   final sentBodies = <String>[];
   final plainBodies = <String>[];
+  Completer<String>? streamed;
   bool watchRun = false;
   int? initialReadStatus;
   @override
@@ -93,6 +99,11 @@ class _Repository extends MobileRepository {
             message: '读取中', body: {'execution_state': 'unknown'});
       }
       return '原附件处理完成';
+    }
+    if (streamed != null) {
+      onProgress?.call('正在执行');
+      onToken?.call('片段');
+      return streamed!.future;
     }
     return '已收到';
   }
@@ -138,6 +149,69 @@ class _Repository extends MobileRepository {
 }
 
 void main() {
+  for (final muted in [false, true]) {
+    testWidgets('reply readout on a narrow phone, muted=$muted', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 740));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const key = 'chat.auto_read_replies';
+      SharedPreferences.setMockInitialValues({if (muted) key: false});
+      final repo = _Repository(_Api())..streamed = Completer<String>();
+      final spoken = repo.speech.played;
+      final playing = repo.speech.gate = Completer<void>();
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.light(),
+        home: ChatScreen(
+          conversation: const ConversationItem(
+              id: 'pinned:assistant', type: ConversationType.pinnedAssistant,
+              title: '小X', subtitle: '', timestampText: ''),
+          initialMessages: const [],
+          repository: repo,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip(muted ? '开启自动朗读' : '关闭自动朗读'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '测试');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(repo.plainBodies, ['测试']);
+      expect(spoken, isEmpty);
+      repo.streamed!.complete('**完成**[来源](https://example.test)');
+      await tester.pumpAndSettle();
+      if (muted) {
+        expect(spoken, isEmpty);
+        await tester.tap(find.byTooltip('朗读回复'));
+        await tester.pumpAndSettle();
+      }
+      expect(spoken, ['完成来源']);
+      expect(repo.speech.requested, ['完成来源']);
+      expect(find.byTooltip('停止朗读'), findsOneWidget);
+      await tester.tap(find.byTooltip(muted ? '停止朗读' : '关闭自动朗读'));
+      await tester.pumpAndSettle();
+      expect(repo.speech.ended, 1);
+      expect(find.byTooltip('开启自动朗读'), findsOneWidget);
+      expect((await SharedPreferences.getInstance()).getBool(key), isFalse);
+      await tester.tap(find.byTooltip('朗读回复'));
+      await tester.pumpAndSettle();
+      expect(spoken, ['完成来源', '完成来源']);
+      if (muted) {
+        playing.completeError(StateError('playback failed'));
+        await tester.pumpAndSettle();
+        expect(find.text('平台语音暂不可用，请稍后重试'), findsOneWidget);
+      } else {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      }
+      await tester.pump();
+      expect(repo.speech.ended, 2);
+      if (!playing.isCompleted) playing.complete();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(spoken.length, 2);
+      expect(find.byTooltip('停止朗读'), findsNothing);
+    });
+  }
+
   for (final status in [401, 403]) {
     testWidgets('chat denial $status has truthful reason and a safe exit',
         (tester) async {

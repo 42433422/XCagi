@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
@@ -126,6 +127,46 @@ void main() {
             .any((c) => c.id == extensionId),
         isFalse);
   });
+  for (final scenario in ['503', 'empty', 'timeout', 'socket']) {
+    final unavailable = scenario != 'empty';
+    test('admin directory cache respects server failure vs successful empty response: $scenario',
+        () async {
+      final api = _DirectoryApi(_session.copyWith(cachedModInfos: const [
+        {
+          'id': 'admin-duty-employees',
+          'name': '缓存管理员目录',
+          '_mobile_cache_base_url': _lan,
+          'workflow_employees': [
+            {'id': 'example-extension', 'label': '扩展员工'},
+          ],
+        }
+      ]));
+      final repository = _Repository(api);
+      addTearDown(() async {
+        await repository.dispose();
+        api.dispose();
+      });
+      final loading = repository.loadModInfos(adminMode: true);
+      await api.requested.future;
+      if (scenario == '503') {
+        api.response.completeError(const MobileApiException(
+            statusCode: 503, message: 'unavailable', body: {}));
+      } else if (scenario == 'timeout') {
+        api.response.completeError(TimeoutException('directory timed out'));
+      } else if (scenario == 'socket') {
+        api.response.completeError(const SocketException('directory offline'));
+      } else {
+        api.response.complete(const MobileEnvelope(
+            success: true, message: '', raw: {}, data: []));
+      }
+      final live = await loading;
+      expect(live.expand((m) => m.workflowEmployees)
+          .any((e) => e.id == 'example-extension'), isFalse);
+      final cached = await repository.loadCachedConversations(adminMode: true);
+      expect(cached.any((c) =>
+          c.id == 'employee:admin-duty-employees:example-extension'), unavailable);
+    });
+  }
   test(
       'directory cache transaction rejects a backend change queued ahead of it',
       () async {
@@ -150,6 +191,11 @@ class _DirectoryApi extends MobileApiClient {
       : super(sessionStore: MemoryMobileSessionStore(session));
   final requested = Completer<void>();
   final response = Completer<MobileEnvelope<List<Map<String, Object?>>>>();
+  @override
+  Future<MobileEnvelope<AdminMobileHomeData>> adminHome() async =>
+      MobileEnvelope<AdminMobileHomeData>(
+          success: true, message: '', raw: const {},
+          data: AdminMobileHomeData.empty());
   @override
   Future<MobileEnvelope<List<Map<String, Object?>>>> employeeDirectory() {
     requested.complete();

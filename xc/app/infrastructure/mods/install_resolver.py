@@ -239,6 +239,9 @@ class InstallResolver:
                     for mod in _dependency_order(to_activate):
                         if not self.mm.load_mod(mod.id):
                             raise ValueError(f"组合包成员加载失败：{mod.id}")
+                        register_http = getattr(self.mm, "register_installed_mod_http_routes", None)
+                        if callable(register_http):
+                            register_http(mod.id)
                     return True, "bundle 安装完成，已核对的已有成员保留原启用状态", None
                 except BOUNDARY_ERRORS as exc:
                     # Plugin initialization may raise outside the host's operational errors.

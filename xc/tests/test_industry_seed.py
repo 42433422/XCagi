@@ -302,6 +302,53 @@ async def test_accessories_packaging_install_copies_shell_and_attendance(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["false", "exception", "loaded"])
+async def test_existing_bundle_dependency_load_result(tmp_path, monkeypatch, outcome):
+    mods_root = tmp_path / "mods"
+    shell = "accessories-packaging-industry"
+    dependency = "attendance-industry"
+    previous = "coating-industry"
+    for mod_id in (shell, dependency, previous):
+        (mods_root / mod_id).mkdir(parents=True)
+    loaded: list[str] = []
+    unloaded: list[str] = []
+
+    class FakeMM:
+        def __init__(self) -> None:
+            self.mods_root = str(mods_root)
+
+        def load_mod(self, mod_id: str) -> bool:
+            loaded.append(mod_id)
+            if mod_id == dependency:
+                if outcome == "exception":
+                    raise OSError("dependency load failed")
+                return outcome == "loaded"
+            return True
+
+        def unload_mod(self, mod_id: str) -> bool:
+            unloaded.append(mod_id)
+            return True
+
+    monkeypatch.setattr(
+        "app.infrastructure.mods.mod_manager.get_mod_manager", lambda: FakeMM()
+    )
+    result = await install_industry_seed_with_fallback("饰品包装")
+
+    assert loaded == [shell, dependency]
+    assert (mods_root / shell).is_dir() and (mods_root / dependency).is_dir()
+    if outcome == "loaded":
+        assert result["success"] is True and result["status"] == "bundle"
+        assert result["installed_mod_ids"] == [shell, dependency]
+        assert previous in unloaded and not (mods_root / previous).exists()
+    else:
+        assert result["success"] is False and result["status"] == "bundle_failed"
+        assert result["installed_mod_ids"] == [shell]
+        assert result["results"][1]["status"] == "seeded_load_failed"
+        assert result["results"][1]["loaded"] is False
+        assert unloaded == [] and (mods_root / previous).is_dir()
+
+
+@pytest.mark.asyncio
 async def test_delivery_account_runtime_self_heal_installs_bundle_and_mounts_routes(monkeypatch):
     install = AsyncMock(
         return_value={

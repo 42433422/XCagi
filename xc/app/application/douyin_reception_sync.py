@@ -31,7 +31,7 @@ def sync_memory(context, binding, event="", alias=""):
     with closing(connect()) as db:
         rows = db.execute(
             """SELECT channel,event,message,reply,stamp FROM replies WHERE scope=?
-               AND state='visible' AND (?='' OR event=?) ORDER BY stamp""",
+               AND channel='dm' AND state='visible' AND (?='' OR event=?) ORDER BY stamp""",
             (binding, event, event),
         ).fetchall()
     service = get_user_memory_service()
@@ -62,12 +62,11 @@ def sync_memory(context, binding, event="", alias=""):
         created = 0
         for channel, receipt, message, reply, stamp in rows:
             text = message + "\n" + reply
-            if _SENSITIVE_PATTERN.search(text) or redact_text(text) != text:
+            if "撤回了一条消息" in text or _SENSITIVE_PATTERN.search(text) or redact_text(text) != text:
                 continue
-            label = "私信" if channel == "dm" else "公开评论"
             if not save(
                 "douyin:" + receipt,
-                f"抖音{label}已读回。本人说「{message[:120]}」，小X回复「{reply[:160]}」。",
+                f"抖音私信已读回。本人说「{message[:120]}」，小X回复「{reply[:160]}」。",
                 {"kind": "delivery_receipt", "event": receipt, "channel": channel, "stamp": stamp},
             ):
                 continue
@@ -89,7 +88,7 @@ def inbox_approval(data, binding, message):
     from app.application.desktop_consent import _host_key
 
     channel = data.get("channel")
-    if channel not in ("dm", "guest") or not (key := _host_key()):
+    if channel not in ("dm", "guest", "fan") or not (key := _host_key()):
         return None
     mode = data.get("chat_approval_mode") or "manual"
     digest = hashlib.sha256(data.get("media", "").encode()).hexdigest()

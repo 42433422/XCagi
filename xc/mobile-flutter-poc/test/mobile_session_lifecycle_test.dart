@@ -33,14 +33,15 @@ Future<void> _login(MobileApiClient api, String account) async {
 }
 
 Future<({MobileApiClient api, HttpServer server, MobileSessionStore store})>
-    _fixture({MobileSessionStore? store}) async {
+    _fixture({MobileSessionStore? store, bool localMarket = false}) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final http = HttpClient();
   addTearDown(() => http.close(force: true));
   addTearDown(() => server.close(force: true));
   final sessions = store ?? MemoryMobileSessionStore(_accountA);
   final api = MobileApiClient(
-    config: MobileApiConfig(baseUrl: 'http://127.0.0.1:${server.port}/'),
+    config: MobileApiConfig(baseUrl: 'http://127.0.0.1:${server.port}/',
+        modstoreBaseUrl: localMarket ? 'http://127.0.0.1:${server.port}/' : const MobileApiConfig().modstoreBaseUrl),
     httpClient: http,
     sessionStore: sessions,
   );
@@ -48,6 +49,82 @@ Future<({MobileApiClient api, HttpServer server, MobileSessionStore store})>
 }
 
 void main() {
+  test('late speech bytes from a previous account cannot play in the next session', () async {
+    final fixture = await _fixture();
+    final subscription = fixture.server.listen((request) async {
+      await _login(fixture.api, 'B');
+      request.response.headers.set('Content-Type', 'audio/wav');
+      request.response.headers.set('X-TTS-Provider', 'mimo');
+      request.response.add([1, 2, 3]);
+      await request.response.close();
+    });
+    addTearDown(subscription.cancel);
+    final cancel = Completer<void>();
+    await expectLater(fixture.api.speechAudio('你好', cancel.future), throwsStateError);
+    cancel.complete();
+    expect((await fixture.api.loadSession()).username, 'account-B');
+  });
+
+  test('desktop TTS uses the active FHD session, voice and rate and accepts only MiMo audio', () async {
+    final fixture = await _fixture();
+    var provider = 'mimo';
+    final subscription = fixture.server.listen((request) async {
+      expect(request.uri.path, '/api/tts/audio');
+      expect(request.method, 'GET');
+      expect(request.headers.value('Authorization'), 'Bearer access-A');
+      expect(request.headers.value('X-Session-ID'), 'session-A');
+      expect(request.uri.queryParameters, {'text': '你好', 'voice': 'zh-CN-XiaoxiaoNeural', 'rate': '+15%'});
+      request.response.headers.set('Content-Type', 'audio/wav');
+      request.response.headers.set('X-TTS-Provider', provider);
+      request.response.add([1, 2, 3]);
+      await request.response.close();
+    });
+    addTearDown(subscription.cancel);
+    final cancel = Completer<void>();
+    final clip = await fixture.api.speechAudio('你好', cancel.future);
+    expect(clip.bytes, [1, 2, 3]);
+    expect(clip.mime, 'audio/wav');
+    provider = 'edge';
+    await expectLater(fixture.api.speechAudio('你好', cancel.future), throwsA(isA<MobileApiException>()));
+    cancel.complete();
+  });
+
+  test('native registration sends no old credentials and persists the new enterprise session', () async {
+    final fixture = await _fixture(localMarket: true);
+    final repository = MobileRepository(client: fixture.api);
+    final calls = <String>[];
+    final subscription = fixture.server.listen((request) async {
+      calls.add(request.uri.path);
+      for (final key in ['authorization', 'cookie', 'x-session-id']) {
+        expect(request.headers.value(key), isNull);
+      }
+      final data = jsonDecode(await utf8.decodeStream(request));
+      expect(data['email'], 'new@example.test');
+      if (request.uri.path == '/api/auth/send-register-code') {
+        request.response.statusCode = 202;
+        request.response.write(jsonEncode({'ok': true, 'queued': true}));
+        await request.response.close();
+      } else {
+        expect(data['verification_code'], '012345');
+        expect(data['account_kind'], 'enterprise');
+        await _reply(request, 200, {
+          'access_token': 'new-access',
+          'user': {'id': 42, 'username': 'starter'},
+        });
+      }
+    });
+    addTearDown(subscription.cancel);
+    await fixture.api.sendRegistrationCode('new@example.test');
+    expect(await repository.register(username: 'starter', password: 'example-password',
+        email: 'new@example.test', verificationCode: '012345'), RegistrationResult.signedIn);
+    expect(calls, ['/api/auth/send-register-code', '/api/mobile/v1/auth/register']);
+    final session = await fixture.api.loadSession();
+    expect(session.userId, 42);
+    expect(session.hasAuth, isTrue);
+    expect(session.savedPassword, isEmpty);
+    expect(session.refreshToken, isEmpty);
+  });
+
   final mutations = <String, Future<void> Function(MobileApiClient)>{
     'profile': (api) =>
         api.saveLocalProfile(displayName: 'old', avatarSource: 'old'),
@@ -226,9 +303,9 @@ void main() {
     expect((await fixture.api.loadSession()).accessToken, 'refreshed-A');
   });
 
-  for (final phone in [false, true]) {
+  for (final mode in ['registration', 'phone', 'password']) {
     for (final transition in ['logout', 'switch']) {
-      test('late ${phone ? "phone" : "password"} login cannot undo $transition',
+      test('late $mode login cannot undo $transition',
           () async {
         final fixture = await _fixture();
         final repository = MobileRepository(client: fixture.api);
@@ -245,7 +322,9 @@ void main() {
         });
         addTearDown(subscription.cancel);
         final result = expectLater(
-            phone
+            mode == 'registration'
+                ? repository.register(username: 'new-user', password: 'synthetic')
+                : mode == 'phone'
                 ? repository.loginWithPhoneCode(
                     phone: '13800000000', code: '123456')
                 : repository.login(

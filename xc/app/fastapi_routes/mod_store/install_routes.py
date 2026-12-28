@@ -39,22 +39,10 @@ class InstallRoutes:
               - 落地到临时文件后调用 ``mod_manager.install_mod_package``
               - 返回安装结果（含 manifest 元数据）
             """
-            from app.application.tenant_workspace_prefs import (
-                resolve_workspace_owner_id,
-            )
-            from app.infrastructure.auth.dependencies import (
-                get_logged_in_user,
-                session_id_from_request,
-            )
+            from .requests import request_owner_scope
 
             def resolve_owner_scope() -> str:
-                if not session_id_from_request(request):
-                    return ""
-                user = get_logged_in_user(request)
-                owner = resolve_workspace_owner_id(request, user)
-                if not owner:
-                    raise HTTPException(status_code=403, detail="无法确认工作区归属")
-                return owner
+                return request_owner_scope(request)
 
             try:
                 owner_scope = resolve_owner_scope()

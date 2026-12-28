@@ -61,6 +61,12 @@ def _persist(session_id: str, market_user_id: int, ids: set[str]) -> bool:
                     valid_entitlement_ids(previous).intersection(PROTECTED_CLIENT_MOD_IDS)
                     - CUSTOMER_PRIVATE_MOD_IDS
                 )
+        try:
+            from app.application.admin_custom_employee_delivery import assigned_custom_mod_ids
+
+            ids |= assigned_custom_mod_ids(market_user_id)
+        except _REFRESH_ERRORS:
+            pass
         row.entitled_mod_ids_json = json.dumps(sorted(ids), ensure_ascii=False)
         db.commit()
     return True

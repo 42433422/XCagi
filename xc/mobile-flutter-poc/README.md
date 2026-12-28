@@ -5,7 +5,7 @@
 已安装模块页复用 [Flutter Material 3](https://github.com/flutter/flutter/tree/3.44.7/packages/flutter/lib/src/material) 的 ChoiceChip、ExpansionTile 和 ListView（3.44.7，BSD-3-Clause），按登录账号读取授权查询，业务数据请求绑定模块。
 
 
-对话动画、进度反馈、公共按钮和 AI 市场复用 [Flutter 3.44.7](https://github.com/flutter/flutter/tree/3.44.7) 的 Material 分段选择、列表和底部详情面板（BSD-3-Clause），沿用宿主目录和权限。
+原生注册表单、对话动画、进度反馈、公共按钮和 AI 市场复用 [Flutter 3.44.7](https://github.com/flutter/flutter/tree/3.44.7) 的 Material 分段选择、列表和底部详情面板（BSD-3-Clause），沿用宿主目录和权限。
 
 > **2026-07-18**：本目录是唯一移动端实现与交付主线。独立 Kotlin、SwiftUI、HarmonyOS 产品工程已删除。
 >
@@ -27,9 +27,9 @@ flutter run
 
 鸿蒙 Runner 复用 CPF-Flutter `3.44.9+ohos-1.0.0-beta` 的 Stage 模板，锁定提交 `744cbb4f08e577787774c04033cc19a9d318d0d2`。SDK 与引擎使用 BSD-3-Clause，模板许可随 `ohos/` 保留。需要 DevEco Command Line Tools `26.0.0.851`、HarmonyOS SDK 26.0.0、JDK 21 和 SQLite 源码生成依赖 Tcl、make。最低运行版本为 HarmonyOS `5.0.5(17)`。[CPF-Flutter](https://gitcode.com/CPF-Flutter/flutter_flutter/tree/3.44.9%2Bohos-1.0.0-beta) · [DevEco 命令行工具](https://developer.huawei.com/consumer/cn/download/command-line-tools-for-hmos)
 
-移动端普通话听写和通话复用 [speech_to_text 7.4.0](https://github.com/csdcorp/speech_to_text)（BSD-3-Clause）与 [flutter_tts 4.2.5](https://github.com/dlutton/flutter_tts)（MIT），只将系统最终转写交给对话。
+移动端普通话听写和通话复用 [speech_to_text 7.4.0](https://github.com/csdcorp/speech_to_text)（BSD-3-Clause）。聊天和通话共用桌面端 MiMo 接口，沿用默认音色、1.15 倍速参数、首段 14 字、后续 64 字及两段预取。Android、iOS 使用 [audioplayers 6.8.1](https://github.com/bluefireteam/audioplayers)（MIT）播放鉴权后的音频，鸿蒙使用系统 AVPlayer。顶部扬声器可关闭自动朗读，单条可重播或停止。按住说话复用 [waveform_flutter 1.2.0](https://github.com/agenthesh/waveform)（MIT）的 WaveFormBar 显示同一识别器的音量，不额外录音。
 
-鸿蒙端复用 `path_provider_ohos 2.2.1`、`shared_preferences_ohos 2.2.0`（BSD-3-Clause），`file_selector_ohos 0.5.0+2`、`url_launcher_ohos 6.3.0`（Apache-2.0），以及 `webview_flutter_harmonyos 4.14.1`、`image_picker_harmonyos 1.2.4`、`package_info_plus_harmonyos 0.0.1`（BSD-3-Clause）和 `flutter_tts_ohos 4.2.5`（MIT）。扫码、文件分享和凭证分别使用系统 Scan Kit、[Share Kit](https://developer.huawei.com/consumer/en/doc/harmonyos-references/share-system-share) 和 HUKS；支付回跳由 Stage Ability 转发给现有 Flutter 导航。离线聊天继续使用 Drift 和 SQLite，鸿蒙构建用 NDK 生成目标架构的 SQLite 库。[CPF 插件](https://gitcode.com/CPF-Flutter/flutter_packages) · [Harmony Flutter Packages](https://github.com/Wayaer/harmony_flutter_packages)
+鸿蒙端复用 `path_provider_ohos 2.2.1`、`shared_preferences_ohos 2.2.0`（BSD-3-Clause），`file_selector_ohos 0.5.0+2`、`url_launcher_ohos 6.3.0`（Apache-2.0），以及 `webview_flutter_harmonyos 4.14.1`、`image_picker_harmonyos 1.2.4`、`package_info_plus_harmonyos 0.0.1`（BSD-3-Clause）。扫码、文件分享和凭证分别使用系统 Scan Kit、[Share Kit](https://developer.huawei.com/consumer/en/doc/harmonyos-references/share-system-share) 和 HUKS；支付回跳由 Stage Ability 转发给现有 Flutter 导航。离线聊天继续使用 Drift 和 SQLite，鸿蒙构建用 NDK 生成目标架构的 SQLite 库。[CPF 插件](https://gitcode.com/CPF-Flutter/flutter_packages) · [Harmony Flutter Packages](https://github.com/Wayaer/harmony_flutter_packages)
 
 鸿蒙语音输入和小 C 语音通话复用 Flutter 的语音通道。用户打开语音功能并授予麦克风权限后，通过系统 [Core Speech Kit](https://developer.huawei.com/consumer/en/doc/harmonyos-references/hms-ai-speechrecognizer/) 在设备上识别普通话。系统缺少离线识别资源时可返回文字输入，应用进入后台后取消录音。
 

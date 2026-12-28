@@ -9,27 +9,39 @@ import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
 
 type Data = Record<string, unknown>
-type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean }
+type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean; orange?: boolean }
 type Badge = { x: number; y: number; count: number }
-type Scan = { ok: boolean; error?: string; width: number; height: number; items: Item[]; badges?: Badge[] }
+type Scan = { ok: boolean; error?: string; width: number; height: number; items: Item[]; badges?: Badge[]; inputTop?: number }
 type Watch = { ok: boolean; error?: string; width: number; height: number; badges?: Badge[]; chatTabActive?: boolean }
-type ProcessedState = { processed: Record<string, { fp: string; ts: number }> }
+type ProcessedState = { processed: Record<string, { fp: string; ts: number; text?: string }> }
 
 const execFileAsync = promisify(execFile)
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const MODEL_PATH = '/api/desktop/automation/wechat-reception'
+const OUTBOX_PATH = '/api/desktop/automation/wechat-outbox'
+const OUTBOX_ACK_PATH = '/api/desktop/automation/wechat-outbox/ack'
 
 function cleanTitle(title: string): string {
-  return title.trim().replace(/\s*\(\d{1,3}\)\s*$/, '').trim()
+  return title.trim().replace(/\s*[（(]\s*\d{1,6}\s*[）)]\s*$/, '').trim()
 }
 function stripDots(text: string): string {
   return text.replace(/(\.\.\.|…)+\s*$/, '').trim()
 }
 function isNoise(t: string): boolean {
-  return /^\d{1,2}:\d{2}$/.test(t) || /^\d{1,2}月\d{1,2}日/.test(t) || /^星期[一二三四五六日]/.test(t)
-    || t === '发送' || t === 'Q' || /^[•…·×\s]+$/.test(t) || /撤回了一条消息|已撤回/.test(t)
-    || /^通话时长/.test(t) || /^\[.*\]$/.test(t)
-    || /按住鼠标|可转文字|转文字|按住说话|松开发送|发送\(S\)/.test(t)
+  const s = t.trim()
+  return /^\d{1,2}:\d{2}$/.test(s) || /^\d{1,2}月\d{1,2}日/.test(s) || /^星期[一二三四五六日]/.test(s) || /^昨天/.test(s)
+    || s === '发送' || s === 'Q' || s === '①' || /^[•…·×\s]+$/.test(s) || /撤回了一条消息|已撤回/.test(s)
+    || /^通话时长/.test(s) || /^\[.*\]$/.test(s) || /^［.*］$/.test(s) || /对方已取消/.test(s)
+    || /^\d+(\.\d+)?\s*[KMG]B?$/i.test(s) || s.includes('微信电脑版')
+    || /按住鼠标|可转文字|转文字|按住说话|松开发送|发送\(S\)/.test(s)
+}
+
+function scanInputTop(scan: Scan): number {
+  return typeof scan.inputTop === 'number' && scan.inputTop > 120 ? scan.inputTop : scan.height - 148
+}
+
+function compact(s: string): string {
+  return s.replace(/\s+/g, '')
 }
 
 export function findPaneLeft(scan: { width: number; height: number; items: Item[] }): number {
@@ -86,6 +98,100 @@ export function allowMatch(name: string, allow: string[]): boolean {
   })
 }
 
+export interface CsImConfig {
+  enabled: boolean
+  auto_reply_enabled: boolean
+  wechat_dm: boolean
+  wechat_contacts: string[]
+  follow_allowlist: boolean
+  wechat_groups: string[]
+  wechat_group_keywords: string[]
+  wechat_all_groups: boolean
+  exclude_contacts: string[]
+  exclude_group_keywords: string[]
+  group_cooldown_sec: number
+}
+
+const CS_GROUP_KEYWORDS_DEFAULT = ['客户', '客服', '售后', '咨询', '对接', '服务群', '交流群', 'AI']
+const CS_EXCLUDE_CONTACTS_DEFAULT = ['文件传输助手', '微信团队', '腾讯新闻', '騰訊新聞', '微信支付', '服务通知', 'QQ邮箱提醒']
+const CS_EXCLUDE_GROUP_KW_DEFAULT = ['家人', '家庭', '亲友', '同学', '老乡', '闺蜜', '兄弟', '姐妹', '游戏', '娱乐']
+
+export function parseCsImConfig(raw: unknown): CsImConfig {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const list = (v: unknown, def: string[]) => Array.isArray(v) ? v.map(String).map(s => s.trim()).filter(Boolean).slice(0, 50) : [...def]
+  const bool = (v: unknown, def: boolean) => typeof v === 'boolean' ? v : def
+  const cd = Number(r.group_cooldown_sec)
+  return {
+    enabled: bool(r.enabled, true),
+    auto_reply_enabled: bool(r.auto_reply_enabled, true),
+    wechat_dm: bool(r.wechat_dm, false),
+    wechat_contacts: list(r.wechat_contacts, []),
+    follow_allowlist: bool(r.follow_allowlist, true),
+    wechat_groups: list(r.wechat_groups, []),
+    wechat_group_keywords: list(r.wechat_group_keywords, CS_GROUP_KEYWORDS_DEFAULT),
+    wechat_all_groups: bool(r.wechat_all_groups, false),
+    exclude_contacts: list(r.exclude_contacts, CS_EXCLUDE_CONTACTS_DEFAULT),
+    exclude_group_keywords: list(r.exclude_group_keywords, CS_EXCLUDE_GROUP_KW_DEFAULT),
+    group_cooldown_sec: Number.isFinite(cd) ? Math.max(3, Math.min(600, cd)) : 20,
+  }
+}
+
+function csNameMatch(name: string, patterns: string[]): boolean {
+  return allowMatch(name, patterns)
+}
+
+export function csIsExplicitContact(title: string, cfg: CsImConfig): boolean {
+  return csNameMatch(title, cfg.wechat_contacts)
+}
+
+export function csExcludedContact(title: string, cfg: CsImConfig): boolean {
+  const explicit = csIsExplicitContact(title, cfg) || csNameMatch(title, cfg.wechat_groups)
+  if (/(公众号|服务号|小程序|新闻|新聞|搜一搜)/.test(title) && !explicit) return true
+  if (title.trim().startsWith('六搜') && !explicit) return true
+  return csNameMatch(title, cfg.exclude_contacts) && !explicit
+}
+
+export function csGroupTargetMatch(title: string, cfg: CsImConfig): boolean {
+  if (csExcludedContact(title, cfg)) return false
+  const clean = cleanTitle(title)
+  if (csNameMatch(clean, cfg.wechat_groups)) return true
+  if (cfg.wechat_all_groups) return true
+  const low = clean.toLowerCase()
+  if (cfg.exclude_group_keywords.some(k => k && low.includes(k.toLowerCase()))) return false
+  return cfg.wechat_group_keywords.some(k => k && low.includes(k.toLowerCase()))
+}
+
+export function csShouldHandleChat(title: string, isGroup: boolean, cfg: CsImConfig, allow: string[]): boolean {
+  if (csExcludedContact(title, cfg)) return false
+  if (csIsExplicitContact(title, cfg)) return isGroup ? csGroupTargetMatch(title, cfg) : true
+  if (allowMatch(title, allow)) return true
+  if (!cfg.enabled || !cfg.auto_reply_enabled) return false
+  if (isGroup) return csGroupTargetMatch(title, cfg)
+  return cfg.wechat_dm && !cleanTitle(title).includes('群')
+}
+
+export function csUnreadCandidate(name: string, cfg: CsImConfig, allow: string[]): boolean {
+  if (csExcludedContact(name, cfg)) return false
+  if (csIsExplicitContact(name, cfg)) return true
+  if (allowMatch(name, allow)) return true
+  if (!cfg.enabled || !cfg.auto_reply_enabled) return false
+  if (csGroupTargetMatch(name, cfg)) return true
+  if (name.includes('群')) return false
+  return cfg.wechat_dm
+}
+
+export function isGroupChatTitle(scan: Scan, paneLeft: number, title: string, cfg: CsImConfig): boolean {
+  const clean = cleanTitle(title)
+  if (csNameMatch(clean, cfg.wechat_groups) || clean.includes('群')) return true
+  const header = scan.items
+    .filter(it => it.x >= paneLeft && it.x < paneLeft + 430 && it.y < 42)
+    .sort((a, b) => a.x - b.x)
+    .map(it => it.t)
+    .join(' ')
+  if (/[（(]\s*\d{1,6}\s*[）)]/.test(header) || /[（(]\s*\d{1,6}\s*[）)]/.test(title)) return true
+  return false
+}
+
 export function findUnreadTargets(scan: Scan): { name: string; rowY: number; key: string }[] {
   const paneLeft = findPaneLeft(scan)
   const names = scan.items.filter(it =>
@@ -104,27 +210,55 @@ export function findUnreadTargets(scan: Scan): { name: string; rowY: number; key
   return out.sort((a, b) => a.rowY - b.rowY)
 }
 
-export function latestIncoming(scan: Scan, paneLeft: number, paneRight = scan.width): { text: string; history: string[] } | null {
+export type ChatLine = { self: boolean; card: boolean; text: string; top: number; bottom: number; x: number; right: number }
+
+export function buildChatLines(scan: Scan, paneLeft: number, paneRight = scan.width): ChatLine[] {
+  const topLimit = scanInputTop(scan) - 6
   const items = scan.items
-    .filter(it => it.x > paneLeft + 25 && it.x < paneRight && it.y > 48 && it.y < scan.height - 86 && !isNoise(it.t))
+    .filter(it => it.x > paneLeft + 30 && it.x < paneRight && it.y > 48 && it.y + it.h < topLimit && !isNoise(it.t))
     .sort((a, b) => a.y - b.y || a.x - b.x)
-  const lines: { self: boolean; text: string; top: number; bottom: number; x: number }[] = []
+  const lines: ChatLine[] = []
   for (const it of items) {
     const p = lines[lines.length - 1]
     const gap = p ? it.y - p.bottom : 999
-    if (p && p.self === !!it.selfMsg && Math.abs(it.x - p.x) < 14 && gap <= 13) {
+    if (it.orange) {
+      // 同一张橙色转账/红包卡片的标题、金额、状态与底部「微信转账」footer 拼成一条，避免只剩卡片底部小字
+      if (p && p.card && p.self === !!it.selfMsg && gap <= 22 && it.x - p.right <= 35 && p.x - (it.x + it.w) <= 35) {
+        p.text += ' ' + it.t
+        p.bottom = Math.max(p.bottom, it.y + it.h)
+        p.top = Math.min(p.top, it.y)
+        p.x = Math.min(p.x, it.x)
+        p.right = Math.max(p.right, it.x + it.w)
+      } else {
+        lines.push({ self: !!it.selfMsg, card: true, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x, right: it.x + it.w })
+      }
+      continue
+    }
+    if (p && !p.card && p.self === !!it.selfMsg && Math.abs(it.x - p.x) < 14 && gap <= 13) {
       p.text += ' ' + it.t
-      p.bottom = it.y + it.h
+      p.bottom = Math.max(p.bottom, it.y + it.h)
+      p.right = Math.max(p.right, it.x + it.w)
     } else {
-      lines.push({ self: !!it.selfMsg, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x })
+      lines.push({ self: !!it.selfMsg, card: false, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x, right: it.x + it.w })
     }
   }
+  return lines
+}
+
+export function chatLineMessage(l: ChatLine): string {
+  const t = l.text.trim()
+  if (!l.card) return t
+  return `${l.self ? '[我方发出转账/红包卡片（我方付钱给对方，属于发钱支出）]' : '[对方发来转账/红包卡片（对方付钱给我方，属于收钱方向）]'} ${t}`
+}
+
+export function latestIncoming(scan: Scan, paneLeft: number, paneRight = scan.width): { text: string; history: string[] } | null {
+  const lines = buildChatLines(scan, paneLeft, paneRight)
   if (!lines.length) return null
   const bottom = lines[lines.length - 1]
   if (bottom.self) return null
-  const last = bottom.text.trim()
-  if (!last || /^\[.*\]$/.test(last)) return null
-  return { text: last.slice(0, 600), history: lines.slice(-8).map(l => `${l.self ? '我' : '对方'}：${l.text}`) }
+  const last = chatLineMessage(bottom)
+  if (!last || (!bottom.card && /^\[.*\]$/.test(last))) return null
+  return { text: last.slice(0, 600), history: lines.slice(-8).map(l => `${l.self ? '我' : '对方'}：${chatLineMessage(l)}`) }
 }
 
 class AgentClient {
@@ -190,18 +324,18 @@ class AgentClient {
   }
 }
 
-function postModel(body: Data, cookie: string, csrf: string, activeModId: string): Promise<Data> {
+function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: string, csrf: string, activeModId: string, timeoutMs = 100_000, sessionId = ''): Promise<Data> {
   return new Promise((resolve, reject) => {
-    const payload = Buffer.from(JSON.stringify(body))
+    const payload = method === 'POST' ? Buffer.from(JSON.stringify(body)) : undefined
     const signature = createHmac('sha256', desktopWorkspaceToken)
-      .update('xcagi-admin-v1:POST:' + MODEL_PATH).digest('hex')
+      .update(`xcagi-admin-v1:${method}:${path}`).digest('hex')
     const req = httpRequest({
-      host: '127.0.0.1', port: DEFAULT_PORT, path: MODEL_PATH, method: 'POST',
+      host: '127.0.0.1', port: DEFAULT_PORT, path, method,
       headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': payload.length,
+        ...(method === 'POST' && payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
         'X-XCAGI-Local-Admin': signature,
-        'X-CSRF-Token': csrf,
+        ...(method === 'POST' ? { 'X-CSRF-Token': csrf } : {}),
+        ...(sessionId ? { 'X-Session-ID': sessionId } : {}),
         'Cookie': cookie,
         ...(activeModId ? { 'X-XCAGI-Active-Mod-Id': activeModId } : {}),
       },
@@ -210,14 +344,29 @@ function postModel(body: Data, cookie: string, csrf: string, activeModId: string
       res.on('data', c => chunks.push(c))
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8')
-        if ((res.statusCode || 500) >= 400) return reject(new Error(`模型接口返回 ${res.statusCode}：${text.slice(0, 80)}`))
+        if ((res.statusCode || 500) >= 400) return reject(new Error(`后端接口返回 ${res.statusCode}：${text.slice(0, 80)}`))
         try { resolve(JSON.parse(text) as Data) }
-        catch { reject(new Error('模型接口响应格式异常')) }
+        catch { reject(new Error('后端接口响应格式异常')) }
       })
     })
-    req.setTimeout(100_000, () => req.destroy(new Error('小X生成回复超时')))
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('小X后端接口超时')))
     req.on('error', reject)
-    req.end(payload)
+    if (payload) req.end(payload)
+    else req.end()
+  })
+}
+
+function fetchBackendCsrf(): Promise<string> {
+  return new Promise(resolve => {
+    const req = httpRequest({ host: '127.0.0.1', port: DEFAULT_PORT, path: '/api/health', method: 'GET' }, res => {
+      const raw = res.headers['set-cookie'] || []
+      const line = raw.map(v => String(v)).find(v => v.startsWith('csrf_token='))
+      res.resume()
+      resolve(line ? decodeURIComponent(line.split(';')[0].split('=')[1] || '') : '')
+    })
+    req.setTimeout(5000, () => req.destroy())
+    req.on('error', () => resolve(''))
+    req.end()
   })
 }
 
@@ -236,6 +385,9 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   const logs: string[] = []
   const cooldowns = new Map<string, number>()
   const lastHandledText = new Map<string, { text: string; ts: number }>()
+  const failBackoffs = new Map<string, number>()
+  const attemptCounts = new Map<string, number>()
+  let lastOutboxAt = 0
   const agent = new AgentClient(binary)
 
   const allowFile = () => join(app.getPath('userData'), 'wechat-allowlist.json')
@@ -265,13 +417,63 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (changed || log) emit()
   }
 
-  async function sessionAuth(): Promise<{ cookie: string; csrf: string }> {
+  let cachedSid = ''
+  let cachedCsrf = ''
+  const wxAuthFile = () => join(app.getPath('userData'), 'wechat-reception-auth.json')
+  const sharedAuthFile = () => join(app.getPath('userData'), 'douyin-reception-auth.json')
+
+  async function readAuthFile(filePath: string): Promise<{ sid: string; csrf: string }> {
+    try {
+      const j = JSON.parse(await fs.readFile(filePath, 'utf8')) as { sid?: string; csrf?: string }
+      return { sid: String(j.sid || ''), csrf: String(j.csrf || '') }
+    } catch { return { sid: '', csrf: '' } }
+  }
+
+  async function persistWxAuth(): Promise<void> {
+    if (!cachedSid) return
+    await fs.writeFile(wxAuthFile(), JSON.stringify({ sid: cachedSid, csrf: cachedCsrf }), { mode: 0o600 }).catch(() => {})
+  }
+
+  // 后台接待自持会话（cookie+CSRF+HMAC 仍完整走原校验）：UI 登录态登出或清 cookie 不影响后台收发
+  async function sessionAuth(excludeSid = ''): Promise<{ cookie: string; csrf: string; sid: string }> {
+    if (excludeSid && cachedSid === excludeSid) { cachedSid = ''; cachedCsrf = '' }
     const source = session ?? admin.session
-    const cookies = await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` })
-    const cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ')
-    const csrf = decodeURIComponent(cookies.find(c => c.name === 'csrf_token')?.value || '')
-    if (!cookies.some(c => c.name === 'session_id') || !csrf) throw new Error('本机登录会话不可用，请重新登录小X')
-    return { cookie, csrf }
+    try {
+      const cookies = await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` })
+      const uiSid = cookies.find(c => c.name === 'session_id' || c.name === 'admin_session_id')?.value || ''
+      const uiCsrf = decodeURIComponent(cookies.find(c => c.name === 'csrf_token')?.value || '')
+      if (uiSid && uiCsrf && uiSid !== excludeSid) {
+        cachedSid = uiSid
+        cachedCsrf = uiCsrf
+        void persistWxAuth()
+      }
+    } catch { /* UI cookie 罐不可读时继续用持久缓存 */ }
+    if (!cachedSid || cachedSid === excludeSid) {
+      for (const f of [wxAuthFile(), sharedAuthFile()]) {
+        const saved = await readAuthFile(f)
+        if (saved.sid && saved.sid !== excludeSid) { cachedSid = saved.sid; if (saved.csrf) cachedCsrf = saved.csrf; break }
+      }
+      void persistWxAuth()
+    }
+    if (!cachedSid) throw new Error('本机登录会话不可用，请重新登录小X')
+    if (!cachedCsrf || cachedCsrf === excludeSid) cachedCsrf = await fetchBackendCsrf()
+    if (!cachedCsrf) throw new Error('本机登录会话缺少 CSRF token')
+    return { cookie: `session_id=${cachedSid}; csrf_token=${cachedCsrf}`, csrf: cachedCsrf, sid: cachedSid }
+  }
+
+  async function callBackendAuthed(method: 'GET' | 'POST', path: string, body: Data, modId: string, timeoutMs = 100_000): Promise<Data> {
+    let failedSid = ''
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const auth = await sessionAuth(failedSid)
+      try {
+        return await callBackend(method, path, body, auth.cookie, auth.csrf, modId, timeoutMs, auth.sid)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : ''
+        if (!/\b401\b|CSRF|请先登录/.test(msg) || attempt === 1) throw err
+        failedSid = auth.sid
+      }
+    }
+    throw new Error('本机登录会话校验未通过')
   }
 
   async function activeModId(): Promise<string> {
@@ -290,6 +492,12 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       )
       return typeof id === 'string' ? id : ''
     } catch { return '' }
+  }
+
+  async function readCsImConfig(): Promise<CsImConfig> {
+    try {
+      return parseCsImConfig(JSON.parse(await fs.readFile(join(app.getPath('userData'), 'user-cs-im.json'), 'utf8')))
+    } catch { return parseCsImConfig({}) }
   }
 
   async function readAllowlist(): Promise<string[]> {
@@ -327,6 +535,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       if (!binTime || srcTime > binTime) {
         const tmp = dest + '.tmp'
         await execFileAsync('swiftc', ['-parse-as-library', '-O', source, '-o', tmp], { timeout: 120_000 })
+        // 固定签名标识，避免 swiftc 输出到 .tmp 导致二进制标识带 .tmp 并命中 TCC 拒绝记录
+        await execFileAsync('codesign', ['--force', '--sign', '-', '--identifier', 'wechat-agent', tmp], { timeout: 15_000 })
         await fs.rename(tmp, dest)
       }
       return dest
@@ -353,10 +563,14 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (e.isMainFrame && !e.isSameDocument) stop('页面已离开')
   })
 
-  async function readCurrentChat(expected: string, attempts = 3) {
+  async function scanFresh(): Promise<Scan> {
+    return await agent.request<Scan>('scan', ['0', '', '430', '845'], 15_000)
+  }
+
+  async function readCurrentChat(expected: string, attempts = 4) {
     for (let i = 0; i < attempts; i++) {
-      await delay(i === 0 ? 320 : 240)
-      const scan = await agent.request<Scan>('scan', [], 15_000)
+      await delay(i === 0 ? 320 : 260)
+      const scan = await scanFresh()
       if (!scan.ok) continue
       const paneLeft = findPaneLeft(scan)
       const title = cleanTitle(headerTitle(scan, paneLeft))
@@ -365,59 +579,243 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     return null
   }
 
-  async function sendReply(targetTitle: string, reply: string): Promise<Data> {
-    const current = await agent.request<Scan>('scan', [], 15_000)
-    if (!current.ok) return { error: '发送前无法读取微信画面，未发送' }
-    const paneLeft = findPaneLeft(current)
-    const nowTitle = cleanTitle(headerTitle(current, paneLeft))
-    if (!titleMatches(targetTitle, nowTitle)) {
-      return { error: `当前会话为「${nowTitle || '未识别'}」，与目标「${targetTitle}」不一致，已拦截未发送` }
+  async function openChatSafe(target: string): Promise<{ scan: Scan; paneLeft: number; title: string } | { error: string }> {
+    const r = await agent.request<Data>('openChat', [target], 32_000)
+    if (!r.ok) return { error: `打开目标会话失败：${String(r.error || '')}` }
+    const cur = await readCurrentChat(target, 4)
+    if (cur) return cur
+    const sc = await scanFresh()
+    const nowTitle = sc.ok ? cleanTitle(headerTitle(sc, findPaneLeft(sc))) : ''
+    return { error: `未确认打开「${target}」（当前会话「${nowTitle || '未识别'}」），已拦截未发送` }
+  }
+
+  async function verifyTextDelivery(reply: string): Promise<{ goneFromInput: boolean; confirmed: boolean; sc: Scan; pl: number; pr: number }> {
+    const sc = await scanFresh()
+    const pl = findPaneLeft(sc)
+    const pr = chatPaneRight(sc, pl)
+    const top = scanInputTop(sc)
+    const probe = compact(reply).slice(0, 8)
+    const inInput = probe.length > 0 && sc.items.some(it => it.y + it.h > top - 4 && compact(it.t).includes(probe))
+    const inChatSelf = sc.items.some(it => it.y + it.h < top - 6 && it.x > pl + 40 && it.selfMsg && probe.length >= 2 && compact(it.t).includes(probe))
+    const inPreview = probe.length >= 3 && sc.items.some(it => it.x > pl - 335 && it.x < pl - 55 && it.y > 40 && compact(it.t).includes(probe.slice(0, 7)))
+    return { goneFromInput: !inInput, confirmed: inChatSelf || inPreview, sc, pl, pr }
+  }
+
+  async function verifyFileSent(filePath: string, attempts = 3): Promise<boolean> {
+    const base = filePath.split('/').pop() || filePath
+    const stem = base.replace(/\.[^.]+$/, '')
+    const probe = stem.slice(0, 6)
+    if (probe.length < 2) return false
+    for (let i = 0; i < attempts; i++) {
+      await delay(800)
+      const sc = await scanFresh()
+      const pl = findPaneLeft(sc)
+      const top = scanInputTop(sc)
+      const inInput = sc.items.some(it => it.y + it.h > top - 4 && compact(it.t).includes(probe))
+      const previewHit = sc.items.some(it => it.x < pl - 50 && it.y > 40 && compact(it.t).includes(probe))
+      const chatHit = sc.items.some(it => it.y + it.h < top - 6 && it.x > pl + 40 && compact(it.t).includes(probe))
+      if (!inInput && (previewHit || chatHit)) return true
     }
-    const paneRight = chatPaneRight(current, paneLeft)
-    const x = Math.round(paneLeft + (paneRight - paneLeft) * 0.45)
-    const y = Math.round(current.height - 32)
-    const sent = await agent.request<Data>('send', [String(x), String(y), reply], 12_000)
-    if (!sent.ok) return { error: '发送模拟操作失败：' + String(sent.error || '') }
-    return { action: 'receipt', status: `已自动回复 ${targetTitle}：${reply.slice(0, 18)}` }
+    return false
+  }
+
+  async function deliverTextAndFiles(targetTitle: string, reply: string, files: string[] = []): Promise<{ ok: boolean; error: string; detail: string }> {
+    const cleanFiles = files.map(f => String(f || '').trim()).filter(Boolean).slice(0, 8)
+    const text = String(reply || '').trim().slice(0, 1800)
+    if (!text && !cleanFiles.length) return { ok: false, error: '无正文且无附件', detail: '' }
+
+    const first = await scanFresh()
+    if (!first.ok) return { ok: false, error: '发送前无法读取微信画面', detail: '' }
+    let pl = findPaneLeft(first)
+    const nowTitle = cleanTitle(headerTitle(first, pl))
+    if (!titleMatches(targetTitle, nowTitle)) {
+      const opened = await openChatSafe(targetTitle)
+      if ('error' in opened) return { ok: false, error: opened.error, detail: '' }
+      pl = opened.paneLeft
+    }
+
+    const notes: string[] = []
+    const errs: string[] = []
+    let textOk = !text
+    if (text) {
+      const sc = await scanFresh()
+      pl = findPaneLeft(sc)
+      const pr = chatPaneRight(sc, pl)
+      if (!titleMatches(targetTitle, cleanTitle(headerTitle(sc, pl)))) {
+        return { ok: false, error: '发送文字前会话标题不一致，已拦截', detail: '' }
+      }
+      const x = Math.round((pl + pr) / 2)
+      const y = Math.round(scanInputTop(sc) + 22)
+      const sent = await agent.request<Data>('send', [String(x), String(y), String(pl), String(pr), text], 30_000)
+      if (!sent.ok) {
+        errs.push('原生发送失败：' + String(sent.error || ''))
+      } else {
+        await delay(700)
+        let v = await verifyTextDelivery(text)
+        if (!v.goneFromInput) {
+          await agent.request('click', [String(Math.round(v.pr - 40)), String(Math.round(v.sc.height - 45))], 8000)
+          await delay(1300)
+          v = await verifyTextDelivery(text)
+        }
+        if (v.goneFromInput) {
+          textOk = true
+          notes.push(v.confirmed ? '文字已发出并回读到己方气泡/预览' : '文字已离开输入框')
+        } else {
+          errs.push('点击发送后文字仍停留在输入框，未发出')
+        }
+      }
+    }
+
+    const sentFileNames: string[] = []
+    for (const fp of cleanFiles) {
+      const name = fp.split('/').pop() || fp
+      if (!existsSync(fp)) { errs.push(`文件不存在：${name}`); continue }
+      const sc = await scanFresh()
+      pl = findPaneLeft(sc)
+      const pr = chatPaneRight(sc, pl)
+      if (!titleMatches(targetTitle, cleanTitle(headerTitle(sc, pl)))) {
+        const opened = await openChatSafe(targetTitle)
+        if ('error' in opened) { errs.push(`${name}：会话不匹配未发`); continue }
+      }
+      const sc2 = await scanFresh()
+      const pl2 = findPaneLeft(sc2)
+      const pr2 = chatPaneRight(sc2, pl2)
+      const x = Math.round((pl2 + pr2) / 2)
+      const y = Math.round(scanInputTop(sc2) + 22)
+      const r = await agent.request<Data>('sendFile', [String(x), String(y), String(pl2), String(pr2), fp], 40_000)
+      if (!r.ok) { errs.push(`${name}：${String(r.error || '文件发送调用失败')}`); continue }
+      let okF = await verifyFileSent(fp, 2)
+      if (!okF) {
+        await agent.request('click', [String(Math.round(pr2 - 40)), String(Math.round(sc2.height - 45))], 8000)
+        okF = await verifyFileSent(fp, 2)
+      }
+      if (okF) sentFileNames.push(name)
+      else errs.push(`${name}：发送后未在聊天/预览确认到文件`)
+    }
+
+    const detail = [...notes, ...(sentFileNames.length ? [`已发文件：${sentFileNames.join('、')}`] : [])].join('；')
+    return { ok: textOk && errs.length === 0, error: errs.join('；'), detail: detail || '已发送' }
   }
 
   async function handleIncoming(title: string, scan: Scan, paneLeft: number, targetKey?: string): Promise<string | null> {
     const incoming = latestIncoming(scan, paneLeft, chatPaneRight(scan, paneLeft))
     if (!incoming) return null
     const state = await readState()
-    const fp = `${title}\n${incoming.text}\n${incoming.history.join('|')}`
+    const fp = `${title}|${compact(incoming.text)}`
     const prev = state.processed[title]
     const now = Date.now()
-    if (prev && prev.fp === fp && now - prev.ts < 600_000) return null
+    if (prev && prev.fp === fp && now - prev.ts < 86_400_000) return null
     const recent = lastHandledText.get(title)
-    if (recent && recent.text === incoming.text && now - recent.ts < 30_000) return null
+    if (recent && recent.text === incoming.text && now - recent.ts < 300_000) return null
+    const backoff = failBackoffs.get(title)
+    if (backoff && backoff > now) return null
 
-    setStatus(`收到「${title}」新消息，小X正在生成回复…`, `收到「${title}」：${incoming.text.slice(0, 24)}`)
-    const auth = await sessionAuth()
-    const decision = await postModel({
-      action: 'reply', event: randomUUID(), contact: title,
-      is_group: /[（(]\d{1,3}[）)]\s*$/.test(title.trim()) || /群聊|交流群|工作群|同学群/.test(cleanTitle(title)),
-      message: incoming.text, history: incoming.history,
-    }, auth.cookie, auth.csrf, await activeModId())
-    if (decision.error) return `${title}：${String(decision.error).slice(0, 80)}`
-    const reply = String(decision.reply || '').trim().slice(0, 480)
-    if (!reply) return `${title}：${String(decision.reason || '小X未生成回复')}`
+    const csCfg = await readCsImConfig()
+    const isGroup = isGroupChatTitle(scan, paneLeft, title, csCfg)
+    setStatus(`收到「${title}」新消息，正在处理…`, `收到「${title}」：${incoming.text.slice(0, 24)}`)
+    let decision: Data = {}
+    try {
+      decision = await callBackendAuthed('POST', MODEL_PATH, {
+        action: 'reply', event: randomUUID(), contact: title,
+        is_group: isGroup,
+        message: incoming.text, history: incoming.history,
+      }, await activeModId(), 120_000)
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '模型接口异常'
+      const tries = (attemptCounts.get(fp) || 0) + 1
+      attemptCounts.set(fp, tries)
+      failBackoffs.set(title, now + 60_000)
+      if (tries >= 2) { state.processed[title] = { fp, ts: now, text: incoming.text }; await writeState(state) }
+      addLog(`「${title}」模型处理异常（第${tries}次）：${msg.slice(0, 50)}`)
+      return null
+    }
 
-    const sent = await sendReply(title, reply)
-    if (sent.error) return `${title}：${String(sent.error)}`
-    state.processed[title] = { fp, ts: now }
+    if (decision.action === 'queued') {
+      state.processed[title] = { fp, ts: now, text: incoming.text }
+      lastHandledText.set(title, { text: incoming.text, ts: now })
+      failBackoffs.delete(title)
+      await writeState(state)
+      if (targetKey && !isGroup) cooldowns.delete(targetKey)
+      setStatus(`校园业务员已受理「${title}」，由外发队列发出`, `「${title}」已交校园业务员队列处理`)
+      return null
+    }
+
+    const reply = String(decision.reply || '').trim()
+    if (decision.error || !reply) {
+      const tries = (attemptCounts.get(fp) || 0) + 1
+      attemptCounts.set(fp, tries)
+      if (tries < 2 && decision.error) failBackoffs.set(title, now + 60_000)
+      else { state.processed[title] = { fp, ts: now, text: incoming.text }; await writeState(state) }
+      addLog(`「${title}」本轮未回复：${String(decision.reason || decision.error || '未生成内容').slice(0, 50)}`)
+      return `${title}：${String(decision.reason || '小X未生成回复').slice(0, 36)}`
+    }
+
+    const sent = await deliverTextAndFiles(title, reply, [])
+    state.processed[title] = { fp, ts: now, text: incoming.text }
     await writeState(state)
     lastHandledText.set(title, { text: incoming.text, ts: now })
-    if (targetKey) cooldowns.delete(targetKey)
+    if (targetKey && !isGroup) cooldowns.delete(targetKey)
     lastScanSig = ''
     nextScanAt = 0
-    setStatus(`已自动回复 ${title}：${reply.slice(0, 18)}`, `已发送给 ${title}：${reply.slice(0, 28)}`)
+    if (!sent.ok) {
+      addLog(`给「${title}」发送未确认成功：${sent.error}`)
+      setStatus(`回复「${title}」发送未成功：${sent.error.slice(0, 30)}`)
+      return `回复「${title}」未确认送达`
+    }
+    setStatus(`已自动回复 ${title}：${reply.slice(0, 18)}`, `已发送给 ${title}（已回读校验）：${reply.slice(0, 24)}`)
     return `已自动回复 ${title}：${reply.slice(0, 18)}`
+  }
+
+  async function pumpOutbox(allow: string[]): Promise<string | null> {
+    const modId = await activeModId()
+    const res = await callBackendAuthed('GET', OUTBOX_PATH, {}, modId, 25_000)
+    const item = (res.item && typeof res.item === 'object') ? res.item as Data : null
+    if (!item || !item.id) return null
+    const id = String(item.id)
+    const target = String(item.target || '').trim()
+    const text = String(item.text || '')
+    const files = Array.isArray(item.files) ? item.files.map(String).filter(Boolean) : []
+    if (String(item.kind || 'chat') === 'moment') {
+      const visibility = String(item.visibility || 'public') === 'private' ? 'private' : 'public'
+      const label = visibility === 'private' ? '仅自己可见' : '公开'
+      setStatus(`正在发表朋友圈（${label}）…`, `朋友圈任务出队（文案${text ? '有' : '无'}、图片${files.length}张）`)
+      let out = { ok: false, detail: '', error: '' }
+      try {
+        const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images: files, visibility })], 120_000)
+        out = r.ok
+          ? { ok: true, detail: String(r.detail || '已发表'), error: '' }
+          : { ok: false, detail: '', error: String(r.error || '发朋友圈失败') }
+      } catch (e) {
+        out = { ok: false, detail: '', error: (e instanceof Error ? e.message : '发朋友圈异常').slice(0, 200) }
+      }
+      await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: out.ok, detail: out.detail, error: out.error }, modId, 25_000)
+      addLog(out.ok ? `朋友圈发表成功（${label}）` : `朋友圈发表未成功：${out.error.slice(0, 50)}`)
+      lastOpenCheckAt = Date.now()
+      return out.ok ? `已发表朋友圈（${label}）` : `发朋友圈未成功：${out.error.slice(0, 24)}`
+    }
+    if (!target || !allowMatch(target, allow)) {
+      await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: false, error: `目标「${target}」不在微信接待名单内，已拦截`, detail: '' }, modId, 25_000)
+      addLog(`拦截非名单外发目标：${target}`)
+      return `已拦截非名单外发目标：${target}`
+    }
+    setStatus(`校园业务员正在给「${target}」发送消息/文件…`, `外发队列出队给「${target}」（文字${text ? '1' : '0'}条、文件${files.length}个）`)
+    const out = await deliverTextAndFiles(target, text, files)
+    await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: out.ok, detail: out.detail, error: out.error }, modId, 25_000)
+    if (out.ok) {
+      setStatus(`已主动发送给「${target}」`, `给「${target}」主动发送成功：${out.detail.slice(0, 40)}`)
+      return `已主动发送给「${target}」：${out.detail.slice(0, 24)}`
+    }
+    setStatus(`给「${target}」外发未完全成功`, `给「${target}」外发异常（已回执记录，不自动重发）：${out.error.slice(0, 50)}`)
+    return `给「${target}」外发未完全成功：${out.error.slice(0, 30)}`
   }
 
   async function step(): Promise<string> {
     const allow = await readAllowlist()
-    if (!allow.length) return '微信在线 · 请先添加接待名单（好友昵称或群名）'
+    const csCfg = await readCsImConfig()
+    const hasCsScope = csCfg.enabled && csCfg.auto_reply_enabled && (csCfg.wechat_contacts.length > 0 || csCfg.wechat_groups.length > 0 || csCfg.wechat_dm)
+    if (!allow.length && !hasCsScope) {
+      return '微信在线 · 请先添加接待名单（好友昵称或群名）'
+    }
     if (!live()) { if (recover) await recover() }
     if (!live()) throw new Error('本机后端连接已断开')
 
@@ -432,19 +830,67 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
       return '微信在线 · 监听中（已切回聊天标签）'
     }
-    // Watch the currently open chat too: when it is selected WeChat may not show an unread badge.
+
+    let note = ''
+    // Watch the currently open chat too; failures never block other unread chats or outbox delivery.
     if (nowMs - lastOpenCheckAt > 3500) {
       lastOpenCheckAt = nowMs
-      const sc = await agent.request<Scan>('scan', [], 15_000)
+      const sc = await scanFresh()
       if (sc.ok) {
         const pl = findPaneLeft(sc)
         const title = cleanTitle(headerTitle(sc, pl))
-        if (title && allowMatch(title, allow)) {
+        if (title && csShouldHandleChat(title, isGroupChatTitle(sc, pl, title, csCfg), csCfg, allow)) {
           const result = await handleIncoming(title, sc, pl)
-          if (result) return result
+          if (result && result.startsWith('已自动回复')) return result
+          if (result) note = result
         }
       }
     }
+
+    if (quick.badges?.length) {
+      const sig = quick.badges.map(b => Math.round(b.y)).sort((a, b) => a - b).join(',')
+      if (!(sig === lastScanSig && nowMs < nextScanAt)) {
+        lastScanSig = sig
+        nextScanAt = nowMs + 1500
+        const scan = await scanFresh()
+        if (scan.ok) {
+          const now = Date.now()
+          const targets = findUnreadTargets(scan)
+            .filter(t => (cooldowns.get(t.key) || 0) < now && csUnreadCandidate(t.name, csCfg, allow))
+          if (targets.length) {
+            const target = targets[0]
+            const groupCandidate = csGroupTargetMatch(target.name, csCfg)
+            cooldowns.set(target.key, now + (groupCandidate ? csCfg.group_cooldown_sec * 1000 : 10_000))
+            addLog(`${groupCandidate ? '发现客服群未读' : '发现待处理未读'}：${target.name}`)
+            await agent.request('click', ['135', String(target.rowY)], 8000)
+            const opened = await readCurrentChat(target.name)
+            if (opened) {
+              const { scan: after, paneLeft, title } = opened
+              if (csShouldHandleChat(title || target.name, isGroupChatTitle(after, paneLeft, title || target.name, csCfg), csCfg, allow)) {
+                const handled = await handleIncoming(title || target.name, after, paneLeft, target.key)
+                if (handled && handled.startsWith('已自动回复')) return handled
+                if (handled) note = handled
+              } else if (title) {
+                note = `跳过非客服负责会话「${title}」`
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (nowMs - lastOutboxAt > 2000) {
+      lastOutboxAt = Date.now()
+      try {
+        const ob = await pumpOutbox(allow)
+        if (ob) return ob
+      } catch (error) {
+        const msg = error instanceof Error ? error.message.slice(0, 100) : '外发队列异常'
+        if (!note) note = `外发队列检查异常：${msg}`
+      }
+    }
+
+    if (note) return `监听中（${note}）`
     if (!quick.badges?.length) {
       lastScanSig = ''
       if (nowMs - lastScrollTopAt > 1600) {
@@ -453,30 +899,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
       return '微信在线 · 监听中（暂无新未读）'
     }
-
-    const sig = quick.badges.map(b => Math.round(b.y)).sort((a, b) => a - b).join(',')
-    if (sig === lastScanSig && nowMs < nextScanAt) return '微信在线 · 监听中（未读处理中）'
-    lastScanSig = sig
-    nextScanAt = nowMs + 1500
-
-    const scan = await agent.request<Scan>('scan', [], 15_000)
-    if (!scan.ok) throw new Error('无法读取微信窗口：' + (scan.error || '请保持微信主窗口可见'))
-    const now = Date.now()
-    const targets = findUnreadTargets(scan)
-      .filter(t => (cooldowns.get(t.key) || 0) < now && allowMatch(t.name, allow))
-    if (!targets.length) return '微信在线 · 监听中（未读不在接待名单或处理中）'
-    const target = targets[0]
-    cooldowns.set(target.key, now + 10_000)
-    addLog(`发现名单未读：${target.name}`)
-
-    await agent.request('click', ['135', String(target.rowY)], 8000)
-    const opened = await readCurrentChat(target.name)
-    if (!opened) return `点击「${target.name}」后未切换到目标会话，已跳过`
-    const { scan: after, paneLeft, title } = opened
-    if (!allowMatch(title, allow) && !allowMatch(target.name, allow)) return `已忽略非名单会话：${title}`
-
-    const handled = await handleIncoming(title, after, paneLeft, target.key)
-    return handled || `${title}：最后一条为己方消息或无文字内容，跳过`
+    return '微信在线 · 监听中（未读不在接待范围或处理中）'
   }
 
   async function loopOnce() {
@@ -513,6 +936,41 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
       if (action === 'status') {
         return { running, status: lastStatus, logs }
+      }
+      if (action === 'send_to') {
+        const target = String(data.target || '').trim()
+        const text = String(data.text || '')
+        const files = Array.isArray(data.files) ? data.files.map(String).filter(Boolean) : []
+        const allow = await readAllowlist()
+        if (!target || !allowMatch(target, allow)) return { ok: false, error: `目标「${target}」不在微信接待名单内，已拒绝主动发送` }
+        if (!running) return { ok: false, error: '微信自动回复未开启，无法通过接待通道主动发送' }
+        if (busy) return { ok: false, error: '微信接待正在处理其他动作，请稍后重试' }
+        busy = true
+        try {
+          const out = await deliverTextAndFiles(target, text, files)
+          addLog(out.ok ? `主动指令发送给「${target}」成功` : `主动指令发送给「${target}」未完全成功：${out.error}`)
+          return out
+        } finally {
+          busy = false
+          lastOpenCheckAt = Date.now()
+        }
+      }
+      if (action === 'post_moment') {
+        const visRaw = String(data.visibility || 'public')
+        if (visRaw !== 'private' && visRaw !== 'public') return { ok: false, error: 'visibility 仅支持 private 或 public' }
+        const text = String(data.text || '')
+        const images = Array.isArray(data.images) ? data.images.map(String).filter(Boolean) : []
+        if (!text.trim() && !images.length) return { ok: false, error: '朋友圈文案与图片不能同时为空' }
+        if (busy) return { ok: false, error: '微信接待正在处理其他动作，请稍后重试' }
+        busy = true
+        try {
+          const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images, visibility: visRaw })], 120_000)
+          addLog(r.ok ? `朋友圈发表成功（${visRaw === 'private' ? '私密' : '公开'}）` : `朋友圈发表失败：${String(r.error || '').slice(0, 60)}`)
+          return r
+        } finally {
+          busy = false
+          lastOpenCheckAt = Date.now()
+        }
       }
       if (action === 'start') {
         if (!(await readAllowlist()).length) return { error: '请先添加微信接待名单（好友昵称或群名）' }

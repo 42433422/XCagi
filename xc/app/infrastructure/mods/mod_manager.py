@@ -225,6 +225,7 @@ class ModManager:
                 invalidate=self.invalidate_scan_cache,
                 load=self.load_mod,
                 unload=self.unload_mod,
+                register_http=self.register_installed_mod_http_routes,
                 install=self.install_mod_package,
                 extract=ModPackage.extract_package,
                 parse=parse_manifest,
@@ -266,6 +267,20 @@ class ModManager:
 
     def _load_mod_backend(self, mod_id: str, mod_path: str, metadata: ModMetadata) -> None:
         self._lifecycle().load_backend(mod_id, mod_path, metadata)
+
+    def register_installed_mod_http_routes(self, mod_id: str) -> bool:
+        """Mount a freshly installed Mod on the live host app so it works without restart."""
+        from app.fastapi_app.factory import current_fastapi_app
+
+        app = current_fastapi_app()
+        if app is None:
+            return False
+        ok = _register_single_mod_http_routes(app, self, mod_id)
+        if ok:
+            from app.fastapi_routes.spa_fallback import ensure_spa_fallback_last
+
+            ensure_spa_fallback_last(app)
+        return ok
 
     def unload_mod(self, mod_id: str) -> bool:
         from .install_receipts import _LOCK

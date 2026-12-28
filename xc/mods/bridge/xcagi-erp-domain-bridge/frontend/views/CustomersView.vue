@@ -8,13 +8,13 @@
             <p class="stat-cards customers-count">{{ entityName }}总数 <strong>{{ totalCustomers }}</strong></p>
           </div>
           <div class="customers-unit-filter">
-            <label class="customers-unit-label" for="customers-purchase-unit">购买单位</label>
+            <label class="customers-unit-label" for="customers-purchase-unit">客户</label>
             <select
               id="customers-purchase-unit"
               v-model="selectedPurchaseUnit"
               class="customers-unit-select"
             >
-              <option value="">全部购买单位</option>
+              <option value="">全部客户</option>
               <option
                 v-for="(unit, idx) in purchaseUnitOptions"
                 :key="unitOptionKey(unit, idx)"
@@ -37,8 +37,8 @@
               {{ tpl.name }}
             </option>
           </select>
-          <button class="btn btn-icon" @click="triggerImport" title="上传Excel更新购买单位">
-            <i class="fa fa-upload" aria-hidden="true"></i>
+          <button type="button" class="btn btn-default customers-io-btn" @click="triggerImport" title="导入客户 Excel">
+            <i class="fa fa-upload" aria-hidden="true"></i> 导入 Excel
           </button>
           <input
             ref="importFileInput"
@@ -48,15 +48,13 @@
             @change="handleImport"
           >
           <button
-            class="btn btn-icon"
+            type="button"
+            class="btn btn-default customers-io-btn"
             @click="exportCustomers"
-            title="导出购买单位Excel"
+            title="导出客户 Excel"
             :disabled="!selectedTemplateId"
           >
-            <svg class="excel-icon-svg" viewBox="0 0 24 24" width="22" height="22">
-              <rect width="24" height="24" rx="3" fill="#217346"/>
-              <path stroke="#fff" stroke-width="2.2" stroke-linecap="round" fill="none" d="M7 7l10 10M17 7L7 17"/>
-            </svg>
+            <i class="fa fa-download" aria-hidden="true"></i> 导出 Excel
           </button>
           <button class="btn btn-primary" data-tutorial-id="customer-create" @click="openAddModal">+ 新建{{ entityName }}</button>
           <button v-if="selectedIds.length > 0" class="btn btn-danger" :disabled="saving || loading || !!loadError" @click="handleBatchDelete">批量删除 ({{ selectedIds.length }})</button>
@@ -113,6 +111,10 @@
             </button>
           </template>
         </DataTable>
+        <div v-if="!loading && !loadError && customers.length === 0" class="customers-empty-actions">
+          <button type="button" class="btn btn-primary" @click="openAddModal">+ 新建{{ entityName }}</button>
+          <button type="button" class="btn btn-default" @click="triggerImport">导入 Excel</button>
+        </div>
       </div>
     </div>
 
@@ -220,4 +222,18 @@ const {
 </script>
 
 <style scoped src="./customers/customers.css"></style>
+<style scoped>
+.customers-io-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.customers-empty-actions {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0 20px;
+}
+</style>
 <style scoped src="./erp-list-surfaces.css"></style>

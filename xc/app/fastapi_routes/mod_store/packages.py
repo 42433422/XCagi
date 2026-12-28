@@ -150,6 +150,7 @@ class PackageInstaller:
         authorization: str = "",
         download_path: str = "",
         expected_sha256: str = "",
+        owner_scope: str = "",
     ) -> ModStoreInstallResult:
         from app.mod_sdk.host_foundation import (
             install_aux_employee_pack_from_repo_seed,
@@ -225,8 +226,13 @@ class PackageInstaller:
                     )
             files.normalized = self._normalize_catalog(files.source)
             # 市场包（含员工包）一律验签，不再接受安装请求关闭签名校验。
+            owner_kwarg = {"owner_scope": owner_scope} if owner_scope else {}
             return self._install(
-                files.normalized, verify_signature=True, activate=activate, expected=(pkg_id, version)
+                files.normalized,
+                verify_signature=True,
+                activate=activate,
+                expected=(pkg_id, version),
+                **owner_kwarg,
             )
 
     def _market_download_error(

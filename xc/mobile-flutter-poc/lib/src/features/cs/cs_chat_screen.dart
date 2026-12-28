@@ -10,6 +10,7 @@ import '../../theme/message_avatar_layout.dart';
 import '../../widgets/app_avatar.dart';
 import '../../widgets/we_ui.dart';
 import '../voice/voice_input_sheet.dart';
+import '../voice/reply_readout.dart';
 import '../../policy/mobile_error_policy.dart';
 import 'cs_message_list.dart';
 
@@ -25,7 +26,7 @@ class CsChatScreen extends StatefulWidget {
   State<CsChatScreen> createState() => _CsChatScreenState();
 }
 
-class _CsChatScreenState extends State<CsChatScreen> {
+class _CsChatScreenState extends State<CsChatScreen> with ReplyReadout<CsChatScreen> {
   late final MobileRepository _repository;
   late Future<void> _future;
   final _controller = TextEditingController();
@@ -43,6 +44,7 @@ class _CsChatScreenState extends State<CsChatScreen> {
       context,
       explicit: widget.repository,
     );
+    bindReadout(_repository);
     _future = _load();
   }
 
@@ -112,6 +114,7 @@ class _CsChatScreenState extends State<CsChatScreen> {
                 ],
               ),
               actions: [
+                readoutSwitch,
                 AppAvatar(
                   imageSource: _info?.avatar,
                   fallback: AppAvatarFallback.customerService,
@@ -138,6 +141,8 @@ class _CsChatScreenState extends State<CsChatScreen> {
                           count: _messages.length,
                           itemBuilder: (context, index) => _CsBubble(
                             message: _messages[index],
+                            readout: _spoken(_messages[index])
+                                ? readoutButton(_messages[index].messageId, _messages[index].body) : null,
                             streaming:
                                 _streaming && index == _messages.length - 1,
                             onDelete: () => setState(
@@ -156,6 +161,7 @@ class _CsChatScreenState extends State<CsChatScreen> {
                       ),
                       if (_voiceMode && !_streaming)
                         VoiceInputBar(
+                          beforeListening: stopReading,
                           review: _reviewVoice,
                           onKeyboard: () => setState(() => _voiceMode = false),
                           onResult: (text) {
@@ -209,6 +215,9 @@ class _CsChatScreenState extends State<CsChatScreen> {
     }
   }
 
+  bool _spoken(CsMessage m) => !m.isUser && m.sender != 'system' &&
+      m.msgType == 'text' && m.body.trim().isNotEmpty;
+
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (text.isEmpty || _streaming) return;
@@ -223,6 +232,7 @@ class _CsChatScreenState extends State<CsChatScreen> {
       _messages = [..._messages, local];
       _streaming = true;
     });
+    beginReadout(local.messageId);
     scrollCsToBottom(_scrollController);
 
     try {
@@ -233,17 +243,26 @@ class _CsChatScreenState extends State<CsChatScreen> {
           _messages = [
             ..._messages,
             CsMessage(
-              messageId: '${response.messageId.ifEmpty('local')}_cs',
+              messageId: '${response.messageId.ifEmpty(local.messageId)}_cs',
               sender: 'cs',
               body: response.reply,
               timestamp: response.timestamp.ifEmpty('刚刚'),
             ),
           ];
         });
+        readNew(local.messageId, [(id: _messages.last.messageId, text: response.reply)]);
       } else {
         final fresh = await _repository.loadCsMessages();
         if (!mounted) return;
+        final known = _messages.map((m) => m.messageId).toSet();
         setState(() => _messages = fresh);
+        final anchor = fresh.lastIndexWhere((m) => m.isUser &&
+            response.messageId.isNotEmpty && m.messageId == response.messageId);
+        if (anchor >= 0) {
+          readNew(local.messageId, fresh.skip(anchor + 1).takeWhile((m) => !m.isUser)
+              .where((m) => _spoken(m) && known.add(m.messageId))
+              .map((m) => (id: m.messageId, text: m.body)));
+        }
       }
     } catch (error) {
       if (mounted) showCsSnack(context, mobileErrorText(error));

@@ -1,0 +1,12 @@
+{
+  "rule_kind": "employee_pack_business",
+  "description": "校园业务员：客户对接、交付物生成与外发队列（backend/employees/campus_sales_employee.py）",
+  "actions": {
+    "status": "status",
+    "handle_message": "handle_message",
+    "run_deliverables": "run_deliverables",
+    "proactive_tick": "proactive_tick",
+    "queue_message": "queue_message",
+    "retry_failed": "retry_failed"
+  }
+}

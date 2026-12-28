@@ -90,8 +90,9 @@ def item_to_mod_info(
         "source": "local",
         "catalog_base_url": base_url(),
     }
-    if installed and is_aux_employee_pack_mod_id(mid):
+    if installed and (d.get("type") == "employee_pack" or is_aux_employee_pack_mod_id(mid)):
         row["artifact"] = ARTIFACT_EMPLOYEE_PACK
+    if installed and is_aux_employee_pack_mod_id(mid):
         row["store_collection"] = STORE_COLLECTION_WORKFLOW_EMPLOYEE
     return row
 

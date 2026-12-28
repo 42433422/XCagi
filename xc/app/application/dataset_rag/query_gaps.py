@@ -8,6 +8,7 @@ into one row with a counter instead of growing without bound.
 from __future__ import annotations
 
 import builtins
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ from app.application.dataset_rag.repository import (
 )
 
 _MAX_ROWS_PER_DATASET = 500
+_LEGACY_QUERY_LIMIT = 500
+_MAX_QUERY_DISPLAY = 2000
 
 
 class DatasetQueryGapStore:
@@ -29,16 +32,28 @@ class DatasetQueryGapStore:
         self._lock = FileLock(path.with_suffix(path.suffix + ".lock"))
 
     def record(self, *, dataset_id: str, tenant_id: str, query: str) -> None:
-        text = " ".join(query.split())[:500]
+        text = " ".join(query.split())
         if not text:
             return
+        # Legacy rows at the old boundary may represent truncated questions.
+        # Do not attribute new long questions to those ambiguous historical rows.
+        long_query = len(text) >= _LEGACY_QUERY_LIMIT
         key = text.casefold()
+        if long_query:
+            key = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        display = text[:_MAX_QUERY_DISPLAY]
+        if len(text) > _MAX_QUERY_DISPLAY:
+            display += f"…（后续 {len(text) - _MAX_QUERY_DISPLAY} 字符未展示）"
         now = _utc_now_iso()
         with self._lock:
             payload = load_dataset_rows(self.path)
             rows = payload.setdefault(dataset_id, [])
             for row in rows:
-                if row.get("tenant_id") == tenant_id and str(row.get("key") or "") == key:
+                if (
+                    row.get("tenant_id") == tenant_id
+                    and (row.get("key_version") == 2) == long_query
+                    and str(row.get("key") or "") == key
+                ):
                     row["count"] = int(row.get("count") or 1) + 1
                     row["last_at"] = now
                     write_dataset_snapshot(self.path, payload)
@@ -48,7 +63,8 @@ class DatasetQueryGapStore:
             rows.append(
                 {
                     "key": key,
-                    "query": text,
+                    **({"key_version": 2} if long_query else {}),
+                    "query": display,
                     "tenant_id": tenant_id,
                     "count": 1,
                     "created_at": now,

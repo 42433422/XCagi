@@ -108,3 +108,160 @@ async def test_quick_completion_falls_back_when_preferred_model_unavailable(monk
     reply = await reception.ack_reply(None, {}, "帮我看一下本机文件")
     assert reply == "好的，我来处理。"
     assert models == ["preferred/model", "fallback/model"]
+
+import hashlib
+import hmac
+import json
+from types import SimpleNamespace
+
+def fan_proof(scope, guest, event, message, media="", mode="manual"):
+    digest = hashlib.sha256(media.encode()).hexdigest()
+    body = f"xcagi-inbox-v2:{scope}:fan:{guest}:{mode}:{event}:{digest}:{message}"
+    return hmac.digest(b"fixture", body.encode(), "sha256").hex()
+
+
+def test_fan_approval_requires_signature_and_never_grants_tools(monkeypatch):
+    monkeypatch.setattr("app.application.desktop_consent._host_key", lambda: b"fixture")
+    event_id = "f" * 64
+    data = {"channel": "fan", "guest": "fan_slug_123456", "event": event_id, "message": "你好"}
+    data["proof"] = fan_proof("binding", data["guest"], event_id, "你好")
+    assert reception.inbox_approval(data, "binding", "你好") == {}
+    full = dict(data, chat_approval_mode="full")
+    full["proof"] = fan_proof("binding", data["guest"], event_id, "你好", mode="full")
+    assert reception.inbox_approval(full, "binding", "你好") == {}
+    assert reception.inbox_approval(data, "binding", "别的") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_image", [True, False])
+async def test_comment_video_context_reaches_vision_reply_model(monkeypatch, with_image):
+    import base64
+    import io
+    from contextlib import nullcontext
+
+    from PIL import Image
+
+    from app.application.agent_runtime import chat
+    from app.application.ai_chat.compat import entry
+
+    monkeypatch.setattr(chat, "xiaox_admin", lambda context: True)
+    monkeypatch.setattr(entry, "execute_compat_chat", AsyncMock())
+    monkeypatch.setattr(reception, "request_model_scope", lambda request: nullcontext())
+    model = AsyncMock(
+        return_value={"choices": [{"message": {"content": '{"action":"reply","reply":"眼镜翻译追人计划这段太逗了"}'}}]}
+    )
+    monkeypatch.setattr(reception.PersonaLlmClient, "chat_completion", model)
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), "blue").save(buf, format="PNG")
+    data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    reply = await reception.owner_reply(
+        None,
+        {"tenant_id": "1", "_actor_authorization": {}, "recent_messages": [{"content": "private"}]},
+        "bound",
+        "comment",
+        "a" * 64,
+        "@修茈小x 看一下",
+        [],
+        {"video_text": "AI眼镜帮主人点牛肉面",
+         "multimodal_attachments": [{"kind": "image", "data_url": data_url}] if with_image else []},
+    )
+    assert reply == "眼镜翻译追人计划这段太逗了"
+    entry.execute_compat_chat.assert_not_awaited()
+    sent = model.await_args.args[0]
+    assert "60字" in sent[0]["content"]
+    assert "private" not in str(sent)
+    if not with_image:
+        assert "未提供画面" in sent[0]["content"]
+        assert "已提供该视频的真实画面截图" not in sent[0]["content"]
+        assert isinstance(sent[-1]["content"], str)
+        assert "AI眼镜帮主人点牛肉面" in sent[-1]["content"]
+        assert "@修茈小x 看一下" in sent[-1]["content"]
+        assert "不推测画面" in sent[-1]["content"]
+        return
+    assert "真实画面" in sent[0]["content"]
+    assert isinstance(sent[-1]["content"], list)
+    texts = [p.get("text", "") for p in sent[-1]["content"] if isinstance(p, dict) and p.get("type") == "text"]
+    assert any("AI眼镜帮主人点牛肉面" in t and "@修茈小x 看一下" in t for t in texts)
+    assert any(isinstance(p, dict) and p.get("type") == "image_url" for p in sent[-1]["content"])
+
+
+def _patch_respond_env(monkeypatch):
+    from app.fastapi_routes import xcmax_admin
+
+    monkeypatch.setattr(
+        xcmax_admin, "_market_admin_proxy", AsyncMock(return_value={"level": 5, "identity_id": "x"})
+    )
+    monkeypatch.setattr(reception, "account", lambda ctx: (("1", "2", "3"), "bound"))
+    monkeypatch.setattr(
+        reception.wallet,
+        "browser_accounts",
+        lambda scope, p: {"role": "接待账号" if p[0] == "self" else "本人账号"},
+    )
+    monkeypatch.setattr(reception.wallet, "chat_contacts", lambda *a: [])
+    monkeypatch.setattr("app.application.desktop_consent._host_key", lambda: b"fixture")
+
+
+@pytest.mark.asyncio
+async def test_fan_respond_verifies_proof_caps_reply_and_skips_bad_signature(store, monkeypatch):
+    _patch_respond_env(monkeypatch)
+    calls = []
+
+    async def owner_reply(request, context, binding, channel, event_id, message, history, approval):
+        calls.append((channel, message, approval))
+        return "哈" * 250
+
+    monkeypatch.setattr(reception, "owner_reply", owner_reply)
+    monkeypatch.setattr("app.application.user_cs_im_bridge.reply_douyin", AsyncMock(return_value=None))
+    request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+    fan_slug = "MS4wLjABAAAAfanTestSlug00000000000001"
+    event_id = "8" * 64
+    msg = "这个怎么用呀"
+    data = {
+        "action": "draft", "scope": "bound", "service": "a", "profile": "owner_slug_123456",
+        "owner": "c", "guest": fan_slug, "message": msg, "event": event_id, "channel": "fan",
+    }
+    data["proof"] = fan_proof("bound", fan_slug, event_id, msg)
+    result = await reception.respond(request, {}, data)
+    assert result["action"] == "send" and len(result["reply"]) == 200 and "桌面端" not in result["reply"]
+    assert calls[0][0] == "fan" and "chat_approval_mode" not in calls[0][2]
+
+    bad = dict(data, event="7" * 64)
+    bad["proof"] = fan_proof("bound", fan_slug, "6" * 64, msg)
+    skipped = await reception.respond(request, {}, bad)
+    assert skipped["action"] == "skip" and len(calls) == 1
+
+    spoof_owner = dict(data, event="5" * 64, guest="owner_slug_123456")
+    with pytest.raises(PermissionError):
+        await reception.respond(request, {}, spoof_owner)
+
+
+@pytest.mark.asyncio
+async def test_comment_respond_accepts_video_frames_and_context(store, monkeypatch):
+    import json
+
+    _patch_respond_env(monkeypatch)
+    captured = {}
+    calls = []
+
+    async def owner_reply(request, context, binding, channel, event_id, message, history, approval):
+        captured.update(channel=channel, approval=approval)
+        calls.append(message)
+        return "看完啦，眼镜把悄悄话都翻出来了"
+
+    monkeypatch.setattr(reception, "owner_reply", owner_reply)
+    request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+    frame = "data:image/jpeg;base64,/9j/4AAQ"
+    data = {
+        "action": "draft", "scope": "bound", "service": "a", "profile": "owner_slug_123456",
+        "owner": "c", "message": "@修茈小x 看一下", "event": "d" * 64, "channel": "comment",
+        "media": json.dumps([frame]), "video_text": "AI手语翻译眼镜视频",
+    }
+    result = await reception.respond(request, {}, data)
+    assert result["action"] == "send" and result["reply"] == "看完啦，眼镜把悄悄话都翻出来了"
+    assert captured["channel"] == "comment"
+    assert captured["approval"]["video_text"] == "AI手语翻译眼镜视频"
+    assert captured["approval"]["multimodal_attachments"] == [{"kind": "image", "data_url": frame}]
+
+    bad_media = dict(data, event="e" * 64, media=json.dumps(["data:video/mp4;base64,AAAA"]))
+    rejected = await reception.respond(request, {}, bad_media)
+    assert rejected["action"] == "skip" and len(calls) == 1

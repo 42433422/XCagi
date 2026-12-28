@@ -31,6 +31,7 @@ class _CsEmptyState extends StatelessWidget {
 
 class _CsBubble extends StatelessWidget {
   const _CsBubble({
+    required this.readout,
     required this.message,
     required this.streaming,
     required this.onReply,
@@ -38,6 +39,7 @@ class _CsBubble extends StatelessWidget {
   });
 
   final CsMessage message;
+  final Widget? readout;
   final bool streaming;
   final VoidCallback onReply;
   final VoidCallback onDelete;
@@ -76,6 +78,7 @@ class _CsBubble extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (readout != null) readout!,
                 if (streaming)
                   Padding(
                     padding: const EdgeInsets.only(left: 2),

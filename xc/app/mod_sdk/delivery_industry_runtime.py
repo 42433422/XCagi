@@ -44,6 +44,35 @@ async def ensure_delivery_industry_bundle_for_account(account_username: str) -> 
             "route_ready_mod_ids": [],
         }
 
+    bundle_ids = industry_seed_mod_ids_for(industry_id)
+    try:
+        from app.infrastructure.mods.mod_manager import ensure_mod_api_ready, get_mod_manager
+
+        manager = get_mod_manager()
+        list_all = getattr(manager, "list_all_mods", None)
+        installed_ids = (
+            {str(row.get("id") or "") for row in list_all()} if callable(list_all) else set()
+        )
+        if bundle_ids and set(bundle_ids) <= installed_ids:
+            route_ready = [mid for mid in bundle_ids if ensure_mod_api_ready(mid)]
+            if set(route_ready) == set(bundle_ids):
+                return {
+                    "success": True,
+                    "status": "already_installed",
+                    "account_username": username,
+                    "industry_id": industry_id,
+                    "installed_mod_ids": bundle_ids,
+                    "route_ready_mod_ids": route_ready,
+                    "runtime_ready": True,
+                }
+    except RECOVERABLE_ERRORS as exc:
+        logger.warning(
+            "delivery industry bundle installed check failed account=%s industry=%s: %s",
+            username,
+            industry_id,
+            exc,
+        )
+
     result = await install_industry_seed_with_fallback(industry_id)
     if not result.get("success"):
         return {
@@ -53,7 +82,6 @@ async def ensure_delivery_industry_bundle_for_account(account_username: str) -> 
             "route_ready_mod_ids": [],
         }
 
-    bundle_ids = industry_seed_mod_ids_for(industry_id)
     route_ready: list[str] = []
     try:
         from app.infrastructure.mods.mod_manager import ensure_mod_api_ready, get_mod_manager

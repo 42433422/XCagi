@@ -163,7 +163,7 @@ export const YUANGON_PKG_DESCRIPTIONS: Record<string, string> = {
   'site-content-editor': '维护 xiu-ci.com 营销静态页面的内容、文案、图片引用与数据 JSON；不涉及服务器配置或后端逻辑。',
   'test-qa-runner': '负责全站测试套件的维护与执行：pytest 单元/集成测试、vitest 前端单测、Playwright E2E 测试、pre-commit hooks、覆盖率门禁、CI 工作流测试步骤、TypeScript 类型检查；输出测试结果并推动覆盖率达标；不修改被测源码。',
   'top-architect': '掌握 XCMAX/xc/MODstore/移动端/员工体系的全局架构地图，负责架构答疑、学习辅导、升级路线、ADR、跨端影响评审与风险拆解；默认只读分析，变更需派发给对应岗位执行。',
-  'user-customer-service-officer': '在企业软件专属客服会话中提供产品答疑、工单受理和进度查询，也支持在 Mac 上协助微信沟通和需求采集。',
+  'user-customer-service-officer': '在企业软件专属客服会话中提供产品答疑、工单受理和进度查询，并承接本机微信、抖音私信与指定客户群的接待值守和需求采集。',
 }
 
 export type DutySubzone = { label: string; ids: string[] }

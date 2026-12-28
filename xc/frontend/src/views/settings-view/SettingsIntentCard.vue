@@ -7,7 +7,6 @@
       <span class="settings-row__label">{{ $t(SETTINGS_ENTRIES.intent.labelKey) }}</span>
       <span v-if="currentIntentIndustryLabel" class="settings-row__pill" @click.stop>
         {{ currentIntentIndustryLabel }}
-        <template v-if="currentIndustryUnit"> · {{ currentIndustryUnit }}</template>
       </span>
       <span v-else class="settings-row__meta">{{ $t('settings.readOnly') }}</span>
       <span class="settings-row__arrow" aria-hidden="true"></span>
