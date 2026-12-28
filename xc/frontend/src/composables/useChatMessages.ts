@@ -7,7 +7,7 @@ import { speakText, stopSpeaking, cleanTextForSpeech } from '../utils/tts'
 import { useModsStore } from '@/stores/mods'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
 import { useIndustryStore } from '@/stores/industry'
-import { getIndustryWelcomeMarkdown } from '@/constants/industryPresets'
+import { getIndustryWelcomeMarkdown, isIndustryWelcomePlainText } from '@/constants/industryPresets'
 import { buildChatMessagesKey, buildChatSessionMetaKey, resolveChatIdentity, resolveChatStorageScope } from '@/utils/chatStorageKeys'
 import { readChatModelRoute, recordChatModelRoute } from '@/utils/chatModelRoute'
 import { asRecord, asArray, asString, asBoolean } from '@/utils/typeGuards'
@@ -558,7 +558,7 @@ export function useChatMessages(sessionId: Ref<string>, options: { isBusy?: () =
     const plain = toPlainText(msg.content)
     if (plain.includes('未收到完成回执') || plain.includes('上次保存未确认')) return false
     if (plain.startsWith(WELCOME_MESSAGE_PREFIX)) return true
-    return isIndustryGreeting(plain)
+    return isIndustryWelcomePlainText(plain) || isIndustryGreeting(plain)
   }
 
   function withoutRepeatedWelcomes(list: ChatMessage[]): ChatMessage[] {
