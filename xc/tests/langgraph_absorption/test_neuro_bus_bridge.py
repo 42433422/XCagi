@@ -28,7 +28,8 @@ _BUS_PATH = Path(__file__).resolve().parents[2] / "app" / "neuro_bus" / "bus.py"
 # Reviewed with PR #2749 bounded entity dispatch, desktop buffer cap and PR #3532 outcomes.
 # A03/A04/A05 + retry/DLQ bytes; PR #3681 keeps correlated replies in their origin process.
 # Pin the exact candidate, not approval: independent review and original regressions remain required.
-_BUS_SHA256 = "769ec8c10a9ead5578930d4addca5b4af41e472336b16771078fbbe7656ff6e5"
+# 4ba573eed8 preserves event identity and routes uncertain effects outside the retry loop.
+_BUS_SHA256 = "3e875e17a4719dacd07cafeb105a646227f5ca46fbd3670b23f5034c31d09cff"
 
 
 class RecordingBus:

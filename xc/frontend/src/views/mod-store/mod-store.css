@@ -658,6 +658,7 @@
 .mod-store.store-page .store-tabs {
   display: flex;
   gap: 8px;
+  width: 100%;
   max-width: var(--layout-max);
   margin: 0 auto;
   padding: 0 var(--layout-pad-x) 12px;
@@ -994,6 +995,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
   gap: 16px;
+  width: 100%;
   max-width: var(--layout-max);
   margin: 0 auto;
   padding: 16px var(--layout-pad-x) 4px;

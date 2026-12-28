@@ -66,3 +66,177 @@ pub fn cross_module_outcome(
         _ => VERIFY,
     }
 }
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn execution_rollup(states: Vec<String>, coordinating: bool) -> Option<&'static str> {
+    let has = |label| states.iter().any(|s| s == label);
+    let done = has("completed");
+    let active = ["running", "waiting", "paused", "queued"];
+    let stopped = ["failed", "cancelled"];
+    match active.into_iter().chain(stopped).find(|&s| has(s)) {
+        _ if has("unknown") => Some("unknown"),
+        _ if coordinating => Some("running"),
+        _ if states.is_empty() => None,
+        _ if has("partial") || done && stopped.into_iter().any(has) => Some("partial"),
+        Some(s) => Some(s),
+        _ if !done => Some("not_started"),
+        _ if has("not_started") => Some("partial"),
+        _ => Some("completed"),
+    }
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn progress_units(states: Vec<String>) -> (usize, usize, usize) {
+    let (completed, settled, current, _) = progress_summary(states, false, false);
+    (completed, settled, current)
+}
+
+/// The first live file takes precedence over an earlier waiting file. A failed
+/// file is settled but contributes no completion credit. Preserve Python's
+/// distinct rounding order for file receipts and ordinary step progress.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn progress_summary(
+    states: Vec<String>,
+    files: bool,
+    finished: bool,
+) -> (usize, usize, usize, usize) {
+    let n = states.len();
+    let (mut completed, mut settled, mut current, mut live) = (0, 0, n, None);
+    for (i, state) in states.iter().map(String::as_str).enumerate() {
+        let done = state == "completed";
+        completed += usize::from(done);
+        let closed =
+            done || state == "failed" || state == if files { "partial" } else { "skipped" };
+        settled += usize::from(closed);
+        if !closed || files && !done {
+            current = current.min(i + 1);
+        }
+        if files && matches!(state, "previewing" | "executing" | "persisting") {
+            live.get_or_insert(i + 1);
+        }
+    }
+    let percent = if n == 0 {
+        if finished {
+            100.
+        } else {
+            0.
+        }
+    } else if files {
+        (completed * 100) as f64 / n as f64
+    } else {
+        settled as f64 / n as f64 * 100.
+    };
+    (
+        completed,
+        settled,
+        live.unwrap_or(current),
+        (percent.round_ties_even() as usize).min(if finished { 100 } else { 99 }),
+    )
+}
+
+#[cfg(feature = "python")]
+use {
+    crate::verification::Row,
+    pyo3::{
+        prelude::*,
+        types::{PyDict, PyInt, PyList, PySet},
+    },
+};
+
+/// Like Codex stage-one jobs, occupied slots remain charged until released.
+/// The dispatcher holds its lock across admission and thread registration.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn recovery_read_available(
+    reads: &Row<'_>,
+    kind: &Bound<'_, PyAny>,
+    run_id: &Bound<'_, PyAny>,
+    workers: &Bound<'_, PyInt>,
+) -> PyResult<bool> {
+    if reads.contains((kind, run_id))? {
+        return Ok(false);
+    }
+    // Configured worker counts are positive Python ints, possibly larger than usize.
+    let mut slots = workers.extract::<usize>().unwrap_or(4).clamp(2, 4);
+    for (key, _) in reads {
+        if key.get_item(0)?.eq(kind)? {
+            slots -= 1;
+            if slots == 0 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Per-scope learning data must never enter the dispatcher snapshot.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn learning_snapshot<'py>(learning: &Row<'py>) -> PyResult<Row<'py>> {
+    let py = learning.py();
+    let result = PyDict::new(py);
+    macro_rules! fields {
+        ($($name:literal),*) => {[$(pyo3::intern!(py, $name)),*]};
+    }
+    for key in fields![
+        "status",
+        "reason",
+        "updated",
+        "backlog",
+        "window_size",
+        "error",
+        "verified_samples",
+        "blocked_missing_routing_decision",
+        "blocked_independent_result_unavailable",
+        "unverified_observations"
+    ] {
+        if let Some(value) = learning.get_item(key)? {
+            result.set_item(key, value)?;
+        }
+    }
+    let Some(scopes) = learning.get_item(pyo3::intern!(py, "scopes"))? else {
+        return Ok(result);
+    };
+    let issues = PySet::empty(py)?;
+    for item in scopes.try_iter()? {
+        let Ok(scope) = item?.cast_into::<PyDict>() else {
+            continue;
+        };
+        let reason = dict_field!(&scope, "reason");
+        if !dict_field!(&scope, "error").is_truthy()? {
+            reason.hash()?;
+            if !matches!(
+                reason.extract::<&str>(),
+                Ok("torch_unavailable"
+                    | "baseline_policy_unavailable"
+                    | "missing_policy_scope"
+                    | "candidate_update_failed"
+                    | "consumer_error"
+                    | "empty_window"
+                    | "policy_release_authorization_unavailable")
+            ) {
+                continue;
+            }
+        }
+        if reason.is_truthy()? {
+            issues.add(reason.str()?)?;
+        } else {
+            issues.add("consumer_error")?;
+        }
+    }
+    if !issues.is_empty() {
+        let ordered = PyList::new(py, issues.iter())?;
+        ordered.sort()?;
+        result.set_item("scope_issues", ordered)?;
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(dispatched_state, m)?)?;
+    m.add_function(wrap_pyfunction!(xiaox_outcome, m)?)?;
+    m.add_function(wrap_pyfunction!(cross_module_outcome, m)?)?;
+    m.add_function(wrap_pyfunction!(learning_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery_read_available, m)?)
+}

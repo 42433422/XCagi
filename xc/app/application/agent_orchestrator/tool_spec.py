@@ -6,6 +6,13 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal, cast
 
+from xcagi_core import AIOPEN_OUTPUT
+from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
+from xcagi_core import default_fixture as _default_fixture
+from xcagi_core import receipt_permission as _receipt_permission
+from xcagi_core import tool_cost_units as _cost_units
+from xcagi_core import tool_permission as _special_permission
+
 # Preserve the existing schema adapter entry points for callers.
 from app.application.agent_orchestrator.tool_schema import (  # noqa: F401
     _deferred_input_error,
@@ -30,21 +37,10 @@ from app.application.agent_orchestrator.tool_spec_data import (  # noqa: F401
     _SPECIAL_TOOL_CONTRACTS,
 )
 from app.application.agent_orchestrator.tool_spec_data.constants import (
-    AIOPEN_DEFAULT_RISK,
-    AIOPEN_LOW_RISK,
-    AIOPEN_LOW_RISK_ACTIONS,
     DATASET_RAG_READ_ACTIONS,
-    DATASET_RAG_READ_PERMISSION,
-    DATASET_RAG_WRITE_PERMISSION,
-    DEFAULT_COST,
-    DEFAULT_LOW_RISK_COST,
     DEFAULT_RETRY,
     DEFAULT_TIMEOUT_SECONDS,
-    PERMISSION_BARE_PREFIX_TOOLS,
-    PERMISSION_OVERRIDES,
-    TOOL_ACTION_COST_OVERRIDES,
 )
-from app.application.agent_orchestrator.tool_spec_data.contract_samples import _default_fixture
 from app.domain.workflow_tool_action import _normalize_action as _normalize_tool_action
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.json_records import canonical_digest
@@ -115,17 +111,7 @@ class ToolActionSpecV2:
     @property
     def receipt_permission(self) -> str:
         """Keep action-level audit identity without changing the real RBAC gate."""
-        if (
-            self.tool_id == "document_template"
-            or (self.tool_id == "materials" and self.permission == "material.edit")
-            or (
-                self.tool_id in {"shipment_records", "shipment_orders"}
-                and self.permission == "shipment.edit"
-                and self.action != "clear"
-            )
-        ):
-            return f"tool.{self.tool_id}.{self.action}"
-        return self.permission
+        return _receipt_permission(self.tool_id, self.action, self.permission)
 
     @property
     def test_fixtures(self) -> list[dict[str, Any]]:
@@ -193,84 +179,13 @@ def _schema_from_required(required_params: list[str]) -> dict[str, Any]:
     }
 
 
-def _special_permission(tool_id: str, action: str) -> str:
-    if tool_id.startswith("mod__"):
-        return ""  # Mounted module handlers enforce their own live role grants.
-    if tool_id == "products":
-        return "product.view" if action in {"exists", "query"} else "product.edit"
-    if tool_id == "shipment_records" and action in {"query", "list"}:
-        return "shipment.view"
-    if tool_id == "shipment_orders" and action in {"generate", "generate_batch"}:
-        return "shipment.create"
-    if tool_id == "materials" and action in {"list", "query"}:
-        return "material.view"
-    if tool_id == "materials" and action in {"create", "update", "delete", "batch_delete", "clear"}:
-        return "material.edit"
-    if (tool_id, action) == ("customers", "query"):
-        return "customer.view"
-    if tool_id == "customers" and action in {"ensure_exists", "delete", "batch_delete", "clear"}:
-        return "customer.edit"
-    if tool_id == "shipment_records" and action == "clear":
-        return "shipment.edit"
-    if tool_id in PERMISSION_BARE_PREFIX_TOOLS:
-        if (tool_id, action) == ("employee", "context"):
-            return "employee.execute"
-        return f"{tool_id}.{action}"
-    if tool_id == "dataset_rag":
-        if action in DATASET_RAG_READ_ACTIONS:
-            return DATASET_RAG_READ_PERMISSION
-        return DATASET_RAG_WRITE_PERMISSION
-    if tool_id in {"template_preview", "document_template"} and action in {
-        "list",
-        "query",
-        "view",
-        "get",
-    }:
-        return "elt.read"
-    if tool_id in {"template_preview", "document_template"}:
-        return "elt.template.manage"
-    if (
-        tool_id == "excel_analysis"
-        and action in {"read", "structure", "query", "aggregate", "statistics"}
-    ) or tool_id == "excel_join_compare":
-        return "tool.excel_analysis.read"
-    return PERMISSION_OVERRIDES.get(tool_id, f"tool.{tool_id}.{action}")
-
-
-def _cost_units(tool_id: str, action: str, risk: RiskLevel) -> int:
-    override = TOOL_ACTION_COST_OVERRIDES.get((tool_id, action))
-    if override is not None:
-        return override
-    if risk == "low":
-        return DEFAULT_LOW_RISK_COST
-    return DEFAULT_COST
-
-
-def _aiopen_tool_risk(action: str) -> tuple[RiskLevel, bool]:
-    if action in AIOPEN_LOW_RISK_ACTIONS:
-        return cast("RiskLevel", AIOPEN_LOW_RISK), True
-    return cast("RiskLevel", AIOPEN_DEFAULT_RISK), False
-
-
 def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> None:
     try:
         from app.application.aiopen.definitions import TOOL_DEFINITIONS
     except RECOVERABLE_ERRORS:
         return
 
-    output_schema = {
-        "type": "object",
-        "required": ["success"],
-        "properties": {
-            "success": {"type": "boolean"},
-            "message": {"type": "string"},
-            "code": {"type": "string"},
-            "data": {},
-            "routes": {"type": "array"},
-            "sessions": {"type": "array"},
-            "status_code": {"type": "integer"},
-        },
-    }
+    output_schema = json.loads(AIOPEN_OUTPUT)
     for tool in TOOL_DEFINITIONS or []:
         if not isinstance(tool, dict):
             continue
@@ -285,43 +200,9 @@ def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> No
         required = list(raw_required) if isinstance(raw_required, list) else []
         required_params = [str(item) for item in required]
         risk, idempotent = _aiopen_tool_risk(action)
-        fixture = _default_fixture("aiopen", action, input_schema, output_schema)
-        if action == "api_catalog":
-            fixture = [
-                {
-                    "name": "list_aiopen_catalog",
-                    "input": {},
-                    "output": {
-                        "success": True,
-                        "routes": [{"path": "/api/ai/chat", "enabled": True}],
-                    },
-                }
-            ]
-        elif action == "chat":
-            fixture = [
-                {
-                    "name": "invoke_aiopen_chat",
-                    "input": {"message": "你好", "request_id": "contract-aiopen-chat"},
-                    "output": {"success": True, "data": {"reply": "你好"}},
-                }
-            ]
-        elif action == "ui_upload":
-            fixture = [
-                {
-                    "name": "upload_text_file",
-                    "input": {
-                        "selector": "input[type=file]",
-                        "files": [
-                            {
-                                "name": "sample.txt",
-                                "text": "AIOPEN upload sample",
-                                "type": "text/plain",
-                            }
-                        ],
-                    },
-                    "output": {"success": True, "uploaded": ["sample.txt"]},
-                }
-            ]
+        fixture = deepcopy(_SPECIAL_TOOL_CONTRACTS.get(("aiopen", action))) or _default_fixture(
+            "aiopen", action, input_schema, output_schema
+        )
         registered = specs.get(("aiopen", action))
         prior = registered or ToolActionSpecV2(
             tool_id="aiopen",
@@ -375,12 +256,20 @@ def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> No
             input_schema=input_schema,
             output_schema=deepcopy(output_schema),
             required_params=required_params,
-            contract_samples=deepcopy(fixture),
+            contract_samples=fixture,
         )
 
 
 _SpecMap = dict[tuple[str, str], ToolActionSpecV2]
 _SPEC_CACHE: dict[bool, tuple[str, _SpecMap]] = {}
+
+
+@lru_cache(maxsize=1)
+def _douyin_specs() -> _SpecMap:
+    from app.application.tools.douyin_tools import DOUYIN_WORKFLOW
+
+    # Authorization is enforced by account(context) (verified market admin) in run_tool_sync.
+    return {key: replace(spec, permission="") for key, spec in _compile_tool_specs({"douyin": DOUYIN_WORKFLOW}).items()}
 
 
 @lru_cache(maxsize=128)
@@ -411,6 +300,8 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
 
             tool = discover_mod_tool_declarations(tool_id[5:]).get(tool_id)
             return _compile_tool_specs({tool_id: tool}) if tool else {}
+        if tool_id == "douyin":
+            return _douyin_specs().copy()
         if not include_mcp:
             source = get_autonomy_guard().workflow_tools_json(tool_id)
             if source == "{}" and tool_id != "aiopen":
@@ -433,11 +324,18 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
     cached = cache.get(include_mcp)
     if cached is None or cached[0] != source:
         specs = _compile_tool_specs(registry)
+        specs.update(_douyin_specs())
         _add_aiopen_tool_specs(specs)
         cached = cache[include_mcp] = (source, specs)
     if tool_id is not None:
         return {key: spec for key, spec in cached[1].items() if key[0] == tool_id}
     return cached[1]
+
+
+def _contract_action(tool_id: str, action: str, params: dict[str, Any] | None = None) -> str:
+    if tool_id.startswith("mcp__"):
+        return str(action).strip()
+    return _normalize_tool_action(str(action or "view"), params)
 
 
 def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
@@ -455,11 +353,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
         for action, action_meta in actions.items():
             if not isinstance(action_meta, dict):
                 continue
-            normalized_action = (
-                str(action).strip()
-                if tool_id.startswith("mcp__")
-                else _normalize_tool_action(str(action or "view"))
-            )
+            normalized_action = _contract_action(tool_id, action)
             identity = (tool_id, normalized_action)
             if identity in specs:
                 raise ValueError(f"Duplicate capability identity: {tool_id}.{normalized_action}")
@@ -560,11 +454,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
 
 def get_tool_action_spec(tool_id: str, action: str) -> ToolActionSpecV2 | None:
     normalized_tool_id = str(tool_id or "").strip()
-    normalized_action = (
-        str(action).strip()
-        if normalized_tool_id.startswith("mcp__")
-        else _normalize_tool_action(str(action or "view"))
-    )
+    normalized_action = _contract_action(normalized_tool_id, action)
     specs = build_tool_specs_v2(tool_id=normalized_tool_id)
     return specs.get((normalized_tool_id, normalized_action))
 
@@ -584,12 +474,6 @@ def execution_tool_identity(tool_id: str, action: str, params: dict[str, Any]) -
                 raise ValueError("Registered execution alias has no target contract")
             return target.tool_id, target.action
     return spec.tool_id, spec.action
-
-
-def _validate_input_schema(spec: ToolActionSpecV2, params: dict[str, Any]) -> tuple[bool, str]:
-    return _validate_input_schema_with_references(
-        spec, params, allow_references_from=None, allow_missing_fields=None
-    )
 
 
 def _validate_input_schema_with_references(
@@ -623,29 +507,21 @@ def _validate_input_schema_with_references(
         return False, "缺少有效出货参数：" + "、".join(missing)
     if (spec.tool_id, spec.action) == ("shipment_records", "create") and "purchase_unit" in params:
         params["unit_name"] = params.get("unit_name") or params["purchase_unit"]
-    if not defer_domain_checks and (spec.tool_id, spec.action) == ("browser", "execute"):
-        from app.domain.browser_contract import validate_plan_download_counts
-
+    if not defer_domain_checks:
+        identity = (spec.tool_id, spec.action)
         try:
-            validate_plan_download_counts(params)
-        except ValueError as exc:
-            return False, str(exc)
-    if not defer_domain_checks and (spec.tool_id, spec.action) == ("inventory", "stock_in"):
-        from app.domain.app_pure.inventory_inputs import validate_stock_in_request
+            if identity == ("browser", "execute"):
+                from app.domain.browser_contract import validate_plan_download_counts
 
-        try:
-            validate_stock_in_request(params)
-        except ValueError as exc:
-            return False, str(exc)
-    if (
-        not defer_domain_checks
-        and spec.tool_id == "sales"
-        and spec.action in {"quote", "create_order"}
-    ):
-        from app.domain.product.sales_quote_inputs import validated_quote_request
+                validate_plan_download_counts(params)
+            elif identity == ("inventory", "stock_in"):
+                from app.domain.app_pure.inventory_inputs import validate_stock_in_request
 
-        try:
-            validated_quote_request(params)
+                validate_stock_in_request(params)
+            elif spec.tool_id == "sales" and spec.action in {"quote", "create_order"}:
+                from app.domain.product.sales_quote_inputs import validated_quote_request
+
+                validated_quote_request(params)
         except ValueError as exc:
             return False, str(exc)
     # For a concrete live call, domain checks and exact execution checks often
@@ -682,11 +558,7 @@ def validate_tool_result(
     result: dict[str, Any] | None,
 ) -> ToolValidationResult:
     normalized_tool_id = str(tool_id or "").strip()
-    normalized_action = (
-        str(action).strip()
-        if normalized_tool_id.startswith("mcp__")
-        else _normalize_tool_action(str(action or "view"))
-    )
+    normalized_action = _contract_action(normalized_tool_id, action)
     spec = get_tool_action_spec(normalized_tool_id, normalized_action)
     if spec is None:
         return _unknown_action(normalized_tool_id, normalized_action)
@@ -752,11 +624,7 @@ def validate_tool_call(
             error_code="schema_validation_failed",
             message="工具参数必须是 object",
         )
-    normalized_action = (
-        str(action).strip()
-        if normalized_tool_id.startswith("mcp__")
-        else _normalize_tool_action(str(action or "view"), dict(params or {}))
-    )
+    normalized_action = _contract_action(normalized_tool_id, action, params)
     spec = resolved_spec or get_tool_action_spec(normalized_tool_id, normalized_action)
     if spec is None or (spec.tool_id, spec.action) != (normalized_tool_id, normalized_action):
         return _unknown_action(normalized_tool_id, normalized_action)
@@ -773,16 +641,12 @@ def validate_tool_call(
         )
 
     exact_payload = deepcopy(params or {}) if require_exact_input else None
-    ok, message = (
-        _validate_input_schema(spec, payload)
-        if exact_payload is None and allow_references_from is None and not allow_missing_fields
-        else _validate_input_schema_with_references(
-            spec,
-            payload,
-            allow_references_from=allow_references_from,
-            allow_missing_fields=allow_missing_fields,
-            exact_payload=exact_payload,
-        )
+    ok, message = _validate_input_schema_with_references(
+        spec,
+        payload,
+        allow_references_from=allow_references_from,
+        allow_missing_fields=allow_missing_fields,
+        exact_payload=exact_payload,
     )
     return ToolValidationResult(
         ok,

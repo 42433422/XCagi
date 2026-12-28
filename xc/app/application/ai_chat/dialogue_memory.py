@@ -20,6 +20,7 @@ from typing import Any
 from filelock import FileLock, Timeout
 from langchain_core.messages import convert_to_openai_messages, trim_messages
 
+from app.application.ai_chat.chat_delivery_validation import redact_chat_text as _redact_input
 from app.application.task_conversation_store import task_conversation_store
 from app.domain.shared_services.conversation_service import (
     ConversationRevisionError,
@@ -62,10 +63,6 @@ _REVISION_KEY = "_conversation_revision"
 _INPUT_FINGERPRINT_KEY = "_conversation_input_fingerprint"
 _MEMORY_TTL_SECONDS = 90 * 24 * 60 * 60
 _MEMORY_MAX_TURNS = 400
-_SECRET_TEXT = re.compile(
-    r"(?i)(\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passwd|secret|密码|口令)\b\s*[:=]\s*)([^\s,;]+)|"
-    r"(\bBearer\s+)[A-Za-z0-9._~+/=-]+"
-)
 
 
 def conversation_key(context: Mapping[str, Any] | None) -> str:
@@ -444,10 +441,7 @@ def conversation_history_messages(context: Mapping[str, Any] | None) -> list[dic
             return [
                 {
                     "role": item["role"],
-                    "content": _SECRET_TEXT.sub(
-                        lambda match: f"{match.group(1) or match.group(3)}[已隐藏]",
-                        str(item.get("content") or ""),
-                    ),
+                    "content": _redact_input(str(item.get("content") or "")),
                 }
                 for item in rows
                 if isinstance(item, dict) and item.get("role") in {"user", "assistant"}
@@ -580,9 +574,7 @@ def enrich_model_messages(
         evidence_blocks: list[str] = []
         memory_evidence = str(context.get("chat_memory_evidence") or "").strip()
         if memory_evidence and context.get("_chat_memory_evidence_authorized") is True:
-            memory_evidence = _SECRET_TEXT.sub(
-                lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", memory_evidence
-            )
+            memory_evidence = _redact_input(memory_evidence)
             evidence_blocks.append("已授权的个人记忆：\n" + memory_evidence[:3000])
         if (
             context.get("_chat_evidence_authorized") is True
@@ -600,9 +592,7 @@ def enrich_model_messages(
                 text = str(item.get("text") or "").strip()
                 if not text:
                     continue
-                text = _SECRET_TEXT.sub(
-                    lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", text
-                )
+                text = _redact_input(text)
                 reference = " / ".join(
                     str(item.get(key) or "").strip()
                     for key in ("dataset", "source", "sheet")
@@ -632,10 +622,7 @@ def enrich_model_messages(
 
 
 def _model_turn_content(item: Mapping[str, Any]) -> str:
-    content = _SECRET_TEXT.sub(
-        lambda match: f"{match.group(1) or match.group(3)}[已隐藏]",
-        str(item.get("content") or ""),
-    )
+    content = _redact_input(str(item.get("content") or ""))
     names = [
         str(row["name"])
         for row in item.get("attachments") or []
@@ -951,10 +938,6 @@ def _cipher():
         return GroupChatRepository.message_cipher(data_dir=str(_memory_dir()))
 
 
-def _redact_input(text: str) -> str:
-    return _SECRET_TEXT.sub(lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", text)
-
-
 def _input_fingerprint(text: str, context: Mapping[str, Any]) -> str:
     from app.application.group_chat.storage import GroupChatRepository
 
@@ -1116,9 +1099,7 @@ def _restore_snapshot(snapshot: Mapping[str, Any], *, key: str) -> dict[str, Any
         status = str(summary.get("status") or fallback)
         if turn_id and not scope_key:
             status = "unknown"
-        content = _SECRET_TEXT.sub(
-            lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", str(row["content"] or "")
-        )
+        content = _redact_input(str(row["content"] or ""))
         item = {
             "role": role,
             "content": content,

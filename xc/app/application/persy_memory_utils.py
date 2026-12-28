@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
-from app.application.dataset_rag_app_service import (
-    DATASET_ADMIN_PERMISSION,
-    DatasetAccessContext,
-)
-from app.application.user_memory.lexical import _lexical_score as _lexical_score
-from app.application.user_memory.lexical import _search_tokens as _search_tokens
+import xcagi_core
+
+from app.application.dataset_rag.access_policy import _has_dataset_permission
+from app.application.dataset_rag.models import DatasetAccessContext
 
 PERSY_MEMORY_PENDING = "pending"
 PERSY_MEMORY_ACTIVE = "active"
@@ -150,15 +147,11 @@ def extract_explicit_memories(
                         "statement": statement,
                         "entities": [
                             {
-                                "name": subject,
-                                "type": _infer_entity_type(subject, predicate, role="subject"),
-                                "role": "subject",
-                            },
-                            {
-                                "name": object_text,
-                                "type": _infer_entity_type(object_text, predicate, role="object"),
-                                "role": "object",
-                            },
+                                "name": name,
+                                "type": _infer_entity_type(name, predicate, role=role),
+                                "role": role,
+                            }
+                            for name, role in ((subject, "subject"), (object_text, "object"))
                         ],
                     },
                 }
@@ -172,46 +165,25 @@ def merge_memory_graph(
     *,
     limit: int,
 ) -> dict[str, Any]:
-    merged = dict(base_graph)
     nodes = [dict(node) for node in base_graph.get("nodes", []) if isinstance(node, dict)]
     edges = [dict(edge) for edge in base_graph.get("edges", []) if isinstance(edge, dict)]
-    node_ids = {str(node.get("id") or "") for node in nodes}
-    bounded = max(20, min(int(limit or 120), 240))
-    for node in memory_graph.get("nodes", []):
-        if not isinstance(node, dict) or len(nodes) >= bounded:
-            break
-        node_id = str(node.get("id") or "")
-        if node_id and node_id not in node_ids:
-            nodes.append(dict(node))
-            node_ids.add(node_id)
-    edge_ids = {str(edge.get("id") or "") for edge in edges}
-    for edge in memory_graph.get("edges", []):
-        if not isinstance(edge, dict):
-            continue
-        if (
-            str(edge.get("source") or "") not in node_ids
-            or str(edge.get("target") or "") not in node_ids
-        ):
-            continue
-        edge_id = str(edge.get("id") or "")
-        if edge_id and edge_id in edge_ids:
-            continue
-        edges.append(dict(edge))
-        if edge_id:
-            edge_ids.add(edge_id)
+    xcagi_core.merge_memory_graph(
+        nodes,
+        edges,
+        memory_graph.get("nodes", []),
+        memory_graph.get("edges", []),
+        max(20, min(int(limit or 120), 240)),
+    )
     categories = Counter(str(node.get("type") or "unknown") for node in nodes)
     stats = dict(base_graph.get("stats") or {})
-    memory_stats = dict(memory_graph.get("stats") or {})
-    stats.update(memory_stats)
+    stats.update(memory_graph.get("stats") or {})
     stats.update(
-        {
-            "node_count": len(nodes),
-            "edge_count": len(edges),
-            "categories": dict(sorted(categories.items())),
-        }
+        node_count=len(nodes), edge_count=len(edges), categories=dict(sorted(categories.items()))
     )
-    merged.update({"nodes": nodes, "edges": edges, "stats": stats})
-    return merged
+    return {**base_graph, "nodes": nodes, "edges": edges, "stats": stats}
+
+
+_PUBLIC_FIELDS = ["memory_id", "memory_type", "key", "value", "status", "confidence", "source", "source_policy", "source_trust", "requires_user_confirmation", "auto_confirm_allowed", "auto_review_policy", "auto_review_receipt", "auto_saved_at", "eligible_for_planner", "evidence", "created_at", "updated_at", "confirmed_at", "last_recalled_at", "recall_count", "correction_count", "revision", "recorded_at_utc", "conflict_review", "history"]
 
 
 def _public_memory_record(record: dict[str, Any], scope: str) -> dict[str, Any]:
@@ -226,37 +198,7 @@ def _public_memory_record(record: dict[str, Any], scope: str) -> dict[str, Any]:
             else value
         )
         statement = f"{key}：{rendered}"
-    public = {
-        key: record.get(key)
-        for key in (
-            "memory_id",
-            "memory_type",
-            "key",
-            "value",
-            "status",
-            "confidence",
-            "source",
-            "source_policy",
-            "source_trust",
-            "requires_user_confirmation",
-            "auto_confirm_allowed",
-            "auto_review_policy",
-            "auto_review_receipt",
-            "auto_saved_at",
-            "eligible_for_planner",
-            "evidence",
-            "created_at",
-            "updated_at",
-            "confirmed_at",
-            "last_recalled_at",
-            "recall_count",
-            "correction_count",
-            "revision",
-            "recorded_at_utc",
-            "conflict_review",
-            "history",
-        )
-    }
+    public = {key: record.get(key) for key in _PUBLIC_FIELDS}
     public["scope"] = scope
     public["statement"] = statement
     public["strength"] = _memory_strength(record)
@@ -268,18 +210,14 @@ def _memory_strength(record: dict[str, Any]) -> float:
     updated = _parse_datetime(record.get("updated_at") or record.get("created_at"))
     age_days = max(0.0, (datetime.now(UTC) - updated).total_seconds() / 86400)
     memory_type = str(record.get("memory_type") or "episodic")
-    half_life = {"preference": 365.0, "entity": 240.0, "episodic": 90.0}.get(
-        memory_type,
-        120.0,
+    score = xcagi_core.persy_strength(
+        memory_type if memory_type.isascii() else "",
+        record.get("status") == PERSY_MEMORY_ACTIVE,
+        confidence,
+        age_days,
+        float(max(0, int(record.get("recall_count") or 0))),
     )
-    retention = math.exp(-math.log(2) * age_days / half_life)
-    recall_count = max(0, int(record.get("recall_count") or 0))
-    reinforcement = min(0.22, math.log1p(recall_count) * 0.07)
-    status_factor = 1.0 if record.get("status") == PERSY_MEMORY_ACTIVE else 0.68
-    return round(
-        max(0.05, min(1.0, (confidence * 0.72 + retention * 0.28 + reinforcement) * status_factor)),
-        4,
-    )
+    return round(score, 4)
 
 
 def _coerce_access_context(
@@ -306,18 +244,11 @@ def _coerce_access_context(
 
 
 def _memory_owners(access: DatasetAccessContext) -> list[tuple[str, str]]:
-    owners = [
-        ("user", _memory_owner_id(access, "user")),
-        ("tenant", _memory_owner_id(access, "tenant")),
-        ("global_preference", _memory_owner_id(access, "global_preference")),
+    # Each scope has a distinct versioned namespace.
+    return [
+        (scope, owner) for scope in ("user", "tenant", "global_preference")
+        if (owner := _memory_owner_id(access, scope))
     ]
-    seen: set[str] = set()
-    unique: list[tuple[str, str]] = []
-    for scope, owner in owners:
-        if owner and owner not in seen:
-            seen.add(owner)
-            unique.append((scope, owner))
-    return unique
 
 
 def _tenant_owner_id(tenant_id: str, mod_id: str = "") -> str:
@@ -429,18 +360,15 @@ def _scope_denied() -> dict[str, Any]:
     }
 
 
-def _permission_denied(
-    access: DatasetAccessContext,
-    permission: str,
-) -> dict[str, Any] | None:
-    if (
-        access.is_admin
-        or DATASET_ADMIN_PERMISSION in access.permissions
-        or permission in access.permissions
-        or "dataset.*" in access.permissions
-        or "*" in access.permissions
-    ):
-        return None
+def _memory_access(
+    context: DatasetAccessContext | dict[str, Any] | None, permission: str
+) -> DatasetAccessContext | dict[str, Any]:
+    access = _coerce_access_context(context)
+    # Dataset-only operations may omit context. Memory must always bind both IDs first.
+    if access is None or not access.actor_id or not access.tenant_id:
+        return _scope_denied()
+    if _has_dataset_permission(access, permission):
+        return access
     return {
         "success": False,
         "message": f"{permission} permission is required",
@@ -489,28 +417,6 @@ def _entity_node_id(entity_type: str, name: str) -> str:
         f"{entity_type}:{name.casefold()}".encode(), usedforsecurity=False
     ).hexdigest()[:14]
     return f"entity:{digest}"
-
-
-def _entity_type_label(entity_type: str) -> str:
-    return {
-        "person": "人物",
-        "place": "地点",
-        "organization": "组织",
-        "preference": "偏好",
-        "concept": "概念",
-    }.get(entity_type, "实体")
-
-
-def _entity_role_label(role: str) -> str:
-    return {"subject": "主体", "object": "关联", "related": "相关"}.get(role, "相关")
-
-
-def _memory_type_label(memory_type: str) -> str:
-    return {
-        "preference": "偏好",
-        "entity": "人物与事实",
-        "episodic": "经历",
-    }.get(memory_type, "记忆")
 
 
 def _truncate(value: str, limit: int) -> str:

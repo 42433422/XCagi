@@ -8,7 +8,14 @@ import pytest
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator, _execution_registry
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.application.workflow.workflow_types import (
+    Branch,
+    PlanGraph,
+    WorkflowNode,
+    plan_fingerprint,
+    plan_from_dict,
+    plan_to_dict,
+)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -175,4 +182,42 @@ def test_invalid_downstream_index_blocks_entire_plan_before_first_call(trusted_a
     )
     assert run.status == "blocked" and "参数引用路径无效" in run.error
     assert not run.tool_calls
+    dispatcher.execute_with_deadline.assert_not_called()
+
+
+def test_frozen_graph_detaches_nested_evidence_and_rejects_partial_restore():
+    node = WorkflowNode("n", "t", "a", {"x": [1]}, branches=[Branch("next", {"key": ["v"]})])
+    plan = PlanGraph("p", "test", nodes=[node], metadata={"review": [True]})
+    saved = plan_to_dict(plan)
+    restored = plan_from_dict(saved)
+    assert plan_fingerprint(restored) == plan_fingerprint(plan)
+    saved["metadata"]["review"].clear()
+    saved["nodes"][0]["params"]["x"].clear()
+    saved["nodes"][0]["branches"][0]["condition"]["key"].clear()
+    assert restored == plan
+    assert node.params == {"x": [1]} and plan.metadata == {"review": [True]}
+    assert node.branches[0].condition == {"key": ["v"]}
+    with pytest.raises(KeyError):
+        plan_from_dict({"nodes": [{"branches": [{}]}]})
+    with pytest.raises(TypeError):
+        plan_from_dict({"nodes": [saved["nodes"][0], None]})
+
+
+def test_duplicate_step_does_not_override_the_audited_node(trusted_actor):
+    actor = trusted_actor(role="admin", tier="admin")
+    dispatcher = Mock()
+    runner = AgentOrchestrator(
+        repository=SQLAlchemyAgentRunRepository(session_factory=actor.factory),
+        tool_executor=dispatcher,
+    )
+    run = runner.start_run_from_plan(
+        user_id=str(actor.user_id), message="query",
+        plan=PlanGraph("single", "query", nodes=[_node("n", "customers", "query")]),
+        runtime_context=actor.context, auto_execute=False,
+    )
+    assert not runner._preflight_resume_plan(run, actor.context)
+    extra = copy.deepcopy(run.steps[0])
+    extra.step_id += "-duplicate"
+    run.steps.append(extra)
+    assert "执行步骤不一致" in runner._preflight_resume_plan(run, actor.context)
     dispatcher.execute_with_deadline.assert_not_called()

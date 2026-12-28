@@ -187,7 +187,8 @@ jobs:
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
-          run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}")
+          # Read the run itself: its created_at spans every retained artifact from earlier attempts.
+          run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")
           jq -e --arg repo "$GITHUB_REPOSITORY" --arg id "$RUN_ID" --arg attempt "$RUN_ATTEMPT" '
             .status == "completed" and .conclusion == "success" and
             .head_repository.full_name == $repo and .head_branch == "main" and
@@ -204,7 +205,7 @@ jobs:
             id=$(jq -er --arg name "$name" --argjson run "$run" '
               [.[] | select(.name == $name and .expired == false and .size_in_bytes > 0 and
                 .workflow_run.id == $run.id and .workflow_run.head_sha == $run.head_sha and
-                .created_at >= $run.run_started_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0].id
+                .created_at >= $run.created_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0].id
             ' "$RUNNER_TEMP/build-artifacts.json")
             [[ "$id" =~ ^[1-9][0-9]*$ ]]
             echo "$key=$id" >> "$GITHUB_OUTPUT"
@@ -684,14 +685,14 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ && "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           git merge-base --is-ancestor "$RELEASE_SHA" origin/main
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/attempts/$BUILD_ATTEMPT")
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")
           jq -e --arg sha "$RELEASE_SHA" --arg repo "$GITHUB_REPOSITORY" --arg id "$BUILD_RUN_ID" --arg attempt "$BUILD_ATTEMPT" '
             .path == ".github/workflows/build-all-packages.yml" and .head_repository.full_name == $repo and
             .head_branch == "main" and .event == "workflow_dispatch" and .head_sha == $sha and
             .status == "completed" and .conclusion == "success" and (.id|tostring) == $id and (.run_attempt|tostring) == $attempt
           ' <<< "$run" >/dev/null
           artifact=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" \
-            | jq -s -er --argjson run "$run" '[.[].artifacts[] | select(.name == "xcagi-admin-console" and .expired == false and .workflow_run.head_sha == $run.head_sha and .created_at >= $run.run_started_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0]')
+            | jq -s -er --argjson run "$run" '[.[].artifacts[] | select(.name == "xcagi-admin-console" and .expired == false and .workflow_run.head_sha == $run.head_sha and .created_at >= $run.created_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0]')
           id=$(jq -er '.id' <<< "$artifact")
           digest=$(jq -er '.digest' <<< "$artifact")
           [[ "$id" =~ ^[1-9][0-9]*$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]

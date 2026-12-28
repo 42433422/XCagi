@@ -89,7 +89,7 @@ def inbox_approval(data, binding, message):
     from app.application.desktop_consent import _host_key
 
     channel = data.get("channel")
-    if channel not in ("dm", "guest") or not (key := _host_key()):
+    if channel not in ("dm", "guest", "fan") or not (key := _host_key()):
         return None
     mode = data.get("chat_approval_mode") or "manual"
     digest = hashlib.sha256(data.get("media", "").encode()).hexdigest()

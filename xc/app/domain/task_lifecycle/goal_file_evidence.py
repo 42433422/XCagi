@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from xcagi_core import WORKBOOK_READER, artifact_check_keys
+
 from app.domain.task_lifecycle.attachment_coverage import aggregate_attachment_windows
 from app.domain.task_lifecycle.goal_review_models import reviews_at_delivery
 from app.domain.task_lifecycle.results import (
@@ -120,28 +122,22 @@ def runtime_file_evidence(
         data = output.get("data") if isinstance(output, dict) else None
         if (
             (row.get("tool_id"), row.get("action")) == ("employee", "execute")
-            and params.get("employee_id") == "excel-full-read-employee"
+            and params.get("employee_id") == WORKBOOK_READER
             and isinstance(input_data, dict)
             and input_data.get("file_path") in verified_files
             and isinstance(data, dict)
             and isinstance(readback := data.get("readback"), dict)
         ):
             proof = (call.get("metadata") or {}).get("verification") or {}
-            checks = proof.get("checks") or []
+            checked = artifact_check_keys(proof.get("checks") or [])
             artifacts = [
                 artifact
                 for artifact in row["receipt"].get("artifacts") or []
                 if isinstance(artifact, dict)
                 and artifact.get("metadata", {}).get("sha256") == readback.get("sha256")
-                and any(
-                    check.get("source") == "run_artifact"
-                    and check.get("status") == "passed"
-                    and (check.get("evidence") or {}).get("sha256") == readback.get("sha256")
-                    and (check.get("evidence") or {}).get("artifact_id")
-                    == artifact.get("artifact_id")
-                    for check in checks
-                    if isinstance(check, dict)
-                )
+                and isinstance(artifact.get("artifact_id"), str)
+                and isinstance(readback.get("sha256"), str)
+                and (artifact["artifact_id"], readback["sha256"]) in checked
             ]
             if len(artifacts) == 1:
                 if source := _file_source(readback, origin="verified_workbook_readback"):

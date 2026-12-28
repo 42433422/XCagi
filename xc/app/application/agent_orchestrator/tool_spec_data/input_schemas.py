@@ -25,7 +25,7 @@ def _native_groups():
     # The named definitions keep original schema objects shared across aliases.
     catalog = _loads(_input_schemas())
     shared = catalog.pop("shared")
-    return shared, {
+    return {
         name: {
             (tool, action): shared[row] if isinstance(row, str) else row
             for tool, action, row in entries
@@ -34,7 +34,7 @@ def _native_groups():
     }
 
 
-_shared, _groups = _native_groups()
+_groups = _native_groups()
 _host = _groups["host"]
 _employee = _host["employee", "execute"]["properties"]["input"]["properties"]
 _employee["assignments"]["items"] = EmployeeAssignment.model_json_schema()
@@ -85,17 +85,6 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
     **_groups["desktop"],
 }
 
-_PRODUCTS_DELETE_INPUT = _shared["products_delete"]
-_PRINT_TEST_INPUT = _shared["print_test"]
-_SYSTEM_MAINTENANCE_DELETE_DATABASE_BACKUP_INPUT = _shared["database_backup"]
-_EXCEL_TOOLKIT_VIEW_INPUT = _shared["excel_toolkit_view"]
-_EXCEL_TOOLKIT_MERGED_INPUT = _shared["excel_toolkit_merged"]
-_DOCUMENT_TEMPLATE_INGEST_INPUT = _shared["document_template_ingest"]
-_SALES_QUOTE_INPUT = _shared["sales_quote"]
-_MEMORY_V2_REJECT_INPUT = _shared["memory_v2_reject"]
-_OCR_RECOGNIZE_INPUT = _shared["ocr_recognize"]
-_OCR_EXTRACT_INPUT = _shared["ocr_extract"]
-
 _SHIPMENT_PRODUCTS_SCHEMA = deepcopy(
     _SPECIAL_INPUT_SCHEMAS[("shipment_records", "create")]["properties"]["products"]
 )
@@ -107,18 +96,14 @@ _COMPUTER_REQUEST = _SPECIAL_INPUT_SCHEMAS[("desktop_automation", "computer_exec
 for _action in ("computer_result", "computer_stop"):
     _SPECIAL_INPUT_SCHEMAS[("desktop_automation", _action)]["properties"]["request_id"] = _COMPUTER_REQUEST
 
-del _shared, _groups
+del _groups
 
 
 def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
     """Bind the current host policies to fresh, ordered workbook contracts."""
     from xcagi_core import workbook_schemas
 
-    from app.domain.workbook_write_contract import (
-        WORKBOOK_READER,
-        WORKBOOK_WRITE_INPUT,
-        WORKBOOK_WRITER,
-    )
+    from app.domain.workbook_write_contract import workbook_employee_conditions
 
     catalog = _loads(workbook_schemas())
     schemas = {}
@@ -137,24 +122,6 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
         schemas[("excel_analysis", action)] = schema
 
     employee = deepcopy(_SPECIAL_INPUT_SCHEMAS[("employee", "execute")])
-    read_input = {
-        "type": "object",
-        "anyOf": [
-            {"required": [key], "properties": {key: {"type": "string", "minLength": 1}}}
-            for key in ("upload_id", "file_path", "path", "excel_path")
-        ],
-    }
-    employee["allOf"] = [
-        {
-            "if": {
-                "anyOf": [
-                    {"required": [key], "properties": {key: {"const": identity}}}
-                    for key in ("employee_id", "pack_id", "tool_name", "id")
-                ]
-            },
-            "then": {"required": ["input"], "properties": {"input": contract}},
-        }
-        for identity, contract in ((WORKBOOK_WRITER, WORKBOOK_WRITE_INPUT), (WORKBOOK_READER, read_input))
-    ]
+    employee["allOf"] = workbook_employee_conditions()
     schemas[("employee", "execute")] = employee
     return schemas

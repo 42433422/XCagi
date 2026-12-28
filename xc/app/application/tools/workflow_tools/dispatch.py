@@ -134,6 +134,10 @@ def execute_registered_workflow_tool(
         from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable
 
         return _run_awaitable(search(params, runtime_context))
+    if tool_id == "douyin":
+        from app.application.tools.douyin_tools import run_tool_sync
+
+        return run_tool_sync(action, params, runtime_context)
     if tool_id in {"market", "delivery"}:
         from app.application.tools.platform_read import execute_platform_read
         from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable

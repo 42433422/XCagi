@@ -17,6 +17,7 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS as RECOVERABLE_ERROR
 
 from .employee_specialized_tools_employee_map import EMPLOYEE_TOOLS as EMPLOYEE_TOOLS
 from .employee_specialized_tools_provider_catalog import _LLM_ENV_KEYS as _LLM_ENV_KEYS
+from .employee_specialized_tools_provider_catalog import _LLM_SECRET_KEYS as _LLM_SECRET_KEYS
 from .employee_specialized_tools_provider_catalog import _MODEL_PRICES as _MODEL_PRICES
 from .employee_specialized_tools_provider_catalog import _PROVIDER_PROFILES as _PROVIDER_PROFILES
 from .employee_tools import (
@@ -77,9 +78,6 @@ _DUTY_ROSTER = _FHD_ROOT / "config" / "duty_roster.json"
 _DEFAULT_API_BASE = os.environ.get("XCAGI_EMPLOYEE_API_BASE", "http://127.0.0.1:5102")
 _DEFAULT_TIMEOUT = 120
 _CODE_WRITE_TOOLS_LAZY: frozenset[str] | None = None
-_LLM_SECRET_KEYS = frozenset(
-    k for k in _LLM_ENV_KEYS if "API_KEY" in k or "PAT" in k or "SECRET" in k
-)
 
 
 async def _run_cmd(

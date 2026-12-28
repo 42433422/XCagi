@@ -535,11 +535,11 @@ export function getIndustryQuickButtons(industryId: string): IndustryQuickButton
   return [...getIndustryPreset(industryId).quickButtons]
 }
 
-/** 识别历史会话中的欢迎语（兼容旧版考勤文案） */
+/** 识别历史会话中的欢迎语（兼容旧版业务助手与考勤文案） */
 export function isIndustryWelcomePlainText(plain: string): boolean {
   const t = String(plain || '').trim()
   if (!t) return false
-  if (t.startsWith('您好！我是您的智能考勤助手')) return true
+  if (t.startsWith('你好，我是小C') || t.startsWith('您好！我是您的智能考勤助手')) return true
   for (const id of [...listIndustryPresetIdList(), ...LEGACY_PRESET_IDS]) {
     if (t.startsWith(getIndustryPreset(id).welcomeIntro)) return true
   }
@@ -548,11 +548,12 @@ export function isIndustryWelcomePlainText(plain: string): boolean {
 
 export function getIndustryWelcomeMarkdown(industryId: string): string {
   const p = getIndustryPreset(industryId)
-  const bullets = p.welcomeBullets
+  const acts = p.welcomeBullets
+    .map((b) => String(b || '').trim())
+    .filter(Boolean)
     .slice(0, 2)
-    .map((b) => `- ${b}`)
-    .join('\n')
-  return `${p.welcomeIntro}\n${bullets}\n请说出需求。`
+  const scope = acts.length ? acts.join('、') : '查数据、做单据'
+  return `你好，我是小C，你的AI同事。像${scope}这类事都可以直接跟我说，你想先做什么？`
 }
 
 export function manifestIndustryFromPreset(presetId: string): Record<string, unknown> {

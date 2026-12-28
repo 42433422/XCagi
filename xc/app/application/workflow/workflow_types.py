@@ -9,8 +9,9 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import WorkflowSchedule, plan_order
+from xcagi_core import WorkflowSchedule, plan_profile
 
+from app.application.agent_orchestrator.run_model_support import record_layout
 from app.domain.task_lifecycle.tool_schema_values import type_matches
 
 RiskLevel = Literal["low", "medium", "high"]
@@ -301,13 +302,18 @@ def database_restore_error(plan: PlanGraph) -> str | None:
     return None
 
 
-def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
+def plan_graph_profile(plan: PlanGraph) -> tuple[list[int], str | None, int, int]:
+    """Validate once and report order, error, distinct edges and critical path length."""
     for field_name in ("plan_id", "intent", "nodes"):
         if not getattr(plan, field_name):
-            return [], f"{field_name} 不能为空"
+            return [], f"{field_name} 不能为空", 0, 0
     if error := database_restore_error(plan):
-        return [], error
-    return plan_order(plan.nodes)
+        return [], error, 0, 0
+    return plan_profile(plan.nodes)
+
+
+def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
+    return plan_graph_profile(plan)[:2]
 
 
 def workflow_schedule(
@@ -347,33 +353,24 @@ def step_plan_nodes(plan: PlanGraph) -> tuple[list[WorkflowNode], str | None]:
     return [plan.nodes[i] for i in order], error
 
 
+# Bind the persisted order once. Malformed nodes and missing branch targets
+# must fail closed instead of silently shortening an approved graph.
+_SNAPSHOT = ("snapshot", copy.deepcopy)
+_BRANCH = record_layout(Branch, "target", target=("required", None), condition=_SNAPSHOT)
+_NODE = record_layout(
+    WorkflowNode, "node_id", risk=("convert", normalize_workflow_risk),
+    params=_SNAPSHOT, depends_on=("snapshot_list", list), next=("literal", None), branches=("plan_nodes", _BRANCH),
+)
+_PLAN = record_layout(
+    PlanGraph, ("plan_id", "intent", "todo_steps", "risk_level", "metadata", "nodes"),
+    metadata=_SNAPSHOT, todo_steps=("snapshot_list", list), risk_level=("convert", normalize_workflow_risk),
+    nodes=("plan_nodes", _NODE),
+)
+
+
 def plan_to_dict(plan: PlanGraph) -> dict[str, Any]:
-    """把 ``PlanGraph`` 序列化为可 JSON 持久化的 dict（供跨会话续跑存库）。"""
-    return {
-        "plan_id": plan.plan_id,
-        "intent": plan.intent,
-        "todo_steps": list(plan.todo_steps),
-        "risk_level": plan.risk_level,
-        "metadata": copy.deepcopy(plan.metadata),
-        "nodes": [
-            {
-                "node_id": n.node_id,
-                "tool_id": n.tool_id,
-                "action": n.action,
-                "params": copy.deepcopy(n.params),
-                "risk": n.risk,
-                "idempotent": n.idempotent,
-                "description": n.description,
-                "depends_on": list(n.depends_on),
-                "next": n.next,
-                "branches": [
-                    {"target": b.target, "condition": copy.deepcopy(b.condition)}
-                    for b in n.branches
-                ],
-            }
-            for n in plan.nodes
-        ],
-    }
+    """Detach the durable snapshot from mutable input, approval and routing data."""
+    return _PLAN.dump(plan)
 
 
 def plan_fingerprint(plan: PlanGraph) -> str:
@@ -398,36 +395,7 @@ def plan_from_dict(data: dict[str, Any] | PlanGraph | None) -> PlanGraph | None:
         return None
     if isinstance(data, PlanGraph):
         return copy.deepcopy(data)
-    # A restored graph must not share nested approval, input or routing evidence
-    # with its persisted snapshot. All consumers use this same decoder.
-    data = copy.deepcopy(data)
-    nodes: list[WorkflowNode] = []
-    for n in data.get("nodes") or []:
-        nodes.append(
-            WorkflowNode(
-                node_id=str(n.get("node_id") or ""),
-                tool_id=str(n.get("tool_id") or ""),
-                action=str(n.get("action") or ""),
-                params=dict(n.get("params") or {}),
-                risk=normalize_workflow_risk(n.get("risk")),
-                idempotent=bool(n.get("idempotent", False)),
-                description=str(n.get("description") or ""),
-                depends_on=list(n.get("depends_on") or []),
-                next=n.get("next"),
-                branches=[
-                    Branch(target=b["target"], condition=dict(b.get("condition") or {}))
-                    for b in n.get("branches") or []
-                ],
-            )
-        )
-    return PlanGraph(
-        plan_id=str(data.get("plan_id") or ""),
-        intent=str(data.get("intent") or ""),
-        todo_steps=list(data.get("todo_steps") or []),
-        risk_level=normalize_workflow_risk(data.get("risk_level")),
-        metadata=dict(data.get("metadata") or {}),
-        nodes=nodes,
-    )
+    return _PLAN.restore(copy.deepcopy(data))
 
 
 def _validate_run_reference(reference: Any) -> None:

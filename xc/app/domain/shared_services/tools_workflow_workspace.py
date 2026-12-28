@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any, cast
 
+from xcagi_core import employee_payload, requested_employee
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -401,13 +403,7 @@ def _registered_router_employee(
         transferred = dispatch_automation(params, runtime_context)
         if transferred is not None:
             return transferred
-    employee_id = str(
-        params.get("employee_id")
-        or params.get("pack_id")
-        or params.get("tool_name")
-        or params.get("id")
-        or ""
-    ).strip()
+    employee_id = requested_employee(params)
     status = build_employee_tools_status()
     installed = status.get("employee_pack_tools") or []
     if not employee_id and user_message:
@@ -439,12 +435,7 @@ def _registered_router_employee(
     ).strip()
     if not task:
         return {"success": False, "message": "缺少 task：请说明要让员工执行什么任务。"}
-    input_data = params.get("input") if isinstance(params.get("input"), dict) else {}
-    payload = dict(input_data or {})
-    for key, value in params.items():
-        if key in {"employee_id", "pack_id", "tool_name", "id", "task", "user_request", "input"}:
-            continue
-        payload.setdefault(key, value)
+    payload = employee_payload(params)
     for key in (
         "invoke_mode",
         "mode",

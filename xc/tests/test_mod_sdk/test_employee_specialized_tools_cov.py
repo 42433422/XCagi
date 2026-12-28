@@ -1219,18 +1219,21 @@ class TestWriteFile:
     async def test_oserror(self, tmp_path):
         ws = tmp_path / "workspace"
         ws.mkdir()
-        write_bytes = Path.write_bytes
+        original_open = os.open
+        target = ws.resolve() / "file.txt"
 
-        def fail_target_write(path, data):
-            if path == ws / "file.txt":
+        def fail_target_open(path, flags, *args, **kwargs):
+            if path == target and flags & os.O_CREAT:
                 raise OSError("no space")
-            return write_bytes(path, data)
+            return original_open(path, flags, *args, **kwargs)
 
-        with patch.object(Path, "write_bytes", fail_target_write):
+        with patch.object(os, "open", fail_target_open):
             r = await tool_write_file(
                 {"confirm": True, "path": "file.txt", "content": "x"},
                 {"workspace_root": str(ws)},
             )
+        assert not target.exists()
+        assert r["execution"] == {"outcome": "unknown", "committed": None}
         assert r["ok"] is False
 
     async def test_default_workspace_root(self, tmp_path):

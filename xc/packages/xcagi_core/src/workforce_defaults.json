@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "tiers": [
+    {"id": "assistant", "rank": 1, "label": "数字生命体", "persona_shared": true, "can_call": ["super"]},
+    {"id": "super", "rank": 2, "label": "超级员工", "persona_shared": false, "can_call": ["platform"]},
+    {"id": "platform", "rank": 3, "label": "平台员工", "persona_shared": true, "can_call": []}
+  ],
+  "assistants": {
+    "xiaoc": {
+      "id": "xiaoc",
+      "tier": "assistant",
+      "display_name": "小C",
+      "short_name": "小C",
+      "avatar_letter": "C",
+      "brief": "企业数字生命体，提供智能对话与员工协作入口",
+      "management_display": {"display_name": "小X", "avatar_letter": "X", "brief": "修茈科技内部数字生命体"},
+      "consult_title_suffix": "咨询",
+      "persona": {"shared_engine": true, "fixed_identity_name": true, "identity_brief": ""},
+      "conversation_surfaces": {"desktop": [{"id": "floating", "label": "悬浮窗"}, {"id": "sidebar", "label": "侧栏智能对话", "route": "chat"}], "mutual_exclusive": true}
+    }
+  },
+  "super_employees": {
+    "claude-super-employee": {"id": "claude-super-employee", "tier": "super", "display_name": "超级员工-Claude", "display_tool": "Claude", "avatar_letter": "超"},
+    "codex-super-employee": {"id": "codex-super-employee", "tier": "super", "display_name": "超级员工-Codex", "display_tool": "Codex", "avatar_letter": "超"},
+    "cursor-super-employee": {"id": "cursor-super-employee", "tier": "super", "display_name": "超级员工-Cursor", "display_tool": "Cursor", "avatar_letter": "超"},
+    "trae-super-employee": {"id": "trae-super-employee", "tier": "super", "display_name": "超级员工-Trae", "display_tool": "Trae", "avatar_letter": "超"}
+  },
+  "factory_employees": {
+    "claude-factory-employee": {"id": "claude-factory-employee", "tier": "super", "scope": "factory", "visibility": "internal", "display_name": "工厂员工-Claude", "display_tool": "Claude", "avatar_letter": "厂"},
+    "codex-factory-employee": {"id": "codex-factory-employee", "tier": "super", "scope": "factory", "visibility": "internal", "display_name": "工厂员工-Codex", "display_tool": "Codex", "avatar_letter": "厂"},
+    "cursor-factory-employee": {"id": "cursor-factory-employee", "tier": "super", "scope": "factory", "visibility": "internal", "display_name": "工厂员工-Cursor", "display_tool": "Cursor", "avatar_letter": "厂"},
+    "trae-factory-employee": {"id": "trae-factory-employee", "tier": "super", "scope": "factory", "visibility": "internal", "display_name": "工厂员工-Trae", "display_tool": "Trae", "avatar_letter": "厂"}
+  },
+  "contact_kinds": {
+    "assistant": {"label": "数字生命体", "is_employee_tier": false, "tier": "assistant"},
+    "super": {"label": "超级员工", "is_employee_tier": true, "tier": "super"},
+    "platform": {"label": "平台员工", "is_employee_tier": true, "tier": "platform"},
+    "dedicated_cs": {"label": "专属客服", "is_employee_tier": false, "sides": ["enterprise"]}
+  },
+  "surfaces": {
+    "desktop": {"enterprise": ["platform", "super", "dedicated_cs"], "admin": []},
+    "mobile": {"enterprise": ["assistant", "dedicated_cs", "platform", "super"], "admin": ["assistant", "platform", "super"]}
+  }
+}

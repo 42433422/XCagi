@@ -254,6 +254,8 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     assert "MODSTORE_INSECURE_EMPTY_JWT" not in script
     assert ".[web,knowledge,evolution-metrics,governance,llm-router]" in script
     assert '"$BUILD_ROOT/xc/packages/retort_engine"' in script
+    assert '"$BUILD_ROOT/xc/packages/xcagi_core"' in script
+    assert "from xcagi_core import autonomy_requirement, employee_risk, aggregate_risk" in script
     assert '"$BUILD_ROOT/xc/packages/xcagi_common"' in script
     assert (
         "retort-engine[evolution]>=0.4.0,<0.5"

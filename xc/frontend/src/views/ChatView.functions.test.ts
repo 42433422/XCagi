@@ -36,6 +36,7 @@ const mockChatSendMessage = vi.fn(async () => undefined)
 const isLoadingRef = ref(false)
 const messagesRef = ref<any[]>([])
 const currentTaskRef = ref<any>(null)
+const taskListRef = ref<any[]>([])
 const showHistoryRef = ref(false)
 const activeModIdRef = ref('')
 const mockModsStore = {
@@ -49,6 +50,7 @@ function resetMockRefs() {
   isLoadingRef.value = false
   messagesRef.value = []
   currentTaskRef.value = null
+  taskListRef.value = []
   showHistoryRef.value = false
 }
 
@@ -61,7 +63,7 @@ const mockChatViewApi = {
   isStreamingReply: { value: false },
   isExecuting: { value: false },
   latestAssistantPush: { value: null },
-  taskList: { value: [] },
+  taskList: taskListRef,
   filteredTaskList: { value: [] },
   activeTaskId: { value: '' },
   expandedTaskIds: { value: [] },
@@ -673,16 +675,57 @@ describe('ChatView functions – inputPlaceholder computed', () => {
 
 describe('ChatView task panel layout', () => {
   beforeEach(() => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false, media: query, onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    }))
     setActivePinia(createPinia())
     vi.clearAllMocks()
     localStorage.clear()
     resetMockRefs()
   })
 
-  it('always reserves the side panel for the task/conversation switcher', async () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('collapses the empty side panel by default and expands on toggle', async () => {
+    const { wrapper } = await mountChatView()
+    expect(wrapper.findComponent({ name: 'ChatSidePanel' }).exists()).toBe(false)
+    expect(wrapper.find('.chat-pane-handle-slot').exists()).toBe(false)
+    const toggle = wrapper.get('[data-tutorial-id="chat-side-panel-toggle"]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+
+    await toggle.trigger('click')
+    await nextTick()
+    expect(wrapper.findComponent({ name: 'ChatSidePanel' }).exists()).toBe(true)
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+
+    await toggle.trigger('click')
+    await nextTick()
+    expect(wrapper.findComponent({ name: 'ChatSidePanel' }).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('reopens a manually collapsed panel when another task arrives', async () => {
+    taskListRef.value = [{ id: 'old', status: 'completed' }]
+    const { wrapper } = await mountChatView()
+    const toggle = wrapper.get('[data-tutorial-id="chat-side-panel-toggle"]')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    taskListRef.value = [{ id: 'old', status: 'completed' }, { id: 'new', status: 'running' }]
+    await nextTick()
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('shows the side panel when there is an active task', async () => {
+    currentTaskRef.value = { id: 'task-1', title: '补发订单' }
     const { wrapper } = await mountChatView()
     expect(wrapper.findComponent({ name: 'ChatSidePanel' }).exists()).toBe(true)
-    expect(wrapper.find('.chat-pane-handle-slot').exists()).toBe(true)
+    expect(wrapper.get('[data-tutorial-id="chat-side-panel-toggle"]').attributes('aria-expanded')).toBe('true')
     wrapper.unmount()
   })
 })

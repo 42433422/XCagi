@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import copy
 import math
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
+
+from xcagi_core import event_delta, revision_failures, revision_features
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
@@ -19,6 +22,7 @@ from app.domain.task_lifecycle.hierarchy import MAX_DEPTH, MAX_NODES, MAX_REVISI
 DECISIONS_KEY = "replanning_decisions"
 POLICY_KEY = "runtime_planning_policy"
 CRITIC_KEY = "replanning_critic_pin"
+_CRITIC_FIELDS = ("purpose", "feature_schema", "policy_version", "weights_sha256")
 PROTOCOL = "xcmax.replanning-decision.v1"
 FEATURE_SCHEMA = "xcmax.replanning-state.v1"
 STRATEGIES = ("direct", "serial", "parallel", "rolling", "defer")
@@ -35,10 +39,6 @@ def _number(value: Any) -> float | None:
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         return None
     return float(value)
-
-
-def _ratio(value: float | None, denominator: float | None) -> float:
-    return min(1.0, value / denominator) if value is not None and denominator else 0.0
 
 
 def _accounting_settled(run: Any) -> bool:
@@ -70,9 +70,6 @@ def _before_state(run: Any, previous: dict | None, at: str) -> dict:
     runtime = run.metadata.get("xiaox_runtime") or {}
     calls = runtime.get("calls") or {}
     nodes = (previous or {}).get("nodes") or {}
-    budget = _number(run.metadata.get("ai_cost_budget_units"))
-    spent = _number(run.metadata.get("ai_cost_units_total"))
-    reserved = _number(run.metadata.get("reserved_cost_units"))
     active_seconds = _number(runtime.get("active_seconds"))
     active_started = _number(runtime.get("active_started_at"))
     event_time = datetime.fromisoformat(at).timestamp()
@@ -95,10 +92,11 @@ def _before_state(run: Any, previous: dict | None, at: str) -> dict:
         }
         for key, call in sorted(calls.items())
     }
-    states = [
+    states = Counter(
         str((row.get("receipt") or {}).get("status") or row.get("status") or row.get("state") or "")
         for row in calls.values()
-    ]
+    )
+    waiting = ("waiting_approval", "waiting_auth", "waiting_user", "blocked")
     counts = {
         "nodes": len(nodes),
         "atomic": sum(row.get("kind") == "atomic" for row in nodes.values()),
@@ -106,12 +104,9 @@ def _before_state(run: Any, previous: dict | None, at: str) -> dict:
         "maximum_depth": (previous or {}).get("quality", {}).get("maximum_depth", 0),
         "calls": len(calls),
         "verified_calls": sum(row["verified"] for row in snapshots.values()),
-        "failed_calls": sum(state == "failed" for state in states),
-        "unknown_calls": sum(state in {"unknown", "outcome_unknown"} for state in states),
-        "waiting_calls": sum(
-            state in {"waiting_approval", "waiting_auth", "waiting_user", "blocked"}
-            for state in states
-        ),
+        "failed_calls": states["failed"],
+        "unknown_calls": states["unknown"] + states["outcome_unknown"],
+        "waiting_calls": sum(states[key] for key in waiting),
         "model_calls": len(run.llm_calls),
         "allowed_actions": len(runtime.get("allowed_actions") or []),
     }
@@ -121,10 +116,10 @@ def _before_state(run: Any, previous: dict | None, at: str) -> dict:
         "calls": snapshots,
         "calls_sha256": canonical_digest(calls),
         "counts": counts,
-        "budget_units": budget,
-        "spent_units": spent,
+        "budget_units": _number(run.metadata.get("ai_cost_budget_units")),
+        "spent_units": _number(run.metadata.get("ai_cost_units_total")),
         "accounting_settled": _accounting_settled(run),
-        "reserved_units": reserved,
+        "reserved_units": _number(run.metadata.get("reserved_cost_units")),
         "active_seconds": active_seconds,
         "deadline_at": _number(runtime.get("deadline_at")),
     }
@@ -132,26 +127,7 @@ def _before_state(run: Any, previous: dict | None, at: str) -> dict:
 
 def _features(state: dict) -> list[float]:
     """Versioned structural inputs; missing accounting stays explicit in state."""
-    counts = state["counts"]
-    calls = max(1, counts["calls"])
-    return [
-        _ratio(state["plan_version"], MAX_REVISIONS),
-        _ratio(counts["nodes"], MAX_NODES),
-        _ratio(counts["composite"], MAX_NODES),
-        _ratio(counts["atomic"], MAX_NODES),
-        _ratio(counts["maximum_depth"], MAX_DEPTH),
-        _ratio(counts["calls"], 1024),
-        _ratio(counts["verified_calls"], calls),
-        _ratio(counts["failed_calls"], calls),
-        _ratio(counts["unknown_calls"], calls),
-        _ratio(counts["waiting_calls"], calls),
-        float(state["budget_units"] is not None and state["budget_units"] > 0),
-        _ratio(state["spent_units"], state["budget_units"]),
-        _ratio(state["reserved_units"], state["budget_units"]),
-        _ratio(counts["allowed_actions"], 256),
-        _ratio(counts["model_calls"], 1024),
-        _ratio(state["active_seconds"], 3570),
-    ]
+    return revision_features(state, (MAX_REVISIONS, MAX_NODES, MAX_DEPTH))
 
 
 def current_replanning_features(run: Any) -> list[float]:
@@ -166,14 +142,9 @@ def pin_replanning_critic(run: Any, advice: dict | None) -> None:
         validate_replanning_critic_pin(run.metadata[CRITIC_KEY])
         return
     # A legacy plan without a pin cannot adopt a new policy halfway through.
-    identity = (
-        None
-        if run.metadata.get(DECISIONS_KEY) or not advice
-        else {
-            key: advice[key]
-            for key in ("purpose", "feature_schema", "policy_version", "weights_sha256")
-        }
-    )
+    identity = None
+    if advice and not run.metadata.get(DECISIONS_KEY):
+        identity = {key: advice[key] for key in _CRITIC_FIELDS}
     body = {"protocol": "xcmax.replanning-critic-pin.v1", "identity": identity}
     pin = {**body, "sha256": canonical_digest(body)}
     validate_replanning_critic_pin(pin)
@@ -191,7 +162,7 @@ def validate_replanning_critic_pin(pin: Any) -> None:
     identity = pin["identity"]
     if identity is not None and (
         not isinstance(identity, dict)
-        or set(identity) != {"purpose", "feature_schema", "policy_version", "weights_sha256"}
+        or set(identity) != set(_CRITIC_FIELDS)
         or identity["purpose"] != "replanning"
         or identity["feature_schema"] != FEATURE_SCHEMA
         or not isinstance(identity["policy_version"], str)
@@ -222,6 +193,7 @@ def decision_for_revision(
     runtime = run.metadata.get("xiaox_runtime") or {}
     state = _before_state(run, previous, event.created_at)
     policy = run.metadata.get(POLICY_KEY) or {}
+    previous_nodes = (previous or {}).get("nodes", {})
     body = {
         "protocol": PROTOCOL,
         "purpose": "replanning",
@@ -249,9 +221,7 @@ def decision_for_revision(
         "after_version": plan["version"],
         "parent_node_id": proposal["parent_node_id"],
         "changed_node_ids": sorted(
-            key
-            for key, value in plan["nodes"].items()
-            if value != (previous or {}).get("nodes", {}).get(key)
+            key for key, value in plan["nodes"].items() if value != previous_nodes.get(key)
         ),
         "selected_strategy": proposal["strategy"],
         "action_space": list(STRATEGIES),
@@ -298,26 +268,26 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     from app.domain.task_lifecycle.replanning_outcomes import preserve_local_outcomes
 
     preserve_local_outcomes(run, previous, cas=cas)
-    _preserve_policy(run, previous, cas=cas)
-    old_pin = previous.metadata.get(CRITIC_KEY) if previous else None
-    pin = run.metadata.get(CRITIC_KEY)
+    prior = previous.metadata if previous else {}
     if not cas:
-        if old_pin is None:
-            run.metadata.pop(CRITIC_KEY, None)
-        else:
-            run.metadata[CRITIC_KEY] = copy.deepcopy(old_pin)
-    elif old_pin is not None and pin != old_pin:
+        for key in (POLICY_KEY, CRITIC_KEY, DECISIONS_KEY):
+            if key in prior and (key == DECISIONS_KEY or prior[key] is not None):
+                run.metadata[key] = copy.deepcopy(prior[key])
+            else:
+                run.metadata.pop(key, None)
+        return
+    _preserve_policy(run, previous)
+    old_pin = prior.get(CRITIC_KEY)
+    pin = run.metadata.get(CRITIC_KEY)
+    if old_pin is not None and pin != old_pin:
         raise ValueError("inflight replanning critic pin cannot change")
     elif pin is not None:
         validate_replanning_critic_pin(pin)
         if old_pin is None:
-            old_events = {event.event_id for event in previous.events} if previous else set()
             events = [
                 event
-                for event in run.events
-                if event.event_id not in old_events
-                and event.event_type == "runtime.replanning_critic.pinned"
-                and event.data.get("pin_sha256") == pin["sha256"]
+                for event in event_delta(previous, run, "runtime.replanning_critic.pinned")
+                if event.data.get("pin_sha256") == pin["sha256"]
             ]
             if (
                 previous is None
@@ -325,23 +295,12 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
                 or (previous.metadata.get(DECISIONS_KEY) and pin.get("identity") is not None)
             ):
                 raise ValueError("replanning critic pin requires original pre-decision CAS")
-    old = previous.metadata.get(DECISIONS_KEY, []) if previous else []
+    old = prior.get(DECISIONS_KEY, [])
     incoming = run.metadata.get(DECISIONS_KEY, [])
-    if not cas:
-        if previous and DECISIONS_KEY in previous.metadata:
-            run.metadata[DECISIONS_KEY] = copy.deepcopy(old)
-        else:
-            run.metadata.pop(DECISIONS_KEY, None)
-        return
-    if not isinstance(incoming, list) or incoming[: len(old)] != old or len(incoming) < len(old):
+    if not isinstance(incoming, list) or incoming[: len(old)] != old:
         raise ValueError("original replanning decisions cannot change")
     new = incoming[len(old) :]
-    old_events = {event.event_id for event in previous.events} if previous else set()
-    revisions = [
-        event
-        for event in run.events
-        if event.event_type == "runtime.hierarchy.revised" and event.event_id not in old_events
-    ]
+    revisions = event_delta(previous, run, "runtime.hierarchy.revised")
     if not new:
         if revisions:
             raise ValueError("new hierarchy revision requires frozen replanning evidence")
@@ -349,8 +308,11 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     if previous is None or len(new) != 1 or len(revisions) != 1:
         raise ValueError("replanning evidence requires one original plan CAS")
     row = new[0]
-    event = next((event for event in run.events if event.event_id == row.get("event_id")), None)
-    if event is None or event is not revisions[0]:
+    event = revisions[0]
+    sequence = next(
+        (i for i, item in enumerate(run.events, 1) if item.event_id == row.get("event_id")), 0
+    )
+    if not sequence or run.events[sequence - 1] is not event:
         raise ValueError("replanning decision is missing its original host event")
     expected = decision_for_revision(
         previous,
@@ -358,9 +320,7 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         run.metadata.get("runtime_hierarchy") or {},
         event.data.get("proposal") or {},
         event,
-        event_sequence=next(
-            i for i, item in enumerate(run.events, 1) if item.event_id == event.event_id
-        ),
+        event_sequence=sequence,
     )
     if row != expected or any(
         event.data.get(key) != row[key] for key in ("decision_id", "decision_sha256")
@@ -404,15 +364,9 @@ def _validate_policy(policy: Any) -> None:
         raise ValueError("frozen planning instructions digest mismatch")
 
 
-def _preserve_policy(run: Any, previous: Any, *, cas: bool) -> None:
+def _preserve_policy(run: Any, previous: Any) -> None:
     old = previous.metadata.get(POLICY_KEY) if previous else None
     incoming = run.metadata.get(POLICY_KEY)
-    if not cas:
-        if old is not None:
-            run.metadata[POLICY_KEY] = copy.deepcopy(old)
-        else:
-            run.metadata.pop(POLICY_KEY, None)
-        return
     if old is not None:
         if old != incoming:
             raise ValueError("inflight planning policy cannot change")
@@ -422,13 +376,10 @@ def _preserve_policy(run: Any, previous: Any, *, cas: bool) -> None:
         prior_runtime = (previous.metadata.get("xiaox_runtime") or {}) if previous else {}
         if previous is None or prior_runtime.get("thread_id") or prior_runtime.get("calls"):
             raise ValueError("planning policy must be frozen before execution")
-        old_events = {event.event_id for event in previous.events}
         matching = [
             event
-            for event in run.events
-            if event.event_id not in old_events
-            and event.event_type == "runtime.planning_policy.bound"
-            and event.data.get("policy_sha256") == incoming["sha256"]
+            for event in event_delta(previous, run, "runtime.planning_policy.bound")
+            if event.data.get("policy_sha256") == incoming["sha256"]
         ]
         if len(matching) != 1:
             raise ValueError("planning policy requires the original host event")
@@ -449,14 +400,13 @@ def replanning_summary(run: Any) -> dict:
         first, last = _number(before), _number(after)
         return last - first if first is not None and last is not None and last >= first else None
 
+    failures = revision_failures(run.events, [row["event_sequence"] for row in rows]) if rows else []
+    root = {"accounting_settled": root_settled, "spent_units": total, "active_seconds": active}
     for index, row in enumerate(rows):
         before = row.get("before_state") or {}
         following = rows[index + 1] if index + 1 < len(rows) else None
-        end = following.get("before_state") if following else {}
-        settled = before.get("accounting_settled") is True and (
-            end.get("accounting_settled") is True if following else root_settled
-        )
-        sequence = following["event_sequence"] if following else len(run.events) + 1
+        end = following.get("before_state") if following else root
+        settled = before.get("accounting_settled") is True and end.get("accounting_settled") is True
         events = [
             {
                 "event_ref": canonical_digest(event.event_id),
@@ -464,27 +414,14 @@ def replanning_summary(run: Any) -> dict:
                 "error_code": event.data.get("error_code"),
                 "evidence_level": "HOST_OBSERVATION",
             }
-            for ordinal, event in enumerate(run.events, 1)
-            if row["event_sequence"] < ordinal < sequence
-            and event.event_type
-            in {
-                "tool.failed",
-                "run.failed",
-                "tool.permission_denied",
-                "runtime.goal.verification.failed",
-            }
+            for event in failures[index]
         ]
         intervals[row["decision_id"]] = {
-            "cost_units": delta(
-                before.get("spent_units"), end.get("spent_units") if following else total
-            )
-            if settled
-            else None,
+            "cost_units": delta(before.get("spent_units"), end.get("spent_units"))
+            if settled else None,
             "accounting_settled": settled,
             "cost_basis": "settled_accounting_increment_not_causal_strategy_cost",
-            "active_seconds": delta(
-                before.get("active_seconds"), end.get("active_seconds") if following else active
-            ),
+            "active_seconds": delta(before.get("active_seconds"), end.get("active_seconds")),
             "scope": "disjoint_revision_interval",
             "from_event_id": row["event_id"],
             "to_event_id": following["event_id"] if following else None,

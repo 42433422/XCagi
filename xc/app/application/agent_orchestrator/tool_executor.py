@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 import math
-import os
 import time
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from xcagi_core import tool_return, tool_settlement
+from xcagi_core import QUERY_IDENTITY_FIELDS as _QUERY_IDENTITY_FIELDS
+from xcagi_core import (
+    bind_tool_arguments,
+    employee_scope_matches,
+    executor_receipt,
+    requires_sql_tenant,
+    reviewed_query_policy,
+    tool_claim_route,
+    tool_dispatch_route,
+    tool_failure_policy,
+    tool_query_route,
+    tool_settlement,
+    tool_write_policy,
+)
 
 from app.application.agent_orchestrator.param_references import (
     UNRESOLVED_CODE,
@@ -25,6 +37,7 @@ from app.application.agent_orchestrator.tool_spec import (
 )
 from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
+    plan_admission_receipt,
 )
 from app.application.tool_execution_deadline import (
     invocation_deadline,
@@ -32,67 +45,20 @@ from app.application.tool_execution_deadline import (
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.domain.task_lifecycle.results import (
+    StepOutputs,
     execution_result_facts,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     execution_result_requires_reconciliation,
 )
 from app.request_active_mod_ctx import without_request_active_mod
+from app.utils.deployment import env_flag
 from app.utils.operational_errors import (
     BOUNDARY_ERRORS,
     RECOVERABLE_ERRORS,
     operational_failure_category,
 )
 from app.utils.path_io.json_records import canonical_digest
-
-_SQL_TENANT_SCOPED_TOOL_IDS = frozenset(
-    {
-        "business_db",
-        "customers",
-        "products",
-        "materials",
-        "sales",
-        "reports",
-        "inventory",
-        "shipment_records",
-        "shipment_orders",
-        "document_template",
-        "purchase",
-        # Upload reads and imports restore the original tenant in background runs.
-        "excel_analysis",
-        "excel_join_compare",
-        # 导入会按当前租户写入客户/产品/订单，同样需要恢复租户。
-        "import_excel_to_database",
-        "elt_import",
-        "finance",
-        "employee",
-    }
-)
-
-
-_PRODUCT_READ_ACTIONS = frozenset({("products", "exists"), ("products", "query")})
-_CUSTOMER_READ_ACTIONS = frozenset({("customers", "query")})
-_SHIPMENT_READ_ACTIONS = frozenset({("shipment_records", "query"), ("shipment_records", "list")})
-_OWNED_READ_ACTIONS = _PRODUCT_READ_ACTIONS | _CUSTOMER_READ_ACTIONS | _SHIPMENT_READ_ACTIONS
-_REVIEWED_QUERY_ACTIONS = (
-    frozenset({("finance", "ledger_query"), ("inventory", "query_transactions")})
-    | _OWNED_READ_ACTIONS
-)
-_QUERY_IDENTITY_FIELDS = frozenset(
-    {
-        "tenant_id",
-        "user_id",
-        "actor_id",
-        "mod_id",
-        "active_mod_id",
-        "_runtime_context",
-        "_actor_authorization",
-        "_mod_authorization",
-        "local_user_id",
-        "authenticated_local_user_id",
-    }
-)
-
 
 _NOT_STARTED = {"success": False, "retryable": False, "execution_status": "not_started"}
 _UNKNOWN = {
@@ -108,6 +74,14 @@ _UNKNOWN_MESSAGES = {
 }
 
 
+def _tool_failure(error_code: str, **details: Any) -> dict[str, Any]:
+    return {"success": False, "error_code": error_code, **details}
+
+
+def _not_started(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    return {**_NOT_STARTED, "error_code": code, "message": message, **extra}
+
+
 def _unknown_receipt(result: dict[str, Any]) -> bool:
     return (
         execution_result_outcome_unknown(result, include_execution=True)
@@ -116,13 +90,7 @@ def _unknown_receipt(result: dict[str, Any]) -> bool:
 
 
 def _query_failure(code: str) -> dict[str, Any]:
-    return {
-        "success": False,
-        "error_code": code,
-        "outcome": "unknown",
-        "retryable": False,
-        "message": "查询未能在已授权数据范围内完成",
-    }
+    return _tool_failure(code, outcome="unknown", retryable=False, message="查询未能在已授权数据范围内完成")
 
 
 def _reviewed_query_tenant(
@@ -139,37 +107,24 @@ def _reviewed_query_tenant(
         actor = _bound_actor(context)
     except AgentModAuthorizationError:
         return None, _query_failure("tool_identity_required")
-    if _QUERY_IDENTITY_FIELDS.intersection(params):
+    if not _QUERY_IDENTITY_FIELDS.isdisjoint(params):
         return None, _query_failure("tool_identity_override")
     if spec is None:
         return None, _query_failure("tool_contract_unavailable")
-    if (spec.tool_id, spec.action) in _OWNED_READ_ACTIONS or (
-        (spec.tool_id, spec.action) == ("business_db", "read")
-        and params.get("entity") == "products"
-    ):
+    reviewed, permission, _ = reviewed_query_policy(
+        spec.tool_id, spec.action, params.get("entity") == "products"
+    )
+    if not reviewed:
+        return None, _query_failure("tool_contract_unavailable")
+    if permission is not None:
         try:
-            permission = (
-                "customer.view"
-                if (spec.tool_id, spec.action) in _CUSTOMER_READ_ACTIONS
-                else (
-                    "shipment.view"
-                    if (spec.tool_id, spec.action) in _SHIPMENT_READ_ACTIONS
-                    else "product.view"
-                )
-            )
             tenant = check_owned_business_permission(actor, permission)
             if str(context.get("tenant_id")) != str(tenant):
                 return None, _query_failure("tool_scope_unavailable")
         except HTTPException:
             return None, _query_failure("tool_permission_denied")
-    elif (spec.tool_id, spec.action) in {
-        ("finance", "ledger_query"),
-        ("inventory", "query_transactions"),
-    }:
-        if spec.permission not in get_auth_service().get_user_permissions(actor):
-            return None, _query_failure("tool_permission_denied")
-    else:
-        return None, _query_failure("tool_contract_unavailable")
+    elif spec.permission not in get_auth_service().get_user_permissions(actor):
+        return None, _query_failure("tool_permission_denied")
     # _bound_actor verifies the signed execution tenant. Never choose an ambient
     # or default tenant to turn a hidden/empty result into confirmed absence.
     tenant_text = str(context.get("tenant_id") or "")
@@ -230,7 +185,7 @@ def _execute_catalog(
         verify_catalog_action,
     )
 
-    if _QUERY_IDENTITY_FIELDS.intersection(step.params) or any(
+    if not _QUERY_IDENTITY_FIELDS.isdisjoint(step.params) or any(
         k.startswith("_catalog") for k in context
     ):
         return _query_failure("catalog_identity_override")
@@ -290,11 +245,9 @@ def _employee_runtime_gate_denial(
     employee_bound = bool(context.get("_employee_gate_contract"))
     if not parent_id and not employee_bound:
         return None
-    denied = {
-        **_NOT_STARTED,
-        "error_code": "employee_gate_denied",
-        "message": "原员工工具或工作空间授权无法恢复，未执行本次操作",
-    }
+    denied = _not_started(
+        "employee_gate_denied", "原员工工具或工作空间授权无法恢复，未执行本次操作"
+    )
     try:
         from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 
@@ -314,83 +267,33 @@ def _employee_runtime_gate_denial(
             plan = (current.metadata.get("plan") or {}) if current else {}
             binding = plan.get("metadata") or {}
             if binding.get("employee_continuity_protocol") == CANONICAL_PROTOCOL:
-                original_step = (
-                    next(
-                        (
-                            item
-                            for item in current.steps
-                            if item.step_id == context.get("step_id")
-                            and item.node_id == context.get("node_id")
-                        ),
-                        None,
-                    )
-                    if current
-                    else None
-                )
-                original_call = (
-                    validate_tool_call(
-                        original_step.tool_id, original_step.action, original_step.params
-                    )
-                    if original_step is not None
-                    else None
+                original_step = next((
+                    item for item in current.steps
+                    if item.step_id == context.get("step_id") and item.node_id == context.get("node_id")
+                ), None)
+                if original_step is None:
+                    return denied
+                original_call = validate_tool_call(
+                    original_step.tool_id, original_step.action, original_step.params
                 )
                 if (
-                    current is None
-                    or binding.get("source") != SOURCE
+                    binding.get("source") != SOURCE
                     or current.metadata.get("plan_sha256") != canonical_digest(plan)
                     or binding.get("employee_id") != context.get("employee_id")
-                    or binding.get("employee_gate_contract")
-                    != context.get("_employee_gate_contract")
-                    or original_call is None
+                    or binding.get("employee_gate_contract") != context.get("_employee_gate_contract")
                     or not original_call.ok
-                    or (
-                        original_call.tool_id,
-                        original_call.action,
-                        original_call.normalized_params
-                        or (original_step.params if original_step else {}),
-                    )
+                    or (original_call.tool_id, original_call.action, original_call.normalized_params or original_step.params)
                     != (tool_id, action, params)
                 ):
                     return denied
                 parent = current
                 allowed_actions = binding.get("runtime_allowed_actions")
         if allowed_actions is None:
-            if parent is None or parent.metadata.get("runtime_type") != "xiaox":
-                return denied if employee_bound else None
-            if not parent.metadata.get("runtime_gate_required"):
+            if parent is None or parent.metadata.get("runtime_type") != "xiaox" or not parent.metadata.get("runtime_gate_required"):
                 return denied if employee_bound else None
             allowed_actions = parent.metadata.get("runtime_allowed_actions")
-        if parent is None:
-            return denied
         original = parent.metadata.get("runtime_context") or {}
-        if (
-            parent.status in {"cancelled", "failed", "completed", "unknown"}
-            or any(
-                context.get(key) != original.get(key)
-                for key in (
-                    "user_id",
-                    "local_user_id",
-                    "tenant_id",
-                    "mod_id",
-                    "active_mod_id",
-                    "_actor_authorization",
-                    "_mod_authorization",
-                    "workspace_root",
-                    "employee_id",
-                    "employee_tool_allowlist",
-                    "_employee_gate_contract",
-                )
-            )
-            or any(
-                original.get(key) is not None and context.get(key) != original.get(key)
-                for key in (
-                    "session_id",
-                    "conversation_id",
-                    "_conversation_revision",
-                    "workspace_id",
-                )
-            )
-        ):
+        if not employee_scope_matches(parent.status, context, original):
             return denied
         from app.application.employee_runtime.agent import restore_xiaox_employee_gate
 
@@ -421,11 +324,7 @@ def _validate_local_mutation_input(
 
         items = params.get("items") or []
         if not items:
-            return {
-                "success": False,
-                "error_code": "PRODUCTS_REQUIRED",
-                "message": "产品列表不能为空",
-            }
+            return _tool_failure("PRODUCTS_REQUIRED", message="产品列表不能为空")
         try:
             validate_shipment_products(items)
         except ShipmentQuantityValidationError as exc:
@@ -497,11 +396,7 @@ class AgentToolExecutor:
         )
         if blocked:
             # Plan mode is enforced here, not by the model, so no other entry can bypass it.
-            return {
-                **_NOT_STARTED,
-                "error_code": "execution_mode_plan_blocked",
-                "message": blocked,
-            }
+            return _not_started("execution_mode_plan_blocked", blocked)
         tenant = context_for_limit.get("tenant_id") or context_for_limit.get("user_id") or "shared"
         endpoint = f"agent-tool:{step.tool_id}.{step.action}"
         try:
@@ -509,184 +404,131 @@ class AgentToolExecutor:
             admission = check_rate_limit(str(tenant), endpoint, max_requests=120, window_seconds=60)
         except RateLimitBackendError:
             return _pre_dispatch_refusal(
-                {
-                    "success": False,
-                    "error_code": "tool_rate_limit_backend_unavailable",
-                    "retryable": True,
-                    "execution_status": "not_started",
-                    "message": "工具限流服务暂不可用，本次操作未执行。",
-                }
+                _not_started(
+                    "tool_rate_limit_backend_unavailable",
+                    "工具限流服务暂不可用，本次操作未执行。",
+                    retryable=True,
+                )
             )
         if not admission.get("allowed", True):
             return _pre_dispatch_refusal(
-                {
-                    "success": False,
-                    "error_code": "tool_rate_limited",
-                    "retryable": True,
-                    "execution_status": "not_started",
-                    "retry_after": max(1, int(admission.get("retry_after") or 60)),
-                    "message": "该工具调用过于频繁，请稍后再试。",
-                }
+                _not_started(
+                    "tool_rate_limited",
+                    "该工具调用过于频繁，请稍后再试。",
+                    retryable=True,
+                    retry_after=max(1, int(admission.get("retry_after") or 60)),
+                )
             )
         from app.application.facades.tools_facade import execute_registered_workflow_tool
 
-        raw_params = dict(step.params or {})
-        client_identity = bool(_QUERY_IDENTITY_FIELDS.intersection(raw_params))
-        params = dict(raw_params)
+        params = dict(step.params or {})
+        client_identity = not _QUERY_IDENTITY_FIELDS.isdisjoint(params)
+        client_ids = "ids" in params
         deadline = (runtime_context or {}).get("deadline_monotonic")
         if isinstance(deadline, (int, float)) and time.monotonic() > float(deadline):
-            return {
-                "success": False,
-                "error_code": "tool_timeout_unknown",
-                "outcome": "unknown",
-                "retryable": False,
-                "execution_status": "timeout",
-                "message": _UNKNOWN_MESSAGES["tool_timeout_unknown"],
-            }
+            return _tool_failure(
+                "tool_timeout_unknown",
+                outcome="unknown",
+                retryable=False,
+                execution_status="timeout",
+                message=_UNKNOWN_MESSAGES["tool_timeout_unknown"],
+            )
         if (runtime_context or {}).get("cancel_requested") is True:
-            return {
-                "success": False,
-                "error_code": "tool_cancelled",
-                "retryable": False,
-                "execution_status": "cancelled",
-                "message": "工具调用已取消",
-            }
+            return _tool_failure(
+                "tool_cancelled",
+                retryable=False,
+                execution_status="cancelled",
+                message="工具调用已取消",
+            )
         spec = get_tool_action_spec(step.tool_id, step.action)
-        schema_properties: set[str] = set()
-        if spec is not None and isinstance(spec.input_schema, dict):
-            raw_properties = spec.input_schema.get("properties")
-            if isinstance(raw_properties, dict):
-                schema_properties = {str(key) for key in raw_properties}
-        for control_key in (
-            "skip_approval",
-            "auto_approve",
-            "approved",
-            "permission",
-            "permissions",
-            "system_prompt",
-            "employee_tool_allowlist",
-            "_actor_authorization",
-            "tenant_id",
-            "user_id",
-        ):
-            # Dataset tools declare tenant_id as a scoped business field.
-            # Identity fields that are not in the tool schema stay stripped.
-            if control_key in {"tenant_id", "user_id"} and control_key in schema_properties:
-                continue
-            params.pop(control_key, None)
         context = dict(runtime_context or {})
-        required = (
-            set((spec.input_schema or {}).get("required") or []) if spec is not None else set()
-        )
-        if "user_id" in required and context.get("user_id") not in (None, ""):
-            params["user_id"] = str(context["user_id"])
-        if "tenant_id" in required and context.get("tenant_id") not in (None, ""):
-            params["tenant_id"] = context["tenant_id"]
+        bind_tool_arguments(params, spec.input_schema if spec is not None else None, context)
         leftover = unresolved_placeholders(
             host_reference_params(step.tool_id, step.action, params)[0]
         )
         if leftover:
-            return {
-                "success": False,
-                "error_code": UNRESOLVED_CODE,
-                "message": "参数包含未解析的占位符，已拒绝执行：" + "、".join(leftover)[:200],
-                "tool_id": step.tool_id,
-                "action": step.action,
-            }
+            return _tool_failure(
+                UNRESOLVED_CODE,
+                message="参数包含未解析的占位符，已拒绝执行：" + "、".join(leftover)[:200],
+                tool_id=step.tool_id,
+                action=step.action,
+            )
         validation = validate_tool_call(step.tool_id, step.action, params)
         if not validation.ok:
             return _pre_dispatch_refusal(
-                {
-                    "success": False,
-                    "error_code": validation.error_code,
-                    "message": validation.message,
-                    "tool_id": validation.tool_id,
-                    "action": validation.action,
-                }
+                _tool_failure(
+                    validation.error_code,
+                    message=validation.message,
+                    tool_id=validation.tool_id,
+                    action=validation.action,
+                )
             )
         if validation.normalized_params is not None:
             params = validation.normalized_params
+        tool, spec = validation.tool_id, validation.spec
         authorized_spec = None
         expected_schema = context.get("tool_schema_digest")
         if expected_schema is not None:
             from app.application.capability_catalog import authorized_tool_specs
 
-            action_key = (validation.tool_id, validation.action)
+            action_key = (tool, validation.action)
             authorized_spec = (
                 authorized_tool_specs(
                     context,
                     include_aiopen=True,
-                    specs={action_key: validation.spec} if validation.spec is not None else {},
+                    specs={action_key: spec} if spec is not None else {},
                 ).get(action_key)
                 if "_actor_authorization" in context
-                else validation.spec
+                else spec
             )
             if authorized_spec is None or expected_schema != authorized_spec.schema_digest:
                 return _pre_dispatch_refusal(
-                    {
-                        **_NOT_STARTED,
-                        "error_code": "schema_changed",
-                        "message": "原调用发现的工具契约已变化，本次未执行，请重新读取契约。",
-                    }
+                    _not_started(
+                        "schema_changed", "原调用发现的工具契约已变化，本次未执行，请重新读取契约。"
+                    )
                 )
-            if (
-                validation.spec is None
-                or authorized_spec.input_schema != validation.spec.input_schema
-            ):
+            if spec is None or authorized_spec.input_schema != spec.input_schema:
                 valid, message = validate_schema_object(authorized_spec.input_schema, params)
                 if not valid:
                     return _pre_dispatch_refusal(
-                        {
-                            "success": False,
-                            "error_code": "schema_validation_failed",
-                            "execution_status": "not_started",
-                            "message": message,
-                        }
+                        _tool_failure(
+                            "schema_validation_failed",
+                            execution_status="not_started",
+                            message=message,
+                        )
                     )
-        if validation.spec is not None and validation.spec.availability == "aiopen":
+        if spec is not None and spec.availability == "aiopen":
             from app.application.aiopen.agent_bridge import supports_aiopen_step
 
             # Only the bound screen bridge exists in this worker. Other AIOPEN
             # catalog actions still require their separate authorized entry.
-            if validation.tool_id != "aiopen" or not supports_aiopen_step(validation.action):
-                return {
-                    **_NOT_STARTED,
-                    "error_code": "tool_entry_unsupported",
-                    "message": "此工具需通过已授权的 AIOPEN 入口执行",
-                }
+            if tool != "aiopen" or not supports_aiopen_step(validation.action):
+                return _not_started(
+                    "tool_entry_unsupported", "此工具需通过已授权的 AIOPEN 入口执行"
+                )
         guard_policy = str((runtime_context or {}).get("mutation_policy") or "")
-        guard_action = validation.action or step.action
-        call_read_only = bool(validation.spec and validation.spec.is_read_only_call(params))
-        if not call_read_only:
-            if guard_policy in {"block", "model_only"} or (
-                guard_policy == "allow_once"
-                and (validation.tool_id, guard_action)
-                not in {("customers", "batch_delete"), ("products", "batch_delete")}
-            ):
-                return {
-                    "success": False,
-                    "error_code": "mutation_blocked",
-                    "message": "当前轮次未授权该写入。",
-                }
+        action = validation.action or step.action
+        call_read_only = bool(spec and spec.is_read_only_call(params))
+        blocked, guarded_batch = tool_write_policy(guard_policy, tool, action)
+        if not call_read_only and blocked:
+            return _tool_failure("mutation_blocked", message="当前轮次未授权该写入。")
         from app.application.agent_orchestrator.tool_permission import (
+            _fingerprint,
             actor_tool_denial,
             approval_execution_denial,
+            begin_idempotent_replay,
+            classify_http_status,
+            finish_idempotent_replay,
+            reject_empty_business_result,
         )
 
         denied = actor_tool_denial(
-            validation.tool_id,
-            validation.action or step.action,
-            dict(runtime_context or {}),
-            params,
-            resolved_spec=authorized_spec or validation.spec,
+            tool, action, runtime_context, params, resolved_spec=authorized_spec or spec
         )
         if denied is not None:
             return denied
         approval_denied = approval_execution_denial(
-            validation.tool_id,
-            validation.action or step.action,
-            dict(runtime_context or {}),
-            managed_write=not call_read_only,
+            tool, action, runtime_context, managed_write=not call_read_only
         )
         if approval_denied is not None:
             return approval_denied
@@ -695,64 +537,42 @@ class AgentToolExecutor:
             development_preflight,
         )
 
-        if (validation.tool_id, validation.action) == (
-            "employee",
-            "execute",
-        ) and development_action(params)[1]:
+        if (tool, validation.action) == ("employee", "execute") and development_action(params)[1]:
             runtime_context, development_denied = development_preflight(
                 step, dict(runtime_context or {})
             )
             if development_denied is not None:
                 return _pre_dispatch_refusal(development_denied)
-        employee_denied = _employee_runtime_gate_denial(
-            validation.tool_id, validation.action or step.action, params, context
-        )
+        employee_denied = _employee_runtime_gate_denial(tool, action, params, context)
         if employee_denied is not None:
             return employee_denied
-        refusal = _validate_local_mutation_input(validation.tool_id, guard_action, params)
+        refusal = _validate_local_mutation_input(tool, action, params)
         if refusal is not None:
             return _pre_dispatch_refusal(refusal)
-        if validation.tool_id == "catalog_products_v1":
+        if tool == "catalog_products_v1":
             return _execute_catalog(step, params, dict(runtime_context or {}))
-        business_db_read = (validation.tool_id, validation.action) == (
-            "business_db",
-            "read",
+        reviewed_query, strip_hints, override = tool_query_route(
+            tool, validation.action, params.get("entity") == "products", client_identity, client_ids
         )
-        reviewed_query = (
-            validation.tool_id,
-            validation.action,
-        ) in _REVIEWED_QUERY_ACTIONS or (business_db_read and params.get("entity") == "products")
-        if client_identity and (
-            reviewed_query
-            or validation.tool_id.startswith("mod__")
-            or (business_db_read and "ids" in raw_params)
-        ):
+        if override:
             return _query_failure("tool_identity_override")
         query_tenant = None
         if reviewed_query:
-            query_tenant, denied = _reviewed_query_tenant(
-                validation.spec, params, dict(runtime_context or {})
-            )
+            query_tenant, denied = _reviewed_query_tenant(spec, params, dict(runtime_context or {}))
             if denied is not None:
                 return denied
-        params["_runtime_context"] = dict(runtime_context or {})
         from app.application.agent_orchestrator.business_write_guard import owns_elt_step
 
-        if not owns_elt_step(params["_runtime_context"]):
-            params["_runtime_context"].pop("durable_elt_batch", None)
-        if (
-            validation.tool_id,
-            validation.action,
-        ) in _OWNED_READ_ACTIONS or business_db_read:
+        runtime = params["_runtime_context"] = dict(runtime_context or {})
+        if not owns_elt_step(runtime):
+            runtime.pop("durable_elt_batch", None)
+        if strip_hints:
             for hint in ("service_source", "route_module"):
-                params["_runtime_context"].pop(hint, None)
-        action = validation.action or step.action
-        runtime_tenant_raw = params["_runtime_context"].get("tenant_id")
+                runtime.pop(hint, None)
+        runtime_tenant_raw = runtime.get("tenant_id")
         runtime_tenant_id: int | None = query_tenant
-        if (
-            execution_tool_identity(step.tool_id, action, params)[0] in _SQL_TENANT_SCOPED_TOOL_IDS
-            or (validation.tool_id, action) == ("products", "batch_delete")
-        ) and runtime_tenant_raw not in (None, ""):
+        adapter = execution_tool_identity(step.tool_id, action, params)[0]
+        if requires_sql_tenant(adapter, tool, action) and runtime_tenant_raw not in (None, ""):
             try:
                 if isinstance(runtime_tenant_raw, bool) or not str(runtime_tenant_raw).isdigit():
                     raise ValueError
@@ -760,13 +580,12 @@ class AgentToolExecutor:
                 if runtime_tenant_id <= 0:
                     raise ValueError
             except (TypeError, ValueError):
-                return {
-                    "success": False,
-                    "error_code": "invalid_tenant_context",
-                    "message": "任务租户上下文无效，已拒绝执行工具",
-                    "tool_id": validation.tool_id,
-                    "action": action,
-                }
+                return _tool_failure(
+                    "invalid_tenant_context",
+                    message="任务租户上下文无效，已拒绝执行工具",
+                    tool_id=tool,
+                    action=action,
+                )
 
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
             EltCheckpointWorkerExited,
@@ -791,70 +610,52 @@ class AgentToolExecutor:
             with (
                 (
                     without_request_active_mod()
-                    if (validation.tool_id, action) == ("inventory", "query_transactions")
+                    if (tool, action) == ("inventory", "query_transactions")
                     else nullcontext()
                 ),
                 agent_mod_execution_scope(params["_runtime_context"].get("_mod_authorization")),
                 scope,
             ):
-                if validation.tool_id == "document_template":
+                if tool == "document_template":
                     from app.application.template_mutation_receipt import template_execution_denial
 
                     denied_template = template_execution_denial(step, params["_runtime_context"])
                     if denied_template is not None:
                         return denied_template
-                from app.application.agent_orchestrator.tool_permission import (
-                    _fingerprint,
-                    begin_idempotent_replay,
-                    finish_idempotent_replay,
-                )
 
                 context_key = str(params["_runtime_context"].get("idempotency_key") or "").strip()
                 client_key = str(params.get("idempotency_key") or "").strip()
-                if (
-                    not (context_key or client_key)
-                    and validation.spec is not None
-                    and not call_read_only
-                ):
+                claim = tool_claim_route(
+                    tool,
+                    action,
+                    bool(context_key or client_key),
+                    call_read_only,
+                    bool(spec.idempotent) if spec is not None else None,
+                )
+                if claim == "reject":
                     return _pre_dispatch_refusal(
-                        {
-                            **_NOT_STARTED,
-                            "error_code": "task_identity_required",
-                            "message": "写操作缺少稳定的业务调用标识，本次未执行。",
-                        }
+                        _not_started(
+                            "task_identity_required", "写操作缺少稳定的业务调用标识，本次未执行。"
+                        )
                     )
-                idem_key, replay = (
-                    begin_idempotent_replay(
+                if claim != "skip":
+                    idem_key, replay = begin_idempotent_replay(
                         params["_runtime_context"],
-                        validation.tool_id,
+                        tool,
                         action,
                         params,
-                        validated_read_only=call_read_only if validation.spec is not None else None,
+                        validated_read_only=call_read_only if spec is not None else None,
                     )
-                    if (validation.tool_id, action) != ("conversation_history", "read")
-                    and (
-                        client_key
-                        or context_key
-                        or (validation.spec is not None and validation.spec.idempotent)
-                    )
-                    else ("", None)
-                )
-                if replay is not None:
-                    return replay
-                from app.application.customer_creation_receipt import customer_creation_claim
+                    if replay is not None:
+                        return replay
+                receipt_scope = nullcontext()
+                if idem_key and claim == "customer":
+                    from app.application.customer_creation_receipt import customer_creation_claim
 
-                receipt_scope = (
-                    customer_creation_claim(
+                    receipt_scope = customer_creation_claim(
                         idem_key, _fingerprint(params), str(runtime_tenant_id or "")
                     )
-                    if idem_key and (validation.tool_id, action) == ("customers", "create")
-                    else nullcontext()
-                )
-                if (
-                    idem_key
-                    and validation.tool_id == "document_template"
-                    and action in {"create", "update", "delete"}
-                ):
+                elif idem_key and claim == "template":
                     from app.application.template_mutation_receipt import template_mutation_claim
 
                     receipt_scope = template_mutation_claim(
@@ -868,7 +669,7 @@ class AgentToolExecutor:
                         receipt_scope,
                         model_rate_limit_scope(params["_runtime_context"]),
                         surface_invocation_scope(
-                            validation.tool_id,
+                            tool,
                             action,
                             {
                                 key: value
@@ -878,82 +679,78 @@ class AgentToolExecutor:
                             params["_runtime_context"],
                         ),
                     ):
-                        guarded_batch = (validation.tool_id, action) in {
-                            ("customers", "batch_delete"),
-                            ("products", "batch_delete"),
-                        } and params["_runtime_context"].get("mutation_policy") == "allow_once"
-                        if guarded_batch:
+                        route, opens_effect = tool_dispatch_route(
+                            step.tool_id,
+                            reviewed_query,
+                            call_read_only,
+                            guarded_batch
+                            and params["_runtime_context"].get("mutation_policy") == "allow_once",
+                        )
+                        if route == "guarded":
                             from app.application.workflow.guarded_batch_delete import (
                                 execute_guarded_batch_delete,
                             )
 
                             scopes = params["_runtime_context"].get("_bulk_preview_scopes")
-                            digest = (
-                                scopes.get(validation.tool_id) if isinstance(scopes, dict) else None
-                            )
+                            digest = scopes.get(tool) if isinstance(scopes, dict) else None
                             if not isinstance(digest, str) or not digest:
-                                return {
-                                    "success": False,
-                                    "error_code": "preview_required",
-                                    "message": "删除范围未确认，请重新预览。",
-                                }
+                                return _tool_failure("preview_required", message="删除范围未确认，请重新预览。")
                             params["_runtime_context"]["_bulk_preview_scope"] = {
-                                "tool": validation.tool_id,
+                                "tool": tool,
                                 "digest": digest,
                             }
+                        if opens_effect:
                             from app.application.agent_orchestrator.task_dispatcher import (
                                 note_open_effect,
                             )
 
+                            # Idempotency does not prove another worker can see a local receipt.
                             note_open_effect(str(context.get("run_id") or ""), step.step_id)
+                        if route == "guarded":
                             result = execute_guarded_batch_delete(
-                                tool_id=validation.tool_id, action=action, params=params
+                                tool_id=tool, action=action, params=params
                             )
+                        elif route == "reviewed":
+                            result = _dispatch_reviewed_query(step.tool_id, action, params)
                         else:
-                            if not call_read_only:
-                                from app.application.agent_orchestrator.task_dispatcher import (
-                                    note_open_effect,
-                                )
-
-                                # An idempotent contract does not prove a different
-                                # worker can see this node's local tool receipt.
-                                note_open_effect(str(context.get("run_id") or ""), step.step_id)
-                            if reviewed_query:
-                                result = _dispatch_reviewed_query(step.tool_id, action, params)
-                            elif step.tool_id.startswith("mod__") and not call_read_only:
-                                result = execute_registered_workflow_tool(
-                                    step.tool_id, action, params, managed_mod_write=True
-                                )
-                            else:
-                                result = execute_registered_workflow_tool(
-                                    step.tool_id, action, params
-                                )
+                            options = {"managed_mod_write": True} if route == "mod_write" else {}
+                            result = execute_registered_workflow_tool(
+                                step.tool_id, action, params, **options
+                            )
                 except (WorkerLeaseLost, EltCheckpointWorkerExited, TimeoutError):
                     raise
-                except RECOVERABLE_ERRORS as exc:
+                except BOUNDARY_ERRORS as exc:
                     failure = failure_details(
                         exc,
                         read_only=call_read_only,
                         uncertain=invocation_requires_reconciliation(),
                     )
+                    if not isinstance(exc, RECOVERABLE_ERRORS):
+                        # Persist the same read/write failure before the task logs the error.
+                        result = {
+                            "success": False,
+                            "error_code": "tool_exception",
+                            "error_type": type(exc).__name__,
+                            "message": "工具执行失败",
+                            **failure,
+                        }
+                        if idem_key:
+                            finish_idempotent_replay(idem_key, result)
+                        raise
                     category = operational_failure_category(exc)
-                    if failure["retryable"] and category != "transient":
+                    reconcile = failure["reconciliation_required"]
+                    code, strategy, suppress_retry = tool_failure_policy(
+                        category, failure["retryable"], reconcile
+                    )
+                    if suppress_retry:
                         failure.update(retryable=False, recovery_action="stop")
                     result = {
                         "success": False,
-                        "error_code": "tool_unavailable"
-                        if failure["retryable"]
-                        else "tool_exception",
+                        "error_code": code,
                         "message": "工具执行失败",
                         "exception_type": type(exc).__name__,
-                        "failure_category": "unknown_side_effects"
-                        if failure["reconciliation_required"]
-                        else category,
-                        "recovery_strategy": "reconcile"
-                        if failure["reconciliation_required"]
-                        else "retry"
-                        if failure["retryable"]
-                        else "stop",
+                        "failure_category": "unknown_side_effects" if reconcile else category,
+                        "recovery_strategy": strategy,
                         **failure,
                     }
                     if failure["retryable"]:
@@ -966,24 +763,6 @@ class AgentToolExecutor:
                         if idem_key:
                             finish_idempotent_replay(idem_key, result)
                         raise
-                except BOUNDARY_ERRORS as exc:
-                    # Preserve the same failure in the durable claim before the
-                    # task boundary logs the programming error. A read failure
-                    # must not leave a contradictory unknown write receipt.
-                    result = {
-                        "success": False,
-                        "error_code": "tool_exception",
-                        "error_type": type(exc).__name__,
-                        "message": "工具执行失败",
-                        **failure_details(
-                            exc,
-                            read_only=call_read_only,
-                            uncertain=invocation_requires_reconciliation(),
-                        ),
-                    }
-                    if idem_key:
-                        finish_idempotent_replay(idem_key, result)
-                    raise
                 finally:
                     if idem_key and not isinstance(result, dict):
                         finish_idempotent_replay(
@@ -991,27 +770,21 @@ class AgentToolExecutor:
                             {**_UNKNOWN, "error_code": "tool_execution_interrupted"},
                         )
         except AgentModAuthorizationError as exc:
-            return {
-                "success": False,
-                "error_code": "mod_authorization_invalid",
-                "message": str(exc),
-                "tool_id": validation.tool_id,
-                "action": action,
-            }
+            return _tool_failure(
+                "mod_authorization_invalid",
+                message=str(exc),
+                tool_id=tool,
+                action=action,
+            )
         if not isinstance(result, dict):
             return {
                 **_UNKNOWN,
                 "error_code": "tool_result_not_object",
                 "message": "工具返回值必须是 object",
-                "tool_id": validation.tool_id,
+                "tool_id": tool,
                 "action": action,
                 "raw_result_type": type(result).__name__,
             }
-        from app.application.agent_orchestrator.tool_permission import (
-            classify_http_status,
-            finish_idempotent_replay,
-            reject_empty_business_result,
-        )
 
         status_code = result.get("status_code", result.get("http_status"))
         try:
@@ -1024,14 +797,11 @@ class AgentToolExecutor:
             if refused_retry:
                 result["retryable"] = False
             result.update(recovery_decision(result))
-        empty = reject_empty_business_result(
-            result,
-            action="read" if call_read_only else action,
-        )
+        empty = reject_empty_business_result(result, action="read" if call_read_only else action)
         if empty is not None:
             result = {**empty, "outcome": "unknown", "reconciliation_required": True}
 
-        output_validation = validate_tool_result(validation.tool_id, action, result)
+        output_validation = validate_tool_result(tool, action, result)
         if not output_validation.ok:
             # A completed read with an invalid response is a contract failure.
             # Mutations and any pre-existing uncertainty must retain their claim.
@@ -1041,17 +811,16 @@ class AgentToolExecutor:
                 or _unknown_receipt(result)
                 or execution_result_requires_reconciliation(result)
             )
-            result = {
-                "success": False,
-                "error_code": output_validation.error_code,
-                "message": output_validation.message,
-                "tool_id": output_validation.tool_id,
-                "action": output_validation.action,
-                "raw_success": result.get("success"),
-                "raw_message": result.get("message") or result.get("error"),
-                "raw_error_code": result.get("error_code"),
-                "output_keys": sorted(str(key) for key in result.keys()),
-            }
+            result = _tool_failure(
+                output_validation.error_code,
+                message=output_validation.message,
+                tool_id=output_validation.tool_id,
+                action=output_validation.action,
+                raw_success=result.get("success"),
+                raw_message=result.get("message") or result.get("error"),
+                raw_error_code=result.get("error_code"),
+                output_keys=sorted(str(key) for key in result.keys()),
+            )
             if requires_reconciliation:
                 result.update(_UNKNOWN)
 
@@ -1079,46 +848,32 @@ class AgentToolExecutor:
         if no_input is not None:
             result = no_input
         success = result.get("success") is True
+        pack_refusal = False
+        if not success and (step.tool_id, action) in {("employee", "execute"), ("employee", "context")}:
+            from app.application.employee_runtime.agent import PackLookupFailure
+
+            source = result.get("data")
+            pack_refusal = (
+                isinstance(source, PackLookupFailure)
+                and source.get("employee_id") == result.get("employee_id")
+                and source.get("execution") is result.get("execution")
+                and execution_result_proven_not_executed(result)
+            )
         decision = tool_settlement(
             invocation_requires_reconciliation() or result_unknown,
-            no_input is not None
+            no_input is not None or pack_refusal
             or (success and (step.tool_id, step.action) == ("enterprise_cognition", "plan")),
             call_read_only,
             success,
             facts,
         )
-        if decision == "unknown" or (
-            decision == "prove_not_executed" and not execution_result_proven_not_executed(result)
-        ):
+        if decision != "preserve":
             result = {**result, **_UNKNOWN}
         if "recovery_action" in result:
             result.update(recovery_decision(result))
         if idem_key:
             finish_idempotent_replay(idem_key, result)
         return cast("dict[str, Any]", result)
-
-
-def _normalize_timely_tool_receipt(
-    step: AgentStep, result: dict[str, Any], context: dict[str, Any]
-) -> dict[str, Any]:
-    normalized_result = normalize_tool_execution_result(step, result, context)
-    if (
-        step.tool_id == "business_db"
-        and step.action == "write"
-        and normalized_result.get("success") is True
-        and isinstance(step.params.get("payload"), dict)
-    ):
-        from app.domain.shared_services.tools_workflow_common import (
-            _remember_business_db_target,
-        )
-
-        _remember_business_db_target(
-            context,
-            str(step.params.get("entity") or ""),
-            str(step.params.get("operation") or "create"),
-            normalized_result,
-        )
-    return normalized_result
 
 
 def _expired_deadline() -> dict[str, Any]:
@@ -1145,11 +900,7 @@ def execute_with_tool_deadline(
             or isinstance(value, bool)
             or not math.isfinite(value)
         ):
-            return {
-                "success": False,
-                "error_code": "invalid_tool_retry_deadline",
-                "retryable": False,
-            }
+            return _tool_failure("invalid_tool_retry_deadline", retryable=False)
         ceiling = min(ceiling, started + value - time.time())
     deadline = min(started + timeout, ceiling)
     if deadline <= started:
@@ -1160,28 +911,20 @@ def execute_with_tool_deadline(
     file_deadlines = isinstance(executor, AgentToolExecutor) and uses_elt_file_deadlines(
         step.tool_id, step.action, step.params or {}
     )
-    context = dict(runtime_context)
-    context.update(
-        {
-            "timeout_seconds": timeout,
-            "deadline_monotonic": deadline,
-            "deadline_utc": (datetime.now(UTC) + timedelta(seconds=timeout)).isoformat(),
-        }
+    context = dict(
+        runtime_context,
+        timeout_seconds=timeout,
+        deadline_monotonic=deadline,
+        deadline_utc=(datetime.now(UTC) + timedelta(seconds=timeout)).isoformat(),
     )
     bounded = getattr(executor, "execute_with_deadline", None)
-    required = os.environ.get("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    required = env_flag("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED")
     if required and not callable(bounded):
-        return {
-            "success": False,
-            "error_code": "tool_deadline_unsupported",
-            "retryable": False,
-            "message": "工具缺少可取消/隔离的有界执行适配器，已拒绝执行",
-        }
+        return _tool_failure(
+            "tool_deadline_unsupported",
+            retryable=False,
+            message="工具缺少可取消/隔离的有界执行适配器，已拒绝执行",
+        )
     result: Any = None
     from app.application.agent_orchestrator.elt_checkpoint_recovery import EltCheckpointWorkerExited
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
@@ -1205,13 +948,9 @@ def execute_with_tool_deadline(
         with agent_mod_execution_scope(context.get("_mod_authorization")):
             pass
     except AgentModAuthorizationError as exc:
-        return {
-            **_NOT_STARTED,
-            "error_code": "mod_authorization_invalid",
-            "message": str(exc),
-            "tool_id": step.tool_id,
-            "action": step.action,
-        }
+        return _not_started(
+            "mod_authorization_invalid", str(exc), tool_id=step.tool_id, action=step.action
+        )
 
     try:
         tenant_id = (
@@ -1241,11 +980,13 @@ def execute_with_tool_deadline(
                     else executor.execute(step, runtime_context=context)
                 )
                 completed_in_time = time.monotonic() <= (ceiling if file_deadlines else deadline)
-            record_result(
+            # Keep the original receipt for timeout and uncertain-I/O evidence.
+            normalized = (
                 normalize_tool_execution_result(step, result, context)
                 if isinstance(result, dict)
                 else result
             )
+            record_result(normalized)
     except TimeoutError as exc:
         if not dispatched:
             return {
@@ -1254,22 +995,18 @@ def execute_with_tool_deadline(
                 **failure_details(exc, read_only=False, dispatched=False),
             }
     except ToolConcurrencyLimitError:
-        return {
-            "success": False,
-            "error_code": "tool_concurrency_limited",
-            "retryable": True,
-            "execution_status": "not_started",
-            "message": "工具并发已达上限，本次操作尚未开始，请稍后重试。",
-        }
+        return _not_started(
+            "tool_concurrency_limited",
+            "工具并发已达上限，本次操作尚未开始，请稍后重试。",
+            retryable=True,
+        )
     except ToolCircuitOpenError as exc:
-        return {
-            "success": False,
-            "error_code": "tool_circuit_open",
-            "retryable": True,
-            "retry_after": exc.retry_after,
-            "execution_status": "not_started",
-            "message": "该工具暂时不可用，本次操作尚未开始，请稍后重试。",
-        }
+        return _not_started(
+            "tool_circuit_open",
+            "该工具暂时不可用，本次操作尚未开始，请稍后重试。",
+            retryable=True,
+            retry_after=exc.retry_after,
+        )
     except (WorkerLeaseLost, EltCheckpointWorkerExited):
         raise
     except BOUNDARY_ERRORS as exc:
@@ -1291,25 +1028,28 @@ def execute_with_tool_deadline(
     else:
         returned = True
     uncertain_io = list(invocation.uncertain) if invocation is not None else []
-    receipt = result if isinstance(result, dict) else None
-    code = receipt.get("error_code") if receipt is not None else None
-    token = code if isinstance(code, str) and code.isascii() else ""
-    outcome = tool_return(
-        completed_in_time,
-        not returned or bool(uncertain_io),
-        completed_in_time and any(m.get("kind") == "http_timeout" for m in uncertain_io),
-        token if receipt is not None else None,
+    refusal = executor_receipt(
+        result, uncertain_io, completed_in_time, returned, StepOutputs, _UNKNOWN, _UNKNOWN_MESSAGES
     )
-    if outcome in ("receipt", "query_refusal"):
-        # Query refusals alone have no effect. Preserve all nested evidence.
-        evidence = {**result, "outcome": None} if outcome == "query_refusal" else result
-        if execution_result_outcome_unknown(evidence, include_execution=True):
-            return {**result, **_UNKNOWN}
-        return _normalize_timely_tool_receipt(step, result, context)
-    return {
-        **_UNKNOWN,
-        "error_code": outcome,
-        "reconciliation_evidence": receipt if receipt is not None else {},
-        "io_reconciliation": uncertain_io,
-        "message": _UNKNOWN_MESSAGES[outcome],
-    }
+    if refusal is not None:
+        return refusal
+    # Ordinary receipts are already normalized. Recheck live host admissions.
+    identity = step.tool_id, step.action
+    if identity in {
+        ("employee", "execute"),
+        ("enterprise_cognition", "plan"),
+    } or plan_admission_receipt(result):
+        normalized = normalize_tool_execution_result(step, result, context)
+    if identity == ("business_db", "write") and normalized.get("success") is True:
+        if isinstance(step.params.get("payload"), dict):
+            from app.domain.shared_services.tools_workflow_common import (
+                _remember_business_db_target,
+            )
+
+            _remember_business_db_target(
+                context,
+                str(step.params.get("entity") or ""),
+                str(step.params.get("operation") or "create"),
+                normalized,
+            )
+    return normalized

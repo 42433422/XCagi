@@ -4,36 +4,117 @@
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "python")]
+macro_rules! dict_field {
+    ($row:expr, $key:literal) => {{
+        let row = $row;
+        row.get_item(pyo3::intern!(row.py(), $key))?
+            .unwrap_or_else(|| row.py().None().into_bound(row.py()))
+    }};
+}
+
+pub mod actionable;
 pub mod admission;
+#[cfg(feature = "python")]
+mod arguments;
+pub mod attention;
+pub mod breaker;
+#[cfg(feature = "python")]
+mod complexity;
 #[cfg(feature = "python")]
 mod context;
 pub mod contract_samples;
+#[cfg(feature = "python")]
+mod discovery;
 pub mod dispatch;
+#[cfg(feature = "python")]
+mod dispatcher;
 pub mod employee;
+pub mod employee_catalog;
+#[cfg(feature = "python")]
+mod envelopes;
+#[cfg(feature = "python")]
+mod evaluation;
+#[cfg(feature = "python")]
+mod events;
+#[cfg(feature = "python")]
+mod evolution;
 pub mod execution;
+#[cfg(feature = "python")]
+mod executor;
+#[cfg(feature = "python")]
+mod feedback;
+#[cfg(feature = "python")]
+mod goal_admission;
+#[cfg(feature = "python")]
+mod hierarchy;
+#[cfg(feature = "python")]
+mod history;
+#[cfg(feature = "python")]
+mod host;
 pub mod input_schemas;
+#[cfg(feature = "python")]
+mod learning;
 pub mod lifecycle;
+#[cfg(feature = "python")]
+mod manifest;
 pub mod mcp;
 pub mod memory;
+pub mod memory_graph;
 #[cfg(feature = "python")]
 mod model_tools;
 pub mod outcomes;
 pub mod output_schemas;
 pub mod permission;
 pub mod plan;
+#[cfg(feature = "python")]
+mod projection;
+#[cfg(feature = "python")]
+mod provider;
+#[cfg(feature = "python")]
+mod quality;
 pub mod queue;
+#[cfg(feature = "python")]
+mod record;
 pub mod recovery;
+#[cfg(feature = "python")]
+mod relations;
 pub mod repair;
 #[cfg(feature = "python")]
 mod request;
+#[cfg(feature = "python")]
+mod review_batches;
+#[cfg(feature = "python")]
+mod review_schedule;
+mod risk;
+#[cfg(feature = "python")]
+mod rpc;
+#[cfg(feature = "python")]
+mod runtime_receipts;
 pub mod schedule;
 mod schema;
+#[cfg(feature = "python")]
+mod selection;
 mod stream;
 pub mod stuck;
+#[cfg(feature = "python")]
+mod subtasks;
 pub mod task;
 pub mod time_budget;
+#[cfg(feature = "python")]
+mod traffic;
+pub mod tutorial;
+#[cfg(feature = "python")]
+mod verification;
+#[cfg(feature = "python")]
+mod wire;
 pub mod workbook;
+pub mod workbook_write;
 pub use stream::delta_channel;
+
+fn digest_text(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
 
 // Codex app-server-protocol v2/{turn,item}.rs. Only statusless variants
 // may derive their status from the authenticated notification.
@@ -184,21 +265,64 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle::receipt_transition, m)?)?;
+    arguments::register(m)?;
+    provider::register(m)?;
+    executor::register(m)?;
+    dispatcher::register(m)?;
+    attention::register(m)?;
+    m.add_class::<breaker::BreakerWindow>()?;
+    m.add_class::<breaker::BreakerState>()?;
+    m.add_class::<discovery::CapabilityLexicon>()?;
+    m.add_class::<envelopes::ResultEnvelopes>()?;
+    events::register(m)?;
+    history::register(m)?;
+    evolution::register(m)?;
+    traffic::register(m)?;
     context::register(m)?;
     request::register(m)?;
     model_tools::register(m)?;
+    m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
+    m.add_class::<hierarchy::GoalTree>()?;
+    goal_admission::register(m)?;
+    feedback::register(m)?;
+    review_batches::register(m)?;
+    m.add_function(wrap_pyfunction!(employee_catalog::starter_templates, m)?)?;
+    m.add_function(wrap_pyfunction!(tutorial::tutorial_courses, m)?)?;
+    m.add_function(wrap_pyfunction!(tutorial::observed_tutorial_execution, m)?)?;
+    manifest::register(m)?;
+    runtime_receipts::register(m)?;
+    wire::register(m)?;
+    m.add_class::<rpc::RuntimeRouter>()?;
+    selection::register(m)?;
+    learning::register(m)?;
+    quality::register(m)?;
+    verification::register(m)?;
     workbook::register(m)?;
     input_schemas::register(m)?;
     mcp::register(m)?;
     permission::register(m)?;
+    projection::register(m)?;
+    record::register(m)?;
+    subtasks::register(m)?;
+    m.add_function(wrap_pyfunction!(execution::step_disposition, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::tool_claim_route, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::tool_dispatch_route, m)?)?;
+    m.add_function(wrap_pyfunction!(execution::tool_failure_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluation::compare_complexity, m)?)?;
+    complexity::register(m)?;
+    review_schedule::register(m)?;
+    risk::register(m)?;
     plan::register(m)?;
     repair::register(m)?;
+    relations::register(m)?;
     m.add_class::<schedule::WorkflowSchedule>()?;
     stream::register(m)?;
     m.add_function(wrap_pyfunction!(input_schemas::input_schemas, m)?)?;
     m.add_function(wrap_pyfunction!(contract_samples::contract_samples, m)?)?;
+    m.add_function(wrap_pyfunction!(contract_samples::default_fixture, m)?)?;
     m.add_function(wrap_pyfunction!(output_schemas::output_schemas, m)?)?;
     time_budget::register(m)?;
     m.add_function(wrap_pyfunction!(schema::type_matches, m)?)?;
@@ -209,9 +333,12 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_state, m)?)?;
     m.add_function(wrap_pyfunction!(task::adapted_task_transition, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch::dispatched_state, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch::xiaox_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch::cross_module_outcome, m)?)?;
+    dispatch::register(m)?;
+    m.add_function(wrap_pyfunction!(host::host_services, m)?)?;
+    m.add_function(wrap_pyfunction!(host::core_modules, m)?)?;
+    m.add_function(wrap_pyfunction!(host::ordered_mod_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(host::package_exports, m)?)?;
+
     outcomes::register(m)?;
     m.add(
         "RETRYABLE_CODES",
@@ -220,12 +347,27 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(queue::queue_claim, m)?)?;
     m.add_function(wrap_pyfunction!(queue::queue_settle, m)?)?;
     m.add_class::<memory::MemoryQuery>()?;
+    m.add_function(wrap_pyfunction!(memory_graph::memory_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_graph::merge_memory_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_graph::persy_strength, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::rank_recall, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::relation_score, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::exact_identifiers, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::exact_matches, m)?)?;
     m.add_function(wrap_pyfunction!(memory::table_batches, m)?)?;
     m.add_class::<TurnItems>()?;
     m.add_class::<TurnMessages>()?;
     m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
     admission::register(m)?;
     employee::register(m)?;
+    m.add(
+        "WORKFORCE_DEFAULTS_JSON",
+        employee_catalog::WORKFORCE_DEFAULTS,
+    )?;
+    m.add("GOAL_INSTRUCTIONS", employee_catalog::goal_instructions())?;
+    m.add_function(wrap_pyfunction!(employee_catalog::intent_catalog, m)?)?;
+    m.add("EMPLOYEE_TOOLS_JSON", employee_catalog::TOOLS)?;
+    m.add_function(wrap_pyfunction!(employee_catalog::employee_models, m)?)?;
     m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)
 }
 

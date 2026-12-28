@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import copy
 import uuid
+from dataclasses import MISSING, fields
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+
+from xcagi_core import RecordLayout, request_merge_allowed
 
 from app.utils.scalars import coerce_float as coerce_float
 from app.utils.scalars import coerce_int as coerce_int
@@ -18,12 +21,43 @@ CallStatus = Literal[
     "pending", "running", "completed", "failed", "unknown", "cancelled", "waiting_user", "blocked"
 ]
 CALL_STATUSES = frozenset(get_args(CallStatus))
+_TERMINAL = frozenset(("completed", "failed", "cancelled"))
 
 
 def normalize_call_status(value: Any, *, default: str = "unknown") -> CallStatus:
     """Unknown or future receipt states must never deserialize as success."""
     status = default if value is None else str(value).strip().lower()
     return cast("CallStatus", status if status in CALL_STATUSES else "unknown")
+
+
+def record_layout(model, first=(), **overrides):
+    """Bind constructor defaults once. Only declared persisted fields cross the boundary."""
+    columns = []
+    for item in fields(model):
+        if not item.init:
+            continue
+        key, factory = item.name, item.default_factory
+        default = "" if item.default is MISSING else item.default
+        if key in overrides:
+            rule, default = overrides[key]
+        elif factory is not MISSING:
+            rule = {dict: "dict", list: "rows"}.get(factory, "factory")
+            default = factory
+        elif isinstance(default, bool):
+            rule = "flag"
+        elif isinstance(default, int):
+            rule = "count" if default == 1 else "int"
+        else:
+            rule = ""
+        columns.append((key, rule, default))
+    keys = {key for key, _, _ in columns}
+    # An explicit field order lets the host insert computed state between persisted groups.
+    projection = first
+    if isinstance(first, str):
+        projection = [first, *(key for key, _, _ in columns if key != first)] if first else []
+    if set(projection) - keys or overrides.keys() - keys:
+        raise TypeError(f"unknown persisted field on {model.__name__}")
+    return RecordLayout(model, columns, projection)
 
 
 def _readable_plan(plan: Any, *, required: bool) -> bool:
@@ -197,9 +231,8 @@ def merge_llm_call(previous: LLMCall, incoming: LLMCall) -> LLMCall:
     ):
         raise ValueError("persisted model usage receipt cannot change")
     old_ledger, ledger = recorded_llm_usage(previous), recorded_llm_usage(incoming)
-    terminal = {"completed", "failed", "cancelled"}
-    if previous.status in terminal:
-        if incoming.status not in terminal:
+    if previous.status in _TERMINAL:
+        if incoming.status not in _TERMINAL:
             return previous
         if any(
             getattr(previous, field) != getattr(incoming, field)
@@ -226,7 +259,7 @@ def merge_llm_call(previous: LLMCall, incoming: LLMCall) -> LLMCall:
                 merged.metadata["wallet_debit"] = copy.deepcopy(incoming.metadata["wallet_debit"])
             return merged
         return previous
-    if (previous.status == "unknown" and incoming.status not in terminal) or (
+    if (previous.status == "unknown" and incoming.status not in _TERMINAL) or (
         previous.status == "running" and incoming.status == "pending"
     ):
         return previous
@@ -256,13 +289,12 @@ def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_sw
         raise ValueError("model request receipts must retain their identities")
     if any(not isinstance(row, dict) for rows in (before, incoming) for row in rows.values()):
         raise ValueError("model request receipts must be objects")
-    terminal = {"completed", "failed", "cancelled"}
 
     def held(rows):
         return sum(
             max(0, int(row.get("reserved_units") or 0))
             for row in rows.values()
-            if row.get("state") not in terminal
+            if row.get("state") not in _TERMINAL
         )
 
     # An ordinary stale save carries an older aggregate, while the model
@@ -272,96 +304,11 @@ def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_sw
     merged = copy.deepcopy(incoming)
     for request_id, original in before.items():
         candidate = incoming.get(request_id)
-        if candidate is None:
-            merged[request_id] = copy.deepcopy(original)
-            continue
-        frozen_context = ("_context_window", "_context_compact_at", "_context_input_kind")
-        if any(key in candidate and key not in original for key in frozen_context):
-            raise ValueError("historical context capacity cannot be backfilled")
-        if (
-            "_context_input_receipt" in candidate
-            and "_context_input_receipt" not in original
-            and original.get("state") in terminal
-        ):
-            raise ValueError("historical context usage cannot be backfilled")
-        for key in (
-            *frozen_context,
-            "_context_input_receipt",
-            "model",
-            "provider_id",
-            "expected_response_model",
-            "gateway_kind",
-            "request_group",
-            "attempt",
-            "started_at",
-            "trace_id",
-            "route_identity",
-            "receipt_scope",
-            "receipt_endpoint",
-            "purpose",
-            "reserved_units",
-            "verification_job_id",
-            "verification_input_digest",
-            "verification_version",
-            "inventory_job_id",
-            "inventory_input_digest",
-            "inventory_phase",
-            "inventory_version",
-            "inventory_request_digest",
-            "inventory_wire_digest",
-            "usage_key",
-        ):
-            if key in original and key in candidate and original[key] != candidate[key]:
-                raise ValueError("model request receipt identity cannot change")
-        if (
-            not compare_and_swap
-            or (original.get("state") in terminal and candidate.get("state") not in terminal)
-            or (original.get("state") == "unknown" and candidate.get("state") == "reserved")
+        if candidate is None or not request_merge_allowed(
+            original, candidate, compare_and_swap, _TERMINAL, canonical_digest
         ):
             merged[request_id] = copy.deepcopy(original)
             continue
-        if original.get("state") in terminal and any(
-            key in original and key in candidate and original[key] != candidate[key]
-            for key in (
-                "state",
-                "usage",
-                "cost_units",
-                "finished_at",
-                "verification_response_digest",
-                "inventory_response_digest",
-            )
-        ):
-            raise ValueError("terminal model request receipt cannot change")
-        if original.get("state") in terminal:
-            for key in (
-                "observed_model",
-                "provider_response_id",
-                "provider_response_digest",
-                "model_identity_verified",
-                "gateway_attempts_verified",
-            ):
-                value = original.get(key)
-                if (
-                    value not in (None, "")
-                    and key in candidate
-                    and (
-                        candidate[key] != value
-                        or (type(value) is bool and candidate[key] is not value)
-                    )
-                ):
-                    raise ValueError("terminal model request receipt identity cannot change")
-            if any(
-                field in original
-                and field in candidate
-                and canonical_digest(original[field]) != canonical_digest(candidate[field])
-                for field in (
-                    "verification_response",
-                    "inventory_response",
-                    "reconciled_response",
-                    "reconciled_rejection",
-                )
-            ):
-                raise ValueError("terminal model request receipt response cannot change")
         merged[request_id] = {**copy.deepcopy(original), **copy.deepcopy(candidate)}
         for prefix in ("verification", "inventory"):
             row = merged[request_id]
@@ -371,7 +318,7 @@ def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_sw
     new["model_requests"] = merged
     required = bool((new if compare_and_swap else old).get("model_reconciliation_required"))
     required = required or any(
-        row.get("state") not in terminal | {"reserved"} for row in merged.values()
+        row.get("state") not in _TERMINAL | {"reserved"} for row in merged.values()
     )
     if required or "model_reconciliation_required" in old or "model_reconciliation_required" in new:
         new["model_reconciliation_required"] = required

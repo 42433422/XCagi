@@ -72,6 +72,7 @@
           <p>请先登录，登录后继续准备业务功能。已选行业和当前步骤会保留。</p>
           <button type="button" class="btn primary" @click="loginToContinue">登录并继续设置</button>
         </div>
+        <div :key="currentStep" class="ob-step-stage">
         <OnboardingCompanyStep v-if="currentStep === 'welcome'" v-model="companyName" @continue="goStep('industry')" />
         <OnboardingIndustryStep v-else-if="currentStep === 'industry'" v-model:query="industryQuery" :company-name="companyName" :category="industryCategory" :categories="industryCategories" :options="visibleIndustryOptions" :hidden-count="filteredIndustryOptions.length - visibleIndustryOptions.length" :selected="pickedIndustryId" :selected-name="pickedIndustryName" :has-special-plan="Boolean(industryPackageModId(pickedIndustryId))" :busy="loading || companySaving" :login-required="loginRequired" @category="industryCategory = $event; industryExpanded = false" @select="pickIndustry" @custom="pickIndustry($event.trim()); industryQuery = ''" @expand="industryExpanded = true" @continue="confirmIndustryAndNext" @back="goStep('welcome')" />
         <OnboardingConfigurationStep v-else-if="currentStep === 'host-pack'" :company-name="companyName" :industry-name="pickedIndustryName" :labels="industrySidebarPreviewLabels" :deferred="isAttendanceOnboarding ? [] : industryNavigationProfile.deferredCapabilities" :has-special-plan="Boolean(industryPackageModId(pickedIndustryId))" :ready="baselineOk" :loading="loading" :busy="bootstrapBusy || finishing || companySaving" :missing-count="missingSidebarBaselineCount || missingRequiredCount" :attendance="isAttendanceOnboarding" :login-required="loginRequired" :groups="hostPackDetailGroups" @create="createWorkspace" @back="goStep('industry')" @refresh="refreshStatus" @example="goStep(isAttendanceOnboarding ? 'first-ai-task' : 'seed-demo')" />
@@ -125,6 +126,7 @@
             <button type="button" class="btn primary" @click="finishToChat">进入智能对话</button>
           </div>
         </template>
+        </div>
       </section>
 
       <footer v-show="!introAct" class="product-flow-footer">
@@ -312,3 +314,23 @@ onMounted(async () => {
 </script>
 
 <style src="./product-onboarding/product-onboarding.css"></style>
+<style scoped>
+@keyframes ob-step-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.ob-step-stage {
+  animation: ob-step-in 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ob-step-stage {
+    animation: none;
+  }
+}
+</style>

@@ -26,6 +26,30 @@ pub fn read_retry_allowed(
         }
 }
 
+/// The live host policy has already evaluated the bound actor. A lower
+/// registered risk may never override a higher frozen declaration.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn approved_risk(
+    decision: &str,
+    allowed: bool,
+    confirmation: bool,
+    actual: &str,
+    declared: &str,
+    desktop: bool,
+    continuation: bool,
+) -> bool {
+    use crate::risk::rank;
+    allowed
+        && !confirmation
+        && decision != "blocked"
+        && (!desktop || decision == "auto_approve")
+        && (!continuation
+            || (matches!(decision, "allow" | "auto_approve") && matches!(actual, "low" | "medium")))
+        && rank(actual)
+            .zip(rank(declared))
+            .is_some_and(|(a, d)| a >= d)
+}
+
 /// ToolSpec counts the initial call. Only an exact integer zero is unspecified.
 /// Preserve Python's unbounded counters without truncating or accepting bool.
 #[cfg(feature = "python")]
@@ -53,6 +77,7 @@ fn repair_limit(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(approved_risk, m)?)?;
     m.add_function(wrap_pyfunction!(read_retry_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(repair_limit, m)?)
 }

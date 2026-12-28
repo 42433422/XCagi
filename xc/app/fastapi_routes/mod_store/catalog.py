@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -28,6 +29,10 @@ from app.application.mod_store.schemas import (
     ModStoreMarketCatalogResponse,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+
+_REMOTE_ROWS_TIMEOUT_SEC = 5.0
+_MARKET_PAGE_TIMEOUT_SEC = 10.0
 
 
 class CatalogItem(Protocol):
@@ -137,7 +142,17 @@ class CatalogViews:
         from app.mod_sdk.host_foundation import is_infrastructure_mod_hidden_from_store
 
         installed_map = self._ports.installed()
-        remote = await self._ports.remote_rows()
+        try:
+            remote = await asyncio.wait_for(
+                self._ports.remote_rows(), timeout=_REMOTE_ROWS_TIMEOUT_SEC
+            )
+        except (asyncio.TimeoutError, HTTPException) as exc:
+            self._logger.warning("mod store remote catalog timed out/unavailable: %s", exc)
+            remote = []
+        for row in remote:
+            mid = str(row.get("id") or "")
+            if mid in installed_map and installed_map[mid].get("is_installed"):
+                row["is_installed"] = True
         seen = {str(r.get("id") or "") for r in remote}
         available = list(remote)
         for mid, local in installed_map.items():
@@ -175,17 +190,23 @@ class CatalogViews:
         offset: int = 0,
     ) -> ModStoreMarketCatalogResponse:
         """代理修茈 AI 市场 /api/market/catalog，合并本机安装态。"""
-        data = await self._ports.market_page(
-            q=q,
-            collection=collection,
-            artifact=artifact,
-            material_category=material_category,
-            license_scope=license_scope,
-            industry=industry,
-            security_level=security_level,
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            data = await asyncio.wait_for(
+                self._ports.market_page(
+                    q=q,
+                    collection=collection,
+                    artifact=artifact,
+                    material_category=material_category,
+                    license_scope=license_scope,
+                    industry=industry,
+                    security_level=security_level,
+                    limit=limit,
+                    offset=offset,
+                ),
+                timeout=_MARKET_PAGE_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=502, detail="远端市场目录响应超时") from None
         items, total = await self._ports.map_page(
             data, collection_hint=str(collection or "").strip()
         )

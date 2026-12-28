@@ -8,6 +8,8 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
+from xcagi_core import execution_outcome, trace_status
+
 from app.application.agent_orchestrator.run_model_support import normalize_call_status
 from app.domain.task_lifecycle.native_context import request_context_capacity
 from app.domain.task_lifecycle.results import (
@@ -16,10 +18,6 @@ from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_error,
     execution_result_outcome_unknown,
-    execution_result_pending_state,
-    execution_result_requires_reconciliation,
-    execution_result_states,
-    execution_result_wait_reason,
 )
 from app.utils import scalars as _scalars
 
@@ -79,34 +77,8 @@ def _payload_data(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _payload_status(payload: dict[str, Any]) -> RunStatus:
-    envelopes = list(execution_result_envelopes(payload))
-    states = set().union(*(execution_result_states(item) for item in envelopes))
-    if states & {"unknown", "interrupted", "partial", "partial_success"} or any(
-        item.get("requires_reconciliation") or item.get("reconciliation_required")
-        for item in envelopes
-    ):
-        return "blocked"
-    wait_reason = execution_result_wait_reason(payload)
-    if wait_reason == "paused":
-        return "paused"
-    if wait_reason:
-        return "waiting_user"
-    if states & {"cancelled", "canceled"}:
-        return "cancelled"
-    if states & {"rejected", "expired"}:
-        return "rejected"
-    if "blocked" in states:
-        return "blocked"
-    if states & {"failed", "timeout", "timed_out"}:
-        return "failed"
-    if "queued" in states:
-        return "queued"
-    if "planning" in states:
-        return "planning"
-    if "retrying" in states:
-        return "retrying"
-    if states & {"pending", "accepted", "running", "processing"}:
-        return "running"
+    if state := trace_status(execution_result_envelopes(payload)):
+        return state
     return "failed" if execution_result_error(payload) else "completed"
 
 
@@ -329,7 +301,9 @@ def _tool_receipt(run: AgentRun, call: ToolCall, report: dict) -> dict:
     display_only = metadata.get("source") in {"xiaox_child_receipt", "codex_child_receipt"}
     if display_only:
         report = {}
-    wait_reason = execution_result_wait_reason(output)
+    wait_reason, pending, _, reconcile = execution_outcome(
+        execution_result_envelopes(output), check_pending=True
+    )
     state = normalize_call_status(call.status)
     unknown = (
         execution_result_outcome_unknown(output, include_execution=True)
@@ -341,7 +315,6 @@ def _tool_receipt(run: AgentRun, call: ToolCall, report: dict) -> dict:
             and not (state == "failed" and metadata.get("execution_status") == "succeeded")
         )
     )
-    pending = execution_result_pending_state(output)
     if unknown:
         state = "unknown"
     elif state == "cancelled":
@@ -389,7 +362,7 @@ def _tool_receipt(run: AgentRun, call: ToolCall, report: dict) -> dict:
             "accepted": report.get("accepted") is True,
             "report_sha256": str(report.get("report_sha256") or ""),
         },
-        "reconciliation_required": unknown or execution_result_requires_reconciliation(output),
+        "reconciliation_required": unknown or reconcile,
         "usage": {**dict.fromkeys(_TOKEN_FIELDS), "cost_units": _number(call.cost_units)},
         "timing": {
             "started_at": _time(call.started_at),

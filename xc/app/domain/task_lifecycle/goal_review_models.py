@@ -9,6 +9,12 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from xcagi_core import (
+    goal_source_spans,
+    obligation_mismatches,
+    plan_review_text,
+    unique_json_object,
+)
 
 GOAL_REVIEW_BATCH_SIZE = 64
 MAX_GOAL_REVIEW_ITEMS = 4096
@@ -24,31 +30,31 @@ REPAIRABLE_GOAL_REVIEW_ERRORS = (
 )
 
 
-class GoalRequirement(BaseModel):
+class _GoalModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+
+class GoalRequirement(_GoalModel):
     """An independently extracted obligation, never a plan or execution claim."""
 
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     source_id: str = Field(min_length=1, max_length=200)
     source: str = Field(min_length=1, max_length=4000)
     kind: Literal["reply", "read", "write", "constraint", "planned_action"]
     acceptance: str = Field(min_length=1, max_length=4000)
 
 
-class GoalInventoryDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class GoalInventoryDraft(_GoalModel):
     obligations: list[GoalRequirement] = Field(min_length=1, max_length=64)
     unresolved: list[str] = Field(max_length=64)
 
 
-class GoalInventoryJudgment(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class GoalInventoryJudgment(_GoalModel):
     goal_id: str = Field(min_length=1, max_length=80)
     verdict: Literal["supported", "unsupported"]
     reason: str = Field(min_length=1, max_length=4000)
 
 
-class GoalInventoryReview(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class GoalInventoryReview(_GoalModel):
     obligations: list[GoalInventoryJudgment] = Field(min_length=1, max_length=64)
     omissions: list[GoalRequirement] = Field(max_length=64)
     unresolved: list[str] = Field(max_length=64)
@@ -63,10 +69,7 @@ class GoalInventoryBatchReview(GoalInventoryReview):
 
 
 def unique_goal_json(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in goal review JSON")
-    return result
+    return unique_json_object(pairs, "Duplicate key in goal review JSON")
 
 
 def goal_json_text(value: str) -> str:
@@ -78,39 +81,29 @@ def goal_json_text(value: str) -> str:
 
 
 def readonly_goal_response_text(raw: dict[str, Any]) -> str:
-    """The shared goal adapter accepts text/reasoning, never executable calls."""
-    items = raw.get("output")
-    if not isinstance(items, list) or any(
-        not isinstance(item, dict)
-        or item.get("type") not in {"message", "reasoning"}
-        or item.get("status") not in (None, "completed")
-        or (
-            item.get("type") == "message"
-            and (
-                not isinstance(item.get("content"), list)
-                or any(
-                    not isinstance(part, dict)
-                    or part.get("type") != "output_text"
-                    or not isinstance(part.get("text"), str)
-                    for part in item["content"]
-                )
-            )
-        )
-        for item in items
-    ):
+    """Accept text and reasoning only, never executable calls."""
+    try:
+        text = plan_review_text(raw.get("output"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "Goal response contains a tool request, refusal or invalid content"
+        ) from exc
+    if text is None:
         raise ValueError("Goal response contains a tool request, refusal or invalid content")
-    return "".join(
-        part["text"] for item in items if item["type"] == "message" for part in item["content"]
-    )
+    return text
+
+
+def decode_review_json(text: str, *, finite: bool = True) -> Any:
+    value = json.loads(goal_json_text(text), object_pairs_hook=unique_goal_json)
+    if finite:
+        json.dumps(value, allow_nan=False)
+    return value
 
 
 def goal_inventory_response(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("status") != "completed":
         raise ValueError("Goal inventory response is incomplete")
-    value = json.loads(
-        goal_json_text(readonly_goal_response_text(raw)), object_pairs_hook=unique_goal_json
-    )
-    json.dumps(value, allow_nan=False)
+    value = decode_review_json(readonly_goal_response_text(raw))
     if not isinstance(value, dict):
         raise ValueError("Goal inventory response must be an object")
     return value
@@ -247,33 +240,17 @@ def obligation_review_errors(
     if not isinstance(inventory, dict) or not isinstance(inventory.get("goals"), list):
         return []  # Legacy fact/provenance diagnostics do not grant global completion.
     expected = {
-        row["goal_id"]: row
+        row["goal_id"]: (row["source_id"], row["kind"], row["source"])
         for row in review_obligations(contract, answers, source_batch=source_batch)
     }
-    seen = set()
-    errors = []
-    for goal in goals:
-        if goal.goal_id.startswith("global:"):
-            continue  # Segmented reviews report global constraints, not obligations.
-        original = expected.get(goal.goal_id)
-        same_source = [
-            row
-            for row in expected.values()
-            if row["source_id"] == goal.source_id and row["source"] == goal.source
-        ]
-        # A wrong ID may point to another kind. Repair only the ID when the
-        # unchanged source and kind already match an original frozen obligation.
-        kind_matches_source = any(goal.kind == row["kind"] for row in same_source)
-        if not kind_matches_source and (
-            (original and goal.kind != original["kind"]) or same_source
-        ):
-            errors.append(f"goal_obligation_kind_changed: 目标 {goal.goal_id} 改变了原业务交付类型")
-        elif original is None:
-            errors.append(f"goal_obligation_unknown: 目标 {goal.goal_id} 不属于原冻结清单")
-        elif any(getattr(goal, key) != original[key] for key in ("source_id", "source", "kind")):
-            errors.append(f"goal_obligation_changed: 目标 {goal.goal_id} 改变了原义务或交付类型")
-        seen.add(goal.goal_id)
+    actual = [
+        (goal.goal_id, (goal.source_id, goal.kind, goal.source))
+        for goal in goals
+        if not goal.goal_id.startswith("global:")
+    ]
+    errors = obligation_mismatches(expected, actual)
     if require_completion:
+        seen = {identity for identity, _ in actual}
         errors.extend(
             f"goal_obligation_missing: 原冻结目标 {identity} 未提供逐项核验"
             for identity in expected.keys() - seen
@@ -305,19 +282,15 @@ def review_obligations(
     original = inventory.get("answers") or []
     if list(answers[: len(original)]) != original:
         raise ValueError("Original goal clarification sources changed")
-    goals = [
-        *(inventory.get("goals") or []),
-        *[
-            {
-                "goal_id": "answer_" + canonical_digest(answer)[:40],
-                "source_id": answer["source_id"],
-                "source": answer["answer"].strip(),
-                "kind": "constraint",
-                "acceptance": "核对该宿主补答对原目标的澄清、否定和限制；不得替换原目标或授予新的业务权限",
-            }
-            for answer in answers[len(original) :]
-        ],
-    ]
+    goals = list(inventory.get("goals") or [])
+    for answer in answers[len(original) :]:
+        goals.append({
+            "goal_id": "answer_" + canonical_digest(answer)[:40],
+            "source_id": answer["source_id"],
+            "source": answer["answer"].strip(),
+            "kind": "constraint",
+            "acceptance": "核对该宿主补答对原目标的澄清、否定和限制；不得替换原目标或授予新的业务权限",
+        })
     if source_batch is None:
         return goals
     return [
@@ -330,8 +303,7 @@ def review_obligations(
     ]
 
 
-class PlanToolAction(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class PlanToolAction(_GoalModel):
     node_id: str = Field(min_length=1, max_length=80)
     tool_id: str = Field(min_length=1, max_length=200)
     action: str = Field(min_length=1, max_length=200)
@@ -346,14 +318,12 @@ class PlannedToolCall(PlanToolAction):
     )
 
 
-class PlannedNavigation(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class PlannedNavigation(_GoalModel):
     navigation_id: str = Field(min_length=1, max_length=80)
     response_excerpt: str = Field(min_length=1, max_length=4000)
 
 
-class FileCitation(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class FileCitation(_GoalModel):
     evidence_id: str = Field(min_length=1, max_length=200)
     source_excerpt: str = Field(
         min_length=1, max_length=4000, description="宿主文件证据中的连续原文"
@@ -363,8 +333,7 @@ class FileCitation(BaseModel):
     )
 
 
-class GoalAssessment(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+class GoalAssessment(_GoalModel):
     goal_id: str = Field(min_length=1, max_length=80)
     source_id: str = Field(min_length=1, max_length=200)
     source: str = Field(min_length=1, max_length=4000)
@@ -397,10 +366,9 @@ class GoalAssessment(BaseModel):
     )
 
 
-class GoalReview(BaseModel):
+class GoalReview(_GoalModel):
     """A non-executing semantic assessment, constrained by host receipt validation."""
 
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     goals: list[GoalAssessment] = Field(min_length=1, max_length=MAX_GOAL_REVIEW_ITEMS)
     violations: list[str] = Field(max_length=MAX_GOAL_REVIEW_ITEMS)
     uncovered_sources: list[str] = Field(max_length=MAX_GOAL_REVIEW_ITEMS)
@@ -444,70 +412,39 @@ def _review_result_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Send outcome facts once; keep full receipts for host-side verification."""
+    def fields(item: dict, *keys: str) -> dict:
+        return {key: item.get(key) for key in keys}
+
     view = []
     for row in rows:
         receipt = row["receipt"]
         verification = receipt.get("verification") or {}
         calls = []
         for call in receipt.get("tool_calls") or []:
-            item = {
-                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
-            }
+            item = fields(call, "tool_id", "action", "status", "output", "error")
             if call.get("params") != row.get("params"):
                 item["params"] = call.get("params")
             calls.append(item)
-        view.append(
-            {
-                "evidence_id": row["evidence_id"],
-                "tool_id": row["tool_id"],
-                "action": row["action"],
-                "params": row["params"],
-                "read_only": row["read_only"],
-                "state": row["state"],
-                "receipt": {
-                    key: receipt.get(key)
-                    for key in (
-                        "success",
-                        "verified",
-                        "status",
-                        "message",
-                        "pending_approval",
-                        "needs_user_input",
-                        "reconciliation_required",
-                    )
-                }
-                | {
-                    **(
-                        {"result_manifest": _review_result_manifest(receipt["result_manifest"])}
-                        if isinstance(receipt.get("result_manifest"), dict)
-                        else {}
-                    ),
-                    "verification": {
-                        "status": verification.get("status"),
-                        "accepted": verification.get("accepted"),
-                        "steps": [
-                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
-                            for step in verification.get("steps") or []
-                        ],
-                    },
-                    "tool_calls": calls,
-                    "artifacts": [
-                        {
-                            key: artifact.get(key)
-                            for key in (
-                                "artifact_id",
-                                "artifact_type",
-                                "name",
-                                "uri",
-                                "mime_type",
-                            )
-                        }
-                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
-                        for artifact in receipt.get("artifacts") or []
-                    ],
-                },
-            }
+        projected = fields(
+            receipt, "success", "verified", "status", "message",
+            "pending_approval", "needs_user_input", "reconciliation_required",
         )
+        if isinstance(manifest := receipt.get("result_manifest"), dict):
+            projected["result_manifest"] = _review_result_manifest(manifest)
+        projected["verification"] = fields(verification, "status", "accepted") | {
+            "steps": [
+                fields(step, "status", "accepted", "code", "checks")
+                for step in verification.get("steps") or []
+            ]
+        }
+        projected["tool_calls"] = calls
+        projected["artifacts"] = [
+            fields(artifact, "artifact_id", "artifact_type", "name", "uri", "mime_type")
+            | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
+            for artifact in receipt.get("artifacts") or []
+        ]
+        keys = ("evidence_id", "tool_id", "action", "params", "read_only", "state")
+        view.append({key: row[key] for key in keys} | {"receipt": projected})
     return view
 
 
@@ -529,7 +466,11 @@ def goal_source_catalogue(
                 continue
             metadata, full = item.get("metadata") or {}, item.get("goal_source") or {}
             coverage = full.get("coverage") or {}
-            upload_id, sha, text = metadata.get("upload_id"), metadata.get("sha256"), full.get("text")
+            upload_id, sha, text = (
+                metadata.get("upload_id"),
+                metadata.get("sha256"),
+                full.get("text"),
+            )
             if (
                 isinstance(upload_id, str)
                 and 0 < len(upload_id) <= 80
@@ -613,34 +554,8 @@ def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
 def goal_review_spans(
     contract: dict[str, Any], answers: Sequence[dict[str, Any]] = ()
 ) -> list[dict[str, Any]]:
-    """Cover frozen source positions, without inventing semantic obligations.
-
-    Line/sentence boundaries and bounded verbatim pieces are transport units only. The
-    independent reviewer still has to identify every obligation within a piece.
-    Empty whitespace carries no obligation; all other original bytes remain.
-    """
-    spans = []
-    for source_id, source in goal_source_catalogue(contract, answers).items():
-        if source_id.startswith("history:"):
-            continue  # Prior tasks are context; only still-relevant conditions carry forward.
-        offset = 0
-        for line in re.split(r"(?<=[\n。！？；;])", source["text"]):
-            for start in range(0, len(line), 4000):
-                text = line[start : start + 4000]
-                if text.strip():
-                    spans.append(
-                        {
-                            "span_id": f"{source_id}@{offset + start}:{offset + start + len(text)}",
-                            "source_id": source_id,
-                            "start": offset + start,
-                            "end": offset + start + len(text),
-                            "text": text,
-                        }
-                    )
-                    if len(spans) > MAX_GOAL_REVIEW_ITEMS:
-                        raise ValueError("Original source exceeds bounded review capacity")
-            offset += len(line)
-    return spans
+    """Partition original text for transport. Only the reviewer identifies obligations."""
+    return goal_source_spans(goal_source_catalogue(contract, answers), MAX_GOAL_REVIEW_ITEMS)
 
 
 def review_judgments(review: dict[str, Any]) -> dict[str, Any]:
@@ -748,9 +663,8 @@ def review_schema(
 ) -> dict[str, Any]:
     schema = GoalReview.model_json_schema()
     # A stored aggregate may contain many batches; each model response stays bounded.
-    schema["properties"]["goals"]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
-    schema["properties"]["violations"]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
-    schema["properties"]["uncovered_sources"]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
+    for key in ("goals", "violations", "uncovered_sources"):
+        schema["properties"][key]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
     schema["properties"]["feedback"]["maxLength"] = 12000
     assessment = schema["$defs"]["GoalAssessment"]
     properties = assessment["properties"]

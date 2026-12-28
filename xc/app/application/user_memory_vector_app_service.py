@@ -127,17 +127,10 @@ class UserMemoryVectorIngestApplicationService:
             )
         texts = [c.content for c in safe_chunks]
         embeddings = self._embedder.embed_texts(texts)
-        store_payload: list[dict[str, Any]] = []
-        for c, emb in zip(safe_chunks, embeddings):
-            store_payload.append(
-                {
-                    "chunk_id": c.chunk_id,
-                    "content": c.content,
-                    "embedding": emb,
-                    "metadata": c.metadata,
-                }
-            )
-
+        store_payload = [
+            {"chunk_id": c.chunk_id, "content": c.content, "embedding": emb, "metadata": c.metadata}
+            for c, emb in zip(safe_chunks, embeddings)
+        ]
         written = self._vector_store.upsert_chunks(index_id=user_id, chunks=store_payload)
         prune = getattr(self._vector_store, "prune_index", None)
         if callable(prune):
@@ -235,9 +228,10 @@ class UserMemoryRagApplicationService:
                 top_k=candidate_limit,
                 filters={"created_after": cutoff, "governed_only": governed_only},
             )
+        from xcagi_core import exact_identifiers
+
         from app.application.ai_feature_isolation import allows_channel, current_ai_feature_channel
         from app.application.user_memory import retrieve
-        from app.application.user_memory.lexical import exact_identifiers
 
         excluded = set()
         if channel := current_ai_feature_channel():
@@ -255,7 +249,8 @@ class UserMemoryRagApplicationService:
                 if allows_channel(hit.get("metadata") if isinstance(hit, dict) else None, channel)
             ]
         identifiers = (
-            exact_identifiers(query_text) if self._recall_validator is None and hits else set()
+            exact_identifiers(retrieve.identifier_window(query_text))
+            if self._recall_validator is None and hits else set()
         )
         eligible_snapshot = None
         if identifiers:
@@ -332,11 +327,7 @@ class UserMemoryRagApplicationService:
         lines: list[str] = ["【UserMemoryRAG】召回到以下用户记忆片段（用于辅助决策）:"]
         for idx, hit in enumerate(hits[:max_hits], start=1):
             score = float(hit.get("score") or 0.0)
-            md = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
-            if not isinstance(md, dict):
-                md = {}
-            preview, safe_md = _memory_safe(hit.get("content"), md)
-            md = safe_md
+            preview, md = _memory_safe(hit.get("content"), hit.get("metadata"))
             source = str(md.get("source") or "-")
             intent = md.get("intent") or md.get("recognized_intent") or ""
             user_feedback = md.get("user_feedback") or ""

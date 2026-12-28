@@ -6,8 +6,11 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
+
+from xcagi_core import rank_recall
 
 from app.application.dataset_rag_app_service import (
     DATASET_READ_PERMISSION,
@@ -17,8 +20,14 @@ from app.application.dataset_rag_app_service import (
 from app.application.persy_memory_graph import PersyMemoryGraphMixin
 from app.application.persy_memory_utils import (
     AUTO_REVIEW_SCOPES,
+    _memory_access,
     _memory_owner_id,
+    _memory_owners,
     _personal_preference,
+    _public_memory_record,
+    _scope_denied,
+    _utc_now_iso,
+    extract_explicit_memories,
     review_explicit_capture,
 )
 from app.application.persy_memory_utils import (
@@ -28,36 +37,10 @@ from app.application.persy_memory_utils import (
     PERSY_MEMORY_PENDING as PERSY_MEMORY_PENDING,
 )
 from app.application.persy_memory_utils import (
-    _coerce_access_context as _coerce_access_context,
-)
-from app.application.persy_memory_utils import (
-    _lexical_score as _lexical_score,
-)
-from app.application.persy_memory_utils import (
-    _memory_owners as _memory_owners,
-)
-from app.application.persy_memory_utils import (
-    _permission_denied as _permission_denied,
-)
-from app.application.persy_memory_utils import (
-    _public_memory_record as _public_memory_record,
-)
-from app.application.persy_memory_utils import (
-    _scope_denied as _scope_denied,
-)
-from app.application.persy_memory_utils import (
-    _search_tokens as _search_tokens,
-)
-from app.application.persy_memory_utils import (
-    _utc_now_iso as _utc_now_iso,
-)
-from app.application.persy_memory_utils import (
-    extract_explicit_memories as extract_explicit_memories,
-)
-from app.application.persy_memory_utils import (
     merge_memory_graph as merge_memory_graph,
 )
 from app.application.user_memory.relation_retrieval import (
+    memory_bytes,
     parse_as_of,
     record_key,
     relation_paths,
@@ -107,12 +90,9 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         Cross-actor sharing is intentionally excluded until list/graph read paths
         can enforce each recipient's original ERP source permission as well.
         """
-        access = _coerce_access_context(access_context)
-        if access is None or not access.actor_id or not access.tenant_id:
-            return _scope_denied()
-        denied = _permission_denied(access, DATASET_WRITE_PERMISSION)
-        if denied is not None:
-            return denied
+        access = _memory_access(access_context, DATASET_WRITE_PERMISSION)
+        if isinstance(access, dict):
+            return access
         from app.application.enterprise_cognition.memory_reference import build_erp_field_claim
         from app.application.enterprise_cognition.projection import get_projection_service
 
@@ -170,17 +150,11 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         source: str = "chat",
         scope: str = "user",
     ) -> dict[str, Any]:
-        access = _coerce_access_context(access_context)
-        if access is None or not access.actor_id or not access.tenant_id:
-            return {
-                "success": False,
-                "created_count": 0,
-                "message": "trusted Persy memory scope is required",
-                "error_code": "persy_memory_scope_missing",
-            }
-        denied = _permission_denied(access, DATASET_WRITE_PERMISSION)
-        if denied is not None:
-            return {**denied, "created_count": 0, "candidates": []}
+        access = _memory_access(access_context, DATASET_WRITE_PERMISSION)
+        if isinstance(access, dict):
+            if access["error_code"] != "persy_memory_scope_missing":
+                access["candidates"] = []
+            return {**access, "created_count": 0}
         normalized_scope = str(scope or "user").strip().lower()
         if normalized_scope not in {"user", "tenant", "global_preference"}:
             return {
@@ -387,12 +361,9 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         limit: int = 50,
         after: str = "",
     ) -> dict[str, Any]:
-        access = _coerce_access_context(access_context)
-        if access is None or not access.actor_id or not access.tenant_id:
-            return _scope_denied()
-        denied = _permission_denied(access, DATASET_WRITE_PERMISSION)
-        if denied is not None:
-            return denied
+        access = _memory_access(access_context, DATASET_WRITE_PERMISSION)
+        if isinstance(access, dict):
+            return access
         if scope not in {"user", "tenant", "global_preference"}:
             return {"success": False, "error_code": "persy_memory_invalid_scope"}
         return self._review_pending_owner(access, scope, limit=limit, after=after)
@@ -533,12 +504,9 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         limit: int = 200,
         revalidate_erp: bool = True,
     ) -> dict[str, Any]:
-        access = _coerce_access_context(access_context)
-        if access is None or not access.actor_id or not access.tenant_id:
-            return _scope_denied()
-        denied = _permission_denied(access, DATASET_READ_PERMISSION)
-        if denied is not None:
-            return denied
+        access = _memory_access(access_context, DATASET_READ_PERMISSION)
+        if isinstance(access, dict):
+            return access
         requested_status = str(status or "").strip().lower()
         if requested_status and requested_status not in {
             "pending",
@@ -605,24 +573,15 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         access_context: DatasetAccessContext | dict[str, Any] | None,
     ) -> dict[str, Any]:
         """Delete every memory visible in the knowledge base for this owner/tenant."""
-        access = _coerce_access_context(access_context)
-        if access is None or not access.actor_id or not access.tenant_id:
-            return {**_scope_denied(), "deleted_memories": 0}
-        denied = _permission_denied(access, DATASET_WRITE_PERMISSION)
-        if denied is not None:
-            return {**denied, "deleted_memories": 0}
+        access = _memory_access(access_context, DATASET_WRITE_PERMISSION)
+        if isinstance(access, dict):
+            return {**access, "deleted_memories": 0}
         # 列举待删记忆需要读权限，删除本身仍由 mutate 校验写权限。
-        list_access = (
-            access
-            if DATASET_READ_PERMISSION in access.permissions
-            else DatasetAccessContext(
-                actor_id=access.actor_id,
-                tenant_id=access.tenant_id,
-                permissions=frozenset(set(access.permissions) | {DATASET_READ_PERMISSION}),
-                is_admin=access.is_admin,
-                mod_id=access.mod_id,
+        list_access = access
+        if DATASET_READ_PERMISSION not in access.permissions:
+            list_access = replace(
+                access, permissions=access.permissions | {DATASET_READ_PERMISSION}, source_authorization={}
             )
-        )
         rows: list[dict[str, Any]] = []
         for status in (PERSY_MEMORY_PENDING, PERSY_MEMORY_ACTIVE):
             listed = self.list_memories(access_context=list_access, status=status, limit=1000)
@@ -665,12 +624,9 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         as_of: str | None = None,
         effective_at: str | None = None,
     ) -> dict[str, Any]:
-        access = _coerce_access_context(access_context)
-        if access is None or not access.actor_id or not access.tenant_id:
-            return {**_scope_denied(), "memories": [], "chunks": []}
-        denied = _permission_denied(access, DATASET_READ_PERMISSION)
-        if denied is not None:
-            return {**denied, "memories": [], "chunks": []}
+        access = _memory_access(access_context, DATASET_READ_PERMISSION)
+        if isinstance(access, dict):
+            return {**access, "memories": [], "chunks": []}
         query_text = str(query or "").strip()
         if not query_text:
             return {
@@ -748,28 +704,16 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             )
             unavailable += invalid_count
         paths, traversal_truncated = relation_paths(query_text, rows, max_hops=max_hops)
-        scored: list[tuple[float, dict[str, Any]]] = []
-        query_tokens = _search_tokens(query_text)
-        for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            statement = str(row.get("statement") or row.get("value") or "")
-            lexical = _lexical_score(query_text, query_tokens, statement)
-            path = paths.get(record_key(row))
-            if lexical <= 0 and not path:
-                continue
-            lexical_rank = 0.0
-            if lexical > 0:
-                lexical_rank = (
-                    lexical
-                    if review_only
-                    else lexical * 0.72 + float(row.get("strength") or 0.0) * 0.28
-                )
-            relation_rank = 0.68 / len(path) ** 0.5 if path else 0.0
-            score = min(1.0, max(lexical_rank, relation_rank))
-            scored.append((score, row))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        selected = scored[: max(1, min(int(top_k or 5), 20))]
+        inputs = [
+            (
+                memory_bytes(str(row.get("statement") or row.get("value") or "").casefold()),
+                len(paths.get(record_key(row), ())),
+                None if review_only else float(row.get("strength") or 0.0),
+            )
+            for row in rows
+        ]
+        ranked = rank_recall(memory_bytes(query_text.casefold()), inputs)
+        selected = [(score, rows[i]) for score, i in ranked[: max(1, min(int(top_k or 5), 20))]]
 
         dropped = 0
         if selected:

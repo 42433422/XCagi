@@ -23,12 +23,16 @@ logger = logging.getLogger(__name__)
 
 
 def _state_file_lock(lock: Path) -> FileLock:
-    if os.name == "nt":
+    return _runtime_file_lock(lock, FileLock, os.name)
+
+
+def _runtime_file_lock(lock: Path, factory: Any, platform: str) -> FileLock:
+    if platform == "nt":
         try:
-            return FileLock(lock, timeout=0, preserve_lock_file=True)
+            return factory(lock, timeout=0, preserve_lock_file=True)
         except TypeError:
-            return FileLock(lock, timeout=0)
-    return FileLock(lock, timeout=0, mode=0o600)
+            return factory(lock, timeout=0)
+    return factory(lock, timeout=0, mode=0o600)
 
 
 def _log_os_err(tag: str, path: object, exc: OSError) -> None:
@@ -555,15 +559,18 @@ def _account_runtime_inputs(
     host_key = hashlib.sha256(json.dumps(host, sort_keys=True).encode()).hexdigest()
     try:
         state = Path(get_desktop_state_dir(create=False)).expanduser().resolve()
-        # Keep existing 64-char dirs untouched; use 24-char scopes for new state (Windows MAX_PATH).
+        # Keep existing 64-char dirs untouched on POSIX; Windows always uses
+        # 24-char scopes so legacy MAX_PATH state cannot keep qualification
+        # databases unwritable after an upgrade.
         scope = scope_full[:24]
-        for name in ("codex-runtime", "xiaox-runtime"):
-            try:
-                if (state / name / scope_full).exists():
-                    scope = scope_full
-                    break
-            except OSError:
-                pass
+        if os.name != "nt":
+            for name in ("codex-runtime", "xiaox-runtime"):
+                try:
+                    if (state / name / scope_full).exists():
+                        scope = scope_full
+                        break
+                except OSError:
+                    pass
         legacy, renamed = (state / name / scope for name in ("codex-runtime", "xiaox-runtime"))
         for candidate in (legacy, renamed):
             for directory in (candidate.parent, candidate):
@@ -588,7 +595,7 @@ def _account_runtime_inputs(
         has_legacy_ev = legacy_ev.exists()
     except OSError:
         has_legacy_ev = False
-    evidence_root = legacy_ev if has_legacy_ev else root / "q" / pair_key
+    evidence_root = legacy_ev if has_legacy_ev and os.name != "nt" else root / "q" / pair_key
     settings = RuntimeSettings(
         route=route,
         runtime_root=root,

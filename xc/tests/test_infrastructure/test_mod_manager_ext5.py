@@ -732,11 +732,13 @@ class TestRestoreEntitlementsFromSessionId:
         mock_restore.assert_called_once()
 
     def test_successful_restore_with_cached(self):
+        from app.enterprise.mod_entitlements import request_entitlement_scope
         from app.infrastructure.mods.mod_manager import (
             _restore_entitlements_from_session_id,
         )
 
         with (
+            request_entitlement_scope(),
             patch(
                 "app.enterprise.mod_entitlements.restore_entitlements_from_session_row"
             ) as mock_restore,
@@ -757,6 +759,8 @@ class TestRestoreEntitlementsFromSessionId:
             _restore_entitlements_from_session_id("sid123")
         mock_set.assert_called_once_with(
             market_user_id=None,
+            account_kind="enterprise",
+            market_is_admin=False,
             market_username="user1",
             entitled_client_mod_ids={"m1", "m2", "m3"},
         )

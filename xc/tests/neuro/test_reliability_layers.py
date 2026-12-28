@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -268,6 +269,36 @@ class TestEventDeduplicator:
         assert first.get_dedup_key() == second.get_dedup_key() == "explicit-business-key"
         assert dedup.mark_processing(first) is True
         assert dedup.mark_processing(second) is False
+
+    def test_late_owner_cannot_replace_or_cancel_reused_business_key(self, monkeypatch):
+        clock = [1.0]
+        monkeypatch.setattr("app.neuro_bus.deduplicator.time", MagicMock(monotonic=lambda: clock[0]))
+        cache = EventDeduplicator(ttl_seconds=2)
+        old, fresh = (
+            NeuroEvent("test.event", {}, metadata=EventMetadata(dedup_key="order-1"),
+                       preserve_queue_identity=True)
+            for _ in range(2)
+        )
+        assert cache.mark_processing(old)
+        cache.mark_processed(old, "expired")
+        clock[0] += 2
+        assert cache.get_result(fresh) is None
+        assert cache.mark_processing(fresh)
+        cache.mark_processed(old, "late")
+        assert cache.get_result(fresh) is None
+        cache.mark_processed(fresh, "current")
+        cache.remove(old)
+        assert cache.get_result(old) == "current"
+
+    def test_claim_is_atomic_and_reads_do_not_refresh_eviction_order(self):
+        cache = EventDeduplicator(max_entries=2)
+        first, second, third = (_make_event() for _ in range(3))
+        with ThreadPoolExecutor(8) as pool:
+            assert sum(pool.map(cache.mark_processing, [first] * 80)) == 1
+        assert cache.mark_processing(second)
+        assert cache.is_duplicate(first)
+        assert cache.mark_processing(third)
+        assert not cache.is_duplicate(first) and cache.is_duplicate(second)
 
     def test_new_event_not_duplicate(self):
         dedup = EventDeduplicator()

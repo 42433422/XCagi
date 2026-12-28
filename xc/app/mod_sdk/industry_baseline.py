@@ -6,6 +6,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
+from xcagi_core import ordered_mod_ids
+
 from app.infrastructure import mods
 from app.infrastructure.mods.manifest import is_host_dependency
 from app.mod_sdk.host_profile import read_config_object as _load_json
@@ -61,15 +63,7 @@ def load_industry_baseline_document() -> dict[str, Any]:
 
 
 def _dedupe(seq: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in seq:
-        mid = str(raw or "").strip()
-        if not mid or mid in seen:
-            continue
-        seen.add(mid)
-        out.append(mid)
-    return out
+    return ordered_mod_ids(seq)
 
 
 def _is_legacy_only_industry(iid: str, doc: dict[str, Any]) -> bool:

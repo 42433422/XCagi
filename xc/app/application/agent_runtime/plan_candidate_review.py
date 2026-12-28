@@ -14,7 +14,8 @@ import math
 import time
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
+from xcagi_core import plan_review_text
 
 from app.application.agent_orchestrator.plan_revision import goal_digest
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
@@ -27,8 +28,9 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_runtime_goal,
 )
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
-from app.domain.task_lifecycle.goal_review_models import goal_json_text, unique_goal_json
-from app.domain.task_lifecycle.plan_selection import CandidateSet
+from app.domain.task_lifecycle.goal_review_models import decode_review_json
+from app.domain.task_lifecycle.plan_selection import CandidateSet, _Inventory, inventory_issue
+from app.domain.task_lifecycle.plan_selection import ReviewContract as _Contract
 
 KEY = "plan_candidate_review"
 _PROTOCOL = "plan_candidate_review.v1"
@@ -41,31 +43,6 @@ _RULES = (
     "Enumerate every source, including unmet requirements. Parent requirements outside the original "
     "child contract remain outside_child; this review never proves full parent coverage."
 )
-
-
-class _Contract(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-
-
-class _Obligation(_Contract):
-    obligation_id: str = Field(min_length=1, max_length=80)
-    source_id: str = Field(min_length=1, max_length=256)
-    source: str = Field(min_length=1, max_length=4000)
-    kind: Literal["reply", "read", "write", "constraint", "planned_action", "verification"]
-    applicability: Literal["remaining_child", "outside_child", "unknown"]
-    reason: str = Field(min_length=1, max_length=1000)
-
-
-class _SourceCoverage(_Contract):
-    source_id: str = Field(min_length=1, max_length=256)
-    status: Literal["enumerated", "context_only", "unknown"]
-    reason: str = Field(min_length=1, max_length=1000)
-
-
-class _Inventory(_Contract):
-    obligations: list[_Obligation] = Field(min_length=1, max_length=64)
-    source_coverage: list[_SourceCoverage] = Field(min_length=1, max_length=256)
-    unknowns: list[str] = Field(max_length=64)
 
 
 class _Coverage(_Contract):
@@ -200,25 +177,14 @@ def _parse_response(raw: dict[str, Any], schema: type[_Contract]) -> dict[str, A
     items = raw.get("output")
     if raw.get("status") != "completed" or not isinstance(items, list) or not items:
         raise _Blocked("plan_review_response_incomplete")
-    text = ""
-    for item in items:
-        if not isinstance(item, dict) or item.get("type") not in {"message", "reasoning"}:
-            raise _Blocked("plan_review_output_invalid")
-        if item.get("status") not in {None, "completed"}:
-            raise _Blocked("plan_review_response_incomplete")
-        if item["type"] == "message":
-            if not isinstance(item.get("content"), list):
-                raise _Blocked("plan_review_output_invalid")
-            for part in item["content"]:
-                if (
-                    not isinstance(part, dict)
-                    or part.get("type") != "output_text"
-                    or not isinstance(part.get("text"), str)
-                ):
-                    raise _Blocked("plan_review_output_invalid")
-                text += part["text"]
-    decoded = json.loads(goal_json_text(text), object_pairs_hook=unique_goal_json)
-    return schema.model_validate(decoded).model_dump(mode="json")
+    try:
+        text = plan_review_text(items)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _Blocked("plan_review_output_invalid") from exc
+    if text is None:
+        raise _Blocked("plan_review_response_incomplete")
+    # The review contract already forbids nonfinite fields.
+    return schema.model_validate(decode_review_json(text, finite=False)).model_dump(mode="json")
 
 
 def _model_receipt(row: dict[str, Any]) -> dict[str, Any]:
@@ -406,36 +372,8 @@ def _request(
 
 
 def _validate_inventory(value: dict[str, Any], sources: dict[str, Any]) -> None:
-    obligations = value["obligations"]
-    if len({row["obligation_id"] for row in obligations}) != len(obligations):
-        raise _Blocked("plan_review_obligation_duplicate")
-    coverage = value["source_coverage"]
-    if len({row["source_id"] for row in coverage}) != len(coverage) or {
-        row["source_id"] for row in coverage
-    } != set(sources):
-        raise _Blocked("plan_review_source_omitted")
-    for row in obligations:
-        source = sources.get(row["source_id"])
-        if not source or not row["source"].strip() or row["source"] not in source["text"]:
-            raise _Blocked("plan_review_source_fabricated")
-        if row["kind"] not in source["allowed_kinds"]:
-            raise _Blocked("plan_review_source_kind_invalid")
-    for row in coverage:
-        referenced = any(item["source_id"] == row["source_id"] for item in obligations)
-        if (row["status"] == "enumerated") != referenced:
-            raise _Blocked("plan_review_source_coverage_invalid")
-        if (
-            row["source_id"] in {"request", "host:constraints"}
-            or row["source_id"].startswith("child:")
-        ) and row["status"] != "enumerated":
-            raise _Blocked("plan_review_inventory_incomplete")
-    if (
-        value["unknowns"]
-        or any(row["status"] == "unknown" for row in coverage)
-        or any(row["applicability"] == "unknown" for row in obligations)
-        or not any(row["applicability"] == "remaining_child" for row in obligations)
-    ):
-        raise _Blocked("plan_review_inventory_unknown")
+    if error := inventory_issue(value, sources):
+        raise _Blocked(error)
 
 
 def _graphs(prepared: dict[str, Any], identities: set[str]) -> dict[str, Any]:
@@ -624,9 +562,7 @@ def review_plan_candidates(
         legacy_stage = "review:" + set_digest
         # Previously persisted stages remain readable, including unresolved
         # requests. Never bypass their settlement or input integrity checks.
-        if legacy_stage != review_stage and _stage(
-            bridge, binding, child, identity, legacy_stage
-        ):
+        if legacy_stage != review_stage and _stage(bridge, binding, child, identity, legacy_stage):
             review_stage = legacy_stage
         review = _request(
             bridge,

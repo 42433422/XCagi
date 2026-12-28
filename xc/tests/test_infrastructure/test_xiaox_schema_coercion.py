@@ -70,3 +70,22 @@ def test_purchase_return_preserves_valid_decimal_strings():
         "approval_request_id": 3,
         "items": [{"inbound_item_id": 5, "quantity": quantity}],
     }
+
+
+def test_nested_overrides_and_explicit_null_items_preserve_values():
+    field = {"properties": {"id": {"type": "integer"}}}
+    schema = {
+        "allOf": [field],
+        "oneOf": [{"anyOf": [{"properties": {"id": {"type": ["number", "string"]}}}]}],
+    }
+    assert coerce_schema_scalars(schema, {"id": "001"}) == {"id": "001"}
+    values = ["001"]
+    array = {"anyOf": [{"items": None}, {"items": {"type": "integer"}}]}
+    assert coerce_schema_scalars(array, values) is values
+
+
+def test_decimal_coercion_preserves_large_integers_and_unrecognized_strings():
+    values = [" ３２ ", "1" * 120, "1e4", "+1", "１_１", "-.5"]
+    schema = {"items": {"type": "integer"}}
+    assert coerce_schema_scalars(schema, values) == [32, int("1" * 120), *values[2:]]
+    assert coerce_schema_scalars({"type": "number"}, "-.5") == -0.5

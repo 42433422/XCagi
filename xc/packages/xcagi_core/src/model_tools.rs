@@ -4,7 +4,7 @@ use pyo3::{
     exceptions::PyValueError,
     intern,
     prelude::*,
-    types::{PyDict, PyList, PySet, PyString, PyType},
+    types::{PyBytes, PyDict, PyInt, PyList, PySet, PyString, PyType},
 };
 use std::collections::HashSet;
 
@@ -23,14 +23,6 @@ fn local(name: &str) -> bool {
             | "create_goal"
             | "update_goal"
     )
-}
-
-macro_rules! field {
-    ($row:ident,$key:literal) => {{
-        let py = $row.py();
-        $row.get_item(intern!(py, $key))?
-            .unwrap_or_else(|| py.None().into_bound(py))
-    }};
 }
 
 fn text<'a>(value: &'a Bound<'_, PyAny>) -> &'a str {
@@ -64,7 +56,7 @@ impl ModelToolContract {
         let Ok(row) = item.cast::<PyDict>() else {
             return Err(PyErr::from_value(reject.call1(("item_not_object",))?));
         };
-        let kind = field!(row, "type");
+        let kind = dict_field!(row, "type");
         if !kind.is_instance_of::<PyString>() {
             return Err(PyErr::from_value(reject.call1(("item_type_not_string",))?));
         }
@@ -77,9 +69,9 @@ impl ModelToolContract {
                 ))
             }
         }
-        let raw_name = field!(row, "name");
+        let raw_name = dict_field!(row, "name");
         let name = text(&raw_name);
-        let namespace = field!(row, "namespace");
+        let namespace = dict_field!(row, "namespace");
         let ns = (!namespace.is_none()).then(|| text(&namespace));
         if raw_name.is_instance_of::<PyString>() && self.allowed(ns.unwrap_or(""), name) {
             return Ok(Some(row));
@@ -132,11 +124,11 @@ impl ModelToolContract {
                 return reject(400, "Invalid model tool");
             }
             let name = name.as_ref().map(text).unwrap_or("");
-            match text(&field!(row, "type")) {
+            match text(&dict_field!(row, "type")) {
                 "function" if local(name) => continue,
                 "function" if self.allowed("", name) => (),
                 "namespace" if name == MCP => {
-                    let children = field!(row, "tools");
+                    let children = dict_field!(row, "tools");
                     let Ok(children) = children.cast::<PyList>() else {
                         return reject(400, "Invalid model tool namespace");
                     };
@@ -145,8 +137,8 @@ impl ModelToolContract {
                         let Ok(child) = child.cast::<PyDict>() else {
                             return reject(400, "Invalid model tool namespace");
                         };
-                        let child_name = field!(child, "name");
-                        allowed &= text(&field!(child, "type")) == "function"
+                        let child_name = dict_field!(child, "name");
+                        allowed &= text(&dict_field!(child, "type")) == "function"
                             && child_name.is_instance_of::<PyString>()
                             && self.allowed(MCP, text(&child_name));
                     }
@@ -178,7 +170,7 @@ impl ModelToolContract {
             return Ok(());
         };
         let output = output.cast::<PyList>().map_err(|_| invalid())?;
-        let complete = text(&field!(row, "status")) == "completed";
+        let complete = text(&dict_field!(row, "status")) == "completed";
         let calls = PySet::empty(row.py())?;
         let items = PySet::empty(row.py())?;
         for entry in output.iter() {
@@ -188,10 +180,10 @@ impl ModelToolContract {
             if !complete {
                 continue;
             }
-            arguments.call1((field!(call, "arguments"),))?;
+            arguments.call1((dict_field!(call, "arguments"),))?;
             for (id, seen, optional) in [
-                (field!(call, "call_id"), &calls, false),
-                (field!(call, "id"), &items, true),
+                (dict_field!(call, "call_id"), &calls, false),
+                (dict_field!(call, "id"), &items, true),
             ] {
                 if optional && id.is_none() {
                     continue;
@@ -210,6 +202,157 @@ impl ModelToolContract {
             }
         }
         Ok(())
+    }
+
+    /// Reconcile the original buffered frames against the terminal snapshot
+    /// before releasing a single proposal. Use the same strict decoder and
+    /// argument digest as the non-streamed path (including large JSON numbers).
+    fn validate_frames<'py>(
+        &self,
+        frames: &Bound<'py, PyList>,
+        response: &Bound<'py, PyDict>,
+        decode: &Bound<'py, PyAny>,
+        arguments: &Bound<'py, PyAny>,
+        error: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = frames.py();
+        let conflict = || PyErr::from_value(error.clone());
+        let field = |row: &Bound<'py, PyDict>, key: &str| {
+            Ok::<_, PyErr>(
+                row.get_item(key)?
+                    .unwrap_or_else(|| py.None().into_bound(py)),
+            )
+        };
+        let output = response.as_any().get_item("output")?;
+        let mut calls = std::collections::HashMap::new();
+        let ids = PySet::empty(py)?;
+        for (i, row) in output.cast::<PyList>()?.iter().enumerate() {
+            let item = row.cast_into::<PyDict>()?;
+            if !dict_field!(&item, "type").eq("function_call")? {
+                continue;
+            }
+            let digest = arguments.call1((dict_field!(&item, "arguments"),))?;
+            let id = dict_field!(&item, "id");
+            if !id.is_none() {
+                ids.add(id)?;
+            }
+            calls.insert(i, (item, digest));
+        }
+        let retained = PyList::empty(py);
+        let mut chunks = indexmap::IndexMap::<usize, Bound<PyList>>::new();
+        let mut done = HashSet::new();
+        let mut seen = std::collections::HashMap::<(usize, String), Bound<PyAny>>::new();
+        let assembled = |parts: &Bound<'py, PyList>| {
+            arguments.call1((PyString::new(py, "").call_method1(intern!(py, "join"), (parts,))?,))
+        };
+        for frame in frames {
+            let raw = frame.cast::<PyBytes>()?.as_bytes();
+            let event = decode.call1((PyBytes::new(
+                py,
+                raw.strip_prefix(b"data: ").unwrap_or(raw).trim_ascii(),
+            ),))?;
+            let e = event.cast::<PyDict>()?;
+            let kind = dict_field!(e, "type");
+            let kind = text(&kind);
+            let item = dict_field!(e, "item");
+            let item_event = matches!(
+                kind,
+                "response.output_item.added" | "response.output_item.done"
+            ) && item.is_instance_of::<PyDict>()
+                && dict_field!(item.cast::<PyDict>()?, "type").eq("function_call")?;
+            let arg_event = matches!(
+                kind,
+                "response.function_call_arguments.delta" | "response.function_call_arguments.done"
+            );
+            let index = dict_field!(e, "output_index");
+            let valid = index.is_exact_instance_of::<PyInt>();
+            let idx = index.extract::<usize>().ok();
+            let id = dict_field!(e, "item_id");
+            if !item_event && !arg_event {
+                if crate::stream::delta_channel(kind).is_some()
+                    && ((!index.is_none()
+                        && (!valid || idx.is_some_and(|i| calls.contains_key(&i))))
+                        || (!id.is_none()
+                            && (!id.is_instance_of::<PyString>() || ids.contains(&id)?)))
+                {
+                    return Err(conflict());
+                }
+                retained.append(frame)?;
+                continue;
+            }
+            let i = idx.filter(|_| valid).ok_or_else(conflict)?;
+            let (target, expected) = calls.get(&i).ok_or_else(conflict)?;
+            let raw = if item_event {
+                let item = item.cast::<PyDict>()?;
+                for key in ["id", "call_id", "name", "namespace"] {
+                    let (a, b) = (field(item, key)?, field(target, key)?);
+                    if (a.is_truthy()? || b.is_truthy()?) && !a.eq(&b)? {
+                        return Err(conflict());
+                    }
+                }
+                dict_field!(&item, "arguments")
+            } else {
+                let target_id = dict_field!(target, "id");
+                if !target_id.is_truthy()?
+                    || !id.eq(target_id)?
+                    || e.contains("name")?
+                        && !dict_field!(e, "name").eq(target.as_any().get_item("name")?)?
+                {
+                    return Err(conflict());
+                }
+                field(
+                    e,
+                    if kind.ends_with(".delta") {
+                        "delta"
+                    } else {
+                        "arguments"
+                    },
+                )?
+            };
+            if !raw.is_instance_of::<PyString>() {
+                return Err(conflict());
+            }
+            if kind.ends_with(".delta") {
+                if done.contains(&i) {
+                    return Err(conflict());
+                }
+                chunks
+                    .entry(i)
+                    .or_insert_with(|| PyList::empty(py))
+                    .append(raw)?;
+            } else {
+                let added = kind.ends_with(".added");
+                let digest = if added { raw } else { arguments.call1((raw,))? };
+                if let Some(before) = seen.insert((i, kind.to_owned()), digest.clone()) {
+                    if !before.eq(&digest)? {
+                        return Err(conflict());
+                    }
+                    continue;
+                }
+                if added {
+                    if chunks.insert(i, PyList::new(py, [digest])?).is_some() {
+                        return Err(conflict());
+                    }
+                } else {
+                    if !digest.eq(expected)? {
+                        return Err(conflict());
+                    }
+                    if let Some(parts) = chunks.get(&i) {
+                        if !assembled(parts)?.eq(expected)? {
+                            return Err(conflict());
+                        }
+                    }
+                    done.insert(i);
+                }
+            }
+            retained.append(frame)?;
+        }
+        for (i, parts) in chunks {
+            if !assembled(&parts)?.eq(&calls[&i].1)? {
+                return Err(conflict());
+            }
+        }
+        Ok(retained)
     }
 }
 

@@ -17,7 +17,9 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from itertools import count
 from threading import BoundedSemaphore, Lock
-from typing import Any, cast
+from typing import Any
+
+from xcagi_core import RequestWindows
 
 from app.utils.deployment import (
     distributed_rate_limit_required,
@@ -106,45 +108,21 @@ class _InMemoryRateLimiter:
     ):
         self._max_requests = max_requests
         self._window_seconds = window_seconds
-        # 限制追踪的 key 总数，避免长期运行下 _requests 无界增长导致内存泄漏。
-        self._max_keys = max_keys
-        self._requests: OrderedDict[str, list] = OrderedDict()
+        self._windows = RequestWindows(window_seconds, max_keys)
         self._lock = Lock()
 
-    def _clean_old(self, key: str) -> None:
-        now = time.time()
-        cutoff = now - self._window_seconds
-        self._requests[key] = [t for t in self._requests.get(key, []) if t > cutoff]
-        if not self._requests[key]:
-            del self._requests[key]
+    def _sample(self, key: str, limit: int | None = None):
+        with self._lock:
+            return self._windows.sample(time.time(), key, limit)
 
     def is_allowed(self, key: str) -> bool:
-        with self._lock:
-            self._clean_old(key)
-            now = time.time()
-            if key not in self._requests:
-                # 容量上限：淘汰最久未活动的 key（OrderedDict 头部）。
-                while len(self._requests) >= self._max_keys:
-                    self._requests.popitem(last=False)
-                self._requests[key] = []
-            else:
-                self._requests.move_to_end(key)
-            if len(self._requests[key]) < self._max_requests:
-                self._requests[key].append(now)
-                return True
-            return False
+        return self._sample(key, self._max_requests)[0]
 
     def get_remaining(self, key: str) -> int:
-        with self._lock:
-            self._clean_old(key)
-            return max(0, self._max_requests - len(self._requests.get(key, [])))
+        return max(0, self._max_requests - self._sample(key)[1])
 
     def get_reset_time(self, key: str) -> float | None:
-        with self._lock:
-            self._clean_old(key)
-            if key in self._requests and self._requests[key]:
-                return cast("float | None", self._requests[key][0] + self._window_seconds)
-            return None
+        return self._sample(key)[2]
 
 
 class _RedisRateLimiter:

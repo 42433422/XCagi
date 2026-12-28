@@ -178,6 +178,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         static SCHEMAS: LazyLock<String> = LazyLock::new(|| schemas().to_string());
         &SCHEMAS
     }
+    use crate::workbook_write::{employee_conditions, READER_ID, WRITER_ID};
+    m.add("WORKBOOK_WRITER", WRITER_ID)?;
+    m.add("WORKBOOK_READER", READER_ID)?;
+    m.add(
+        "WORKBOOK_WRITE_JSON",
+        crate::workbook_write::writer().to_string(),
+    )?;
+    // Reference the employee's shared contract after decoding. An unbound
+    // writer rejects every input until the host installs that contract.
+    m.add(
+        "WORKBOOK_EMPLOYEE_JSON",
+        employee_conditions(Value::Bool(false)).to_string(),
+    )?;
     m.add_function(wrap_pyfunction!(workbook_tools, m)?)?;
     m.add_function(wrap_pyfunction!(workbook_schemas, m)?)
 }

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from xcagi_core import WORKBOOK_READER
+
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.runtime_receipts import (
     receipt_settled_failure,
@@ -72,7 +74,7 @@ def revised_reader_calls(
         for call in calls
         if isinstance(call, dict)
         and original == ("employee", "execute")
-        and params.get("employee_id") == "excel-full-read-employee"
+        and params.get("employee_id") == WORKBOOK_READER
         and isinstance(input_data, dict)
         and isinstance(input_data.get("file_path"), str)
         and input_data.get("file_path") in verified_files

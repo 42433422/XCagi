@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any, cast
 
+from xcagi_core import step_disposition
+
 from app.application.agent_orchestrator.result_verification import (
     bind_execution_receipt,
     freeze_verification_contract,
@@ -37,8 +39,8 @@ from app.application.agent_orchestrator.verification_cognition import (
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details
 from app.domain.task_lifecycle.results import (
+    execution_result_facts,
     execution_result_outcome_unknown,
-    execution_result_requires_reconciliation,
 )
 from app.infrastructure.observability.genai_spans import (
     record_tool_exception,
@@ -51,6 +53,10 @@ from app.security.log_redaction import redact_log_text
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 logger = logging.getLogger(__name__)
+
+
+def step_identity(step: AgentStep) -> dict[str, str]:
+    return {"step_id": step.step_id, "node_id": step.node_id, "tool_id": step.tool_id, "action": step.action}
 
 
 def _confirm_customer_create(
@@ -126,14 +132,7 @@ def _confirm_customer_create(
     if len(matched) != 1:
         return unverified
     row = matched[0]
-    confirmed = dict(data)
-    confirmed.update(
-        {
-            "id": int(row.id),
-            "customer_name": row.unit_name,
-            "tenant_id": row.tenant_id,
-        }
-    )
+    confirmed = {**data, "id": int(row.id), "customer_name": row.unit_name, "tenant_id": row.tenant_id}
     return {**output, "success": True, "id": int(row.id), "data": confirmed}
 
 
@@ -253,10 +252,9 @@ class StepExecution:
             from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
             self.usage.refresh_run_cost_metadata(run)
+            cost = int(getattr(spec, "cost_units", 0) or 0)
             denial = budget_exceeded_payload(
-                run,
-                additional_cost_units=int(getattr(spec, "cost_units", 0) or 0),
-                scope=f"{step.tool_id}.{step.action}",
+                run, additional_cost_units=cost, scope=f"{step.tool_id}.{step.action}"
             )
             if denial is not None:
                 step.status = "failed"
@@ -271,10 +269,7 @@ class StepExecution:
                     step.error,
                     {
                         **denial,
-                        "step_id": step.step_id,
-                        "node_id": step.node_id,
-                        "tool_id": step.tool_id,
-                        "action": step.action,
+                        **step_identity(step),
                         "attempt": attempt_count,
                         "duration_ms": step.duration_ms,
                         "error_type": str(denial.get("error_code") or "budget_exceeded"),
@@ -283,13 +278,10 @@ class StepExecution:
                 self.repository.save(run)
                 return
             tool_call = ToolCall(
-                step_id=step.step_id,
-                node_id=step.node_id,
-                tool_id=step.tool_id,
-                action=step.action,
+                **step_identity(step),
                 params=copy.deepcopy(step.params or {}),
                 started_at=step.started_at,
-                cost_units=int(getattr(spec, "cost_units", 0) or 0),
+                cost_units=cost,
                 permission=str(
                     getattr(spec, "receipt_permission", getattr(spec, "permission", "")) or ""
                 ),
@@ -320,16 +312,14 @@ class StepExecution:
         run.metadata["runtime_context"] = absorb_tool_output(
             dict(run.metadata.get("runtime_context") or {}), step.output
         )
-        requires_reconciliation = execution_result_requires_reconciliation(
-            step.output
-        ) and not verified_plan_admission(step, step.output, ctx)
+        _, _, unknown, reconcile = execution_result_facts(step.output)
+        requires_reconciliation = reconcile and not verified_plan_admission(step, step.output, ctx)
         if requires_reconciliation or (
             step.output.get("retryable") is False
             and (step.output.get("success") is not True or step.tool_id == "catalog_products_v1")
         ):
             run.metadata["non_retryable"] = True
         if requires_reconciliation:
-            unknown = execution_result_outcome_unknown(step.output)
             step.output.update(success=False, retryable=False)
             if unknown:
                 step.output.update(outcome="unknown", reconciliation_required=True)
@@ -346,42 +336,20 @@ class StepExecution:
         tool_call.duration_ms = step.duration_ms
         success = step.output.get("success") is True
         pending = pending_execution_receipt(step.output)
-        error_code = (
-            ""
-            if success or pending
-            else redact_log_text(str(step.output.get("error_code") or "tool_failed"))[:128]
+        error_code = error_type = ""
+        if not (success or pending):
+            error_code = redact_log_text(str(step.output.get("error_code") or "tool_failed"))[:128]
+            error_type = redact_log_text(str(step.output.get("error_type") or error_code))[:128]
+        execution_status, tool_call.status, step.status = step_disposition(
+            execution_result_outcome_unknown(step.output, include_execution=True),
+            success, pending, error_code if error_code.isascii() else "",
+            success and step.output.get("requires_user_decision") is True
+            and bool(step.output.get("question")),
         )
-        error_type = (
-            ""
-            if success or pending
-            else redact_log_text(str(step.output.get("error_type") or error_code))[:128]
-        )
-        if execution_result_outcome_unknown(step.output, include_execution=True):
-            execution_status = "unknown"
-        elif success:
-            execution_status = "succeeded"
-        elif pending:
-            execution_status = "accepted"
-        elif error_code == "tool_timeout_unknown":
-            execution_status = "timeout"
-        elif error_code == "tool_cancelled":
-            execution_status = "cancelled"
-        else:
-            execution_status = "failed"
-        step.status = tool_call.status = "completed" if success or pending else "failed"
-        if (
-            success
-            and step.output.get("requires_user_decision") is True
-            and step.output.get("question")
-        ):
-            # Persist the pending decision before completed-step retention can freeze it.
-            step.status = run.status = "waiting_user"
+        if step.status == "waiting_user":
+            run.status = step.status
         tool_call.metadata.update(
-            {
-                "execution_status": execution_status,
-                "error_code": error_code,
-                "error_type": error_type,
-            }
+            execution_status=execution_status, error_code=error_code, error_type=error_type
         )
         try:
             observe_tool_call(
@@ -542,13 +510,7 @@ class StepExecution:
                 **task_execution_context(run, step),
                 **{
                     key: tool_call.metadata[key]
-                    for key in (
-                        "trace_id",
-                        "span_id",
-                        "parent_span_id",
-                        "trace_flags",
-                        "trace_state",
-                    )
+                    for key in ("trace_id", "span_id", "parent_span_id", "trace_flags", "trace_state")
                     if key in tool_call.metadata
                 },
             }

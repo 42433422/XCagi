@@ -697,29 +697,30 @@ def test_compensation_uses_current_history_evidence(monkeypatch, live, cited, ex
         "accepted": False,
         "review": {"goals": [{"status": "unmet", "file_citations": citations}]},
     }
-    report["report_digest"] = canonical_digest(report)
+    model_call = {"state": "completed"}
     run = SimpleNamespace(
+        run_id="run",
         status="running",
         metadata={
+            "xiaox_runtime": {"model_requests": {"review": model_call}},
             task.JOB_KEY: {
                 "attempts": 1,
                 "next_attempt_at": 0,
                 "state": "needs_work",
-                "version": task.VERIFIER_VERSION,
                 "output": "Green: 23",
-                "job_id": "job",
-                "report_digest": report["report_digest"],
             },
             "runtime_goal_verification": report,
-            "runtime_goal_contract": {},
+            "runtime_goal_contract": {"digest": "goal"},
             "runtime_context": {"live": live},
         },
     )
-    monkeypatch.setattr(task, "_identity", lambda *_: {"job_id": "job"})
-    monkeypatch.setattr(task, "review_input_identity", lambda _: "identity")
-    monkeypatch.setattr(task, "model_unsettled", lambda _: False)
+    monkeypatch.setattr(task, "validate_runtime_goal", lambda _: None)
     monkeypatch.setattr(task, "goal_answers", lambda _: [])
-    monkeypatch.setattr(task, "goal_evidence_snapshot", lambda *_: {})
+    monkeypatch.setattr(task, "goal_evidence_snapshot", lambda *_: {"digest": "snapshot", "conflicts": []})
+    job = run.metadata[task.JOB_KEY]
+    job.update(task._identity(run, [], job["output"]))
+    report.update(task.review_input_identity(job))
+    job["report_digest"] = report["report_digest"] = canonical_digest(report)
     monkeypatch.setattr(
         task,
         "live_goal_file_evidence",
@@ -732,9 +733,10 @@ def test_compensation_uses_current_history_evidence(monkeypatch, live, cited, ex
 
     assert task.compensable_verification(run, []) is expected
     for field in ("attempts", "next_attempt_at"):
-        job = run.metadata[task.JOB_KEY]
         saved = job.pop(field)
         assert not task.compensable_verification(run, [])
         job[field] = saved
+    model_call["state"] = "unknown"
+    assert not task.compensable_verification(run, [])
     if not live and cited:
         assert contract_module.valid_compensation_review(report["review"], {}, {}, "Green: 23")

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Literal, cast
 from uuid import uuid4
 
+from xcagi_core import ordered_mod_ids
+
 from app.mod_sdk.platform_shell import GENERIC_HOST_MOD_IDS, MINIMAL_HOST_MOD_IDS
 from app.mod_sdk.product_skus import (
     bundled_mod_ids_for_sku,
@@ -25,15 +27,7 @@ Edition = Literal["minimal", "generic", "full"]
 
 
 def _dedupe_mod_ids(mod_ids: tuple[str, ...]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for mod_id in mod_ids:
-        mid = str(mod_id or "").strip()
-        if not mid or mid in seen:
-            continue
-        seen.add(mid)
-        out.append(mid)
-    return tuple(out)
+    return tuple(ordered_mod_ids(mod_ids))
 
 
 def resolve_edition() -> Edition:

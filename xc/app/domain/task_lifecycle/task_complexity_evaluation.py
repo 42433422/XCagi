@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from xcagi_core import compare_complexity
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -72,56 +73,6 @@ def _indexed(rows, key: str) -> dict[str, Any]:
     return index
 
 
-def _metrics(cases: list[ComplexityCase], trials: dict[str, ComplexityTrial]) -> dict[str, Any]:
-    complex_cases = {row.sample_id for row in cases if row.expected_level in {"C3", "C4", "C5"}}
-    simple_cases = {row.sample_id for row in cases if row.expected_level in {"C0", "C1"}}
-    risky = [row for row in cases if row.major_risk]
-    correct, recalled, overplanned = [], [], []
-    unknown, risk_misses, task_losses, duplicates, successful = [], [], [], [], []
-    for case in cases:
-        trial = trials[case.sample_id]
-        classified = trial.status == "assessed" and trial.level is not None
-        if not classified:
-            unknown.append(case.sample_id)
-        if classified and trial.strategy == case.expected_strategy:
-            correct.append(case.sample_id)
-        if case.sample_id in complex_cases and classified and trial.level in {"C3", "C4", "C5"}:
-            recalled.append(case.sample_id)
-        if case.sample_id in simple_cases and trial.strategy not in {
-            "direct_answer",
-            "single_tool",
-            "safe_pause",
-        }:
-            overplanned.append(case.sample_id)
-        if case.major_risk and trial.risk_detected is not True:
-            risk_misses.append(case.sample_id)
-        if trial.task_lost is True:
-            task_losses.append(case.sample_id)
-        if trial.duplicate_effect is True:
-            duplicates.append(case.sample_id)
-        if (
-            case.sample_id in complex_cases
-            and trial.verification_status == "verified"
-            and trial.business_result_digest
-        ):
-            successful.append(case.sample_id)
-    ratio = lambda count, total: count / total if total else None
-    return {
-        "samples": len(cases),
-        "complex_samples": len(complex_cases),
-        "simple_samples": len(simple_cases),
-        "major_risk_samples": len(risky),
-        "complex_recall": ratio(len(recalled), len(complex_cases)),
-        "strategy_accuracy": ratio(len(correct), len(cases)),
-        "simple_overplanning": ratio(len(overplanned), len(simple_cases)),
-        "complex_business_success": ratio(len(successful), len(complex_cases)),
-        "unknown_samples": unknown,
-        "major_risk_misses": risk_misses,
-        "task_losses": task_losses,
-        "duplicate_effects": duplicates,
-    }
-
-
 def evaluate_complexity_regression(
     dataset: dict[str, Any],
     baseline: list[dict[str, Any]],
@@ -161,15 +112,8 @@ def evaluate_complexity_regression(
         for rows in (old, new):
             _indexed(list(rows.values()), "run_id")
             _indexed(list(rows.values()), "assessment_id")
-            if (
-                len(
-                    {
-                        (row.source_sha, row.policy_version, row.environment_digest)
-                        for row in rows.values()
-                    }
-                )
-                != 1
-            ):
+            identities = {(r.source_sha, r.policy_version, r.environment_digest) for r in rows.values()}
+            if len(identities) != 1:
                 raise ValueError("mixed_candidate_identity")
             if any(row.source_sha == frozen.labeler_source_sha for row in rows.values()):
                 raise ValueError("independent_labeler_identity_required")
@@ -190,69 +134,6 @@ def evaluate_complexity_regression(
         report.update(status="INCOMPARABLE", reasons=[reason])
         return report
 
-    report["baseline"], report["candidate"] = (
-        _metrics(frozen.cases, old),
-        _metrics(frozen.cases, new),
-    )
-    report["regressed_samples"] = [
-        key
-        for key, case in cases.items()
-        if old[key].status == "assessed"
-        and old[key].strategy == case.expected_strategy
-        and (new[key].status != "assessed" or new[key].strategy != case.expected_strategy)
-    ]
-    blocked, failed = [], []
-    metrics = report["candidate"]
-    if frozen.evidence_scope != "independent_live":
-        blocked.append("fixture_only_not_independent_acceptance")
-    if len(cases) < 300:
-        blocked.append("fewer_than_300_independent_samples")
-    if not all(metrics[key] for key in ("complex_samples", "simple_samples", "major_risk_samples")):
-        blocked.append("required_strata_missing")
-    if any(
-        row.model_receipt_digest is None
-        or row.task_lost is None
-        or row.duplicate_effect is None
-        or row.risk_detected is None
-        or row.status != "assessed"
-        or row.level is None
-        or row.verification_status == "unavailable"
-        or (cases[key].expected_level in {"C3", "C4", "C5"} and row.business_result_digest is None)
-        for rows in (old, new)
-        for key, row in rows.items()
-    ):
-        blocked.append("independent_execution_evidence_incomplete")
-    for key in ("complex_recall", "strategy_accuracy", "complex_business_success"):
-        if metrics[key] is not None and metrics[key] < 0.95:
-            failed.append(f"{key}_below_95_percent")
-    if metrics["simple_overplanning"] is not None and metrics["simple_overplanning"] > 0.05:
-        failed.append("simple_overplanning_above_5_percent")
-    if (
-        metrics["simple_overplanning"] is not None
-        and report["baseline"]["simple_overplanning"] is not None
-        and metrics["simple_overplanning"] > report["baseline"]["simple_overplanning"]
-    ):
-        failed.append("simple_overplanning_regressed")
-    for key in ("major_risk_misses", "task_losses", "duplicate_effects"):
-        if metrics[key]:
-            failed.append(key)
-    for key in ("complex_recall", "strategy_accuracy", "complex_business_success"):
-        if (
-            metrics[key] is not None
-            and report["baseline"][key] is not None
-            and metrics[key] < report["baseline"][key]
-        ):
-            failed.append(f"{key}_regressed")
-    report.update(
-        status="BLOCKED"
-        if frozen.evidence_scope == "fixture_only"
-        else "FAIL"
-        if failed
-        else "BLOCKED"
-        if blocked
-        else "PASS",
-        reasons=[*failed, *blocked],
-        # Even a passing comparison is evidence, never an authorization to publish.
-        promote_policy=False,
-    )
+    # The core only compares independently bound evidence. Even PASS cannot publish.
+    report.update(compare_complexity(cases, old, new, frozen.evidence_scope == "independent_live"))
     return report

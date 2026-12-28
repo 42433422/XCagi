@@ -3,29 +3,23 @@
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from app.application.ai_chat import queued_chat_delivery as delivery
+from app.db.models import AIConversation
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_xiaox_chat_delivery import (
     assert_only_delivery_changed,
-    delivery_offline,
     delivery_receipt,
     queue_chat,
+    queue_undelivered_chat,
     runtime_waiting,
 )
 
 
 @pytest.mark.parametrize("status", ["waiting_user", "paused"])
 def test_reply_receipt_rechecks_short_sqlite_contention(runtime_entry, monkeypatch, status):
-    from app.application.ai_chat import queued_chat_delivery as delivery
-    from app.db.models import AIConversation
-    from app.domain.shared_services.conversation_service import ConversationService
-
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    runtime_waiting(state, monkeypatch, status)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch, status=status)
     assert run.status == status
     begin = delivery.begin_reply_write
     attempts = []
@@ -57,14 +51,8 @@ def test_reply_receipt_rechecks_short_sqlite_contention(runtime_entry, monkeypat
 def test_reply_receipt_defers_unsafe_retries(runtime_entry, monkeypatch, fault):
     import sqlite3
 
-    from app.application.ai_chat import queued_chat_delivery as delivery
-    from app.domain.shared_services.conversation_service import ConversationService
-
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch)
     attempts = []
 
     def unavailable(*args, **kwargs):
@@ -96,7 +84,7 @@ def test_reply_receipt_defers_unsafe_retries(runtime_entry, monkeypatch, fault):
 @pytest.mark.parametrize("status", ["completed", "waiting_user", "paused"])
 def test_sweep_skips_writer_for_exact_delivered_turn(runtime_entry, monkeypatch, status):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.ai_chat import chat_recovery_write, queued_chat_delivery
+    from app.application.ai_chat import chat_recovery_write
 
     state = runtime_entry
     context, queued, ack = queue_chat(state, monkeypatch)
@@ -117,11 +105,11 @@ def test_sweep_skips_writer_for_exact_delivered_turn(runtime_entry, monkeypatch,
         return begin(db, sweep=sweep)
 
     monkeypatch.setattr(chat_recovery_write, "begin_reply_write", observe)
-    monkeypatch.setattr(queued_chat_delivery, "begin_reply_write", observe)
+    monkeypatch.setattr(delivery, "begin_reply_write", observe)
     cursor = {}
     for _ in range(2):
         assert (
-            queued_chat_delivery.reconcile_pending_chat_replies(
+            delivery.reconcile_pending_chat_replies(
                 repository=restored, cursor=cursor, limit=1
             )
             == 0
@@ -151,19 +139,10 @@ def test_sweep_skips_writer_for_exact_delivered_turn(runtime_entry, monkeypatch,
 def test_sweep_still_repairs_incomplete_or_stale_delivery(runtime_entry, monkeypatch, field, value):
     import json
 
-    from app.application.ai_chat.queued_chat_delivery import (
-        queued_delivery_status,
-        reconcile_pending_chat_replies,
-    )
-    from app.db.models import AIConversation
     from app.db.models.agent import AgentRunRecord
-    from app.domain.shared_services.conversation_service import ConversationService
 
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch)
     with state.actor.factory.begin() as db:
         row = db.get(AgentRunRecord, run.run_id)
         data = json.loads(row.payload_json)
@@ -180,11 +159,11 @@ def test_sweep_still_repairs_incomplete_or_stale_delivery(runtime_entry, monkeyp
             prior[field] = value
         row.payload_json = json.dumps(data)
     damaged = state.repository.get(run.run_id)
-    assert queued_delivery_status(damaged) != "delivered"
-    assert reconcile_pending_chat_replies(repository=state.repository) == 1
-    assert reconcile_pending_chat_replies(repository=state.repository) == 0
+    assert delivery.queued_delivery_status(damaged) != "delivered"
+    assert delivery.reconcile_pending_chat_replies(repository=state.repository) == 1
+    assert delivery.reconcile_pending_chat_replies(repository=state.repository) == 0
     current = state.repository.get(run.run_id)
-    assert queued_delivery_status(current) == "delivered"
+    assert delivery.queued_delivery_status(current) == "delivered"
     saved = delivery_receipt(current, context["turn_id"])
     assert saved["state"] == "delivered"
     assert saved["message_ids"] == ack["message_ids"][-1:]

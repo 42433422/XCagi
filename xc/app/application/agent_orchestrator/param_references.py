@@ -14,6 +14,8 @@ import re
 import sys
 from typing import Any
 
+from xcagi_core import reference_sites
+
 _FULL = re.compile(r"^\s*\{\{([^{}]+)\}\}\s*$")
 _EMBEDDED = re.compile(r"\{\{([^{}]+)\}\}")
 _TOKEN = re.compile(r"\[(\d+)\]|\.?([A-Za-z_\u4e00-\u9fff][\w\-\u4e00-\u9fff]*)")
@@ -36,23 +38,21 @@ class AmbiguousReference(UnresolvedReference):
         self.expected_type = ""
 
 
-def validate_plan_references(value: Any, allowed_sources: set[str] | frozenset[str]) -> str | None:
+def validate_plan_references(
+    value: Any, allowed_sources: set[str] | frozenset[str], *, paths: set[tuple] | None = None
+) -> str | None:
     """Reject malformed or undeclared plan references before any tool can run."""
     allowed = {str(item) for item in allowed_sources}
-    if isinstance(value, dict):
-        for item in value.values():
-            error = validate_plan_references(item, allowed)
-            if error:
-                return error
-        return None
-    if isinstance(value, list):
-        for item in value:
-            error = validate_plan_references(item, allowed)
-            if error:
-                return error
-        return None
-    if not isinstance(value, str) or ("{{" not in value and "}}" not in value):
-        return None
+    for location, text in reference_sites(value, False):
+        if paths is not None:
+            paths.add(location)
+        error = _check_reference(text, allowed)
+        if error:
+            return error
+    return None
+
+
+def _check_reference(value: str, allowed: set[str]) -> str | None:
     matches = list(_EMBEDDED.finditer(value))
     residue = _EMBEDDED.sub("", value)
     if not matches or "{{" in residue or "}}" in residue:
@@ -246,16 +246,7 @@ def resolve_references(
 
 
 def unresolved_placeholders(value: Any) -> list[str]:
-    if isinstance(value, dict):
-        return [
-            p
-            for k, v in value.items()
-            if k != "_runtime_context"
-            for p in unresolved_placeholders(v)
-        ]
-    if isinstance(value, list):
-        return [p for v in value for p in unresolved_placeholders(v)]
-    return [value] if isinstance(value, str) and "{{" in value else []
+    return [text for _, text in reference_sites(value, True)]
 
 
 def unresolved_message(step_label: str, problems: list[str]) -> str:

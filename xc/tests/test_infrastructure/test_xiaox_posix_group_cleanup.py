@@ -36,7 +36,7 @@ def _kill_fixture(process):
 
 
 @pytest.mark.parametrize("inherit_pipes", [True, False])
-@pytest.mark.parametrize("close_path", ["group", "sdk"])
+@pytest.mark.parametrize("close_path", ["group", "native"])
 def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
     tmp_path: Path, inherit_pipes: bool, close_path: str
 ):
@@ -102,19 +102,18 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
         assert unrelated.poll() is None
         assert not stop_owned_posix_group(unrelated), "never signal an unowned host group"
         assert unrelated.poll() is None
-        if close_path == "sdk":
-            from app.infrastructure.xiaox.transport import _close_sdk_client
+        if close_path == "native":
+            from app.infrastructure.xiaox.transport import _close_runtime_client
 
             released = []
             client = SimpleNamespace(
                 _proc=runtime,
-                _router=SimpleNamespace(fail_all=released.append),
+                _router=SimpleNamespace(close=lambda: released.append(True)),
                 _reader_thread=None,
                 _stderr_thread=None,
                 _lock=threading.Lock(),
-                close=lambda: None,
             )
-            _close_sdk_client(client)
+            _close_runtime_client(client)
             assert client._proc is None and len(released) == 1
             assert all(stream.closed for stream in (runtime.stdin, runtime.stdout, runtime.stderr))
         else:
@@ -141,8 +140,8 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
 
 
 @pytest.mark.parametrize("orphan_writer", [False, True])
-def test_initialize_timeout_releases_sdk_waiters_and_exits_process(tmp_path, orphan_writer):
-    """Bound asyncio.run itself, including its non-daemon SDK request thread."""
+def test_initialize_timeout_releases_native_waiters_and_exits_process(tmp_path, orphan_writer):
+    """Bound asyncio.run itself, including its non-daemon native request thread."""
     if os.name == "nt":
         pytest.skip("POSIX orphan-pipe fixture; the frozen Windows probe exercises its job")
     binary = tmp_path / "silent-runtime"

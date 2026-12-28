@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from threading import Event
 from typing import Any
 
-from xcagi_core import read_retry_allowed, repair_limit
+from xcagi_core import approved_risk, read_retry_allowed, repair_limit
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -54,7 +54,7 @@ def _live_full_scope(context: dict[str, Any], step: AgentStep) -> str | None:
             if (
                 actor.tier != "enterprise"
                 or not actor.tenant_id
-                or str(actor.tenant_id) != context.get("tenant_id")
+                or str(actor.tenant_id) != str(context.get("tenant_id") or "")
                 or market.get("account_kind") not in {"", "enterprise"}
                 or market.get("impersonating_owner_id") is not None
             ):
@@ -464,24 +464,11 @@ class RunRepair:
             )
         except ProhibitedActionError:
             return None
-        if session_input and decision.decision != "auto_approve":
-            return None
-        if decision.decision == "blocked" or not decision.allowed or decision.requires_confirmation:
-            return None
-        if waiting_continuation and (
-            decision.decision not in {"allow", "auto_approve"}
-            or decision.risk_level not in {RiskLevel.LOW, RiskLevel.MEDIUM}
+        if not approved_risk(
+            decision.decision, bool(decision.allowed), bool(decision.requires_confirmation),
+            decision.risk_level.value, parse_risk_level(step.risk, default=RiskLevel.MEDIUM).value,
+            session_input, waiting_continuation,
         ):
-            return None
-        rank = {
-            RiskLevel.LOW: 0,
-            RiskLevel.MEDIUM: 1,
-            RiskLevel.HIGH: 2,
-            RiskLevel.BLOCKED: 3,
-        }
-        declared = parse_risk_level(step.risk, default=RiskLevel.MEDIUM)
-        if rank[decision.risk_level] < rank[declared]:
-            # 登记风险低于步骤声明风险时保持等待，避免自动审批降低门槛。
             return None
         return {
             "decision": "auto_approved",

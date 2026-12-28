@@ -199,3 +199,26 @@ def test_artifact_publication_survives_writer_process_loss(
     receipt = store_spreadsheet("crashed-run", b"durable artifact")
     assert receipt["artifact_id"] == artifact_id
     assert artifact_files.read_verified_run_file("crashed-run", receipt) == b"durable artifact"
+
+
+def test_file_checks_distinguish_original_call_run_and_publication():
+    from xcagi_core import artifact_check_keys, artifact_proofs
+
+    evidence = {"run_id": "a", "artifact_id": "file", "sha256": "abc"}
+    check = {"source": "run_artifact", "status": "passed", "evidence": evidence}
+    step = {"checks": [check], "status": "verified", "accepted": False, "protocol": "v1"}
+    assert artifact_check_keys([check]) == {("file", "abc")}
+    assert not artifact_proofs([step], None)
+    assert not artifact_proofs([step], "b")
+    assert not artifact_proofs([step], "a", verified=True)
+    assert artifact_proofs([step], "a") == {("file", "abc")}
+    step["accepted"] = True
+    assert artifact_proofs([step], "a", verified=True) == {("file", "abc")}
+    assert not artifact_proofs([step], "a", protocol="v2")
+    assert artifact_proofs([step], "a", protocol="v1") == {("file", "abc", None)}
+    evidence["draft_sha256"] = None
+    assert not artifact_proofs([step], "a", protocol="v1")
+    evidence["draft_sha256"] = "draft"
+    assert artifact_proofs([step], "a", protocol="v1") == {("file", "abc", "draft")}
+    evidence["sha256"] = []
+    assert not artifact_check_keys([check])

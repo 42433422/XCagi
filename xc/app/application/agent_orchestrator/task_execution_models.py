@@ -10,12 +10,18 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import xcagi_core
+from xcagi_core import owns_lease as owns_lease
+from xcagi_core import valid_claim as valid_claim
 
-from app.application.agent_orchestrator.run_audit_scope import _step_results
+from app.application.agent_orchestrator.run_audit_scope import (
+    _clarification_wait,
+    _manual_reconciliation,
+    _step_results,
+)
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
-from app.application.agent_orchestrator.task_progress import _wait_reason
+from app.application.agent_orchestrator.task_progress import _WAIT_STATES, _wait_reason
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
@@ -55,9 +61,7 @@ def resumed_execution_state(run: AgentRun) -> str:
     if run.status != "waiting_user":
         return run.status
     # Keep legacy, unclassified gates on the existing approval path.
-    return {"authorization": "waiting_auth", "input": "waiting_input"}.get(
-        _wait_reason(run), "waiting_approval"
-    )
+    return _WAIT_STATES.get(_wait_reason(run), "waiting_approval")
 
 
 def _pending(receipt: dict[str, Any], check: bool = True) -> str | None:
@@ -74,18 +78,10 @@ def _token(status: str) -> str:
 def dispatched_run_state(run: AgentRun) -> tuple[str, str]:
     from app.application.agent_orchestrator.result_verification import verified_step_output
 
-    recovery = run.metadata.get("recovery")
-    manual = (
-        isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-    )
     receipt = _step_results(run, (verified_step_output(run, s) for s in run.steps if s.output))
-    pending = None if manual else _pending(receipt)
+    pending = None if _manual_reconciliation(run) else _pending(receipt)
     status = str(run.status or "").strip().lower()
-    clarify = (
-        run.status == "waiting_user"
-        and next((s.tool_id for s in run.steps if s.status == "waiting_user"), "clarify")
-        == "clarify"
-    )
+    clarify = run.status == "waiting_user" and _clarification_wait(run)
     return xcagi_core.dispatched_state(_token(status), status == run.status, clarify, pending)
 
 
@@ -387,19 +383,46 @@ __all__ = [
 ]
 
 
-def valid_claim(owner: str | None, count: int | None) -> bool:
-    return bool(owner) and type(count) is int and count > 0
-
-
-def owns_lease(row: Any, owner: str | None, count: int | None, now: str) -> bool:
-    return bool(
-        valid_claim(owner, count)
-        and row.state in LEASED_STATES
-        and row.lease_owner == owner
-        and row.execution_count == count
-        and row.lease_expires_at
-        and row.lease_expires_at > now
+def queue_transition(source: str, target: str) -> str | None:
+    """None rejects the command. The empty target preserves the current receipt."""
+    return xcagi_core.queue_transition(
+        _token(str(source or "").strip().lower()), _token(str(target or "").strip().lower())
     )
+
+
+def lease_fields(now: str, seconds: float) -> dict[str, str]:
+    return {"heartbeat_at": now, "lease_expires_at": _deadline(now, seconds), "updated_at": now}
+
+
+def claim_fields(row: Any, owner: str, now: str, seconds: float, recovered: bool) -> dict[str, Any]:
+    """Pass the SQL model to increment the live counters in the fenced UPDATE."""
+    return {
+        **lease_fields(now, seconds),
+        "state": "running",
+        "lease_owner": str(owner or ""),
+        "execution_count": row.execution_count + 1,
+        "recovery_count": row.recovery_count + int(recovered),
+    }
+
+
+def parked_fields(state: str, code: str, now: str) -> dict[str, str | None]:
+    # An unknown effect is parked without a lease or a business completion time.
+    return {**released_fields(state, code, now), "finished_at": now if state in TERMINAL else None}
+
+
+def approval_timeout_fields(now: str) -> dict[str, str]:
+    return {
+        "state": "rejected", "last_error_code": "approval_timeout",
+        "finished_at": now, "updated_at": now,
+    }
+
+
+def remember_approval_timeout(body: dict[str, Any], previous: str, now: str) -> None:
+    remember(body, at=now, source=previous, target="rejected", code="approval_timeout", actor="")
+
+
+def record_open_effect(body: dict[str, Any], effect_id: str) -> None:
+    body["effects"] = sorted(set(body.get("effects") or []) | {str(effect_id or "dispatch")})
 
 
 def released_fields(state: str, code: str, now: str) -> dict[str, str | None]:

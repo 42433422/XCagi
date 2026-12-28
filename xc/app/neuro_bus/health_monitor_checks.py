@@ -10,6 +10,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
+from xcagi_core import bus_health, feedback_health_reasons
+
 from app.neuro_bus.health_monitor_types import HealthCheckResult, HealthStatus
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -56,97 +58,48 @@ class HealthCheckMixin:
     # ========== 健康检查实现 ==========
 
     def _check_neuro_bus(self) -> HealthCheckResult:
-        """检查 NeuroBus 状态"""
-        t0 = time.perf_counter()
-
-        try:
-            bus = _get_neuro_bus()
-            stats = bus.get_stats()
-
-            latency_ms = (time.perf_counter() - t0) * 1000
-
-            # 判断状态
-            if not stats.get("running"):
-                status = HealthStatus.UNHEALTHY
-                message = "NeuroBus 未运行"
-            elif stats.get("queue_size", 0) > 5000:
-                status = HealthStatus.DEGRADED
-                message = f"队列积压: {stats['queue_size']}"
-            elif stats.get("errors", 0) > stats.get("processed", 1) * 0.1:
-                status = HealthStatus.DEGRADED
-                message = f"错误率过高: {stats['errors']}/{stats.get('processed', 0)}"
-            else:
-                status = HealthStatus.HEALTHY
-                message = "NeuroBus 运行正常"
-
-            return HealthCheckResult(
-                component="neuro_bus",
-                status=status,
-                message=message,
-                latency_ms=latency_ms,
-                details=stats,
-            )
-
-        except RECOVERABLE_ERRORS as e:
-            return HealthCheckResult(
-                component="neuro_bus",
-                status=HealthStatus.UNHEALTHY,
-                message=f"检查失败: {str(e)}",
-                latency_ms=(time.perf_counter() - t0) * 1000,
-                details={"error": str(e)},
-            )
+        return self._bus_probe("neuro_bus")
 
     def _check_event_queue(self) -> HealthCheckResult:
-        """检查事件队列状态"""
-        t0 = time.perf_counter()
+        return self._bus_probe("event_queue")
 
+    def _bus_probe(self, component: str) -> HealthCheckResult:
+        started = time.perf_counter()
         try:
-            bus = _get_neuro_bus()
-            stats = bus.get_stats()
-            queue_size = stats.get("queue_size", 0)
-            dropped_total = int(stats.get("dropped", 0) or 0)
-            # 老版本总线只暴露累计值；新总线额外提供近 60 秒窗口值。
-            dropped_recent = (
-                dropped_total
-                if "dropped_recent" not in stats
-                else int(stats.get("dropped_recent", 0) or 0)
-            )
-
-            latency_ms = (time.perf_counter() - t0) * 1000
-
-            if queue_size > 8000:
-                status = HealthStatus.UNHEALTHY
-                message = f"队列严重积压: {queue_size}"
-            elif queue_size > 5000:
-                status = HealthStatus.DEGRADED
-                message = f"队列积压: {queue_size}"
-            elif dropped_recent > 50:
-                # 只看窗口内新增丢弃：历史累计值不会再让告警永远挂起。
-                status = HealthStatus.DEGRADED
-                message = f"事件丢弃过多: {dropped_recent}/60s（累计 {dropped_total}）"
-            else:
-                status = HealthStatus.HEALTHY
-                message = f"队列正常: {queue_size}"
-
-            return HealthCheckResult(
-                component="event_queue",
-                status=status,
-                message=message,
-                latency_ms=latency_ms,
-                details={
-                    "queue_size": queue_size,
-                    "dropped": dropped_total,
-                    "dropped_recent": dropped_recent,
+            stats = _get_neuro_bus().get_stats()
+            drops = None
+            if component == "event_queue":
+                total = int(stats.get("dropped", 0) or 0)
+                # Older buses expose only a cumulative count.
+                recent = int(stats.get("dropped_recent", total) or 0)
+                drops = (recent, total)
+            latency_ms = (time.perf_counter() - started) * 1000
+            issue = bus_health(stats, drops)
+            details = (
+                stats
+                if drops is None
+                else {
+                    "queue_size": stats.get("queue_size", 0),
+                    "dropped": drops[1],
+                    "dropped_recent": drops[0],
                     "dropped_reasons": stats.get("dropped_reasons", {}),
-                },
+                }
             )
-
-        except RECOVERABLE_ERRORS as e:
+            if issue is None:
+                status = HealthStatus.HEALTHY
+                message = (
+                    "NeuroBus 运行正常" if drops is None else f"队列正常: {details['queue_size']}"
+                )
+            else:
+                status, message = HealthStatus(issue[0]), issue[1]
+            return HealthCheckResult(component, status, message, latency_ms, details)
+        except RECOVERABLE_ERRORS as exc:
             return HealthCheckResult(
-                component="event_queue",
-                status=HealthStatus.UNHEALTHY,
-                message=f"检查失败: {str(e)}",
-                latency_ms=(time.perf_counter() - t0) * 1000,
+                component,
+                HealthStatus.UNHEALTHY,
+                f"检查失败: {exc}",
+                (time.perf_counter() - started) * 1000,
+                {"error": str(exc)} if component == "neuro_bus" else {},
             )
 
     def _check_feedback_consumers(self) -> HealthCheckResult:
@@ -159,45 +112,7 @@ class HealthCheckMixin:
         feedback = feedback if isinstance(feedback, dict) else {}
         completed = float(feedback.get("completed_at") or 0)
         age = max(0, time.time() - completed) if completed else None
-        reasons = []
-        if not snapshot.get("running"):
-            reasons.append("dispatcher_stopped")
-        elif age is None:
-            reasons.append("consumer_not_observed")
-        elif age > 90:
-            reasons.append("consumer_stalled")
-        for name in ("observations", "learning", "files", "external"):
-            component = feedback.get(name)
-            if not isinstance(component, dict):
-                continue
-            if (
-                component.get("error")
-                or component.get("errors")
-                or component.get("reason") == "error"
-                or component.get("status") == "error"
-                or component.get("failed")
-            ):
-                reasons.append(f"{name}_error")
-            if component.get("status") in {"stalled", "stopped", "stopping"}:
-                reasons.append(f"{name}_stalled")
-            if int(component.get("pending") or component.get("backlog") or 0) > 100:
-                reasons.append(f"{name}_backlog")
-            if component.get("status") == "device_binding_required":
-                reasons.append("device_binding_required")
-            if component.get("status") == "blocked" or component.get("blocked"):
-                reasons.append(f"{name}_blocked")
-            if component.get("scope_issues"):
-                reasons.append(f"{name}_dependency_unavailable")
-            if any(
-                component.get(key)
-                for key in (
-                    "blocked_missing_routing_decision",
-                    "blocked_independent_result_unavailable",
-                )
-            ):
-                reasons.append(f"{name}_evidence_gap")
-        if feedback.get("source_error"):
-            reasons.append("source_discovery_error")
+        reasons = feedback_health_reasons(feedback, bool(snapshot.get("running")), age)
         return HealthCheckResult(
             component="observation_feedback",
             status=HealthStatus.DEGRADED if reasons else HealthStatus.HEALTHY,

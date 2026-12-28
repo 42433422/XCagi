@@ -487,7 +487,7 @@ jobs:
           test_pins="$(python "$GITHUB_WORKSPACE/xc/scripts/dev/check_requirements_lock.py" --test-toolchain-pins)"
           read -r -a test_requirements <<< "$test_pins"
           uv --version
-          uv pip install --system --python "$(command -v python)" -r requirements-server-api.txt -r ops/deploy/requirements-dev.txt "${test_requirements[@]}" 'openai-codex==0.171.0'
+          uv pip install --system --python "$(command -v python)" -r requirements-server-api.txt -r ops/deploy/requirements-dev.txt "${test_requirements[@]}"
           uv pip check --system --python "$(command -v python)"
 
       - name: Set up the real private Mod frontend compiler

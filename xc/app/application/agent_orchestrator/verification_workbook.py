@@ -16,6 +16,8 @@ from typing import Any
 from uuid import uuid4
 from zipfile import BadZipFile
 
+from xcagi_core import requested_employee
+
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.workbook_write_contract import (
     WORKBOOK_NATIVE_PHASES,
@@ -27,11 +29,7 @@ from app.domain.workbook_write_contract import (
 
 
 def scoped_workbook_employee(params: dict) -> str:
-    employee_id = str(
-        next(
-            (params[k] for k in ("employee_id", "pack_id", "tool_name", "id") if params.get(k)), ""
-        )
-    ).strip()
+    employee_id = requested_employee(params)
     return employee_id if employee_id in (WORKBOOK_READER, WORKBOOK_WRITER) else ""
 
 

@@ -11,6 +11,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from xcagi_core import employee_authority_matches, employee_call_matches
+
 from app.application.agent_orchestrator.task_context import (
     apply_task_context,
     build_task_context,
@@ -39,6 +41,7 @@ from app.domain.task_lifecycle.subtask_contract import (
 )
 
 CONTRACT_KEY = "subtask_contract"
+_NATIVE_PENDING = frozenset({"queued", "running", "waiting_approval", "waiting_input"})
 
 
 def _workspace(run: Any) -> dict[str, str]:
@@ -178,6 +181,10 @@ def _input_matches(run: Any, contract: SubtaskContract) -> bool:
     return bool(original == current)
 
 
+def _required_object(**fields: Any) -> dict[str, Any]:
+    return {"type": "object", "required": list(fields), "properties": fields}
+
+
 def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
     from app.application.agent_orchestrator.tool_spec import (
         build_tool_specs_v2,
@@ -189,17 +196,8 @@ def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
         if actions is None:
             # Catalogue discovery never replaces the current actor/pack/Mod gate.
             actions = [f"{tool}.{action}" for tool, action in build_tool_specs_v2()]
-        return sorted(set(actions)), {
-            "type": "object",
-            "required": ["xiaox_result"],
-            "properties": {
-                "xiaox_result": {
-                    "type": "object",
-                    "required": ["ok", "output"],
-                    "properties": {"ok": {"const": True}, "output": {"type": "string"}},
-                }
-            },
-        }
+        result = _required_object(ok={"const": True}, output={"type": "string"})
+        return sorted(set(actions)), _required_object(xiaox_result=result)
     from app.application.agent_orchestrator.run_models import active_plan_steps
 
     actions = []
@@ -212,29 +210,20 @@ def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
             # Existing host control nodes never enter AgentToolExecutor.
             # Their original owner answer is independently checked by the
             # clarification control receipt, rather than a fictitious ToolSpec.
-            properties[step.node_id] = {
-                "type": "object",
-                "required": ["answer_confirmed"],
-                "properties": {"answer_confirmed": {"const": True}},
-            }
+            properties[step.node_id] = _required_object(answer_confirmed={"const": True})
             continue
         spec = get_tool_action_spec(step.tool_id, step.action)
         if spec is None:
             raise SubtaskContractError("subtask_capability_missing", "子任务工具能力未登记")
         actions.append(f"{step.tool_id}.{step.action}")
         properties[step.node_id] = copy.deepcopy(spec.output_schema)
-    return sorted(set(actions)), {
+    outputs = {
         "type": "object",
-        "required": ["node_outputs"],
-        "properties": {
-            "node_outputs": {
-                "type": "object",
-                "required": list(properties),
-                "properties": properties,
-                "additionalProperties": False,
-            }
-        },
+        "required": list(properties),
+        "properties": properties,
+        "additionalProperties": False,
     }
+    return sorted(set(actions)), _required_object(node_outputs=outputs)
 
 
 def _delegated_recovery_reads(parent: Any, run: Any, task_id: str) -> set[str]:
@@ -388,6 +377,17 @@ def _bind_first_child_goal_scope(run: Any, context: dict[str, Any]) -> None:
     )
 
 
+def _assignment(parent, context):
+    plan = (parent.metadata.get("plan") or {}).get("metadata") or {}
+    return (plan.get("assignment_contracts") or {}).get(str(context.get("node_id") or "")) or {}
+
+
+def _delivery_kind(run, schema):
+    if not schema:
+        return "envelope"
+    return "json_text" if run.metadata.get("runtime_type") == "xiaox" else "node_outputs"
+
+
 def prepare_subtask_contract(
     run: Any, read_run: Callable[[str], Any], *, initial_admission: bool = False
 ) -> dict[str, Any] | None:
@@ -414,10 +414,7 @@ def prepare_subtask_contract(
         and run.plan_id == f"handoff-{parent_task['task_id']}"
     )
     task_id = str(context.get("task_id") or task_context_of(run).get("task_id") or run.run_id)
-    assignments = ((parent.metadata.get("plan") or {}).get("metadata") or {}).get(
-        "assignment_contracts"
-    ) or {}
-    assignment = assignments.get(str(context.get("node_id") or "")) or {}
+    assignment = _assignment(parent, context)
     continuation = (
         not handoff
         and not assignment
@@ -534,11 +531,7 @@ def prepare_subtask_contract(
             ],
             "output_schema": output_schema,
             "delivery_schema": copy.deepcopy(assignment.get("output_schema") or {}),
-            "delivery_kind": (
-                "json_text" if run.metadata.get("runtime_type") == "xiaox" else "node_outputs"
-            )
-            if assignment.get("output_schema")
-            else "envelope",
+            "delivery_kind": _delivery_kind(run, assignment.get("output_schema")),
             "dependency_task_ids": assignment.get("dependency_task_ids") or [],
             "required_capabilities": required or declared_actions,
             "allowed_actions": actions,
@@ -595,16 +588,9 @@ def validate_subtask_binding(
         raise SubtaskContractError(
             "subtask_continuation_invalid", "原任务续办身份或前次执行状态已变化"
         )
-    assignments = ((parent.metadata.get("plan") or {}).get("metadata") or {}).get(
-        "assignment_contracts"
-    ) or {}
-    assignment = assignments.get(str(context.get("node_id") or "")) or {}
+    assignment = _assignment(parent, context)
     delivery_schema = assignment.get("output_schema") or {}
-    delivery_kind = (
-        ("json_text" if run.metadata.get("runtime_type") == "xiaox" else "node_outputs")
-        if delivery_schema
-        else "envelope"
-    )
+    delivery_kind = _delivery_kind(run, delivery_schema)
     if contract.delivery_schema != delivery_schema or contract.delivery_kind != delivery_kind:
         raise SubtaskContractError("subtask_delivery_changed", "子任务交付协议与原父派工不一致")
     if contract.dependency_task_ids != (assignment.get("dependency_task_ids") or []) or (
@@ -753,13 +739,19 @@ def native_child_result_verified(child: Any, read_run: Callable[[str], Any]) -> 
     )
 
 
+def saved_employee_call(parent, step_id):
+    from app.application.agent_orchestrator.result_verification import latest_step_call
+
+    step = next((item for item in parent.steps if item.step_id == step_id), None)
+    return step, latest_step_call(parent, step) if step is not None else None
+
+
 def verify_native_employee_completion(
     run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any] | None:
     """Read a delegated native employee from the host's original SQL step binding."""
     import json
 
-    from app.application.agent_orchestrator.result_verification import latest_step_call
     from app.application.agent_orchestrator.run_audit_scope import project_child_results
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -779,27 +771,9 @@ def verify_native_employee_completion(
     parent = repository.get(run.run_id)
     if parent is None or not _scope_matches(parent, step, call, context):
         return _report("failed", "employee_native_scope_changed", source)
-    original = next((row for row in parent.steps if row.step_id == step.step_id), None)
-    saved_call = latest_step_call(parent, original) if original is not None else None
-    if (
-        original is None
-        or any(
-            getattr(original, field) != getattr(step, field)
-            for field in ("step_id", "node_id", "tool_id", "action", "params")
-        )
-        or saved_call is None
-        or any(
-            getattr(saved_call, field) != getattr(call, field)
-            for field in ("call_id", "step_id", "node_id", "tool_id", "action", "params", "status")
-        )
-        or not saved_call.metadata.get("verification_contract")
-        or saved_call.metadata.get("verification_contract")
-        != call.metadata.get("verification_contract")
-        or original.output != saved_call.output
-        or saved_call.output != output
-        or output != call.output
-        or saved_call.metadata.get("verification_output_sha256") != canonical_digest(output)
-        or call.metadata.get("verification_output_sha256") != canonical_digest(output)
+    original, saved_call = saved_employee_call(parent, step.step_id)
+    if saved_call is None or not employee_call_matches(
+        original, saved_call, step, call, output, canonical_digest
     ):
         return _report("failed", "employee_native_call_changed", source)
     employee = str(step.params.get("employee_id") or step.params.get("pack_id") or "")
@@ -822,10 +796,7 @@ def verify_native_employee_completion(
         contract.employee_id != employee
         or saved.get("run_id") != parent.run_id
         or child.message != step.params.get("task")
-        or any(
-            saved.get(key) != context.get(key)
-            for key in ("_actor_authorization", "_mod_authorization", "_credential_authorization")
-        )
+        or not employee_authority_matches(saved, context, False)
     ):
         return _report("failed", "employee_native_scope_changed", source)
     originals = project_child_results(parent, repository.get, require_verified_completion=True)
@@ -851,19 +822,15 @@ def verify_native_employee_completion(
         if not isinstance(events, list) or events != original_events[: len(events)]:
             return _report("failed", "employee_native_receipt_changed", source)
         actual["run_events"] = expected.get("run_events")
-    retained_admission = rows[0].get(
-        "business_completed"
-    ) is False and execution_result_pending_state(rows[0]) in {
-        "queued",
-        "running",
-        "waiting_approval",
-        "waiting_input",
-    }
+    retained_admission = (
+        rows[0].get("business_completed") is False
+        and execution_result_pending_state(rows[0]) in _NATIVE_PENDING
+    )
     if actual != expected and not retained_admission:
         return _report("failed", "employee_native_receipt_changed", source)
     completed = proof.get("success") is True and child.status == "completed"
     state = proof.get("status")
-    if not completed and state not in {"queued", "running", "waiting_approval", "waiting_input"}:
+    if not completed and state not in _NATIVE_PENDING:
         return _report("inconclusive", "employee_native_unverified", source)
     delivery = {
         "employee_id": employee,

@@ -7,7 +7,7 @@ declare module '*.vue' {
 }
 
 interface Window {
-  xcagiAdminControl?: { reception: (data: Record<string, string>) => Promise<Record<string, string>>; wechatReception?: (data: Record<string, unknown>) => Promise<Record<string, unknown>>; wechatEvent?: (cb: (payload: Record<string, unknown>) => void) => () => void; confirm: (nonce: string) => Promise<string> }
+  xcagiAdminControl?: { reception: (data: Record<string, string>) => Promise<Record<string, string>>; wechatReception?: (data: Record<string, unknown>) => Promise<Record<string, unknown>>; wechatEvent?: (cb: (payload: Record<string, unknown>) => void) => () => void; receptionEvent?: (cb: (payload: Record<string, unknown>) => void) => () => void; confirm: (nonce: string) => Promise<string> }
   xcagiDesktopAssistant?: {
     setExpanded: (expanded: boolean) => Promise<void>
     moveWindow: (x: number, y: number) => Promise<void>
@@ -21,6 +21,7 @@ interface Window {
     versions: Record<string, string>
     confirmLocalControl?: (nonce: string) => Promise<string>
     reception?: (data: Record<string, string>) => Promise<Record<string, string>>
+    receptionEvent?: (cb: (payload: Record<string, unknown>) => void) => () => void
     wechatReception?: (data: Record<string, unknown>) => Promise<Record<string, unknown>>
     wechatEvent?: (cb: (payload: Record<string, unknown>) => void) => () => void
     adminCenter?: (action: 'open' | 'local' | 'close' | 'reset') => Promise<{ ok: boolean }>

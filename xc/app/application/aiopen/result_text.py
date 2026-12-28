@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from xcagi_core import SCREEN_WRITES
+
 
 def format_tool_result_text(tool_name: str, result: dict[str, Any]) -> str:
     """将工具执行结果格式化为 Agent 易读文本（MCP tools/call content）。"""
@@ -116,14 +118,7 @@ def format_tool_result_text(tool_name: str, result: dict[str, Any]) -> str:
             f"，约 {result.get('bytes', 0)} 字节"
             f"，参考：{result.get('target', 'viewport')}"
         )
-    if name in {
-        "ui_click",
-        "ui_type",
-        "ui_select",
-        "ui_upload",
-        "ui_navigate",
-        "ui_scroll",
-    }:
+    if name in SCREEN_WRITES:
         if not ok:
             return f"{name} 失败：{result.get('message', '')}"
         detail = result.get("message") or result.get("detail") or "操作已执行"

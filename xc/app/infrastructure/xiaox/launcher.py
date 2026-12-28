@@ -1,9 +1,4 @@
-"""Launch the SDK-owned runtime with an explicit environment, never the host's.
-
-The upstream SDK merges its ``env`` into ``os.environ``. This small exec wrapper
-is needed until it supports replacement environments. It changes no environment
-in the XCMAX process and contains no JSON-RPC implementation.
-"""
+"""Launch the pinned Xiaox CLI with an isolated environment and process group."""
 
 from __future__ import annotations
 
@@ -15,23 +10,20 @@ from typing import Any
 
 
 def verify_installation() -> None:
-    """Verify the pinned SDK, CLI package and its actual bundled executable."""
-    import importlib
+    """Verify the native protocol, CLI package and its actual bundled executable."""
     import subprocess
+    from importlib import import_module
     from importlib.metadata import version
-
-    import openai_codex
 
     from app.infrastructure.xiaox.policy import CODEX_VERSION
 
-    if (
-        openai_codex.__version__ != CODEX_VERSION
-        or version("openai-codex-cli-bin") != CODEX_VERSION
-    ):
-        raise RuntimeError(f"Pinned Xiaox SDK and CLI {CODEX_VERSION} are required")
-    bundled = importlib.import_module("codex_cli_bin")
+    if import_module("xcagi_core").CODEX_PROTOCOL_VERSION != CODEX_VERSION:
+        raise RuntimeError(f"Xiaox protocol {CODEX_VERSION} is required")
+    if version("openai-codex-cli-bin") != CODEX_VERSION:
+        raise RuntimeError(f"Xiaox CLI package {CODEX_VERSION} is required")
+    binary = import_module("codex_cli_bin").bundled_codex_path()
     runtime = subprocess.run(
-        [str(bundled.bundled_codex_path()), "--version"],
+        [str(binary), "--version"],
         capture_output=True,
         text=True,
         check=True,
@@ -78,7 +70,7 @@ def launch_arguments(plan_path: Path) -> tuple[str, ...]:
 
 
 def stop_owned_posix_group(process: Any) -> bool:
-    """Stop the live SDK launcher and ordinary descendants in its private session.
+    """Stop the live Xiaox launcher and ordinary descendants in its private session.
 
     Never signal the host group or a numeric group from an already reaped PID.
     A child that starts a different session is outside this containment boundary.
@@ -161,7 +153,7 @@ def _windows_job_limits() -> Any:
 
 
 class WindowsRuntimeJob:
-    """One SDK transport owns one OS job; this object never routes protocol I/O."""
+    """One transport owns one OS job; this object never routes protocol I/O."""
 
     name: str
 
@@ -206,7 +198,7 @@ class WindowsRuntimeJob:
 
 def _launch_state(plan: dict, phase: str, **details: Any) -> None:
     # Diagnostic fields are only local PIDs, pipe availability and error codes.
-    # Never record the launch plan, environment, credentials or SDK messages.
+    # Never record the launch plan, environment, credentials or protocol messages.
     (Path(plan["state_dir"]) / "launcher-status.json").write_text(
         json.dumps({"phase": phase, "launcher_pid": os.getpid(), **details}), encoding="utf-8"
     )
@@ -221,7 +213,7 @@ def _run_windows(plan: dict, binary: str, env: dict[str, str]) -> None:
     kernel = _windows_kernel()
     _launch_state(plan, "enter")
     try:
-        # The owner is the SDK host, outside this job. Join before creating the
+        # The owner is the Xiaox host, outside this job. Join before creating the
         # CLI; descendants inherit membership and cannot outlive host cleanup.
         # https://learn.microsoft.com/windows/win32/procthread/job-objects
         job = kernel.OpenJobObjectW(0x0001, False, plan["job_name"])
@@ -238,7 +230,7 @@ def _run_windows(plan: dict, binary: str, env: dict[str, str]) -> None:
         pipes = [bool(handle) and kernel.GetFileType(handle) == 3 for handle in handles]
         _launch_state(plan, "stdio", stdio_pipes=pipes)
         if not all(pipes):
-            raise OSError("Xiaox launcher requires the SDK's three standard pipes")
+            raise OSError("Xiaox launcher requires three standard pipes")
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESTDHANDLES
         startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
@@ -281,7 +273,7 @@ def main(plan_file: str | None = None) -> None:
         _run_windows(plan, binary, env)
         return
     # Establish a private session before the native runtime can spawn children.
-    # The SDK owns this launcher PID; exec preserves the session and PID.
+    # The transport owns this launcher PID; exec preserves the session and PID.
     if os.getsid(0) != os.getpid():
         os.setsid()
     # Only the controlled workspace is visible as cwd. Instruction discovery is

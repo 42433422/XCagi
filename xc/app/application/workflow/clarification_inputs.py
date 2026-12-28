@@ -122,26 +122,19 @@ def missing_tool_fields(
         return missing_shipment_call_fields(tool_id, action, params)
     action_meta = action_input_metadata(tool_id, action, action_meta)
     schema = action_meta.get("input_schema") or {}
-    required = action_meta.get("required_params") or []
-    missing = [
-        key
-        for key in required
-        if params.get(key) in (None, "", [])
-        or isinstance(params.get(key), str)
-        and not params[key].strip()
-    ]
+
+    def absent(key: str) -> bool:
+        value = params.get(key)
+        return value in (None, "", []) or isinstance(value, str) and not value.strip()
+
+    missing = [key for key in action_meta.get("required_params") or [] if absent(key)]
     try:
         for error in _INPUT_VALIDATOR(schema, registry=Registry()).iter_errors(params):
             missing.extend(_missing_errors(error))
     except Unresolvable as exc:
         raise ValueError("工具输入契约包含不可解析的引用") from exc
     for group in action_meta.get("required_any") or []:
-        if all(
-            params.get(key) in (None, "", [])
-            or isinstance(params.get(key), str)
-            and not params[key].strip()
-            for key in group
-        ):
+        if all(map(absent, group)):
             missing.extend(group)
     # These roots are supplied by the execution context, never by user answers.
     return list(dict.fromkeys(key for key in missing if key not in {"user_id", "tenant_id"}))

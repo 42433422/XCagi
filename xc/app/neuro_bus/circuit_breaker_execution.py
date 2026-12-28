@@ -31,13 +31,8 @@ class CircuitBreakerExecutionMixin:
 
         def can_execute(self) -> bool: ...
         def record_success(self) -> None: ...
-        def record_failure(self, *, is_timeout: bool = False) -> None: ...
+        def record_failure(self) -> None: ...
         def record_slow_call(self) -> None: ...
-
-    def _acquire_execution_slot(self) -> None:
-        """占用一个并发执行槽位。"""
-        with self._lock:
-            self._concurrent_executions += 1
 
     def _release_execution_slot(self) -> None:
         """释放一个并发执行槽位。"""
@@ -108,48 +103,36 @@ class CircuitBreakerExecutionMixin:
                 self._fallback_failure_count += 1
             raise
 
-    def execute(self, fn: Callable, *args, **kwargs) -> Any:
-        """
-        执行函数，自动处理熔断逻辑
-
-        Args:
-            fn: 要执行的函数
-            *args, **kwargs: 函数参数
-
-        Returns:
-            函数返回值（或 fallback 返回值）
-
-        Raises:
-            CircuitBreakerOpen: 熔断器打开且无 fallback 时抛出
-            原始异常: 执行失败且无 fallback 时抛出
-
-        说明：
-        - 熔断 OPEN 时，若有 fallback 则调用 fallback 返回默认值
-        - 执行失败时，若有 fallback 则调用 fallback
-        - 记录调用耗时，慢调用计入 slow_call 统计
-        """
-        if not self.can_execute():
+    def _begin(self) -> bool:
+        if self.can_execute():
             with self._lock:
-                self._rejected_count += 1
-                self._window.record_rejection()
-            if self._config.fallback is not None:
-                return self._call_fallback_sync()
+                self._concurrent_executions += 1
+            return True
+        with self._lock:
+            self._rejected_count += 1
+            self._window.record_rejection()
+        if self._config.fallback is None:
             raise CircuitBreakerOpen(f"Circuit [{self._name}] is OPEN")
+        return False
 
-        self._acquire_execution_slot()
-        start_time = time.monotonic()
+    def _finish(self, start: float, *, success: bool) -> None:
+        if time.monotonic() - start > self._config.slow_call_duration_threshold:
+            self.record_slow_call()
+        if success:
+            self.record_success()
+        else:
+            self.record_failure()
+
+    def execute(self, fn: Callable, *args, **kwargs) -> Any:
+        if not self._begin():
+            return self._call_fallback_sync()
+        start = time.monotonic()
         try:
             result = fn(*args, **kwargs)
-            duration = time.monotonic() - start_time
-            if duration > self._config.slow_call_duration_threshold:
-                self.record_slow_call()
-            self.record_success()
+            self._finish(start, success=True)
             return result
         except RECOVERABLE_ERRORS:
-            duration = time.monotonic() - start_time
-            if duration > self._config.slow_call_duration_threshold:
-                self.record_slow_call()
-            self.record_failure()
+            self._finish(start, success=False)
             if self._config.fallback is not None:
                 return self._call_fallback_sync()
             raise
@@ -157,47 +140,15 @@ class CircuitBreakerExecutionMixin:
             self._release_execution_slot()
 
     async def execute_async(self, fn: Callable, *args, **kwargs) -> Any:
-        """
-        异步执行函数，自动处理熔断逻辑
-
-        Args:
-            fn: 要执行的异步函数
-            *args, **kwargs: 函数参数
-
-        Returns:
-            函数返回值（或 fallback 返回值）
-
-        Raises:
-            CircuitBreakerOpen: 熔断器打开且无 fallback 时抛出
-            原始异常: 执行失败且无 fallback 时抛出
-
-        说明：
-        - 熔断 OPEN 时，若有 fallback 则调用 fallback 返回默认值
-        - 执行失败时，若有 fallback 则调用 fallback
-        - 记录调用耗时，慢调用计入 slow_call 统计
-        """
-        if not self.can_execute():
-            with self._lock:
-                self._rejected_count += 1
-                self._window.record_rejection()
-            if self._config.fallback is not None:
-                return await self._call_fallback_async()
-            raise CircuitBreakerOpen(f"Circuit [{self._name}] is OPEN")
-
-        self._acquire_execution_slot()
-        start_time = time.monotonic()
+        if not self._begin():
+            return await self._call_fallback_async()
+        start = time.monotonic()
         try:
             result = await fn(*args, **kwargs)
-            duration = time.monotonic() - start_time
-            if duration > self._config.slow_call_duration_threshold:
-                self.record_slow_call()
-            self.record_success()
+            self._finish(start, success=True)
             return result
         except RECOVERABLE_ERRORS:
-            duration = time.monotonic() - start_time
-            if duration > self._config.slow_call_duration_threshold:
-                self.record_slow_call()
-            self.record_failure()
+            self._finish(start, success=False)
             if self._config.fallback is not None:
                 return await self._call_fallback_async()
             raise

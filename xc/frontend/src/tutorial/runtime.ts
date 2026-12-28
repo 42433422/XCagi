@@ -87,10 +87,24 @@ export const afterAssistantTabLayout = (fn: () => void) => {
 
 const currentRouteName = () => String(tutorialRouter?.currentRoute.value.name || '')
 
+export const TUTORIAL_REVEAL_SETTINGS_SECTION = 'xcagi:tutorial:reveal-settings-section'
+
 export const ensureRouteForStepThen = (step: TutorialStep, fn: () => void) => {
   const name = step.routeName?.trim()
-  if (!name || currentRouteName() === name) {
+  const finish = () => {
+    if (name === 'settings' && currentRouteName() === name) {
+      const section = new Map([
+        ['[data-tutorial-id="settings-intent"]', 'intent'],
+        ['[data-tutorial-id="settings-basic"]', 'basic'],
+        ['[data-tutorial-id="settings-model-payment"]', 'model-payment'],
+        ['[data-tour="settings-quick-recharge"]', 'model-payment'],
+      ]).get(step.targetSelector.trim())
+      if (section) window.dispatchEvent(new CustomEvent(TUTORIAL_REVEAL_SETTINGS_SECTION, { detail: section }))
+    }
     fn()
+  }
+  if (!name || currentRouteName() === name) {
+    finish()
     return
   }
   const r = tutorialRouter
@@ -100,7 +114,7 @@ export const ensureRouteForStepThen = (step: TutorialStep, fn: () => void) => {
   }
   r.push({ name })
     .then(() => {
-      nextTick(fn)
+      nextTick(finish)
     })
     .catch(() => {
       fn()
