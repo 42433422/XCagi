@@ -9,7 +9,6 @@ import pytest
 from modstore_server import catalog_store
 from modstore_server.auth_service import decode_access_token
 from modstore_server.models import CatalogItem, Purchase, User, get_session_factory
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 @pytest.fixture
@@ -452,7 +451,6 @@ def test_employee_listing_preserves_price_across_sync_and_save(
 
     monkeypatch.setenv("MODSTORE_SIGNING_PRIVATE_KEY_PATH", str(signing_key))
     monkeypatch.setenv("MODSTORE_CATALOG_DIR", str(tmp_path / "catalog"))
-    monkeypatch.setenv("MODSTORE_SIGNING_PRIVATE_KEY_PATH", str(signing_key))
     monkeypatch.setattr(workbench_api, "modstore_library_path", lambda: tmp_path)
     monkeypatch.setattr(workbench_api, "materialize_employee_pack_if_missing", lambda *_: False)
     monkeypatch.setattr(
