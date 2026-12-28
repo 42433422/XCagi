@@ -647,7 +647,32 @@ async def respond(request, context, data, background=None):
             if command:
                 reply = await manage_contacts(request, context, binding, command)
             else:
-                reply = await owner_reply(request, context, key[0], channel, event, message, history, options)
+                cs_reply = None
+                if channel in ("fan", "guest") and not data.get("media"):
+                    from app.application import user_cs_im_bridge
+
+                    async def _cs_llm(sys_p: str, user_p: str) -> str:
+                        res = await _quick_completion(
+                            request,
+                            context,
+                            [
+                                {"role": "system", "content": sys_p},
+                                {"role": "user", "content": user_p},
+                            ],
+                            temperature=0.3,
+                            max_tokens=480,
+                        )
+                        choices = res.get("choices") or [] if isinstance(res, dict) else []
+                        return str(((choices[0].get("message") or {}) if choices else {}).get("content") or "").strip()
+
+                    cs_reply = await user_cs_im_bridge.reply_douyin(
+                        context, channel, guest, message, history, llm=_cs_llm
+                    )
+                reply = (
+                    cs_reply
+                    if cs_reply is not None
+                    else await owner_reply(request, context, key[0], channel, event, message, history, options)
+                )
         if isinstance(reply, dict) and reply.get("action") == "watch":
             if watching:
                 if watch_expired(draft[2]):

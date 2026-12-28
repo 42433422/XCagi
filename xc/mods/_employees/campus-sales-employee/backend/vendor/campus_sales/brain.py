@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import store
+from .roles import is_client_revision_request as _is_client_revision_request, parse_role_members
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +176,9 @@ def generate_deliverables_sync(user_id: int, note: str = "") -> dict[str, Any]:
             val = str(cov.get(key) or "").strip()
             if val:
                 cmd += [flag, val]
+        rm = parse_role_members(cov.get("group") or "")
+        if rm:
+            cmd += ["--members-json", json.dumps(rm, ensure_ascii=False)]
         t0 = time.time()
         proc = subprocess.run(cmd, cwd=str(bdir), capture_output=True, text=True, timeout=900)
         elapsed = round(time.time() - t0, 1)
@@ -265,32 +270,67 @@ def _initial_delivery(user_id: int) -> dict[str, Any] | None:
     return {"client_files": len(all_c), "boss_preview": bool(bfiles)}
 
 
-def _run_bg_deliver(user_id: int, to_client: bool, to_boss: bool, redeliver_cover: bool) -> None:
+def _deliver_revision(user_id: int, to_client: bool = True, to_boss: bool = True) -> dict[str, Any] | None:
+    """把修订包与分工清单表交付客户并汇报老板，按压缩包内容哈希去重。"""
+    st = store.load(user_id)
+    cat = store.file_catalog(user_id)
+    zp = (cat.get("zip") or {}).get("path")
+    if not zp or not Path(zp).is_file():
+        return None
+    nkey = "rev_delivered:" + hashlib.sha1(Path(zp).read_bytes()).hexdigest()[:14]
+    if store.get_notified(user_id, nkey) == True:
+        return None
+    client, boss = st["config"]["client_contact"], st["config"]["boss_contact"]
+    m = parse_role_members(st["cover"].get("group") or "")
+    who = f"（{'、'.join(m.values())}）" if len(m) == 5 else ""
+    miss = store.missing_cover_fields(user_id)
+    if to_client:
+        txt = (
+            f"按你们要求改好新版了：报告表1和附录A分工表已把岗位A到E对应到人{who}并写明各阶段分工，另做了《小组分工与原始资料清单.xlsx》，2张CAD图（.dxf）、计算底稿和复算脚本也都放进压缩包了。清单表格单独发你一份。"
+            + (f"封面还差{'、'.join(miss)}，我先留空，发来再补。" if miss else "")
+        )
+        store.enqueue_outbox(user_id, client, txt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_client")
+    if to_boss:
+        btxt = "老板，变树要的ABCDE分工、各阶段任务和原始资料清单表（含CAD图）已重出好" + ("并已发给变树，新包和清单表给您存档。" if to_client else "，文件已就绪。")
+        store.enqueue_outbox(user_id, boss, btxt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_boss")
+    store.mark_notified(user_id, nkey, True)
+    return {"delivered": bool(to_client), "boss_notified": bool(to_boss)}
+
+
+def _run_bg_deliver(user_id: int, to_client: bool, to_boss: bool, redeliver_cover: bool, revision: bool = False) -> None:
     res = generate_deliverables_sync(user_id)
-    if redeliver_cover:
+    if redeliver_cover and not revision:
         _redeliver_after_cover(user_id, res, to_client=to_client, to_boss=to_boss)
         return
-    st = store.load(user_id)
-    boss = st["config"]["boss_contact"]
+    boss = store.load(user_id)["config"]["boss_contact"]
     if res.get("ok"):
+        if revision:
+            _deliver_revision(user_id, to_client=to_client, to_boss=to_boss)
+            return
         delivered = _initial_delivery(user_id) if to_client else None
-        if not delivered:
-            bfiles = store.resolve_file_keys(user_id, ["report_pdf"]) or store.resolve_file_keys(user_id, ["zip"])
-            store.enqueue_outbox(user_id, boss, f"老板，实习资料生成完成（耗时 {res.get('elapsed_sec')}s，共 {res.get('file_count')} 类文件）。报告PDF发您一份备查，需要压缩包或调整哪部分直接跟我说。", bfiles, source="gen_done_boss")
+        if delivered:
+            return
+        if to_client:
+            _deliver_revision(user_id, to_client=True, to_boss=True)
+            return
+        bfiles = store.resolve_file_keys(user_id, ["report_pdf"]) or store.resolve_file_keys(user_id, ["zip"])
+        store.enqueue_outbox(user_id, boss, f"老板，实习资料生成完成（耗时 {res.get('elapsed_sec')}s，共 {res.get('file_count')} 类文件）。报告PDF发您一份备查，需要压缩包或调整哪部分直接跟我说。", bfiles, source="gen_done_boss")
     else:
         err = res.get("error") or res.get("log_tail") or "生成失败"
         store.enqueue_outbox(user_id, boss, f"老板，实习资料生成未成功：{str(err)[:140]}。我没有向客户发不存在的文件，正在排查。", [], source="gen_fail_boss")
 
 
-def kick_generate(user_id: int, to_client: bool = True, to_boss: bool = True, redeliver_cover: bool = False, background: bool = True) -> dict[str, Any]:
+def kick_generate(user_id: int, to_client: bool = True, to_boss: bool = True, redeliver_cover: bool = False, background: bool = True, revision: bool = False) -> dict[str, Any]:
     if (store.load(user_id).get("deliverables") or {}).get("running"):
         return {"ok": True, "already_running": True}
     if not background:
         res = generate_deliverables_sync(user_id)
-        if redeliver_cover:
+        if revision:
+            _deliver_revision(user_id, to_client=to_client, to_boss=to_boss)
+        elif redeliver_cover:
             _redeliver_after_cover(user_id, res, to_client=to_client, to_boss=to_boss)
         return res
-    th = threading.Thread(target=_run_bg_deliver, args=(int(user_id), to_client, to_boss, redeliver_cover), daemon=True, name="campus-sales-gen")
+    th = threading.Thread(target=_run_bg_deliver, args=(int(user_id), to_client, to_boss, redeliver_cover, revision), daemon=True, name="campus-sales-gen")
     th.start()
     return {"ok": True, "started": True, "background": True}
 
@@ -322,6 +362,8 @@ async def handle_wechat_turn(
     brief = _state_brief(user_id)
     hist_txt = _format_history(user_id, contact, screen_history)
     sys_prompt = pack_system_prompt()
+    me = store.parse_money_event(message, role=role)
+    money_block = store.money_prompt_block(me, contact) if me else ""
 
     if role == "client":
         task_prompt = (
@@ -354,11 +396,15 @@ async def handle_wechat_turn(
             '- cover_updates: object，老板明确给出客户这单实习报告的封面信息时才填（name/student_id/class_name/group/advisor），老板本人的私人信息不要填进实习封面。\n'
             '- run_deliverables: boolean，老板要求重新生成/重新做一套/按新封面重出时 true。\n'
             '- deliver_client_after_gen: boolean，重新生成后是否直接发给客户（老板要求发给客户时 true）。\n'
+            '- post_moment: object|null，老板明确要求发朋友圈时才填 {"text":"朋友圈文案","file_keys":[],"visibility":"public"}'
+            '（老板没明说公开/私密时默认 public，老板说仅自己可见/测试用 private；file_keys 只放图片类交付文件 key），不发圈填 null。\n'
             '- remember: string[]，需要记住的老板指示（0到3条）。\n'
             "注意：如果老板只是普通聊天或问进展，如实简短回答即可；老板说「你先别发」「暂停」这类指令时记住并停止主动外发建议（系统仍受老板控制）。\n"
             '若本轮 send_files_to_boss 非空（本轮会随消息一起发文件给老板），reply 里说“发您了/给您发过去”，不要矛盾地说“已经发过了”。\n'
             "只输出纯 JSON 对象，不要加 ```json 代码块围栏，也不要输出任何 JSON 以外的说明文字。"
         )
+    if money_block:
+        task_prompt += "\n\n" + money_block
 
     def _clean_reply_candidate(raw: Any) -> dict[str, Any] | None:
         s = str(raw or "").strip()
@@ -397,6 +443,7 @@ async def handle_wechat_turn(
         store.record_note(user_id, contact, f"AI处理异常（已拦截不外发标签内容）：{last_err or '返回为空'}")
         return {"queued": False, "reason": f"校园业务员模型处理未完成：{last_err[:80]}", "llm_error": True}
 
+    data, money_report = store.guard_money_decision(data, me, contact, role, message)
     store.record_incoming(user_id, contact, message)
 
     if data.get("remember"):
@@ -410,6 +457,7 @@ async def handle_wechat_turn(
         store.apply_cover_updates(user_id, cover_updates)
 
     queued: list[str] = []
+    moment_ids: list[str] = []
     if role == "client":
         sfiles = data.get("send_files")
         if sfiles is True:
@@ -423,13 +471,21 @@ async def handle_wechat_turn(
             if r.get("id"):
                 queued.append(r["id"])
         b_report = str(data.get("boss_report") or "").strip()
-        if b_report and len(b_report) >= 6 and not store.get_notified(user_id, "last_client_boss_report", 600):
+        if money_report:
+            mkey = "money_boss_report:" + hashlib.sha1(money_report.encode("utf-8")).hexdigest()[:16]
+            if not store.get_notified(user_id, mkey, 3600):
+                rb = store.enqueue_outbox(user_id, boss_target, f"【校园业务员资金核对】{money_report}", [], source="wechat_money_boss_report")
+                if rb.get("ok") and not rb.get("deduped"):
+                    store.mark_notified(user_id, mkey, time.time())
+        elif b_report and len(b_report) >= 6 and not store.get_notified(user_id, "last_client_boss_report", 600):
             rb = store.enqueue_outbox(user_id, boss_target, f"【校园业务员汇报】客户{client_target}进展：{b_report}", [], source="wechat_boss_report")
             if rb.get("ok") and not rb.get("deduped"):
                 store.mark_notified(user_id, "last_client_boss_report", time.time())
         new_ck = _cover_key(store.load(user_id)["cover"])
-        # 客户补齐姓名学号班级 -> 自动重出并补发
-        if new_ck != prev_ck and not store.missing_cover_fields(user_id):
+        is_rev = _is_client_revision_request(message) or data.get("run_deliverables") is True
+        if is_rev:
+            kick_generate(user_id, to_client=True, to_boss=True, revision=True, background=True)
+        elif new_ck != prev_ck and not store.missing_cover_fields(user_id):
             stn = store.load(user_id)
             if new_ck != stn["deliverables"].get("cover_key"):
                 kick_generate(user_id, to_client=True, to_boss=True, redeliver_cover=True, background=True)
@@ -460,8 +516,17 @@ async def handle_wechat_turn(
                 redeliver_cover=bool(cover_updates),
                 background=True,
             )
+        pm = data.get("post_moment")
+        if isinstance(pm, dict):
+            pm_vis = str(pm.get("visibility") or "public")
+            rm = store.enqueue_moment(
+                user_id, str(pm.get("text") or ""), None, pm_vis,
+                [str(k) for k in pm["file_keys"]] if isinstance(pm.get("file_keys"), list) else None,
+            )
+            if rm.get("ok") and rm.get("id"):
+                moment_ids.append(rm["id"])
 
-    return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role}
+    return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role, "moment_ids": moment_ids}
 
 
 async def chat_reply(user_id: int, message: str, llm: LlmFn) -> dict[str, Any]:

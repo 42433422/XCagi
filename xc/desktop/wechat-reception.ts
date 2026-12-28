@@ -9,7 +9,7 @@ import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
 
 type Data = Record<string, unknown>
-type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean }
+type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean; orange?: boolean }
 type Badge = { x: number; y: number; count: number }
 type Scan = { ok: boolean; error?: string; width: number; height: number; items: Item[]; badges?: Badge[]; inputTop?: number }
 type Watch = { ok: boolean; error?: string; width: number; height: number; badges?: Badge[]; chatTabActive?: boolean }
@@ -22,7 +22,7 @@ const OUTBOX_PATH = '/api/desktop/automation/wechat-outbox'
 const OUTBOX_ACK_PATH = '/api/desktop/automation/wechat-outbox/ack'
 
 function cleanTitle(title: string): string {
-  return title.trim().replace(/\s*\(\d{1,3}\)\s*$/, '').trim()
+  return title.trim().replace(/\s*[（(]\s*\d{1,6}\s*[）)]\s*$/, '').trim()
 }
 function stripDots(text: string): string {
   return text.replace(/(\.\.\.|…)+\s*$/, '').trim()
@@ -98,6 +98,100 @@ export function allowMatch(name: string, allow: string[]): boolean {
   })
 }
 
+export interface CsImConfig {
+  enabled: boolean
+  auto_reply_enabled: boolean
+  wechat_dm: boolean
+  wechat_contacts: string[]
+  follow_allowlist: boolean
+  wechat_groups: string[]
+  wechat_group_keywords: string[]
+  wechat_all_groups: boolean
+  exclude_contacts: string[]
+  exclude_group_keywords: string[]
+  group_cooldown_sec: number
+}
+
+const CS_GROUP_KEYWORDS_DEFAULT = ['客户', '客服', '售后', '咨询', '对接', '服务群', '交流群', 'AI']
+const CS_EXCLUDE_CONTACTS_DEFAULT = ['文件传输助手', '微信团队', '腾讯新闻', '騰訊新聞', '微信支付', '服务通知', 'QQ邮箱提醒']
+const CS_EXCLUDE_GROUP_KW_DEFAULT = ['家人', '家庭', '亲友', '同学', '老乡', '闺蜜', '兄弟', '姐妹', '游戏', '娱乐']
+
+export function parseCsImConfig(raw: unknown): CsImConfig {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const list = (v: unknown, def: string[]) => Array.isArray(v) ? v.map(String).map(s => s.trim()).filter(Boolean).slice(0, 50) : [...def]
+  const bool = (v: unknown, def: boolean) => typeof v === 'boolean' ? v : def
+  const cd = Number(r.group_cooldown_sec)
+  return {
+    enabled: bool(r.enabled, true),
+    auto_reply_enabled: bool(r.auto_reply_enabled, true),
+    wechat_dm: bool(r.wechat_dm, false),
+    wechat_contacts: list(r.wechat_contacts, []),
+    follow_allowlist: bool(r.follow_allowlist, true),
+    wechat_groups: list(r.wechat_groups, []),
+    wechat_group_keywords: list(r.wechat_group_keywords, CS_GROUP_KEYWORDS_DEFAULT),
+    wechat_all_groups: bool(r.wechat_all_groups, false),
+    exclude_contacts: list(r.exclude_contacts, CS_EXCLUDE_CONTACTS_DEFAULT),
+    exclude_group_keywords: list(r.exclude_group_keywords, CS_EXCLUDE_GROUP_KW_DEFAULT),
+    group_cooldown_sec: Number.isFinite(cd) ? Math.max(3, Math.min(600, cd)) : 20,
+  }
+}
+
+function csNameMatch(name: string, patterns: string[]): boolean {
+  return allowMatch(name, patterns)
+}
+
+export function csIsExplicitContact(title: string, cfg: CsImConfig): boolean {
+  return csNameMatch(title, cfg.wechat_contacts)
+}
+
+export function csExcludedContact(title: string, cfg: CsImConfig): boolean {
+  const explicit = csIsExplicitContact(title, cfg) || csNameMatch(title, cfg.wechat_groups)
+  if (/(公众号|服务号|小程序|新闻|新聞|搜一搜)/.test(title) && !explicit) return true
+  if (title.trim().startsWith('六搜') && !explicit) return true
+  return csNameMatch(title, cfg.exclude_contacts) && !explicit
+}
+
+export function csGroupTargetMatch(title: string, cfg: CsImConfig): boolean {
+  if (csExcludedContact(title, cfg)) return false
+  const clean = cleanTitle(title)
+  if (csNameMatch(clean, cfg.wechat_groups)) return true
+  if (cfg.wechat_all_groups) return true
+  const low = clean.toLowerCase()
+  if (cfg.exclude_group_keywords.some(k => k && low.includes(k.toLowerCase()))) return false
+  return cfg.wechat_group_keywords.some(k => k && low.includes(k.toLowerCase()))
+}
+
+export function csShouldHandleChat(title: string, isGroup: boolean, cfg: CsImConfig, allow: string[]): boolean {
+  if (csExcludedContact(title, cfg)) return false
+  if (csIsExplicitContact(title, cfg)) return isGroup ? csGroupTargetMatch(title, cfg) : true
+  if (allowMatch(title, allow)) return true
+  if (!cfg.enabled || !cfg.auto_reply_enabled) return false
+  if (isGroup) return csGroupTargetMatch(title, cfg)
+  return cfg.wechat_dm && !cleanTitle(title).includes('群')
+}
+
+export function csUnreadCandidate(name: string, cfg: CsImConfig, allow: string[]): boolean {
+  if (csExcludedContact(name, cfg)) return false
+  if (csIsExplicitContact(name, cfg)) return true
+  if (allowMatch(name, allow)) return true
+  if (!cfg.enabled || !cfg.auto_reply_enabled) return false
+  if (csGroupTargetMatch(name, cfg)) return true
+  if (name.includes('群')) return false
+  return cfg.wechat_dm
+}
+
+export function isGroupChatTitle(scan: Scan, paneLeft: number, title: string, cfg: CsImConfig): boolean {
+  const clean = cleanTitle(title)
+  if (csNameMatch(clean, cfg.wechat_groups) || clean.includes('群')) return true
+  const header = scan.items
+    .filter(it => it.x >= paneLeft && it.x < paneLeft + 430 && it.y < 42)
+    .sort((a, b) => a.x - b.x)
+    .map(it => it.t)
+    .join(' ')
+  if (/[（(]\s*\d{1,6}\s*[）)]/.test(header) || /[（(]\s*\d{1,6}\s*[）)]/.test(title)) return true
+  return false
+}
+
 export function findUnreadTargets(scan: Scan): { name: string; rowY: number; key: string }[] {
   const paneLeft = findPaneLeft(scan)
   const names = scan.items.filter(it =>
@@ -116,28 +210,55 @@ export function findUnreadTargets(scan: Scan): { name: string; rowY: number; key
   return out.sort((a, b) => a.rowY - b.rowY)
 }
 
-export function latestIncoming(scan: Scan, paneLeft: number, paneRight = scan.width): { text: string; history: string[] } | null {
+export type ChatLine = { self: boolean; card: boolean; text: string; top: number; bottom: number; x: number; right: number }
+
+export function buildChatLines(scan: Scan, paneLeft: number, paneRight = scan.width): ChatLine[] {
   const topLimit = scanInputTop(scan) - 6
   const items = scan.items
-    .filter(it => it.x > paneLeft + 40 && it.x < paneRight && it.y > 48 && it.y + it.h < topLimit && !isNoise(it.t))
+    .filter(it => it.x > paneLeft + 30 && it.x < paneRight && it.y > 48 && it.y + it.h < topLimit && !isNoise(it.t))
     .sort((a, b) => a.y - b.y || a.x - b.x)
-  const lines: { self: boolean; text: string; top: number; bottom: number; x: number }[] = []
+  const lines: ChatLine[] = []
   for (const it of items) {
     const p = lines[lines.length - 1]
     const gap = p ? it.y - p.bottom : 999
-    if (p && p.self === !!it.selfMsg && Math.abs(it.x - p.x) < 14 && gap <= 13) {
+    if (it.orange) {
+      // 同一张橙色转账/红包卡片的标题、金额、状态与底部「微信转账」footer 拼成一条，避免只剩卡片底部小字
+      if (p && p.card && p.self === !!it.selfMsg && gap <= 22 && it.x - p.right <= 35 && p.x - (it.x + it.w) <= 35) {
+        p.text += ' ' + it.t
+        p.bottom = Math.max(p.bottom, it.y + it.h)
+        p.top = Math.min(p.top, it.y)
+        p.x = Math.min(p.x, it.x)
+        p.right = Math.max(p.right, it.x + it.w)
+      } else {
+        lines.push({ self: !!it.selfMsg, card: true, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x, right: it.x + it.w })
+      }
+      continue
+    }
+    if (p && !p.card && p.self === !!it.selfMsg && Math.abs(it.x - p.x) < 14 && gap <= 13) {
       p.text += ' ' + it.t
       p.bottom = Math.max(p.bottom, it.y + it.h)
+      p.right = Math.max(p.right, it.x + it.w)
     } else {
-      lines.push({ self: !!it.selfMsg, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x })
+      lines.push({ self: !!it.selfMsg, card: false, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x, right: it.x + it.w })
     }
   }
+  return lines
+}
+
+export function chatLineMessage(l: ChatLine): string {
+  const t = l.text.trim()
+  if (!l.card) return t
+  return `${l.self ? '[我方发出转账/红包卡片（我方付钱给对方，属于发钱支出）]' : '[对方发来转账/红包卡片（对方付钱给我方，属于收钱方向）]'} ${t}`
+}
+
+export function latestIncoming(scan: Scan, paneLeft: number, paneRight = scan.width): { text: string; history: string[] } | null {
+  const lines = buildChatLines(scan, paneLeft, paneRight)
   if (!lines.length) return null
   const bottom = lines[lines.length - 1]
   if (bottom.self) return null
-  const last = bottom.text.trim()
-  if (!last || /^\[.*\]$/.test(last)) return null
-  return { text: last.slice(0, 600), history: lines.slice(-8).map(l => `${l.self ? '我' : '对方'}：${l.text}`) }
+  const last = chatLineMessage(bottom)
+  if (!last || (!bottom.card && /^\[.*\]$/.test(last))) return null
+  return { text: last.slice(0, 600), history: lines.slice(-8).map(l => `${l.self ? '我' : '对方'}：${chatLineMessage(l)}`) }
 }
 
 class AgentClient {
@@ -373,6 +494,12 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     } catch { return '' }
   }
 
+  async function readCsImConfig(): Promise<CsImConfig> {
+    try {
+      return parseCsImConfig(JSON.parse(await fs.readFile(join(app.getPath('userData'), 'user-cs-im.json'), 'utf8')))
+    } catch { return parseCsImConfig({}) }
+  }
+
   async function readAllowlist(): Promise<string[]> {
     try {
       const parsed = JSON.parse(await fs.readFile(allowFile(), 'utf8'))
@@ -408,6 +535,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       if (!binTime || srcTime > binTime) {
         const tmp = dest + '.tmp'
         await execFileAsync('swiftc', ['-parse-as-library', '-O', source, '-o', tmp], { timeout: 120_000 })
+        // 固定签名标识，避免 swiftc 输出到 .tmp 导致二进制标识带 .tmp 并命中 TCC 拒绝记录
+        await execFileAsync('codesign', ['--force', '--sign', '-', '--identifier', 'wechat-agent', tmp], { timeout: 15_000 })
         await fs.rename(tmp, dest)
       }
       return dest
@@ -581,12 +710,14 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     const backoff = failBackoffs.get(title)
     if (backoff && backoff > now) return null
 
+    const csCfg = await readCsImConfig()
+    const isGroup = isGroupChatTitle(scan, paneLeft, title, csCfg)
     setStatus(`收到「${title}」新消息，正在处理…`, `收到「${title}」：${incoming.text.slice(0, 24)}`)
     let decision: Data = {}
     try {
       decision = await callBackendAuthed('POST', MODEL_PATH, {
         action: 'reply', event: randomUUID(), contact: title,
-        is_group: /[（(]\d{1,3}[）)]\s*$/.test(title.trim()) || /群聊|交流群|工作群|同学群/.test(cleanTitle(title)),
+        is_group: isGroup,
         message: incoming.text, history: incoming.history,
       }, await activeModId(), 120_000)
     } catch (error) {
@@ -604,7 +735,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       lastHandledText.set(title, { text: incoming.text, ts: now })
       failBackoffs.delete(title)
       await writeState(state)
-      if (targetKey) cooldowns.delete(targetKey)
+      if (targetKey && !isGroup) cooldowns.delete(targetKey)
       setStatus(`校园业务员已受理「${title}」，由外发队列发出`, `「${title}」已交校园业务员队列处理`)
       return null
     }
@@ -623,7 +754,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     state.processed[title] = { fp, ts: now, text: incoming.text }
     await writeState(state)
     lastHandledText.set(title, { text: incoming.text, ts: now })
-    if (targetKey) cooldowns.delete(targetKey)
+    if (targetKey && !isGroup) cooldowns.delete(targetKey)
     lastScanSig = ''
     nextScanAt = 0
     if (!sent.ok) {
@@ -644,6 +775,24 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     const target = String(item.target || '').trim()
     const text = String(item.text || '')
     const files = Array.isArray(item.files) ? item.files.map(String).filter(Boolean) : []
+    if (String(item.kind || 'chat') === 'moment') {
+      const visibility = String(item.visibility || 'public') === 'private' ? 'private' : 'public'
+      const label = visibility === 'private' ? '仅自己可见' : '公开'
+      setStatus(`正在发表朋友圈（${label}）…`, `朋友圈任务出队（文案${text ? '有' : '无'}、图片${files.length}张）`)
+      let out = { ok: false, detail: '', error: '' }
+      try {
+        const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images: files, visibility })], 120_000)
+        out = r.ok
+          ? { ok: true, detail: String(r.detail || '已发表'), error: '' }
+          : { ok: false, detail: '', error: String(r.error || '发朋友圈失败') }
+      } catch (e) {
+        out = { ok: false, detail: '', error: (e instanceof Error ? e.message : '发朋友圈异常').slice(0, 200) }
+      }
+      await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: out.ok, detail: out.detail, error: out.error }, modId, 25_000)
+      addLog(out.ok ? `朋友圈发表成功（${label}）` : `朋友圈发表未成功：${out.error.slice(0, 50)}`)
+      lastOpenCheckAt = Date.now()
+      return out.ok ? `已发表朋友圈（${label}）` : `发朋友圈未成功：${out.error.slice(0, 24)}`
+    }
     if (!target || !allowMatch(target, allow)) {
       await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: false, error: `目标「${target}」不在微信接待名单内，已拦截`, detail: '' }, modId, 25_000)
       addLog(`拦截非名单外发目标：${target}`)
@@ -662,7 +811,11 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
 
   async function step(): Promise<string> {
     const allow = await readAllowlist()
-    if (!allow.length) return '微信在线 · 请先添加接待名单（好友昵称或群名）'
+    const csCfg = await readCsImConfig()
+    const hasCsScope = csCfg.enabled && csCfg.auto_reply_enabled && (csCfg.wechat_contacts.length > 0 || csCfg.wechat_groups.length > 0 || csCfg.wechat_dm)
+    if (!allow.length && !hasCsScope) {
+      return '微信在线 · 请先添加接待名单（好友昵称或群名）'
+    }
     if (!live()) { if (recover) await recover() }
     if (!live()) throw new Error('本机后端连接已断开')
 
@@ -686,7 +839,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       if (sc.ok) {
         const pl = findPaneLeft(sc)
         const title = cleanTitle(headerTitle(sc, pl))
-        if (title && allowMatch(title, allow)) {
+        if (title && csShouldHandleChat(title, isGroupChatTitle(sc, pl, title, csCfg), csCfg, allow)) {
           const result = await handleIncoming(title, sc, pl)
           if (result && result.startsWith('已自动回复')) return result
           if (result) note = result
@@ -703,19 +856,22 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
         if (scan.ok) {
           const now = Date.now()
           const targets = findUnreadTargets(scan)
-            .filter(t => (cooldowns.get(t.key) || 0) < now && allowMatch(t.name, allow))
+            .filter(t => (cooldowns.get(t.key) || 0) < now && csUnreadCandidate(t.name, csCfg, allow))
           if (targets.length) {
             const target = targets[0]
-            cooldowns.set(target.key, now + 10_000)
-            addLog(`发现名单未读：${target.name}`)
+            const groupCandidate = csGroupTargetMatch(target.name, csCfg)
+            cooldowns.set(target.key, now + (groupCandidate ? csCfg.group_cooldown_sec * 1000 : 10_000))
+            addLog(`${groupCandidate ? '发现客服群未读' : '发现待处理未读'}：${target.name}`)
             await agent.request('click', ['135', String(target.rowY)], 8000)
             const opened = await readCurrentChat(target.name)
             if (opened) {
               const { scan: after, paneLeft, title } = opened
-              if (allowMatch(title, allow) || allowMatch(target.name, allow)) {
-                const handled = await handleIncoming(title, after, paneLeft, target.key)
+              if (csShouldHandleChat(title || target.name, isGroupChatTitle(after, paneLeft, title || target.name, csCfg), csCfg, allow)) {
+                const handled = await handleIncoming(title || target.name, after, paneLeft, target.key)
                 if (handled && handled.startsWith('已自动回复')) return handled
                 if (handled) note = handled
+              } else if (title) {
+                note = `跳过非客服负责会话「${title}」`
               }
             }
           }
@@ -743,7 +899,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
       return '微信在线 · 监听中（暂无新未读）'
     }
-    return '微信在线 · 监听中（未读不在接待名单或处理中）'
+    return '微信在线 · 监听中（未读不在接待范围或处理中）'
   }
 
   async function loopOnce() {
@@ -794,6 +950,23 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
           const out = await deliverTextAndFiles(target, text, files)
           addLog(out.ok ? `主动指令发送给「${target}」成功` : `主动指令发送给「${target}」未完全成功：${out.error}`)
           return out
+        } finally {
+          busy = false
+          lastOpenCheckAt = Date.now()
+        }
+      }
+      if (action === 'post_moment') {
+        const visRaw = String(data.visibility || 'public')
+        if (visRaw !== 'private' && visRaw !== 'public') return { ok: false, error: 'visibility 仅支持 private 或 public' }
+        const text = String(data.text || '')
+        const images = Array.isArray(data.images) ? data.images.map(String).filter(Boolean) : []
+        if (!text.trim() && !images.length) return { ok: false, error: '朋友圈文案与图片不能同时为空' }
+        if (busy) return { ok: false, error: '微信接待正在处理其他动作，请稍后重试' }
+        busy = true
+        try {
+          const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images, visibility: visRaw })], 120_000)
+          addLog(r.ok ? `朋友圈发表成功（${visRaw === 'private' ? '私密' : '公开'}）` : `朋友圈发表失败：${String(r.error || '').slice(0, 60)}`)
+          return r
         } finally {
           busy = false
           lastOpenCheckAt = Date.now()
