@@ -907,6 +907,7 @@ async def test_native_stream_only_commits_a_delivered_turn(config, monkeypatch, 
 
 async def test_native_model_read_timeout_uses_turn_deadline(config, monkeypatch):
     import httpx
+
     from app.infrastructure.xiaox import sampling_io
 
     captured = []
@@ -931,6 +932,7 @@ async def test_native_mcp_read_timeout_uses_turn_deadline(config, monkeypatch):
     import httpx2
     import mcp
     from mcp.client import streamable_http
+
     from app.infrastructure.xiaox import sampling_io
 
     captured = []
@@ -968,5 +970,64 @@ async def test_native_mcp_read_timeout_uses_turn_deadline(config, monkeypatch):
 def test_native_ledger_terminal_states_are_not_provider_states():
     from xcagi_core import MODEL_TERMINAL_STATES, RESPONSES_TERMINAL_STATES
 
-    assert MODEL_TERMINAL_STATES == {"completed", "failed", "cancelled"}
-    assert RESPONSES_TERMINAL_STATES == {"completed", "failed", "incomplete"}
+    assert {"completed", "failed", "cancelled"} == MODEL_TERMINAL_STATES
+    assert {"completed", "failed", "incomplete"} == RESPONSES_TERMINAL_STATES
+
+
+@pytest.mark.parametrize("prior_turn", [True, False])
+async def test_native_context_budget_compacts_only_complete_prior_turns(config, monkeypatch, prior_turn):
+    import pickle
+
+    from app.infrastructure.xiaox import sampling_io
+    from app.infrastructure.xiaox.model_gateway import native_context_budget
+    from app.infrastructure.xiaox.policy import ModelRoute
+
+    route = ModelRoute(
+        base_url="http://127.0.0.1:19101/v1", model=config.model,
+        provider_id="local", upstream_vendor="local", context_window=4096,
+        max_output_tokens=256, credential="private-route-secret",
+    )
+    check = native_context_budget(route)
+    packed = pickle.dumps(check)
+    assert b"private-route-secret" not in packed
+    check = pickle.loads(packed)
+    attempted = []
+
+    async def catalog(_):
+        return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
+
+    async def response(_, raw):
+        assert check(raw)
+        attempted.append(json.loads(raw))
+        message = {"type": "message", "role": "assistant", "id": "reply",
+                   "content": [{"type": "output_text", "text": "ready"}]}
+        yield "data: " + json.dumps({"type": "response.completed", "response": {
+            "model": config.model, "status": "completed", "output": [message],
+            "usage": {"input_tokens": 3, "output_tokens": 1}}})
+        yield ""
+
+    monkeypatch.setattr(sampling_io, "list_tools", catalog)
+    monkeypatch.setattr(sampling_io, "model_lines", response)
+    options = replace(config, context_window=4096, auto_compact_token_limit=3840, sampling_limits=(65536, 1),
+                      request_fits_context=check, turn_timeout_seconds=5)
+    long_text = "业务原文。" * 2000
+    history = [{"role": "user", "content": long_text},
+               {"role": "assistant", "content": "settled"}] if prior_turn else None
+    async with XiaoxTransport(options) as runtime:
+        await runtime.start_thread(history=history)
+        path = runtime.runtime_dir / "binding.json"
+        before = path.read_bytes()
+        if prior_turn:
+            events = await _collect_turn(runtime, "new task")
+            assert events[-1]["method"] == "turn/completed"
+            assert len(attempted) == 1
+            assert len(attempted[0]["input"]) == 1
+            assert attempted[0]["input"][0]["content"][0]["text"] == "new task"
+            saved = json.loads(path.read_bytes())
+            assert saved["start"] == 2
+            assert saved["items"][0]["content"][0]["text"] == long_text
+        else:
+            with _unknown("xiaox_context_limit"):
+                await _collect_turn(runtime, long_text)
+            assert not attempted
+            assert path.read_bytes() == before

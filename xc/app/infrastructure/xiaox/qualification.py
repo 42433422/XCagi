@@ -536,6 +536,8 @@ def _native_leg(args, before_compact):
 
 
 async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe) -> None:
+    from app.infrastructure.xiaox.model_gateway import native_context_budget
+
     route = settings.route
     assert route is not None and settings.runtime_root is not None
     model_token, mcp_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -552,6 +554,8 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             context_window=route.context_window,
             mcp_tools=("execute_action", "task_evidence"),
             codex_bin=settings.codex_bin,
+            request_fits_context=native_context_budget(route, output_tokens=min(route.max_output_tokens, 2048))
+            if settings.runtime_transport == NATIVE_TRANSPORT else None,
             sampling_limits=(route.max_request_bytes, min(route.max_model_calls, 12))
             if settings.runtime_transport == NATIVE_TRANSPORT else None,
             turn_timeout_seconds=settings.turn_timeout_seconds,

@@ -325,7 +325,15 @@ impl Sampling {
     pub fn advance_with(
         &mut self,
         limit: usize,
+        eligible: impl FnMut(&str, &str, &str, &str) -> bool,
+    ) -> Result<(&'static str, Value)> {
+        self.advance_with_budget(limit, eligible, |_| Ok(true))
+    }
+    pub fn advance_with_budget(
+        &mut self,
+        limit: usize,
         mut eligible: impl FnMut(&str, &str, &str, &str) -> bool,
+        mut fits_context: impl FnMut(&Value) -> Result<bool>,
     ) -> Result<(&'static str, Value)> {
         loop {
             if matches!(self.phase, Phase::Dispatch | Phase::Started(_)) {
@@ -343,7 +351,12 @@ impl Sampling {
                             self.schema.as_ref(),
                             self.max_bytes,
                         ) {
-                            Ok(body) => break body,
+                            Ok(body) => {
+                                if fits_context(&body)? {
+                                    break body;
+                                }
+                                self.history.compact()?;
+                            }
                             Err("xiaox_context_limit") => self.history.compact()?,
                             Err(code) => return Err(code.into()),
                         }
@@ -511,29 +524,49 @@ mod host {
             )
             .map_err(PyValueError::new_err)
         }
-        #[pyo3(signature = (limit=1, eligible=None))]
+        #[pyo3(signature = (limit=1, eligible=None, fits_context=None))]
         fn poll(
             &mut self,
             limit: usize,
             eligible: Option<&Bound<'_, PyAny>>,
+            fits_context: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<(&'static str, String)> {
             let mut failure = None;
-            let next = self.advance_with(limit, |name, tool, action, digest| {
-                let Some(callback) = eligible else {
-                    return false;
-                };
-                match callback
-                    .call1((name, tool, action, digest))
-                    .and_then(|v| v.extract::<bool>())
-                {
-                    Ok(allowed) => allowed,
-                    Err(err) => {
-                        failure = Some(err);
-                        false
+            let mut capacity_failure = None;
+            let next = self.advance_with_budget(
+                limit,
+                |name, tool, action, digest| {
+                    let Some(callback) = eligible else {
+                        return false;
+                    };
+                    match callback
+                        .call1((name, tool, action, digest))
+                        .and_then(|v| v.extract::<bool>())
+                    {
+                        Ok(allowed) => allowed,
+                        Err(err) => {
+                            failure = Some(err);
+                            false
+                        }
                     }
-                }
-            });
-            if let Some(err) = failure {
+                },
+                |body| {
+                    let Some(callback) = fits_context else {
+                        return Ok(true);
+                    };
+                    match callback
+                        .call1((body.to_string(),))
+                        .and_then(|v| v.extract::<bool>())
+                    {
+                        Ok(fits) => Ok(fits),
+                        Err(err) => {
+                            capacity_failure = Some(err);
+                            Err(ORDER.into())
+                        }
+                    }
+                },
+            );
+            if let Some(err) = failure.or(capacity_failure) {
                 self.phase = Phase::Failed;
                 return Err(err);
             }

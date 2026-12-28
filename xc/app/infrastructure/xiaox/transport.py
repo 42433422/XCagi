@@ -101,6 +101,7 @@ class XiaoxTransportConfig:
     native_workspace: bool = False
     sampling_limits: tuple[int, int] | None = None
     read_window: Callable | None = field(default=None, repr=False, compare=False)
+    request_fits_context: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
     _policy: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -507,7 +508,10 @@ class XiaoxTransport:
         window = ()
         while True:
             self._check_turn(deadline)
-            kind, data = sampler.poll(*window)
+            if self.config.request_fits_context is None:
+                kind, data = sampler.poll(*window)
+            else:
+                kind, data = sampler.poll(*window, fits_context=self.config.request_fits_context)
             if kind == "sample":
                 async with aclosing(model_lines(self.config, data)) as lines:
                     async for line in lines:

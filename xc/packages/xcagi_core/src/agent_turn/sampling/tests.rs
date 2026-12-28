@@ -385,3 +385,51 @@ fn force_compaction_keeps_auditable_calls_and_rejects_tools() {
     assert!(attack.finish_summary().is_err());
     assert!(attack.checkpoint().is_err());
 }
+
+#[test]
+fn native_budget_compacts_only_complete_prior_turn_without_extra_samples() {
+    let mut s = open("scope", None).unwrap();
+    s.history.inject(&[
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"old request"}]}),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"settled answer"}]}),
+    ]).unwrap();
+    s.begin("turn", Some("new task"), None, None, 65536, 1)
+        .unwrap();
+    let mut checked = Vec::new();
+    let (kind, body) = s
+        .advance_with_budget(
+            1,
+            |_, _, _, _| panic!(),
+            |request| {
+                let count = request["input"].as_array().unwrap().len();
+                checked.push(count);
+                Ok(count <= 1)
+            },
+        )
+        .unwrap();
+    assert_eq!(kind, "sample");
+    assert_eq!(checked, vec![3, 1]);
+    assert_eq!(body["input"][0]["content"][0]["text"], "new task");
+    assert_eq!(s.remaining, 0);
+    assert_eq!(s.index, 1);
+    assert_eq!(s.history.snapshot()["start"], 2);
+    assert_eq!(
+        s.history.snapshot()["items"][0]["content"][0]["text"],
+        "old request"
+    );
+}
+
+#[test]
+fn native_budget_refuses_uncompactable_current_goal_before_sampling() {
+    let mut s = open("scope", None).unwrap();
+    s.begin("turn", Some("new task"), None, None, 65536, 1)
+        .unwrap();
+    assert_eq!(
+        s.advance_with_budget(1, |_, _, _, _| panic!(), |_| Ok(false))
+            .unwrap_err(),
+        "xiaox_context_limit"
+    );
+    assert_eq!(s.index, 0);
+    assert_eq!(s.history.snapshot()["start"], 0);
+    assert!(s.advance().is_err());
+}

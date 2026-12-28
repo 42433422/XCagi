@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -148,7 +149,21 @@ async def _wait_for_model_retry(request: Request, delay: float) -> bool:
 _encode_schema = partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
 
 
-def _prepare_body(body: Any, route: ModelRoute, tools=MODEL_TOOLS) -> dict[str, Any]:
+@dataclass(frozen=True)
+class _RequestCapacity:
+    """Pickle-safe capacity only; never copy credentials into a sampler worker."""
+    model: str
+    context_window: int
+    max_output_tokens: int
+    upstream_vendor: str
+    gateway_kind: str
+
+
+class _ContextCapacityExceeded(HTTPException):
+    pass
+
+
+def _prepare_body(body: Any, route: ModelRoute | _RequestCapacity, tools=MODEL_TOOLS) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
     from xcagi_core import estimate_tokens
 
@@ -175,8 +190,30 @@ def _prepare_body(body: Any, route: ModelRoute, tools=MODEL_TOOLS) -> dict[str, 
         max_output_tokens=route.max_output_tokens,
     )
     if estimated > limits.input_budget(output_tokens=prepared["max_output_tokens"]):
-        raise HTTPException(400, "Model request text exceeds the qualified context capacity")
+        raise _ContextCapacityExceeded(400, "Model request text exceeds the qualified context capacity")
     return prepared
+
+
+def _native_request_fits(raw: str, *, capacity: _RequestCapacity, native_workspace: bool, output_tokens: int | None) -> bool:
+    body = strict_json_loads(raw)
+    if output_tokens is not None:
+        body["max_output_tokens"] = output_tokens
+    try:
+        _prepare_body(body, capacity, run_model_tools({"runtime_config": {"native_workspace": native_workspace}}))
+    except _ContextCapacityExceeded:
+        return False
+    except HTTPException:
+        # Other invalid requests are not repaired by discarding context.
+        raise ValueError("xiaox_request_failed") from None
+    return True
+
+
+def native_context_budget(route: ModelRoute, *, native_workspace: bool = False, output_tokens: int | None = None):
+    """Reuse the gateway's capacity check before a native sample is dispatched."""
+    capacity = _RequestCapacity(
+        route.model, route.context_window, route.max_output_tokens, route.upstream_vendor, route.gateway_kind,
+    )
+    return partial(_native_request_fits, capacity=capacity, native_workspace=native_workspace, output_tokens=output_tokens)
 
 
 class _ModelCallLimitReached(Exception):

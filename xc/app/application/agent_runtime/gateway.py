@@ -677,7 +677,7 @@ async def run_runtime_task_async(
         from app.infrastructure.xiaox import XiaoxTransportConfig
         from app.infrastructure.xiaox.mcp_server import MCP_PATH
         from app.infrastructure.xiaox.mcp_server import router as mcp_router
-        from app.infrastructure.xiaox.model_gateway import MODEL_PATH
+        from app.infrastructure.xiaox.model_gateway import MODEL_PATH, native_context_budget
         from app.infrastructure.xiaox.model_gateway import router as model_router
 
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -718,6 +718,10 @@ async def run_runtime_task_async(
                 turn_timeout_seconds=turn_seconds,
                 native_workspace=native_workspace,
                 read_window=store.read_window if gate is None else None,
+                request_fits_context=(
+                    native_context_budget(route, native_workspace=native_workspace)
+                    if parent.metadata.get("runtime_transport") == NATIVE_TRANSPORT else None
+                ),
                 sampling_limits=(
                     (route.max_request_bytes, model_config.get("max_model_calls", route.max_model_calls))
                     if parent.metadata.get("runtime_transport") == NATIVE_TRANSPORT
