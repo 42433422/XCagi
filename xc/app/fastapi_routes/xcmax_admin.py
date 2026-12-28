@@ -300,6 +300,12 @@ _collect_codex_usage: Callable[[], JsonObject] = _usage_sources._collect_codex_u
 _collect_trae_usage: Callable[[], JsonObject] = _usage_sources._collect_trae_usage
 _collect_mimo_usage: Callable[[], JsonObject] = _usage_sources._collect_mimo_usage
 
+async def _collect_platform_quota(request: Request):
+    from app.application.market_account import owned_platform_quota_snapshot
+
+    return await owned_platform_quota_snapshot(request)
+
+
 _usage_summary = UsageSummary(
     errors=_errors,
     to_int=lambda value: _to_int(value),
@@ -310,6 +316,7 @@ _usage_summary = UsageSummary(
     collect_trae_usage=lambda: _collect_trae_usage(),
     estimate_cost=lambda key, data: _estimate_cost_usd(key, data),
     build_token_usage_summary=lambda: _build_token_usage_summary(),
+    collect_platform_quota=lambda request: _collect_platform_quota(request),
 )
 _estimate_cost_usd: Callable[[str, JsonObject], float] = _usage_summary._estimate_cost_usd
 _build_token_usage_summary: Callable[[], JsonObject] = _usage_summary._build_token_usage_summary

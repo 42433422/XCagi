@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
@@ -26,6 +27,7 @@ class UsageSummary:
         collect_trae_usage: Callable[[], JsonObject],
         estimate_cost: Callable[[str, JsonObject], float],
         build_token_usage_summary: Callable[[], JsonObject],
+        collect_platform_quota: Callable[[Request], Awaitable[JsonObject]] | None = None,
     ) -> None:
         self._errors = errors
         self._to_int = to_int
@@ -36,6 +38,7 @@ class UsageSummary:
         self._collect_trae_usage = collect_trae_usage
         self._estimate_cost = estimate_cost
         self._call_build_token_usage_summary = build_token_usage_summary
+        self._collect_platform_quota = collect_platform_quota
 
     def _estimate_cost_usd(self, source_key: str, data: dict[str, Any]) -> float:
         """估算费用（美元）。Cursor 用精确 cents，其余按 API 单价估算。"""
@@ -98,8 +101,84 @@ class UsageSummary:
 
     async def admin_token_usage(self, request: Request):
         """平台制作 Token：本地账本 + Cursor + Codex + Trae + mimo。"""
-        from app.fastapi_routes.domains.misc.helpers import _session_id_from_request
+        from app.fastapi_routes.xcmax_admin_auth import require_platform_model_admin_session
 
-        if not _session_id_from_request(request):
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
-        return await asyncio.to_thread(self._call_build_token_usage_summary)
+        if (denied := require_platform_model_admin_session(request)) is not None:
+            return denied
+        return JSONResponse(
+            await asyncio.to_thread(self._call_build_token_usage_summary),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def admin_model_resources(self, request: Request):
+        """Read-only platform management projection; no external provider requests."""
+        from app.fastapi_routes.xcmax_admin_auth import require_platform_model_admin_session
+
+        if (denied := require_platform_model_admin_session(request)) is not None:
+            return denied
+        try:
+            local = await asyncio.to_thread(self._collect_local_ledger)
+        except self._errors.recoverable():
+            local = {}
+        snapshot = {}
+        if self._collect_platform_quota is not None:
+            try:
+                snapshot = await self._collect_platform_quota(request)
+            except self._errors.recoverable():
+                pass
+        return JSONResponse(
+            project_model_resources(local, snapshot), headers={"Cache-Control": "no-store"},
+        )
+
+
+def project_model_resources(local: JsonObject, snapshot: JsonObject | None = None) -> JsonObject:
+    """Project an existing ledger, not a second ledger or account quota collector.
+
+    Provider account quotas require an independently authenticated provider snapshot.
+    Neither internal cost units nor static/manual MiMo history supply that snapshot.
+    This projection is intentionally distinct from any future tenant/BYOK view.
+    """
+    def count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    sampled = datetime.now(UTC).isoformat()
+    available = local.get("available") is True and local.get("estimated") is not True
+    by_model = local.get("by_model") if available else {}
+    by_model = by_model if isinstance(by_model, dict) else {}
+    from app.application.quota_window_projection import xiaomi_credit_windows
+
+    snapshot = snapshot or {}
+    providers = []
+    for provider, aliases in (("Kimi", {"kimi", "moonshot"}), ("MiMo", {"mimo", "xiaomi", "xiaomi-mimo"})):
+        counts = [
+            count(item.get("total")) for name, item in by_model.items()
+            if isinstance(name, str) and name.partition("/")[0].lower() in aliases and isinstance(item, dict)
+        ]
+        status, windows = "unknown", []
+        if provider == "MiMo" and snapshot.get("ok") is True and snapshot.get("scope") == "platform_ai_employees" and snapshot.get("live_probe") is False:
+            for row in snapshot.get("providers") or []:
+                if isinstance(row, dict) and row.get("provider") == "xiaomi" and row.get("configured") is True:
+                    status, windows = xiaomi_credit_windows(row, checked_at=snapshot.get("checked_at"))
+                    break
+        providers.append({
+            "provider": provider,
+            "sample_tokens": sum(counts) if counts and all(n is not None for n in counts) else None,
+            "quota_status": status,
+            "quota_windows": windows,
+            "estimated_work_seconds": None,
+        })
+    return {
+        "success": True,
+        "scope": "platform_admin",
+        "sampled_at": sampled,
+        "ledger": {
+            "source": "local_model_usage_ledger",
+            "sample_window": "latest_500_records",
+            "records": count(local.get("records")) if available else None,
+            "prompt_tokens": count(local.get("prompt_tokens")) if available else None,
+            "completion_tokens": count(local.get("completion_tokens")) if available else None,
+            "total_tokens": count(local.get("total_tokens")) if available else None,
+        },
+        "providers": providers,
+        "task_budget": {"status": "unknown", "remaining_cost_units": None},
+    }

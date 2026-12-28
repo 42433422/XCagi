@@ -342,6 +342,56 @@ def _provider_labels() -> _facade().Dict[str, str]:
     }
 
 
+@_facade().router.get("/self/byok-resources")
+async def self_byok_resources(
+    include_quota: bool = _facade().Query(False),
+    user: _facade().User = _facade().Depends(_facade()._get_current_user),
+):
+    """Only the current market account's own configured providers; no platform quotas."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    from modstore_server.llm_key_resolver import configured_user_provider_ids, resolve_credentials
+    from modstore_server.llm_quota_monitor import fetch_xiaomi_token_plan_quota
+    from modstore_server.models import get_session_factory
+
+    def read():
+        with get_session_factory()() as db:
+            providers = configured_user_provider_ids(db, int(user.id))
+            credentials = (
+                resolve_credentials(db, int(user.id), "xiaomi", user_only=True)
+                if include_quota and "xiaomi" in providers
+                else (None, None, "none")
+            )
+        return providers, credentials
+
+    providers, (key, base, source) = await asyncio.to_thread(read)
+    rows = [
+        {"provider": provider, "quota_status": "unknown", "quota_windows": []}
+        for provider in providers
+    ]
+    if include_quota and source == "user_override" and key and base:
+        quota = await fetch_xiaomi_token_plan_quota(key, base_url=base)
+        if quota.get("visibility") == "exact" and quota.get("source") == "xiaomi_token_plan_api":
+            for row in rows:
+                if row["provider"] == "xiaomi":
+                    # The existing provider quota monitor supplies the only quota facts.
+                    row.update(
+                        quota={
+                            field: quota.get(field)
+                            for field in ("source", "visibility", "remaining_percent", "resources")
+                        },
+                        quota_checked_at=datetime.now(timezone.utc).isoformat(),
+                    )
+    return {
+        "success": True,
+        "scope": "customer_byok",
+        "account_owner_id": int(user.id),
+        "sampled_at": datetime.now(timezone.utc).isoformat(),
+        "providers": rows,
+    }
+
+
 @_facade().router.get("/status")
 async def llm_status(
     user: _facade().User = _facade().Depends(_facade()._get_current_user),

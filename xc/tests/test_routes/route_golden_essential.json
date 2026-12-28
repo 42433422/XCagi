@@ -640,6 +640,7 @@
   "/api/xcmax/admin/market/users/{user_id}/private-delivery/send-employee",
   "/api/xcmax/admin/market/users/{user_id}/wallet/credit",
   "/api/xcmax/admin/market/wallets",
+  "/api/xcmax/admin/model-resources",
   "/api/xcmax/admin/modules",
   "/api/xcmax/admin/remote-status",
   "/api/xcmax/admin/retort-evolution",

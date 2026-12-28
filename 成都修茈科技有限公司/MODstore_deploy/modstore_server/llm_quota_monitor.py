@@ -337,6 +337,46 @@ async def fetch_xiaomi_token_plan_quota(api_key: str, *, base_url: str) -> dict[
         return {**unavailable, "error": "Xiaomi Token Plan quota unavailable"}
 
 
+def parse_moonshot_prepaid_balance(payload: Any) -> dict[str, Any]:
+    """Kimi Open API mainland account money balance, never a Code/member quota.
+
+    Reference: https://platform.kimi.com/docs/api/balance .
+    No transport or credential is used by this parser. No total denominator exists.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("code")) is not int
+        or payload["code"] != 0
+        or payload.get("status") is not True
+        or not isinstance(payload.get("data"), dict)
+    ):
+        raise ValueError("Kimi Open API balance response unavailable")
+    fields = {}
+    try:
+        for name in ("available_balance", "voucher_balance", "cash_balance"):
+            raw = payload["data"].get(name)
+            if type(raw) not in (int, float):
+                raise ValueError("missing Kimi balance amount")
+            amount = Decimal(str(raw))
+            if not amount.is_finite():
+                raise ValueError("non-finite Kimi balance")
+            fields[name] = amount
+    except InvalidOperation as exc:
+        raise ValueError("invalid Kimi balance") from exc
+    if fields["voucher_balance"] < 0:
+        raise ValueError("negative Kimi voucher balance")
+    return {
+        "visibility": "exact",
+        "source": "moonshot_cn_open_api_prepaid_balance",
+        "unit": "CNY",
+        "amounts": {name: str(amount) for name, amount in fields.items()},
+        "remaining_percent": None,
+        "resources": [],
+    }
+
+
 def parse_litellm_proxy_budget(
     user_payload: Any, global_payload: Any, *, now: datetime | None = None
 ) -> dict[str, Any]:

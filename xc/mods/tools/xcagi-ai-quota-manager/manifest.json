@@ -1,0 +1,28 @@
+{
+  "id": "xcagi-ai-quota-manager",
+  "name": "AI资源与额度管理",
+  "mod_category": "base",
+  "version": "1.0.0",
+  "author": "成都修茈科技有限公司",
+  "description": "读取本人已绑定的自有模型账号配置与可信额度窗口。不显示平台经营订阅、价格、客户原文或任何密钥；未获供应商额度证据时显示未知。",
+  "artifact": "mod",
+  "scope": "global",
+  "public_listing": false,
+  "primary": false,
+  "dependencies": {"xcagi": ">=1.0.2.5"},
+  "required_entitlement_mod_ids": ["xcagi-ai-quota-manager"],
+  "backend": {"entry": "blueprints", "init": "mod_init"},
+  "hooks": {},
+  "comms": {"exports": []},
+  "tags": ["自有模型", "额度", "只读"],
+  "ai_tools": {
+    "mod__xcagi-ai-quota-manager": {
+      "parameters": "fastapi", "permission": "session",
+      "actions": {"query_status": {"method": "GET", "path": "status", "risk": "low", "read_only": true}}
+    }
+  },
+  "frontend": {
+    "menu": [{"id": "model-resources", "label": "AI资源与额度管理", "path": "/mod/xcagi-ai-quota-manager/workspace", "icon": "fa-chart-pie"}],
+    "runtime": {"sdk_version": 1, "source": "frontend/src/index.js", "entry": "frontend/runtime/index.js", "routes": [{"path": "/mod/xcagi-ai-quota-manager/workspace", "title": "AI资源与额度管理"}], "compiler": "vue"}
+  }
+}
