@@ -284,17 +284,17 @@ def seed_industry_mod(
         except RECOVERABLE_ERRORS as exc:
             logger.warning("load_mod existing industry seed %s: %s", mod_id, exc)
         payload = {
-            "success": loaded or dst.is_dir(),
-            "status": "already_present",
+            "success": loaded,
+            "status": "already_present" if loaded else "seeded_load_failed",
             "industry_id": iid,
             "mod_id": mod_id,
             "source": "user_mods",
-            "message": "行业 Mod 已存在",
+            "message": "行业 Mod 已存在" if loaded else "行业 Mod 已存在但加载失败",
             "loaded": loaded,
         }
         payload["deactivated"] = (
             deactivate_other_open_industry_mods(mod_id, keep_mod_ids=keep_mod_ids)
-            if deactivate_others
+            if loaded and deactivate_others
             else []
         )
         return payload
