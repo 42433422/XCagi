@@ -236,7 +236,11 @@ def test_internal_overlong_gap_discloses_omission_without_merging(tmp_path):
 def test_long_gap_via_query_service_survives_reopen(tmp_path):
     service = _service(tmp_path)
     _seed(service)
-    first, second = "甲" * 500 + "付款期限", "甲" * 500 + "交货地点"
+    # Keyword retrieval indexes individual Chinese characters, including the source name.
+    # Keep both long questions disjoint from the seeded return-policy corpus.
+    first, second = "甲" * 500 + "报价单模板", "甲" * 500 + "报价单格式"
+    hit = _query(service, "退货")
+    assert hit["success"] and hit.get("chunks")
     for query in (first, second, first):
         result = _query(service, query)
         assert result["success"] and not result.get("chunks")
