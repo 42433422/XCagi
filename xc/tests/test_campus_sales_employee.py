@@ -470,3 +470,21 @@ def test_cover_change_uses_snapshot_before_updates(mod, monkeypatch, initial, me
     duplicate = asyncio.run(mod.brain.handle_wechat_turn(uid, contact, "client", message, [], fake_llm))
     assert duplicate["duplicate"] is True
     assert len(calls) == int(expected)
+
+
+def test_explicit_revision_takes_priority_over_cover_redelivery(mod, monkeypatch):
+    import json
+
+    uid = 7
+    mod.store.apply_cover_updates(uid, {"name": "测试甲", "student_id": "2026000001", "class_name": "测试班"})
+    calls = []
+    monkeypatch.setattr(mod.brain, "kick_generate", lambda user_id, **kwargs: calls.append((user_id, kwargs)))
+    monkeypatch.setattr(mod.store, "enqueue_outbox", lambda *args, **kwargs: {"ok": True, "id": "synthetic"})
+
+    async def fake_llm(_system, _prompt):
+        return json.dumps({"reply": "收到信息", "cover_updates": {"name": "测试乙"}})
+
+    contact = mod.store.load(uid)["config"]["client_contact"]
+    result = asyncio.run(mod.brain.handle_wechat_turn(uid, contact, "client", "修改报告封面", [], fake_llm))
+    assert result["queued"] is True
+    assert calls == [(uid, {"to_client": True, "to_boss": True, "revision": True, "background": True})]

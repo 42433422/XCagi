@@ -229,6 +229,24 @@ class EnterpriseCsAutomationService:
             reason="管理员已人工回复",
         )
 
+    def _passive_manual_is_idle(self, conversation_id: int, row: ImCustomerServiceAutomationState) -> bool:
+        if (row.transfer_reason or "") != "管理员已人工回复":
+            return False
+        raw = (os.environ.get("XCAGI_ENTERPRISE_CS_MANUAL_IDLE_SECONDS") or "120").strip()
+        try:
+            limit = max(0.0, float(raw))
+        except ValueError:
+            limit = 120.0
+        last_manual_at = self._db.scalar(
+            select(func.max(ImMessage.created_at)).where(
+                ImMessage.conversation_id == conversation_id,
+                ImMessage.origin == "manual",
+            )
+        )
+        if last_manual_at is None:
+            return True
+        return (utc_now_naive() - last_manual_at).total_seconds() >= limit
+
     def _transcript(self, conversation_id: int, cs_id: int) -> list[dict[str, Any]]:
         from app.application.im_app_service import ImApplicationService
 
@@ -548,6 +566,12 @@ class EnterpriseCsAutomationService:
             )
 
         async def status():
+            if row.mode == "human" and self._passive_manual_is_idle(conversation_id, row):
+                row.mode = "ai"
+                row.status = "ai_active"
+                row.consecutive_failures = 0
+                row.transfer_reason = ""
+                self._db.commit()
             if row.mode == "human":
                 if row.status == "human_active":
                     row.last_customer_message_id = message_id

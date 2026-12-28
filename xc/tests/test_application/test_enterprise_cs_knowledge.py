@@ -96,3 +96,179 @@ async def test_enterprise_support_can_cite_the_packaged_product_guide(monkeypatc
             f"https://xiu-ci.com/market/{route}"
         )
     assert not (await retrieve_product_knowledge("蘑菇养殖")).format_for_prompt()
+
+
+@pytest.mark.asyncio
+async def test_cite_product_reply_allows_retrieved_url_and_still_blocks_foreign(monkeypatch):
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    evidence = await retrieve_product_knowledge("XCAGI 下载和安装包")
+
+    with_url = cite_product_reply(
+        "打开官方下载页 https://xiu-ci.com/download，选择对应平台的安装包。[1]", evidence
+    )
+    assert with_url
+    assert with_url.endswith("https://xiu-ci.com/download")
+    assert with_url.count("https://") == 1
+    assert "打开官方下载页，选择对应平台的安装包。" in with_url
+
+    adjacent = cite_product_reply("下载页 https://xiu-ci.com/download[1] 核对 SHA-256。[1]", evidence)
+    assert adjacent and adjacent.count("https://") == 1
+
+    assert cite_product_reply("先看 https://evil.example.com 再看 https://xiu-ci.com/download。[1]", evidence) == ""
+    assert cite_product_reply("打开 ftp://xiu-ci.com/download。[1]", evidence) == ""
+    assert cite_product_reply("去 www.other-example.com 下载。[1]", evidence) == ""
+
+
+@pytest.mark.asyncio
+async def test_draft_support_reply_keeps_answer_when_model_writes_known_url(monkeypatch):
+    import json
+
+    from app.application.customer_service_agent import draft_support_reply
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr("app.application.customer_service_agent.company_platform_host", lambda: False)
+
+    async def fake_completion(messages, **kwargs):
+        assert "不要在 reply 正文里直接写网址" in messages[0]["content"]
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": "可以正常回复。打开 https://xiu-ci.com/download 下载安装包。[1]",
+                                "summary": "客户咨询下载安装",
+                                "confidence": 0.98,
+                                "risk_level": "low",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+    evidence = await retrieve_product_knowledge("如何下载安装 XCAGI？")
+    draft = await draft_support_reply(
+        turn_id="t:url",
+        text="你好，能回复吗？如何下载安装 XCAGI？",
+        history=[],
+        evidence=evidence,
+        bridge=False,
+    )
+    assert draft.action == "reply"
+    assert draft.text.startswith("可以正常回复。")
+    assert draft.text.endswith("https://xiu-ci.com/download")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        ("您好！我是企业软件客服，很高兴为您服务。请问您想了解什么？", "clarify"),
+        ("软件支持批量导出报表，点右上角按钮即可。", "unresolved"),
+        ("您好！保证给您退款到账，请稍等。", "unresolved"),
+    ],
+)
+async def test_draft_support_reply_greeting_fallback(monkeypatch, reply, expected):
+    import json
+
+    from app.application.customer_service_agent import draft_support_reply
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr("app.application.customer_service_agent.company_platform_host", lambda: False)
+
+    async def fake_completion(messages, **kwargs):
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": reply,
+                                "summary": "测试",
+                                "confidence": 0.9,
+                                "risk_level": "low",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+    evidence = await retrieve_product_knowledge("XCAGI 下载")
+    draft = await draft_support_reply(turn_id="t:greet", text="你好", history=[], evidence=evidence, bridge=False)
+    assert draft.action == expected
+    if expected == "clarify":
+        assert draft.text == reply
+    else:
+        assert "暂时没查到可靠答案" in draft.text
+
+
+@pytest.mark.asyncio
+async def test_draft_support_reply_uses_employee_pack_shared_persona(monkeypatch):
+    import json
+
+    from app.application.customer_service_agent import draft_support_reply
+    from app.domain.shared_services.user_cs_employee_runner import (
+        draft_customer_reply_with_employee,
+    )
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr("app.application.customer_service_agent.company_platform_host", lambda: False)
+    seen_system: list[str] = []
+
+    async def fake_completion(messages, **kwargs):
+        seen_system.append(messages[0]["content"])
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": "请在官方下载页选择对应平台的安装包。 [1]",
+                                "summary": "咨询下载",
+                                "confidence": 0.95,
+                                "risk_level": "low",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+    evidence = await retrieve_product_knowledge("XCAGI 下载和安装包")
+    draft = await draft_support_reply(
+        turn_id="t:persona", text="如何下载安装？", history=[], evidence=evidence, bridge=False
+    )
+    assert draft.action == "reply" and seen_system
+    assert seen_system[0].startswith("你是修茈科技（XCMAX）的「用户客服员工」")
+
+    pack_prompts: list[str] = []
+
+    async def capture_llm(system_prompt, user_prompt):
+        pack_prompts.append(system_prompt)
+        return '{"action":"clarify","reply":"您好"}'
+
+    parsed = await draft_customer_reply_with_employee(
+        text="你好", history=[], knowledge_prompt="资料", llm=capture_llm
+    )
+    assert parsed == {"action": "clarify", "reply": "您好"}
+    assert pack_prompts and pack_prompts[0] == seen_system[0]
