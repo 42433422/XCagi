@@ -468,6 +468,31 @@ async def test_native_notification_identity_fault_closes_original_operation(
     assert requests.count("thread/compact/start") == int(operation == "compact")
 
 
+@pytest.mark.parametrize("failure,code", [(OSError, "xiaox_compaction_failed"), (TimeoutError, "xiaox_timeout")])
+async def test_native_compaction_failure_closes_uncommitted_session(config, monkeypatch, failure, code):
+    from app.infrastructure.xiaox import sampling_io
+
+    async def stream(*args):
+        if failure is TimeoutError:
+            raise TimeoutError
+        yield "data"
+
+    monkeypatch.setattr(sampling_io, "model_lines", stream)
+    async with XiaoxTransport(replace(config, sampling_limits=(4096, 2))) as runtime:
+        path = runtime.runtime_dir / "binding.json"
+        path.write_text("original")
+        runtime.thread_id = "xcagi-test"
+        runtime._sampler = Mock()
+        runtime._sampler.compact_result.return_value = "uncommitted"
+        monkeypatch.setattr(runtime, "_checkpoint", Mock(side_effect=OSError))
+        with _unknown(code):
+            await runtime.compact_thread()
+        assert path.read_text() == "original" and runtime._sampler is None
+        assert not runtime._sampling_open and not runtime._streaming and not runtime.turn_id
+        with pytest.raises(XiaoxTransportError, match="No idle scoped thread"):
+            await runtime.compact_thread()
+
+
 @pytest.mark.parametrize("omit_item", [False, True])
 async def test_compaction_keeps_one_native_turn_and_requires_its_completed_item(
     config, fake_runtime, monkeypatch, omit_item

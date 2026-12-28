@@ -38,13 +38,16 @@ def audit_log(
     resolved_user_id = actor_id if actor_id is not None else user_id
     resolved_ip = ip if ip is not None else ip_address
     resolved_details = payload if payload is not None else (details or {})
+    # Only emit a boolean outcome to the console. Structured context belongs
+    # to the configured, sanitized audit sink, correlated by audit_id.
+    outcome = resolved_details.get("success") if isinstance(resolved_details, dict) else None
     entry = {
         "audit_id": audit_id,
         "timestamp": datetime.now(UTC).isoformat(),
         "event_type": event_type,
         "user_id": resolved_user_id,
         "ip_address": resolved_ip,
-        "details": resolved_details,
+        "details": {"success": bool(outcome)} if type(outcome) is bool else {},
         "success": success,
         "severity": severity,
     }

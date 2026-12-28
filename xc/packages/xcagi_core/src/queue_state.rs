@@ -64,6 +64,7 @@ pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
     use super::Release;
+    use crate::queue::queue_parent_status;
     use crate::{memory_graph::object, verification::Row};
     use pyo3::{
         intern,
@@ -130,7 +131,54 @@ mod python {
         }
         Ok((values, update.code.to_owned()))
     }
+    #[pyfunction]
+    fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
+        Ok(dict_field!(current, "generation").eq(0)?
+            && dict_field!(pending, "generation").eq(0)?
+            && dict_field!(current, "runtime_status").eq("not_started")?
+            && !dict_field!(current, "calls").is_truthy()?)
+    }
+
+    #[pyfunction(signature=(current, waiting_model=false))]
+    fn queue_effects_open(current: &Row<'_>, waiting_model: bool) -> PyResult<bool> {
+        if crate::request::model_unsettled(current, false)? && !waiting_model {
+            return Ok(true);
+        }
+        if let Some(calls) = current.get_item("calls")? {
+            for (_, call) in calls.cast::<PyDict>()?.iter() {
+                let state = dict_field!(call.cast::<PyDict>()?, "state");
+                state.hash()?;
+                if matches!(state.extract::<&str>(), Ok("claimed" | "unknown")) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[pyfunction]
+    fn queue_verdict<'py>(
+        result: &Value<'py>,
+        current: &Row<'py>,
+        pending: &Row<'py>,
+        waiting_model: bool,
+        verified: &Value<'py>,
+        original: &Value<'py>,
+    ) -> PyResult<&'static str> {
+        crate::queue::queue_verdict(
+            result,
+            current.as_any(),
+            || verified.call0()?.is_truthy(),
+            || queue_effects_open(current, waiting_model),
+            || Ok(queue_initial(current, pending)? && original.call0()?.is_truthy()?),
+        )
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(queue_parent_status, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_initial, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_effects_open, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_verdict, m)?)?;
         m.add_function(wrap_pyfunction!(queue_release, m)?)?;
         m.add_function(wrap_pyfunction!(queue_change, m)?)
     }

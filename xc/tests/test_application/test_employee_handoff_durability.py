@@ -22,13 +22,15 @@ from app.application.agent_orchestrator.tool_permission import drop_process_idem
 from app.application.employee_runtime.handoff_commit import commit_registered_handoff
 from app.application.employee_runtime.task_continuity import (
     TaskContinuityRuntime,
+    _empty_state,
     ledger_path,
     load_employee_task_ledger,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
 
-from .test_employee_handoff_e25 import _card, _start
+from . import test_employee_handoff_e25 as e25
+from .test_employee_handoff_e25 import _card
 from .test_employee_handoff_e25 import customers_db as customers_db
 
 
@@ -149,10 +151,15 @@ def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
     workspace.mkdir()
     for employee in ("employee-a", "employee-b", "employee-c"):
         _card(workspace, employee)
-    task_id = _start(workspace)["task_id"]
+    # Only E25's seed builder gets synthetic state. All subsequent reads use the real loader.
+    seed = _empty_state()
+    with monkeypatch.context() as builder:
+        builder.setattr(e25, "load_employee_task_ledger", lambda _: seed)
+        task_id = e25._start(workspace)["task_id"]
     factory = sessionmaker(bind=customers_db, expire_on_commit=False)
     return SimpleNamespace(
         workspace=workspace,
+        seed=seed,
         factory=factory,
         repository=lambda: SQLAlchemyAgentRunRepository(session_factory=factory),
         body={
@@ -171,6 +178,20 @@ def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
             "task_id": task_id,
         },
     )
+
+
+def _save_seed(env):
+    path = ledger_path(env.workspace)
+    path.write_text(json.dumps(env.seed), encoding="utf-8")
+    return path
+
+
+def _seed_target_grant(env, grant, *, authorize=False):
+    task = env.seed["tasks"][env.context["task_id"]]
+    if authorize:
+        task["authorized_employees"].append("employee-b")
+    task["grants"]["employee-b"] = grant
+    return _save_seed(env)
 
 
 def _commit(env, *, body=None, context=None):
@@ -351,11 +372,7 @@ def _exercise_startup_handoff(
     monkeypatch.setattr(AgentToolExecutor, "execute", capture)
     ancestor_id = None
     if control.startswith("startup_db_second_hop"):
-        ledger = load_employee_task_ledger(handoff_env.workspace)
-        task = ledger["tasks"][handoff_env.context["task_id"]]
-        task["authorized_employees"].append("employee-b")
-        task["grants"]["employee-b"] = ["business_db.read"]
-        ledger_path(handoff_env.workspace).write_text(json.dumps(ledger))
+        _seed_target_grant(handoff_env, ["business_db.read"], authorize=True)
         previous = _commit(handoff_env)
         assert previous["success"], previous
         ancestor_id = previous["parent_run_id"]
@@ -859,12 +876,7 @@ def test_explicit_parent_run_is_reused_and_credentials_are_not_persisted(handoff
 def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
     # Seed the historical grant before either canonical call. The retired JSON
     # handoff controller no longer writes permissions or chooses the next parent.
-    historical = load_employee_task_ledger(handoff_env.workspace)
-    task = historical["tasks"][handoff_env.context["task_id"]]
-    task["authorized_employees"].append("employee-b")
-    task["grants"]["employee-b"] = ["business_db.read"]
-    ledger_path(handoff_env.workspace).write_text(json.dumps(historical))
-    original = ledger_path(handoff_env.workspace).read_bytes()
+    original = _seed_target_grant(handoff_env, ["business_db.read"], authorize=True).read_bytes()
     first_receipt = _commit(handoff_env)
     assert first_receipt["success"], first_receipt
     receipt = _commit(
@@ -1005,10 +1017,8 @@ def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state
         "app.application.employee_runtime.handoff_commit.commit_registered_handoff",
         lambda *_args, **_kwargs: pytest.fail("legacy request dispatched another handoff"),
     )
-    path = ledger_path(handoff_env.workspace)
-    ledger = load_employee_task_ledger(handoff_env.workspace)
-    ledger["handoffs"]["original-handoff"] = {"result_payload": receipt, "status": outcome}
-    path.write_text(json.dumps(ledger))
+    handoff_env.seed["handoffs"]["original-handoff"] = {"result_payload": receipt, "status": outcome}
+    path = _save_seed(handoff_env)
     original = path.read_bytes()
     result = TaskContinuityRuntime(
         path, workspace=handoff_env.workspace, runtime_context=handoff_env.context
@@ -1028,7 +1038,8 @@ def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state
     )
     assert result["error_code"] == "legacy_continuity_reconciliation_required"
     assert path.read_bytes() == original
-    assert load_employee_task_ledger(handoff_env.workspace)["handoffs"]["original-handoff"] == {
+    ledger = load_employee_task_ledger(handoff_env.workspace)
+    assert ledger["handoffs"]["original-handoff"] == {
         "result_payload": receipt,
         "status": outcome,
     }
@@ -1053,13 +1064,12 @@ def test_legacy_handoff_step_preserves_unknown_and_cannot_retry(handoff_env, mon
         "app.application.employee_runtime.handoff_commit.commit_registered_handoff", unknown_handoff
     )
 
-    path = ledger_path(handoff_env.workspace)
-    ledger = load_employee_task_ledger(handoff_env.workspace)
     task_id = handoff_env.context["task_id"]
-    step = ledger["tasks"][task_id]["steps"][0]
+    task = handoff_env.seed["tasks"][task_id]
+    step = task["steps"][0]
     step.update(status="recovering", result_payload={"child_run_id": "original-child", **unknown})
-    ledger["tasks"][task_id]["status"] = "recovering"
-    path.write_text(json.dumps(ledger))
+    task["status"] = "recovering"
+    path = _save_seed(handoff_env)
     original = path.read_bytes()
 
     def dispatch(action):
@@ -1464,9 +1474,7 @@ def test_handoff_cannot_replace_frozen_employee_scope(handoff_env):
 
 @pytest.mark.parametrize("target_grant", [[], ["sales.query"], "business_db.read"])
 def test_handoff_cannot_expand_registered_target_grant(handoff_env, target_grant):
-    ledger = load_employee_task_ledger(handoff_env.workspace)
-    ledger["tasks"][handoff_env.context["task_id"]]["grants"]["employee-b"] = target_grant
-    ledger_path(handoff_env.workspace).write_text(json.dumps(ledger))
+    _seed_target_grant(handoff_env, target_grant)
     result = _commit(handoff_env)
     assert result["success"] is False
     assert result["error_code"] == "handoff_unauthorized"

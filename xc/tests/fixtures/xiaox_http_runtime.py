@@ -63,7 +63,7 @@ def cli_settings(tmp_path, url, *, native=False, **provider):
     )
     qualification = tmp_path / "test-only-qualification.json"
     qualification.write_text(
-        json.dumps(synthetic_qualification(route, qualification.parent)), encoding="utf-8"
+        json.dumps(synthetic_qualification(route, qualification.parent, native=native)), encoding="utf-8"
     )
     return RuntimeSettings(
         engine="xiaox", route=route, runtime_root=tmp_path / "runtime",

@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import closing
@@ -30,10 +31,11 @@ from xcagi_core import settle_child_cost
 
 from app.build_identity import build_identity
 from app.infrastructure.llm.response_completion import strict_json_loads
-from app.infrastructure.xiaox.launcher import verify_installation
+from app.infrastructure.xiaox import launcher
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
+    NATIVE_TRANSPORT,
     QUALIFICATION_CHECKS,
     ModelRoute,
     RuntimePolicyError,
@@ -507,6 +509,93 @@ async def _completed_turn(runtime: XiaoxTransport, text: str) -> None:
         raise _QualificationError("runtime_probe_turn_failed")
 
 
+def verify_installation() -> None:
+    """Check the default executor without starting or loading a CLI."""
+    from xcagi_core import CODEX_PROTOCOL_VERSION, Sampling
+
+    if CODEX_PROTOCOL_VERSION != CODEX_VERSION or not callable(Sampling.compact_result):
+        raise _QualificationError("runtime_qualification_unavailable")
+
+
+async def _probe_leg(config, instructions, text, thread_id, before_compact):
+    async with XiaoxTransport(config) as runtime:
+        if thread_id:
+            current = await runtime.resume_thread(thread_id, developer_instructions=instructions)
+        else:
+            current = await runtime.start_thread(developer_instructions=instructions)
+        pid = runtime.process_id
+        await _completed_turn(runtime, text)
+        compact = None
+        if not thread_id:
+            before_compact()
+            compact = await runtime.compact_thread()
+        return current, pid, compact
+
+
+def _native_worker(channel, args):
+    # Spawn inherits the host environment. Drop it in the child before running
+    # any probe I/O. Only the parent calls the upstream model and owns billing.
+    config = args[0]
+    isolated = launcher.runtime_environment({
+        "state_dir": config.runtime_root, "binary": sys.executable,
+        "provider_token": config.provider_token, "mcp_token": config.mcp_token,
+    })
+    os.environ.clear()
+    os.environ.update(isolated)
+
+    def before_compact():
+        channel.send_bytes(b"verified")
+        if channel.recv_bytes(16) != b"compact":
+            raise _QualificationError("runtime_probe_turn_failed")
+
+    with channel:
+        try:
+            result = asyncio.run(_probe_leg(*args, before_compact))
+        except BOUNDARY_ERRORS:
+            channel.send_bytes(b"failed")
+            return
+        channel.send_bytes(json.dumps(result).encode())
+
+
+def _native_leg(args, before_compact):
+    import multiprocessing
+
+    context = multiprocessing.get_context("spawn")
+    timeout = args[0].turn_timeout_seconds
+    host, child = context.Pipe()
+    worker = context.Process(target=_native_worker, args=(child, args))
+    failure = _QualificationError("runtime_probe_turn_failed")
+    with host, child:
+        worker.start()
+        child.close()
+        try:
+            def receive():
+                if not host.poll(timeout):
+                    raise failure
+                return host.recv_bytes(8192)
+
+            if not args[3]:
+                if receive() != b"verified":
+                    raise failure
+                before_compact()
+                host.send_bytes(b"compact")
+            packet = receive()
+            if packet == b"failed":
+                raise failure
+            thread, pid, compact = strict_json_loads(packet)
+            worker.join(timeout)
+            if worker.exitcode != 0 or pid != worker.pid:
+                raise failure
+            return thread, pid, compact
+        except (EOFError, OSError, ValueError) as exc:
+            raise failure from exc
+        finally:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+            worker.close()
+
+
 async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe) -> None:
     route = settings.route
     assert route is not None and settings.runtime_root is not None
@@ -524,25 +613,15 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             context_window=route.context_window,
             mcp_tools=("execute_action", "task_evidence"),
             codex_bin=settings.codex_bin,
+            sampling_limits=(route.max_request_bytes, min(route.max_model_calls, 12))
+            if settings.runtime_transport == NATIVE_TRANSPORT else None,
             turn_timeout_seconds=settings.turn_timeout_seconds,
         )
         instructions = (
             "You are checking an isolated runtime. Only the two qualification MCP tools are "
             "available. Never request other tools. Follow the supplied probe steps exactly."
         )
-        async with XiaoxTransport(config) as runtime:
-            probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
-            thread_id = await runtime.start_thread(developer_instructions=instructions)
-            first_pid = runtime.process_id
-            await _completed_turn(
-                runtime,
-                f"This task has two dependent steps using nonce {probe.nonce}. "
-                "In this turn, call execute_action exactly once with step 1, then call "
-                "task_evidence with the same nonce and step 1 in this same turn. execute_action "
-                "only commits a row and does not verify a receipt; never end the turn until "
-                "task_evidence has returned. Step 2 must wait for the next turn. "
-                "Do not repeat execute_action for step 1.",
-            )
+        def before_compact():
             first = probe.snapshot()
             if not first["calls_complete"]:
                 raise _QualificationError("runtime_qualification_limit")
@@ -554,29 +633,35 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
                 raise _QualificationError("runtime_probe_receipt_missing")
             probe.phase = "compact"
             probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
-            compact = await runtime.compact_thread()
-        # A new SDK-owned process must resume the persisted thread, not replay
-        # the original user instruction into a new conversation.
+
+        async def leg(policy, text, thread=None):
+            probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
+            args = config, policy, text, thread
+            if config.sampling_limits:
+                return await asyncio.to_thread(_native_leg, args, before_compact)
+            return await _probe_leg(*args, before_compact)
+
+        thread_id, first_pid, compact = await leg(
+            instructions,
+            f"This task has two dependent steps using nonce {probe.nonce}. "
+            "In this turn, call execute_action exactly once with step 1, then call "
+            "task_evidence with the same nonce and step 1 in this same turn. execute_action "
+            "only commits a row and does not verify a receipt; never end the turn until "
+            "task_evidence has returned. Step 2 must wait for the next turn. "
+            "Do not repeat execute_action for step 1.",
+        )
         probe.phase = "resumed"
-        probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
-        async with XiaoxTransport(config) as resumed:
-            resumed_id = await resumed.resume_thread(
-                thread_id,
-                developer_instructions=(
-                    instructions + " The restart checkpoint is now complete. Step 2 is pending. "
-                    "Only fresh tool results in the current turn count toward verification. "
-                    "Ignore stale handoff summary ordering; follow the current user steps."
-                ),
-            )
-            second_pid = resumed.process_id
-            await _completed_turn(
-                resumed,
-                f"Step 2 with nonce {probe.nonce}. Your first action must be a tool call, not text. "
-                "Call these tools in exact order now (ignore stale summary order):\n"
-                "1. task_evidence(step=1, nonce) to read fresh proof. Never call execute_action(1).\n"
-                "2. execute_action(step=2, nonce) once after verified step 1.\n"
-                "3. task_evidence(step=2, nonce) after commit. Write plain text only after these.",
-            )
+        resumed_id, second_pid, _ = await leg(
+            instructions + " The restart checkpoint is now complete. Step 2 is pending. "
+            "Only fresh tool results in the current turn count toward verification. "
+            "Ignore stale handoff summary ordering; follow the current user steps.",
+            f"Step 2 with nonce {probe.nonce}. Your first action must be a tool call, not text. "
+            "Call these tools in exact order now (ignore stale summary order):\n"
+            "1. task_evidence(step=1, nonce) to read fresh proof. Never call execute_action(1).\n"
+            "2. execute_action(step=2, nonce) once after verified step 1.\n"
+            "3. task_evidence(step=2, nonce) after commit. Write plain text only after these.",
+            thread_id,
+        )
         probe.recovery = {
             "thread_id": thread_id,
             "resumed_thread_id": resumed_id,
@@ -687,7 +772,10 @@ def qualify_runtime(
         ):
             raise _QualificationError("runtime_qualification_config_invalid")
         host_identity = qualification_host_identity()
-        verify_installation()
+        if settings.runtime_transport == NATIVE_TRANSPORT:
+            verify_installation()
+        else:
+            launcher.verify_installation()
         if vision:
             _, base_evidence = settings._qualified_evidence()
             result["checks"] = base_evidence[0]["checks"]
@@ -737,6 +825,7 @@ def qualify_runtime(
             "created_at": datetime.now(UTC).isoformat(),
             "host_build": build_identity(),
             "codex_version": CODEX_VERSION,
+            "runtime_transport": settings.runtime_transport,
             "host_identity": host_identity,
             "route_identity": route.identity,
             "route": route.runtime_identity(),
@@ -764,6 +853,7 @@ def qualify_runtime(
                         "schema": "xcmax.runtime-qualification.v1",
                         "model_kind": "real",
                         "codex_version": CODEX_VERSION,
+                        "runtime_transport": settings.runtime_transport,
                         "host_identity": host_identity,
                         "route_identity": route.identity,
                         "checks": result["checks"],

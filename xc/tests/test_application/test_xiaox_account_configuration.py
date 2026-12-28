@@ -181,7 +181,7 @@ def test_failed_setup_is_not_rebilled_on_each_chat_and_explicit_retry_is_bounded
     assert len(account.attempts) == 2
 
 
-@pytest.mark.parametrize("certificate_state", ["new", "unchanged", "invalid", "foreign_attempt"])
+@pytest.mark.parametrize("certificate_state", ["new", "unchanged", "invalid", "foreign_attempt", "other_executor", "legacy"])
 def test_lost_qualification_ack_requires_new_valid_exact_certificate(account, certificate_state):
     settings = qualify_account()
     certificate = settings.qualification_file
@@ -192,6 +192,8 @@ def test_lost_qualification_ack_requires_new_valid_exact_certificate(account, ce
         "host_identity": original["host_identity"],
         "qualification_before_sha256": hashlib.sha256(certificate.read_bytes()).hexdigest(),
     }
+    if certificate_state != "legacy":
+        attempt["runtime_transport"] = "other" if certificate_state == "other_executor" else original["runtime_transport"]
     if certificate_state != "unchanged":
         current = synthetic_qualification(settings.route, certificate.parent)
         if certificate_state == "invalid":
@@ -201,6 +203,8 @@ def test_lost_qualification_ack_requires_new_valid_exact_certificate(account, ce
         attempt["route_identity"] = "another-route"
     journal = certificate.with_name("setup-attempt.json")
     journal.write_text(json.dumps(attempt))
+    if certificate_state in ("legacy", "other_executor"):
+        assert configuration.get_account_runtime_status("41")["qualification"] == "interrupted"
     if certificate_state == "new":
         assert (
             qualify_account().route.identity

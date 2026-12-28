@@ -38,6 +38,120 @@ pub fn perception_options(primary: &str, enabled: [bool; 3]) -> (&'static str, V
     (explicit.unwrap_or(modes[0]), modes)
 }
 
+// Codex state/runtime/reclamation.rs visits due entries in declaration order.
+// Wakeup and dispatch take separate snapshots so cancellation during sleep wins.
+pub fn employee_cron_window<I, T, E>(
+    slots: impl Iterator<Item = Result<(I, T), E>>,
+    waiting: bool,
+    due: impl Fn(&T) -> Result<bool, E>,
+    earlier: impl Fn(&T, &T) -> Result<bool, E>,
+) -> Result<(Option<T>, Vec<I>), E> {
+    let mut earliest = None;
+    let mut ready = Vec::new();
+    for slot in slots {
+        let (id, time) = slot?;
+        if waiting {
+            if let Some(first) = &earliest {
+                if !earlier(&time, first)? {
+                    continue;
+                }
+            }
+            // Once due we cannot shorten the one-second minimum sleep.
+            let immediate = due(&time)?;
+            earliest = Some(time);
+            if immediate {
+                break;
+            }
+        } else if due(&time)? {
+            ready.push(id);
+        }
+    }
+    Ok((earliest, ready))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_cron_deadline<'py>(job: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = job.py();
+    if job.getattr(intern!(py, "pending_execution"))?.is_truthy()? {
+        return Ok(None);
+    }
+    let retry = job.getattr(intern!(py, "next_retry_at"))?;
+    let slot = if retry.is_none() {
+        job.getattr(intern!(py, "next_run_at"))?
+    } else {
+        retry
+    };
+    Ok((!slot.is_none()).then_some(slot))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(name = "employee_cron_window")]
+fn py_cron_window<'py>(
+    jobs: &Bound<'py, PyDict>,
+    utc: &Bound<'py, PyAny>,
+    now: &Bound<'py, PyAny>,
+    waiting: bool,
+) -> PyResult<(f64, Vec<Bound<'py, PyAny>>)> {
+    let py = jobs.py();
+    let deadline = |job: &Bound<'py, PyAny>| -> PyResult<Option<Bound<'py, PyAny>>> {
+        if !job.getattr(intern!(py, "enabled"))?.is_truthy()?
+            || job.getattr(intern!(py, "running"))?.is_truthy()?
+        {
+            return Ok(None);
+        }
+        let Some(time) = employee_cron_deadline(job)? else {
+            return Ok(None);
+        };
+        // Never compare local wall times across a DST fold.
+        if time.getattr(intern!(py, "tzinfo"))?.is(utc) {
+            Ok(Some(time))
+        } else {
+            time.call_method1(intern!(py, "astimezone"), (utc,))
+                .map(Some)
+        }
+    };
+    let slots = jobs.iter().filter_map(|(_, job)| {
+        deadline(&job)
+            .transpose()
+            .map(|slot| slot.map(|time| (job, time)))
+    });
+    let (first, due) = employee_cron_window(slots, waiting, |t| t.le(now), |t, first| t.lt(first))?;
+    let delay = match first {
+        Some(time) => time
+            .sub(now)?
+            .call_method0(intern!(py, "total_seconds"))?
+            .extract::<f64>()?
+            .clamp(1.0, 60.0),
+        None => 60.0,
+    };
+    let ids = due
+        .iter()
+        .map(|job| job.getattr(intern!(py, "job_id")))
+        .collect::<PyResult<_>>()?;
+    Ok((delay, ids))
+}
+
+// A confirmed SQL admission releases the slot even on business failure.
+// No admission retries after cancellation or a change in schedule ownership.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_admission(
+    active: bool,
+    discovery_failed: bool,
+    unaccounted: usize,
+    receipts: bool,
+    retries: u64,
+) -> (bool, bool, u64, u64) {
+    if !active {
+        return (false, false, retries, 0);
+    }
+    if discovery_failed || unaccounted != 0 {
+        let shift = retries.min(5);
+        return (false, false, shift + 1, (15 << shift).min(300));
+    }
+    (true, receipts, 0, 0)
+}
+
 const MEMORY_PREFIX: &str = "emp:v2:";
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -146,6 +260,9 @@ fn employee_payload<'py>(params: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyD
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
     m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
     m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
@@ -167,5 +284,33 @@ fn memory_is_private_by_default_and_modality_order_is_stable() {
     assert_eq!(
         perception_options("image", [true, true, false]),
         ("image", vec!["document", "image", "text"])
+    );
+}
+
+#[test]
+fn cron_keeps_order_and_rechecks_admission_only() {
+    let rows = [("b", 0), ("later", 1), ("a", -1)];
+    let visit = |waiting| {
+        employee_cron_window(
+            rows.into_iter().map(Ok::<_, ()>),
+            waiting,
+            |t| Ok(*t <= 0),
+            |t, x| Ok(t < x),
+        )
+        .unwrap()
+    };
+    assert_eq!(visit(false), (None, vec!["b", "a"]));
+    assert_eq!(visit(true).0, Some(0));
+    assert_eq!(
+        employee_cron_admission(true, false, 1, true, 5),
+        (false, false, 6, 300)
+    );
+    assert_eq!(
+        employee_cron_admission(true, false, 0, false, 2),
+        (true, false, 0, 0)
+    );
+    assert_eq!(
+        employee_cron_admission(false, true, 0, true, 2),
+        (false, false, 2, 0)
     );
 }

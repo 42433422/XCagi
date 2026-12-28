@@ -493,10 +493,11 @@ def test_market_direct_counter_proof_does_not_fabricate_litellm_headers(
     "maximum, budget, extra_reads, schema_expected",
     [(1024, 8, 0, False), (4000, 24, 0, True), (4000, 6, 0, False), (4000, 24, 4, False)],
 )
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
 def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
-    tmp_path, maximum, budget, extra_reads, schema_expected
+    tmp_path, maximum, budget, extra_reads, schema_expected, native
 ):
-    """Real 0.171 CLI/MCP/SQLite, synthetic model; no qualification is published."""
+    """Native and explicit CLI, real MCP/SQLite, synthetic model, no certificate."""
     qualification.verify_installation()
     probe = probe_at(tmp_path)
     upstream, calls = FastAPI(), []
@@ -534,6 +535,7 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         settings = RuntimeSettings(
             route=bound,
             runtime_root=tmp_path,
+            codex_bin=None if native else fixture.pinned_cli(),
             turn_timeout_seconds=30,
             qualification_file=tmp_path / "must-not-exist.json",
         )
@@ -583,6 +585,13 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         }
     assert all(body["max_output_tokens"] == min(maximum, 2048) for body in calls)
     assert probe.recovery["first_process_id"] != probe.recovery["second_process_id"]
+    if native:
+        assert probe.recovery["thread_id"].startswith("xcagi-")
+        assert calls[3]["tools"] == []
+        assert calls[4]["input"][1]["content"][0]["text"] == "Fixture receipt verified."
+        assert all(row["type"] == "message" for row in calls[4]["input"])
+    else:
+        assert not probe.recovery["thread_id"].startswith("xcagi-")
     assert not settings.qualification_file.exists()
 
 

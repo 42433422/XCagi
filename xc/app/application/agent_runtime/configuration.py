@@ -228,8 +228,8 @@ def _qualified_settings(
             upgrade = False
             try:
                 require_qualified()
-                previous = _accepted_journal(settings, attempt, qualification)
-                if journal_settings.qualification_ack_recoverable(previous):
+                previous = _accepted_journal(journal_settings, attempt, qualification)
+                if previous.get("state") == "interrupted" and attempt.exists():
                     previous.update(state="passed", qualified_at=time.time(), recovered_ack=True)
                     _write_private(attempt, json.dumps(previous))
                 if (
@@ -261,6 +261,7 @@ def _qualified_settings(
                 )
             _private_directory(qualification.parent)
             binding = {
+                "runtime_transport": settings.runtime_transport,
                 "route_identity": route.identity,
                 "host_identity": qualification_host_identity(),
             }
@@ -671,6 +672,8 @@ def get_account_runtime_settings(
 
 def _accepted_journal(settings: RuntimeSettings, attempt: Path, qualification: Path) -> dict:
     journal = read_qualification_attempt(attempt, qualification)
+    if journal.get("state") == "interrupted" and attempt.exists() and not settings.qualification_ack_recoverable(journal):
+        raise RuntimePolicyError("Interrupted qualification has no matching receipt")
     if (journal.get("pending_request_id") or journal.get("state") == "failed") and not (
         core.qualification_superseded(journal, settings.route, qualification_host_identity, False)
     ):

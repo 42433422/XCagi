@@ -158,3 +158,6 @@ and compared core/src/tasks/mod.rs, app-server/src/thread_status.rs, codex-clien
 and core/src/{session/rollout_budget,rollout_budget}.rs. Revision conflicts, role checks,
 original receipt fences and integer commitments remain specific to XCAGI.
 Linux workspace policy follows linux-sandbox/src/{linux_run_main,bwrap}.rs for the inner executable.
+XCAGI adapted the summary flow in core/src/compact.rs and compared queue admission
+with core/src/session/inject.rs and core/src/agent/control/execution.rs, and due scans
+with state/src/runtime/reclamation.rs. XCAGI retains the transcript and original receipts.

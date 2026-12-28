@@ -57,6 +57,8 @@ from app.infrastructure.xiaox.binding import (
 )
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
+    CLI_TRANSPORT,
+    NATIVE_TRANSPORT,
     RuntimePolicyError,
     RuntimeSettings,
     runtime_settings,
@@ -493,8 +495,7 @@ async def run_runtime_task_async(
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
-            if not native_workspace and settings.codex_bin is None:
-                parent.metadata["runtime_transport"] = "xcagi-responses-v1"
+            parent.metadata["runtime_transport"] = CLI_TRANSPORT if native_workspace else settings.runtime_transport
             if native_workspace:
                 parent.metadata["runtime_native_workspace"] = True
                 developer_instructions += (
@@ -720,7 +721,7 @@ async def run_runtime_task_async(
                 read_window=store.read_window if gate is None else None,
                 sampling_limits=(
                     (route.max_request_bytes, model_config.get("max_model_calls", route.max_model_calls))
-                    if parent.metadata.get("runtime_transport") == "xcagi-responses-v1"
+                    if parent.metadata.get("runtime_transport") == NATIVE_TRANSPORT
                     else None
                 ),
             )

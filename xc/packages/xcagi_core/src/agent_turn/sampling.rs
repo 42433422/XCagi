@@ -17,6 +17,7 @@ enum Phase {
     Idle,
     Sample,
     Stream(Box<Responses>),
+    Compacting(Box<Responses>),
     Dispatch,
     Started(Vec<ModelCall>),
     Await(Vec<Invocation>),
@@ -171,8 +172,29 @@ impl Sampling {
         self.phase = Phase::Sample;
         Ok(())
     }
+    pub fn summarize(&mut self, turn: &str, max_bytes: usize) -> Result<Value> {
+        if !matches!(self.phase, Phase::Idle) || !valid_identity(turn) || self.turn == turn {
+            return Err(ORDER.into());
+        }
+        let body = self.history.summary_request(max_bytes)?;
+        self.turn = turn.into();
+        self.phase = Phase::Compacting(Box::new(Responses::new(&self.thread, turn, 1)));
+        Ok(body)
+    }
+
+    pub fn finish_summary(&mut self) -> Result<Value> {
+        let Phase::Compacting(stream) = self.take() else {
+            return Err(ORDER.into());
+        };
+        let (response, _) =
+            stream.finish(&crate::model_tools::ModelToolContract::new(vec![], false))?;
+        self.history.commit_summary(&response)?;
+        self.phase = Phase::Idle;
+        self.checkpoint()
+    }
+
     pub fn line(&mut self, line: &str) -> Result<Vec<Value>> {
-        let Phase::Stream(stream) = &mut self.phase else {
+        let (Phase::Stream(stream) | Phase::Compacting(stream)) = &mut self.phase else {
             return Err(ORDER.into());
         };
         let result = stream.line(line);
@@ -385,6 +407,18 @@ mod host {
         fn snapshot(&self) -> PyResult<String> {
             Ok(self
                 .checkpoint()
+                .map_err(PyValueError::new_err)?
+                .to_string())
+        }
+        fn compact_request(&mut self, turn: &str, max_bytes: usize) -> PyResult<String> {
+            Ok(self
+                .summarize(turn, max_bytes)
+                .map_err(PyValueError::new_err)?
+                .to_string())
+        }
+        fn compact_result(&mut self) -> PyResult<String> {
+            Ok(self
+                .finish_summary()
                 .map_err(PyValueError::new_err)?
                 .to_string())
         }

@@ -574,3 +574,18 @@ def test_deployment_fallbacks_must_be_explicit_bounded_certificates(tmp_path, mo
     monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
     with pytest.raises(RuntimePolicyError):
         runtime_settings()
+
+
+def test_qualification_cannot_cross_executors_or_relabel_its_evidence(tmp_path):
+    route = _route()
+    path = tmp_path / "qualification.json"
+    settings = RuntimeSettings(route=route, qualification_file=path)
+    cli = replace(settings, codex_bin="/managed/cli")
+    receipt = synthetic_qualification(route, tmp_path, native=False)
+    path.write_text(json.dumps(receipt))
+    assert cli.require_qualified() == route
+    with pytest.raises(RuntimePolicyError):
+        settings.require_qualified()
+    path.write_text(json.dumps({**receipt, "runtime_transport": settings.runtime_transport}))
+    with pytest.raises(RuntimePolicyError, match="evidence binding"):
+        settings.require_qualified()

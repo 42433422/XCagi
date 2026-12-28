@@ -180,9 +180,10 @@ def test_audit_sinks_remove_credentials_and_keep_event_identity(
     assert logged["ip_address"] == stored["client_host"] == "127.0.0.1"
     assert logged["success"] is stored["success"] is False
     assert logged["severity"] == stored["severity"] == "warning"
-    assert logged["details"] == stored["details"]
-    assert "<redacted>" in logged["details"].pop("note")
-    assert logged["details"] == {
+    assert logged["details"] == {}
+    assert "task-a" not in caplog.text and "permission_denied" not in logged["details"]
+    assert "<redacted>" in stored["details"].pop("note")
+    assert stored["details"] == {
         "tenant_id": "tenant-a",
         "task_id": "task-a",
         "tool_id": "customers",

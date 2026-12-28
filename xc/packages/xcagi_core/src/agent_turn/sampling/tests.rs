@@ -354,3 +354,34 @@ fn only_consecutive_distinct_authorized_reads_can_overlap() {
         );
     }
 }
+
+#[test]
+fn force_compaction_keeps_auditable_calls_and_rejects_tools() {
+    let mut s = dispatch();
+    settle(&mut s);
+    let reply = json!({"type":"message","role":"assistant","phase":"final_answer",
+        "content":[{"type":"output_text","text":"verified step 1"}]});
+    terminal(&mut s, &json!([reply]));
+    s.finish().unwrap();
+    notice(&mut s, "item/completed");
+    notice(&mut s, "thread/tokenUsage/updated");
+    let saved = operation(&mut s, "checkpoint");
+    let request = s.summarize("compact", 65536).unwrap();
+    assert_eq!(request["tools"], json!([]));
+    assert!(s.checkpoint().is_err());
+    terminal(&mut s, &json!([reply]));
+    let compacted = s.finish_summary().unwrap();
+    assert_eq!(compacted["start"], saved["items"].as_array().unwrap().len());
+    let mut resumed = open("scope", Some(compacted)).unwrap();
+    resumed
+        .begin("resume", Some("continue"), None, None, 65536, 1)
+        .unwrap();
+    let input = operation(&mut resumed, "sample");
+    assert_eq!(input["input"][1]["content"][0]["text"], "verified step 1");
+    assert!(!input["input"].to_string().contains("model-call"));
+    let mut attack = open("scope", Some(saved)).unwrap();
+    attack.summarize("compact", 65536).unwrap();
+    terminal(&mut attack, &json!([call()]));
+    assert!(attack.finish_summary().is_err());
+    assert!(attack.checkpoint().is_err());
+}

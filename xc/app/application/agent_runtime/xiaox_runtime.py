@@ -80,6 +80,7 @@ from app.domain.task_lifecycle.results import StepOutputs
 from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
 from app.infrastructure.xiaox import lifecycle
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+from app.infrastructure.xiaox.policy import NATIVE_TRANSPORT
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
 from app.infrastructure.xiaox.transport import XiaoxTransportError
@@ -199,7 +200,7 @@ async def run_xiaox_agent(
     pinned.update(
         runtime="xiaox",
         model=config.model,
-        runtime_version="xcagi-responses-v1" if config.sampling_limits else CODEX_RUNTIME_VERSION,
+        runtime_version=NATIVE_TRANSPORT if config.sampling_limits else CODEX_RUNTIME_VERSION,
         sdk_version=None if config.sampling_limits else CODEX_SDK_VERSION,
         completion_mode=completion_mode,
         max_active_seconds=float(config.turn_timeout_seconds),

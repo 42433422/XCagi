@@ -25,6 +25,8 @@ from app.infrastructure.llm.response_completion import strict_json_loads, termin
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
 
 CODEX_VERSION = "0.171.0"
+NATIVE_TRANSPORT = "xcagi-responses-v1"
+CLI_TRANSPORT = "codex-app-server"
 QUALIFICATION_CHECKS = (
     "responses_stream",
     "multi_turn_tools",
@@ -183,7 +185,7 @@ def _verify_evidence(receipt: dict, certificate: Path) -> list[dict[str, Any]]:
             or evidence.get("ok") is not True
             or any(
                 evidence.get(key) != receipt[key]
-                for key in ("route_identity", "host_identity", "codex_version", "checks")
+                for key in ("route_identity", "host_identity", "codex_version", "runtime_transport", "checks")
             )
         ):
             raise RuntimePolicyError("Runtime qualification evidence binding mismatch")
@@ -504,6 +506,10 @@ class RuntimeSettings:
             identities.append(settings.route.identity)
         return identities
 
+    @property
+    def runtime_transport(self) -> str:
+        return NATIVE_TRANSPORT if self.codex_bin is None else CLI_TRANSPORT
+
     def execution_routes(self) -> tuple[ModelRoute, ...]:
         """Validate credentials for this account's frozen routes without probe calls."""
         routes = []
@@ -548,6 +554,7 @@ class RuntimeSettings:
             and not attempt.get("pending_request_id")
             and attempt.get("route_identity") == self.route.identity
             and attempt.get("host_identity") == qualification_host_identity()
+            and attempt.get("runtime_transport") == self.runtime_transport
             and isinstance(attempt.get("qualification_before_sha256"), str)
             and self.qualification_digest() not in {"", attempt["qualification_before_sha256"]}
         )
@@ -574,6 +581,7 @@ class RuntimeSettings:
             or receipt.get("schema") != "xcmax.runtime-qualification.v1"
             or receipt.get("route_identity") != self.route.identity
             or receipt.get("codex_version") != CODEX_VERSION
+            or receipt.get("runtime_transport") != self.runtime_transport
             or receipt.get("model_kind") != "real"
             or not isinstance(receipt.get("evidence_refs"), list)
             or not receipt["evidence_refs"]

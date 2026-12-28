@@ -609,11 +609,43 @@ class XiaoxTransport:
 
     @property
     def process_id(self) -> int | None:
+        if self._sampling_open:
+            return os.getpid()
         process = getattr(self._client, "_proc", None)
         return process.pid if process is not None and process.poll() is None else None
 
     async def compact_thread(self) -> dict[str, str]:
         """Force compaction and observe completion, not merely its ACK."""
+        if self.config.sampling_limits:
+            from .sampling_io import model_lines
+
+            if not self._sampling_open or self._streaming or self._sampler is None:
+                raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
+            self._streaming = True
+            self.turn_id = secrets.token_hex(16)
+            sampler = self._sampler
+            completed = False
+            try:
+                body = sampler.compact_request(self.turn_id, self.config.sampling_limits[0])
+                async with asyncio.timeout(self.config.turn_timeout_seconds), aclosing(
+                    model_lines(self.config, body)
+                ) as lines:
+                    async for line in lines:
+                        sampler.push(line)
+                if not self._sampling_open:
+                    raise XiaoxTransportError("xiaox_interrupted", "Interrupted compaction")
+                self._checkpoint(sampler.compact_result())
+                completed = True
+                return {"thread_id": self.thread_id, "turn_id": self.turn_id}
+            except TimeoutError as exc:
+                raise XiaoxTransportError("xiaox_timeout", "Compaction timed out", outcome_unknown=True) from exc
+            except (ValueError, OSError) as exc:
+                raise XiaoxTransportError("xiaox_compaction_failed", "Compaction failed", outcome_unknown=True) from exc
+            finally:
+                self.turn_id = ""
+                self._streaming = False
+                if not completed:
+                    await self.close()
         client, subscription = self._subscribe()
         project = Compaction(self.thread_id).notice
         completed = False

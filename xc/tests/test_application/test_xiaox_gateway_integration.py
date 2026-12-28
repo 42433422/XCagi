@@ -21,6 +21,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 )
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
+    CLI_TRANSPORT,
     QUALIFICATION_CHECKS,
     ModelRoute,
     RuntimeSettings,
@@ -128,6 +129,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         parent = repository.get(first["run_id"])
         thread_id = parent.metadata["xiaox_runtime"]["thread_id"]
         assert thread_id.startswith("xcagi-") is native
+        assert parent.metadata["runtime_transport"] == settings.runtime_transport
         [claims] = parent.metadata["xiaox_runtime"]["model_tool_claims"].values()
         assert claims == {canonical_digest(["call-fixture-1"]): True}
         assert (
@@ -298,7 +300,9 @@ def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monk
             _interactive_chat=True, on_event=events.append,
         )
     assert result.get("needs_user_input"), (len(requests), result.get("error_code"), result.get("error"))
-    assert repository.get(result["run_id"]).status == "waiting_user"
+    parent = repository.get(result["run_id"])
+    assert parent.status == "waiting_user"
+    assert parent.metadata["runtime_transport"] == CLI_TRANSPORT
     _assert_single_dispatcher(requests)
     # A scripted model still requests confirmation after a sandbox denial.
     # Check each original command before inferring a missing patch event.

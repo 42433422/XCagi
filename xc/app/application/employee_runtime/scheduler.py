@@ -20,6 +20,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from xcagi_core import employee_cron_deadline, employee_cron_window
+
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -187,40 +189,20 @@ class EmployeeCronJob:
     @property
     def schedule_rule(self) -> str:
         """Bind new enrollment to the current local calendar, never infer old consent."""
-        from app.utils.path_io.json_records import canonical_digest
-
-        return canonical_digest(
-            [
-                self.job_id,
-                self.employee_id,
-                self.task,
-                self.hour,
-                self.minute,
-                self.timezone,
-                list(self.weekdays),
-                list(self.monthdays),
-                self.schedule_depends_on,
-            ]
-        )
+        return self._calendar_digest(list(self.weekdays), list(self.monthdays))
 
     @property
     def monthly_rule(self) -> str | None:
-        if not self.monthdays:
-            return None
+        return self._calendar_digest(list(self.monthdays)) if self.monthdays else None
+
+    def _calendar_digest(self, *calendar: list[int]) -> str:
         from app.utils.path_io.json_records import canonical_digest
 
-        return canonical_digest(
-            [
-                self.job_id,
-                self.employee_id,
-                self.task,
-                self.hour,
-                self.minute,
-                self.timezone,
-                list(self.monthdays),
-                self.schedule_depends_on,
-            ]
-        )
+        # Legacy monthly registrations omit weekdays. Keep the exact input order.
+        return canonical_digest([
+            self.job_id, self.employee_id, self.task, self.hour, self.minute, self.timezone,
+            *calendar, self.schedule_depends_on,
+        ])
 
     def accepts_slot(self, slot: datetime) -> bool:
         local = slot.astimezone(ZoneInfo(self.timezone or "UTC"))
@@ -344,18 +326,10 @@ def refresh_employee_scheduler_jobs() -> dict[str, Any]:
 
 def _inherit_job_state(job: EmployeeCronJob, previous: EmployeeCronJob) -> None:
     """Keep the frozen due time for an unchanged schedule, never account state."""
-    if (
-        job.enabled
-        and previous.enabled
-        and (job.hour, job.minute, job.timezone, job.weekdays, job.monthly_rule)
-        == (
-            previous.hour,
-            previous.minute,
-            previous.timezone,
-            previous.weekdays,
-            previous.monthly_rule,
-        )
-    ):
+    def calendar(item: EmployeeCronJob):
+        return item.hour, item.minute, item.timezone, item.weekdays, item.monthly_rule
+
+    if job.enabled and previous.enabled and calendar(job) == calendar(previous):
         job.next_run_at = previous.next_run_at or job.next_run_at
         job.next_retry_at = previous.next_retry_at
         job.retry_count = previous.retry_count
@@ -554,47 +528,23 @@ def get_employee_scheduler_status() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _job_next_due(job: EmployeeCronJob) -> datetime | None:
-    """Return the retry deadline or original scheduled slot."""
-    if job.pending_execution:
-        return None
-    # Retry admission of the frozen slot after backoff, never advance its identity.
-    return job.next_retry_at or job.next_run_at
+_job_next_due = employee_cron_deadline
+
+
+def _deadline_window(*, waiting: bool) -> tuple[float, list[str]]:
+    with _lock:
+        if not _auto_cron_enabled():
+            return 60.0, []
+        _ensure_jobs_locked()
+        return employee_cron_window(_jobs, UTC, datetime.now(UTC), waiting)
 
 
 def _seconds_until_next_due() -> float:
-    with _lock:
-        # A disabled scheduler retains its configured slots but stays idle.
-        if not _auto_cron_enabled():
-            return 60.0
-        _ensure_jobs_locked()
-        due_times: list[datetime] = []
-        for job in _jobs.values():
-            if not job.enabled or job.running:
-                continue
-            nxt = _job_next_due(job)
-            if nxt is not None:
-                due_times.append(nxt.astimezone(UTC))
-    if not due_times:
-        return 60.0
-    now = datetime.now(UTC)
-    return max(1.0, min(60.0, (min(due_times) - now).total_seconds()))
+    return _deadline_window(waiting=True)[0]
 
 
 def _due_job_ids() -> list[str]:
-    with _lock:
-        if not _auto_cron_enabled():
-            return []
-        _ensure_jobs_locked()
-        now = datetime.now(UTC)
-        due: list[str] = []
-        for job in _jobs.values():
-            if not job.enabled or job.running:
-                continue
-            nxt = _job_next_due(job)
-            if nxt is not None and nxt.astimezone(UTC) <= now:
-                due.append(job.job_id)
-        return due
+    return _deadline_window(waiting=False)[1]
 
 
 def _scheduler_loop() -> None:
