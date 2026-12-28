@@ -1,0 +1,7 @@
+
+.ai-resource-panel .resource-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
+.ai-resource-panel .resource-card { border:var(--admin-hairline,1px) solid var(--admin-border,var(--xc-color-border)); border-radius:var(--admin-radius-sm,var(--xc-radius-sm)); padding:12px; min-width:0; background:var(--admin-surface-soft,var(--xc-color-surface-2)); }
+.ai-resource-panel .quota-ring-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.ai-resource-panel .quota-ring-row p { margin:4px 0; overflow-wrap:anywhere; }
+.ai-resource-panel .quota-ring-svg, .ai-resource-panel .quota-ring { width:100px; height:100px; flex:none; }
+.ai-resource-panel .quota-ring.unknown { border:6px dashed var(--admin-border-strong,var(--xc-color-border-strong)); border-radius:50%; display:grid; place-items:center; box-sizing:border-box; color:var(--admin-muted,var(--xc-color-text-secondary)); }

@@ -342,6 +342,32 @@ def _provider_labels() -> _facade().Dict[str, str]:
     }
 
 
+@_facade().router.get("/self/byok-resources")
+async def self_byok_resources(
+    user: _facade().User = _facade().Depends(_facade()._get_current_user),
+):
+    """Only the current market account's own configured providers; no platform quotas."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    from modstore_server.llm_key_resolver import configured_user_provider_ids
+    from modstore_server.models import get_session_factory
+
+    def read():
+        with get_session_factory()() as db:
+            providers = configured_user_provider_ids(db, int(user.id))
+        return {
+            "success": True,
+            "scope": "customer_byok",
+            "account_owner_id": int(user.id),
+            "sampled_at": datetime.now(timezone.utc).isoformat(),
+            "providers": [{"provider": provider, "quota_status": "unknown", "quota_windows": []}
+                          for provider in providers],
+        }
+
+    return await asyncio.to_thread(read)
+
+
 @_facade().router.get("/status")
 async def llm_status(
     user: _facade().User = _facade().Depends(_facade()._get_current_user),

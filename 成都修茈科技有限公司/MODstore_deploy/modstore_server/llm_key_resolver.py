@@ -298,6 +298,17 @@ def _load_user_row(session: Session, user_id: int, provider: str) -> Optional[Us
     )
 
 
+
+def configured_user_provider_ids(session: Session, user_id: int) -> list[str]:
+    """Metadata-only BYOK facts for the authenticated account; no key is loaded or decrypted."""
+    rows = session.query(UserLlmCredential.provider).filter(
+        UserLlmCredential.user_id == user_id,
+        UserLlmCredential.api_key_encrypted.isnot(None),
+        UserLlmCredential.api_key_encrypted != "",
+    ).all()
+    return sorted({provider for (provider,) in rows if provider in KNOWN_PROVIDERS})
+
+
 def platform_credentials(
     provider: str, *, state: dict[str, Any] | None = None
 ) -> tuple[Optional[str], Optional[str]]:
