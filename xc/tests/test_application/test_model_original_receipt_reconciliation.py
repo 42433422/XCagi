@@ -52,7 +52,13 @@ def _settled_reads(monkeypatch, key, terminal, *, upper, defect=None, verify_own
         if verify_owner:
             assert request.headers["authorization"] == "Bearer original-account-session"
         payload = {"state": "completed", "client_request_id": key}
-        if defect == "settling":
+        if str(defect).startswith("released"):
+            payload = {
+                "state": "failed",
+                "client_request_id": key if defect != "released_foreign" else "other",
+                "retry_safe": defect != "released_unverified",
+            }
+        elif defect == "settling":
             payload["state"] = "settling"
         elif defect in {"context_rejection", "unreleased_context_rejection"}:
             payload["rejection"] = {
@@ -117,7 +123,7 @@ def test_repository_preserves_original_inventory_checkpoint(gateway, change):
         None,
         "execution_context",
         "existing_execution_context",
-        "settling",
+        "settling", "released", "released_unverified", "released_output", "released_foreign",
         "foreign_request",
         "different_response_id",
         "different_observed_model",
@@ -146,6 +152,9 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
         verification_job_id="original-review",
         verification_input_digest="original-evidence",
     )
+    if str(defect).startswith("released"):
+        original["diagnostic"].update(failure_kind="usage_unsettled", http_status=409,
+                                      output_started=defect == "released_output")
     prior_observation = {
         "basis": "responses.usage.input_tokens",
         "count": response["usage"]["input_tokens"],
@@ -200,7 +209,12 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
     assert original == first_receipt
     assert len(reads) == 1 and len(calls) == 1
     assert store.run.status == "blocked" and not store.run.tool_calls
-    if defect == "context_rejection":
+    if defect == "released":
+        assert original["state"] == original["gateway_receipt_state"] == "failed"
+        assert not store.binding.metadata["model_reconciliation_required"]
+        assert original["diagnostic"]["failure_kind"] == "model_request_released"
+        assert len(store.run.llm_calls) == 1 and store.run.metadata["reserved_cost_units"] == 0
+    elif defect == "context_rejection":
         assert original["state"] == "failed"
         assert not store.binding.metadata["model_reconciliation_required"]
         assert original["diagnostic"]["failure_kind"] == "model_input_over_budget"

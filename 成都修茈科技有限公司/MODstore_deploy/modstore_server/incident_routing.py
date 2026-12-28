@@ -66,6 +66,30 @@ def _incident_payload(row: IncidentEvent) -> Dict[str, Any]:
     return data
 
 
+def reconciliation_page(query, event_id, cursor, limit, result):
+    ordered = query.order_by(IncidentEvent.id)
+    if event_id is not None:
+        events = ordered.filter(IncidentEvent.id == event_id).limit(limit).all()
+    else:
+        events = ordered.filter(IncidentEvent.id > cursor).limit(limit).all()
+        if not events and cursor:
+            events = ordered.limit(limit).all()
+        cursor = events[-1].id if events else 0
+    return cursor, list(reconciliation_rows(events, result))
+
+
+def reconciliation_rows(events, result):
+    """Only isolate unreadable snapshots, never a failed dispatch or write."""
+    for event in events:
+        try:
+            payload = _incident_payload(event)
+        except (ValueError, RecursionError) as exc:
+            result.setdefault("invalid_event_ids", []).append(event.id)
+            logger.error("unreadable incident id=%s error=%s", event.id, type(exc).__name__)
+            continue
+        yield event.id, event.payload_json, payload
+
+
 def _admin_user_id() -> int:
     sf = get_session_factory()
     with sf() as session:

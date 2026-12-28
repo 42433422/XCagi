@@ -7,7 +7,7 @@ const { get, post, openTask } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(),
 vi.mock('@/api/core', () => ({ default: { get, post } }))
 vi.mock('@/stores/agentTaskCenter', () => ({ useAgentTaskCenterStore: () => ({ openTask }) }))
 const order = { task_id: 'cron-staff-duty-99', params: { employee_id: 'staff', task: '检查存储',
-  input: { management_source_ref: { job_run_id: 72, scheduled_for: '2024-02-01' } } } }
+  input: { management_source_ref: { job_run_id: 72, scheduled_for: '2024-02-01', job_id: 'employee_cron:staff', contract_sha256: 'digest' } } } }
 const path = '/api/xcmax/market-proxy/admin/duty-graph/handoffs'
 async function choose(canAccept = true, existing = 404) {
   get.mockResolvedValueOnce({ kind: 'cron', records: [72] })
@@ -92,4 +92,58 @@ describe('scheduled handoff', () => {
     expect(w.text()).toContain('无法确认原任务状态')
     w.unmount()
   })
+  it.each(['new', 'revoked', 'changed', 'existing', 'logout', 'lost'])('scopes automatic admission to the reviewed contract (%s)', async scenario => {
+    vi.useFakeTimers()
+    const w = await choose()
+    try {
+      get.mockResolvedValueOnce({ kind: 'cron', records: [72] })
+      await w.findAll('button').find(b => b.text().includes('后续轮次'))!.trigger('click')
+      await flushPromises()
+      expect(post).not.toHaveBeenCalled()
+      const next = structuredClone(order)
+      next.task_id = 'cron-staff-duty-100'
+      const source = next.params.input.management_source_ref
+      source.job_run_id = 73
+      source.scheduled_for = new Date(Date.now() + 30_000).toISOString()
+      if (scenario === 'changed') source.contract_sha256 = 'other'
+      get.mockResolvedValueOnce({ kind: 'cron', records: [73, 72] })
+        .mockResolvedValueOnce({ original_order: next, can_accept: scenario !== 'revoked' })
+      if (scenario === 'existing') get.mockResolvedValueOnce({})
+      else get.mockImplementationOnce(() => {
+        if (scenario === 'logout') productReadAccountEpoch.value++
+        return Promise.reject({ status: 404 })
+      })
+      if (scenario === 'lost') post.mockRejectedValueOnce(new Error('lost'))
+      else post.mockResolvedValueOnce({ success: true, data: { run_id: 'run' } })
+      await vi.advanceTimersByTimeAsync(60_000)
+      if (scenario === 'new' || scenario === 'lost') {
+        expect(post).toHaveBeenCalledWith('/api/agent/tasks', next, expect.objectContaining({ retry: false }))
+        if (scenario === 'lost') {
+          expect(w.text()).toContain('已暂停')
+          await vi.advanceTimersByTimeAsync(60_000)
+        }
+        expect(post).toHaveBeenCalledOnce()
+      } else expect(post).not.toHaveBeenCalled()
+    } finally {
+      productReadAccountEpoch.value++
+      w.unmount()
+      vi.useRealTimers()
+    }
+  })
+})
+
+it('only offers manual admission after previewing a maintenance handoff', async () => {
+  vi.resetAllMocks()
+  const item = { ...order, task_id: 'maintenance-' + 'a'.repeat(32), params: { ...order.params,
+    input: { management_source_ref: { kind: 'self_maintenance', request_id: 'a'.repeat(32) } } } }
+  get.mockResolvedValueOnce({ original_order: item }).mockRejectedValueOnce({ status: 404 })
+  const w = mount(DutyCronHandoffs, { props: { maintenance: true } })
+  await w.get('button').trigger('click')
+  await flushPromises()
+  expect(w.text()).toContain(item.params.task)
+  expect(w.text()).not.toContain('自动接取')
+  expect(post).not.toHaveBeenCalled()
+  await w.findAll('button').find(button => button.text() === '交给小 X')!.trigger('click')
+  expect(post).toHaveBeenCalledWith('/api/agent/tasks', item, expect.objectContaining({ retry: false }))
+  w.unmount()
 })

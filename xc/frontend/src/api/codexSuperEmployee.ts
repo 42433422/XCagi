@@ -34,10 +34,6 @@ export type CodexSuperEmployeeApiOptions = {
 
 const jsonHeaders: HeadersInit = { 'Content-Type': 'application/json' }
 
-function codexEndpoint(scope: CodexSuperEmployeeApiScope = 'admin'): string {
-  return scope === 'mobile' ? '/api/mobile/v1/admin/codex-super-employee/messages' : '/api/admin/codex-super-employee/messages'
-}
-
 export async function readSuperEmployeeJson<T = Record<string, unknown>>(res: Response): Promise<T> {
   // A gateway can return an unrelated JSON body, even one resembling a
   // successful receipt. Treat the HTTP failure before examining the payload.
@@ -103,53 +99,61 @@ export function pendingSuperEmployeeDispatch(raw: unknown, expected: unknown): C
   return { request_id: expected, status: state, agent_task_id: body.task_id }
 }
 
-export async function fetchCodexSuperEmployeeMessages(options: CodexSuperEmployeeApiOptions = {}): Promise<CodexSuperEmployeeMessage[]> {
-  const res = await apiFetch(codexEndpoint(options.scope), { headers: jsonHeaders })
-  const data = await readSuperEmployeeJson<{
-    success?: boolean
-    message?: string
-    messages?: CodexSuperEmployeeMessage[]
-    data?: { messages?: CodexSuperEmployeeMessage[] }
-  }>(res)
-  const payload = unwrapCodexPayload(data, '加载 Codex 对话失败')
-  return payload.messages ?? []
-}
+export function superEmployeeTransport(name: 'Codex' | 'Claude' | 'Cursor') {
+  const endpoint = (scope?: CodexSuperEmployeeApiScope) =>
+    `/api/${scope === 'mobile' ? 'mobile/v1/' : ''}admin/${name.toLowerCase()}-super-employee/messages`
 
-export async function sendCodexSuperEmployeeMessage(
-  message: string,
-  context?: Record<string, unknown>,
-  options: CodexSuperEmployeeApiOptions = {},
-): Promise<{
-  dispatch?: CodexSuperEmployeeDispatch
-  message?: CodexSuperEmployeeMessage
-  assistant_message?: CodexSuperEmployeeMessage
-  messages: CodexSuperEmployeeMessage[]
-}> {
-  const res = await apiFetch(codexEndpoint(options.scope), {
-    method: 'POST',
-    headers: superEmployeeWriteHeaders(context),
-    body: JSON.stringify({ message, context: context ?? {} }),
-  })
-  const data = await readSuperEmployeeJson<{
-    success?: boolean
-    message?: CodexSuperEmployeeMessage | string
-    assistant_message?: CodexSuperEmployeeMessage
+  async function fetchMessages(options: CodexSuperEmployeeApiOptions = {}): Promise<CodexSuperEmployeeMessage[]> {
+    const res = await apiFetch(endpoint(options.scope), { headers: jsonHeaders })
+    const data = await readSuperEmployeeJson<{
+      success?: boolean
+      message?: string
+      messages?: CodexSuperEmployeeMessage[]
+      data?: { messages?: CodexSuperEmployeeMessage[] }
+    }>(res)
+    const payload = unwrapCodexPayload(data, `加载 ${name} 对话失败`)
+    return payload.messages ?? []
+  }
+
+  async function sendMessage(
+    message: string,
+    context?: Record<string, unknown>,
+    options: CodexSuperEmployeeApiOptions = {},
+  ): Promise<{
     dispatch?: CodexSuperEmployeeDispatch
-    messages?: CodexSuperEmployeeMessage[]
-    data?: {
+    message?: CodexSuperEmployeeMessage
+    assistant_message?: CodexSuperEmployeeMessage
+    messages: CodexSuperEmployeeMessage[]
+  }> {
+    const res = await apiFetch(endpoint(options.scope), {
+      method: 'POST',
+      headers: superEmployeeWriteHeaders(context),
+      body: JSON.stringify({ message, context: context ?? {} }),
+    })
+    const data = await readSuperEmployeeJson<{
+      success?: boolean
       message?: CodexSuperEmployeeMessage | string
       assistant_message?: CodexSuperEmployeeMessage
       dispatch?: CodexSuperEmployeeDispatch
       messages?: CodexSuperEmployeeMessage[]
+      data?: {
+        message?: CodexSuperEmployeeMessage | string
+        assistant_message?: CodexSuperEmployeeMessage
+        dispatch?: CodexSuperEmployeeDispatch
+        messages?: CodexSuperEmployeeMessage[]
+      }
+    }>(res)
+    const pending = res.status === 200 && pendingSuperEmployeeDispatch(data, context?.request_id)
+    if (pending) return { dispatch: pending, messages: [] }
+    const payload = unwrapCodexPayload(data, `${name} 调用失败`)
+    return {
+      dispatch: payload.dispatch,
+      message: payload.message && typeof payload.message === 'object' ? payload.message : undefined,
+      assistant_message: payload.assistant_message,
+      messages: payload.messages ?? [],
     }
-  }>(res)
-  const pending = res.status === 200 && pendingSuperEmployeeDispatch(data, context?.request_id)
-  if (pending) return { dispatch: pending, messages: [] }
-  const payload = unwrapCodexPayload(data, 'Codex 调用失败')
-  return {
-    dispatch: payload.dispatch,
-    message: payload.message && typeof payload.message === 'object' ? payload.message : undefined,
-    assistant_message: payload.assistant_message,
-    messages: payload.messages ?? [],
   }
+  return { fetchMessages, sendMessage }
 }
+
+export const { fetchMessages: fetchCodexSuperEmployeeMessages, sendMessage: sendCodexSuperEmployeeMessage } = superEmployeeTransport('Codex')

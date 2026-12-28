@@ -54,7 +54,11 @@ def conversations(tmp_path):
 def test_explicit_pages_bound_sql_and_traverse_legacy_list(conversations):
     db = conversations
     service = ImApplicationService(db)
+    peer = db.get(User, 128)
+    peer.username, peer.role = "ai-employee:reporter", "ai_employee"
+    db.commit()
     legacy = service.list_conversations(1)
+    assert [c["duty_employee_id"] for c in legacy if "duty_employee_id" in c] == ["reporter"]
     assert len(legacy) == 131
     assert [item["id"] for item in legacy] == list(range(131, 0, -1))
     assert all(item["unread_count"] == 1 for item in legacy)

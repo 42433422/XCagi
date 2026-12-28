@@ -1,10 +1,3 @@
-/**
- * IM 信息页「左侧会话栏」的侧栏列表派生与选中逻辑。
- *
- * 纯响应式派生（不持有可变状态）：入参为父组件持有的各 ref 与回调，
- * 返回侧栏列表渲染所需的全部 computeds/函数。父组件通过
- * selectConversation / activatePinnedEntry 回调驱动会话切换。
- */
 import { computed, ref, type Ref } from 'vue'
 import { openimGroupUnread } from './useOpenIMGroup'
 import { type ImContact, type ImConversationSummary } from '@/api/im'
@@ -28,7 +21,6 @@ import {
   pinnedAvatarText,
   pinnedContactAvatarSrc,
   pinnedEntryPreview,
-  superCliToolLabel,
   superEmployeeAvatarKey,
   superEmployeeAvatarSrc,
   type DutyEmployeeEntry,
@@ -98,13 +90,23 @@ export function useConversationList(params: UseConversationListParams) {
     KELLAI_CUSTOMER_IM_ENTRY,
   ])
 
+  const employeeThreads = computed(() => {
+    const byEmployee = new Map<string, ImConversationSummary>()
+    if (isAdminCustomerServiceConsole.value) for (const c of visibleConversations.value) {
+      if (c.is_direct && !c.is_cs_inbox && c.duty_employee_id && !byEmployee.has(c.duty_employee_id))
+        byEmployee.set(c.duty_employee_id, c)
+    }
+    return byEmployee
+  })
+  function dutyThread(entry: PinnedImEntry | null) {
+    return isDutyEmployeeEntry(entry) && entry.status !== 'planned' ? employeeThreads.value.get(entry.id) : undefined
+  }
+
   const sidebarListItems = computed<ImSidebarListItem[]>(() => {
     const pinnedConversationIds = new Set<number>()
     for (const entry of pinnedContacts.value) {
-      if (isSuperEmployeeEntry(entry) || isDutyEmployeeEntry(entry) || isExternalAppEntry(entry) || isAiGroupChatEntry(entry)) {
-        continue
-      }
-      const conv = existingDedicatedConversation(entry)
+      if (isSuperEmployeeEntry(entry) || isExternalAppEntry(entry) || isAiGroupChatEntry(entry)) continue
+      const conv = isDutyEmployeeEntry(entry) ? dutyThread(entry) : existingDedicatedConversation(entry)
       if (conv) pinnedConversationIds.add(conv.id)
     }
     return [
@@ -208,7 +210,7 @@ export function useConversationList(params: UseConversationListParams) {
       if (conversation.cs_status === 'ai_processing') return 'AI 正在处理'
       return conversation.cs_summary ? `AI接待 · ${conversation.cs_summary}` : 'AI自动接待中'
     }
-    return item.kind === 'pinned' ? pinnedEntryPreview(item.entry) : item.conversation.last_message_preview || '暂无消息'
+    return item.kind === 'pinned' ? dutyThread(item.entry)?.last_message_preview || pinnedEntryPreview(item.entry) : item.conversation.last_message_preview || '暂无消息'
   }
 
   function sidebarItemAvatarText(item: ImSidebarListItem): string {
@@ -238,7 +240,7 @@ export function useConversationList(params: UseConversationListParams) {
 
   function sidebarItemUnread(item: ImSidebarListItem): number {
     if (item.kind === 'conversation') return item.conversation.unread_count || 0
-    return isAiGroupChatEntry(item.entry) ? openimGroupUnread[item.entry.group_id || ''] || 0 : 0
+    return isAiGroupChatEntry(item.entry) ? openimGroupUnread[item.entry.group_id || ''] || 0 : dutyThread(item.entry)?.unread_count || 0
   }
 
   function selectSidebarItem(item: ImSidebarListItem): void {
@@ -250,13 +252,13 @@ export function useConversationList(params: UseConversationListParams) {
   }
 
   return {
+    dutyThread,
     existingDedicatedConversation,
     visibleConversations,
     pinnedContacts,
     externalChannelEntries,
     sidebarListItems,
     superCliTools,
-    superCliToolLabel,
     isPinnedContactActive,
     isSidebarItemActive,
     sidebarItemClasses,

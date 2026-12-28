@@ -90,6 +90,13 @@ def xiaox_queue_outcome(result: dict[str, Any]) -> tuple[str, str]:
     completed = state == "completed" and result.get("ok") is True
     pending = _pending(result, completed)
     error = result.get("error_code")
+    if (
+        not error
+        and state == "failed"
+        and result.get("failure_stage") == "model"
+        and result.get("failure_kind") == "model_admission_denied"
+    ):
+        error = "model_admission_denied"
     status, code = xcagi_core.xiaox_outcome(
         state,
         pending is None,

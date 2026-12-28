@@ -1,17 +1,3 @@
-/**
- * IM 信息页（ImMessengerView）「超级员工 / 值班员工」派工调度引擎。
- *
- * 收敛 Codex / Claude / Cursor 超级员工与值班员工的：
- *  - 会话状态（codexMessages / codexDraft / codexBusy / codexDispatch…
- *    / dutyEmployeeMessages / dutyEmployeeDraft / dutyEmployeeBusy）
- *  - 打字机流式回复（startCodexTypewriter / ensureCodexTypewriter / stopCodexTypewriter）
- *  - 轮询调度（startCodexPolling / stopCodexPolling）
- *  - 派工发送（onCodexSend / onDutyEmployeeSend）
- *  - 会话激活（activatePinnedEntry）与员工列表加载（loadDutyEmployees）
- *
- * 入参为父组件持有的共享 ref 与回调；返回的 ref / computed / 函数由父组件
- * 解构后继续供模板与其余 composable 使用。WebSocket / 普通会话 IO 仍由父组件负责。
- */
 import { createTraceId } from '@/utils/networkStability'
 import { readWithDeadline } from '@/utils/readDeadline'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
@@ -454,72 +440,31 @@ export function useSuperEmployeeDispatch(params: UseSuperEmployeeDispatchParams)
 
   async function activatePinnedEntry(entry: PinnedImEntry): Promise<void> {
     stopDutyReceiptPolling()
-    if (isAiGroupChatEntry(entry)) {
-      closeOverlappingAssistantFloat()
-      stopCodexPolling()
-      stopCodexTypewriter(true)
-      activeExternalEntry.value = null
-      activeSystemEntry.value = null
-      activeConversationId.value = null
-      if (params.activeAiGroupId) params.activeAiGroupId.value = entry.group_id || null
-      activeGroupChat.value = true
-      messages.value = []
-      hasMoreHistory.value = false
-      closeContactPicker()
-      return
+    stopCodexPolling()
+    stopCodexTypewriter(true)
+    activeGroupChat.value = isAiGroupChatEntry(entry)
+    activeExternalEntry.value = isExternalAppEntry(entry) ? entry : null
+    activeSystemEntry.value = isSuperEmployeeEntry(entry) || isDutyEmployeeEntry(entry) ? entry : null
+    if (!isAiGroupChatEntry(entry) && !isExternalAppEntry(entry) && !isSuperEmployeeEntry(entry) && !isDutyEmployeeEntry(entry)) {
+      restoreOverlappingAssistantFloat()
+      return startChatWith(entry)
     }
-    if (isExternalAppEntry(entry)) {
-      closeOverlappingAssistantFloat()
-      stopCodexPolling()
-      stopCodexTypewriter(true)
-      activeExternalEntry.value = entry
-      activeSystemEntry.value = null
-      activeConversationId.value = null
-      messages.value = []
-      hasMoreHistory.value = false
-      closeContactPicker()
-      return
-    }
+    closeOverlappingAssistantFloat()
+    activeConversationId.value = null
+    messages.value = []
+    hasMoreHistory.value = false
+    closeContactPicker()
+    if (isAiGroupChatEntry(entry) && params.activeAiGroupId) params.activeAiGroupId.value = entry.group_id || null
     if (isSuperEmployeeEntry(entry)) {
-      closeOverlappingAssistantFloat()
-      stopCodexPolling()
-      stopCodexTypewriter(true)
-      activeExternalEntry.value = null
-      activeSystemEntry.value = entry
-      activeConversationId.value = null
-      activeGroupChat.value = false
-      messages.value = []
       codexMessages.value = []
-      hasMoreHistory.value = false
-      closeContactPicker()
       await loadCodexConversation()
       focusCodexInput()
-      return
-    }
-    if (isDutyEmployeeEntry(entry)) {
-      closeOverlappingAssistantFloat()
-      stopCodexPolling()
-      stopCodexTypewriter(true)
-      activeExternalEntry.value = null
-      activeSystemEntry.value = entry
-      activeConversationId.value = null
-      activeGroupChat.value = false
-      messages.value = []
-      hasMoreHistory.value = false
-      closeContactPicker()
+    } else if (isDutyEmployeeEntry(entry)) {
       if (await refreshDutyEmployeeReceipts()) startDutyReceiptPolling()
       await nextTick()
       const el = dutyEmployeeScrollEl.value
       if (el) el.scrollTop = el.scrollHeight
-      return
     }
-    restoreOverlappingAssistantFloat()
-    stopCodexPolling()
-    stopCodexTypewriter(true)
-    activeExternalEntry.value = null
-    activeSystemEntry.value = null
-    activeGroupChat.value = false
-    await startChatWith(entry)
   }
 
   async function loadCodexConversation(options: { syncStream?: boolean } = {}): Promise<void> {

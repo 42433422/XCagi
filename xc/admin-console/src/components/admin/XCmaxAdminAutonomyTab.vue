@@ -25,6 +25,7 @@
     <AdminSectionNav v-model="section" label="自治分区" :items="[{ value: 'maintenance', label: '维护执行' }, { value: 'metrics', label: '运行与门禁' }, { value: 'audit', label: '跨端审计' }]" />
 
     <div v-show="section === 'maintenance'" class="at-panel">
+      <DutyCronHandoffs maintenance />
       <MaintenanceExecutionPanel />
     </div>
 
@@ -138,6 +139,7 @@
 </template>
 
 <script setup lang="ts">
+import DutyCronHandoffs from '../workflow/dutyRoster/DutyCronHandoffs.vue'
 import AdminSectionNav from './AdminSectionNav.vue'
 const section = ref('maintenance')
 import { computed, onMounted, ref } from 'vue'

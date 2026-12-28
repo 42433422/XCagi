@@ -457,6 +457,15 @@ def test_pending_pagination_does_not_starve_later_tasks(fresh_db, monkeypatch):
     monkeypatch.setattr(completion, "_PENDING_CURSOR", 0)
     sf = models.get_session_factory()
     with sf.begin() as db:
+        damaged = (
+            '{"_team_claim":{"status": "pending","escalations":{},"task_id":"p2","data":'.ljust(
+                8000
+            )
+        )
+        bad = models.IncidentEvent(event_type="unit", source="unit", payload_json=damaged)
+        db.add(bad)
+        db.flush()
+        bad_id = bad.id
         for index in range(3):
             outputs = [
                 {
@@ -488,8 +497,14 @@ def test_pending_pagination_does_not_starve_later_tasks(fresh_db, monkeypatch):
         seen.append(tid)
         return {"id": tid, "status": "completed" if tid == "p2" else "running"}
 
-    assert completion.reconcile_pending_teams(limit=2, fetcher=read)["changed"] == 0
+    first = completion.reconcile_pending_teams(limit=3, fetcher=read)
+    assert first["changed"] == 0 and first["invalid_event_ids"] == [bad_id]
+    assert first["escalations"]["invalid_event_ids"] == [bad_id]
     assert set(seen) == {"p0", "p1"}
     assert completion.reconcile_pending_teams(limit=2, fetcher=read)["changed"] == 1
     assert set(seen) == {"p0", "p1", "p2"}
     assert completion.reconcile_pending_teams(limit=2, fetcher=read)["changed"] == 0
+    matched = completion.reconcile_task_notification("p2", fetcher=read)
+    assert matched["invalid_event_ids"] == [bad_id] and len(matched["matched_events"]) == 1
+    with sf() as db:
+        assert db.get(models.IncidentEvent, bad_id).payload_json == damaged

@@ -39,7 +39,6 @@ type Options = {
   restoreOverlappingAssistantFloat: () => void
   stopCodexPolling: () => void
   stopCodexTypewriter: (immediate?: boolean) => void
-  scrollToBottom: () => void
   loadConversations: () => Promise<void>
   playOutgoing: () => void
 }
@@ -67,7 +66,6 @@ export function useImConversationActions(options: Options) {
     restoreOverlappingAssistantFloat,
     stopCodexPolling,
     stopCodexTypewriter,
-    scrollToBottom,
     loadConversations,
     playOutgoing,
   } = options
@@ -110,16 +108,18 @@ export function useImConversationActions(options: Options) {
     }
   }
 
-  async function selectConversation(id: number): Promise<void> {
+  async function selectConversation(id: number, keepDuty = false): Promise<void> {
     if (!localUserId.value) return
     stopEnterpriseCsPolling()
     stopCsInboxPolling()
-    restoreOverlappingAssistantFloat()
-    stopCodexPolling()
-    stopCodexTypewriter(true)
-    dutyEmployeeDraft.value = ''
+    if (!keepDuty) {
+      restoreOverlappingAssistantFloat()
+      stopCodexPolling()
+      stopCodexTypewriter(true)
+      dutyEmployeeDraft.value = ''
+      activeSystemEntry.value = null
+    }
     activeExternalEntry.value = null
-    activeSystemEntry.value = null
     activeGroupChat.value = false
     activeConversationId.value = id
     activeRead?.abort()
@@ -153,7 +153,6 @@ export function useImConversationActions(options: Options) {
       if (isCustomerCs) hasMoreHistory.value = false
       await nextTick()
       if (!current()) return
-      scrollToBottom()
       if (!isCs && !isCustomerCs) {
         const last = messages.value[messages.value.length - 1]
         if (last) {
@@ -208,7 +207,6 @@ export function useImConversationActions(options: Options) {
       if (isCustomerCs && options.enterpriseCsUnconfirmed) options.enterpriseCsUnconfirmed.value = false
       playOutgoing()
       await nextTick()
-      scrollToBottom()
       if (isCustomerCs) await refreshEnterpriseCsThread()
       else if (isCs) await refreshCsInbox()
       else await loadConversations()

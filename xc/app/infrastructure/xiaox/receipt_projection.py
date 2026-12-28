@@ -134,8 +134,18 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                         if len(raw) > 16_777_216 or time.monotonic() >= deadline:
                             raise ValueError("Original model receipt exceeds its read budget")
             payload = strict_json_loads(raw)
-            gateway_state, _ = model_receipt_status(payload, key)
-            if gateway_state != "completed":
+            gateway_state, retry_safe = model_receipt_status(payload, key)
+            # Only the original authenticated ledger can certify a released
+            # attempt. A stale processing row also reads "failed" without this flag.
+            diagnostic = claimed.get("diagnostic") or {}
+            released = (
+                gateway_state == "failed" and retry_safe
+                and set(payload) == {"state", "client_request_id", "retry_safe"}
+                and diagnostic.get("failure_kind") == "usage_unsettled"
+                and diagnostic.get("http_status") == 409 and diagnostic.get("output_started") is False
+                and not claimed.get("observed_model")
+            )
+            if gateway_state != "completed" and not released:
                 if gateway_state in {
                     "processing",
                     "settling",
@@ -171,7 +181,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                     expected_request=copy.deepcopy(call), **evidence,
                 )
 
-            rejection = payload.get("rejection")
+            rejection = payload if released else payload.get("rejection")
             if isinstance(rejection, dict):
                 if (
                     repair_inventory
@@ -179,7 +189,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                     or call.get("provider_response_digest")
                 ):
                     continue
-                if verified_refusal(expected, rejection, execution=True):
+                if released or verified_refusal(expected, rejection, execution=True):
                     finish(_ZERO_USAGE, reconciled_rejection=rejection)
                 continue
             terminal = original_model_response(

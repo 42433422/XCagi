@@ -12,6 +12,7 @@ export type ImConversationSummary = {
   avatar_url?: string
   /** 直聊对方的账号名（用于稳定取头像池图）。 */
   peer_username?: string
+  duty_employee_id?: string
   is_enterprise_dedicated_cs?: boolean
   /** 运营者客服收件箱里的「企业客户→专属客服」会话(管理端专用,走 /api/im/cs/inbox)。 */
   is_cs_inbox?: boolean

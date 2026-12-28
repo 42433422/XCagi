@@ -11,7 +11,11 @@ from typing import Any, cast
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.application.im_employee_mixin import ImEmployeeMixin
+from app.application.im_employee_mixin import (
+    AI_EMPLOYEE_ROLE,
+    AI_EMPLOYEE_USERNAME_PREFIX,
+    ImEmployeeMixin,
+)
 from app.application.im_employee_peer import EmployeePeerMixin
 from app.db.models.im import ImConversation, ImConversationMember, ImMessage
 from app.db.models.user import User
@@ -294,6 +298,8 @@ class ImApplicationService(ImReadStateMixin, ImEmployeeMixin, EmployeePeerMixin)
                 "peer_username": username,
                 "employee_id": username[len("emp:") :] if username.startswith("emp:") else "",
             }
+            if conv.is_direct and (eid := self._duty_employee_id(peer)):
+                item["duty_employee_id"] = eid
             avatar_url = self.user_avatar_url(peer)
             if avatar_url:
                 item["avatar_url"] = avatar_url
@@ -355,7 +361,9 @@ class ImApplicationService(ImReadStateMixin, ImEmployeeMixin, EmployeePeerMixin)
             ).scalar_one_or_none(),
         )
 
-    def get_or_create_direct(self, user_id: int, peer_user_id: int) -> dict[str, Any]:
+    def get_or_create_direct(
+        self, user_id: int, peer_user_id: int, *, commit: bool = True
+    ) -> dict[str, Any]:
         if user_id == peer_user_id:
             raise ValueError("不能与自己创建会话")
         conv_id = self._find_direct_conversation(user_id, peer_user_id)
@@ -370,8 +378,11 @@ class ImApplicationService(ImReadStateMixin, ImEmployeeMixin, EmployeePeerMixin)
         self._db.flush()
         for uid in (user_id, peer_user_id):
             self._db.add(ImConversationMember(conversation_id=conv.id, user_id=uid))
-        self._db.commit()
-        self._db.refresh(conv)
+        if commit:
+            self._db.commit()
+            self._db.refresh(conv)
+        else:
+            self._db.flush()
         return {"id": conv.id, "title": conv.title, "created": True}
 
     def _find_direct_conversation(self, a: int, b: int) -> int | None:
@@ -418,16 +429,40 @@ class ImApplicationService(ImReadStateMixin, ImEmployeeMixin, EmployeePeerMixin)
             out.append(d)
         return out
 
-    def send_message(
+    @staticmethod
+    def _duty_employee_id(peer: User | None) -> str:
+        if not peer:
+            return ""
+        for prefix, role in ((AI_EMPLOYEE_USERNAME_PREFIX, AI_EMPLOYEE_ROLE), ("emp:", "employee")):
+            if peer.role == role and peer.username.startswith(prefix):
+                return peer.username[len(prefix) :]
+        return ""
+
+    def stage_employee_notice(self, owner: int, employee: str, body: str) -> dict[str, Any]:
+        """Join the original receipt transaction. Publish only after its commit."""
+        peer = self._employee_peer(employee)
+        if peer and (self._duty_employee_id(peer) != employee or not peer.is_active):
+            raise ValueError("员工通知身份不可用")
+        sender = peer.id if peer else self.ensure_employee_user(employee, commit=False)
+        cid = self.get_or_create_direct(owner, sender, commit=False)["id"]
+        members = self._member_user_ids(cid)
+        if sorted(members) != sorted([owner, sender]):
+            raise ValueError("员工通知仅限登记人私聊")
+        msg = self._stage_message(cid, sender, body, "ai", None)
+        self._db.flush()
+        return {
+            "message": self._message_dict(msg, self._display_name(sender)),
+            "member_user_ids": members,
+        }
+
+    def _stage_message(
         self,
         conversation_id: int,
         sender_user_id: int,
         body: str,
-        *,
-        origin: str = "user",
-        operator_user_id: int | None = None,
-        record_sync: bool = True,
-    ) -> dict[str, Any]:
+        origin: str,
+        operator_user_id: int | None,
+    ) -> ImMessage:
         if not self._get_member(conversation_id, sender_user_id):
             raise PermissionError("非会话成员")
         text = (body or "").strip()
@@ -444,6 +479,20 @@ class ImApplicationService(ImReadStateMixin, ImEmployeeMixin, EmployeePeerMixin)
         conv = self._db.get(ImConversation, conversation_id)
         if conv:
             conv.last_message_at = utc_now_naive()
+        return msg
+
+    def send_message(
+        self,
+        conversation_id: int,
+        sender_user_id: int,
+        body: str,
+        *,
+        origin: str = "user",
+        operator_user_id: int | None = None,
+        record_sync: bool = True,
+    ) -> dict[str, Any]:
+        msg = self._stage_message(conversation_id, sender_user_id, body, origin, operator_user_id)
+        text = body.strip()
         self._db.commit()
         self._db.refresh(msg)
         try:

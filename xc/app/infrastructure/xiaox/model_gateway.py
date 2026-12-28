@@ -490,15 +490,18 @@ def _finish(
                     "model_receipt_conflict", "Original terminal receipt cannot change"
                 )
             call.setdefault(field, original)
-            call["gateway_receipt_state"] = "completed"
+            call["gateway_receipt_state"] = (reconciled_rejection or {}).get("state", "completed")
             if reconciled_response is not None:
                 provider_identity(
                     call, reconciled_response, None, True, canonical_digest,
                     termination_reason, ModelGatewayContractError,
                 )
             if reconciled_rejection is not None:
-                kind, reason = _REFUSALS.get(
-                    reconciled_rejection["code"], _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED]
+                code = reconciled_rejection.get("code")
+                kind, reason = (
+                    ("model_request_released", "原模型请求已失败，市场确认无需计费。")
+                    if code is None
+                    else _REFUSALS.get(code, _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED])
                 )
                 call["diagnostic"] = {
                     **(call.get("diagnostic") or {}),

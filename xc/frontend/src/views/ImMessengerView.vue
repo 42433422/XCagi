@@ -45,29 +45,15 @@
         :active-system-entry="activeSystemEntry"
         :active-avatar-src="sidebarItemAvatarSrc({ kind: 'pinned', key: activeSystemEntry.id, entry: activeSystemEntry })"
         :super-cli-tools="superCliTools"
-        :super-cli-tool-label="superCliToolLabel"
-        :system-entry-status-label="systemEntryStatusLabel"
-        :system-entry-identity="systemEntryIdentity"
-        :system-entry-dispatch="systemEntryDispatch"
         :system-entry-runtime-status="systemEntryRuntimeStatus"
         :system-entry-last-status="systemEntryLastStatus"
-        :super-employee-avatar-key="superEmployeeAvatarKey"
-        :super-employee-avatar-src="superEmployeeAvatarSrc"
-        :pinned-avatar-text="pinnedAvatarText"
-        :is-duty-employee-entry="isDutyEmployeeEntry"
-        :is-super-employee-entry="isSuperEmployeeEntry"
-        :codex-message-role-label="codexMessageRoleLabel"
-        :is-codex-streaming-message="isCodexStreamingMessage"
-        :format-time="formatTime"
         :codex-visible-messages="codexVisibleMessages"
         :active-duty-employee-messages="activeDutyEmployeeMessages"
+        :has-more="!!dutyThreadId && hasMoreHistory" @load-older="loadOlderMessages"
         v-model:codex-draft="codexDraft"
         :codex-busy="codexBusy"
         v-model:duty-employee-draft="dutyEmployeeDraft"
         :duty-employee-busy="dutyEmployeeBusy"
-        :codex-scroll-el="imChatDomRefs.codexScrollEl"
-        :duty-employee-scroll-el="imChatDomRefs.dutyEmployeeScrollEl"
-        :codex-input-el="imChatDomRefs.codexInputEl"
         @activate-pinned="mobileShowList = false; activatePinnedEntry($event)"
         @codex-send="onCodexSend"
         @duty-employee-send="onDutyEmployeeSend"
@@ -82,8 +68,6 @@
         :messages="messages"
         v-model:draft="draft"
         :is-my-message="isMyMessage"
-        :format-time="formatTime"
-        :scroll-el="imChatDomRefs.scrollEl"
         :cs-automation="activeCsConversation"
         :cs-customer-state="activeCustomerCsConversation"
         :cs-automation-busy="csAutomationBusy"
@@ -114,7 +98,7 @@
 <script setup lang="ts">
 import { readWithDeadline } from '@/utils/readDeadline'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   createDirectConversation,
   fetchCsInbox,
@@ -140,16 +124,7 @@ import { useImRealtime } from './im-messenger/useImRealtime'
 import { useImConversationActions } from './im-messenger/useImConversationActions'
 import {
   CODEX_SUPER_EMPLOYEE_ENTRY,
-  formatTime,
-  isCodexStreamingMessage,
   isDutyEmployeeEntry,
-  isSuperEmployeeEntry,
-  pinnedAvatarText,
-  superEmployeeAvatarKey,
-  superEmployeeAvatarSrc,
-  systemEntryDispatch,
-  systemEntryIdentity,
-  systemEntryStatusLabel,
   conversationAvatarSrc,
   type DutyEmployeeEntry,
   type ExternalAppEntry,
@@ -345,12 +320,9 @@ const {
   codexVisibleMessages,
   codexDraft,
   codexBusy,
-  activeDutyEmployeeMessages,
+  activeDutyEmployeeMessages: dutyReceipts,
   dutyEmployeeDraft,
   dutyEmployeeBusy,
-  codexScrollEl,
-  dutyEmployeeScrollEl,
-  codexInputEl,
   activatePinnedEntry,
   loadCodexConversation,
   loadDutyEmployees,
@@ -358,7 +330,6 @@ const {
   onDutyEmployeeSend,
   systemEntryRuntimeStatus,
   systemEntryLastStatus,
-  codexMessageRoleLabel,
   stopCodexPolling,
   stopCodexTypewriter,
 } = useSuperEmployeeDispatch({
@@ -403,17 +374,16 @@ const { selectConversation, onSend, loadHistoryPage } = useImConversationActions
   restoreOverlappingAssistantFloat,
   stopCodexPolling,
   stopCodexTypewriter,
-  scrollToBottom,
   loadConversations,
   playOutgoing,
 })
 
 const {
+  dutyThread,
   existingDedicatedConversation,
   externalChannelEntries,
   sidebarListItems,
   superCliTools,
-  superCliToolLabel,
   sidebarItemClasses,
   sidebarItemAvatarClasses,
   sidebarItemPinClasses,
@@ -440,22 +410,28 @@ const {
   activatePinnedEntry,
 })
 
+const dutyThreadId = computed(() => dutyThread(activeSystemEntry.value)?.id ?? null)
+watch([activeSystemEntry, dutyThreadId, localUserId, activeConversationId], ([entry, id, uid, active]) => {
+  if (!isDutyEmployeeEntry(entry) || id === active) return
+  if (id && uid) void selectConversation(id, true)
+  else activeConversationId.value = null
+})
+const activeDutyEmployeeMessages = computed(() => {
+  const id = dutyThreadId.value
+  if (!id || id !== activeConversationId.value) return dutyReceipts.value
+  const reports = messages.value.filter(m => m.conversation_id === id).map(m => ({
+    id: 'im-' + m.id, body: m.body, created_at: m.created_at?.replace(/(T[.\d:]+)$/, '$1Z') || '',
+    role: isMyMessage(m) ? 'user' as const : 'assistant' as const,
+  }))
+  return [...reports, ...dutyReceipts.value].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+})
+
 /** 会话头部头像与列表一致：账号池持久化头像，企业专属客服使用小X头像。 */
 const activeAvatarSrc = computed(() => {
   const conv = conversations.value.find((c) => c.id === activeConversationId.value)
   return conv ? conversationAvatarSrc(conv) : null
 })
 
-// 以普通对象包装传给子组件的 DOM ref，避免模板顶层 ref 自动解包导致 `:scroll-el="scrollEl"`
-// 传入的是 scrollEl.value（null）而非 Ref 对象本身。子组件用 `:ref` 回填这些 Ref 对象。
-const imChatDomRefs = {
-  scrollEl,
-  codexScrollEl,
-  dutyEmployeeScrollEl,
-  codexInputEl,
-}
-
-// WebSocket / 实时消息处理拆分至 ./im-messenger/useImRealtime.ts（行为与拆分前一致）
 const { applyIncomingMessage, applyReadState, connectWs, disconnectWs } = useImRealtime({
   isCustomerEnterpriseCs,
   localUserId,
@@ -505,6 +481,11 @@ async function resolveLocalUserId(): Promise<number | null> {
 }
 
 let listRequest: AbortController | undefined
+watch([productReadAccountEpoch, localUserId], () => {
+  listRequest?.abort()
+  conversations.value = []
+  activeConversationId.value = null
+}, { flush: 'sync' })
 
 async function loadConversations(): Promise<void> {
   const user = localUserId.value
@@ -567,23 +548,8 @@ const { activeCsConversation, csAutomationBusy, onChangeCsMode } = useCustomerSe
 })
 
 
-async function loadOlderMessages(): Promise<void> {
-  const id = activeConversationId.value
-  const scrollContainer = scrollEl.value
-  await loadHistoryPage(async older => {
-    const previousScrollHeight = scrollContainer?.scrollHeight ?? 0
-    const previousScrollTop = scrollContainer?.scrollTop ?? 0
-    messages.value = [...older, ...messages.value]
-    await nextTick()
-    if (activeConversationId.value === id && scrollEl.value === scrollContainer && scrollContainer) {
-      scrollContainer.scrollTop = previousScrollTop + scrollContainer.scrollHeight - previousScrollHeight
-    }
-  })
-}
-
-function scrollToBottom(): void {
-  const el = scrollEl.value
-  if (el) el.scrollTop = el.scrollHeight
+async function loadOlderMessages() {
+  await loadHistoryPage(async older => { messages.value = [...older, ...messages.value] })
 }
 
 function knownLocalUserId(): number | null {

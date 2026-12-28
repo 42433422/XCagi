@@ -106,23 +106,12 @@ async def internal_employee_message(
             return JSONResponse({"success": False, "message": "post failed"}, status_code=400)
         # 实时推送（best-effort，不可用也不影响：消息已落库并经 sync 投递）。
         try:
-            from app.infrastructure.im.ws_hub import im_ws_hub
+            from app.infrastructure.im.message_fanout import push_im_message_to_members
 
-            conversation_id = int(result["conversation_id"])
-            payload = {
-                "type": "im.message",
-                "conversation_id": conversation_id,
-                "message": result["message"],
-                "updated_at_ms": result.get("updated_at_ms"),
-            }
-            await im_ws_hub.send_to_user(int(boss_user_id), payload)
-            await im_ws_hub.send_to_user(
-                int(boss_user_id),
-                {
-                    "type": "message",
-                    "conversation_id": conversation_id,
-                    "message": result["message"],
-                },
+            await push_im_message_to_members(
+                result.get("employee_user_id", 0),
+                result["conversation_id"],
+                {**result, "member_user_ids": [boss_user_id]},
             )
         except RECOVERABLE_ERRORS:
             logger.debug("internal employee-message ws push skipped", exc_info=True)

@@ -629,5 +629,29 @@ def test_local_receipt_requires_unambiguous_objects(monkeypatch, stored, incomin
     assert db.matches_local_change(row) is expected
     with _get_conn() as conn:
         assert [
-            result[0] for result in conn.execute("SELECT payload_json FROM sync_changes ORDER BY id")
+            result[0]
+            for result in conn.execute("SELECT payload_json FROM sync_changes ORDER BY id")
         ] == stored
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_employee_notice_reuses_original_direct_and_rolls_back_with_receipt(im_db, legacy):
+    from app.db.models.ai_employee import AiEmployeeProfile
+
+    AiEmployeeProfile.__table__.create(im_db.get_bind())
+    svc = ImApplicationService(im_db)
+    if legacy:
+        im_db.add(User(id=3, username="emp:reporter", role="employee", password="!"))
+        im_db.commit()
+        svc.get_or_create_direct(1, 3)
+    first = svc.post_employee_message(boss_user_id=1, employee_id="reporter", body="日报")
+    cid = first["conversation_id"]
+    if legacy:
+        assert first["employee_user_id"] == 3
+    svc.stage_employee_notice(1, "reporter", "撤回")
+    im_db.rollback()
+    second = svc.stage_employee_notice(1, "reporter", "执行失败")
+    im_db.commit()
+    assert second["message"]["conversation_id"] == cid
+    assert [m["body"] for m in svc.list_messages(cid, 1)] == ["日报", "执行失败"]
+    assert svc.list_conversations(2) == []

@@ -8,6 +8,7 @@ legacy ``message`` + 同步语义 ``im.message``。
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -53,3 +54,18 @@ async def push_im_message_to_members(
             await hub.send_to_user(member_id, legacy_payload)
             await hub.send_to_user(member_id, sync_payload)
     return member_ids
+
+
+def publish_employee_notice(report: dict[str, Any]) -> None:
+    from app.neuro_async_bridge import get_neuro_main_loop
+
+    loop = get_neuro_main_loop()
+    if loop and loop.is_running():
+        message = report["message"]
+        loop.call_soon_threadsafe(
+            lambda: asyncio.create_task(
+                push_im_message_to_members(
+                    message["sender_user_id"], message["conversation_id"], report
+                )
+            )
+        )

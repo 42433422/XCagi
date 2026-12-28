@@ -15,6 +15,7 @@ from modstore_server.customer_issue_delivery_contract import (
     para_task_succeeded,
     team_succeeded,
 )
+from modstore_server.incident_routing import reconciliation_page, reconciliation_rows
 from modstore_server.incident_team_handler_digest import (
     handler_output_digest,
     redact_text,
@@ -45,9 +46,7 @@ def reconcile_pending_teams(*, event_id=None, limit=20, fetcher=None):
     changed = 0
     with sf() as db:
         query = db.query(IncidentEvent)
-        if event_id is not None:
-            query = query.filter(IncidentEvent.id == event_id)
-        else:
+        if event_id is None:
             query = query.filter(
                 IncidentEvent.payload_json.contains('"status": "pending"')
                 | IncidentEvent.payload_json.contains('"status": "para_task_accepted"')
@@ -57,21 +56,11 @@ def reconcile_pending_teams(*, event_id=None, limit=20, fetcher=None):
                 | IncidentEvent.payload_json.contains('"continuation_pending": true')
             )
 
-        def page(after=0):
-            return [
-                (ev.id, ev.payload_json)
-                for ev in query.filter(IncidentEvent.id > after)
-                .order_by(IncidentEvent.id)
-                .limit(limit)
-            ]
-
-        events = page(_PENDING_CURSOR if event_id is None else 0)
-        if event_id is None:
-            if not events:
-                events = page()
-            _PENDING_CURSOR = events[-1][0] if events else 0
-    for eid, original in events:
-        payload = json.loads(original or "{}")
+        diagnostics = {}
+        _PENDING_CURSOR, snapshots = reconciliation_page(
+            query, event_id, _PENDING_CURSOR, limit, diagnostics
+        )
+    for eid, original, payload in snapshots:
         claim = payload.get("_team_claim")
         if not isinstance(claim, dict):
             continue
@@ -231,7 +220,7 @@ def reconcile_pending_teams(*, event_id=None, limit=20, fetcher=None):
     from modstore_server.incident_team_escalation import reconcile_incident_escalations
 
     escalations = reconcile_incident_escalations(event_id=event_id, limit=limit, fetcher=fetcher)
-    return {"changed": changed, "escalations": escalations}
+    return {"changed": changed, "escalations": escalations, **diagnostics}
 
 
 def _resume_pending_verify(event_id: int) -> None:
@@ -270,15 +259,15 @@ def reconcile_task_notification(task_id=None, *, fetcher=None):
     if task_id is None:
         return reconcile_pending_teams(fetcher=fetcher)
     with get_session_factory()() as db:
-        candidates = [
-            (event.id, json.loads(event.payload_json or "{}"))
-            for event in db.query(IncidentEvent)
-            .filter(IncidentEvent.payload_json.contains(task_id, autoescape=True))
-            .order_by(IncidentEvent.id)
-            .limit(100)
-        ]
+        diagnostics = {}
+        query = db.query(IncidentEvent).filter(
+            IncidentEvent.payload_json.contains(task_id, autoescape=True)
+        )
+        candidates = list(
+            reconciliation_rows(query.order_by(IncidentEvent.id).limit(100), diagnostics)
+        )
     matched = []
-    for event_id, payload in candidates:
+    for event_id, _, payload in candidates:
         claim = payload.get("_team_claim") or {}
         receipts = [
             output
@@ -294,7 +283,7 @@ def reconcile_task_notification(task_id=None, *, fetcher=None):
         ):
             reconcile_pending_teams(event_id=event_id, fetcher=fetcher)
             matched.append(event_id)
-    return {"matched_events": matched}
+    return {"matched_events": matched, **diagnostics}
 
 
 def persist_role_attempt(event_id: int, row: dict[str, Any], *, expected_attempt: str = "") -> None:

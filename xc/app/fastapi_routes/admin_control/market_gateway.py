@@ -116,7 +116,7 @@ class MarketGateway:
             or re.fullmatch(r"/api/employees/[^/]+/execute", route) is not None
         )
         duty_read = method.upper() == "GET" and (
-            route == _HANDOFFS
+            route in {_HANDOFFS, _HANDOFFS + "/maintenance"}
             or re.fullmatch(
                 r"/api/admin/duty-graph/(?:runs|handoffs/(?:cron|incident))/[0-9]+", route
             )

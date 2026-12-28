@@ -70,6 +70,31 @@ async def admitted_task_body(
         isinstance(source, dict) and source.get("kind") == "duty_burn_in"
     ):
         raise HTTPException(409, "岗位演练请求由管理主机生成")
+    if re.fullmatch(r"maintenance-[0-9a-f]{32}", str(body.get("task_id", "")).strip()) or (
+        isinstance(source, dict) and source.get("kind") == "self_maintenance"
+    ):
+        from app.application.admin_control.duty_dispatch import platform_employee_actor
+        from app.fastapi_routes.xcmax_admin import _market_admin_proxy
+
+        context = authenticated_runtime_context({"source": "admin_employee_workspace"}, principal)
+        if not principal.is_admin or not await asyncio.to_thread(platform_employee_actor, context, interactive=True):
+            raise HTTPException(403, "需要有效的管理端派工权限")
+        detail = await _market_admin_proxy(request, "GET", "/api/admin/duty-graph/handoffs/maintenance")
+        if isinstance(detail, JSONResponse):
+            raise HTTPException(409, "无法核对原自维护任务")
+        order = detail.get("original_order") if isinstance(detail, dict) else None
+        try:
+            matches = (isinstance(order, dict) and isinstance(source, dict)
+                       and source.get("kind") == "self_maintenance"
+                       and body.get("task_id") == f"maintenance-{source.get('request_id')}"
+                       and canonical_digest(body) == canonical_digest(order))
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            matches = False
+        if not matches:
+            raise HTTPException(409, "自维护原任务已变化或需要核对")
+        if not await asyncio.to_thread(claim_occurrence, order, principal.user_id, principal.tenant_id):
+            raise HTTPException(409, "请核对原自维护任务")
+        return order  # Ordinary employee admission, never a cron authority grant.
     if not isinstance(params, dict) or not isinstance(source, dict) or source.get("kind") != "cron":
         task_id = str(body.get("task_id", "")).strip()
         if (

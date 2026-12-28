@@ -268,8 +268,21 @@ pub fn checkpoint_kind<V: CheckpointFields>(
 pub fn failed_wait<V: CheckpointFields>(result: &V, id: &V, call: &V) -> Result<bool, V::Error> {
     if !result.read("pending_model_checkpoint")?.same(id)?
         || !call.read("state")?.equals("failed")?
-        || !call.field("gateway_receipt_state")?.equals("completed")?
     {
+        return Ok(false);
+    }
+    let gateway = call.field("gateway_receipt_state")?;
+    if gateway.equals("failed")? {
+        let proof = call.field("reconciled_rejection")?;
+        let mut count = 0;
+        proof.visit_children(|_| count += 1);
+        return Ok(proof.is_object()
+            && count == 3
+            && proof.field("state")?.equals("failed")?
+            && proof.field("client_request_id")?.same(id)?
+            && proof.field("retry_safe")?.is_true());
+    }
+    if !gateway.equals("completed")? {
         return Ok(false);
     }
     if call.field("reconciled_rejection")?.is_object() {
@@ -863,4 +876,27 @@ fn recovery_counter_rejects_bool_and_exhausted_attempts() {
         let job = &json!({"attempts":attempts});
         assert_eq!(recovery_exhausted(&call, |_| Ok(job)).unwrap(), expected);
     }
+}
+
+#[test]
+fn failed_checkpoint_requires_exact_released_original_receipt() {
+    use serde_json::json;
+    let result = json!({"pending_model_checkpoint":"req"});
+    let id = json!("req");
+    let mut call = json!({"state":"failed","gateway_receipt_state":"failed",
+        "reconciled_rejection":{"state":"failed","client_request_id":"req","retry_safe":true}});
+    assert!(failed_wait(&&result, &&id, &&call).unwrap());
+    call["reconciled_rejection"]["unexpected"] = json!(true);
+    assert!(!failed_wait(&&result, &&id, &&call).unwrap());
+    call["reconciled_rejection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unexpected");
+    call["reconciled_rejection"]["retry_safe"] = json!(1);
+    assert!(!failed_wait(&&result, &&id, &&call).unwrap());
+    call["reconciled_rejection"]["retry_safe"] = json!(true);
+    call["reconciled_rejection"]["client_request_id"] = json!("other");
+    assert!(!failed_wait(&&result, &&id, &&call).unwrap());
+    call["gateway_receipt_state"] = json!("completed");
+    assert!(failed_wait(&&result, &&id, &&call).unwrap());
 }

@@ -44,6 +44,8 @@ def test_native_completion_cannot_hide_unfinished_workflow_receipt(pending):
         ({"execution_state": "waiting_user", "needs_user_input": True}, ("waiting_input", "")),
         ({"execution_state": "waiting_user"}, ("waiting_approval", "")),
         ({"execution_state": "cancelled", "pending_approval": True}, ("cancelled", "")),
+        ({"execution_state": "failed", "failure_stage": "model", "failure_kind": "model_admission_denied"},
+         ("failed", "model_admission_denied")),
         ({"execution_state": "failed", "error_code": "model_error"}, ("failed", "model_error")),
     ],
 )
