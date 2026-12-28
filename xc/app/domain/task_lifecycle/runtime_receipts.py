@@ -8,6 +8,9 @@ import math
 import re
 from typing import Any
 
+from xcagi_core import artifact_proofs, receipt_agreement, verified_files
+
+from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     canonical_digest,
@@ -27,78 +30,51 @@ from app.domain.task_lifecycle.results import (
 def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
     """Describe the current failure; recovered attempts remain in their own ledger."""
     stage = kind = reason = ""
-    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
+    status, error = result.get("exit_status"), result.get("error") or ""
+    if status in {"goal_verification_required", "goal_verification_invalid_gap"}:
         report = run.metadata.get("runtime_goal_verification") or {}
         stage = "goal_verification"
-        kind = str(
-            result["exit_status"]
-            if result["exit_status"] == "goal_verification_invalid_gap"
-            else report.get("error_code") or "goal_verification_required"
-        )
-        reason = str(report.get("feedback") or result.get("error") or "")
+        kind = status if status == "goal_verification_invalid_gap" else str(report.get("error_code") or status)
+        reason = str(report.get("feedback") or error)
     elif result.get("execution_state") == "unknown" or result.get("model_reconciliation_required"):
-        model_unknown = any(
-            model_unsettled(run.metadata.get(key) or {})
-            for key in ("xiaox_runtime", "codex_runtime")
-        )
-        stage = "model" if model_unknown else "business"
-        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
-        reason = str(result.get("error") or "")
+        unknown = any(model_unsettled(run.metadata.get(k) or {}) for k in ("xiaox_runtime", "codex_runtime"))
+        stage = "model" if unknown else "business"
+        kind = "model_usage_unknown" if unknown else "business_outcome_unknown"
+        reason = str(error)
     elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
-        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
-        kind = str(
-            run.metadata.get("runtime_failure_kind")
-            or result.get("error_code")
-            or result.get("exit_status")
-            or "runtime_failed"
-        )
-        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+        meta = run.metadata
+        kind = str(meta.get("runtime_failure_kind") or result.get("error_code") or status or "runtime_failed")
+        reason = str(meta.get("runtime_failure_reason") or error)
         if kind == "model_call_budget_exhausted":
             stage = "model"
         elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
             stage = "planning"
+        else:
+            stage = str(meta.get("runtime_failure_stage") or "runtime")
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
-def receipt_state(row: dict[str, Any]) -> str:
-    """Require the durable child state and its latest receipt to agree.
+def _state(row, receipt, complete=False):
+    # A late success cannot release an uncertain or superseded attempt.
+    if not isinstance(receipt, dict) or not (state := receipt_agreement(row, receipt, complete)):
+        return "unknown"
+    return "unknown" if execution_result_outcome_unknown(receipt, include_execution=True) else state
 
-    A late success from a timed-out, cancelled or replaced attempt cannot
-    overwrite the original unknown effect or license a second dispatch.
-    """
-    receipt = row.get("receipt")
-    if not isinstance(receipt, dict) or not receipt:
-        return "unknown"
-    state = str(row.get("state") or "").strip()
-    reported = str(receipt.get("status") or "").strip()
-    if (
-        not state
-        or not reported
-        or state != reported
-        or state in {"claimed", "unknown", "interrupted", "partial", "timed_out"}
-        or execution_result_outcome_unknown(receipt, include_execution=True)
-    ):
-        return "unknown"
-    return state
+
+def receipt_state(row: dict[str, Any]) -> str:
+    return _state(row, row.get("receipt"))
 
 
 def _completed_receipt(row: dict[str, Any]) -> dict[str, Any]:
-    """Check the original invocation identity once for either evidence level."""
-    raw = row.get("receipt")
-    if not isinstance(raw, dict) or row.get("state") != "completed":
+    receipt = row.get("receipt")
+    if not isinstance(receipt, dict) or row.get("state") != "completed":
         return {}
     try:
         fingerprint = canonical_digest({k: row.get(k) for k in ("tool_id", "action", "params")})
     except (TypeError, ValueError):
         return {}
-    if (
-        row.get("child_run_id") and row.get("child_task_id")
-        and row.get("fingerprint") == fingerprint
-        and raw.get("run_id") == row["child_run_id"] and raw.get("task_id") == row["child_task_id"]
-        and receipt_state(row) == "completed" and raw.get("success") is True
-        and not execution_result_error(raw)
-    ):
-        return raw
+    if row.get("fingerprint") == fingerprint and _state(row, receipt, True) == "completed":
+        return {} if execution_result_error(receipt) else receipt
     return {}
 
 
@@ -386,26 +362,18 @@ def verified_employee_reply(run, rows) -> str:
     if (row["tool_id"], row["action"]) != ("employee", "execute") or receipt.get("artifacts"):
         return ""
     match receipt.get("tool_calls"):
-        case [{"tool_id": "employee", "action": "execute", "status": "completed",
-               "params": params, "output": {"success": True, "data": data}}] if params == row["params"]:
-            pass
-        case _:
-            return ""
-    match data:
-        case {"success": True, "employee_id": str(employee),
-              "result": {"task": str(task), "outputs": [answer]}} if (
-            employee and params == {"employee_id": employee, "task": task}
+        case [{"tool_id": "employee", "action": "execute", "status": "completed", "params": params,
+               "output": {"success": True, "data": {"success": True, "employee_id": str(employee),
+                          "result": {"task": str(task), "outputs": [answer]}}}}] if (
+            params == row["params"] and employee and params == {"employee_id": employee, "task": task}
             and task == relay[1]
         ):
-            pass
-        case _:
-            return ""
-    match answer:
-        case {"handler": "agent", "runtime": "xiaox", "ok": True, "runtime_completed": True,
-              "reply_completed": True, "business_completed": False, "execution_state": "completed",
-              "exit_status": "reply_completed", "goal_coverage": {"completed": True},
-              "tool_calls": [], "business_receipts": [], "artifacts": [], "output": str(text)} if text.strip():
-            return text
+            match answer:
+                case {"handler": "agent", "runtime": "xiaox", "ok": True, "runtime_completed": True,
+                      "reply_completed": True, "business_completed": False, "execution_state": "completed",
+                      "exit_status": "reply_completed", "goal_coverage": {"completed": True}, "tool_calls": [],
+                      "business_receipts": [], "artifacts": [], "output": str(text)} if text.strip():
+                    return text
     return ""
 
 
@@ -599,125 +567,50 @@ def verified_receipt_artifacts(
     rows: list[dict[str, Any]], *, drafts: bool = False
 ) -> list[dict[str, Any]]:
     """Extract individually proven artifacts without deciding the parent outcome."""
-    from app.domain.office_draft import (
-        DRAFT,
-        content_digest,
-        draft_action,
-        draft_proposal,
-    )
+    def publication_for(marker):
+        try:
+            proposal = draft_proposal(row["params"])
+        except (TypeError, ValueError):
+            return None
+        expected = {**row["draft_scope"], "previous_version": proposal["previous_version"],
+                    "content_sha256": content_digest(proposal)}
+        if (isinstance(marker, dict) and marker == expected
+                and type(marker.get("version")) is int and marker["version"] >= 1):
+            return canonical_digest(marker), {
+                "publication_status": "draft", "version": marker["version"],
+                "previous_version": marker["previous_version"],
+            }
 
-    files: dict[tuple[str, str], dict[str, Any]] = {}
-    conflicts: set[tuple[str, str]] = set()
+    files = {}
     protocol = "xcagi.result-verification.v1"
     for row in rows:
         if not isinstance(row, dict) or draft_action(row) != drafts or not receipt_verified(row):
             continue
         receipt, run_id = row["receipt"], row["child_run_id"]
-        if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", run_id):
+        verification = receipt.get("verification")
+        if (not isinstance(verification, dict) or verification.get("accepted") is not True
+                or verification.get("protocol", protocol) != protocol):
             continue
-        verification = receipt.get("verification") or {}
-        if (
-            not isinstance(verification, dict)
-            or verification.get("accepted") is not True
-            or verification.get("protocol", protocol) != protocol
-        ):
-            continue
-        checked = {
-            (evidence.get("artifact_id"), evidence.get("sha256"), evidence.get("draft_sha256"))
-            for step in verification.get("steps") or []
-            if isinstance(step, dict) and step.get("protocol", protocol) == protocol
-            for check in step.get("checks") or []
-            if isinstance(check, dict)
-            and check.get("source") == "run_artifact"
-            and check.get("status") == "passed"
-            and isinstance(evidence := check.get("evidence"), dict)
-            and evidence.get("run_id") == run_id
-            and isinstance(evidence.get("artifact_id"), str)
-            and isinstance(evidence.get("sha256"), str)
-            and isinstance(evidence.get("draft_sha256", ""), str)
-        }
-        for artifact in receipt.get("artifacts") or []:
-            if not isinstance(artifact, dict) or artifact.get("artifact_type") not in {
-                "file",
-                "office_document",
-            }:
-                continue
-            artifact_id, name = artifact.get("artifact_id"), artifact.get("name")
-            metadata = artifact.get("metadata") or {}
-            digest = metadata.get("sha256") if isinstance(metadata, dict) else None
-            if (
-                not isinstance(artifact_id, str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", artifact_id)
-                or not isinstance(name, str)
-                or not name.strip()
-                or not isinstance(digest, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            ):
-                continue
-            marker = metadata.get(DRAFT)
-            publication = {}
-            if drafts:
-                try:
-                    proposal = draft_proposal(row["params"])
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    not isinstance(marker, dict)
-                    or marker
-                    != {
-                        **row["draft_scope"],
-                        "previous_version": proposal["previous_version"],
-                        "content_sha256": content_digest(proposal),
-                    }
-                    or type(marker.get("version")) is not int
-                    or marker["version"] < 1
-                ):
-                    continue
-                publication = {
-                    "publication_status": "draft",
-                    "version": marker["version"],
-                    "previous_version": marker["previous_version"],
-                }
-            elif marker is not None:
-                continue
-            if (
-                artifact_id,
-                digest,
-                canonical_digest(marker) if drafts else None,
-            ) not in checked:
-                continue
-            uri = f"/api/agent/runs/{run_id}/artifacts/{artifact_id}"
-            if artifact.get("uri") != uri:
-                continue
-            identity = (run_id, artifact_id)
-            original = files.get(identity)
-            if original is not None:
-                if (
-                    original["metadata"]["sha256"] != digest
-                    or original["artifact_type"] != artifact["artifact_type"]
-                ):
-                    conflicts.add(identity)
-                continue
-            files[identity] = {
-                "run_id": run_id,
-                "artifact_id": artifact_id,
-                "name": name,
-                "uri": uri,
-                "artifact_type": artifact["artifact_type"],
-                "metadata": {"sha256": digest},
-                **publication,
-            }
-    return [file for identity, file in files.items() if identity not in conflicts]
+        checked = artifact_proofs(verification.get("steps") or [], run_id, protocol=protocol)
+        for item, publication in verified_files(run_id, checked, receipt.get("artifacts") or [],
+                                                DRAFT, publication_for if drafts else None):
+            identity = (run_id, item["artifact_id"])
+            digest, kind = item["metadata"]["sha256"], item["artifact_type"]
+            prior = files.setdefault(identity, {
+                "run_id": run_id, "artifact_id": identity[1], "name": item["name"], "uri": item["uri"],
+                "artifact_type": kind, "metadata": {"sha256": digest}, **publication,
+            })
+            if prior and (prior["metadata"]["sha256"] != digest or prior["artifact_type"] != kind):
+                files[identity] = None
+    return [file for file in files.values() if file]
 
 
 def receipt_settled_failure(row: dict[str, Any]) -> bool:
     """A failed child may release its parent only with a settled original effect."""
     receipt = row.get("receipt") or {}
-    return (
-        receipt_state(row) in {"failed", "not_started", "not_executed"}
-        and receipt.get("success") is False
-        and (row.get("read_only") is True or execution_result_proven_not_executed(receipt))
-    )
+    if receipt_state(row) not in {"failed", "not_started", "not_executed"} or receipt.get("success") is not False:
+        return False
+    return row.get("read_only") is True or execution_result_proven_not_executed(receipt)
 
 
 def model_unsettled(metadata: dict[str, Any]) -> bool:
@@ -728,17 +621,12 @@ def model_unsettled(metadata: dict[str, Any]) -> bool:
 
 
 def classification_metadata(run: Any) -> dict[str, Any]:
-    return {
-        **copy.deepcopy(run.metadata["xiaox_runtime"]),
-        "goal_contract": run.metadata.get("runtime_goal_contract"),
-        "goal_verification": run.metadata.get("runtime_goal_verification"),
-        "goal_answers": goal_answers(run),
-        **(
-            {"runtime_hierarchy": copy.deepcopy(run.metadata["runtime_hierarchy"])}
-            if "runtime_hierarchy" in run.metadata
-            else {}
-        ),
-    }
+    meta = run.metadata
+    result = {**copy.deepcopy(meta["xiaox_runtime"]), "goal_contract": meta.get("runtime_goal_contract"),
+              "goal_verification": meta.get("runtime_goal_verification"), "goal_answers": goal_answers(run)}
+    if "runtime_hierarchy" in meta:
+        result["runtime_hierarchy"] = copy.deepcopy(meta["runtime_hierarchy"])
+    return result
 
 
 def hierarchy_review_state(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> dict | None:
@@ -747,27 +635,20 @@ def hierarchy_review_state(metadata: dict[str, Any], rows: list[dict[str, Any]])
         return None
     from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot
 
+    tree = metadata["runtime_hierarchy"]
     try:
-        return hierarchy_snapshot(
-            metadata["runtime_hierarchy"], {str(row.get("call_id") or ""): row for row in rows}
-        )
+        return hierarchy_snapshot(tree, {str(row.get("call_id") or ""): row for row in rows})
     except (KeyError, TypeError, ValueError):
-        return {
-            "hierarchy_digest": canonical_digest(metadata["runtime_hierarchy"]),
-            "all_business_verified": False,
-            "error_code": "hierarchy_invalid",
-        }
+        return {"hierarchy_digest": canonical_digest(tree), "all_business_verified": False,
+                "error_code": "hierarchy_invalid"}
 
 
 def completion_receipt(metadata: dict, rows: list[dict], output: str) -> dict:
     """Bind a native result to its host receipts without claiming an independent review."""
     snapshot = goal_evidence_snapshot(metadata["goal_contract"], rows, output, metadata["goal_answers"])
     report = {
-        "protocol": GOAL_PROTOCOL,
-        "status": "not_required",
-        "mode": "business" if rows else "reply",
-        "goal_digest": snapshot["goal_digest"],
-        "response_digest": snapshot["response_digest"],
+        "protocol": GOAL_PROTOCOL, "status": "not_required", "mode": "business" if rows else "reply",
+        "goal_digest": snapshot["goal_digest"], "response_digest": snapshot["response_digest"],
         "evidence_digest": snapshot["digest"],
     }
     if hierarchy := hierarchy_review_state(metadata, rows):
@@ -779,7 +660,5 @@ def hierarchy_report_verified(
     metadata: dict[str, Any], rows: list[dict[str, Any]], report: dict[str, Any] | None
 ) -> bool:
     hierarchy = hierarchy_review_state(metadata, rows)
-    return hierarchy is None or (
-        hierarchy.get("all_business_verified") is True
-        and (report or {}).get("hierarchy_digest") == hierarchy.get("hierarchy_digest")
-    )
+    return hierarchy is None or (hierarchy.get("all_business_verified") is True
+        and (report or {}).get("hierarchy_digest") == hierarchy.get("hierarchy_digest"))

@@ -6,88 +6,58 @@ Customer 领域事件定义
 
 from dataclasses import dataclass
 
-from app.neuro_bus.events.events_base import EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import DeclaredEvent, EventPriority
 
 
 @dataclass
-class CustomerRegisteredEvent(NeuroEvent):
+class CustomerRegisteredEvent(DeclaredEvent):
     """客户注册事件"""
 
     event_type: str = "customer.registered"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["customer_id", "contact_info"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"CustomerRegisteredEvent 缺少必要字段: {field}")
+    _fields = ("customer_id", "contact_info")
 
 
 @dataclass
-class CustomerUpdatedEvent(NeuroEvent):
+class CustomerUpdatedEvent(DeclaredEvent):
     """客户信息更新事件"""
 
     event_type: str = "customer.updated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "customer_id" not in self.payload:
-            raise ValueError("CustomerUpdatedEvent 缺少必要字段: customer_id")
+    _fields = ("customer_id",)
 
 
 @dataclass
-class CustomerDeactivatedEvent(NeuroEvent):
+class CustomerDeactivatedEvent(DeclaredEvent):
     """客户停用事件"""
 
     event_type: str = "customer.deactivated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "customer_id" not in self.payload:
-            raise ValueError("CustomerDeactivatedEvent 缺少必要字段: customer_id")
+    _fields = ("customer_id",)
 
 
 @dataclass
-class CustomerPurchaseUnitBoundEvent(NeuroEvent):
+class CustomerPurchaseUnitBoundEvent(DeclaredEvent):
     """客户绑定购买单位事件"""
 
     event_type: str = "customer.purchase_unit_bound"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["customer_id", "purchase_unit"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"CustomerPurchaseUnitBoundEvent 缺少必要字段: {field}")
+    _fields = ("customer_id", "purchase_unit")
 
 
 @dataclass
-class CustomerPreferenceUpdatedEvent(NeuroEvent):
+class CustomerPreferenceUpdatedEvent(DeclaredEvent):
     """客户偏好更新事件"""
 
     event_type: str = "customer.preference_updated"
     priority: EventPriority = EventPriority.LOW
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "customer_id" not in self.payload:
-            raise ValueError("CustomerPreferenceUpdatedEvent 缺少必要字段: customer_id")
+    _fields = ("customer_id",)
 
 
 @dataclass
-class CustomerCreditLimitChangedEvent(NeuroEvent):
+class CustomerCreditLimitChangedEvent(DeclaredEvent):
     """客户信用额度变更事件"""
 
     event_type: str = "customer.credit_limit_changed"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["customer_id", "old_limit", "new_limit"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"CustomerCreditLimitChangedEvent 缺少必要字段: {field}")
+    _fields = ("customer_id", "old_limit", "new_limit")

@@ -10,6 +10,8 @@ from typing import Any
 
 from app.mod_sdk.industry_baseline import _dedupe, load_industry_baseline_document
 from app.mod_sdk.industry_seed_refresh import refresh_installed_industry_mods_from_bundle
+from fastapi import HTTPException
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -284,17 +286,17 @@ def seed_industry_mod(
         except RECOVERABLE_ERRORS as exc:
             logger.warning("load_mod existing industry seed %s: %s", mod_id, exc)
         payload = {
-            "success": loaded or dst.is_dir(),
-            "status": "already_present",
+            "success": loaded,
+            "status": "already_present" if loaded else "seeded_load_failed",
             "industry_id": iid,
             "mod_id": mod_id,
             "source": "user_mods",
-            "message": "行业 Mod 已存在",
+            "message": "行业 Mod 已存在" if loaded else "行业 Mod 已存在但加载失败",
             "loaded": loaded,
         }
         payload["deactivated"] = (
             deactivate_other_open_industry_mods(mod_id, keep_mod_ids=keep_mod_ids)
-            if deactivate_others
+            if loaded and deactivate_others
             else []
         )
         return payload
@@ -407,7 +409,7 @@ async def _install_one_industry_seed_with_fallback(
             "status": "catalog_failed",
             "message": catalog.message or result.get("message"),
         }
-    except RECOVERABLE_ERRORS as exc:
+    except RECOVERABLE_ERRORS + (HTTPException,) as exc:
         return {
             **result,
             "success": False,

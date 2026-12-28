@@ -16,6 +16,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
+
 from app.application.agent_orchestrator import tool_spec
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
@@ -82,47 +84,6 @@ def _static_tool_definitions() -> list[Tool]:
 
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
-_NUMERIC_INT = re.compile(r"-?\d+")
-_NUMERIC_FLOAT = re.compile(r"-?(?:\d+\.\d*|\d*\.\d+|\d+)")
-
-
-def _schema_scalar_type(schema: dict[str, Any], value: Any) -> str | None:
-    declared = schema.get("type")
-    if isinstance(declared, str):
-        return declared
-    if isinstance(declared, list):
-        if isinstance(value, str) and "string" in declared:
-            return "string"
-        for candidate in ("integer", "number", "object", "array", "string", "boolean"):
-            if candidate in declared:
-                return candidate
-    return None
-
-
-def _schema_object_properties(schema: dict[str, Any]) -> dict[str, Any]:
-    properties: dict[str, Any] = {}
-    declared = schema.get("properties")
-    if isinstance(declared, dict):
-        properties.update(declared)
-    for combinator in ("allOf", "anyOf", "oneOf"):
-        branches = schema.get(combinator)
-        if isinstance(branches, list):
-            for branch in branches:
-                if isinstance(branch, dict):
-                    properties.update(_schema_object_properties(branch))
-    return properties
-
-
-def _schema_array_items(schema: dict[str, Any]) -> Any:
-    if "items" in schema:
-        return schema["items"]
-    for combinator in ("allOf", "anyOf", "oneOf"):
-        branches = schema.get(combinator)
-        if isinstance(branches, list):
-            for branch in branches:
-                if isinstance(branch, dict) and "items" in branch:
-                    return branch["items"]
-    return None
 
 
 def _desktop_keys(step):
@@ -134,34 +95,6 @@ def _desktop_keys(step):
     if not isinstance(keys, str):
         return step
     return dict(step, keys=[key.strip().lower() for key in keys.split("+")] if keys != "+" else ["+"])
-
-
-def coerce_schema_scalars(schema: Any, value: Any) -> Any:
-    """按 schema 声明的 integer/number 规范化纯数字字符串。
-
-    模型偶尔把数字字段写成字符串（如 ``"limit": "20"``）。契约其余部分仍然从严，
-    只把绑定到 integer/number 的纯数字字符串转回数字，避免这种字面漂移让整次
-    调用以 ``schema_validation_failed`` 失败。
-    """
-    if not isinstance(schema, dict):
-        return value
-    declared = _schema_scalar_type(schema, value)
-    if isinstance(value, dict) and declared in (None, "object"):
-        properties = _schema_object_properties(schema)
-        return {
-            key: coerce_schema_scalars(properties[key], item) if key in properties else item
-            for key, item in value.items()
-        }
-    if isinstance(value, list) and declared in (None, "array"):
-        items = _schema_array_items(schema)
-        return [coerce_schema_scalars(items, item) for item in value] if items else value
-    if isinstance(value, str):
-        text = value.strip()
-        if declared == "integer" and _NUMERIC_INT.fullmatch(text):
-            return int(text)
-        if declared == "number" and _NUMERIC_FLOAT.fullmatch(text):
-            return float(text)
-    return value
 
 
 def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
@@ -196,6 +129,36 @@ _AUTHORITY_KEYS = frozenset({
     "tool_schema_digest", "idempotency_key", "business_action_id", "call_id", "tool_call_id",
     "step_id", "node_id", "task_id", "parent_run_id", "run_id",
 })
+
+
+DISCOVERY_ERRORS = frozenset({"capability_not_found", "permission_denied", "capability_catalog_unavailable"})
+CONTRACT_ERRORS = DISCOVERY_ERRORS | {"capability_not_projected", "schema_changed"}
+
+
+def action_identity(args: dict[str, Any]) -> tuple[str, str]:
+    tool = str(args.get("tool_id") or args.get("identity") or "").strip()
+    action = str(args.get("action") or "").strip()
+    if not action and "." in tool:
+        tool, action = (part.strip() for part in tool.split(".", 1))
+    return tool, action
+
+
+def tool_refusal(code: str, message: str, **details: Any) -> dict[str, Any]:
+    """Only for requests declined before claiming a business child."""
+    return {
+        "success": False, "verified": False, "status": "not_started",
+        "error_code": code, "message": message, **details,
+    }
+
+
+@contextmanager
+def _pre_dispatch():
+    """Only pre-claim checks can attest that this invocation did not start."""
+    try:
+        yield
+    except XiaoxBindingError as exc:
+        exc.before_dispatch = True
+        raise
 
 
 def _before_dispatch(code, reason):
@@ -364,19 +327,14 @@ class XiaoxToolBridge:
             if (binding.run.metadata["xiaox_runtime"].get("runtime_config") or {}).get("gate_required"):
                 raise XiaoxBindingError("gate_required", "原员工工作空间授权必须恢复后才能执行")
             return
-        from app.utils.operational_errors import RECOVERABLE_ERRORS
-
         try:
             verdict = self.gate(spec.tool_id, spec.action, copy.deepcopy(params))
         except RECOVERABLE_ERRORS as exc:
             raise XiaoxBindingError("gate_denied", "员工工具授权检查失败，未执行") from exc
-        if not isinstance(verdict, dict) or verdict.get("ok") is not True:
-            reason = (
-                str(verdict.get("reason") or "员工工具授权拒绝")
-                if isinstance(verdict, dict)
-                else "员工工具授权结果无效"
-            )
-            raise XiaoxBindingError("gate_denied", reason)
+        if not isinstance(verdict, dict):
+            raise XiaoxBindingError("gate_denied", "员工工具授权结果无效")
+        if verdict.get("ok") is not True:
+            raise XiaoxBindingError("gate_denied", str(verdict.get("reason") or "员工工具授权拒绝"))
 
     @staticmethod
     def _allowed(
@@ -460,7 +418,7 @@ class XiaoxToolBridge:
         )
         from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
-        allowed_actions = binding.metadata.get("allowed_actions")
+        allowed_actions = binding.run.metadata["xiaox_runtime"].get("allowed_actions")
         preferred_actions = preferred_actions or set()
         candidates = None
         scores: dict[str, int] = {}
@@ -566,16 +524,13 @@ class XiaoxToolBridge:
         preferred = {f"{tool}.query" for tool in batches}
         plan = binding.run.metadata.get("runtime_hierarchy")
         actor = binding.context.get("_actor_authorization") or {}
-        if not plan and (actor.get("market_authorization") or {}).get("account_kind") == "admin":
-            # These are ranking hints only. visible_actions still resolves the live actor,
-            # allowed actions, tenant and schema independently for every projection.
-            from app.application.desktop_consent import permits_admin_action
-
-            if permits_admin_action(actor, "computer_status"):
-                preferred.update(("desktop_automation.computer_status", "desktop_automation.computer_observe",
-                                  "desktop_automation.computer_execute"))
-            preferred.update(("market.overview", "delivery.overview", "enterprise_cognition.query", ".".join(OFFICE_ACTION)))
         if not plan:
+            from app.application.desktop_consent import allows
+
+            if allows(actor):
+                preferred.update(f"desktop_automation.computer_{op}" for op in ("status", "observe", "execute"))
+            if (actor.get("market_authorization") or {}).get("account_kind") == "admin":
+                preferred.update(("market.overview", "delivery.overview", "enterprise_cognition.query", ".".join(OFFICE_ACTION)))
             preferred.add("internet_search.query")
         if plan:
             try:
@@ -600,7 +555,7 @@ class XiaoxToolBridge:
             rank_available_employees,
         )
 
-        allowed = binding.metadata.get("allowed_actions")
+        allowed = binding.run.metadata["xiaox_runtime"].get("allowed_actions")
         if allowed is not None and not {"employee.list", "employee.execute"} <= set(allowed):
             return [], None
         try:
@@ -643,7 +598,7 @@ class XiaoxToolBridge:
                         binding, {"tool_id": "employee", "action": "execute", "params": original}
                     )
                 except XiaoxBindingError as exc:
-                    if exc.code not in {"permission_denied", "capability_catalog_unavailable", "capability_not_found"}:
+                    if exc.code not in DISCOVERY_ERRORS:
                         raise
                 else:
                     self._remember_contracts(binding, [spec], task_projection=True)
@@ -746,18 +701,10 @@ class XiaoxToolBridge:
         self, token: str, name: str, result: dict[str, Any]
     ) -> dict[str, Any]:
         """Count protocol-level rejections without dispatching or recording raw inputs."""
-        try:
-            with self._scope(token) as binding:
-                generation = binding.generation
-                self.store.admit_tool_invocation(
-                    binding.run_id, name, {}, generation=generation
-                )
-                self.store.observe_tool_result(
-                    binding.run_id, name, {}, result, generation=generation
-                )
-        except XiaoxBindingError as exc:
-            exc.before_dispatch = True
-            raise
+        with _pre_dispatch(), self._scope(token) as binding:
+            generation = binding.generation
+            self.store.admit_tool_invocation(binding.run_id, name, {}, generation=generation)
+            self.store.observe_tool_result(binding.run_id, name, {}, result, generation=generation)
         return result
 
     def invoke(self, token: str, name: str, arguments: dict[str, Any], *, model_view=False) -> dict[str, Any]:
@@ -841,19 +788,9 @@ class XiaoxToolBridge:
                     arguments = self._prepare_host_read(binding, arguments)
                 except XiaoxBindingError as exc:
                     # No business child has been claimed or dispatched here.
-                    if exc.code not in {
-                        "capability_not_found", "capability_not_projected",
-                        "permission_denied", "capability_catalog_unavailable", "schema_changed",
-                    }:
+                    if exc.code not in CONTRACT_ERRORS:
                         raise
-                    result = {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": exc.code,
-                        "message": str(exc),
-                        "retryable": exc.code == "capability_catalog_unavailable",
-                    }
+                    result = tool_refusal(exc.code, str(exc), retryable=exc.code == "capability_catalog_unavailable")
                     if exc.code == "capability_not_projected" and "original_batch" not in arguments["params"]:
                         self._guide_discovered_read(binding, arguments, result)
                     observe("execute_read", result)
@@ -864,12 +801,7 @@ class XiaoxToolBridge:
                 if name == "task_plan_revise":
                     logger.warning("task_plan_revise rejected run=%s code=%s", binding.run_id, exc.code)
                 # Execution errors can follow dispatch. Do not infer not_started.
-                if exc.before_dispatch or (
-                    name in {"capability_search", "capability_describe"}
-                    and exc.code in {
-                        "capability_not_found", "permission_denied", "capability_catalog_unavailable",
-                    }
-                ):
+                if exc.before_dispatch or (name in {"capability_search", "capability_describe"} and exc.code in DISCOVERY_ERRORS):
                     observe(name, {"success": False, "status": "not_started", "error_code": exc.code})
                 raise
             observe(name, result)
@@ -922,7 +854,9 @@ class XiaoxToolBridge:
             ]
             page = matches[offset:end]
             published = list(page)
-            if employee_spec is not None and employees[offset:end]:
+            employee_page = employees[offset:end]
+            employee_fields = ("employee_id", "label", "description", "allowed_actions", "actions_status")
+            if employee_spec is not None and employee_page:
                 published.append(employee_spec)
             self._remember_contracts(binding, published)
             next_step = ("选中后直接用 execute_action，传 tool_id、action、params，不必再 describe。"
@@ -931,7 +865,7 @@ class XiaoxToolBridge:
                 from app.application.desktop_consent import device_guidance, local_input_session
 
                 hint = device_guidance(binding.context)
-                if hint and binding.metadata.get("allowed_actions") is None:
+                if hint and binding.run.metadata["xiaox_runtime"].get("allowed_actions") is None:
                     entries = self._published_entries(binding.run.metadata["xiaox_runtime"])
                     if canonical_digest(["desktop_automation", "computer_observe"]) in entries:
                         next_step += (
@@ -948,21 +882,13 @@ class XiaoxToolBridge:
                 "total": len(matches),
                 "next_offset": end if end < len(matches) else None,
                 "employees": [
-                    {
-                        key: row[key]
-                        for key in (
-                            "employee_id", "label", "description", "allowed_actions",
-                            "actions_status",
-                        )
-                        if key in row
-                    }
-                    for row in employees[offset:end]
+                    {key: row[key] for key in employee_fields if key in row} for row in employee_page
                 ],
                 "employee_total": len(employees),
                 "employee_next_offset": end if end < len(employees) else None,
                 **(
                     {"employee_execution_contract": capability_contract(employee_spec)}
-                    if employee_spec is not None and employees[offset:end] else {}
+                    if employee_spec is not None and employee_page else {}
                 ),
                 "desktop_navigation": navigation[offset:end],
                 "navigation_next_offset": end if end < len(navigation) else None,
@@ -1038,10 +964,7 @@ class XiaoxToolBridge:
         from app.application.capability_catalog import authorized_tool_specs
         from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
-        raw_tool = str(args.get("tool_id") or args.get("identity") or "").strip()
-        action = str(args.get("action") or "").strip()
-        if not action and "." in raw_tool:
-            raw_tool, action = (part.strip() for part in raw_tool.split(".", 1))
+        raw_tool, action = action_identity(args)
         try:
             spec = get_tool_action_spec(raw_tool, action)
             if spec is None:
@@ -1059,9 +982,8 @@ class XiaoxToolBridge:
         if spec is None or not XiaoxToolBridge._allowed(spec, binding, args.get("params")):
             # Reuse the authoritative denial for an explicit requested operation;
             # no role, tenant, allowlist or projected schema is bypassed.
-            tool = raw_tool
             if isinstance(args.get("params"), dict):
-                denial = actor_tool_denial(tool, action, binding.context, args["params"])
+                denial = actor_tool_denial(raw_tool, action, binding.context, args["params"])
                 if denial:
                     raise XiaoxBindingError(
                         "permission_denied",
@@ -1121,15 +1043,12 @@ class XiaoxToolBridge:
         return params
 
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
-        try:
+        with _pre_dispatch():
             params = self.action_parameters(args)
             spec = self.authorized_action_spec(binding, args)
-        except XiaoxBindingError as exc:
-            exc.before_dispatch = True
-            raise
-        refusal = {"success": False, "verified": False, "status": "not_started"}
         params = coerce_schema_scalars(spec.input_schema, params)
-        if (spec.tool_id, spec.action) == ("employee", "execute") and isinstance(params.get("employee_id"), str):
+        action = spec.tool_id, spec.action
+        if action == ("employee", "execute") and isinstance(params.get("employee_id"), str):
             from app.application.employee_runtime.loader import resolve_employee_identifier
             from app.domain.task_lifecycle.runtime_receipts import employee_relay_request
 
@@ -1139,15 +1058,15 @@ class XiaoxToolBridge:
                 relay = employee_relay_request(binding.run)
                 if relay and employee and resolve_employee_identifier(relay[0]) == employee:
                     params["task"] = relay[1]
-        if (spec.tool_id, spec.action) == ("products", "create") and "unit_price" in params and "price" not in params:
+        if action == ("products", "create") and "unit_price" in params and "price" not in params:
             params = {**{key: value for key, value in params.items() if key != "unit_price"}, "price": params["unit_price"]}
         if (
-            (spec.tool_id, spec.action) == ("shipment_orders", "generate")
+            action == ("shipment_orders", "generate")
             and params.get("unit_name")
             and params.get("purchase_unit") == params["unit_name"]
         ):
             params = {key: value for key, value in params.items() if key != "purchase_unit"}
-        if (spec.tool_id, spec.action) == ("desktop_automation", "computer_execute") and (
+        if action == ("desktop_automation", "computer_execute") and (
             params.get("target") == "desktop"
         ):
             from app.application.agent_runtime.task_complexity import observed_desktop_batch
@@ -1162,7 +1081,7 @@ class XiaoxToolBridge:
                 if sys.platform == "darwin" and "verification" not in params and navigation_assertion(steps) and len(steps) == 3:
                     # Commit the edited location before Return, before freezing approval and deduplication.
                     params["steps"] = [steps[0], steps[1], copy.deepcopy(steps[0]), steps[2]]
-        office = (spec.tool_id, spec.action) == OFFICE_ACTION
+        office = action == OFFICE_ACTION
         if office and set(params) == {"output_format", "prompt", "request"}:
             prompt = params["prompt"]
             if params["output_format"] == "docx" and isinstance(prompt, str) and not binding.context.get("parent_run_id"):
@@ -1189,22 +1108,18 @@ class XiaoxToolBridge:
             try:
                 draft_proposal(params)
             except ValueError as exc:
-                return {**refusal, "error_code": "invalid_arguments", "message": str(exc) + "。" + WORD_DRAFT_HINT}
+                return tool_refusal("invalid_arguments", str(exc) + "。" + WORD_DRAFT_HINT)
         args["params"] = params
         if args.get("schema_digest") is None:
             digest = self._published_digest(binding, spec, args)
             if digest != spec.schema_digest:
-                return {
-                    **refusal,
-                    "error_code": "schema_changed" if digest else "contract_not_published",
-                    "message": (
-                        "当前授权能力契约已变化，请重新 capability_describe 获取最新契约；本次未执行。"
-                        if digest
-                        else "工具契约尚未在本任务发布（这不代表员工包未安装或不存在），本次未执行。"
-                        "请先调用 capability_describe(tool_id, action) 并等其返回后，再重试本次调用。"
-                    ),
-                    "retryable": False,
-                }
+                return tool_refusal(
+                    "schema_changed" if digest else "contract_not_published",
+                    "当前授权能力契约已变化，请重新 capability_describe 获取最新契约；本次未执行。"
+                    if digest else "工具契约尚未在本任务发布（这不代表员工包未安装或不存在），本次未执行。"
+                    "请先调用 capability_describe(tool_id, action) 并等其返回后，再重试本次调用。",
+                    retryable=False,
+                )
             args["schema_digest"] = digest
         if args.get("call_id") is None:
             args["call_id"] = self._host_call_id(
@@ -1226,16 +1141,9 @@ class XiaoxToolBridge:
         if blocked:
             # Refuse before claiming the call, so plan mode cannot mint a child task
             # or an approval that a later turn could resume.
-            return {
-                **refusal,
-                "error_code": "execution_mode_plan_blocked",
-                "message": blocked,
-            }
-        try:
+            return tool_refusal("execution_mode_plan_blocked", blocked)
+        with _pre_dispatch():
             self._check_schema(spec, args)
-        except XiaoxBindingError as exc:
-            exc.before_dispatch = True
-            raise
         validation = validate_tool_call(
             spec.tool_id, spec.action, params, resolved_spec=spec, require_exact_input=True
         )
@@ -1245,16 +1153,12 @@ class XiaoxToolBridge:
             # diagnostics only on rejection, not on every successful call.
             violation = action_schema_violation(spec, params)
             error_code = validation.error_code or "schema_validation_failed"
-            return {
-                **refusal,
-                "error_code": error_code,
-                "message": (
-                    "参数未通过校验，请按当前 input_schema 修正。"
-                    if error_code == "schema_validation_failed"
-                    else validation.message
-                ),
+            return tool_refusal(
+                error_code,
+                "参数未通过校验，请按当前 input_schema 修正。"
+                if error_code == "schema_validation_failed" else validation.message,
                 **({"schema_violation": violation} if violation else {}),
-            }
+            )
         # The shared validator returns the exact execution payload, including
         # established scalar/array normalizations, not a domain-only projection.
         assert validation.normalized_params is not None
@@ -1264,16 +1168,9 @@ class XiaoxToolBridge:
             from app.application.aiopen.agent_bridge import inline_verification
 
             if not inline_verification(params):
-                return {
-                    **refusal,
-                    "error_code": "verification_required",
-                    "message": "请先提供同 session_id 的明确 verification 后置条件；本次未执行。",
-                }
-        try:
+                return tool_refusal("verification_required", "请先提供同 session_id 的明确 verification 后置条件；本次未执行。")
+        with _pre_dispatch():
             self._check_gate(binding, spec, params)
-        except XiaoxBindingError as exc:
-            exc.before_dispatch = True
-            raise
         call_id = args.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
@@ -1298,13 +1195,13 @@ class XiaoxToolBridge:
             safe_read = True
         review, approval_preview = {}, ""
         isolated_artifact = False
-        if (spec.tool_id, spec.action) == ("super_employee", "develop"):
+        if action == ("super_employee", "develop"):
             from app.application.super_employee.engineering_action import (
                 engineering_approval_preview,
             )
 
             approval_preview = engineering_approval_preview(params)
-        if (spec.tool_id, spec.action) == ("employee", "execute"):
+        if action == ("employee", "execute"):
             from app.application.agent_orchestrator.verification_development import (
                 trusted_development_reader,
             )
@@ -1335,38 +1232,26 @@ class XiaoxToolBridge:
                 try:
                     reviewed, changes = review_workbook_write(params, context)
                 except WorkbookFormulaSyntaxError as exc:
-                    return {
-                        **refusal,
-                        "error_code": "workbook_formula_syntax_invalid",
-                        "field_path": exc.field_path,
-                        "message": "工作簿公式未通过语法校验；请修正指定写入项后重试。",
-                    }
+                    return tool_refusal(
+                        "workbook_formula_syntax_invalid", "工作簿公式未通过语法校验；请修正指定写入项后重试。",
+                        field_path=exc.field_path,
+                    )
                 except WorkbookPlanError as exc:
-                    return {
-                        **refusal,
-                        "error_code": "workbook_plan_invalid",
-                        "message": str(exc),
-                    }
+                    return tool_refusal("workbook_plan_invalid", str(exc))
                 except (OSError, ValueError):
-                    return {
-                        **refusal,
-                        "error_code": "workbook_plan_review_failed",
-                        "message": "无法在原工作簿中核验这份计划。请检查附件和相应工作表范围。",
-                    }
+                    return tool_refusal("workbook_plan_review_failed", "无法在原工作簿中核验这份计划。请检查附件和相应工作表范围。")
                 review[WORKBOOK_WRITE_REVIEW] = reviewed
                 isolated_artifact = True
                 if changes and str(context.get("chat_approval_mode") or "").strip() in {"auto", "full"}:
-                    return {
-                        **refusal,
-                        "error_code": "workbook_manual_approval_required",
-                        "message": "计划会修改原始数据。请保留这些原值，或由用户切换到手动审批后核对变更。",
-                        "required_approval": "manual",
-                        "change_count": len(changes),
-                        "changes": [
+                    return tool_refusal(
+                        "workbook_manual_approval_required",
+                        "计划会修改原始数据。请保留这些原值，或由用户切换到手动审批后核对变更。",
+                        required_approval="manual", change_count=len(changes),
+                        changes=[
                             {key: change[key] for key in ("sheet", "ref", "source_ref", "kind")}
                             for change in changes[:20]
                         ],
-                    }
+                    )
                 if changes:
                     approval_preview = "确认工作簿数据修改\n" + "\n".join(
                         f"{change['sheet']} · {change['ref']}  "
@@ -1410,7 +1295,7 @@ class XiaoxToolBridge:
             isolated_artifact=isolated_artifact,
             # employee.context is read-only but runs an employee model and its verifier.
             parallel_read=host_read_eligible(spec)
-            and (spec.tool_id, spec.action) != ("employee", "context")
+            and action != ("employee", "context")
             and (
                 spec.cost_units == 0
                 or (

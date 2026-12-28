@@ -1,7 +1,7 @@
 part of 'chat_screen.dart';
 
 // _ChatScreenState 的最底层基类：持有全部状态字段与消息编辑/分支解析等低层方法。
-abstract class _ChatStateHelpers extends State<ChatScreen> {
+abstract class _ChatStateHelpers extends State<ChatScreen> with ReplyReadout<ChatScreen> {
   String get _flyerMeId => 'me';
 
   late List<ChatMessage> _messages;
@@ -213,6 +213,10 @@ abstract class _ChatStateHelpers extends State<ChatScreen> {
     final index = _messages.indexWhere((message) => message.id == messageId);
     if (index < 0) return;
     final current = _messages[index];
+    if (status == ChatDeliveryStatus.sent && current.role == ChatRole.assistant &&
+        current.status != ChatDeliveryStatus.sent && _chatForeground && _chatScopeCurrent) {
+      unawaited(readNew(messageId, [(id: messageId, text: body)]));
+    }
     _messages[index] = ChatMessage(
       id: current.id,
       conversationId: current.conversationId,

@@ -1456,9 +1456,24 @@ async function downloadCandidate(index: number) {
   <section class="reviewed-template reviewed-template--chatlike" aria-label="数据对接导入">
     <div class="elt-intake-feed" aria-live="polite">
       <div v-if="!files.length && !classifications.length" class="elt-intake-empty">
-        <p class="elt-intake-empty__title">上传文件，挑选模板</p>
-        <p>把文件拖到底部对话框，也可输入整理要求；点「开始处理」后直接处理，在页面内核对候选模板。</p>
-        <p class="elt-quiet">已保存的模板请到「模板库」查看管理。</p>
+        <p class="elt-intake-empty__title">上传业务文件，交给 AI 整理</p>
+        <div
+          role="button"
+          tabindex="0"
+          class="elt-intake-dropzone"
+          :class="{ 'elt-intake-dropzone--over': composerDragOver }"
+          @click="openFilePicker"
+          @keydown.enter.prevent="openFilePicker"
+          @keydown.space.prevent="openFilePicker"
+          @dragenter="onComposerDragEnter"
+          @dragover="onComposerDragOver"
+          @dragleave="onComposerDragLeave"
+          @drop="onComposerDrop"
+        >
+          <i class="fa fa-cloud-upload" aria-hidden="true"></i>
+          <strong>{{ composerDragOver ? '松开鼠标即可加入文件' : '拖拽文件到这里，或点击选择文件' }}</strong>
+          <span>支持 .xlsx / .xls / .docx，也可直接添加整个文件夹</span>
+        </div>
       </div>
       <div v-if="files.length" class="elt-bubble elt-bubble--user">
         已选择 {{ files.length }} 个文件：{{ files.map((item) => item.name).join('、') }}
@@ -1943,16 +1958,48 @@ async function downloadCandidate(index: number) {
 }
 .elt-intake-empty {
   margin: auto;
-  max-width: 28rem;
+  max-width: 34rem;
   text-align: center;
   color: var(--xc-color-text-secondary);
   padding: 2rem 1rem;
 }
 .elt-intake-empty__title {
-  margin: 0 0 0.5rem;
+  margin: 0 0 1rem;
   font-size: 1.15rem;
   color: var(--xc-color-text);
   font-weight: 600;
+}
+.elt-intake-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 2.25rem 1.25rem;
+  border: 2px dashed var(--xc-color-border, #cbd5e1);
+  border-radius: 14px;
+  background: var(--xc-color-surface, #fff);
+  color: var(--xc-color-text);
+  cursor: pointer;
+  font: inherit;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.elt-intake-dropzone:hover,
+.elt-intake-dropzone--over {
+  border-color: var(--xc-color-primary, #1677ff);
+  background: rgba(22, 119, 255, 0.05);
+}
+.elt-intake-dropzone i {
+  font-size: 1.8rem;
+  color: var(--xc-color-primary, #1677ff);
+}
+.elt-intake-dropzone strong {
+  font-size: 0.98rem;
+}
+.elt-intake-dropzone span {
+  font-size: 0.8rem;
+  color: var(--xc-color-muted);
 }
 .elt-quiet { color: var(--xc-color-muted); font-size: 13px; }
 .elt-bubble {
@@ -2018,6 +2065,7 @@ async function downloadCandidate(index: number) {
 .elt-composer {
   position: sticky;
   bottom: 0;
+  margin-right: 5rem;
   display: grid;
   grid-template-columns: auto 1fr auto;
   grid-template-areas:

@@ -8,9 +8,11 @@ import json
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from enum import IntEnum
 from typing import Any
+
+from xcagi_core import validate_event_payload
 
 
 class EventPriority(IntEnum):
@@ -224,6 +226,66 @@ class NeuroEvent:
             return NotImplemented
         # 优先级数值小的排在前面
         return self.priority.value < other.priority.value
+
+
+class ValidatedEvent(NeuroEvent):
+    """Check the declared payload after NeuroEvent has merged keyword fields."""
+
+    event_type: str
+    priority: EventPriority
+    _fields: tuple[str, ...] = ()
+    _any_of = False
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        event_type: str | None = None,
+        priority: EventPriority | None = None,
+        metadata: EventMetadata | None = None,
+        *,
+        source: str | None = None,
+        correlation_id: str | None = None,
+        preserve_queue_identity: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        if source is not None or correlation_id is not None:
+            metadata = metadata or EventMetadata()
+            if source is not None:
+                metadata.source = source
+            if correlation_id is not None:
+                metadata.correlation_id = correlation_id
+        super().__init__(
+            event_type=event_type or self.event_type,
+            payload=payload,
+            priority=priority or self.priority,
+            metadata=metadata,
+            preserve_queue_identity=preserve_queue_identity,
+            **kwargs,
+        )
+        self._validate_payload()
+
+    def _validate_payload(self) -> None:
+        validate_event_payload(type(self).__name__, self.payload, self._fields, self._any_of)
+
+
+@dataclass(kw_only=True)
+class DeclaredEvent(ValidatedEvent):
+    """Retain positional event_type and priority. Queue inputs are not dataclass fields."""
+
+    payload: InitVar[dict[str, Any] | None] = None
+    metadata: InitVar[EventMetadata | None] = None
+    preserve_queue_identity: InitVar[bool] = False
+
+    def __post_init__(self, payload=None, metadata=None, preserve_queue_identity=False):
+        if payload is None and self.payload is not None:
+            # Revalidation of an existing payload must not mint a new queue identity.
+            self._validate_payload()
+            return
+        super().__init__(
+            payload if payload is not None else {},
+            metadata=metadata,
+            preserve_queue_identity=preserve_queue_identity,
+        )
 
 
 class DomainEvent(NeuroEvent):

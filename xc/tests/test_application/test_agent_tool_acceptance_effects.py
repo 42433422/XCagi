@@ -752,10 +752,9 @@ def test_trace_handoff_and_audit_isolation(business, local_tools):
         ),
         runtime_context=_ctx(actor, task_id="secret"),
     )
-    started = next(event for event in secret_run.events if event.event_type == "tool.started")
-    assert started.data["params"]["password"] == "***"
-    assert started.data["params"]["api_key"] == "***"
-    assert "p@ss" not in str(started.data)
+    _assert_preflight_blocked(secret_run)
+    assert "additionalProperties" in secret_run.error
+    assert not any(event.event_type == "tool.started" for event in secret_run.events)
 
     child_b = orchestrator.start_employee_handoff(
         run,
@@ -770,7 +769,15 @@ def test_trace_handoff_and_audit_isolation(business, local_tools):
     _assert_preflight_blocked(child_b, code="tool_permission_denied")
     assert child_b.error == "AI 员工未被授权调用该工具"
 
-    _approved_write(orchestrator, actor, "create", {"customer_name": "VISIBLE"}, task_id="visible")
+    payload = {"customer_name": "VISIBLE", "password": "p@ss", "api_key": "sk-live"}
+    write = _approved_write(orchestrator, actor, "create", payload, task_id="visible")
+    assert write.status == "completed", write.error
+    started = next(event for event in write.events if event.event_type == "tool.started")
+    assert started.data["params"]["payload"]["password"] == "***"
+    assert started.data["params"]["payload"]["api_key"] == "***"
+    assert "p@ss" not in str(started.data)
+    assert "sk-live" not in str(started.data)
+
     child_c = orchestrator.start_employee_handoff(
         run,
         employee_id="employee-c",

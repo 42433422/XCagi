@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from threading import Event
 from typing import Any
 
+from xcagi_core import approved_risk, read_retry_allowed, repair_limit
+
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
@@ -52,7 +54,7 @@ def _live_full_scope(context: dict[str, Any], step: AgentStep) -> str | None:
             if (
                 actor.tier != "enterprise"
                 or not actor.tenant_id
-                or str(actor.tenant_id) != context.get("tenant_id")
+                or str(actor.tenant_id) != str(context.get("tenant_id") or "")
                 or market.get("account_kind") not in {"", "enterprise"}
                 or market.get("impersonating_owner_id") is not None
             ):
@@ -103,6 +105,13 @@ def _requires_frozen_parameters(
 _MAX_REPAIR_ATTEMPTS = 4
 
 
+def _first_dict(source: dict, *keys: str) -> dict | None:
+    for key in keys:
+        if isinstance(value := source.get(key), dict):
+            return value
+    return None
+
+
 class RunRepair:
     def __init__(
         self,
@@ -127,119 +136,96 @@ class RunRepair:
         if tokens or steps:
             # Native execution owns these counters, including retries.
             return False
-        if self.requires_reconciliation(run, step):
+        if self.requires_reconciliation(run, step) or not self.can_auto_execute(step):
             return False
-        if not self.can_auto_execute(step):
-            return False
-        sources = self.repair_sources(run, runtime_context)
-        automatic = not any(
-            self.repair_override_for_step(step, overrides) is not None for _, overrides in sources
-        )
-        if automatic:
+        previous = None
+        for source_name, overrides in self.repair_sources(run, runtime_context):
+            override = self.repair_override_for_step(step, overrides)
+            if override is not None:
+                break  # An explicit opt-out also owns this step.
+        else:
+            source_name = "tool_spec.automatic_retry"
             override = self._automatic_read_retry(run, step, runtime_context)
             if override is None:
                 return False
-            sources.append(("tool_spec.automatic_retry", {step.node_id: override}))
-        previous = copy.deepcopy(run) if automatic else None
-        for source_name, overrides in sources:
-            override = self.repair_override_for_step(step, overrides)
-            if override is None:
-                continue
-            limit = min(
-                _MAX_REPAIR_ATTEMPTS,
-                self.coerce_positive_int(override.get("max_attempts"))
-                or step.max_repair_attempts
-                or 1,
-            )
-            limit = self._limit_from_tool_spec(step, limit)
-            if limit <= 0 or len(step.repair_history) >= limit:
-                return False
-            params_patch = self.params_patch_from_repair(override)
-            retry_without_patch = bool(
-                override.get("retry") or override.get("retry_without_param_change")
-            )
-            if not params_patch and (not retry_without_patch):
-                return False
-            previous_params = copy.deepcopy(step.params)
-            candidate_params = copy.deepcopy(previous_params)
-            if params_patch:
-                candidate_params.update(copy.deepcopy(params_patch))
-                if candidate_params != previous_params and _requires_frozen_parameters(
-                    run, runtime_context, repository=self.repository
-                ):
-                    return False
-                validation = self.dependencies.validate(step.tool_id, step.action, candidate_params)
-                if not validation.ok:
-                    run.add_event(
-                        "step.repair_rejected",
-                        "受控修复未通过 ToolSpec 校验",
-                        {
-                            "step_id": step.step_id,
-                            "node_id": step.node_id,
-                            "tool_id": step.tool_id,
-                            "action": step.action,
-                            "error_code": validation.error_code,
-                            "message": validation.message,
-                        },
-                    )
-                    return False
-            if previous_params == candidate_params and (not retry_without_patch):
-                return False
-            step.params = candidate_params
-            repair_record = {
-                "attempt_count": step.attempt_count,
-                "source": source_name,
-                "error": step.error,
-                "params_patch": params_patch,
-                "previous_params": previous_params,
-                "next_params": copy.deepcopy(step.params),
-                "reason": str(override.get("reason") or override.get("message") or ""),
-            }
-            if automatic:
-                repair_record["deadline_at"] = override["deadline_at"]
-            step.repair_history.append(repair_record)
-            step.status = "pending"
-            step.output = {}
-            step.error = ""
-            run.status = "retrying"
-            self.usage.refresh_repair_metadata(run)
-            run.add_event(
-                "step.repair_applied",
-                f"步骤 {step.node_id} 已应用受控修复",
-                {
-                    "step_id": step.step_id,
-                    "node_id": step.node_id,
-                    "tool_id": step.tool_id,
-                    "action": step.action,
-                    "source": source_name,
-                    "attempt_count": step.attempt_count,
-                    "repair_count": len(step.repair_history),
-                    "params_patch": params_patch,
-                },
-            )
-            run.add_event(
-                "step.retry_scheduled",
-                f"步骤 {step.node_id} 将按修复参数重试",
-                {
-                    "step_id": step.step_id,
-                    "node_id": step.node_id,
-                    "tool_id": step.tool_id,
-                    "action": step.action,
-                    "attempt_count": step.attempt_count + 1,
-                    "max_repair_attempts": limit,
-                },
-            )
-            if previous is not None:
-                if not self.repository.save_if_unchanged(run, previous):
-                    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+            previous = copy.deepcopy(run)
 
-                    current = self.repository.get(run.run_id) or previous
-                    run.__dict__.update(copy.deepcopy(current.__dict__))
-                    raise WorkerLeaseLost("original read changed before automatic retry checkpoint")
-            else:
-                self.repository.save(run)
-            return True
-        return False
+        requested = self.coerce_positive_int(override.get("max_attempts"))
+        limit = self._limit_from_tool_spec(step, requested or step.max_repair_attempts or 1)
+        if len(step.repair_history) >= limit:
+            return False
+        identity = {key: getattr(step, key) for key in ("step_id", "node_id", "tool_id", "action")}
+        params_patch = self.params_patch_from_repair(override)
+        retry_without_patch = bool(
+            override.get("retry") or override.get("retry_without_param_change")
+        )
+        if not params_patch and not retry_without_patch:
+            return False
+        previous_params = copy.deepcopy(step.params)
+        candidate_params = copy.deepcopy(previous_params)
+        if params_patch:
+            candidate_params.update(copy.deepcopy(params_patch))
+            if candidate_params != previous_params and _requires_frozen_parameters(
+                run, runtime_context, repository=self.repository
+            ):
+                return False
+            validation = self.dependencies.validate(step.tool_id, step.action, candidate_params)
+            if not validation.ok:
+                run.add_event(
+                    "step.repair_rejected",
+                    "受控修复未通过 ToolSpec 校验",
+                    {**identity, "error_code": validation.error_code, "message": validation.message},
+                )
+                return False
+        if previous_params == candidate_params and not retry_without_patch:
+            return False
+        step.params = candidate_params
+        repair_record = {
+            "attempt_count": step.attempt_count,
+            "source": source_name,
+            "error": step.error,
+            "params_patch": params_patch,
+            "previous_params": previous_params,
+            "next_params": copy.deepcopy(step.params),
+            "reason": str(override.get("reason") or override.get("message") or ""),
+        }
+        if previous is not None:
+            repair_record["deadline_at"] = override["deadline_at"]
+        step.repair_history.append(repair_record)
+        step.status = "pending"
+        step.output = {}
+        step.error = ""
+        run.status = "retrying"
+        self.usage.refresh_repair_metadata(run)
+        run.add_event(
+            "step.repair_applied",
+            f"步骤 {step.node_id} 已应用受控修复",
+            {
+                **identity,
+                "source": source_name,
+                "attempt_count": step.attempt_count,
+                "repair_count": len(step.repair_history),
+                "params_patch": params_patch,
+            },
+        )
+        run.add_event(
+            "step.retry_scheduled",
+            f"步骤 {step.node_id} 将按修复参数重试",
+            {
+                **identity,
+                "attempt_count": step.attempt_count + 1,
+                "max_repair_attempts": limit,
+            },
+        )
+        if previous is None:
+            self.repository.save(run)
+        elif not self.repository.save_if_unchanged(run, previous):
+            from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+
+            current = self.repository.get(run.run_id) or previous
+            run.__dict__.update(copy.deepcopy(current.__dict__))
+            raise WorkerLeaseLost("original read changed before automatic retry checkpoint")
+        return True
 
     def _automatic_read_retry(
         self, run: AgentRun, step: AgentStep, context: dict[str, Any]
@@ -258,31 +244,21 @@ class RunRepair:
         from app.infrastructure.llm.retry_policy import retry_delay
 
         spec = self.dependencies.action_spec(step.tool_id, step.action)
-        error_code = str(step.output.get("error_code") or "")
-        pre_dispatch_retryable = error_code in {
-            "tool_rate_limited",
-            "tool_concurrency_limited",
-            "tool_admission_timeout",
-        } and step.output.get("execution_status") == "not_started"
-        transient_retryable = (
-            step.output.get("failure_category") == "transient"
-            and error_code
-            in {
-                "tool_unavailable",
-                "tool_rate_limited",
-                "tool_concurrency_limited",
-                "tool_admission_timeout",
-            }
-        )
+        output = step.output
+        code = str(output.get("error_code") or "")
         if (
             spec is None
             or run.status not in {"running", "retrying"}
             or step.status != "failed"
-            or not spec.read_only
-            or not spec.idempotent
-            or spec.risk != "low"
-            or step.output.get("retryable") is not True
-            or not (transient_retryable or pre_dispatch_retryable)
+            or not read_retry_allowed(
+                code if code.isascii() else "",
+                output.get("failure_category") == "transient",
+                output.get("execution_status") == "not_started",
+                output.get("retryable") is True,
+                bool(spec.read_only),
+                bool(spec.idempotent),
+                spec.risk == "low",
+            )
             or step.attempt_count >= DEFAULT_MAX_ATTEMPTS
             or self._limit_from_tool_spec(step, DEFAULT_MAX_ATTEMPTS - 1) <= 0
         ):
@@ -304,11 +280,9 @@ class RunRepair:
                     deadline = min(deadline, float(value))
         except (TypeError, ValueError, KeyError, OverflowError):
             return None
-        retry_after_raw = (
-            step.output.get("retry_after_seconds")
-            if step.output.get("retry_after_seconds") is not None
-            else step.output.get("retry_after")
-        )
+        retry_after_raw = output.get("retry_after_seconds")
+        if retry_after_raw is None:
+            retry_after_raw = output.get("retry_after")
         delay = retry_delay(step.attempt_count, str(retry_after_raw or ""))
         if delay > 5.0:
             # A long provider cooldown belongs to the existing queue/dependency
@@ -330,24 +304,22 @@ class RunRepair:
                 and actor_tool_denial(step.tool_id, step.action, context, step.params) is None
             )
 
-        if not permitted():
+        def original_read() -> bool:
+            recheck_worker_claim()
+            current = self.repository.get(run.run_id)
+            if current is None:
+                return False
+            self._require_original_read(run, current)
+            return True
+
+        if not permitted() or not original_read():
             return None
-        recheck_worker_claim()
-        original = self.repository.get(run.run_id)
-        if original is None:
-            return None
-        self._require_original_read(run, original)
         lifetime = current_lifetime.get()
         stopped = lifetime.stopped if lifetime is not None else Event()
         if stopped.wait(delay):
             return None
         delay = 0.0
-        recheck_worker_claim()
-        current = self.repository.get(run.run_id)
-        if current is None:
-            return None
-        self._require_original_read(run, current)
-        if not permitted():
+        if not original_read() or not permitted():
             return None
         return {
             "retry": True,
@@ -376,86 +348,57 @@ class RunRepair:
     @staticmethod
     def coerce_positive_int(value: Any) -> int:
         try:
-            parsed = int(value or 0)
+            return max(int(value or 0), 0)
         except (TypeError, ValueError):
             return 0
-        return max(parsed, 0)
 
     def _limit_from_tool_spec(self, step: AgentStep, limit: int) -> int:
         """Cap existing repair ownership; never create another retry loop/counter."""
-        if limit <= 0 or len(step.repair_history) >= limit:
+        limit = min(_MAX_REPAIR_ATTEMPTS, limit)
+        if len(step.repair_history) >= limit:
             return 0
         spec = self.dependencies.action_spec(step.tool_id, step.action)
         if spec is None:
             return limit
         policy = spec.retry
-        if not isinstance(policy, dict):
-            return 0
-        total = policy.get("max_attempts", 0)
-        # Only the historical integer zero means unspecified. Malformed explicit
-        # server policies fail closed, without coercing booleans or fractions.
-        if type(total) is not int or total < 0:
-            return 0
-        if total == 0:
-            return limit
-        if step.attempt_count >= total:
-            return 0
-        return min(limit, total - 1)
+        total = policy.get("max_attempts", 0) if isinstance(policy, dict) else None
+        return repair_limit(limit, step.attempt_count, total)
 
     def apply_repair_policy(self, run: AgentRun, plan_metadata: dict[str, Any]) -> None:
-        repair_policy = plan_metadata.get("repair_policy")
-        repair_policy = repair_policy if isinstance(repair_policy, dict) else {}
+        repair_policy = _first_dict(plan_metadata, "repair_policy") or {}
         global_limit = self.coerce_positive_int(
             repair_policy.get("max_attempts") or plan_metadata.get("max_repair_attempts")
         )
-        overrides = plan_metadata.get("repair_overrides")
-        overrides = overrides if isinstance(overrides, dict) else {}
+        overrides = _first_dict(plan_metadata, "repair_overrides") or {}
         for step in run.steps:
-            node_policy = repair_policy.get(step.node_id)
-            node_policy = node_policy if isinstance(node_policy, dict) else {}
+            node_policy = _first_dict(repair_policy, step.node_id) or {}
             node_limit = self.coerce_positive_int(node_policy.get("max_attempts"))
             has_override = self.repair_override_for_step(step, overrides) is not None
             step.max_repair_attempts = self._limit_from_tool_spec(
-                step,
-                min(
-                    _MAX_REPAIR_ATTEMPTS,
-                    node_limit or global_limit or (1 if has_override else 0),
-                ),
+                step, node_limit or global_limit or int(has_override)
             )
 
     @staticmethod
     def repair_override_for_step(
         step: AgentStep, overrides: dict[str, Any]
     ) -> dict[str, Any] | None:
-        keys = (step.node_id, f"{step.tool_id}.{step.action}", step.tool_id)
-        for key in keys:
-            candidate = overrides.get(key)
-            if isinstance(candidate, dict):
-                return candidate
-        return None
+        return _first_dict(overrides, step.node_id, f"{step.tool_id}.{step.action}", step.tool_id)
 
     def repair_sources(
         self, run: AgentRun, runtime_context: dict[str, Any]
     ) -> list[tuple[str, dict[str, Any]]]:
         plan_meta = dict((run.metadata.get("plan") or {}).get("metadata") or {})
-        sources: list[tuple[str, dict[str, Any]]] = []
-        for source_name, container in (
-            ("plan.metadata", plan_meta),
-            ("runtime_context", dict(runtime_context or {})),
-        ):
-            for key in ("repair_overrides", "agent_repair_overrides"):
-                overrides = container.get(key)
-                if isinstance(overrides, dict):
-                    sources.append((f"{source_name}.{key}", overrides))
-        return sources
+        sources = ("plan.metadata", plan_meta), ("runtime_context", dict(runtime_context or {}))
+        return [
+            (f"{name}.{key}", overrides)
+            for name, container in sources
+            for key in ("repair_overrides", "agent_repair_overrides")
+            if isinstance(overrides := container.get(key), dict)
+        ]
 
     @staticmethod
     def params_patch_from_repair(override: dict[str, Any]) -> dict[str, Any]:
-        for key in ("params", "set_params", "patch_params"):
-            candidate = override.get(key)
-            if isinstance(candidate, dict):
-                return dict(candidate)
-        return {}
+        return dict(_first_dict(override, "params", "set_params", "patch_params") or {})
 
     @staticmethod
     def auto_execution_decision(
@@ -521,24 +464,11 @@ class RunRepair:
             )
         except ProhibitedActionError:
             return None
-        if session_input and decision.decision != "auto_approve":
-            return None
-        if decision.decision == "blocked" or not decision.allowed or decision.requires_confirmation:
-            return None
-        if waiting_continuation and (
-            decision.decision not in {"allow", "auto_approve"}
-            or decision.risk_level not in {RiskLevel.LOW, RiskLevel.MEDIUM}
+        if not approved_risk(
+            decision.decision, bool(decision.allowed), bool(decision.requires_confirmation),
+            decision.risk_level.value, parse_risk_level(step.risk, default=RiskLevel.MEDIUM).value,
+            session_input, waiting_continuation,
         ):
-            return None
-        rank = {
-            RiskLevel.LOW: 0,
-            RiskLevel.MEDIUM: 1,
-            RiskLevel.HIGH: 2,
-            RiskLevel.BLOCKED: 3,
-        }
-        declared = parse_risk_level(step.risk, default=RiskLevel.MEDIUM)
-        if rank[decision.risk_level] < rank[declared]:
-            # 登记风险低于步骤声明风险时保持等待，避免自动审批降低门槛。
             return None
         return {
             "decision": "auto_approved",

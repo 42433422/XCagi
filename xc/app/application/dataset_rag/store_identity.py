@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from xcagi_core import unique_json_object as _pairs
+
 MAX_STORE_BYTES = 128 * 1024 * 1024
 
 
@@ -32,14 +34,6 @@ def valid_store_id(value: Any) -> bool:
     except (ValueError, AttributeError):
         return False
 
-
-def _pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
 
 
 def _constant(_value):

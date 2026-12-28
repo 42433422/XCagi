@@ -6,118 +6,76 @@ Auth 领域事件定义
 
 from dataclasses import dataclass
 
-from app.neuro_bus.events.events_base import EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import DeclaredEvent, EventPriority
 
 
 @dataclass
-class UserLoginEvent(NeuroEvent):
+class UserLoginEvent(DeclaredEvent):
     """用户登录事件"""
 
     event_type: str = "auth.user_login"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["user_id", "login_method", "ip_address"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"UserLoginEvent 缺少必要字段: {field}")
+    _fields = ("user_id", "login_method", "ip_address")
 
 
 @dataclass
-class UserLogoutEvent(NeuroEvent):
+class UserLogoutEvent(DeclaredEvent):
     """用户登出事件"""
 
     event_type: str = "auth.user_logout"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "user_id" not in self.payload:
-            raise ValueError("UserLogoutEvent 缺少必要字段: user_id")
+    _fields = ("user_id",)
 
 
 @dataclass
-class UserRegisteredEvent(NeuroEvent):
+class UserRegisteredEvent(DeclaredEvent):
     """用户注册事件"""
 
     event_type: str = "auth.user_registered"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["user_id", "username", "registration_source"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"UserRegisteredEvent 缺少必要字段: {field}")
+    _fields = ("user_id", "username", "registration_source")
 
 
 @dataclass
-class UserPasswordChangedEvent(NeuroEvent):
+class UserPasswordChangedEvent(DeclaredEvent):
     """用户密码变更事件"""
 
     event_type: str = "auth.password_changed"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "user_id" not in self.payload:
-            raise ValueError("UserPasswordChangedEvent 缺少必要字段: user_id")
+    _fields = ("user_id",)
 
 
 @dataclass
-class UserPermissionGrantedEvent(NeuroEvent):
+class UserPermissionGrantedEvent(DeclaredEvent):
     """用户权限授予事件"""
 
     event_type: str = "auth.permission_granted"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["user_id", "permission", "granted_by"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"UserPermissionGrantedEvent 缺少必要字段: {field}")
+    _fields = ("user_id", "permission", "granted_by")
 
 
 @dataclass
-class UserPermissionRevokedEvent(NeuroEvent):
+class UserPermissionRevokedEvent(DeclaredEvent):
     """用户权限撤销事件"""
 
     event_type: str = "auth.permission_revoked"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["user_id", "permission", "revoked_by"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"UserPermissionRevokedEvent 缺少必要字段: {field}")
+    _fields = ("user_id", "permission", "revoked_by")
 
 
 @dataclass
-class LoginFailedEvent(NeuroEvent):
+class LoginFailedEvent(DeclaredEvent):
     """登录失败事件"""
 
     event_type: str = "auth.login_failed"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["username", "reason", "ip_address"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"LoginFailedEvent 缺少必要字段: {field}")
+    _fields = ("username", "reason", "ip_address")
 
 
 @dataclass
-class TokenRefreshedEvent(NeuroEvent):
+class TokenRefreshedEvent(DeclaredEvent):
     """Token 刷新事件"""
 
     event_type: str = "auth.token_refreshed"
     priority: EventPriority = EventPriority.LOW
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "user_id" not in self.payload:
-            raise ValueError("TokenRefreshedEvent 缺少必要字段: user_id")
+    _fields = ("user_id",)

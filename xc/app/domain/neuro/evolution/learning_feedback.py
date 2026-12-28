@@ -17,6 +17,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from xcagi_core import feedback_preference
+
 from app.neuro_bus.routing.routing_log import append_routing_decision
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -38,17 +40,8 @@ class FeedbackEvent:
 
     def reward(self) -> float:
         """Legacy preference score only; never an independently verified reward."""
-        if self.kind == "user_correction":
-            # 纠错：失败样本给低 reward，纠正成功给高 reward
-            base = 0.9 if self.success else 0.1
-        elif self.kind == "task_outcome":
-            base = 0.85 if self.success else 0.2
-        else:  # sla_hit
-            hit = self.sla_hit if self.sla_hit is not None else self.success
-            base = 0.7 if hit else 0.3
-        # 置信度微调（不超过边界）
-        adj = max(-0.1, min(0.1, (self.confidence - 0.5) * 0.2))
-        return max(0.0, min(1.0, base + adj))
+        hit = None if self.sla_hit is None else bool(self.sla_hit)
+        return feedback_preference(self.kind, bool(self.success), self.confidence, hit)
 
 
 def record_learning_feedback(event: FeedbackEvent) -> dict[str, Any]:

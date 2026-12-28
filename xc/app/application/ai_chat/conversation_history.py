@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app.application.ai_chat.chat_delivery_validation import redact_chat_text
 from app.application.ai_chat.queued_chat_delivery import (
     chat_result_consistent,
     metered_delivery,
@@ -34,10 +35,6 @@ QUEUE_CONTROL_MESSAGES = {
     "unknown": "原任务已停止，执行结果仍待核对，请勿重复提交。",
 }
 
-_SECRET_TEXT = re.compile(
-    r"(?i)(\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passwd|secret|密码|口令)\b\s*[:=]\s*)([^\s,;]+)|"
-    r"(\bBearer\s+)[A-Za-z0-9._~+/=-]+"
-)
 _SECRET_FIELD = re.compile(
     r"(?i)(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passwd|secret|credential|cookie|authorization|密码|口令)"
 )
@@ -57,10 +54,7 @@ def _storage_safe(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, list):
         return [_storage_safe(item, depth=depth + 1) for item in value[:100]]
     if isinstance(value, str):
-        bounded = value[:8000]
-        return _SECRET_TEXT.sub(
-            lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", bounded
-        )
+        return redact_chat_text(value[:8000])
     return value
 
 
@@ -456,17 +450,15 @@ def persist_chat_turn(
     """
     # Transcript bodies are authoritative; metadata projections may be bounded,
     # but must never silently truncate the original user or assistant message.
-    redact = lambda value: _SECRET_TEXT.sub(
-        lambda match: f"{match.group(1) or match.group(3)}[已隐藏]", str(value or "")
-    )
-    message = redact(message)
+    message = redact_chat_text(str(message or ""))
     raw_inner = response_data.get("data")
     raw_inner = raw_inner if isinstance(raw_inner, dict) else {}
-    reply = redact(
+    reply = redact_chat_text(str(
         response_data.get("response")
         or raw_inner.get("text")
         or (response_data.get("message") if not response_data.get("success") else "")
-    )
+        or ""
+    ))
     original_response = response_data
     response_data = _storage_safe(response_data)
     session_id = str(context.get("conversation_id") or context.get("session_id") or "").strip()

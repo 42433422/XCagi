@@ -1,19 +1,17 @@
-"""Bounded, side-effect-free comparison of host-admitted plan candidates.
-
-Pydantic supplies contracts and OR-Tools supplies constrained scheduling. This
-module neither judges business semantics nor grants execution authority. Its
-optimality claims concern the frozen candidate set and explicit objective only.
-"""
+"""Frozen host candidates only. Neither score nor OR-Tools schedule grants authority."""
 
 from __future__ import annotations
 
 import copy
 import json
 import math
-from graphlib import CycleError, TopologicalSorter
+import re
+from collections import Counter
+from itertools import accumulate
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from xcagi_core import inventory_error, score_plan, score_plans, stress_plan, uncovered_goals
 
 from app.utils.path_io.json_records import canonical_digest as selection_digest
 
@@ -31,6 +29,7 @@ WEIGHTS: dict[Metric, float] = {
     "reuse": 0.05,
     "adaptability": 0.05,
 }
+_METRIC_ORDER = {key: i for i, key in enumerate(WEIGHTS)}
 _HASH = r"^[a-f0-9]{64}$"
 _MAX_INT = 2_000_000_000
 
@@ -61,8 +60,6 @@ class CandidatePlan(_Contract):
 
     @model_validator(mode="after")
     def bounded(self) -> CandidatePlan:
-        import re
-
         try:
             encoded = json.dumps(self.revision, allow_nan=False)
         except (TypeError, ValueError, RecursionError) as exc:
@@ -89,11 +86,7 @@ class CandidateSet(_Contract):
 
 
 class Signal(_Contract):
-    """All normalized metrics are benefits: one is best, zero is worst.
-
-    The host owns source classification. A model estimate is not a measurement;
-    source unknown must retain its entire uncertainty interval.
-    """
+    """One is best. Unknowns retain the full interval. Only the host classifies evidence."""
 
     value: float | None = Field(default=None, ge=0, le=1)
     source: Literal[
@@ -104,8 +97,6 @@ class Signal(_Contract):
 
     @model_validator(mode="after")
     def provenance(self) -> Signal:
-        import re
-
         if self.value is None or self.source == "unknown":
             if self.value is not None or self.confidence != 0 or self.source != "unknown":
                 raise ValueError("unknown signals have no value or confidence")
@@ -123,9 +114,7 @@ class ScheduleNode(_Contract):
 
     @model_validator(mode="after")
     def demands(self) -> ScheduleNode:
-        if any(
-            type(value) is not int or not 0 < value <= 1024 for value in self.resources.values()
-        ):
+        if any(type(v) is not int or not 0 < v <= 1024 for v in self.resources.values()):
             raise ValueError("resource demands must be bounded positive integers")
         if len(self.depends_on) != len(set(self.depends_on)):
             raise ValueError("dependency identities must be unique")
@@ -147,10 +136,7 @@ class CandidateEvaluation(_Contract):
 
     @model_validator(mode="after")
     def capacities(self) -> CandidateEvaluation:
-        if any(
-            type(value) is not int or not 0 < value <= 1024
-            for value in self.resource_capacities.values()
-        ):
+        if any(type(v) is not int or not 0 < v <= 1024 for v in self.resource_capacities.values()):
             raise ValueError("resource capacities must be bounded positive integers")
         if self.constraint_status == "FEASIBLE" and self.rejection_reasons:
             raise ValueError("rejected candidate cannot be feasible")
@@ -181,83 +167,58 @@ class SelectionPolicy(_Contract):
         return self
 
 
-def _interval(signal: Signal) -> tuple[float, float]:
-    if signal.value is None:
-        return 0.0, 1.0
-    error = 1.0 - signal.confidence
-    return max(0.0, signal.value - error), min(1.0, signal.value + error)
+def _metrics(row: CandidateEvaluation, policy: SelectionPolicy):
+    signals = row.signals
+    metrics = []
+    for k in WEIGHTS:
+        s = signals.get(k)
+        metrics.append((policy.weights[k], s.value if s else None, s.confidence if s else 0.0))
+    return metrics, [_METRIC_ORDER[key] for key in signals]
 
 
-def score_candidate(row: CandidateEvaluation, policy: SelectionPolicy) -> dict[str, Any]:
-    intervals = {key: _interval(row.signals.get(key, Signal())) for key in WEIGHTS}
-    known = {key: signal for key, signal in row.signals.items() if signal.value is not None}
+def _projection(row, score):
+    lower, upper, point, confidence, vector = score
+    signals = row.signals
     return {
         "uncertainty_method": "policy_band_not_statistical_confidence_interval",
-        "lower": round(sum(policy.weights[key] * intervals[key][0] for key in WEIGHTS), 9),
-        "upper": round(sum(policy.weights[key] * intervals[key][1] for key in WEIGHTS), 9),
-        "point": round(
-            sum(
-                policy.weights[key] * signal.value
-                for key, signal in known.items()
-                if signal.value is not None
-            ),
-            9,
-        )
-        if len(known) == 9
-        else None,
-        "confidence": round(
-            sum(policy.weights[key] * signal.confidence for key, signal in known.items()), 9
+        "lower": lower,
+        "upper": upper,
+        "point": point,
+        "confidence": confidence,
+        "unknown_dimensions": sorted(
+            k for k in WEIGHTS if k not in signals or signals[k].value is None
         ),
-        "unknown_dimensions": sorted(set(WEIGHTS) - set(known)),
-        "lower_dimensions": {key: round(intervals[key][0], 9) for key in WEIGHTS},
-        "evidence_sources": {key: row.signals.get(key, Signal()).source for key in WEIGHTS},
+        "lower_dimensions": dict(zip(WEIGHTS, vector, strict=True)),
+        "evidence_sources": {k: signals[k].source if k in signals else "unknown" for k in WEIGHTS},
     }
 
 
-def _schedule_shape(row: CandidateEvaluation) -> list[str]:
-    nodes = {node.node_id: node for node in row.schedule_nodes}
-    if len(nodes) != len(row.schedule_nodes):
-        raise ValueError("duplicate schedule node")
-    if any(set(node.depends_on) - set(nodes) for node in nodes.values()):
-        raise ValueError("dangling schedule dependency")
-    if any(set(node.resources) - set(row.resource_capacities) for node in nodes.values()):
-        raise ValueError("resource capacity is unknown")
-    try:
-        return list(
-            TopologicalSorter(
-                {key: set(node.depends_on) for key, node in nodes.items()}
-            ).static_order()
-        )
-    except CycleError as exc:
-        raise ValueError("cyclic schedule") from exc
+def score_candidate(row: CandidateEvaluation, policy: SelectionPolicy) -> dict[str, Any]:
+    return _projection(row, score_plan(*_metrics(row, policy)))
 
 
 def _schedule_valid(
     row: CandidateEvaluation, schedule: dict[str, list[int]], deadline: int
 ) -> bool:
     nodes = {node.node_id: node for node in row.schedule_nodes}
-    if set(schedule) != set(nodes):
+    if schedule.keys() != nodes.keys():
         return False
+    changes = {name: Counter() for name in row.resource_capacities}
     for key, node in nodes.items():
         start, end = schedule[key]
         if start < node.release_ms or end - start != node.duration_ms or end > deadline:
             return False
         if any(start < schedule[parent][1] for parent in node.depends_on):
             return False
-    for resource, capacity in row.resource_capacities.items():
-        changes: dict[int, int] = {}
-        for key, node in nodes.items():
-            amount = node.resources.get(resource, 0)
-            start, end = schedule[key]
-            if start == end:
-                continue
-            changes[start] = changes.get(start, 0) + amount
-            changes[end] = changes.get(end, 0) - amount
-        used = 0
-        for _, change in sorted(changes.items()):
-            used += change
-            if used > capacity:
+        for resource, amount in node.resources.items():
+            if resource not in changes:
                 return False
+            changes[resource][start] += amount
+            changes[resource][end] -= amount
+    for name, events in changes.items():
+        peak = max(accumulate(events[t] for t in sorted(events)), default=0)
+        if peak > row.resource_capacities[name]:
+            return False
     return True
 
 
@@ -277,15 +238,12 @@ def _solve_schedule(
     solver.parameters.random_seed = 0
     chosen = {}
     variables: dict[str, dict[str, tuple[Any, Any]]] = {}
-    ordered = sorted(rows, key=lambda row: row.candidate_id)
-    objectives = []
-    for index, row in enumerate(ordered):
-        chosen[row.candidate_id] = selected = model.new_bool_var(f"candidate_{index}")
-        if not row.schedule_nodes:
-            if row.duration_ms > policy.deadline_ms:
-                model.add(selected == 0)
+    objective = {}
+    for index, row in enumerate(rows):
+        key = row.candidate_id
+        chosen[key] = selected = model.new_bool_var(f"candidate_{index}")
         intervals = {}
-        variables[row.candidate_id] = {}
+        variables[key] = times = {}
         for node in row.schedule_nodes:
             start = model.new_int_var(0, policy.deadline_ms, f"s_{index}_{node.node_id}")
             end = model.new_int_var(0, policy.deadline_ms, f"e_{index}_{node.node_id}")
@@ -293,13 +251,11 @@ def _solve_schedule(
                 start, node.duration_ms, end, selected, f"i_{index}_{node.node_id}"
             )
             model.add(start >= node.release_ms).only_enforce_if(selected)
-            variables[row.candidate_id][node.node_id] = (start, end)
+            times[node.node_id] = (start, end)
         for node in row.schedule_nodes:
             for parent in node.depends_on:
-                model.add(
-                    variables[row.candidate_id][node.node_id][0]
-                    >= variables[row.candidate_id][parent][1]
-                ).only_enforce_if(selected)
+                start, end = times[node.node_id][0], times[parent][1]
+                model.add(start >= end).only_enforce_if(selected)
         for resource, capacity in row.resource_capacities.items():
             users = [node for node in row.schedule_nodes if resource in node.resources]
             if users:
@@ -308,10 +264,10 @@ def _solve_schedule(
                     [node.resources[resource] for node in users],
                     capacity,
                 )
-        value = round(scores[row.candidate_id]["lower"] * 1_000_000)
-        objectives.append(selected * (value * (len(rows) + 1) - index))
+        value = round(scores[key]["lower"] * 1_000_000)
+        objective[key] = value * (len(rows) + 1) - index
     model.add_exactly_one(list(chosen.values()))
-    model.maximize(sum(objectives))
+    model.maximize(sum(var * objective[k] for k, var in chosen.items()))
     result = solver.solve(model)
     status = solver.status_name(result)
     proof = {
@@ -328,15 +284,11 @@ def _solve_schedule(
         return "MODEL_INVALID", None, {}, "solver_selection_mismatch", proof
     identity = winners[0]
     row = next(item for item in rows if item.candidate_id == identity)
-    schedule = {
-        key: [solver.value(pair[0]), solver.value(pair[1])]
-        for key, pair in variables[identity].items()
-    }
+    times = variables[identity]
+    schedule = {k: [solver.value(a), solver.value(b)] for k, (a, b) in times.items()}
     if not _schedule_valid(row, schedule, policy.deadline_ms):
         return "MODEL_INVALID", None, {}, "solver_schedule_mismatch", proof
-    index = next(i for i, item in enumerate(ordered) if item.candidate_id == identity)
-    objective = round(scores[identity]["lower"] * 1_000_000) * (len(rows) + 1) - index
-    if not math.isclose(solver.objective_value, objective, abs_tol=0.01):
+    if not math.isclose(solver.objective_value, objective[identity], abs_tol=0.01):
         return "MODEL_INVALID", None, {}, "solver_objective_mismatch", proof
     return status, identity, schedule, "constraint_solver", proof
 
@@ -372,107 +324,46 @@ def select_candidates(
         "reason": "",
     }
     ids = {row.candidate_id for row in candidate_set.candidates}
+    rows = {row.candidate_id: row for row in evaluations}
+    current = policy.current_candidate_id
     if (
         len(evaluations) != len(ids)
-        or {row.candidate_id for row in evaluations} != ids
-        or policy.current_candidate_id is not None
-        and policy.current_candidate_id not in ids
+        or rows.keys() != ids
+        or (current is not None and current not in ids)
     ):
         return {**report, "status": "MODEL_INVALID", "reason": "evaluation_identity_mismatch"}
-    scores = {row.candidate_id: score_candidate(row, policy) for row in evaluations}
-    report["scores"] = scores
-    eligible: list[CandidateEvaluation] = []
-    seen: dict[str, str] = {}
-    for row in sorted(evaluations, key=lambda item: item.candidate_id):
-        reasons = list(row.rejection_reasons)
-        if row.constraint_status != "FEASIBLE":
-            reasons.append("hard_constraints_" + row.constraint_status.lower())
-        if row.cost_units > policy.budget_units:
-            reasons.append("budget_exceeded")
-        if not row.schedule_nodes and row.duration_ms > policy.deadline_ms:
-            reasons.append("deadline_exceeded")
-        if scores[row.candidate_id]["confidence"] < policy.minimum_confidence:
-            reasons.append("insufficient_confidence")
-        try:
-            _schedule_shape(row)
-        except ValueError as exc:
-            reasons.append(str(exc))
-        if row.fingerprint in seen:
-            reasons.append("duplicate_of:" + seen[row.fingerprint])
-        elif not reasons:
-            seen[row.fingerprint] = row.candidate_id
-        if reasons:
-            report["rejected"][row.candidate_id] = reasons
-        else:
-            eligible.append(row)
-    if not eligible:
-        report.update(
-            status="INFEASIBLE"
-            if all(
-                row.constraint_status == "INFEASIBLE"
-                or row.candidate_id in report["rejected"]
-                and all(
-                    reason
-                    not in {
-                        "hard_constraints_unknown",
-                        "insufficient_confidence",
-                        "resource capacity is unknown",
-                    }
-                    for reason in report["rejected"][row.candidate_id]
-                )
-                for row in evaluations
-            )
-            else "UNKNOWN",
-            reason="no_eligible_candidate",
-        )
-        return report
-    for row in eligible:
-        vector = scores[row.candidate_id]["lower_dimensions"]
-        if not any(
-            other.candidate_id != row.candidate_id
-            and all(
-                scores[other.candidate_id]["lower_dimensions"][key] >= vector[key]
-                for key in WEIGHTS
-            )
-            and any(
-                scores[other.candidate_id]["lower_dimensions"][key] > vector[key] for key in WEIGHTS
-            )
-            for other in eligible
-        ):
-            report["pareto_candidate_ids"].append(row.candidate_id)
-    # Scheduling feasibility may differ among Pareto-dominated plans. Therefore
-    # keep every admitted candidate in the constraint model, not just the front.
+    scores, ranking = score_plans(
+        [(row, *_metrics(row, policy)) for row in evaluations],
+        (policy.budget_units, policy.deadline_ms, policy.minimum_confidence),
+        (current, policy.switch_cost, policy.switch_margin),
+    )
+    valid, report["rejected"], unknown, report["pareto_candidate_ids"], best, blocked = ranking
+    report["scores"] = {
+        row.candidate_id: _projection(row, score)
+        for row, score in zip(evaluations, scores, strict=True)
+    }
+    if not valid:
+        status = "UNKNOWN" if unknown else "INFEASIBLE"
+        return {**report, "status": status, "reason": "no_eligible_candidate"}
+    eligible = [rows[k] for k in valid]
+    # Pareto-dominated candidates can still be the only schedulable plans.
     complex_constraints = any(row.schedule_nodes for row in eligible)
     if policy.solver == "enumeration" and complex_constraints:
         return {**report, "reason": "constraint_solver_required"}
     if policy.solver == "cp_sat" or complex_constraints:
         report["solver"] = "ortools_cp_sat"
         report["objective_precision"] = 1e-6
-        status, selected, schedule, reason, proof = _solve_schedule(eligible, scores, policy)
+        status, selected, schedule, reason, proof = _solve_schedule(
+            eligible, report["scores"], policy
+        )
         report["solver_proof"] = proof
-        report.update(
-            status=status, selected_candidate_id=selected, schedule=schedule, reason=reason
-        )
+        report["schedule"] = schedule
     else:
-        best = min(eligible, key=lambda row: (-scores[row.candidate_id]["lower"], row.candidate_id))
-        report.update(
-            status="OPTIMAL",
-            selected_candidate_id=best.candidate_id,
-            reason="finite_candidate_enumeration",
-        )
-    selected_id, current = report["selected_candidate_id"], policy.current_candidate_id
-    if selected_id is not None and current and current != selected_id:
-        current_row = next((row for row in eligible if row.candidate_id == current), None)
-        if current_row is not None:
-            threshold = scores[current]["upper"] + policy.switch_cost + policy.switch_margin
-            if scores[selected_id]["lower"] <= threshold:
-                report.update(
-                    selected_candidate_id=None,
-                    status="UNKNOWN",
-                    reason="switch_gain_not_established",
-                    schedule={},
-                )
-                report["continue_candidate_id"] = current
+        status, selected, reason = "OPTIMAL", best, "finite_candidate_enumeration"
+    if selected in blocked:
+        status, selected, reason = "UNKNOWN", None, "switch_gain_not_established"
+        report.update(schedule={}, continue_candidate_id=current)
+    report.update(status=status, selected_candidate_id=selected, reason=reason)
     return report
 
 
@@ -482,62 +373,48 @@ def simulate_scenarios(
     policy: SelectionPolicy,
     scenarios: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Counterfactual scheduling only; no tool executor or production I/O exists.
-
-    Scenarios are host-authored finite faults and resource/cost/time stressors,
-    not assertions that the simulated alternate would actually succeed.
-    """
+    """Host-authored fault simulations provide no evidence of real-world success."""
     if len(scenarios) > 16:
         raise ValueError("at most sixteen scenarios")
     output = []
+    allowed = {"name", "failed_candidates", "unavailable_resources", "weights"}
+    allowed.update({"duration_multiplier", "cost_multiplier"})
     for scenario in scenarios:
-        allowed = {
-            "name",
-            "failed_candidates",
-            "duration_multiplier",
-            "cost_multiplier",
-            "unavailable_resources",
-            "weights",
-        }
         if set(scenario) - allowed or not isinstance(scenario.get("name"), str):
             raise ValueError("invalid scenario")
-        duration, cost = (
-            scenario.get("duration_multiplier", 1.0),
-            scenario.get("cost_multiplier", 1.0),
-        )
-        if any(
-            type(value) not in {float, int} or not math.isfinite(value) or not 0 <= value <= 100
-            for value in (duration, cost)
-        ):
-            raise ValueError("invalid scenario multiplier")
+        duration = scenario.get("duration_multiplier", 1.0)
+        cost = scenario.get("cost_multiplier", 1.0)
+        for v in (duration, cost):
+            if type(v) not in {float, int} or not math.isfinite(v) or not 0 <= v <= 100:
+                raise ValueError("invalid scenario multiplier")
         for key in ("failed_candidates", "unavailable_resources"):
             values = scenario.get(key, [])
-            if (
-                not isinstance(values, list)
-                or len(values) > 128
-                or any(not isinstance(value, str) or len(value) > 80 for value in values)
-            ):
+            if not isinstance(values, list) or len(values) > 128:
+                raise ValueError("invalid scenario identity list")
+            if any(not isinstance(v, str) or len(v) > 80 for v in values):
                 raise ValueError("invalid scenario identity list")
         copies = []
+        failed = scenario.get("failed_candidates", [])
+        unavailable = set(scenario.get("unavailable_resources", []))
         for original in evaluations:
             data = original.model_dump(mode="json")
-            data["cost_units"] = math.ceil(data["cost_units"] * cost)
-            data["duration_ms"] = math.ceil(data["duration_ms"] * duration)
-            # Host cost/time benefits use 1 - utilization. Preserve unknowns,
-            # and classify every changed estimate as simulated rather than measured.
-            for metric, factor in (("cost", cost), ("time", duration)):
-                signal = data["signals"].get(metric)
-                if signal and signal["value"] is not None and factor != 1.0:
-                    signal.update(
-                        value=max(0.0, min(1.0, 1.0 - (1.0 - signal["value"]) * factor)),
+            nodes, signals = data["schedule_nodes"], data["signals"]
+            benefits = [signals.get(k, {}).get("value") for k in ("cost", "time")]
+            durations = [n["duration_ms"] for n in nodes]
+            observed = (original.cost_units, original.duration_ms, durations, benefits)
+            units, ms, times, updates = stress_plan((cost, duration), observed)
+            data.update(cost_units=units, duration_ms=ms)
+            for node, elapsed in zip(nodes, times, strict=True):
+                node["duration_ms"] = elapsed
+            for metric, value in zip(("cost", "time"), updates, strict=True):
+                if value is not None:
+                    signals[metric].update(
+                        value=value,
                         source="simulation",
                         evidence_digest=selection_digest([scenario, original.fingerprint, metric]),
                     )
-            for node in data["schedule_nodes"]:
-                node["duration_ms"] = math.ceil(node["duration_ms"] * duration)
-            if original.candidate_id in scenario.get("failed_candidates", []) or any(
-                set(node.resources) & set(scenario.get("unavailable_resources", []))
-                for node in original.schedule_nodes
+            if original.candidate_id in failed or any(
+                unavailable & n["resources"].keys() for n in nodes
             ):
                 data["constraint_status"] = "INFEASIBLE"
                 data["rejection_reasons"] = [*data["rejection_reasons"], "scenario_fault"]
@@ -545,9 +422,8 @@ def simulate_scenarios(
         changed_policy = policy.model_dump(mode="json")
         if "weights" in scenario:
             changed_policy["weights"] = copy.deepcopy(scenario["weights"])
-        result = select_candidates(
-            candidate_set, copies, SelectionPolicy.model_validate(changed_policy)
-        )
+        changed = SelectionPolicy.model_validate(changed_policy)
+        result = select_candidates(candidate_set, copies, changed)
         output.append(
             {
                 "name": scenario["name"],
@@ -560,8 +436,11 @@ def simulate_scenarios(
     return output
 
 
-class _SelectionObligation(_Contract):
-    model_config = ConfigDict(str_strip_whitespace=False)
+class ReviewContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class _Obligation(ReviewContract):
     obligation_id: str = Field(min_length=1, max_length=80)
     source_id: str = Field(min_length=1, max_length=256)
     source: str = Field(min_length=1, max_length=4000)
@@ -570,16 +449,32 @@ class _SelectionObligation(_Contract):
     reason: str = Field(min_length=1, max_length=1000)
 
 
-class _SelectionSource(_Contract):
+class _SourceCoverage(ReviewContract):
     source_id: str = Field(min_length=1, max_length=256)
     status: Literal["enumerated", "context_only", "unknown"]
     reason: str = Field(min_length=1, max_length=1000)
 
 
-class _SelectionInventory(_Contract):
-    obligations: list[_SelectionObligation] = Field(min_length=1, max_length=64)
-    source_coverage: list[_SelectionSource] = Field(min_length=1, max_length=256)
+class _Inventory(ReviewContract):
+    obligations: list[_Obligation] = Field(min_length=1, max_length=64)
+    source_coverage: list[_SourceCoverage] = Field(min_length=1, max_length=256)
     unknowns: list[str] = Field(max_length=64)
+
+
+# A frozen receipt must compare exactly after the legacy normalization.
+class _SelectionSource(_SourceCoverage):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class _SelectionInventory(_Inventory):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    source_coverage: list[_SelectionSource] = Field(min_length=1, max_length=256)
+
+
+def inventory_issue(value, sources, required=None):
+    return inventory_error(
+        value["obligations"], value["source_coverage"], bool(value["unknowns"]), sources, required
+    )
 
 
 class _SelectionReceipt(_Contract):
@@ -595,12 +490,7 @@ class _SelectionReceipt(_Contract):
 def frozen_selection_obligations(
     contract: dict[str, Any], rows: list[dict[str, Any]], *, answers: Any = ()
 ) -> list[dict[str, Any]]:
-    """Read parent obligations only from bound original child receipt projections.
-
-    Invalid selected receipts raise rather than becoming an empty inventory.
-    No selection annotation means the historical, ordinary-run contract applies.
-    This checks provenance; it does not prove the model inventory is exhaustive.
-    """
+    """Reject invalid selected receipts. Ordinary runs have no frozen obligations."""
     from app.domain.task_lifecycle.agent_runtime_contract import validate_goal_contract
     from app.domain.task_lifecycle.goal_review_models import goal_source_catalogue
 
@@ -618,91 +508,43 @@ def frozen_selection_obligations(
             validate_goal_contract(contract)
         except (ValueError, TypeError) as exc:
             raise ValueError("selection_receipt_contract_invalid") from exc
-        if proof.digest != selection_digest(
-            {key: value for key, value in raw.items() if key != "digest"}
-        ):
+        bound = {k: v for k, v in raw.items() if k != "digest"}
+        if proof.digest != selection_digest(bound):
             raise ValueError("selection_receipt_digest_mismatch")
         if proof.parent_goal_digest != contract["digest"]:
             raise ValueError("selection_parent_goal_mismatch")
         identities = [row[key] for key in ("child_run_id", "evidence_id") if key in row]
-        if not identities or any(
-            value != proof.child_run_id for value in [receipt.get("run_id"), *identities]
-        ):
+        ids = [receipt.get("run_id"), *identities]
+        child = proof.child_run_id
+        if not identities or any(value != child for value in ids):
             raise ValueError("selection_child_identity_mismatch")
         revision = receipt.get("plan_revision") or {}
-        if (
-            not isinstance(revision, dict)
-            or type(revision.get("version", 0)) is not int
-            or revision.get("version", 0) != proof.plan_version
-        ):
+        version = revision.get("version", 0) if isinstance(revision, dict) else None
+        if type(version) is not int or version != proof.plan_version:
             raise ValueError("selection_plan_version_mismatch")
-        if proof.child_run_id in child_proofs and child_proofs[proof.child_run_id] != proof.digest:
+        if child_proofs.setdefault(child, proof.digest) != proof.digest:
             raise ValueError("selection_receipt_conflict")
-        child_proofs[proof.child_run_id] = proof.digest
         if proof.inventory_digest != selection_digest(raw["inventory"]):
             raise ValueError("selection_inventory_digest_mismatch")
-        inventory = proof.inventory
-        if (
-            inventory.unknowns
-            or any(item.applicability == "unknown" for item in inventory.obligations)
-            or any(item.status == "unknown" for item in inventory.source_coverage)
-        ):
-            raise ValueError("selection_inventory_unknown")
         sources = goal_source_catalogue(contract, answers)
-        coverage = {item.source_id: item for item in inventory.source_coverage}
-        if len(coverage) != len(inventory.source_coverage) or len(
-            {item.obligation_id for item in inventory.obligations}
-        ) != len(inventory.obligations):
-            raise ValueError("selection_inventory_duplicate")
-        if set(goal_source_catalogue(contract)) - set(coverage):
-            raise ValueError("selection_inventory_source_missing")
-        if coverage["request"].status != "enumerated":
-            raise ValueError("selection_inventory_request_omitted")
-        if "host:constraints" in coverage and coverage["host:constraints"].status != "enumerated":
-            raise ValueError("selection_inventory_host_constraints_omitted")
-        for source_id, source in coverage.items():
-            mentioned = any(item.source_id == source_id for item in inventory.obligations)
-            if (source.status == "enumerated") != mentioned:
-                raise ValueError("selection_inventory_source_mismatch")
-            if not source_id.startswith("child:") and source_id not in sources:
-                raise ValueError("selection_inventory_source_unknown")
-        local_obligations = set()
-        for item in inventory.obligations:
-            if item.source_id not in coverage or not item.source.strip():
-                raise ValueError("selection_inventory_source_mismatch")
+        if error := inventory_issue(
+            raw["inventory"], sources, list(goal_source_catalogue(contract))
+        ):
+            raise ValueError(error)
+        for item in proof.inventory.obligations:
             if item.source_id.startswith("child:"):
-                continue  # Internal implementation contracts do not enlarge the parent goal.
-            src_row = sources.get(item.source_id)
-            if (
-                not src_row
-                or item.source not in src_row["text"]
-                or item.kind not in src_row["allowed_kinds"]
-            ):
-                raise ValueError("selection_obligation_source_mismatch")
+                continue
             key = (item.source_id, item.kind, item.source)
-            if key in local_obligations:
-                raise ValueError("selection_inventory_ambiguous_obligations")
-            local_obligations.add(key)
-            obligations.setdefault(
-                key,
-                {
-                    **item.model_dump(mode="json"),
-                    "selection_child_run_id": proof.child_run_id,
-                    "selection_decision_id": proof.decision_id,
-                },
-            )
+            data = item.model_dump(mode="json")
+            data.update(selection_child_run_id=child, selection_decision_id=proof.decision_id)
+            obligations.setdefault(key, data)
     return list(obligations.values())
 
 
 def selection_goal_coverage_errors(
     contract: dict[str, Any], rows: list[dict[str, Any]], review: Any, *, answers: Any = ()
 ) -> list[str]:
-    """Every frozen parent obligation needs a distinct satisfied review entry.
-
-    Outside-child only described the earlier selection scope. At final parent
-    verification it cannot waive the obligation or make it not applicable.
-    Existing goal verification still owns evidence adequacy and actual success.
-    """
+    """Even outside-child obligations need distinct satisfied goals at final verification."""
     from app.domain.task_lifecycle.goal_review_models import GoalReview, goal_source_catalogue
 
     try:
@@ -718,36 +560,15 @@ def selection_goal_coverage_errors(
     if len({item.goal_id for item in reviewed.goals}) != len(reviewed.goals):
         return ["selection_final_goal_duplicate"]
     sources = goal_source_catalogue(contract, answers)
-    matches = [
-        [
-            index
-            for index, goal in enumerate(reviewed.goals)
-            if (
-                goal.status == "satisfied"
-                and goal.source_id == item["source_id"]
-                and goal.kind == item["kind"]
-                and item["source"] in goal.source
-                and goal.source in sources[item["source_id"]]["text"]
-            )
-        ]
-        for item in obligations
+    goals = [
+        (g.source_id, g.kind, g.source)
+        for g in reviewed.goals
+        if g.status == "satisfied"
+        and g.source_id in sources
+        and g.source in sources[g.source_id]["text"]
     ]
-    owners: dict[int, int] = {}
-
-    def assign(obligation: int, visited: set[int]) -> bool:
-        for goal in matches[obligation]:
-            if goal in visited:
-                continue
-            visited.add(goal)
-            if goal not in owners or assign(owners[goal], visited):
-                owners[goal] = obligation
-                return True
-        return False
-
-    errors = []
-    for index, item in enumerate(obligations):
-        if not assign(index, set()):
-            errors.append(
-                f"selection_obligation_unverified:{item['selection_child_run_id']}:{item['obligation_id']}"
-            )
-    return errors
+    items = [(o["source_id"], o["kind"], o["source"]) for o in obligations]
+    return [
+        f"selection_obligation_unverified:{item['selection_child_run_id']}:{item['obligation_id']}"
+        for item in (obligations[i] for i in uncovered_goals(items, goals))
+    ]

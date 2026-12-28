@@ -337,3 +337,13 @@ assert not result["automatically_applied"], result
         timeout=30,
     )
     assert path.is_fifo()
+
+
+def test_revision_failure_intervals_exclude_both_boundaries():
+    from types import SimpleNamespace
+
+    from xcagi_core import revision_failures
+
+    events = [SimpleNamespace(event_type="tool.failed", event_id=i) for i in range(7)]
+    events[3].event_type = "tool.completed"
+    assert revision_failures(events, [1, 3, 5, 6]) == [[events[1]], [], [], [events[6]]]

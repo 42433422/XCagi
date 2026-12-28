@@ -178,3 +178,72 @@ def test_damaged_sidecar_survives_attempted_write(tmp_path, body):
     with pytest.raises(OSError):
         store.record(dataset_id="kb", tenant_id="t1", query="FAQ")
     assert path.read_text(encoding="utf-8") == body
+
+
+@pytest.mark.parametrize("length", [499, 500, 501, 2000])
+def test_gap_preserves_supported_query_lengths(tmp_path, length):
+    path = tmp_path / "gaps.json"
+    store = DatasetQueryGapStore(path)
+    query = "甲" * (length - 1) + "A"
+    store.record(dataset_id="kb", tenant_id="t1", query=query)
+    store.record(dataset_id="kb", tenant_id="t1", query=f"  {query.lower()}  ")
+    rows = DatasetQueryGapStore(path).list(dataset_id="kb", tenant_id="t1")
+    assert [(row["query"], row["count"]) for row in rows] == [(query, 2)]
+
+
+def test_gap_distinguishes_long_tails_and_preserves_tenant_scope(tmp_path):
+    path = tmp_path / "gaps.json"
+    store = DatasetQueryGapStore(path)
+    first, second = "甲" * 500 + "付款", "甲" * 500 + "交货"
+    for query in (first, second, first):
+        store.record(dataset_id="kb", tenant_id="t1", query=query)
+    store.record(dataset_id="kb", tenant_id="t2", query=first)
+    reopened = DatasetQueryGapStore(path)
+    assert {r["query"]: r["count"] for r in reopened.list(dataset_id="kb", tenant_id="t1")} == {
+        first: 2,
+        second: 1,
+    }
+    assert [(r["query"], r["count"]) for r in reopened.list(dataset_id="kb", tenant_id="t2")] == [
+        (first, 1)
+    ]
+
+
+def test_ambiguous_legacy_boundary_remains_separate(tmp_path):
+    path = tmp_path / "gaps.json"
+    prefix = "甲" * 500
+    legacy = {"key": prefix, "query": prefix, "tenant_id": "t1", "count": 7}
+    short = {"key": "faq", "query": "FAQ", "tenant_id": "t1", "count": 4}
+    path.write_text(json.dumps({"datasets": {"kb": [legacy, short]}}), encoding="utf-8")
+    store = DatasetQueryGapStore(path)
+    for query in (prefix, prefix + "尾部", prefix, " faq "):
+        store.record(dataset_id="kb", tenant_id="t1", query=query)
+    rows = DatasetQueryGapStore(path).list(dataset_id="kb", tenant_id="t1")
+    assert legacy in rows
+    assert sorted(r["count"] for r in rows) == [1, 2, 5, 7]
+
+
+def test_internal_overlong_gap_discloses_omission_without_merging(tmp_path):
+    path = tmp_path / "gaps.json"
+    store = DatasetQueryGapStore(path)
+    prefix = "甲" * 2000
+    for suffix in ("A", "B", "a"):
+        store.record(dataset_id="kb", tenant_id="t1", query=prefix + suffix)
+    rows = DatasetQueryGapStore(path).list(dataset_id="kb", tenant_id="t1")
+    assert sorted(r["count"] for r in rows) == [1, 2]
+    assert all(r["query"].startswith(prefix) and "1 字符未展示" in r["query"] for r in rows)
+
+
+def test_long_gap_via_query_service_survives_reopen(tmp_path):
+    service = _service(tmp_path)
+    _seed(service)
+    # Keyword retrieval indexes individual Chinese characters, including the source name.
+    # Keep both long questions disjoint from the seeded return-policy corpus.
+    first, second = "甲" * 500 + "报价单模板", "甲" * 500 + "报价单格式"
+    hit = _query(service, "退货")
+    assert hit["success"] and hit.get("chunks")
+    for query in (first, second, first):
+        result = _query(service, query)
+        assert result["success"] and not result.get("chunks")
+    gaps = _service(tmp_path).query_gaps("kb-policy", access_context=_ctx())
+    assert gaps["success"] and gaps["total"] == 2
+    assert {r["query"]: r["count"] for r in gaps["gaps"]} == {first: 2, second: 1}

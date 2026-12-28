@@ -65,4 +65,11 @@ def augment_entitled_client_mod_ids_for_username(
     out = set(current or ())
     if is_enterprise_demo_local_username(username):
         out.update(enterprise_demo_industry_mod_ids())
+    if str(username or "").strip():
+        try:
+            from app.application.admin_custom_employee_delivery import assigned_custom_mod_ids
+
+            out.update(assigned_custom_mod_ids(username=username))
+        except RECOVERABLE_ERRORS:
+            pass
     return out

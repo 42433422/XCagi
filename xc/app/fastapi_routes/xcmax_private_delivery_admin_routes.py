@@ -7,12 +7,76 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-router = APIRouter(tags=["xcmax-admin", "private-delivery"])
+router = APIRouter(prefix="/api/xcmax", tags=["xcmax-admin", "private-delivery"])
+
+
+@router.get("/admin/market/users/{user_id}/private-delivery/employees", response_model=None)
+async def admin_list_custom_employees(request: Request, user_id: int):
+    """管理端可发送的定制员工包列表（本机已安装）及已发送记录。"""
+    from app.fastapi_routes.xcmax_admin import _require_market_admin_session
+
+    gate = _require_market_admin_session(request)
+    if gate is not None:
+        return gate
+    from app.application.admin_custom_employee_delivery import (
+        installed_custom_employee_packs,
+        list_admin_employee_assignments,
+    )
+
+    username = str(request.query_params.get("username") or "").strip()
+    assignments = list_admin_employee_assignments(user_id, username)
+    sent = {str(row.get("mod_id") or "").strip(): row for row in assignments}
+    employees = []
+    for pack in installed_custom_employee_packs():
+        mid = str(pack.get("id") or "")
+        employees.append({**pack, "sent": mid in sent, "sent_record": sent.get(mid)})
+    return {
+        "success": True,
+        "data": {
+            "market_user_id": user_id,
+            "employees": employees,
+            "assignments": assignments,
+        },
+    }
+
+
+@router.post("/admin/market/users/{user_id}/private-delivery/send-employee", response_model=None)
+async def admin_send_custom_employee(request: Request, user_id: int):
+    """管理端直接把本机已安装的定制员工发送给目标账号。"""
+    from app.fastapi_routes.xcmax_admin import _require_market_admin_session
+
+    gate = _require_market_admin_session(request)
+    if gate is not None:
+        return gate
+    from app.application.admin_custom_employee_delivery import send_custom_employee
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    mod_id = str(body.get("mod_id") or "").strip()
+    if not mod_id:
+        return JSONResponse(status_code=400, content={"success": False, "detail": "缺少定制员工 id"})
+    try:
+        result = send_custom_employee(
+            user_id,
+            mod_id,
+            username=str(body.get("username") or "").strip(),
+            note=str(body.get("note") or "").strip(),
+            sent_by=str(body.get("sent_by") or "admin").strip(),
+        )
+    except LookupError as exc:
+        return JSONResponse(status_code=404, content={"success": False, "detail": str(exc)})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"success": False, "detail": str(exc)})
+    return {"success": True, "data": result}
 
 
 @router.get("/admin/market/users/{user_id}/private-delivery", response_model=None)
 async def admin_get_user_private_delivery(request: Request, user_id: int):
-    """管理端只读查看客户私有 Mod 的双轨交付状态与确认/返工记录。"""
+    """管理端查看客户私有 Mod 的双轨交付状态与确认/返工记录。"""
     from app.fastapi_routes.xcmax_admin import (
         _clean_string_list,
         _market_admin_proxy,
@@ -38,6 +102,7 @@ async def admin_get_user_private_delivery(request: Request, user_id: int):
         delivery_for_account_custom_mod,
         track_nodes_for_custom_mod,
     )
+    from app.application.admin_custom_employee_delivery import assigned_custom_mod_ids
 
     upstream = await _market_admin_proxy(request, "GET", f"/api/admin/users/{user_id}/mods")
     if isinstance(upstream, JSONResponse):
@@ -46,7 +111,11 @@ async def admin_get_user_private_delivery(request: Request, user_id: int):
     raw_mod_ids = (upstream.get("mod_ids") if isinstance(upstream, dict) else None) or (
         raw_data.get("mod_ids") if isinstance(raw_data, dict) else None
     )
-    entitled_mod_ids = _clean_string_list(raw_mod_ids)
+    username = str(request.query_params.get("username") or "").strip()
+    entitled_mod_ids = sorted(
+        set(_clean_string_list(raw_mod_ids)) | assigned_custom_mod_ids(user_id, username)
+    )
+    read_only = False
     # 口径：管理端只看「定制清单」（customer_delivery.legacy_mod_id），行业包不算交付项目
     custom_deliveries: dict[str, dict[str, Any]] = {}
     for mod_id in entitled_mod_ids:
@@ -95,6 +164,6 @@ async def admin_get_user_private_delivery(request: Request, user_id: int):
             "stage_flow": load_stage_flow_from_ssot(),
             "stage_labels": STAGE_LABELS,
             "excluded_mod_ids": [m for m in entitled_mod_ids if m not in custom_deliveries],
-            "read_only": True,
+            "read_only": read_only,
         },
     }

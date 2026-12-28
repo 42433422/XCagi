@@ -8,6 +8,7 @@ import math
 import multiprocessing
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import psutil
+from xcagi_core import worker_disposition
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -28,6 +30,7 @@ from app.application.agent_orchestrator.worker_process_lifecycle import (
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     enable_orphan_adoption as _enable_orphan_adoption,
 )
+from app.utils.deployment import env_flag
 
 _STREAM_FRAME_LIMIT = 256 * 1024
 _RESOURCE_POLL_SECONDS = 0.1
@@ -297,12 +300,7 @@ def _sandbox_enabled() -> bool:
 
 def _env_scrub_enabled() -> bool:
     """环境清洗默认关闭：部分工具需要调用模型凭据，贸然删除会导致业务失败。"""
-    return str(os.environ.get("XCAGI_TOOL_SANDBOX_SCRUB_ENV") or "0").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return env_flag("XCAGI_TOOL_SANDBOX_SCRUB_ENV")
 
 
 def _limit_from_env(name: str, default: int) -> int:
@@ -461,6 +459,15 @@ def _worker(
     finish_stream = None
     failure_stage = "worker_setup"
 
+    def send_unknown(code, **details):
+        output = {
+            "success": False, "error_code": code, "outcome": "unknown", "retryable": False,
+            "reconciliation_required": True, **details,
+        }
+        envelope = {"output": output, "uncertain": [], "llm_route_metadata": route_metadata}
+        Path(folder, "result").write_text(json.dumps(envelope), encoding="utf-8")
+        control.send_bytes(b"d")
+
     def restore_llm_scope():
         nonlocal worker_client
         if worker_client is None:
@@ -485,24 +492,7 @@ def _worker(
         if business_db_url and not _bind_worker_business_db(
             business_db_url, bind_workflow_db=office_stage or surface_step
         ):
-            Path(folder, "result").write_text(
-                json.dumps(
-                    {
-                        "output": {
-                            "success": False,
-                            "error_code": "business_db_unbound",
-                            "outcome": "unknown",
-                            "retryable": False,
-                            "reconciliation_required": True,
-                            "message": "工具进程未能绑定调用方业务库",
-                        },
-                        "uncertain": [],
-                        "llm_route_metadata": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            control.send_bytes(b"d")
+            send_unknown("business_db_unbound", message="工具进程未能绑定调用方业务库")
             return
         from app.application.agent_orchestrator.catalog_product_worker import (
             restore_catalog_claim,
@@ -562,25 +552,9 @@ def _worker(
     except BOUNDARY_ERRORS as exc:
         # Dispatch may already have written: preserve uncertainty without waiting
         # out the deadline or inviting a duplicate write. Never expose raw errors.
-        Path(folder, "result").write_text(
-            json.dumps(
-                {
-                    "output": {
-                        "success": False,
-                        "outcome": "unknown",
-                        "error_code": "tool_result_transport_failed",
-                        "failure_stage": failure_stage,
-                        "exception_type": type(exc).__name__,
-                        "retryable": False,
-                        "reconciliation_required": True,
-                    },
-                    "uncertain": [],
-                    "llm_route_metadata": route_metadata,
-                }
-            ),
-            encoding="utf-8",
+        send_unknown(
+            "tool_result_transport_failed", failure_stage=failure_stage, exception_type=type(exc).__name__
         )
-        control.send_bytes(b"d")
     finally:
         if stream_connection is not None:
             try:
@@ -891,9 +865,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         )
         else None
     )
+    # Darwin aliases RLIMIT_AS to RLIMIT_RSS and may reject setrlimit.
+    # Keep sampling descendants even when the worker cannot set an OS cap.
     memory_limit = (
         _limit_from_env("XCAGI_TOOL_MEMORY_MB", 2048) * 1024 * 1024
-        if step.tool_id == "browser" and _sandbox_enabled()
+        if (step.tool_id == "browser" or sys.platform == "darwin") and _sandbox_enabled()
         else None
     )
     ctx = multiprocessing.get_context("spawn")
@@ -908,10 +884,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
     # Trusted in-process budget, never a serialized caller context deadline.
     invocation_ceiling = time.monotonic() + remaining_invocation_seconds(math.inf)
     # Only the registered employee turn gets a larger default. Never trust task parameters.
+    file_deadlines = uses_elt_file_deadlines(step.tool_id, step.action, step.params or {})
     cpu_seconds = None
     if spec and (step.tool_id, step.action) == ("employee", "execute"):
         cpu_seconds = spec.timeout_seconds
-    elif uses_elt_file_deadlines(step.tool_id, step.action, step.params or {}):
+    elif file_deadlines:
         files = (step.params or {}).get("file_paths") or []
         batch = 250 + 30 * max(0, len(files) - 1)
         cpu_seconds = min(_limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60), batch)
@@ -931,7 +908,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             sender,
             elt_claim,
             surface_claim,
-            memory_limit is not None,
+            memory_limit is not None and step.tool_id == "browser",
             invocation_ceiling,
             capture_subtask_write_scope(),
             cpu_seconds,
@@ -952,7 +929,6 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         deadline = min(time.monotonic() + seconds, invocation_ceiling)
         return deadline
 
-    file_deadlines = uses_elt_file_deadlines(step.tool_id, step.action, step.params or {})
     try:
         supervisor.start()
         control_out.close()
@@ -1031,19 +1007,21 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             executor._tool_cleanup_failed = True
     if result:
         record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
-    if not clean and not early_exit:
-        return {"outcome": "unknown", "error_code": "tool_cleanup_failed", "retryable": False}
-    if resource_error is not None:
-        return resource_error
-    if result:
+    status = worker_disposition(clean, early_exit, resource_error is not None, bool(result), armed)
+    if status == "resource":
+        return cast(dict[str, Any], resource_error)
+    if status == "receipt":
         from app.application.tool_execution_deadline import invocation_deadline
 
         with invocation_deadline(deadline) as budget:
             budget.uncertain.extend(result["uncertain"])
         return cast(dict[str, Any], result["output"])
-    if not armed:
-        return {"success": False, "error_code": "tool_worker_not_started", "retryable": False}
-    if elt_claim is not None and early_exit and clean:
+    if status == "tool_worker_not_started":
+        return {"success": False, "error_code": status, "retryable": False}
+    failure = {"outcome": "unknown", "error_code": status, "retryable": False}
+    if status != "tool_worker_exited":
+        return failure
+    if elt_claim is not None and clean:
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
             EltCheckpointWorkerExited,
         )
@@ -1051,10 +1029,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
 
         if elt_claim[2] < DEFAULT_MAX_ATTEMPTS:
             raise EltCheckpointWorkerExited
-    return {
-        "outcome": "unknown",
-        "error_code": "tool_worker_exited" if early_exit else "tool_worker_incomplete",
-        "retryable": False,
-        **({"worker_exitcode": process.worker_exitcode} if early_exit else {}),
-        **({"cleanup_unresolved": True, "reconciliation_required": True} if not clean else {}),
-    }
+    failure["worker_exitcode"] = process.worker_exitcode
+    if not clean:
+        failure.update(cleanup_unresolved=True, reconciliation_required=True)
+    return failure

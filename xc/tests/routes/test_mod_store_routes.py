@@ -655,7 +655,11 @@ class TestModStoreUpdate:
         assert resp.status_code == 200
         assert resp.json()["success"] is True
         install.assert_awaited_once_with(
-            "mod1", "2.0.0", activate=True, expected_sha256=rows[0]["sha256"]
+            "mod1",
+            "2.0.0",
+            activate=True,
+            expected_sha256=rows[0]["sha256"],
+            owner_scope="tenant:7",
         )
 
 

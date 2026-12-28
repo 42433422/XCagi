@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import time
+from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
 from app.application.workflow.ports import CheckpointStore, StateEventPublisher, StateUpdateEvent
@@ -369,35 +370,30 @@ class LangGraphExecutionMixin:
 
     @staticmethod
     def _result_dict(result: NodeExecutionResult) -> dict[str, Any]:
-        return {
-            "node_id": result.node_id,
-            "success": result.success,
-            "tool_id": result.tool_id,
-            "action": result.action,
-            "params": result.params,
-            "output": result.output,
-            "error": result.error,
-            "retries": result.retries,
-            "retryable": result.retryable,
-            "recovery_hint": result.recovery_hint,
-            "started_at": result.started_at,
-            "finished_at": result.finished_at,
-            "duration_ms": result.duration_ms,
-            "attempts": result.attempts,
-        }
+        return {field.name: getattr(result, field.name) for field in fields(NodeExecutionResult)}
 
     @staticmethod
     def _settled_node_success(success: bool, output: dict[str, Any]) -> bool:
-        """A transport success or approval pause is not a completed node."""
+        # Rust projects every unsettled effect (including unknown) to a pending
+        # state. Interaction flags also cover embedded execution summaries.
         return (
             success is True
             and not execution_result_pending_state(output)
-            and not execution_result_requires_reconciliation(output)
             and not _interaction_wait_state(output)
         )
 
     def _to_run_result(self, plan: PlanGraph, state: dict[str, Any]) -> WorkflowRunResult:
         node_results = [NodeExecutionResult(**dict(r)) for r in (state.get("results") or [])]
+
+        def finish(success: bool, message: str) -> WorkflowRunResult:
+            return WorkflowRunResult(
+                plan_id=plan.plan_id,
+                success=success,
+                node_results=node_results,
+                final_context=state,
+                message=message,
+            )
+
         failure = state.get("failure")
         if failure:
             latest = {result.node_id: result for result in node_results}
@@ -424,13 +420,7 @@ class LangGraphExecutionMixin:
                     if execution_result_requires_reconciliation(result.output)
                 ),
             }
-            return WorkflowRunResult(
-                plan_id=plan.plan_id,
-                success=False,
-                node_results=node_results,
-                final_context=state,
-                message=f"节点 {failure.get('node_id')} 执行失败: {failure.get('error')}",
-            )
+            return finish(False, f"节点 {failure.get('node_id')} 执行失败: {failure.get('error')}")
 
         executed = {str(node_id) for node_id in (state.get("executed") or [])}
         blocked = {str(node_id) for node_id in (state.get("blocked") or [])}
@@ -475,13 +465,7 @@ class LangGraphExecutionMixin:
                 "pending_nodes": pending,
                 "message": "工作流等待审批" if waiting_approval else "工作流等待用户确认",
             }
-            return WorkflowRunResult(
-                plan_id=plan.plan_id,
-                success=False,
-                node_results=node_results,
-                final_context=state,
-                message=state["workflow_status"]["message"],
-            )
+            return finish(False, state["workflow_status"]["message"])
 
         unresolved = sorted(node_ids - executed - blocked)
         if unresolved:
@@ -498,26 +482,14 @@ class LangGraphExecutionMixin:
                 "message": message,
                 "recovery_hint": state["failure"]["recovery_hint"],
             }
-            return WorkflowRunResult(
-                plan_id=plan.plan_id,
-                success=False,
-                node_results=node_results,
-                final_context=state,
-                message=message,
-            )
+            return finish(False, message)
 
         state["workflow_status"] = {
             "state": "completed",
             "executed_nodes": sorted(executed),
             "message": "工作流执行完成",
         }
-        return WorkflowRunResult(
-            plan_id=plan.plan_id,
-            success=True,
-            node_results=node_results,
-            final_context=state,
-            message="工作流执行完成",
-        )
+        return finish(True, "工作流执行完成")
 
     # -- checkpoint / events -------------------------------------------------------
 
@@ -600,9 +572,7 @@ class LangGraphExecutionMixin:
             failure = chunk.get("failure") or {}
             if len(executed) > last_saved and checkpointer is not None:
                 unsettled = any(
-                    execution_result_pending_state(output)
-                    or execution_result_requires_reconciliation(output)
-                    or _interaction_wait_state(output)
+                    not self._settled_node_success(True, output)
                     for output in (chunk.get("node_outputs") or {}).values()
                     if isinstance(output, dict)
                 )

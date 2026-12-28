@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 import re
 from dataclasses import replace
-from typing import Any
+from typing import Any, TypeGuard
+
+from xcagi_core import recovery_baseline, recovery_lineage, recovery_rank
 
 from app.application.agent_orchestrator.redecomposition import (
     RedecompositionBlocked,
@@ -45,6 +46,10 @@ _SELECTORS = frozenset({
     "strategy", "mode", "operation", "entity", "entity_type", "resource_type",
 })
 _OPAQUE_METHODS = frozenset({"code", "script", "command", "sql", "query", "expression", "formula"})
+_ADOPTION = ("candidate_id", "policy_version", "source_run_id", "strategy_digest")
+_WITHDRAWAL = (*_ADOPTION, "basis_digest")
+_PROMOTION = (*_WITHDRAWAL, "evaluation_digest")
+_FAILED = {"failed", "timed_out", "rejected", "cancelled"}
 
 
 def _scope(run: AgentRun) -> tuple[str, str, str]:
@@ -71,16 +76,14 @@ def _family(run: AgentRun) -> str:
 def _history(run: AgentRun) -> list[dict[str, Any]]:
     state = run.metadata.get("plan_revision")
     history = state.get("history") if isinstance(state, dict) else None
-    return (
-        history if isinstance(history, list) and all(isinstance(r, dict) for r in history) else []
-    )
+    return history if isinstance(history, list) and all(isinstance(r, dict) for r in history) else []
 
 
-def _shape(value: Any, identities: dict[str, str], key: str = "") -> Any:
+def _shape(value: Any, identities: dict[str, str], key: str = "", *, literal=False) -> Any:
     if isinstance(value, dict):
-        return {name: _shape(child, identities, name) for name, child in sorted(value.items())}
+        return {name: _shape(child, identities, name, literal=literal) for name, child in sorted(value.items())}
     if isinstance(value, list):
-        return [_shape(child, identities, key) for child in value]
+        return [_shape(child, identities, key, literal=literal) for child in value]
     if isinstance(value, str):
         # References normalize node identity, never erase the surrounding method.
         # SELECT/DELETE or different commands must not share learned authority.
@@ -88,6 +91,8 @@ def _shape(value: Any, identities: dict[str, str], key: str = "") -> Any:
             lambda match: "{{" + identities.get(match[1], "external") + match[2] + "}}",
             value,
         )
+        if literal:
+            return normalized
         if key in _SELECTORS:
             return {"selector": normalized}
         if key in _OPAQUE_METHODS:
@@ -99,7 +104,7 @@ def _shape(value: Any, identities: dict[str, str], key: str = "") -> Any:
                     [identities.get(name, "external"), suffix] for name, suffix in references
                 ]
             }
-    return {"type": type(value).__name__}
+    return value if literal else {"type": type(value).__name__}
 
 
 def _method(
@@ -142,18 +147,6 @@ def _method(
             descriptions[identity] = description
             del pending[identity]
 
-    def condition(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {key: condition(child) for key, child in sorted(value.items())}
-        if isinstance(value, list):
-            return [condition(child) for child in value]
-        if isinstance(value, str):
-            return _REFERENCE.sub(
-                lambda match: "{{" + signatures.get(match[1], "external") + match[2] + "}}",
-                value,
-            )
-        return value
-
     for node in nodes:
         description = descriptions[str(node["node_id"])]
         description["next"] = (
@@ -162,7 +155,7 @@ def _method(
         description["branches"] = [
             {
                 "target": signatures.get(str(branch.get("target")), "external"),
-                "condition_sha256": canonical_hash(condition(branch.get("condition") or {})),
+                "condition_sha256": canonical_hash(_shape(branch.get("condition") or {}, signatures, literal=True)),
             }
             for branch in node.get("branches") or []
         ]
@@ -180,18 +173,17 @@ def _method(
     # Output slots are roles in the frozen original graph, not a bag of
     # replacement outputs. Preserve each role's mapping without retaining random
     # node ids or concrete customer/file values across otherwise identical tasks.
-    slots = {identity: index for index, identity in enumerate(original_slots)}
     return {
         "nodes": sorted(descriptions.values(), key=canonical_hash),
         "replacements": [
             {
-                "slot": slots[identity],
+                "slot": index,
                 "nodes": sorted(
                     signatures.get(str(value), "external") for value in replacements[identity]
                 ),
                 "output_source": signatures.get(str(outputs[identity]), "external"),
             }
-            for identity in original_slots
+            for index, identity in enumerate(original_slots)
         ],
     }
 
@@ -220,44 +212,37 @@ def _baseline(run: AgentRun) -> dict[str, Any] | None:
     steps = [step for step in run.steps if step.node_id in identities]
     if not steps or len(steps) != len(identities):
         return None
-    calls: list[ToolCall] = []
-    failures: list[dict[str, Any]] = []
+    by_step: dict[str, list[ToolCall]] = {}
+    for call in run.tool_calls:
+        by_step.setdefault(call.step_id, []).append(call)
+    calls, failures = [], []
     for step in steps:
-        original = [call for call in run.tool_calls if call.step_id == step.step_id]
-        if (
-            not original
-            or not replacement_effects_safe(run, step)
-            or any(
-                call.status != "failed" or not execution_result_proven_not_executed(call.output)
-                for call in original
-            )
-        ):
+        original = by_step.get(step.step_id)
+        if not original or not replacement_effects_safe(run, step):
             return None
+        for call in original:
+            if call.status != "failed" or not execution_result_proven_not_executed(call.output):
+                return None
         failure = classify_local_failure(run, replace(step, status="failed"))
-        failures.append(
-            {"tool_id": step.tool_id, "action": step.action, "error_code": failure.error_code}
-        )
+        failures.append({"tool_id": step.tool_id, "action": step.action, "error_code": failure.error_code})
         calls.extend(original)
-    if any(not call.started_at or not call.finished_at for call in calls):
+    if (timing := recovery_baseline(calls)) is None:
         return None
+    failures.sort(key=canonical_hash)
     return {
-        "basis_digest": canonical_hash(sorted(failures, key=canonical_hash)),
+        "basis_digest": canonical_hash(failures),
         "baseline_success": False,
-        "baseline_started_at": min(call.started_at for call in calls),
-        "baseline_call_ids": sorted(call.call_id for call in calls),
-        "failure_context": sorted(failures, key=canonical_hash),
+        "baseline_started_at": timing[0],
+        "baseline_call_ids": timing[1],
+        "failure_context": failures,
     }
 
 
 def _uncertain(run: AgentRun) -> bool:
-    return bool(
-        (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-        or run.metadata.get("stream_interruption")
-        or any(
-            execution_result_outcome_unknown(call.output, include_execution=True)
-            for call in run.tool_calls
-        )
-    )
+    recovery = run.metadata.get("recovery") or {}
+    if recovery.get("state") == "manual_reconciliation_required" or run.metadata.get("stream_interruption"):
+        return True
+    return any(execution_result_outcome_unknown(c.output, include_execution=True) for c in run.tool_calls)
 
 
 def _stopped_unknown_result(repository: AgentRunRepository | None, run: AgentRun) -> bool:
@@ -302,6 +287,18 @@ def _stopped_unknown_result(repository: AgentRunRepository | None, run: AgentRun
     )
 
 
+def _replacement_ids(history):
+    groups = (history.get("proposal") or {}).get("replacements") or {}
+    return {node_id for group in groups.values() for node_id in group}
+
+
+def _bound(run, step, call, contract):
+    try:
+        return _binding_valid(run, step, call, run.metadata.get("runtime_context") or {}, contract)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict[str, Any] | None:
     history = _history(run)
     if not history or (baseline := _baseline(run)) is None:
@@ -309,11 +306,7 @@ def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict
     method = _method_at(run, history[-1])
     if method is None:
         return None
-    replacements = {
-        identity
-        for group in ((history[-1].get("proposal") or {}).get("replacements") or {}).values()
-        for identity in group
-    }
+    replacements = _replacement_ids(history[-1])
     steps = [step for step in run.steps if step.node_id in replacements]
     if not steps or len(steps) != len(replacements):
         return None
@@ -331,13 +324,7 @@ def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict
             uncertain = True
             continue
         contract = call.metadata.get("verification_contract") or {}
-        try:
-            bound = _binding_valid(
-                run, step, call, run.metadata.get("runtime_context") or {}, contract
-            )
-        except (KeyError, TypeError, ValueError, OverflowError):
-            bound = False
-        if not bound:
+        if not _bound(run, step, call, contract):
             uncertain = True
         elif call.status == "failed":
             if contract.get("read_only") is not True and not execution_result_proven_not_executed(
@@ -366,7 +353,7 @@ def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict
             and summarize_verification(run).get("accepted") is True
         ):
             success = True
-        elif run.status in {"failed", "timed_out", "rejected", "cancelled"}:
+        elif run.status in _FAILED:
             success = False
     return {
         **baseline,
@@ -391,15 +378,12 @@ def _evaluation(run: AgentRun) -> dict[str, Any]:
 
 
 def _promotion(run: AgentRun, candidate_id: str = "") -> dict[str, Any]:
-    return next(
-        (
-            {**event.data, "promoted_at": event.created_at}
-            for event in reversed(run.events)
-            if event.event_type == "recovery.strategy_promoted"
-            and (not candidate_id or event.data.get("candidate_id") == candidate_id)
-        ),
-        {},
-    )
+    for event in reversed(run.events):
+        if event.event_type == "recovery.strategy_promoted" and (
+            not candidate_id or event.data.get("candidate_id") == candidate_id
+        ):
+            return {**event.data, "promoted_at": event.created_at}
+    return {}
 
 
 def _withdrawal_recorded(run: AgentRun, candidate_id: str) -> bool:
@@ -475,9 +459,7 @@ def _may_have_observations(repository, current):
 
 def _score(sample: dict[str, Any], samples: dict[str, dict[str, Any]]) -> dict[str, Any]:
     matching = [
-        row
-        for row in samples.values()
-        if row["scope"] == sample["scope"]
+        row for row in samples.values() if row["scope"] == sample["scope"]
         and row["basis_digest"] == sample["basis_digest"]
         and row["strategy_digest"] == sample["strategy_digest"]
     ]
@@ -500,11 +482,7 @@ def _score(sample: dict[str, Any], samples: dict[str, dict[str, Any]]) -> dict[s
 def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
     from app.infrastructure.xiaox.receipts import _pending_step
 
-    identities = {
-        identity
-        for group in ((history.get("proposal") or {}).get("replacements") or {}).values()
-        for identity in group
-    }
+    identities = _replacement_ids(history)
     for step in run.steps:
         if step.node_id not in identities:
             continue
@@ -531,37 +509,16 @@ def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
         # can await QC. A failed or unknown call, invalid binding, existing QC
         # refusal, or terminal missing report still withdraws the recommendation.
         verification = call.metadata.get("verification")
-        if (
-            run.status in ACTIVE_STATES
-            and step.status == "completed"
-            and call.status == "completed"
-            and (
-                verification in (None, {})
-                or (
-                    verification
-                    == {
-                        "protocol": PROTOCOL,
-                        "status": "pending",
-                        "accepted": False,
-                        "code": "awaiting_independent_readback",
-                        "call_id": call.call_id,
-                        "checks": [],
-                    }
-                    and verification["accepted"] is False
-                )
-            )
-        ):
-            try:
-                if _binding_valid(
-                    run,
-                    original,
-                    call,
-                    run.metadata.get("runtime_context") or {},
-                    call.metadata.get("verification_contract"),
-                ):
-                    continue
-            except (KeyError, TypeError, ValueError, OverflowError):
-                pass
+        pending = verification in (None, {}) or (
+            verification == {
+                "protocol": PROTOCOL, "status": "pending", "accepted": False,
+                "code": "awaiting_independent_readback", "call_id": call.call_id, "checks": [],
+            }
+            and verification["accepted"] is False
+        )
+        if (run.status in ACTIVE_STATES and step.status == "completed" and call.status == "completed"
+                and pending and _bound(run, original, call, call.metadata.get("verification_contract"))):
+            continue
         return True
     return False
 
@@ -609,22 +566,10 @@ def _adverse(
                 or _adopted_outcome_unverified(run, history)
             ):
                 return run.run_id
-            if run.status in {
-                "completed",
-                "failed",
-                "timed_out",
-                "blocked",
-                "unknown",
-                "cancelled",
-                "rejected",
-            } and (observed is None or observed["success"] is not True):
-                identities = {
-                    identity
-                    for group in (
-                        (history.get("proposal") or {}).get("replacements") or {}
-                    ).values()
-                    for identity in group
-                }
+            if run.status in _FAILED | {"completed", "blocked", "unknown"} and (
+                observed is None or observed["success"] is not True
+            ):
+                identities = _replacement_ids(history)
                 if run.status == "blocked" and any(
                     _pending_step(run, step, latest_step_call(run, step))
                     for step in run.steps
@@ -648,6 +593,10 @@ def _invalidated(sample: dict[str, Any], rows: list[AgentRun]) -> bool:
     )
 
 
+def _successful(sample: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
+    return sample is not None and sample["success"] is True and bool(sample["candidate"])
+
+
 def _qualified(
     run: AgentRun,
     rows: list[AgentRun],
@@ -656,25 +605,11 @@ def _qualified(
 ) -> dict[str, Any]:
     sample = samples.get(run.run_id)
     state = _evaluation(run)
-    if (
-        sample is None
-        or sample["success"] is not True
-        or not sample["candidate"]
-        or state.get("status") != "active"
-        or state.get("withdrawn") is True
-        or state.get("candidate_id") != sample["candidate"]["candidate_id"]
-        or state.get("strategy_digest") != sample["strategy_digest"]
-        or _invalidated(sample, rows)
-    ):
+    if not _successful(sample) or state.get("status") != "active" or state.get("withdrawn") is True:
         return {}
-    promotion = _promotion(run, state["candidate_id"])
-    if (
-        not promotion
-        or promotion.get("policy_version") != state.get("policy_version")
-        or promotion.get("strategy_digest") != sample["strategy_digest"]
-        or promotion.get("basis_digest") != sample["basis_digest"]
-        or _adverse(run, sample, rows, samples, repository)
-    ):
+    promotion = _promotion(run, sample["candidate"]["candidate_id"])
+    if (not promotion or not recovery_lineage(state, promotion, sample)
+            or _invalidated(sample, rows) or _adverse(run, sample, rows, samples, repository)):
         return {}
     score = _score(sample, samples)
     if not score["qualified"]:
@@ -688,13 +623,17 @@ def _qualified(
 
 def _advice_rank(advice: dict[str, Any]) -> tuple[float, str, str]:
     """Rank already-qualified methods by the Wilson lower bound on holdout success."""
-    count = advice["independent_sample_count"]
-    rate = advice["recovery_success_rate"]
-    z = 1.96
-    correction = z * z / count
-    margin = z * math.sqrt((rate * (1 - rate) + correction / 4) / count)
-    lower = (rate + correction / 2 - margin) / (1 + correction)
+    lower = recovery_rank(advice["independent_sample_count"], advice["recovery_success_rate"])
     return lower, str(advice.get("promoted_at") or ""), advice["candidate_id"]
+
+
+def _best_advice(repository, rows, samples, basis, *, exclude=None):
+    available = (
+        advice for row in rows if row.run_id != exclude
+        and (advice := _qualified(row, rows, samples, repository))
+        and advice.get("basis_digest") == basis
+    )
+    return max(available, key=_advice_rank, default={})
 
 
 def _reconcile_source(
@@ -723,35 +662,18 @@ def _reconcile_source(
             # Preserve the original promotion's identity when its current
             # evidence can no longer be reconstructed. A generic reflection
             # ledger has no such original run event and grants no authority.
-            previous = {
-                key: promotion.get(key)
-                for key in (
-                    "candidate_id",
-                    "policy_version",
-                    "source_run_id",
-                    "strategy_digest",
-                    "basis_digest",
-                    "evaluation_digest",
-                    "promoted_at",
-                )
-            }
+            previous = {key: promotion.get(key) for key in (*_PROMOTION, "promoted_at")}
             previous.update(advisory_only=True, previous_candidate_id="")
         reason = "source_qualification_missing" if missing_qualification else ""
         score: dict[str, Any] = {}
-        if sample is None or sample["success"] is not True or not sample["candidate"]:
+        if not _successful(sample):
             if not promotion:
                 return
             reason = "source_evidence_invalid"
         else:
             samples = {**samples, source_id: sample}
             score = _score(sample, samples)
-            if promotion and (
-                previous.get("candidate_id") != sample["candidate"]["candidate_id"]
-                or previous.get("policy_version") != promotion.get("policy_version")
-                or previous.get("strategy_digest") != sample["strategy_digest"]
-                or promotion.get("strategy_digest") != sample["strategy_digest"]
-                or promotion.get("basis_digest") != sample["basis_digest"]
-            ):
+            if promotion and not recovery_lineage(previous, promotion, sample):
                 reason = "source_lineage_changed"
             elif promotion and _adverse(source, sample, rows, samples, repository):
                 reason = "adopted_outcome_unverified"
@@ -768,17 +690,7 @@ def _reconcile_source(
             candidate.add_event(
                 "recovery.strategy_withdrawn",
                 "原 SQL 证据撤回恢复建议；业务成果和原授权边界保持不变",
-                {
-                    key: evaluation.get(key)
-                    for key in (
-                        "candidate_id",
-                        "policy_version",
-                        "source_run_id",
-                        "strategy_digest",
-                        "basis_digest",
-                    )
-                }
-                | {
+                {key: evaluation.get(key) for key in _WITHDRAWAL} | {
                     "reason": reason,
                     "previous_candidate_id": evaluation.get("previous_candidate_id", ""),
                 },
@@ -787,16 +699,8 @@ def _reconcile_source(
             assert sample is not None
             qualified = bool(score["qualified"] and not _invalidated(sample, rows))
             active = previous.get("status") == "active" and bool(promotion)
-            previous_advice = max(
-                (
-                    advice
-                    for row in rows
-                    if row.run_id != source_id
-                    and (advice := _qualified(row, rows, samples, repository))
-                    and advice.get("basis_digest") == sample["basis_digest"]
-                ),
-                key=_advice_rank,
-                default={},
+            previous_advice = _best_advice(
+                repository, rows, samples, sample["basis_digest"], exclude=source_id
             )
             evaluation = {
                 "protocol": "xcagi.recovery-advice.v1",
@@ -816,26 +720,12 @@ def _reconcile_source(
             if active:
                 evaluation["promoted_at"] = previous.get("promoted_at", "")
             if qualified and not active:
-                evaluation["policy_version"] = (
-                    "recovery-"
-                    + canonical_hash([evaluation["candidate_id"], evaluation["strategy_digest"]])[
-                        :24
-                    ]
-                )
+                identity = [evaluation["candidate_id"], evaluation["strategy_digest"]]
+                evaluation["policy_version"] = "recovery-" + canonical_hash(identity)[:24]
                 event = candidate.add_event(
                     "recovery.strategy_promoted",
                     "独立原任务留出回执已通过，向原 Codex 决策线程提供建议",
-                    {
-                        key: evaluation[key]
-                        for key in (
-                            "candidate_id",
-                            "policy_version",
-                            "source_run_id",
-                            "strategy_digest",
-                            "basis_digest",
-                            "evaluation_digest",
-                        )
-                    },
+                    {key: evaluation[key] for key in _PROMOTION},
                 )
                 evaluation["promoted_at"] = event.created_at
         if evaluation == previous:
@@ -862,11 +752,7 @@ def observe_recovery_learning(
         (
             row
             for row in rows
-            if (
-                (sample := samples.get(row.run_id)) is not None
-                and sample["candidate"]
-                and sample["success"] is True
-            )
+            if _successful(samples.get(row.run_id))
             or _evaluation(row).get("status") in {"active", "withdrawn"}
             or _promotion(row)
         ),
@@ -956,13 +842,7 @@ def effective_recovery_strategy(
         or (baseline := _baseline(current)) is None
     ):
         return {}
-    advice = [
-        qualified
-        for row in rows
-        if (qualified := _qualified(row, rows, samples, repository))
-        and qualified.get("basis_digest") == baseline["basis_digest"]
-    ]
-    return max(advice, key=_advice_rank, default={})
+    return _best_advice(repository, rows, samples, baseline["basis_digest"])
 
 
 def bind_recovery_strategy(
@@ -977,16 +857,7 @@ def bind_recovery_strategy(
     actual = _method_at(candidate, latest)
     if actual is None or canonical_hash(actual) != advice["strategy_digest"]:
         return
-    data = {
-        key: advice[key]
-        for key in (
-            "candidate_id",
-            "policy_version",
-            "source_run_id",
-            "strategy_digest",
-            "evaluation_digest",
-        )
-    }
+    data = {key: advice[key] for key in (*_ADOPTION, "evaluation_digest")}
     data.update(plan_version=latest.get("version"), advisory_only=True)
     if any(
         event.event_type == "recovery.strategy_adopted"

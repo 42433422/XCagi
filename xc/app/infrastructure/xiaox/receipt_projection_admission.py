@@ -38,17 +38,12 @@ def _settled_continuation_evidence(row: dict[str, Any]) -> bool:
     """A finished contract-checked read is settled evidence, not a verified write."""
     if receipt_verified(row) or receipt_settled_failure(row):
         return True
-    from app.domain.task_lifecycle.results import (
-        execution_result_outcome_unknown,
-        verification_supports_business_completion,
-    )
+    from app.domain.task_lifecycle.results import verification_supports_business_completion
 
     receipt = row.get("receipt") or {}
     if row.get("read_only") is not True or receipt.get("reconciliation_required") is True:
         return False
-    if execution_result_outcome_unknown(receipt, include_execution=True):
-        return False
-    state = receipt_state(row)
+    state = receipt_state(row)  # Includes nested execution uncertainty.
     if state in {"cancelled", "rejected"}:
         return receipt.get("success") is False
     return (
@@ -66,8 +61,9 @@ def _continuation_ready(run: AgentRun, rows: list[dict[str, Any]]) -> bool:
     if previous.get("exit_status") == "continuation_pending":
         return True
     prior = {str(row.get("call_id")): row for row in previous.get("business_receipts") or []}
+    unsettled = WAITING_STATES | ACTIVE_STATES
     return any(
-        receipt_state(prior[str(row["call_id"])]) in WAITING_STATES | ACTIVE_STATES
+        receipt_state(prior[str(row["call_id"])]) in unsettled
         for row in rows
         if str(row.get("call_id")) in prior
     )

@@ -33,3 +33,21 @@ def test_cold_public_exports_follow_and_restore_dependency_overrides():
     return _assert_shared_orchestration_records_do_not_require_document_or_spreadsheet_runtimes_0(
         "\n        from unittest.mock import patch, sentinel\n        import pytest\n        import app.application as application\n        from app.application import user_app_service\n\n        original = user_app_service.get_user_app_service\n        # The first package-level lookup happens inside a child-module override.\n        with patch.object(user_app_service, 'get_user_app_service', return_value=sentinel.child):\n            assert application.get_user_app_service() is sentinel.child\n        assert application.get_user_app_service is original\n\n        with patch.object(application, 'get_user_app_service', return_value=sentinel.root):\n            from app.application import get_user_app_service\n            assert get_user_app_service() is sentinel.root\n        assert application.get_user_app_service is original\n\n        with pytest.MonkeyPatch.context() as override:\n            override.setattr('app.application.session_account_meta.load_session_account_meta', lambda *_: {'test': True})\n            assert application.session_account_meta.load_session_account_meta('isolated') == {'test': True}\n\n        assert 'get_user_app_service' in dir(application)\n        assert 'AIChatApplicationService' in application.__all__\n        "
     )
+
+
+def test_public_indexes_match_declared_reexports():
+    import ast
+    import importlib
+
+    for name in ("app.application", "app.application.facades", "app.application.agent_orchestrator"):
+        package = importlib.import_module(name)
+        tree = ast.parse(Path(package.__file__).read_bytes())
+        declared = {
+            symbol.name: node.module.rsplit(".", 1)[-1]
+            for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+            for symbol in node.names if symbol.asname == symbol.name
+        }
+        assert declared == package._SERVICE_EXPORTS
+        assert set(package.__all__) == set(declared)
+        assert len(package.__all__) == len(declared)
+        assert declared.keys() <= set(dir(package))

@@ -222,6 +222,17 @@ def _verify_frozen_recovery_observers() -> None:
     print("[frozen-runtime-probe] dispatcher recovery observer imports passed", flush=True)
 
 
+def _verify_frozen_tool_catalog() -> None:
+    from jsonschema import Draft202012Validator
+
+    from app.application.agent_orchestrator import tool_spec_data as tools
+
+    key = ("dataset_rag", "query")
+    example = tools._SPECIAL_TOOL_CONTRACTS[key][0]
+    Draft202012Validator(tools._SPECIAL_INPUT_SCHEMAS[key]).validate(example["input"])
+    Draft202012Validator(tools._SPECIAL_OUTPUT_SCHEMAS[key]).validate(example["output"])
+
+
 def _verify_frozen_critical_runtime() -> None:
     """Exercise the fixed executor, office and voice runtime in the executable."""
     import tempfile
@@ -263,6 +274,7 @@ def _verify_frozen_critical_runtime() -> None:
     if probe.compile().invoke({"count": 1}) != {"count": 2}:
         raise RuntimeError("frozen LangGraph runtime failed its local graph probe")
     print("[frozen-runtime-probe] vendored LangGraph execution passed", flush=True)
+    _verify_frozen_tool_catalog()
     _verify_frozen_recovery_observers()
     verify_packaged_runtime()
     if sys.platform == "win32" and os.environ.get("XCAGI_BUNDLE_COMPUTER_USE") == "1":
@@ -534,7 +546,7 @@ def _resolve_reload(desktop: bool) -> bool:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     if args.xcagi_xiaox_launch is not None:
-        # The SDK re-enters the frozen executable solely to exec the pinned CLI.
+        # The runtime launcher re-enters the frozen executable solely to exec the pinned CLI.
         # Do not initialize databases, load dotenv or start the HTTP backend.
         _ensure_sys_path()
         from app.infrastructure.xiaox.launcher import main as launch_xiaox

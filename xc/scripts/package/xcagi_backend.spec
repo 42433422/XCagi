@@ -16,6 +16,7 @@ from PyInstaller.utils.hooks import (
     collect_submodules,
     copy_metadata,
 )
+from xcagi_core import CODEX_PROTOCOL_VERSION
 
 ROOT = Path.cwd().resolve()
 BUNDLE_COMPUTER_USE = os.environ.get("XCAGI_BUNDLE_COMPUTER_USE") == "1"
@@ -64,10 +65,6 @@ for item in [
     ".env.example",
     "alembic.ini",
     "scripts/backup",
-    # Chat/planner stream loads these via Path(__file__).with_name(...); PYZ
-    # modules alone leave the sibling JSON missing and return 500.
-    "app/application/agent_orchestrator/tool_spec_data/input_schemas.json",
-    "app/application/agent_orchestrator/tool_spec_data/output_schemas.json",
     # 意图语义兜底模型（可选；缺失时运行时自动降级为纯规则）。
     "assets/models/fastembed",
 ]:
@@ -126,20 +123,20 @@ except Exception:
 # The non-GPL JSON Schema IRI validator reads its grammar relative to its module.
 datas.extend(collect_data_files("rfc3987_syntax", includes=["syntax_rfc3987.lark"]))
 
-hiddenimports = []
+hiddenimports = collect_submodules("xcagi_core", on_error="raise")
+if not hiddenimports or version("xcagi-core") != "0.1.0":
+    raise RuntimeError("Build the pinned XCAGI Rust core before freezing")
+datas.extend(copy_metadata("xcagi-core"))
+hiddenimports.extend(_bundle_policy["native_service_modules"]())
 # The standard executor must survive freezing with the upstream package layout.
 # bundled_codex_path() requires codex-package.json beside bin/codex[.exe]; keep
 # its helpers/resources too, and fail the build for missing or mismatched wheels.
 bundled_codex_path()
-for module, distribution in (
-    ("openai_codex", "openai-codex"),
-    ("codex_cli_bin", "openai-codex-cli-bin"),
-):
-    if version(distribution) != "0.171.0":
-        raise RuntimeError(f"Required Codex runtime version mismatch: {distribution}")
-    hiddenimports.extend(collect_submodules(module, on_error="raise"))
-    datas.extend(collect_data_files(module, include_py_files=False))
-    datas.extend(copy_metadata(distribution))
+if CODEX_PROTOCOL_VERSION != "0.171.0" or version("openai-codex-cli-bin") != CODEX_PROTOCOL_VERSION:
+    raise RuntimeError("XCAGI protocol and bundled Codex CLI versions must match the pin")
+hiddenimports.extend(collect_submodules("codex_cli_bin", on_error="raise"))
+datas.extend(collect_data_files("codex_cli_bin", include_py_files=False))
+datas.extend(copy_metadata("openai-codex-cli-bin"))
 
 for module in [
     "appdirs",
@@ -361,6 +358,7 @@ for _name in hiddenimports:
 hiddenimports = _deduped
 
 desktop_excludes = [
+    "openai_codex",
     "altair",
     "bitsandbytes",
     "IPython",

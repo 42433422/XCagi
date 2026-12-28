@@ -15,14 +15,10 @@ logger = logging.getLogger(__name__)
 
 
 def _chat_file_lock(lock: Path) -> FileLock:
-    if os.name == "nt":
-        try:
-            return FileLock(lock, timeout=0, preserve_lock_file=True)
-        except TypeError:
-            return FileLock(lock, timeout=0)
-    return FileLock(lock, timeout=0, mode=0o600)
+    return _runtime_file_lock(lock, FileLock, os.name)
 
-from app.application.agent_runtime.configuration import RuntimePolicyError
+
+from app.application.agent_runtime.configuration import RuntimePolicyError, _runtime_file_lock
 from app.application.agent_runtime.runtime_error_surface import (
     actionable_execution_failure,
     gateway_failure_message,
@@ -450,13 +446,15 @@ def _run_runtime_chat(
     try:
         from app.application.agent_runtime.gateway import run_runtime_task
         from app.application.desktop_consent import device_guidance
+        from app.application.douyin_style_rules import prompt_suffix
 
         result = run_runtime_task(
             task=message,
             system_prompt=assistant_identity(context)
             + _INSTRUCTIONS
             + device_guidance(context)
-            + (_SMALL_TALK_INSTRUCTIONS if reply_only else ""),
+            + (_SMALL_TALK_INSTRUCTIONS if reply_only else "")
+            + prompt_suffix(context),
             runtime_context=context,
             history=[] if reply_only else context.get("_chat_history_messages") or [],
             input_data=(

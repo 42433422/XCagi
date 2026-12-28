@@ -120,7 +120,7 @@ def _native_preview(db, summary, source, context, owner):
 
 def read_preview_evidence(call, output: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     from app.application.agent_orchestrator.verification_readback import _report
-    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
     sources = (call.metadata.get("verification_contract") or {}).get("elt_preview_inputs")
     if not isinstance(sources, list) or not sources:
@@ -242,6 +242,8 @@ def read_preview_evidence(call, output: dict[str, Any], context: dict[str, Any])
                 or output.get("truncated")
             ):
                 raise ValueError("batch preview incomplete")
+    except (AgentModAuthorizationError, PermissionError):
+        return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
     except (EltError, ValueError):
         return _report("failed", "result_preview_changed", "elt_preview")
     return _report(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from xcagi_core import same_planned_call
+
 from app.application.agent_orchestrator.approval_grant import _params_hash
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -51,12 +53,7 @@ def checkpoint_step(run: AgentRun | None) -> AgentStep | None:
     ):
         return None
     node = next((node for node in plan.nodes if node.node_id == step.node_id), None)
-    if node is None or (node.tool_id, node.action, node.params, node.depends_on) != (
-        step.tool_id,
-        step.action,
-        step.params,
-        step.depends_on,
-    ):
+    if node is None or not same_planned_call(node, step):
         return None
     paths = step.params.get("file_paths")
     try:

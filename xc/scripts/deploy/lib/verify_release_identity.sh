@@ -1,6 +1,64 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 
+# Check the extracted module before stopping either service, isolated from installed wheels.
+verify_release_core() (
+  cd "$1" || exit 1
+  "$2" -BES - <<'PYCORE'
+from json import loads
+from xcagi_core import (
+    RecordLayout, event_offset, request_merge_allowed, queue_transition, progress_summary,
+    goal_source_spans, obligation_mismatches, goal_span_errors, review_tally,
+    reviewed_query_policy, tool_write_policy, ENTITY_READ_PERMISSIONS, bind_tool_arguments,
+    QUERY_IDENTITY_FIELDS, TOOL_CONTROL_FIELDS,
+    redact, project_runtime, project_registry, tool_http_error,
+    resolve_application_domain, bus_health, feedback_health_reasons,
+    receipt_disposition, browser_observation_verified, review_segment_items,
+    AIOPEN_OUTPUT, CapabilityLexicon, tool_permission, tool_cost_units, aiopen_tool_risk,
+    validate_event_payload, execution_phase, execution_wait_flags, execution_rollup, progress_units,
+    plan_review_text, inventory_error, gateway_message, execution_message,
+    reference_sites, normalize_field, numeric_bound_error, string_constraint_error,
+    ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
+    employee_memory_owner, employee_run_source, employee_memory_matches, EMPLOYEE_MEMORY_PREFIX,
+    rank_recall, relation_score, exact_identifiers, exact_matches, relation_walk, relation_mentions,
+    GoalTree, dependency_order, score_plan, rank_plans, stress_plan, uncovered_goals,
+    plan_forecast, plan_calibration, paired_delta, recovery_score, recovery_rank,
+    recovery_lineage, recovery_baseline, decomposition_grade, decomposition_schedule, decomposition_failures,
+    receipt_agreement, verified_files, verification_supports_business_completion,
+    surface_policy, actionable_policy, AIOPEN_TOOLS, SCREEN_WRITES, SCREEN_READS,
+    BreakerWindow, BreakerState, Bucket, EventRates, EventClaims, RetryProgress, RequestWindows,
+    estimate_tokens, estimate_messages_tokens, attention_terms, attention_jaccard,
+    select_attention, session_memory, recall_memories, reflex_signature, mine_reflexes,
+    reflection_transition, feedback_preference, REFLECT_WHITELIST, REFLECT_DENYLIST, REFLECTION_STAGES,
+    memory_graph, merge_memory_graph, persy_strength,
+    child_budget, delta_channel, detect_tool_loop, dispatch_window, employee_flag,
+    memory_options, native_error_kind, notice_scope, observation_status, perception_options,
+    remaining_scope_budget, task_backoff, task_transition, EventSequence,
+    task_state, adapted_task_transition, execution_result_states, execution_outcome,
+    UNFINISHED_STATES, dispatched_state, xiaox_outcome, cross_module_outcome,
+    RETRYABLE_CODES, queue_claim, queue_settle, WorkflowSchedule, repair_limit, read_retry_allowed,
+    approval_gate, review_duty_denial, employee_tool_denial, tool_return, tool_settlement,
+    input_schemas, output_schemas, contract_samples, mcp_schemas, plan_order, same_planned_call,
+    frozen_context_fields, request_context_capacity, receipt_transition,
+    ModelToolContract, response_usage, prepare_request_input, portable_fallback_body,
+    intake_schemas, attachment_tools, workbook_schemas, workbook_tools, table_batches,
+    time_seconds, interval_union, active_time_totals, type_matches, allows_empty_value,
+)
+GoalTree.project
+if verification_supports_business_completion({"status": "verified", "checks": []}):
+    raise RuntimeError("xcagi_core accepted a report without evidence")
+if SCREEN_WRITES & SCREEN_READS or not SCREEN_WRITES <= {t["name"] for t in loads(AIOPEN_TOOLS)}:
+    raise RuntimeError("xcagi_core has inconsistent screen permissions")
+BreakerState._closed, BreakerState._half_open, RequestWindows.sample, EventClaims.acquire
+TurnItems.readback_indices, MemoryQuery.rank, EventSequence.stage, EventSequence.forward, EventSequence.verify_tools
+if execution_outcome([{"status": "interrupted"}], check_pending=True, stop_on_unknown=True)[1] != "unknown":
+    raise RuntimeError("xcagi_core failed the interrupted receipt check")
+WorkflowSchedule.ready, WorkflowSchedule.failure, WorkflowSchedule.serial, WorkflowSchedule.impact
+schemas = loads(input_schemas())
+schemas['reports'], schemas['host'], schemas['kellai'], loads(mcp_schemas())['assess_task']
+PYCORE
+)
+
 verify_release_identity_payload() {
   local payload="$1"
   local expected_git_sha="$2"

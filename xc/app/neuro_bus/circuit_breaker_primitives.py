@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
 
+from xcagi_core import BreakerWindow
+
 
 class CircuitState(Enum):
     """熔断器状态"""
@@ -51,110 +53,65 @@ class CircuitBreakerConfig:
 
 
 class RollingWindowCounter:
-    """
-    滑动窗口计数器（桶计数 + 环形缓冲）
+    """按单调时钟维护统计，拒绝不计入总调用次数。"""
 
-    使用 collections.deque 实现环形缓冲，O(1) 更新。
-    每桶维护 success/failure/timeout/rejection/slow_call 计数。
-    """
+    _EVENTS = ("success", "failure", "timeout", "rejection", "slow_call")
+    _STATS = ("total", *_EVENTS, "failure_rate", "slow_call_rate")
 
-    def __init__(
-        self,
-        window_size_seconds: float = 10.0,
-        bucket_size_seconds: float = 1.0,
-    ):
+    def __init__(self, window_size_seconds: float = 10.0, bucket_size_seconds: float = 1.0):
         self._window_size = window_size_seconds
         self._bucket_size = max(0.001, bucket_size_seconds)
         self._num_buckets = max(1, int(window_size_seconds / self._bucket_size))
-        # deque(maxlen=...) 自动丢弃最旧的桶，实现环形缓冲
-        self._buckets: deque[dict] = deque(maxlen=self._num_buckets)
+        self._counter = BreakerWindow(self._window_size, self._bucket_size, self._num_buckets)
         self._lock = RLock()
 
-    def _current_bucket(self) -> dict:
-        """获取当前时间对应的桶，必要时创建新桶并淘汰过期桶。"""
-        now = time.monotonic()
-        bucket_start = (int(now / self._bucket_size)) * self._bucket_size
-        # 淘汰过期桶（start 早于窗口外）
-        cutoff = now - self._window_size
-        while self._buckets and self._buckets[0]["start"] < cutoff:
-            self._buckets.popleft()
-        # 复用当前桶或创建新桶
-        if self._buckets and self._buckets[-1]["start"] == bucket_start:
-            return self._buckets[-1]
-        new_bucket = {
-            "start": bucket_start,
-            "success": 0,
-            "failure": 0,
-            "timeout": 0,
-            "rejection": 0,
-            "slow_call": 0,
-        }
-        self._buckets.append(new_bucket)
-        return new_bucket
+    @property
+    def _buckets(self) -> deque[dict]:
+        """按需生成诊断快照，计数只保存在原生窗口中。"""
+        with self._lock:
+            return deque(
+                (
+                    {"start": start, **dict(zip(self._EVENTS, counts, strict=True))}
+                    for start, counts in self._counter.snapshot()
+                ),
+                maxlen=self._num_buckets,
+            )
+
+    def _record(self, event: int) -> None:
+        with self._lock:
+            self._counter.record(time.monotonic(), event)
 
     def record_success(self) -> None:
-        """记录一次成功调用。"""
-        with self._lock:
-            self._current_bucket()["success"] += 1
+        self._record(0)
 
     def record_failure(self) -> None:
-        """记录一次失败调用。"""
-        with self._lock:
-            self._current_bucket()["failure"] += 1
+        self._record(1)
 
     def record_timeout(self) -> None:
-        """记录一次超时调用。"""
-        with self._lock:
-            self._current_bucket()["timeout"] += 1
+        self._record(2)
 
     def record_rejection(self) -> None:
-        """记录一次拒绝调用（熔断器 OPEN 时）。"""
-        with self._lock:
-            self._current_bucket()["rejection"] += 1
+        self._record(3)
 
     def record_slow_call(self) -> None:
-        """记录一次慢调用。"""
-        with self._lock:
-            self._current_bucket()["slow_call"] += 1
+        self._record(4)
 
     def get_stats(self) -> dict:
-        """
-        获取窗口内累计统计。
-
-        Returns:
-            包含 total/success/failure/timeout/rejection/slow_call
-            及 failure_rate/slow_call_rate 的字典。
-            注意：failure_rate 不含 rejection（rejection 不是真实调用）。
-        """
         with self._lock:
-            now = time.monotonic()
-            cutoff = now - self._window_size
-            while self._buckets and self._buckets[0]["start"] < cutoff:
-                self._buckets.popleft()
-            success = sum(b["success"] for b in self._buckets)
-            failure = sum(b["failure"] for b in self._buckets)
-            timeout = sum(b["timeout"] for b in self._buckets)
-            rejection = sum(b["rejection"] for b in self._buckets)
-            slow_call = sum(b["slow_call"] for b in self._buckets)
-            # failure_rate 的分母不含 rejection（rejection 不是真实调用）
-            total = success + failure + timeout
-            failure_rate = (failure + timeout) / total if total > 0 else 0.0
-            slow_call_rate = slow_call / total if total > 0 else 0.0
-            return {
-                "total": total,
-                "success": success,
-                "failure": failure,
-                "timeout": timeout,
-                "rejection": rejection,
-                "slow_call": slow_call,
-                "failure_rate": failure_rate,
-                "slow_call_rate": slow_call_rate,
-            }
+            return dict(zip(self._STATS, self._counter.stats(time.monotonic()), strict=True))
+
+    def alarm(self, config: CircuitBreakerConfig) -> tuple[str, float, int] | None:
+        with self._lock:
+            return self._counter.alarm(
+                time.monotonic(),
+                config.minimum_number_of_calls,
+                config.failure_rate_threshold,
+                config.slow_call_rate_threshold,
+            )
 
     def reset(self) -> None:
-        """清空所有桶。"""
         with self._lock:
-            self._buckets.clear()
+            self._counter.reset()
 
 
 class CircuitBreakerOpen(Exception):

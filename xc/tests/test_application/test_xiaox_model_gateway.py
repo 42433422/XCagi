@@ -4,34 +4,85 @@ import json
 import sqlite3
 import time
 from contextlib import closing, contextmanager
-from dataclasses import replace
-from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.testclient import TestClient
+from fastapi import Request
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
 
-from app.application.agent_orchestrator.run_models import AgentRun
 from app.infrastructure.billing import model_usage as ledger
 from app.infrastructure.billing.model_reservation import settle_model_usage
 from app.infrastructure.xiaox.model_gateway import (
     MODEL_PATH,
-    ModelRequestTimeout,
     _finish,
     _wait_for_model_retry,
-    model_request_deadline,
-    model_request_timeout_seconds,
-    request_remaining,
     response_usage,
-    router,
 )
-from app.infrastructure.xiaox.policy import ModelRoute
+from tests.fixtures import xiaox_model_gateway as provider
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import qualify_gateway_route, use_model_transport
 from tests.fixtures.xiaox_model_gateway import gateway as gateway
 from tests.fixtures.xiaox_model_gateway import post as post
+
+
+def test_stream_byte_limit_counts_original_proposals_and_terminal_together():
+    from xcagi_core import EventSequence
+
+    from app.infrastructure.xiaox.model_tool_contract import ModelGatewayContractError
+
+    for limit in (5, 6):
+        stream = EventSequence("openai")
+        assert stream.stage("response.function_call_arguments.delta", False, "{}") is None
+        assert stream.forward(b"abc", None, limit, ModelGatewayContractError) == ([], [])
+        stream.verify_tools({}, lambda frames, response: frames)
+        if limit == 5:
+            with pytest.raises(ModelGatewayContractError) as error:
+                stream.forward(b"end", True, limit, ModelGatewayContractError)
+            assert error.value.code == "model_tool_stream_too_large"
+        else:
+            assert stream.forward(b"end", True, limit, ModelGatewayContractError) == ([b"abc", b"end"], [])
+
+
+def test_progress_excludes_tool_input_and_unknown_deltas(gateway):
+    client, store, _, response, app = gateway
+    frames = [
+        {"type": "response.created", "response": {**response, "status": "in_progress"}},
+        {"type": "response.unknown.delta", "delta": "其他内容"},
+        {"type": "response.reasoning_text.delta", "delta": "原始数据"},
+        {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": "摘要"},
+        {"type": "response.output_text.delta", "delta": "答复"},
+        {"type": "response.completed", "response": response},
+    ]
+    use_model_transport(app, lambda _: provider.sse(frames))
+    assert '"type": "response.completed"' in post(client, stream=True).text
+    progress = [e.data for e in store.run.events if e.event_type == "runtime.model.delta"]
+    assert "".join(d.get("reply", "") for d in progress) == "答复"
+    assert "".join(d.get("reasoning", "") for d in progress) == "摘要"
+
+
+@pytest.mark.parametrize("case", ["custom", "mismatch", "conflict", "wrong_id", "valid"])
+def test_held_progress_shares_the_tool_release_boundary(gateway, case):
+    client, store, _, response, app = gateway
+    tool = provider.tool_call("c", "update_plan", id="fc")
+    response["output"] = [tool, {"type": "message", "id": "msg"}]
+    if case == "mismatch":
+        response["model"] = "fallback"
+    frames = [
+        {"type": "response.created", "response": {"id": response["id"], "model": "local-agent"}},
+        {"type": "response.output_item.added", "output_index": 0, "item": tool},
+        {"type": "response.output_text.delta", "output_index": int(case != "conflict"), "delta": "held-text"},
+        {"type": "response.completed", "response": response},
+    ]
+    if case == "custom":
+        frames[1] = {"type": "response.custom_tool_call_input.delta", "delta": "unsupported-input"}
+    if case == "wrong_id":
+        frames[2]["item_id"] = "fc"
+    use_model_transport(app, lambda _: provider.sse(frames))
+    output = post(client, stream=True).text
+    assert "unsupported-input" not in output
+    assert ("held-text" in output) == (case == "valid")
+    replies = [e.data.get("reply") for e in store.run.events if e.event_type == "runtime.model.delta"]
+    assert replies == (["held-text"] if case == "valid" else [])
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -196,12 +247,11 @@ def test_rate_limited_model_retries_respect_budget_disconnect_and_billing(
     )
 
     def handler(request):
-        calls.append(request)
         if len(calls) <= (1 if header else 2):
             return httpx.Response(429, headers={"Retry-After": header} if header else None)
         return httpx.Response(200, json=response)
 
-    use_model_transport(app, handler)
+    provider.mock(app, calls, handler)
     result = post(client)
     assert result.status_code == status
     # Exercise the shared Tenacity policy: bounded jitter may vary, while the
@@ -420,14 +470,7 @@ def test_final_authority_and_deadline_fence_output_after_real_usage_settlement(
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
     client, store, calls, response, _app = gateway
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__execute_action",
-            "call_id": "stopped-before-release",
-            "arguments": "{}",
-        }
-    ]
+    response["output"] = [provider.tool_call("stopped-before-release")]
     authenticate = store.authenticate
     settled = False
 
@@ -541,8 +584,6 @@ def test_concurrent_usage_replays_refund_local_wallet_only_once(gateway):
 
 
 def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
-    import json
-
     client, _, calls, _, app = gateway
     qualify_gateway_route(app, app.state.xiaox_model_route, tmp_path)
     bridge = {
@@ -552,11 +593,11 @@ def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
             {"type": "function", "name": "request_input", "parameters": {"type": "object"}},
         ],
     }
-    assert (
-        post(client, tools=[{"type": "function", "name": "request_user_input"}, bridge]).status_code
-        == 200
-    )
-    assert json.loads(calls[0].content)["tools"] == [bridge]
+    plan = {"type": "function", "name": "update_plan", "parameters": {"type": "object"}}
+    helper = {"type": "function", "name": "request_user_input"}
+    assert post(client, tools=[helper, bridge, plan]).status_code == 200
+    assert json.loads(calls[0].content)["tools"] == [bridge, plan]
+    assert post(client, tools=[{**bridge, "tools": [plan]}]).status_code == 403
 
 
 @pytest.mark.parametrize("model", [None, "unexpected-fallback-model"])
@@ -564,14 +605,7 @@ def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
 def test_wrong_or_missing_response_model_cannot_drive_tools(gateway, model, stream):
     client, store, calls, response, _app = gateway
     response["model"] = model
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__execute_action",
-            "call_id": "never-visible",
-            "arguments": "{}",
-        }
-    ]
+    response["output"] = [provider.tool_call("never-visible")]
     received = post(client, stream=stream)
     assert received.status_code == (200 if stream else 502)
     assert "never-visible" not in received.text
@@ -585,9 +619,7 @@ def test_wrong_or_missing_response_model_cannot_drive_tools(gateway, model, stre
 
 def test_qualified_alias_records_actual_response_identity(gateway):
     client, store, calls, response, app = gateway
-    route = replace(app.state.xiaox_model_route, response_model="local-agent-snapshot")
-    app.state.xiaox_model_route = route
-    store.binding.metadata["runtime_config"] = route.runtime_identity()
+    route = provider.set_route(app, store, response_model="local-agent-snapshot")
     response["model"] = route.response_model
     assert post(client).status_code == 200
     wire = json.loads(calls[0].content)
@@ -607,14 +639,13 @@ def test_pinned_cli_trace_metadata_is_not_forwarded_as_a_provider_option(gateway
 
 def test_mimo_structured_output_uses_supported_object_format(gateway, tmp_path):
     client, store, calls, response, app = gateway
-    route = replace(
-        app.state.xiaox_model_route,
+    route = provider.set_route(
+        app,
+        store,
         model="mimo-v2.6-pro",
         response_model="mimo-v2.6-pro",
         upstream_vendor="xiaomi",
     )
-    app.state.xiaox_model_route = route
-    store.binding.metadata["runtime_config"] = route.runtime_identity()
     response["model"] = route.response_model
     schema = {
         "type": "object",
@@ -648,20 +679,10 @@ def test_mimo_structured_output_uses_supported_object_format(gateway, tmp_path):
 @pytest.mark.parametrize("proof", ["zero", "missing", "nonzero", "duplicate"])
 def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof):
     client, store, calls, response, app = gateway
-    route = replace(app.state.xiaox_model_route, gateway_kind="litellm")
-    app.state.xiaox_model_route = route
-    store.binding.metadata["runtime_config"] = route.runtime_identity()
-    response["output"] = [
-        {
-            "type": "function_call",
-            "name": "mcp__xcmax__request_input",
-            "call_id": "qualified-only",
-            "arguments": "{}",
-        }
-    ]
+    provider.set_route(app, store, gateway_kind="litellm")
+    response["output"] = [provider.tool_call("qualified-only", "mcp__xcmax__request_input")]
 
     def handler(request):
-        calls.append(request)
         body = json.loads(request.content)
         assert body["num_retries"] == 0 and body["disable_fallbacks"] is True
         assert "allow_failover" not in body and "extra_body" not in body
@@ -675,17 +696,9 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
         )
         if proof == "duplicate":
             headers.append(("x-litellm-attempted-fallbacks", "0"))
-        if stream:
-            return httpx.Response(
-                200,
-                headers=[*headers, ("content-type", "text/event-stream")],
-                content="data: "
-                + json.dumps({"type": "response.completed", "response": response})
-                + "\n\n",
-            )
-        return httpx.Response(200, headers=headers, json=response)
+        return provider.reply(stream, response, headers)
 
-    use_model_transport(app, handler)
+    provider.mock(app, calls, handler)
     received = post(client, stream=stream)
     assert len(calls) == 1
     row = next(iter(store.binding.metadata["model_requests"].values()))
@@ -701,49 +714,31 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
         assert post(client).status_code == 409 and len(calls) == 1
 
 
+def _proposal_frames(response, model, item, arguments="{}"):
+    frames = []
+    if model is not None:
+        frames.append({
+            "type": "response.created",
+            "response": {"id": response["id"], "model": model, "status": "in_progress", "output": []},
+        })
+    if item:
+        frames.extend([
+            {"type": "response.output_item.added", "item": item},
+            {"type": "response.function_call_arguments.done", "arguments": arguments},
+            {"type": "response.output_item.done", "item": item},
+        ])
+    return [*frames, {"type": f"response.{response['status']}", "response": response}]
+
+
 @pytest.mark.parametrize("first_identity", [None, "local-agent"])
 def test_stream_tool_frames_wait_for_final_model_and_usage_proof(gateway, first_identity):
     client, store, calls, response, app = gateway
-    item = {
-        "type": "function_call",
-        "name": "mcp__xcmax__execute_action",
-        "call_id": "must-not-escape",
-        "arguments": "{}",
-    }
-    frames = []
-    if first_identity is not None:
-        frames.append(
-            {
-                "type": "response.created",
-                "response": {
-                    "id": response["id"],
-                    "model": first_identity,
-                    "status": "in_progress",
-                    "output": [],
-                },
-            }
-        )
-    frames.extend(
-        [
-            {"type": "response.output_item.added", "item": item},
-            {"type": "response.function_call_arguments.done", "arguments": "must-not-escape"},
-            {"type": "response.output_item.done", "item": item},
-            {
-                "type": "response.completed",
-                "response": {**response, "model": "fallback", "output": [item]},
-            },
-        ]
+    item = provider.tool_call("must-not-escape")
+    frames = _proposal_frames(
+        {**response, "model": "fallback", "output": [item]}, first_identity, item, "must-not-escape"
     )
 
-    def handler(request):
-        calls.append(request)
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
-        )
-
-    use_model_transport(app, handler)
+    provider.mock(app, calls, lambda _: provider.sse(frames))
     received = post(client, stream=True)
     assert received.status_code == 200 and "requires reconciliation" in received.text
     assert "must-not-escape" not in received.text
@@ -760,12 +755,7 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
     gateway, stream, terminal, has_usage, terminal_has_tool
 ):
     client, store, calls, response, app = gateway
-    item = {
-        "type": "function_call",
-        "name": "mcp__xcmax__execute_action",
-        "call_id": "failed-turn-proposal",
-        "arguments": "{}",
-    }
+    item = provider.tool_call("failed-turn-proposal")
     known_usage = dict(response["usage"])
     response.update(status=terminal, output=[item] if terminal_has_tool else [])
     if terminal == "incomplete":
@@ -776,36 +766,12 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
         response.pop("usage")
 
     def handler(request):
-        calls.append(request)
         if not stream:
             return httpx.Response(200, json=response)
-        frames = [
-            {
-                "type": "response.created",
-                "response": {
-                    "id": response["id"],
-                    "model": response["model"],
-                    "status": "in_progress",
-                    "output": [],
-                },
-            }
-        ]
-        if response["status"] != "completed":
-            frames.extend(
-                [
-                    {"type": "response.output_item.added", "item": item},
-                    {"type": "response.function_call_arguments.done", "arguments": "{}"},
-                    {"type": "response.output_item.done", "item": item},
-                ]
-            )
-        frames.append({"type": f"response.{response['status']}", "response": response})
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
-        )
+        proposal = item if response["status"] != "completed" else None
+        return provider.sse(_proposal_frames(response, response["model"], proposal))
 
-    use_model_transport(app, handler)
+    provider.mock(app, calls, handler)
     received = post(client, stream=stream)
     assert received.status_code == (200 if stream or has_usage and not terminal_has_tool else 502)
     assert "failed-turn-proposal" not in received.text
@@ -897,12 +863,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
     if isinstance(bad_event, dict) and "response" in bad_event:
         bad_event = {**bad_event, "response": {**model_response, **bad_event["response"]}}
 
-    def broken_stream(request):
-        calls.append(request)
-        content = "".join(f"data: {json.dumps(event)}\n\n" for event in (created, bad_event))
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
-
-    use_model_transport(app, broken_stream)
+    provider.mock(app, calls, lambda _: provider.sse([created, bad_event]))
     received = post(client, stream=True)
     assert received.status_code == 200
     assert '"type": "response.created"' in received.text
@@ -924,6 +885,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
 @pytest.mark.parametrize(
     "name,namespace",
     [
+        ("update_plan", None),
         ("request_input", "mcp__xcmax"),
         ("mcp__xcmax__request_input", None),
     ],

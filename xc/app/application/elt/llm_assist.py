@@ -17,6 +17,7 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
+from xcagi_core import intake_schemas
 
 from app.application.elt import llm_assist_runtime as _runtime
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
@@ -365,29 +366,17 @@ def _complete(
             lock.release()
 
 
-_REGION_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["regions"],
-    "properties": {
-        "regions": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["region_id", "role", "confidence", "reason"],
-                "properties": {
-                    "region_id": {"type": "string"},
-                    "role": {"type": "string"},
-                    "customer_name": {"type": "string"},
-                    "contact_person": {"type": "string"},
-                    "confidence": {"type": "number"},
-                    "reason": {"type": "string"},
-                },
-                "additionalProperties": False,
-            },
-        }
-    },
-    "additionalProperties": False,
+_TARGET_TYPE_HINTS = {
+    "shipment_records": "送货单/发货单/出货单的逐笔明细（有购货单位或客户、产品、数量、单价、金额）",
+    "customers": "客户/往来单位主数据（客户名称、联系人、电话、地址等，每行一个客户）",
+    "products": "产品/物料主数据（型号、名称、规格、单价，每行一个产品）",
+    "customer_products": "客户与产品关联表（同一行同时有客户和产品信息）",
+    "attendance": "考勤记录（姓名、日期、上班/下班、打卡）",
+    "purchase_orders": "采购订单（供应商、采购单号、采购明细）",
+    "knowledge": "无法安全写入业务主数据，但值得归档检索的文档（配方单、台账、合同、说明等）",
+    "abnormal": "无法判断或文件本身没有可用表格内容",
 }
+_INTAKE = json.loads(intake_schemas(list(_TARGET_TYPE_HINTS)))
 
 
 def advise_workbook_regions(probes: list[dict[str, Any]]) -> LlmAssistResult:
@@ -441,7 +430,7 @@ def advise_workbook_regions(probes: list[dict[str, Any]]) -> LlmAssistResult:
             ),
         },
     ]
-    result = _complete(messages, schema=_REGION_SCHEMA, max_tokens=1800, lane="template")
+    result = _complete(messages, schema=_INTAKE["regions"], max_tokens=1800, lane="template")
     allowed_ids = {item["region_id"] for item in bounded if item["region_id"]}
     normalized: list[dict[str, Any]] = []
     for item in list(result.data.get("regions") or []):
@@ -467,30 +456,6 @@ def advise_workbook_regions(probes: list[dict[str, Any]]) -> LlmAssistResult:
         )
     result.data = {"regions": normalized}
     return result
-
-
-_MAPPING_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["mappings"],
-    "properties": {
-        "mappings": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["source", "target", "confidence", "reason"],
-                "properties": {
-                    "source": {"type": "string"},
-                    "target": {"type": "string"},
-                    "transform": {"type": "string"},
-                    "confidence": {"type": "number"},
-                    "reason": {"type": "string"},
-                },
-                "additionalProperties": False,
-            },
-        }
-    },
-    "additionalProperties": False,
-}
 
 
 def advise_field_mappings(
@@ -526,7 +491,7 @@ def advise_field_mappings(
             ),
         },
     ]
-    result = _complete(messages, schema=_MAPPING_SCHEMA, max_tokens=1600, lane="database")
+    result = _complete(messages, schema=_INTAKE["mapping"], max_tokens=1600, lane="database")
     allowed_sources = set(headers)
     allowed_targets = {str(field.get("key") or "") for field in target_fields}
     normalized: list[dict[str, Any]] = []
@@ -555,28 +520,6 @@ def advise_field_mappings(
         )
     result.data = {"mappings": normalized}
     return result
-
-
-_ROW_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["items"],
-    "properties": {
-        "items": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["index", "action", "reason"],
-                "properties": {
-                    "index": {"type": "integer"},
-                    "action": {"type": "string"},
-                    "reason": {"type": "string"},
-                },
-                "additionalProperties": False,
-            },
-        }
-    },
-    "additionalProperties": False,
-}
 
 
 def advise_row_decisions(payloads: list[dict[str, Any]]) -> LlmAssistResult:
@@ -620,7 +563,7 @@ def advise_row_decisions(payloads: list[dict[str, Any]]) -> LlmAssistResult:
             ),
         },
     ]
-    result = _complete(messages, schema=_ROW_SCHEMA, max_tokens=1600, lane="database")
+    result = _complete(messages, schema=_INTAKE["row"], max_tokens=1600, lane="database")
     normalized: list[dict[str, Any]] = []
     for item in list(result.data.get("items") or []):
         if not isinstance(item, dict):
@@ -641,18 +584,6 @@ def advise_row_decisions(payloads: list[dict[str, Any]]) -> LlmAssistResult:
         )
     result.data = {"items": normalized}
     return result
-
-
-_BUSINESS_IMPORT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["rows"],
-    "properties": {"rows": {"type": "array", "items": {"type": "object"}}},
-}
-_KNOWLEDGE_IMPORT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["content"],
-    "properties": {"title": {"type": "string"}, "content": {"type": "string"}},
-}
 
 
 def _cell(value: Any) -> str:
@@ -852,41 +783,6 @@ def business_units(source: str) -> list[str]:
     return units
 
 
-_TARGET_CLASSIFY_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["target_type", "confidence", "reason"],
-    "properties": {
-        "target_type": {
-            "type": "string",
-            "enum": [
-                "shipment_records",
-                "customers",
-                "products",
-                "customer_products",
-                "attendance",
-                "purchase_orders",
-                "knowledge",
-                "abnormal",
-            ],
-        },
-        "confidence": {"type": "number"},
-        "reason": {"type": "string"},
-    },
-}
-
-_TARGET_TYPE_HINTS = {
-    "shipment_records": "送货单/发货单/出货单的逐笔明细（有购货单位或客户、产品、数量、单价、金额）",
-    "customers": "客户/往来单位主数据（客户名称、联系人、电话、地址等，每行一个客户）",
-    "products": "产品/物料主数据（型号、名称、规格、单价，每行一个产品）",
-    "customer_products": "客户与产品关联表（同一行同时有客户和产品信息）",
-    "attendance": "考勤记录（姓名、日期、上班/下班、打卡）",
-    "purchase_orders": "采购订单（供应商、采购单号、采购明细）",
-    "knowledge": "无法安全写入业务主数据，但值得归档检索的文档（配方单、台账、合同、说明等）",
-    "abnormal": "无法判断或文件本身没有可用表格内容",
-}
-
-
 def advise_target_classification(document_text: str) -> LlmAssistResult:
     """Classify one uploaded workbook/text file into a bounded business target.
 
@@ -916,7 +812,7 @@ def advise_target_classification(document_text: str) -> LlmAssistResult:
     ]
     result = _complete(
         messages,
-        schema=_TARGET_CLASSIFY_SCHEMA,
+        schema=_INTAKE["target"],
         max_tokens=400,
         lane="target_classify",
         max_repairs=0,
@@ -943,39 +839,6 @@ def advise_target_classification(document_text: str) -> LlmAssistResult:
     }
     return result
 
-
-_DYNAMIC_TABLE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["is_table", "table_name", "confidence", "columns"],
-    "properties": {
-        "is_table": {"type": "boolean"},
-        "table_name": {"type": "string"},
-        "confidence": {"type": "number"},
-        "columns": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["source", "type", "role"],
-                "properties": {
-                    "source": {"type": "string"},
-                    "name": {"type": "string"},
-                    "type": {
-                        "type": "string",
-                        "enum": ["string", "number", "integer", "date", "boolean"],
-                    },
-                    "role": {
-                        "type": "string",
-                        "enum": ["key", "dimension", "measure", "text", "ignore"],
-                    },
-                },
-            },
-        },
-        "dedupe_keys": {"type": "array", "items": {"type": "string"}},
-        "reason": {"type": "string"},
-    },
-}
 
 _COLUMN_TYPES = frozenset({"string", "number", "integer", "date", "boolean"})
 _COLUMN_ROLES = frozenset({"key", "dimension", "measure", "text", "ignore"})
@@ -1024,7 +887,7 @@ def advise_table_schema(*, headers: list[str], samples: dict[str, list[str]]) ->
     ]
     result = _complete(
         messages,
-        schema=_DYNAMIC_TABLE_SCHEMA,
+        schema=_INTAKE["table"],
         max_tokens=1500,
         lane="database",
         max_repairs=0,
@@ -1137,7 +1000,7 @@ def _advise_business_unit(source: str) -> LlmAssistResult:
         {"role": "user", "content": source},
     ]
     call: dict[str, Any] = {
-        "schema": _BUSINESS_IMPORT_SCHEMA,
+        "schema": _INTAKE["business"],
         "max_tokens": 8192,
         "lane": "database",
         # A schema repair would share this call's budget and could be cut off after
@@ -1221,7 +1084,7 @@ def advise_knowledge_import(document_text: str) -> LlmAssistResult:
     deadline = time.monotonic() + elt_llm_timeout_seconds(full_sheet=True)
     result = _complete(
         messages,
-        schema=_KNOWLEDGE_IMPORT_SCHEMA,
+        schema=_INTAKE["knowledge"],
         max_tokens=2048,
         lane="knowledge",
         max_repairs=0,
@@ -1243,7 +1106,7 @@ def advise_knowledge_import(document_text: str) -> LlmAssistResult:
                     "content": "上次回答不是有效 JSON。请只返回一个对象，包含字符串 title 和 content，不要输出解释或 Markdown。",
                 },
             ],
-            schema=_KNOWLEDGE_IMPORT_SCHEMA,
+            schema=_INTAKE["knowledge"],
             max_tokens=2048,
             lane="knowledge",
             max_repairs=0,

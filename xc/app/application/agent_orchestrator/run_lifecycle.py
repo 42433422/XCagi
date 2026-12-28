@@ -4,10 +4,19 @@ import copy
 import json
 from typing import TYPE_CHECKING, Any, cast
 
+from xcagi_core import (
+    can_replay_interrupted_read as can_replay_interrupted_read,
+)
+from xcagi_core import (
+    continuation_allowed,
+    plan_approvals,
+    plan_bindings,
+    same_planned_call,
+)
+
 from app.application.agent_orchestrator.execution_lease import DurableExecutionLeaseMixin
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
-    AgentStep,
     RunStatus,
     utc_now_iso,
 )
@@ -340,17 +349,6 @@ def continuation_conversation_error(
     return ""
 
 
-def can_replay_interrupted_read(step: AgentStep, spec: Any) -> bool:
-    """Use the same current registry fence for startup and worker takeover."""
-    return bool(
-        step.idempotent
-        and spec is not None
-        and spec.idempotent
-        and spec.read_only
-        and step.risk == spec.risk == "low"
-    )
-
-
 def safe_continuation_error(
     run: AgentRun, *, approved_unsubmitted_step_id: str = "", elt_checkpoint_step_id: str = ""
 ) -> str:
@@ -370,11 +368,11 @@ def safe_continuation_error(
     plan = plan_from_dict(run.metadata.get("plan"))
     if plan is None or not plan.nodes or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
         return "持久化计划缺失或无效，不能自动恢复"
-    steps = {step.node_id: step for step in run.steps}
-    if len(steps) != len(run.steps) or set(steps) != {node.node_id for node in plan.nodes}:
+    steps = plan_bindings(plan.nodes, run.steps)
+    if steps is None:
         return "计划与执行步骤不一致，不能恢复"
-    approval_ids = plan.metadata.get("approval_required_node_ids") or []
-    if not isinstance(approval_ids, list) or any(str(value) not in steps for value in approval_ids):
+    approval_ids = plan_approvals(plan.metadata, steps)
+    if approval_ids is None:
         return "持久化审批节点清单无效，不能恢复"
     verified_frontier = verified_execution_frontier(run)
     for node in plan.nodes:
@@ -384,12 +382,7 @@ def safe_continuation_error(
         observed = verified_step_output(run, step) if step.status == "completed" else step.output
         if execution_result_requires_reconciliation(observed):
             return "步骤执行结果尚需人工核对，不能恢复执行"
-        if (node.tool_id, node.action, node.params, node.depends_on) != (
-            step.tool_id,
-            step.action,
-            step.params,
-            step.depends_on,
-        ):
+        if not same_planned_call(node, step):
             return "原计划与执行步骤已变化，不能恢复"
         if step.status == "completed":
             if observed.get("success") is not True or execution_result_error(observed):
@@ -398,42 +391,9 @@ def safe_continuation_error(
         if step.status == "skipped":
             continue
         spec = get_tool_action_spec(step.tool_id, step.action)
-        if (
-            verified_frontier
-            and step.status == "pending"
-            and spec is not None
-            and node.risk == step.risk == spec.risk
-            and node.idempotent == step.idempotent == spec.idempotent
-        ):
-            # Reenter the original graph to request this untouched node's own
-            # approval. A verified predecessor grants no authority to its child;
-            # prepare_safe_continuation clears the previous approved_step_id.
-            continue
-        if (
-            step.risk == "high"
-            and spec is not None
-            and (
-                (
-                    approved_unsubmitted_step_id
-                    and step.step_id == approved_unsubmitted_step_id
-                    and step.status == "pending"
-                )
-                or (
-                    elt_checkpoint_step_id
-                    and step.step_id == elt_checkpoint_step_id
-                    and step.status in {"running", "pending"}
-                )
-            )
-        ):
-            continue
-        if (
-            node.node_id in approval_ids
-            or step.status not in {"pending", "running", "failed"}
-            or not (
-                node.idempotent
-                and node.risk == step.risk
-                and can_replay_interrupted_read(step, spec)
-            )
+        if not continuation_allowed(
+            node, step, spec, approval_ids, verified_frontier,
+            approved_unsubmitted_step_id, elt_checkpoint_step_id,
         ):
             return "剩余步骤需要审批或结果核对，请通过原任务审批流程处理"
     return ""
@@ -500,19 +460,17 @@ def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
     ):
         raise ValueError("续跑不能更改原任务或计划")
     candidate = {s.step_id: s for s in run.steps}
-    if set(candidate) != {s.step_id for s in previous.steps} or any(
-        (s.node_id, s.tool_id, s.action, s.params, s.depends_on, s.risk, s.idempotent)
-        != (
-            candidate[s.step_id].node_id,
-            candidate[s.step_id].tool_id,
-            candidate[s.step_id].action,
-            candidate[s.step_id].params,
-            candidate[s.step_id].depends_on,
-            candidate[s.step_id].risk,
-            candidate[s.step_id].idempotent,
-        )
-        or (s.status in {"completed", "skipped"} and candidate[s.step_id].to_dict() != s.to_dict())
-        for s in previous.steps
+    if (
+        len(candidate) != len(run.steps)
+        or len(candidate) != len(previous.steps)
+        or candidate.keys() != {step.step_id for step in previous.steps}
+    ):
+        raise ValueError("续跑不能重置已完成步骤的回执")
+    if any(
+        not same_planned_call(step, current := candidate[step.step_id])
+        or (step.node_id, step.risk, step.idempotent) != (current.node_id, current.risk, current.idempotent)
+        or (step.status in {"completed", "skipped"} and current.to_dict() != step.to_dict())
+        for step in previous.steps
     ):
         raise ValueError("续跑不能重置已完成步骤的回执")
 

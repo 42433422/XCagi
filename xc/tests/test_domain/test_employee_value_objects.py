@@ -1,7 +1,7 @@
 """AI 员工领域值对象单元测试（capability / collaboration_graph / events /
 memory_scope / perception_spec / trigger_binding）。
 
-纯逻辑值对象，无外部依赖；覆盖 happy / 空值 / None / 边界 / 各分支（铁律3、铁律6）。
+覆盖配置转换、原生规则、身份隔离和边界输入。
 """
 
 from __future__ import annotations
@@ -270,39 +270,26 @@ class TestMemoryScope:
         assert MemoryScope("worker", tenant_id=1).long_term_index(missing) == ""
         assert MemoryScope("worker", tenant_id=missing).long_term_index(7) == ""
 
-    def test_from_config_none_defaults_enabled(self):
-        scope = MemoryScope.from_config("e", None)
-        assert scope.short_term_enabled and scope.long_term_enabled
+    @pytest.mark.parametrize("config", [None, {"memory": "x"}, {"memory": {"type": ""}}])
+    def test_memory_defaults(self, config):
+        scope = MemoryScope.from_config("e", config)
+        assert scope.short_term_enabled and scope.long_term_enabled and scope.user_scoped
 
-    @pytest.mark.parametrize("mem_type", ["none", "stateless", "off"])
+    @pytest.mark.parametrize("mem_type", ["none", "stateless", "off", " Off ", "\u3000"])
     def test_from_config_disabled_types(self, mem_type):
-        scope = MemoryScope.from_config("e", {"memory": {"type": mem_type}})
-        assert not scope.short_term_enabled and not scope.long_term_enabled
+        scope = MemoryScope.from_config("e", {"memory": {"type": mem_type, "scope": "tenant"}})
+        assert not scope.short_term_enabled and not scope.long_term_enabled and scope.user_scoped
 
-    def test_from_config_empty_type_defaults_to_session_enabled(self):
-        # type="" → `"" or "session"` → "session"（"" 在 disabled 集里实为不可达）
-        scope = MemoryScope.from_config("e", {"memory": {"type": ""}})
-        assert scope.short_term_enabled and scope.long_term_enabled
-
-    def test_from_config_long_term_explicit_false(self):
-        scope = MemoryScope.from_config("e", {"memory": {"type": "session", "long_term": "false"}})
-        assert scope.short_term_enabled and not scope.long_term_enabled
-
-    def test_from_config_long_term_bool_true(self):
-        scope = MemoryScope.from_config("e", {"memory": {"type": "session", "long_term": True}})
-        assert scope.long_term_enabled
-
-    def test_from_config_long_term_zero_is_disabled(self):
-        scope = MemoryScope.from_config("e", {"memory": {"type": "session", "long_term": 0}})
-        assert not scope.long_term_enabled
+    @pytest.mark.parametrize("flag", ["false", True, 0, 1, "\u3000On\x1f", "1", "\ud800"])
+    def test_memory_and_trigger_flags_agree(self, flag):
+        expected = flag is True or flag in ("\u3000On\x1f", "1")
+        scope = MemoryScope.from_config("e", {"memory": {"type": "session", "long_term": flag}})
+        assert scope.short_term_enabled and scope.long_term_enabled is expected
+        assert bool(event_types_for_triggers({"on_error": flag})) is expected
 
     def test_from_config_user_scope(self):
         scope = MemoryScope.from_config("e", {"memory": {"type": "session", "scope": "per_user"}})
         assert scope.user_scoped
-
-    def test_from_config_memory_not_dict(self):
-        scope = MemoryScope.from_config("e", {"memory": "x"})
-        assert scope.long_term_enabled
 
 
 class TestPerceptionSpec:
@@ -311,60 +298,31 @@ class TestPerceptionSpec:
         assert spec.has(PERCEPTION_IMAGE)
         assert not spec.has(PERCEPTION_AUDIO)
 
-    def test_from_config_none_defaults_text(self):
-        spec = PerceptionSpec.from_config(None)
-        assert spec.type == PERCEPTION_TEXT
-        assert spec.modalities == (PERCEPTION_TEXT,)
+    @pytest.mark.parametrize(
+        ("config", "primary", "modes"),
+        [
+            (None, "text", ("text",)),
+            ({"perception": "x"}, "text", ("text",)),
+            ({"perception": {"type": "text"}}, "text", ("text",)),
+            ({"perception": {"type": "image"}}, "image", ("image", "text")),
+            ({"perception": {"document": {"enabled": False}}}, "text", ("text",)),
+            ({"perception": {"type": "garbage", "vision": {"enabled": True}}}, "image", ("image", "text")),
+            ({"perception": {"type": "document", "document": {"enabled": True}}}, "document", ("document", "text")),
+        ],
+    )
+    def test_ordered_modalities(self, config, primary, modes):
+        spec = PerceptionSpec.from_config(config)
+        assert (spec.type, spec.modalities) == (primary, modes)
+        assert all(spec.has(mode) for mode in modes)
 
-    def test_from_config_document_vision_audio(self):
-        spec = PerceptionSpec.from_config(
-            {
-                "perception": {
-                    "document": {"enabled": True},
-                    "vision": {"enabled": True},
-                    "audio": {"enabled": True},
-                }
-            }
-        )
-        assert spec.has(PERCEPTION_DOCUMENT)
-        assert spec.has(PERCEPTION_IMAGE)
-        assert spec.has(PERCEPTION_AUDIO)
-        assert spec.has(PERCEPTION_TEXT)
-        assert spec.type == PERCEPTION_DOCUMENT
-
-    def test_from_config_explicit_type(self):
-        spec = PerceptionSpec.from_config({"perception": {"type": "image"}})
-        assert spec.type == PERCEPTION_IMAGE
-        assert spec.has(PERCEPTION_IMAGE)
-
-    def test_from_config_disabled_modalities_text_only(self):
-        spec = PerceptionSpec.from_config({"perception": {"document": {"enabled": False}}})
-        assert spec.type == PERCEPTION_TEXT
-        assert spec.modalities == (PERCEPTION_TEXT,)
-
-    def test_from_config_invalid_type_falls_back_to_modalities(self):
-        spec = PerceptionSpec.from_config(
-            {"perception": {"type": "garbage", "vision": {"enabled": True}}}
-        )
-        assert spec.type == PERCEPTION_IMAGE
-
-    def test_from_config_explicit_type_already_in_modalities(self):
-        # type=document 且 document enabled → explicit 已在 modalities，跳过 insert 分支
-        spec = PerceptionSpec.from_config(
-            {"perception": {"type": "document", "document": {"enabled": True}}}
-        )
-        assert spec.type == PERCEPTION_DOCUMENT
-        assert spec.modalities.count(PERCEPTION_DOCUMENT) == 1
-
-    def test_from_config_explicit_text_skips_append(self):
-        # type=text → 先 insert text，line 56 处 TEXT 已在 modalities，跳过 append 分支
-        spec = PerceptionSpec.from_config({"perception": {"type": "text"}})
-        assert spec.type == PERCEPTION_TEXT
-        assert spec.modalities == (PERCEPTION_TEXT,)
-
-    def test_from_config_perception_not_dict(self):
-        spec = PerceptionSpec.from_config({"perception": "x"})
-        assert spec.type == PERCEPTION_TEXT
+    @pytest.mark.parametrize("primary", [None, "image", "text"])
+    def test_explicit_type_with_enabled_modalities(self, primary):
+        options = {key: {"enabled": True} for key in ("document", "vision", "audio")}
+        spec = PerceptionSpec.from_config({"perception": {**options, "type": primary}})
+        enabled = (PERCEPTION_DOCUMENT, PERCEPTION_IMAGE, PERCEPTION_AUDIO)
+        assert spec.type == (primary or PERCEPTION_DOCUMENT)
+        assert spec.modalities == (("text", *enabled) if primary == "text" else (*enabled, "text"))
+        assert all(spec.has(mode) for mode in (*enabled, PERCEPTION_TEXT))
 
 
 class TestTriggerBinding:

@@ -27,6 +27,11 @@ def customer_write_options(grant, params, **budget):
     }
 
 
+def _record_child(store, run, call_id, call, child_run_id, status="completed", **facts):
+    receipt = {"task_id": call["child_task_id"], "run_id": child_run_id, "status": status, **facts}
+    store.record_call(run.run_id, call_id, child_run_id=child_run_id, receipt=receipt)
+
+
 @contextmanager
 def binding_error(code):
     with pytest.raises(XiaoxBindingError) as error:
@@ -82,16 +87,7 @@ def test_enterprise_intelligence_limits_new_business_calls(trusted_actor, level)
         run.run_id, "isolated-file", tool_id="employee", isolated_artifact=True, **kwargs
     )
     assert created and not artifact["read_only"] and artifact["isolated_artifact"]
-    store.record_call(
-        run.run_id,
-        "isolated-file",
-        child_run_id="isolated-child",
-        receipt={
-            "task_id": artifact["child_task_id"],
-            "run_id": "isolated-child",
-            "status": "completed",
-        },
-    )
+    _record_child(store, run, "isolated-file", artifact, "isolated-child")
     if level == 2:
         call, created = store.claim_call(run.run_id, "first", tool_id="customer", **kwargs)
         assert created
@@ -231,25 +227,16 @@ def test_goal_cannot_change_after_grant_even_after_repository_reopen(trusted_act
             check()
 
 
-def test_missing_goal_never_claims_an_effect(trusted_actor):
-    store, run, grant = make_binding(trusted_actor(), goal_bound=False)
-    options = customer_write_options(grant, {"unit_name": "fixture"})
-    with binding_error("goal_required"):
-        store.claim_call(run.run_id, "unfrozen-effect", **options)
-    assert store.get(run.run_id).metadata["calls"] == {}
-
-
-@pytest.mark.parametrize("goal_mode", [None, "reply"])
-def test_missing_goal_or_reply_mode_cannot_authorize_writes(trusted_actor, goal_mode):
+@pytest.mark.parametrize(
+    ("call_id", "goal_mode"),
+    [("unfrozen-effect", None), ("unexpected-write", None), ("unexpected-write", "reply")],
+)
+def test_missing_goal_or_reply_mode_cannot_authorize_writes(trusted_actor, call_id, goal_mode):
     store, run, grant = make_binding(
         trusted_actor(), goal_bound=goal_mode is not None, completion_mode=goal_mode or "auto"
     )
     with binding_error("goal_required" if goal_mode is None else "goal_mismatch"):
-        store.claim_call(
-            run.run_id,
-            "unexpected-write",
-            **customer_write_options(grant, {"unit_name": "fixture"}),
-        )
+        store.claim_call(run.run_id, call_id, **customer_write_options(grant, {"unit_name": "fixture"}))
     assert store.get(run.run_id).metadata["calls"] == {}
 
 
@@ -258,6 +245,9 @@ def test_pending_cancel_blocks_new_actions_even_before_run_status_changes(truste
     store.repository.request_task_control(run.run_id, "cancel", requested_by=run.user_id)
     with binding_error("cancelled"):
         store.authenticate(grant.mcp_token)
+    with binding_error("cancelled"):
+        store.claim_call(run.run_id, "late", **customer_write_options(grant, {}))
+    assert store.get(run.run_id).metadata["calls"] == {}
 
 
 def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_actor):
@@ -296,6 +286,25 @@ def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_ac
         )
 
 
+def test_parallel_slots_track_remaining_receipt_identities(trusted_actor, monkeypatch):
+    from app.infrastructure.xiaox import lifecycle
+
+    monkeypatch.setattr(lifecycle, "_MAX_CALL_RECEIPT_IDENTITIES", 2)
+    monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", "4")
+    store, run, grant = make_binding(trusted_actor())
+    opts = customer_write_options(grant, {"name": "original"})
+    call, _ = store.claim_call(run.run_id, "first", **opts)
+    _record_child(store, run, "first", call, "child", ai_cost_units_total=0)
+    for identity, remaining in (("first", 1), ("alias", 0)):
+        assert not store.claim_call(run.run_id, identity, **opts)[1]
+        capacity = lifecycle.parallel_read_capacity(store.get(run.run_id).metadata)
+        assert capacity["available_parallel_read_slots"] == remaining
+    read = {**opts, "action": "query", "read_only": True, "parallel_read": True}
+    with binding_error("call_limit"):
+        store.claim_call(run.run_id, "third", **read)
+    assert not store.claim_call(run.run_id, "first", **opts)[1]
+
+
 def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
     store, run, grant = make_binding(trusted_actor())
     store.update(
@@ -303,16 +312,7 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
     )
     baseline = store.get(run.run_id).run.metadata["ai_cost_units_total"]
     call, _ = store.claim_call(run.run_id, "a", **customer_write_options(grant, {}, cost_units=2))
-    store.record_call(
-        run.run_id,
-        "a",
-        receipt={
-            "task_id": call["child_task_id"],
-            "run_id": "",
-            "status": "unknown",
-            "ai_cost_units_total": 3,
-        },
-    )
+    _record_child(store, run, "a", call, "", "unknown", ai_cost_units_total=3)
     parent = store.get(run.run_id)
     assert parent.run.metadata["ai_cost_units_total"] == baseline + 3
     assert parent.run.metadata["reserved_cost_units"] == 7 - baseline
@@ -372,17 +372,7 @@ def test_real_model_admission_and_child_claim_share_one_budget(model_binding):
     with pytest.raises(HTTPException) as error:
         _claim(store, grant.model_token, route, "m2")
     assert error.value.status_code == 402
-    store.record_call(
-        run.run_id,
-        "child",
-        child_run_id="fixture-budget-child",
-        receipt={
-            "task_id": child["child_task_id"],
-            "run_id": "fixture-budget-child",
-            "status": "completed",
-            "ai_cost_units_total": 2,
-        },
-    )
+    _record_child(store, run, "child", child, "fixture-budget-child", ai_cost_units_total=2)
     _claim(store, grant.model_token, route, "m2")
     assert store.get(run.run_id).run.metadata["ai_cost_units_total"] == spent + 2
     assert store.get(run.run_id).run.metadata["reserved_cost_units"] == amount
@@ -415,17 +405,9 @@ def test_waiting_approval_child_leaves_parent_model_headroom(model_binding):
         cost_units=1,
     )
     assert created and child["budget_units"] == 40
-    store.record_call(
-        run.run_id,
-        "observe",
-        child_run_id="fixture-child",
-        receipt={
-            "task_id": child["child_task_id"],
-            "run_id": "fixture-child",
-            "status": "waiting_user",
-            "pending_approval": True,
-            "ai_cost_units_total": 1,
-        },
+    _record_child(
+        store, run, "observe", child, "fixture-child", "waiting_user",
+        pending_approval=True, ai_cost_units_total=1,
     )
     _, amount = _claim(store, grant.model_token, route, "after-approval-wait")
     assert amount == 1
@@ -527,8 +509,11 @@ def test_unmigrated_binding_cannot_be_recreated_or_closed(trusted_actor, mixed):
     if mixed:
         run.metadata["xiaox_runtime"] = copy.deepcopy(legacy)
     repository.save(run)
-    store = XiaoxBindingStore(repository)
-    before = store.repository.get(run.run_id).to_dict()
+    _assert_quarantined(XiaoxBindingStore(repository), repository.get(run.run_id), token)
+
+
+def _assert_quarantined(store, run, token):
+    before = run.to_dict()
     for operation in (
         lambda: store.get(run.run_id),
         lambda: store.authenticate(token),

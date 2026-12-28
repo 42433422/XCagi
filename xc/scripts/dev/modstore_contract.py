@@ -22,8 +22,8 @@ def contract_root() -> Path:
 
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
-    # Preserve original incident records while isolating unreadable snapshots during reconciliation.
-    "modstore_server": "1c444994f9d76972c0467ca84bc726d89872fa21",
+    # Main 6913b1f803 includes the shared search and citation implementation for Xiaox and employees.
+    "modstore_server": "db2c100e2a52b0bfee40dc74a8aa9c2ac3fa31df",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

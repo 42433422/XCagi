@@ -439,6 +439,11 @@ jobs:
             tests/test_application/test_admin_duty_dispatch.py::test_solution_reception_reads_scoped_original_employee_calls \
             tests/test_routes/test_enterprise_solution_handoff.py \
             tests/integration/test_enterprise_solution_chain.py
+      - name: Verify standalone Rust kernel and host turn receipts
+        run: |
+          cargo test --locked --manifest-path packages/xcagi_core/Cargo.toml
+          uv run --no-sync pytest -q tests/test_application/test_xiaox_runtime_lifecycle.py \
+            tests/test_infrastructure/test_xiaox_transport_contract.py tests/test_application/test_xiaox_gateway_integration.py
       - name: Verify pinned Xiaox Event Pump pressure and cancellation
         run: |
           set -euo pipefail
@@ -451,8 +456,25 @@ jobs:
           from xml.etree import ElementTree
 
           report = Path(os.environ["RUNNER_TEMP"]) / "xiaox-event-pump-pressure.xml"
-          suite = next(ElementTree.parse(report).iter("testsuite"))
-          assert [int(suite.get(key)) for key in ("tests", "failures", "errors", "skipped")] == [2, 0, 0, 0]
+          suites = list(ElementTree.parse(report).iter("testsuite"))
+          assert len(suites) == 1
+          suite = suites[0]
+          assert suite.get("name") == os.environ["GITHUB_SHA"]
+          assert [int(suite.get(key)) for key in ("tests", "failures", "errors", "skipped")] == [4, 0, 0, 0]
+          expected = {
+              "test_event_pump_burst_with_paused_consumer[drain]",
+              "test_event_pump_burst_with_paused_consumer[cancel]",
+              "test_runtime_routes_reordered_replies_and_drains_early_terminal_on_close",
+              "test_runtime_rejects_invalid_frames_and_never_approves_peer_requests",
+          }
+          cases = list(suite.iter("testcase"))
+          assert len(cases) == len(expected)
+          assert {case.get("name") for case in cases} == expected
+          assert all(
+              case.get("classname") == "tests.test_infrastructure.test_xiaox_event_pump_pressure"
+              for case in cases
+          )
+          assert not any(list(suite.iter(tag)) for tag in ("failure", "error", "skipped"))
           PYTHON
       - name: Retain Xiaox Event Pump pressure receipt
         if: always()
@@ -1428,7 +1450,7 @@ jobs:
             "$packages/xcagi_langgraph_checkpoint_backends/checkpoint-sqlite" \
             "$packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
             "$packages/xcagi_langgraph_prebuilt" "$packages/xcagi_langgraph_sdk" \
-            "$packages/retort_engine" "$packages/xcagi_common" '.[web,dev,governance]'
+            "$packages/xcagi_core" "$packages/retort_engine" "$packages/xcagi_common" '.[web,dev,governance]'
       - name: Verify public chat replies, commercial terms, intake and widget publishing
         env:
           MODSTORE_PYTEST_USE_SQLITE: '1'

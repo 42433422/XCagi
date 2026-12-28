@@ -51,6 +51,14 @@ export function useProductOnboardingNav(state: ProductOnboardingState, options: 
     })
   }
 
+  function markWorkspaceArrival() {
+    try {
+      sessionStorage.setItem('xc_onboarding_workspace_arrive', '1')
+    } catch {
+      // 存储不可用时跳过入场动画即可
+    }
+  }
+
   function finishHostPackFlow() {
     invalidateHostPackCompletionCache()
     if (baselineOk.value) {
@@ -62,6 +70,7 @@ export function useProductOnboardingNav(state: ProductOnboardingState, options: 
         returnFromTutorial()
         return
       }
+      markWorkspaceArrival()
       flow.completeFlowAndGoChat(router)
       return
     }
@@ -70,6 +79,7 @@ export function useProductOnboardingNav(state: ProductOnboardingState, options: 
       returnFromTutorial()
       return
     }
+    markWorkspaceArrival()
     void router.replace({ path: '/' })
   }
 

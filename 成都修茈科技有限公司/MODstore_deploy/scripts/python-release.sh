@@ -56,6 +56,11 @@ fi
 
 deploy_emit pip_install_deps started "extras=${PIP_EXTRAS}"
 # 3) 安装依赖（editable）
+core="${XCAGI_CORE_PACKAGE:-${XCAGI_FHD_RUNTIME_ROOT:-${XCAGI_FHD_ROOT:-../../xc}}/packages/xcagi_core}"
+if [[ -e "$core" ]]; then
+  pip install -q --no-deps --force-reinstall "$core"
+fi
+python -c "from xcagi_core import autonomy_requirement, employee_risk, aggregate_risk"
 pip install -q -e ".[${PIP_EXTRAS}]"
 deploy_emit pip_install_deps ok
 

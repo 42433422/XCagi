@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from xcagi_core import artifact_check_keys
+
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     AgentStep,
@@ -90,23 +92,17 @@ def _declared_files(output: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _files_have_evidence(output: dict[str, Any], checks: list[dict[str, Any]]) -> bool:
-    for artifact in _declared_files(output):
-        metadata = artifact.get("metadata") or {}
-        if (
-            not isinstance(metadata, dict)
-            or not artifact.get("artifact_id")
-            or not metadata.get("sha256")
+    files = _declared_files(output)
+    if not files:
+        return True
+    checked = artifact_check_keys(checks)
+    for artifact in files:
+        meta = artifact.get("metadata")
+        if not isinstance(meta, dict) or not all(
+            isinstance(value, str) and value for value in (artifact.get("artifact_id"), meta.get("sha256"))
         ):
             return False
-        if not any(
-            isinstance(check, dict)
-            and check.get("status") == "passed"
-            and check.get("source") == "run_artifact"
-            and isinstance(check.get("evidence"), dict)
-            and check["evidence"].get("artifact_id") == artifact["artifact_id"]
-            and check["evidence"].get("sha256") == metadata["sha256"]
-            for check in checks
-        ):
+        if (artifact["artifact_id"], meta["sha256"]) not in checked:
             return False
     return True
 

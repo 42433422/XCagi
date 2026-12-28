@@ -1,0 +1,85 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted request correlation from app-server-client/src/remote.rs and stdio approval
+responses from sdk/python/src/openai_codex/client.py. XCAGI adapted codex-rs/core/src/stream_events_utils.rs, sdk/python/src/openai_codex/_run.py,
+the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,
+v2/shared.rs (CodexErrorInfo), core/src/tools/parallel.rs, codex-client/src/retry.rs,
+tools/src/json_schema/types.rs, core/src/tools/router.rs, protocol/src/models.rs and codex-api/src/sse/responses.rs
+for progress, answer selection, dispatch, schema types, retry eligibility and receipt validation in Rust.
+Host service, employee, model, tutorial and template catalogs follow models-manager/src/lib.rs with XCAGI data.
+Workbook contracts retain XCAGI-specific validation beyond tools/src/json_schema/types.rs.
+Review recovery and receipt states were compared with ext/goal/src/runtime.rs and core/src/agent/status.rs.
+Queue leases and recovery were compared with state/src/runtime/memories.rs and memories/write/src/phase1.rs.
+XCAGI retains its own cancellation evidence and plan approvals beyond core/src/tools/{parallel,orchestrator}.rs.
+Replanning preserves XCAGI evidence intervals beyond core/src/tools/handlers/plan.rs.
+Static goal guidance follows ext/goal/src/steering.rs with XCAGI prompt text.
+Employee completion and duplicate fields were compared with core/src/tools/handlers/multi_agents/wait.rs
+and core-plugins/src/remote/catalog_cache.rs. XCAGI retains its SQL and receipt evidence requirements.
+Verification replay follows core/src/session/rollout_reconstruction.rs, with original SQL claim checks.
+XCAGI compares tool admission and retry against core/src/tools/{approvals,orchestrator,lifecycle}.rs,
+waits against app-server/src/thread_status.rs and v2 ThreadActiveFlag,
+clarifications against core/src/tools/handlers/request_user_input.rs and lifecycle handling against app-server-protocol/src/protocol/thread_history.rs,
+request usage against protocol/src/protocol.rs and MCP input envelopes against tools/src/mcp_tool.rs.
+XCAGI adopts the embedded catalog pattern of core/src/mcp_tool_approval_templates.rs.
+Manifest invalidation adapts live_thread_spawn_descendants in core/src/agent/control/runtime_context.rs.
+Child outcomes and inventory recovery were compared with core/src/agent/status.rs,
+core/src/agent/control/resume.rs and core/src/session/rollout_reconstruction.rs.
+Risk, budget, review and evaluation policies were compared with core/src/tools/sandboxing.rs,
+core/src/session/context_window.rs, state/src/runtime/memories.rs and ext/goal/src/metrics.rs.
+
+NeuroBus uses the cache pattern in utils/cache/src/lib.rs and the retry policy above.
+XCAGI compared core/src/context_manager/history.rs and feedback/src/guardian.rs
+while preserving local attention costs, feedback evidence and promotion constraints.
+
+Goal verification compares core/src/agent/status.rs, protocol/src/plan_tool.rs and
+protocol/src/models.rs (FunctionCallOutputPayload) with bound child receipts. XCAGI
+retains independent evidence, resource limits and host approval for screen actions.
+
+XCAGI compared core/src/tools/handlers/plan.rs, memories/write/src/start.rs and
+core-plugins/src/loader.rs. Plan events inform local scoring, recovery samples
+exclude the training family, and Mod precedence respects dependency activation.
+
+Compared history/src/reconciled_retained_context.rs, rollout/src/ordinal.rs
+and thread-store/src/local/thread_history.rs for identity and append order.
+XCAGI retains SQL-owned ordinals, versioned decisions and child verification.
+Compared history/src/lib.rs (RolloutLine, RolloutItem) and app-server-protocol
+v2/thread_data.rs with XCAGI run records. Preserve absent ordinals, durable
+receipt identity and host approval checks. Compared codex-client/src/retry.rs,
+protocol/src/protocol.rs and utils/string for scheduling and source evidence.
+Compared secrets/src/sanitizer.rs and codex-api/src/api_bridge.rs for redaction and retry.
+Compared app-server-protocol/src/protocol/v2/{turn,item}.rs, utils/string and
+app-server-transport/src/transport/websocket.rs. XCAGI keeps separate execution
+and verified receipt states, explicit review segments and feedback health windows.
+Compared core/src/tools/handlers/tool_search.rs and tools/src/tool_search.rs.
+XCAGI scores authorized Chinese capabilities and retains live semantic retrieval.
+Compared protocol/src/protocol.rs (EventMsg and ThreadActiveFlag) and
+app-server-protocol/src/protocol/v2/shared.rs. XCAGI retains tenant events,
+authentication waits, verification, delivery and recovery-specific errors.
+Memory retrieval compared with memories/read/src/citations.rs and state runtime memory selection.
+XCAGI keeps governed source revisions, tenant scopes and per-kind retention.
+
+Tool-loop detection adapted from openhands-sdk 1.64.1 (stuck_detector.py).
+The MIT License (MIT)
+
+Copyright (c) 2025 OpenHands
+Copyright (c) 2016 Jerome Froelich (lru 0.18.2)
+Copyright (c) 2016--2017 (indexmap 2.15.0)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

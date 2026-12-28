@@ -208,75 +208,247 @@
 
       <p v-if="project.description" class="private-mod-project__description">{{ project.description }}</p>
 
-      <div class="private-mod-project__tracks">
-        <section v-for="rail in trackRails" :key="rail.id" class="private-mod-track" :class="`private-mod-track--${rail.id}`">
-          <header class="private-mod-track__header">
-            <div>
-              <span class="private-mod-track__kicker">{{ rail.kicker }}</span>
-              <h5>{{ rail.label }}</h5>
-            </div>
-            <span class="private-mod-track__rollup" :data-status="trackStatus(project, rail.id)">
-              {{ stageLabel(project, rail.id, trackStatus(project, rail.id)) }}
-            </span>
-          </header>
-          <p class="private-mod-track__summary">{{ rail.summary }}</p>
+      <div
+        class="private-mod-project__tracks"
+        :class="{ 'private-mod-project__tracks--onboarding': nodesOf(project, 'employees').length > 0 }"
+      >
+        <section
+          v-for="rail in trackRails"
+          v-show="rail.id !== 'modules' || nodesOf(project, rail.id).length"
+          :key="rail.id"
+          class="private-mod-track"
+          :class="`private-mod-track--${rail.id}`"
+        >
+          <template v-if="rail.id === 'employees'">
+            <header class="onboard-track__header">
+              <div>
+                <span class="private-mod-track__kicker">交付轨道 02 · 员工入职</span>
+                <h5>AI 员工入职</h5>
+              </div>
+              <div class="onboard-roster">
+                <span class="onboard-roster__stack" aria-hidden="true">
+                  <template v-for="node in nodesOf(project, 'employees')" :key="`roster-${node.id}`">
+                    <img v-if="avatarSrc(node)" :src="avatarSrc(node)" :alt="node.label" />
+                  </template>
+                </span>
+                <span class="onboard-roster__text">
+                  {{ nodesOf(project, 'employees').length }} 位员工 · {{ deliveredEmployees(project) }} 位已上岗
+                </span>
+              </div>
+            </header>
+            <p class="onboard-track__lead">
+              从入职准备、试岗培训到转正验收，让每一位 AI 员工都带着工牌和档案正式上岗。
+            </p>
 
-          <ol class="private-mod-flow" aria-label="主流程阶段">
-            <li
-              v-for="(step, stepIndex) in happyPath"
-              :key="step"
-              class="private-mod-flow__step"
-              :data-done="flowStepDone(project, rail.id, step)"
-            >
-              <span class="private-mod-flow__num">{{ String(stepIndex + 1).padStart(2, '0') }}</span>
-              <span class="private-mod-flow__name">{{ stageLabel(project, rail.id, step) }}</span>
-              <small>{{ stageGoal(step) }}</small>
-            </li>
-          </ol>
+            <ol v-if="nodesOf(project, 'employees').length" class="onboard-roster-list" aria-label="AI 员工入职档案">
+              <li
+                v-for="(node, index) in nodesOf(project, 'employees')"
+                :key="node.id"
+                class="onboard-card"
+                :data-status="node.status"
+              >
+                <span class="onboard-card__glow" aria-hidden="true"></span>
+                <div class="onboard-card__hero">
+                  <div class="onboard-avatar" :data-status="node.status">
+                    <img
+                      v-if="avatarSrc(node)"
+                      :src="avatarSrc(node)"
+                      :alt="`${node.label} 头像`"
+                      @error="markAvatarBroken(node.id)"
+                    />
+                    <span v-else class="onboard-avatar__fallback">{{ employeeInitial(node.label) }}</span>
+                    <span class="onboard-avatar__badge" aria-hidden="true">
+                      <svg v-if="node.status === 'delivered'" viewBox="0 0 16 16">
+                        <path d="M3.5 8.5l3 3 6-6" />
+                      </svg>
+                      <template v-else>{{ String(index + 1).padStart(2, '0') }}</template>
+                    </span>
+                  </div>
 
-          <ol v-if="nodesOf(project, rail.id).length" class="private-mod-rail" :aria-label="`${rail.label}节点`">
-            <li v-for="(node, index) in nodesOf(project, rail.id)" :key="node.id" class="private-mod-node" :data-status="node.status">
-              <div class="private-mod-node__top">
-                <div class="private-mod-node__index" aria-hidden="true">{{ String(index + 1).padStart(2, '0') }}</div>
-                <div class="private-mod-node__body">
-                  <div class="private-mod-node__title">{{ node.label }}</div>
-                  <small v-if="node.summary">{{ node.summary }}</small>
+                  <div class="onboard-identity">
+                    <div class="onboard-identity__title">
+                      <h6>{{ node.label }}</h6>
+                      <span class="onboard-status" :data-status="node.status">
+                        {{ onboardingStatusLabel(node.status) }}
+                      </span>
+                    </div>
+                    <div class="onboard-meta">
+                      <span>岗位 · {{ project.name || node.label }}</span>
+                      <span>员工编号 · {{ node.id }}</span>
+                      <span v-if="project.current_version">版本 · v{{ project.current_version }}</span>
+                    </div>
+                    <p v-if="node.summary" class="onboard-identity__summary">{{ node.summary }}</p>
+                  </div>
+
+                  <div v-if="node.status === 'delivered'" class="onboard-stamp" aria-label="已正式上岗">
+                    <span>已上岗</span>
+                    <small>ONBOARD</small>
+                  </div>
                 </div>
-                <span class="private-mod-node__badge">{{ node.status_label || stageLabel(project, rail.id, node.status) }}</span>
-              </div>
 
-              <div class="private-mod-node__pipeline" aria-hidden="true">
-                <span
-                  v-for="step in happyPath"
-                  :key="`${node.id}-${step}`"
-                  class="private-mod-node__pip"
-                  :data-active="pipelineActive(node, step)"
-                  :data-done="pipelineDone(node, step)"
-                  :data-rework="node.status === 'rework'"
-                  >{{ stageLabel(project, rail.id, step) }}</span
-                >
-              </div>
+                <div class="onboard-steps" aria-label="员工入职进度">
+                  <div
+                    v-for="step in onboardingSteps"
+                    :key="step.id"
+                    class="onboard-step"
+                    :data-state="onboardingStepState(node, step.id)"
+                  >
+                    <div class="onboard-step__track">
+                      <span class="onboard-step__dot">
+                        <svg
+                          v-if="onboardingStepState(node, step.id) === 'done'"
+                          viewBox="0 0 16 16"
+                          aria-hidden="true"
+                        >
+                          <path d="M3.5 8.5l3 3 6-6" />
+                        </svg>
+                        <template v-else>{{ step.index }}</template>
+                      </span>
+                      <span class="onboard-step__line" aria-hidden="true"></span>
+                    </div>
+                    <strong>{{ step.title }}</strong>
+                    <small>{{ onboardingStepHint(node, step) }}</small>
+                  </div>
+                </div>
 
-              <p class="private-mod-node__goal">目标：{{ node.goal || stageGoal(node.status) || '按流程推进到下一阶段' }}</p>
+                <div class="onboard-card__footer">
+                  <div class="onboard-card__note">
+                    <span class="onboard-card__note-label">
+                      {{ node.status === 'delivered' ? '入职状态' : '下一步' }}
+                    </span>
+                    <span>
+                      {{
+                        node.status === 'delivered'
+                          ? '已完成转正验收，正式独立上岗'
+                          : node.goal || stageGoal(node.status) || '按入职流程推进到下一阶段'
+                      }}
+                    </span>
+                  </div>
+                  <div class="onboard-card__actions">
+                    <button
+                      v-for="next in node.next_stages || []"
+                      :key="`${node.id}-${next}`"
+                      type="button"
+                      class="private-mod-node__action onboard-action"
+                      :class="{ 'private-mod-node__action--rework': next === 'rework' }"
+                      :disabled="savingStatus === `${project.mod_id}:${rail.id}:${node.id}`"
+                      @click="onAdvanceClick(project, rail.id, node, next)"
+                    >
+                      {{ onboardingActionLabel(node.status, next) }}
+                    </button>
+                    <span v-if="!(node.next_stages || []).length" class="onboard-hired">
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M3.5 8.5l3 3 6-6" />
+                      </svg>
+                      已正式上岗
+                    </span>
+                    <button
+                      v-if="(node.timeline || []).length"
+                      type="button"
+                      class="onboard-record-toggle"
+                      :aria-expanded="expandedTimeline === node.id"
+                      @click="toggleTimeline(node.id)"
+                    >
+                      {{ expandedTimeline === node.id ? '收起入职记录' : '查看入职记录' }}
+                      <span>{{ (node.timeline || []).length }}</span>
+                    </button>
+                  </div>
+                </div>
 
-              <div class="private-mod-node__actions">
-                <button
-                  v-for="next in node.next_stages || []"
-                  :key="`${node.id}-${next}`"
-                  type="button"
-                  class="private-mod-node__action"
-                  :class="{ 'private-mod-node__action--rework': next === 'rework' }"
-                  :disabled="savingStatus === `${project.mod_id}:${rail.id}:${node.id}`"
-                  @click="onAdvanceClick(project, rail.id, node, next)"
-                >
-                  {{ nextActionLabel(project, rail.id, node.status, next) }}
-                </button>
-                <span v-if="!(node.next_stages || []).length" class="private-mod-node__done">流程已结束</span>
+                <p v-if="node.status === 'rework' && lastReworkNote(node)" class="onboard-rework-note">
+                  {{ lastReworkNote(node) }}
+                </p>
+
+                <div v-if="expandedTimeline === node.id" class="onboard-timeline">
+                  <div
+                    v-for="(event, eventIndex) in node.timeline || []"
+                    :key="`${node.id}-event-${eventIndex}`"
+                    class="onboard-timeline__row"
+                  >
+                    <span class="onboard-timeline__dot" :data-status="event.status" aria-hidden="true"></span>
+                    <div class="onboard-timeline__body">
+                      <div>
+                        <strong>{{ onboardingStatusLabel(event.status) }}</strong>
+                        <time>{{ formatEventTime(event.at) }}</time>
+                      </div>
+                      <p v-if="event.note">{{ event.note }}</p>
+                    </div>
+                  </div>
+                </div>
+              </li>
+            </ol>
+            <div v-else class="private-mod-track__empty">{{ rail.empty }}</div>
+          </template>
+
+          <template v-else>
+            <header class="private-mod-track__header">
+              <div>
+                <span class="private-mod-track__kicker">{{ rail.kicker }}</span>
+                <h5>{{ rail.label }}</h5>
               </div>
-              <p v-if="node.status === 'rework' && lastReworkNote(node)" class="private-mod-node__ticket">{{ lastReworkNote(node) }}</p>
-            </li>
-          </ol>
-          <div v-else class="private-mod-track__empty">{{ rail.empty }}</div>
+              <span class="private-mod-track__rollup" :data-status="trackStatus(project, rail.id)">
+                {{ stageLabel(project, rail.id, trackStatus(project, rail.id)) }}
+              </span>
+            </header>
+            <p class="private-mod-track__summary">{{ rail.summary }}</p>
+
+            <ol class="private-mod-flow" aria-label="主流程阶段">
+              <li
+                v-for="(step, stepIndex) in happyPath"
+                :key="step"
+                class="private-mod-flow__step"
+                :data-done="flowStepDone(project, rail.id, step)"
+              >
+                <span class="private-mod-flow__num">{{ String(stepIndex + 1).padStart(2, '0') }}</span>
+                <span class="private-mod-flow__name">{{ stageLabel(project, rail.id, step) }}</span>
+                <small>{{ stageGoal(step) }}</small>
+              </li>
+            </ol>
+
+            <ol v-if="nodesOf(project, rail.id).length" class="private-mod-rail" :aria-label="`${rail.label}节点`">
+              <li v-for="(node, index) in nodesOf(project, rail.id)" :key="node.id" class="private-mod-node" :data-status="node.status">
+                <div class="private-mod-node__top">
+                  <div class="private-mod-node__index" aria-hidden="true">{{ String(index + 1).padStart(2, '0') }}</div>
+                  <div class="private-mod-node__body">
+                    <div class="private-mod-node__title">{{ node.label }}</div>
+                    <small v-if="node.summary">{{ node.summary }}</small>
+                  </div>
+                  <span class="private-mod-node__badge">{{ node.status_label || stageLabel(project, rail.id, node.status) }}</span>
+                </div>
+
+                <div class="private-mod-node__pipeline" aria-hidden="true">
+                  <span
+                    v-for="step in happyPath"
+                    :key="`${node.id}-${step}`"
+                    class="private-mod-node__pip"
+                    :data-active="pipelineActive(node, step)"
+                    :data-done="pipelineDone(node, step)"
+                    :data-rework="node.status === 'rework'"
+                    >{{ stageLabel(project, rail.id, step) }}</span
+                  >
+                </div>
+
+                <p class="private-mod-node__goal">目标：{{ node.goal || stageGoal(node.status) || '按流程推进到下一阶段' }}</p>
+
+                <div class="private-mod-node__actions">
+                  <button
+                    v-for="next in node.next_stages || []"
+                    :key="`${node.id}-${next}`"
+                    type="button"
+                    class="private-mod-node__action"
+                    :class="{ 'private-mod-node__action--rework': next === 'rework' }"
+                    :disabled="savingStatus === `${project.mod_id}:${rail.id}:${node.id}`"
+                    @click="onAdvanceClick(project, rail.id, node, next)"
+                  >
+                    {{ nextActionLabel(project, rail.id, node.status, next) }}
+                  </button>
+                  <span v-if="!(node.next_stages || []).length" class="private-mod-node__done">流程已结束</span>
+                </div>
+                <p v-if="node.status === 'rework' && lastReworkNote(node)" class="private-mod-node__ticket">{{ lastReworkNote(node) }}</p>
+              </li>
+            </ol>
+            <div v-else class="private-mod-track__empty">{{ rail.empty }}</div>
+          </template>
         </section>
       </div>
     </article>

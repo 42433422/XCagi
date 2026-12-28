@@ -7,7 +7,6 @@ No model request, new ledger, or background work is created by this query.
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from collections.abc import Collection
@@ -15,6 +14,7 @@ from typing import Any, TypedDict
 
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
+from xcagi_core import feedback_evidence, feedback_rates
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
@@ -45,13 +45,13 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     runtime_file_evidence,
     valid_compensation_review,
 )
-from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
+from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
 from app.domain.task_lifecycle.goal_review_models import (
     GoalReview,
-    goal_json_text,
+    decode_review_json,
     language_continuity_feedback,
     normalize_review_provenance,
-    unique_goal_json,
+    readonly_goal_response_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,41 +72,9 @@ def _recorded_review(
     contract: dict[str, Any],
     snapshot: dict[str, Any],
     output: str,
+    raw: dict[str, Any],
 ) -> bool:
     """Rebuild judgments from uniquely settled Responses, including every segment."""
-    originals = {}
-    for call in metadata["model_requests"].values():
-        if (
-            call["purpose"] != "verification"
-            or call["state"] != "completed"
-            or call.get("verification_job_id") != job["job_id"]
-            or call.get("verification_input_digest") != job["input_digest"]
-            or call.get("verification_version") != VERIFIER_VERSION
-        ):
-            continue
-        raw = call.get("verification_response")
-        if (
-            not isinstance(raw, dict)
-            or not isinstance(raw.get("id"), str)
-            or not raw["id"]
-            or call.get("verification_response_digest") != canonical_digest(raw)
-            or raw["id"] in originals
-        ):
-            return False
-        originals[raw["id"]] = raw
-    attempts = report.get("attempts")
-    if (
-        not isinstance(attempts, list)
-        or not attempts
-        or not all(isinstance(a, dict) for a in attempts)
-    ):
-        return False
-    final = attempts[-1]
-    if final.get("state") != "reviewed" or final.get("response_status") != "completed":
-        return False
-    raw = originals.get(final.get("response_id"))
-    if raw is None:
-        return False
     file_evidence = runtime_file_evidence(contract, snapshot)
     sources = file_citation_catalogue(file_evidence or {})[1]
     response_blocks = {
@@ -114,35 +82,9 @@ def _recorded_review(
     }
 
     def decode(response):
-        items = response.get("output")
-        if (
-            response.get("status") != "completed"
-            or not isinstance(items, list)
-            or any(
-                not isinstance(item, dict)
-                or item.get("type") not in ("message", "reasoning")
-                or item.get("status") not in (None, "completed")
-                or (
-                    item.get("type") == "message"
-                    and (
-                        not isinstance(item.get("content"), list)
-                        or any(
-                            not isinstance(part, dict)
-                            or part.get("type") != "output_text"
-                            or not isinstance(part.get("text"), str)
-                            for part in item["content"]
-                        )
-                    )
-                )
-                for item in items
-            )
-        ):
+        if response.get("status") != "completed":
             raise ValueError("Original verifier response is not a completed read-only report")
-        text = "".join(
-            part["text"] for item in items if item["type"] == "message" for part in item["content"]
-        )
-        review = json.loads(goal_json_text(text), object_pairs_hook=unique_goal_json)
-        json.dumps(review, allow_nan=False)
+        review = decode_review_json(readonly_goal_response_text(response))
         review = normalize_review_provenance(review, contract)
         if file_evidence is not None:
             resolve_file_citations(review, sources, response_blocks)
@@ -167,27 +109,29 @@ def _recorded_review(
             or saved["responses"][-1]["response"] != raw
         ):
             return False
-        # The frozen route stores no old output-partition width. Recreate the
-        # existing planner's bounded possible widths, never guess new items.
-        plan = next(
-            (
-                plan
-                for width in range(1, 17)
-                if (plan := review_segment_plan(contract, 512 + 384 * width))
-                and plan["digest"] == saved["plan_digest"]
-            ),
-            None,
-        )
-        if plan is None or len(plan["groups"]) != count:
+        # One-item groups reveal the exact item count, including continuation
+        # text. Only widths that could produce the saved count need rechecking.
+        plan = review_segment_plan(contract, 896)
+        if not plan:
             return False
+        size = len(plan["items"])
+        for width in range(1, 17):
+            if (size + width - 1) // width == count:
+                if width > 1:
+                    plan = review_segment_plan(contract, 512 + 384 * width)
+                if plan and plan["digest"] == saved["plan_digest"]:
+                    break
+        else:
+            return False
+        completed = {
+            (a["segment"], a["response_id"]) for a in report["attempts"]
+            if a.get("response_status") == "completed"
+            and isinstance(a.get("segment"), (int, float))
+            and isinstance(a.get("response_id"), str)
+        }
         parts = []
         for index, row in enumerate(saved["responses"]):
-            if not any(
-                a.get("segment") == index + 1
-                and a.get("response_id") == row["response"]["id"]
-                and a.get("response_status") == "completed"
-                for a in attempts
-            ):
+            if (index + 1, row["response"]["id"]) not in completed:
                 return False
             part = decode(row["response"])
             validate_review_segment(part, plan, index, contract["request"]["text"])
@@ -210,61 +154,18 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
     report = run.metadata.get("runtime_goal_verification")
     if not isinstance(metadata, dict) or not isinstance(job, dict) or not isinstance(report, dict):
         return None
-    requests = metadata.get("model_requests")
     calls = metadata.get("calls", {})
-    if (
-        not isinstance(requests, dict)
-        or not requests
-        or len(requests) > 1000
-        or not isinstance(calls, dict)
-        or len(calls) > 1024
-        or metadata.get("coordinator_active")
-        or any(not isinstance(row, dict) for row in (*requests.values(), *calls.values()))
-        or model_unsettled(metadata)
-        or any(
-            row.get("state") not in ("completed", "failed")
-            or row.get("purpose") not in ("execution", "verification")
-            for row in requests.values()
-        )
-    ):
+    if not isinstance(calls, dict) or len(calls) > 1024 or not all(isinstance(c, dict) for c in calls.values()):
         return None
+    evidence = feedback_evidence(
+        metadata, job, report, run.status, run.metadata.get(INVENTORY_KEY), VERIFIER_VERSION, canonical_digest
+    )
+    if evidence is None:
+        return None
+    route, positive, has_inventory, raw = evidence
     contract = run.metadata["runtime_goal_contract"]
-    inventory_requests = {key for key, row in requests.items() if "inventory_job_id" in row}
-    if inventory_requests or contract.get("obligations"):
+    if has_inventory or contract.get("obligations"):
         require_goal_inventory(run)
-        inventory = run.metadata[INVENTORY_KEY]
-        if any(
-            requests[key].get("inventory_job_id") != inventory["job_id"]
-            for key in inventory_requests
-        ):
-            return None
-    execution = {
-        key: row
-        for key, row in requests.items()
-        if row["purpose"] == "execution" and key not in inventory_requests
-    }
-    if not execution or any(
-        row["state"] != "completed"
-        or row.get("gateway_kind") not in ("responses", "market", "litellm")
-        or row.get("model_identity_verified") is not True
-        or (
-            row.get("gateway_kind") in ("market", "litellm")
-            and row.get("gateway_attempts_verified") is not True
-        )
-        or not isinstance(row.get("route_identity"), str)
-        or not row["route_identity"]
-        for row in execution.values()
-    ):
-        return None
-    routes = {row["route_identity"] for row in execution.values()}
-    before = job.get("model_requests_before")
-    if (
-        len(routes) != 1
-        or not isinstance(before, list)
-        or not all(isinstance(key, str) for key in before)
-    ):
-        return None
-    route = next(iter(routes))
     config = metadata.get("runtime_config") or {}
     authorized = config.get("authorized_model_routes", [config.get("route_identity")])
     if (
@@ -274,21 +175,12 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
     ):
         return None
     rows = [{"call_id": key, **row} for key, row in calls.items()]
-    if any(not receipt_verified(row) for row in rows) or not (
-        execution.keys() | inventory_requests
-    ) <= set(before):
-        return None  # Business uncertainty and later execution cannot become model feedback.
+    if not all(map(receipt_verified, rows)):
+        return None
     output = job.get("output")
-    positive = report.get("status") == "verified"
     if (
         not isinstance(output, str)
         or not output.strip()
-        or report.get("status") not in ("verified", "needs_work")
-        or report.get("accepted") is not positive
-        or report.get("verifier_version") != VERIFIER_VERSION
-        or (positive and (job.get("state") != "verified" or run.status != "completed"))
-        or (not positive and (job.get("state") != "needs_work" or run.status != "blocked"))
-        or job.get("report_digest") != report.get("report_digest")
         or report.get("report_digest")
         != canonical_digest({key: value for key, value in report.items() if key != "report_digest"})
     ):
@@ -301,7 +193,7 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
         return None
     answers = goal_answers(run)
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
-    if not _recorded_review(metadata, job, report, contract, snapshot, output):
+    if not _recorded_review(metadata, job, report, contract, snapshot, output, raw):
         return None
     coverage = goal_report_coverage(contract, rows, output, answers, report)
     if positive:
@@ -336,11 +228,7 @@ def model_quality_feedback(
     The original authorization and capacity filters still apply.
     Historical snapshots above 1 MiB are unobserved; scan at most 8 MiB/0.5 s.
     """
-    observations: dict[str, ModelQualityObservation] = {
-        route: {"samples": 0, "pass_rate": None, "observed": False}
-        for route in route_identities
-        if isinstance(route, str) and route
-    }
+    samples = {key: [] for key in route_identities if isinstance(key, str) and key}
     if (
         not isinstance(repository, SQLAlchemyAgentRunRepository)
         or not isinstance(user_id, str)
@@ -350,10 +238,9 @@ def model_quality_feedback(
         or not isinstance(mod_id, str)
         or type(limit) is not int
         or limit <= 0
-        or not observations
+        or not samples
     ):
-        return observations
-    passed = dict.fromkeys(observations, 0)
+        return feedback_rates(samples)
     try:
         with repository.transaction(read_only=True) as db:
             records = (
@@ -392,20 +279,12 @@ def model_quality_feedback(
                     outcome = _run_outcome(run)
                 except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
                     continue  # Malformed historical evidence is unobserved, not a failed task.
-                if outcome is not None and outcome[0] in observations:
-                    route, positive = outcome
-                    observations[route]["samples"] += 1
-                    passed[route] += int(positive)
+                if outcome is not None and outcome[0] in samples:
+                    samples[outcome[0]].append(outcome[1])
     except SQLAlchemyError as exc:
         logger.warning("model goal feedback unavailable (%s)", type(exc).__name__)
-        return {
-            route: {"samples": 0, "pass_rate": None, "observed": False} for route in observations
-        }
-    for route, observation in observations.items():
-        if samples := observation["samples"]:
-            observation["observed"] = True
-            observation["pass_rate"] = passed[route] / samples
-    return observations
+        samples = {key: [] for key in samples}
+    return feedback_rates(samples)
 
 
 from dataclasses import dataclass, replace

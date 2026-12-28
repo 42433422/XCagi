@@ -6,9 +6,9 @@ import logging
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from graphlib import CycleError, TopologicalSorter
-from heapq import heappop, heappush
 from pathlib import Path
+
+from xcagi_core import dependency_order
 
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -31,25 +31,16 @@ def _dependency_order(mods: list[ModMetadata]) -> Iterator[ModMetadata]:
     """Visit providers before consumers. Leave unresolved cycles for normal admission checks."""
     ordered = sorted(mods, key=lambda mod: (not mod.primary, mod.id.lower()))
     by_id = {mod.id: mod for mod in ordered}
-    rank = {mod.id: index for index, mod in enumerate(ordered)}
-    graph = TopologicalSorter(
-        {
-            mod.id: [dep for dep in mod.dependencies if not is_host_dependency(dep) and dep in by_id]
-            for mod in ordered
-        }
-    )
-    try:
-        graph.prepare()
-    except CycleError:
-        # Independent components can still be drained via get_ready()/done().
-        pass
-    ready: list[int] = []
-    while graph.is_active():
-        for mid in graph.get_ready():
-            heappush(ready, rank[mid])
-        mid = ordered[heappop(ready)].id
+    if len(ordered) != len(by_id):
+        # A later declaration owns both the pack and its priority.
+        rank = {mod.id: i for i, mod in enumerate(ordered)}
+        ordered = sorted(by_id.values(), key=lambda mod: rank[mod.id])
+    graph = {
+        mod.id: [dep for dep in mod.dependencies if not is_host_dependency(dep) and dep in by_id]
+        for mod in ordered
+    }
+    for mid in dependency_order(graph, mod_activation=True):
         yield by_id.pop(mid)
-        graph.done(mid)
     yield from by_id.values()
 
 

@@ -6,92 +6,58 @@ OCR 领域事件定义
 
 from dataclasses import dataclass
 
-from app.neuro_bus.events.events_base import EventPriority, NeuroEvent
+from app.neuro_bus.events.events_base import DeclaredEvent, EventPriority
 
 
 @dataclass
-class OCRTaskSubmittedEvent(NeuroEvent):
+class OCRTaskSubmittedEvent(DeclaredEvent):
     """OCR 任务提交事件"""
 
     event_type: str = "ocr.task_submitted"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["task_id", "image_url", "ocr_type"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OCRTaskSubmittedEvent 缺少必要字段: {field}")
+    _fields = ("task_id", "image_url", "ocr_type")
 
 
 @dataclass
-class OCRTaskStartedEvent(NeuroEvent):
+class OCRTaskStartedEvent(DeclaredEvent):
     """OCR 任务开始处理事件"""
 
     event_type: str = "ocr.task_started"
     priority: EventPriority = EventPriority.LOW
-
-    def __post_init__(self):
-        super().__post_init__()
-        if "task_id" not in self.payload:
-            raise ValueError("OCRTaskStartedEvent 缺少必要字段: task_id")
+    _fields = ("task_id",)
 
 
 @dataclass
-class OCRTaskCompletedEvent(NeuroEvent):
+class OCRTaskCompletedEvent(DeclaredEvent):
     """OCR 任务完成事件"""
 
     event_type: str = "ocr.task_completed"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["task_id", "result", "confidence"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OCRTaskCompletedEvent 缺少必要字段: {field}")
+    _fields = ("task_id", "result", "confidence")
 
 
 @dataclass
-class OCRTaskFailedEvent(NeuroEvent):
+class OCRTaskFailedEvent(DeclaredEvent):
     """OCR 任务失败事件"""
 
     event_type: str = "ocr.task_failed"
     priority: EventPriority = EventPriority.HIGH
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["task_id", "error_code", "error_message"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OCRTaskFailedEvent 缺少必要字段: {field}")
+    _fields = ("task_id", "error_code", "error_message")
 
 
 @dataclass
-class OCRResultValidatedEvent(NeuroEvent):
+class OCRResultValidatedEvent(DeclaredEvent):
     """OCR 结果人工验证事件"""
 
     event_type: str = "ocr.result_validated"
     priority: EventPriority = EventPriority.NORMAL
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["task_id", "validated_by", "is_correct", "corrections"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OCRResultValidatedEvent 缺少必要字段: {field}")
+    _fields = ("task_id", "validated_by", "is_correct", "corrections")
 
 
 @dataclass
-class OCRBatchProcessingCompletedEvent(NeuroEvent):
+class OCRBatchProcessingCompletedEvent(DeclaredEvent):
     """OCR 批量处理完成事件"""
 
     event_type: str = "ocr.batch_completed"
     priority: EventPriority = EventPriority.LOW
-
-    def __post_init__(self):
-        super().__post_init__()
-        required = ["batch_id", "total_count", "success_count", "failed_count"]
-        for field in required:
-            if field not in self.payload:
-                raise ValueError(f"OCRBatchProcessingCompletedEvent 缺少必要字段: {field}")
+    _fields = ("batch_id", "total_count", "success_count", "failed_count")

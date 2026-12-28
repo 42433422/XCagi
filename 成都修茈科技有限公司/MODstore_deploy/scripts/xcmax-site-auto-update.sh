@@ -580,8 +580,9 @@ pip_sync() {
     src="$(mktemp -d)" || exit 1
     trap 'rm -rf -- "$src"' EXIT
     git -C "$XCMAX_ROOT" archive "$NEW_XCMAX_SHA:xc/packages/retort_engine" retort_engine LICENSE PROVENANCE.md pyproject.toml | tar -x -C "$src" || exit 1
-    "$py" -m pip install -q --no-deps --force-reinstall "$src" || exit 1
-    "$py" -c 'from retort_engine.evolution_optimizer import validate_replanning_protocol'
+    git -C "$XCMAX_ROOT" archive "$NEW_XCMAX_SHA" xc/packages/xcagi_core | tar -x -C "$src" || exit 1
+    "$py" -m pip install -q --no-deps --force-reinstall "$src" "$src/xc/packages/xcagi_core" || exit 1
+    "$py" -c 'from xcagi_core import autonomy_requirement, employee_risk, aggregate_risk; from retort_engine.evolution_optimizer import validate_replanning_protocol'
   ) >>"$LOG" 2>&1 || return 1
   log "Python 依赖已同步"
 }
@@ -792,7 +793,7 @@ else
   sync_market_public_assets
 fi
 
-if paths_changed "^(xc/packages/retort_engine/|${MODSTORE_PREFIX}/(modstore_server/|pyproject\.toml$|requirements|scripts/xcmax-site-auto-update\.sh$))"; then
+if paths_changed "^(xc/packages/(retort_engine|xcagi_core)/|${MODSTORE_PREFIX}/(modstore_server/|pyproject\.toml$|requirements|scripts/xcmax-site-auto-update\.sh$))"; then
   backend_changed=true
   publish_backend_source_to_live || { log "ERROR: 后端源码同步失败，保留旧 SHA 并等待重试"; exit 1; }
   pip_sync || { log "ERROR: 后端依赖同步失败，保留旧 SHA 并等待重试"; exit 1; }

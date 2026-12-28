@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, LegacyTransitionError
+from app.utils.path_io.json_records import canonical_digest
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.plan_revision import PlanRevision
@@ -129,7 +130,6 @@ def prepare_plan_revision(
     )
     from app.application.agent_orchestrator.result_verification import verification_blocked
     from app.application.workflow.workflow_types import plan_from_dict, plan_to_dict
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 
     if previous.status not in {"failed", "timed_out", "blocked"}:
         raise PlanRevisionError(
@@ -165,7 +165,7 @@ def prepare_plan_revision(
     _validate_replacement_effects(previous, revision)
     freeze_revision_execution_contracts(previous, graph)
     run = copy.deepcopy(previous)
-    state = copy.deepcopy(previous.metadata.get("plan_revision") or {})
+    state = run.metadata.get("plan_revision") or {}
     old_steps = {step.node_id: step for step in previous.steps}
     replaced = set(revision.replacements)
     superseded = set(state.get("superseded_step_ids") or [])
@@ -195,7 +195,7 @@ def prepare_plan_revision(
             continue
         step = AgentOrchestrator._step_from_node(node)
         step.risk, step.idempotent = node.risk, node.idempotent
-        step.step_id = "step_rev_" + canonical_hash([run.run_id, version + 1, node.node_id])[:32]
+        step.step_id = "step_rev_" + canonical_digest([run.run_id, version + 1, node.node_id])[:32]
         for old_id, replacement_ids in revision.replacements.items():
             old = old_steps[old_id]
             if node.node_id in replacement_ids and _operation(old) == _operation(step):
@@ -234,7 +234,7 @@ def prepare_plan_revision(
         history[-1]["selected_strategy"] = copy.deepcopy(selected)
     run.metadata["plan_revision"] = state
     run.metadata["plan"] = plan_to_dict(graph)
-    run.metadata["plan_sha256"] = canonical_hash(run.metadata["plan"])
+    run.metadata["plan_sha256"] = canonical_digest(run.metadata["plan"])
     for key in ("approval_receipt", "non_retryable", "local_failure"):
         run.metadata.pop(key, None)
     if "dispatch" in run.metadata:
@@ -261,7 +261,6 @@ def validate_revision_update(run: AgentRun, previous: AgentRun) -> None:
         validate_redecomposition_candidate,
     )
     from app.application.workflow.workflow_types import plan_from_dict
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 
     state = run.metadata.get("plan_revision") or {}
     old_history = (previous.metadata.get("plan_revision") or {}).get("history") or []
@@ -274,19 +273,17 @@ def validate_revision_update(run: AgentRun, previous: AgentRun) -> None:
         raise ValueError("plan history must append exactly one sequential revision")
     revision = PlanRevision.model_validate(history[-1].get("proposal"))
     attempts = (previous.metadata.get("plan_revision") or {}).get("attempts") or []
+    proposal_digest = canonical_digest(revision.model_dump(mode="json"))
     if not any(
         row.get("base_version") == revision.base_version
-        and row.get("proposal_digest") == canonical_hash(revision.model_dump(mode="json"))
+        and row.get("proposal_digest") == proposal_digest
         for row in attempts
     ):
         raise ValueError("plan revision requires its original durable attempt reservation")
+    selection = previous.metadata.get("plan_selection") or {}
     expected = prepare_plan_revision(
-        previous,
-        revision,
-        selection_id=(previous.metadata.get("plan_selection") or {}).get("decision_id")
-        if (previous.metadata.get("plan_selection") or {}).get("plan_version")
-        == revision.base_version
-        else None,
+        previous, revision,
+        selection_id=selection.get("decision_id") if selection.get("plan_version") == revision.base_version else None,
     )
     graph = plan_from_dict(expected.metadata["plan"])
     assert graph is not None
@@ -354,8 +351,6 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
 
 
 def _selection_record_valid(record: Any) -> bool:
-    from app.domain.task_lifecycle.plan_selection import selection_digest
-
     if not isinstance(record, dict):
         return False
     history = record.get("history")
@@ -372,7 +367,7 @@ def _selection_record_valid(record: Any) -> bool:
     return all(
         row.get("round") == index + 1
         and row.get("record_digest")
-        == selection_digest({key: value for key, value in row.items() if key != "record_digest"})
+        == canonical_digest({key: value for key, value in row.items() if key != "record_digest"})
         for index, row in enumerate(
             [*({**row, "history": history[:index]} for index, row in enumerate(history)), record]
         )
@@ -380,8 +375,6 @@ def _selection_record_valid(record: Any) -> bool:
 
 
 def _validate_selection_transition(previous: AgentRun, before: Any, after: Any) -> None:
-    from app.domain.task_lifecycle.plan_selection import selection_digest
-
     if not _selection_record_valid(after) or (
         before is not None and not _selection_record_valid(before)
     ):
@@ -392,7 +385,7 @@ def _validate_selection_transition(previous: AgentRun, before: Any, after: Any) 
         raise ValueError("selection activation requires original revision publication")
     if (
         after["candidate_set"]["context_digest"] != after["context_digest"]
-        or selection_digest(after["candidate_set"]) != after["candidate_set_digest"]
+        or canonical_digest(after["candidate_set"]) != after["candidate_set_digest"]
     ):
         raise ValueError("selection candidate set does not match its frozen context")
     if after["phase"] == "evaluating":
@@ -412,7 +405,7 @@ def _validate_selection_transition(previous: AgentRun, before: Any, after: Any) 
                 "selected_candidate_id": None,
             }
             or after.get("decision_id")
-            != selection_digest(
+            != canonical_digest(
                 {
                     "run_id": previous.run_id,
                     "context_digest": after["context_digest"],
@@ -531,7 +524,7 @@ def preserve_revision_evidence(
         return
     if version > old_version:
         raise ValueError("plan revision requires the original atomic publication CAS")
-    original_calls = {call.call_id for call in previous.tool_calls}
+    original_calls = {call.call_id: call for call in previous.tool_calls}
     admitting_call = any(
         call.status == "running" and call.call_id not in original_calls for call in run.tool_calls
     )
@@ -550,29 +543,16 @@ def preserve_revision_evidence(
         ):
             raise WorkerLeaseLost("original effects require reconciliation before tool admission")
     if version < old_version:
-        from app.domain.task_lifecycle.agent_runtime_contract import (
-            canonical_digest as canonical_hash,
-        )
-
-        calls = {call.call_id: call for call in previous.tool_calls}
         incoming = list(run.tool_calls)
         run.__dict__.update(copy.deepcopy(previous.__dict__))
         for call in incoming:
-            original = calls.get(call.call_id)
-            if original is None or call.to_dict() == original.to_dict():
+            original = original_calls.get(call.call_id)
+            if original is None or (receipt := call.to_dict()) == original.to_dict():
                 continue
-            immutable = (
-                "call_id",
-                "step_id",
-                "node_id",
-                "tool_id",
-                "action",
-                "params",
-                "started_at",
-            )
+            immutable = ("call_id", "step_id", "node_id", "tool_id", "action", "params", "started_at")
             if any(getattr(call, key) != getattr(original, key) for key in immutable):
                 raise ValueError("late receipt does not match its originally issued call")
-            receipt_digest = canonical_hash(call.to_dict())
+            receipt_digest = canonical_digest(receipt)
             if any(
                 event.event_type == "plan.late_receipt_observed"
                 and event.data.get("receipt_digest") == receipt_digest
@@ -588,7 +568,7 @@ def preserve_revision_evidence(
                     "call_id": call.call_id,
                     "source_version": version,
                     "receipt_digest": receipt_digest,
-                    "receipt": call.to_dict(),
+                    "receipt": receipt,
                 },
             )
             run.metadata["non_retryable"] = True
@@ -618,11 +598,8 @@ def preserve_revision_evidence(
             raise ValueError(
                 "active plan can only change in an atomic revision or verified input resolution"
             )
-        from app.domain.task_lifecycle.agent_runtime_contract import (
-            canonical_digest as canonical_hash,
-        )
 
-        run.metadata["plan_sha256"] = canonical_hash(run.metadata["plan"])
+        run.metadata["plan_sha256"] = canonical_digest(run.metadata["plan"])
     run.metadata["plan_revision"] = state
     superseded = set(old_state.get("superseded_step_ids") or [])
     previous_steps = {step.step_id: step for step in previous.steps}
@@ -745,7 +722,6 @@ def bind_selected_activation(
     previous: Any, candidate: Any, revision: PlanRevision, *, selection_id: str
 ) -> None:
     """Deterministic enrichment used by prepare *and* SQL reconstruction checks."""
-    from app.domain.task_lifecycle.plan_selection import selection_digest
 
     record = previous.metadata.get("plan_selection") or {}
     if (
@@ -754,9 +730,9 @@ def bind_selected_activation(
         or record.get("decision_id") != selection_id
     ):
         raise ValueError("selected revision identity changed")
-    if record.get("record_digest") != selection_digest(
+    if record.get("record_digest") != canonical_digest(
         {key: value for key, value in record.items() if key != "record_digest"}
-    ) or record.get("selected_revision_digest") != selection_digest(
+    ) or record.get("selected_revision_digest") != canonical_digest(
         revision.model_dump(mode="json")
     ):
         raise ValueError("revision does not match frozen selected candidate")
@@ -767,5 +743,5 @@ def bind_selected_activation(
     current["activated_at"] = None
     current["activation_event"] = "plan.revision_committed"
     current.pop("record_digest", None)
-    current["record_digest"] = selection_digest(current)
+    current["record_digest"] = canonical_digest(current)
     candidate.metadata["plan_selection"] = current

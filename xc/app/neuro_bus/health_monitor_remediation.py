@@ -151,29 +151,30 @@ class HealthRemediationMixin:
         self._open_incidents[component] = incident_id
         return incident_id
 
-    def _store_unavailable_outcome(
+    def _outcome(
         self,
         component: str,
-        incident_id: str,
-        action_id: str | None,
-        stream_id: str,
+        status: str,
+        incident_id: str | None = None,
+        action_id: str | None = None,
+        reason: str | None = None,
         *,
-        handler_invoked: bool,
+        invoked: bool = False,
     ) -> RemediationOutcome:
-        """事件存储缺失 / 写接收单失败时的 fail-safe 结果：绝不报告恢复。
-
-        仅返回结构化字段与固定原因码，绝不携带原始存储异常文本。
-        """
+        if status == STATUS_EVIDENCE_UNAVAILABLE:
+            reason = REASON_EVENT_STORE_UNAVAILABLE
         return RemediationOutcome(
             component=component,
-            status=STATUS_EVIDENCE_UNAVAILABLE,
+            status=status,
             incident_id=incident_id,
             action_id=action_id,
-            reason_code=REASON_EVENT_STORE_UNAVAILABLE,
-            handler_invoked=handler_invoked,
-            recovered=False,
+            reason_code=reason,
+            handler_invoked=invoked,
+            recovered=status in {"healthy", "recovered"},
             durable_receipts=self._store_durable(),
-            stream_id=stream_id,
+            stream_id=self._stream_id_for(component, incident_id)
+            if incident_id is not None
+            else None,
         )
 
     async def _run_postcondition_check(self, component: str) -> HealthCheckResult | None:
@@ -208,34 +209,15 @@ class HealthRemediationMixin:
             if incident_id is not None and incident_id not in self._inflight_incidents:
                 self._open_incidents.pop(component, None)
                 self._remediated_incidents.discard(incident_id)
-            return RemediationOutcome(
-                component=component,
-                status="healthy",
-                incident_id=None,
-                action_id=None,
-                reason_code=None,
-                handler_invoked=False,
-                recovered=True,
-                durable_receipts=self._store_durable(),
-                stream_id=None,
-            )
+            return self._outcome(component, "healthy")
 
         entry = self._remediation_handlers.get(component)
         incident_id = self._get_or_create_incident(component)
-        stream_id = self._stream_id_for(component, incident_id)
 
         # 同一未决 incident 至多执行一次；注销 handler 也不解除已执行的未决状态。
         if incident_id in self._remediated_incidents:
-            return RemediationOutcome(
-                component=component,
-                status="already_attempted",
-                incident_id=incident_id,
-                action_id=entry[0] if entry is not None else None,
-                reason_code=None,
-                handler_invoked=False,
-                recovered=False,
-                durable_receipts=self._store_durable(),
-                stream_id=stream_id,
+            return self._outcome(
+                component, "already_attempted", incident_id, entry[0] if entry is not None else None
             )
 
         # 未注册 / 未知组件：绝不调用任何 handler
@@ -251,16 +233,8 @@ class HealthRemediationMixin:
                 reason_code=REASON_NOT_REGISTERED,
             )
             self._open_incidents.pop(component, None)
-            return RemediationOutcome(
-                component=component,
-                status="remediation_skipped",
-                incident_id=incident_id,
-                action_id=None,
-                reason_code=REASON_NOT_REGISTERED,
-                handler_invoked=False,
-                recovered=False,
-                durable_receipts=self._store_durable(),
-                stream_id=stream_id,
+            return self._outcome(
+                component, "remediation_skipped", incident_id, reason=REASON_NOT_REGISTERED
             )
 
         action_id, handler = entry
@@ -276,16 +250,12 @@ class HealthRemediationMixin:
         ):
             # 尚未自动化，不标记为已修复，允许后续存储恢复后重试
             self._open_incidents.pop(component, None)
-            return self._store_unavailable_outcome(
-                component, incident_id, action_id, stream_id, handler_invoked=False
-            )
+            return self._outcome(component, STATUS_EVIDENCE_UNAVAILABLE, incident_id, action_id)
 
         self._remediated_incidents.add(incident_id)
         self._inflight_incidents.add(incident_id)
         try:
-            return await self._execute_remediation_attempt(
-                result, incident_id, stream_id, action_id, handler
-            )
+            return await self._execute_remediation_attempt(result, incident_id, action_id, handler)
         finally:
             # 取消/异常只解除在途标记，保留未决 incident 的执行去重。
             self._inflight_incidents.discard(incident_id)
@@ -294,7 +264,6 @@ class HealthRemediationMixin:
         self,
         result: HealthCheckResult,
         incident_id: str,
-        stream_id: str,
         action_id: str,
         handler: RemediationHandler,
     ) -> RemediationOutcome:
@@ -316,16 +285,13 @@ class HealthRemediationMixin:
                 action_id=action_id,
             )
             # incident 保持未决（至少一次），且绝不声称恢复
-            return RemediationOutcome(
-                component=component,
-                status="remediation_failed",
-                incident_id=incident_id,
-                action_id=action_id,
-                reason_code=REASON_REMEDIATION_FAILED,
-                handler_invoked=True,
-                recovered=False,
-                durable_receipts=self._store_durable(),
-                stream_id=stream_id,
+            return self._outcome(
+                component,
+                "remediation_failed",
+                incident_id,
+                action_id,
+                REASON_REMEDIATION_FAILED,
+                invoked=True,
             )
 
         if not self._emit_receipt(
@@ -336,61 +302,30 @@ class HealthRemediationMixin:
             action_id=action_id,
         ):
             # 无法写接收单 -> fail safe（handler 已执行，但绝不报告恢复）
-            return self._store_unavailable_outcome(
-                component, incident_id, action_id, stream_id, handler_invoked=True
+            return self._outcome(
+                component, STATUS_EVIDENCE_UNAVAILABLE, incident_id, action_id, invoked=True
             )
 
         # 强制后置条件复查：仅当复查 HEALTHY 才报告恢复
         post = await self._run_postcondition_check(component)
-        if post is not None and post.status == HealthStatus.HEALTHY:
-            if not self._emit_receipt(
-                incident_id,
-                component,
-                RECOVERY_REPORTED,
-                status="recovered",
-                action_id=action_id,
-            ):
-                # 无法写恢复接收单 -> fail safe，绝不报告恢复
-                return self._store_unavailable_outcome(
-                    component, incident_id, action_id, stream_id, handler_invoked=True
-                )
-            self._open_incidents.pop(component, None)
-            self._remediated_incidents.discard(incident_id)
-            return RemediationOutcome(
-                component=component,
-                status="recovered",
-                incident_id=incident_id,
-                action_id=action_id,
-                reason_code=None,
-                handler_invoked=True,
-                recovered=True,
-                durable_receipts=self._store_durable(),
-                stream_id=stream_id,
-            )
-
+        recovered = post is not None and post.status == HealthStatus.HEALTHY
+        status = "recovered" if recovered else "recovery_failed"
+        reason = None if recovered else REASON_POSTCONDITION_UNHEALTHY
         if not self._emit_receipt(
             incident_id,
             component,
-            RECOVERY_FAILED,
-            status="recovery_failed",
-            reason_code=REASON_POSTCONDITION_UNHEALTHY,
+            RECOVERY_REPORTED if recovered else RECOVERY_FAILED,
+            status=status,
+            reason_code=reason,
             action_id=action_id,
         ):
-            return self._store_unavailable_outcome(
-                component, incident_id, action_id, stream_id, handler_invoked=True
+            return self._outcome(
+                component, STATUS_EVIDENCE_UNAVAILABLE, incident_id, action_id, invoked=True
             )
-        # incident 保持未决（至少一次），且绝不声称恢复
-        return RemediationOutcome(
-            component=component,
-            status="recovery_failed",
-            incident_id=incident_id,
-            action_id=action_id,
-            reason_code=REASON_POSTCONDITION_UNHEALTHY,
-            handler_invoked=True,
-            recovered=False,
-            durable_receipts=self._store_durable(),
-            stream_id=stream_id,
-        )
+        if recovered:
+            self._open_incidents.pop(component, None)
+            self._remediated_incidents.discard(incident_id)
+        return self._outcome(component, status, incident_id, action_id, reason, invoked=True)
 
     def _evaluate_alert(self, result: HealthCheckResult):
         """评估是否需要告警"""
@@ -407,13 +342,11 @@ class HealthRemediationMixin:
         # 同一组件、同一等级的活动告警已存在时只刷新状态，不重复写日志/回调；
         # 否则 30s 一轮的监控循环会把同一个降级状态刷成“持续告警”。
         # 计数类文案每轮都会变化，因此按组件+等级去重，而不是按完整消息。
+        metadata = {"latency_ms": result.latency_ms, "details": result.details}
         existing = self._active_alerts.get(result.component)
         if existing is not None and existing.level == level:
             existing.message = result.message
-            existing.metadata = {
-                "latency_ms": result.latency_ms,
-                "details": result.details,
-            }
+            existing.metadata = metadata
             logger.debug(
                 "[HealthMonitor] 告警持续（已记录，不重复告警）: %s - %s",
                 result.component,
@@ -429,10 +362,7 @@ class HealthRemediationMixin:
             component=result.component,
             message=result.message,
             created_at=datetime.now(),
-            metadata={
-                "latency_ms": result.latency_ms,
-                "details": result.details,
-            },
+            metadata=metadata,
         )
 
         self._alerts.append(alert)

@@ -87,19 +87,23 @@ def test_control_publication_waits_for_run_fence_and_orders_intents(admission_se
     publisher: dict[str, int] = {}
     engine = admission_sessions.kw["bind"]
 
-    def observe_write(connection, cursor, statement, parameters, context, executemany):
-        if (
-            threading.get_ident() == publisher.get("ident")
-            and statement.lstrip().upper().startswith(("UPDATE", "INSERT"))
-            and any(table in statement for table in ("agent_runs", "agent_task_commands"))
-        ):
+    def observe_fence(connection, cursor, statement, parameters, context, executemany):
+        if threading.get_ident() != publisher.get("ident"):
+            return
+        # PostgreSQL locks the existing row without a redundant UPDATE.
+        sql = " ".join(statement.upper().split())
+        if engine.dialect.name == "postgresql":
+            fenced = "FROM AGENT_RUNS " in sql and "FOR NO KEY UPDATE" in sql
+        else:
+            fenced = sql.startswith("UPDATE AGENT_RUNS ")
+        if fenced:
             attempted.set()
 
     def publish():
         publisher["ident"] = threading.get_ident()
         return repo.request_task_control(run.run_id, action, requested_by=run.user_id)
 
-    event.listen(engine, "before_cursor_execute", observe_write)
+    event.listen(engine, "before_cursor_execute", observe_fence)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             with admission_sessions.begin() as inspection:
@@ -136,7 +140,7 @@ def test_control_publication_waits_for_run_fence_and_orders_intents(admission_se
                 released_after = utc_now_iso()
             command = future.result(timeout=5)
     finally:
-        event.remove(engine, "before_cursor_execute", observe_write)
+        event.remove(engine, "before_cursor_execute", observe_fence)
 
     assert command.created_at >= released_after > preceding.created_at
     reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)

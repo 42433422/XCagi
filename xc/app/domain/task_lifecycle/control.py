@@ -8,13 +8,17 @@ from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from xcagi_core import RETRYABLE_CODES as RETRYABLE_CODES
+from xcagi_core import queue_claim, queue_settle, unique_json_object
 
 from app.domain.task_lifecycle.machine import (
     DEFAULT_MAX_ATTEMPTS,
     retry_delay_seconds,
 )
 
-RETRYABLE_CODES = frozenset({"timeout", "upstream_unavailable", "rate_limited"})
+
+def claim_target(recovered: bool, unverified: bool, attempts: int) -> tuple[str, str]:
+    return queue_claim(recovered, unverified, int(attempts or 0) >= DEFAULT_MAX_ATTEMPTS)
 
 
 class TaskLifecycleError(ValueError):
@@ -30,34 +34,17 @@ def jittered_delay(retry_number: int, *, jitter_ratio: float, rng: random.Random
     return max(0.0, base + rng.uniform(-base * ratio, base * ratio))
 
 
-def failure_retries(
-    attempts: int, error_code: str, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS
-) -> bool:
-    return error_code in RETRYABLE_CODES and int(attempts) < int(max_attempts)
-
-
 def settle_target(
     state: str, error_code: str, attempts: int, *, open_effects: bool
 ) -> tuple[str, str]:
-    """Apply retry, open-effect and timeout rules to one failure write.
-
-    Only ``timeout``, ``upstream_unavailable`` and ``rate_limited`` requeue.
-    An open effect is never replayed. A timeout that will not be retried is
-    stored as ``timed_out``.
-    """
     from app.domain.task_lifecycle.adapters import canonical_execution_state
 
-    target = canonical_execution_state(state)
-    code = str(error_code or "")
-    # An unconfirmed external effect is not cancelled by a local timeout,
-    # pause or rejection. Only a verified success may close its receipt.
-    if target == "unknown" or (open_effects and target != "succeeded"):
-        return "unknown", "needs_verification"
-    if target == "failed" and failure_retries(attempts, code):
-        return "queued", code
-    if target == "failed" and code == "timeout":
-        return "timed_out", code
-    return target, code
+    return queue_settle(
+        canonical_execution_state(state),
+        str(error_code or ""),
+        int(attempts) < DEFAULT_MAX_ATTEMPTS,
+        open_effects,
+    )
 
 
 def empty_body() -> dict[str, Any]:
@@ -73,16 +60,26 @@ def empty_body() -> dict[str, Any]:
 def remember(
     body: dict[str, Any], *, at: str, source: str, target: str, code: str, actor: str
 ) -> None:
-    history = body.setdefault("history", [])
-    history.append(
-        {
-            "at": at,
-            "from": source,
-            "to": target,
-            "code": code,
-            "actor": actor,
-        }
+    body.setdefault("history", []).append(
+        {"at": at, "from": source, "to": target, "code": code, "actor": actor}
     )
+
+
+def record_queue_event(
+    book: MemoryBook | SessionBook,
+    row: Any,
+    at: str,
+    source: str,
+    target: str,
+    code: str,
+    owner: str,
+) -> None:
+    tenant = str(row.tenant_id or "")
+    body = book.get("agent", tenant, row.run_id)
+    remember(body, at=at, source=source, target=target, code=code, actor=owner)
+    if code != "task_enqueued":
+        body["history"][-1]["execution_count"] = int(row.execution_count or 0)
+    book.put("agent", tenant, row.run_id, body)
 
 
 def approval_actor_allowed(body: dict[str, Any], actor: str) -> bool:
@@ -117,10 +114,7 @@ class MemoryBook:
 
 
 def _unique_receipt_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate lifecycle receipt field")
-    return fields
+    return unique_json_object(pairs, "duplicate lifecycle receipt field")
 
 
 class SessionBook:

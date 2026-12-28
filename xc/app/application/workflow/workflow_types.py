@@ -7,8 +7,12 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal, cast
+
+from xcagi_core import WorkflowSchedule, plan_profile
+
+from app.application.agent_orchestrator.run_model_support import record_layout
+from app.domain.task_lifecycle.tool_schema_values import type_matches
 
 RiskLevel = Literal["low", "medium", "high"]
 
@@ -55,21 +59,14 @@ class StateSchema:
         return self.fields.get(key)
 
 
+_JSON_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string", list: "array", dict: "object"}
+
+
 def _type_matches(value: Any, expected: Any) -> bool:
     if expected is None:
         return True
-    if expected is bool:
-        return isinstance(value, bool)
-    if expected is int:
-        return isinstance(value, int) and not isinstance(value, bool)
-    if expected is float:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if expected is str:
-        return isinstance(value, str)
-    if expected is list:
-        return isinstance(value, list)
-    if expected is dict:
-        return isinstance(value, dict)
+    if type(expected) is type and expected in _JSON_TYPES:
+        return type_matches(value, _JSON_TYPES[expected])
     if isinstance(expected, type):
         return isinstance(value, expected)
     if callable(expected):
@@ -305,109 +302,75 @@ def database_restore_error(plan: PlanGraph) -> str | None:
     return None
 
 
-def validate_plan_graph(plan: PlanGraph) -> str | None:
+def plan_graph_profile(plan: PlanGraph) -> tuple[list[int], str | None, int, int]:
+    """Validate once and report order, error, distinct edges and critical path length."""
     for field_name in ("plan_id", "intent", "nodes"):
         if not getattr(plan, field_name):
-            return f"{field_name} 不能为空"
-
+            return [], f"{field_name} 不能为空", 0, 0
     if error := database_restore_error(plan):
-        return error
+        return [], error, 0, 0
+    return plan_profile(plan.nodes)
 
-    node_ids = {node.node_id for node in plan.nodes}
-    if len(node_ids) != len(plan.nodes):
-        return "node_id 不能重复"
 
-    for node in plan.nodes:
-        if not node.node_id:
-            return "存在空 node_id"
-        if not node.tool_id:
-            return f"节点 {node.node_id} 缺少 tool_id"
-        if not node.action:
-            return f"节点 {node.node_id} 缺少 action"
-        for dep in node.depends_on:
-            if dep not in node_ids:
-                return f"节点 {node.node_id} 依赖不存在: {dep}"
-            if dep == node.node_id:
-                return f"节点 {node.node_id} 不能依赖自身"
+def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:
+    return plan_graph_profile(plan)[:2]
 
-    # 条件边校验：next / branches[].target 必须存在、不能指向自身、不能成环。
-    for node in plan.nodes:
-        if node.next is not None:
-            if node.next not in node_ids:
-                return f"节点 {node.node_id} 的 next 目标不存在: {node.next}"
-            if node.next == node.node_id:
-                return f"节点 {node.node_id} 的 next 不能指向自身"
-        for branch in node.branches:
-            if not branch.target:
-                return f"节点 {node.node_id} 的 branch 缺少 target"
-            if branch.target not in node_ids:
-                return f"节点 {node.node_id} 的 branch 目标不存在: {branch.target}"
-            if branch.target == node.node_id:
-                return f"节点 {node.node_id} 的 branch 不能指向自身"
 
-    try:
-        _plan_sorter(plan.nodes).prepare()
-    except CycleError as exc:
-        return f"计划依赖或条件边形成环: {' -> '.join(exc.args[1])}"
-    return None
+def workflow_schedule(
+    plan: PlanGraph,
+    order: list[int],
+    *,
+    writers: set[str] | None = None,
+    implicit: list[tuple[str, str]] | None = None,
+) -> WorkflowSchedule:
+    """Project only validated edges into Rust. Business payloads stay with the host."""
+    extra: dict[str, list[str]] = {}
+    for source, target in implicit or ():
+        extra.setdefault(target, []).append(source)
+    return WorkflowSchedule(
+        [
+            (
+                node.node_id,
+                [*node.depends_on, *extra.get(node.node_id, ())],
+                [b.target for b in node.branches or ()] + ([node.next] if node.next else []),
+                writers is not None and node.node_id in writers,
+            )
+            for node in plan.nodes
+        ],
+        order,
+    )
+
+
+def validate_plan_graph(plan: PlanGraph) -> str | None:
+    return _plan_order(plan)[1]
 
 
 def step_plan_nodes(plan: PlanGraph) -> tuple[list[WorkflowNode], str | None]:
-    """Validate and topologically order data dependencies and conditional routing."""
-    error = validate_plan_graph(plan) if plan.nodes else None
-    if error:
-        return [], error
-    sorter = _plan_sorter(plan.nodes)
-    sorter.prepare()
-    positions = {node.node_id: index for index, node in enumerate(plan.nodes)}
-    ordered: list[WorkflowNode] = []
-    while sorter.is_active():
-        ready = sorter.get_ready()
-        # Keep the existing per-layer declaration order for independent nodes.
-        ordered.extend(
-            plan.nodes[positions[node_id]] for node_id in sorted(ready, key=positions.__getitem__)
-        )
-        sorter.done(*ready)
-    return ordered, None
+    """Validate once and return the original nodes in dependency-layer order."""
+    if not plan.nodes:
+        return [], None
+    order, error = _plan_order(plan)
+    return [plan.nodes[i] for i in order], error
 
 
-def _plan_sorter(nodes: list[WorkflowNode]) -> TopologicalSorter[str]:
-    """Use the standard graph implementation for both data and control edges."""
-    predecessors = {node.node_id: set(node.depends_on) for node in nodes}
-    for node in nodes:
-        for target in [node.next, *(branch.target for branch in node.branches)]:
-            if target is not None:
-                predecessors[target].add(node.node_id)
-    return TopologicalSorter(predecessors)
+# Bind the persisted order once. Malformed nodes and missing branch targets
+# must fail closed instead of silently shortening an approved graph.
+_SNAPSHOT = ("snapshot", copy.deepcopy)
+_BRANCH = record_layout(Branch, "target", target=("required", None), condition=_SNAPSHOT)
+_NODE = record_layout(
+    WorkflowNode, "node_id", risk=("convert", normalize_workflow_risk),
+    params=_SNAPSHOT, depends_on=("snapshot_list", list), next=("literal", None), branches=("plan_nodes", _BRANCH),
+)
+_PLAN = record_layout(
+    PlanGraph, ("plan_id", "intent", "todo_steps", "risk_level", "metadata", "nodes"),
+    metadata=_SNAPSHOT, todo_steps=("snapshot_list", list), risk_level=("convert", normalize_workflow_risk),
+    nodes=("plan_nodes", _NODE),
+)
 
 
 def plan_to_dict(plan: PlanGraph) -> dict[str, Any]:
-    """把 ``PlanGraph`` 序列化为可 JSON 持久化的 dict（供跨会话续跑存库）。"""
-    return {
-        "plan_id": plan.plan_id,
-        "intent": plan.intent,
-        "todo_steps": list(plan.todo_steps),
-        "risk_level": plan.risk_level,
-        "metadata": copy.deepcopy(plan.metadata),
-        "nodes": [
-            {
-                "node_id": n.node_id,
-                "tool_id": n.tool_id,
-                "action": n.action,
-                "params": copy.deepcopy(n.params),
-                "risk": n.risk,
-                "idempotent": n.idempotent,
-                "description": n.description,
-                "depends_on": list(n.depends_on),
-                "next": n.next,
-                "branches": [
-                    {"target": b.target, "condition": copy.deepcopy(b.condition)}
-                    for b in n.branches
-                ],
-            }
-            for n in plan.nodes
-        ],
-    }
+    """Detach the durable snapshot from mutable input, approval and routing data."""
+    return _PLAN.dump(plan)
 
 
 def plan_fingerprint(plan: PlanGraph) -> str:
@@ -432,36 +395,7 @@ def plan_from_dict(data: dict[str, Any] | PlanGraph | None) -> PlanGraph | None:
         return None
     if isinstance(data, PlanGraph):
         return copy.deepcopy(data)
-    # A restored graph must not share nested approval, input or routing evidence
-    # with its persisted snapshot. All consumers use this same decoder.
-    data = copy.deepcopy(data)
-    nodes: list[WorkflowNode] = []
-    for n in data.get("nodes") or []:
-        nodes.append(
-            WorkflowNode(
-                node_id=str(n.get("node_id") or ""),
-                tool_id=str(n.get("tool_id") or ""),
-                action=str(n.get("action") or ""),
-                params=dict(n.get("params") or {}),
-                risk=normalize_workflow_risk(n.get("risk")),
-                idempotent=bool(n.get("idempotent", False)),
-                description=str(n.get("description") or ""),
-                depends_on=list(n.get("depends_on") or []),
-                next=n.get("next"),
-                branches=[
-                    Branch(target=b["target"], condition=dict(b.get("condition") or {}))
-                    for b in n.get("branches") or []
-                ],
-            )
-        )
-    return PlanGraph(
-        plan_id=str(data.get("plan_id") or ""),
-        intent=str(data.get("intent") or ""),
-        todo_steps=list(data.get("todo_steps") or []),
-        risk_level=normalize_workflow_risk(data.get("risk_level")),
-        metadata=dict(data.get("metadata") or {}),
-        nodes=nodes,
-    )
+    return _PLAN.restore(copy.deepcopy(data))
 
 
 def _validate_run_reference(reference: Any) -> None:

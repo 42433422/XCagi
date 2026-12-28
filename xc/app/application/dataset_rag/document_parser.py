@@ -6,8 +6,12 @@ import datetime
 import json
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
+
+from xcagi_core import table_batches
 
 from app.infrastructure.rag import SemanticChunker
 from app.infrastructure.rag.semantic_chunker import Chunk
@@ -81,9 +85,7 @@ def _format_cell_value(raw: Any) -> str:
 
 def _clean_cell_text(raw: Any) -> str:
     """把表格单元格内部换行断开的小数接回完整数字，并收敛多余空白。"""
-    text = _format_cell_value(raw)
-    joined = re.sub(r"(\d)\.[\s\u00a0]*\n[\s\u00a0]*(\d)", r"\1.\2", text)
-    return " ".join(joined.split())
+    return " ".join(_clean_excel_value(raw).split())
 
 
 def _clean_excel_value(raw: Any) -> str:
@@ -118,24 +120,14 @@ def _json_array(line: str) -> list[Any] | None:
     return value if isinstance(value, list) else None
 
 
+@dataclass(slots=True)
 class _TableBlock:
-    __slots__ = ("kind", "start_line", "end_line", "label", "headers", "rows")
-
-    def __init__(
-        self,
-        kind: str,
-        start_line: int,
-        end_line: int,
-        label: str,
-        headers: list[str],
-        rows: list[tuple[int, int, str]],
-    ) -> None:
-        self.kind = kind
-        self.start_line = start_line
-        self.end_line = end_line
-        self.label = label
-        self.headers = headers
-        self.rows = rows
+    kind: str
+    start_line: int
+    end_line: int
+    label: str
+    headers: list[str]
+    rows: list[tuple[int, int, str]]
 
 
 class DocumentParser:
@@ -466,12 +458,18 @@ class DocumentParser:
                     if arr is None:
                         break
                     pairs: list[str] = []
+                    # Preserve row atomicity while sharing the minimum batch budget.
+                    populated = sum(val is not None for val in arr)
+                    cell_limit = max(150, 900 // max(1, populated))
                     for c_idx, val in enumerate(arr, start=1):
                         if val is None:
                             continue
                         s = str(val).strip()
                         if s:
-                            pairs.append(f"{_col_letter(c_idx)}={s[:150]}")
+                            omitted = len(s) - cell_limit
+                            if omitted > 0:
+                                s = f"{s[:cell_limit]}…[未索引后续 {omitted} 字符]"
+                            pairs.append(f"{_col_letter(c_idx)}={s}")
                     rows.append(
                         (offsets[j], offsets[j] + len(lines[j]), f"R{len(rows) + 1}: " + " | ".join(pairs))
                     )
@@ -514,7 +512,10 @@ class DocumentParser:
             i += 1
         return blocks
 
-    def _block_chunks(self, block: _TableBlock, target: int, strategy: str) -> list[Chunk]:
+    def _block_chunks(
+        self, block: _TableBlock, target: int, strategy: str, source: str, start: int
+    ) -> list[Chunk]:
+        prefix = ""
         if block.kind == "json":
             best_row = max(
                 block.rows[:6],
@@ -529,45 +530,29 @@ class DocumentParser:
             if first_row != best_row and len(first_row) < 140:
                 ref = first_row[:140] + "  表头行: " + ref
             prefix = f"{block.label}\n表头/首行参考：{ref}\n"
-        elif block.kind == "elt":
-            prefix = f"{block.label}\n首行参考：{block.rows[0][2][:380]}\n"
-        else:
+        elif block.kind == "md":
             head = (block.label + "\n") if block.label else ""
             prefix = head + "\n".join(block.headers) + "\n"
 
-        batches: list[list[tuple[int, int, str]]] = []
-        cur: list[tuple[int, int, str]] = []
-        cur_len = 0
-        for row in block.rows:
-            row_len = len(row[2]) + 1
-            if cur and (cur_len + row_len > target or len(cur) >= 80):
-                batches.append(cur)
-                cur = []
-                cur_len = 0
-            cur.append(row)
-            cur_len += row_len
-        if cur:
-            batches.append(cur)
-        return [
-            Chunk(
-                text=prefix + "\n".join(r[2] for r in batch),
-                chunk_index=0,
-                char_start=batch[0][0],
-                char_end=batch[-1][1],
-                strategy=strategy,
-            )
-            for batch in batches
-        ]
+        pieces = []
+        rows = block.rows
+        for lo, hi in table_batches([len(row[2]) for row in rows], target):
+            left, right = rows[lo][0], rows[hi - 1][1]
+            if block.kind == "elt":
+                # Inline text is verified against exact source offsets. Include the
+                # sheet marker once. Search adds sheet context after ACL filtering.
+                left = start if not lo else left
+                body = source[left:right]
+            else:
+                body = prefix + "\n".join(row[2] for row in rows[lo:hi])
+            pieces.append(Chunk(body, 0, left, right, strategy))
+        return pieces
 
     def _split_table_blocks(
         self, text: str, *, strategy: str, size: int, overlap: int
     ) -> list[Chunk] | None:
         lines = text.split("\n")
-        offsets: list[int] = []
-        pos = 0
-        for line in lines:
-            offsets.append(pos)
-            pos += len(line) + 1
+        offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
         blocks = self._find_table_blocks(lines, offsets)
         if not blocks:
             return None
@@ -575,23 +560,21 @@ class DocumentParser:
         target = max(900, min(size * 2, 1800))
         pieces: list[Chunk] = []
         cursor_char = 0
-        for block in blocks:
-            b_start = offsets[block.start_line]
-            b_end = offsets[block.end_line - 1] + len(lines[block.end_line - 1])
-            if b_start > cursor_char:
-                gap = text[cursor_char:b_start]
-                for pc in self._split_prose(gap, strategy=strategy, size=size, overlap=overlap):
-                    pc.char_start += cursor_char
-                    pc.char_end += cursor_char
-                    pieces.append(pc)
-            pieces.extend(self._block_chunks(block, target, strategy))
-            cursor_char = max(cursor_char, b_end)
-        if cursor_char < len(text) and text[cursor_char:].strip():
-            tail = text[cursor_char:]
-            for pc in self._split_prose(tail, strategy=strategy, size=size, overlap=overlap):
+        def append_prose(end: int) -> None:
+            gap = text[cursor_char:end]
+            for pc in self._split_prose(gap, strategy=strategy, size=size, overlap=overlap):
                 pc.char_start += cursor_char
                 pc.char_end += cursor_char
                 pieces.append(pc)
+
+        for block in blocks:
+            b_start = offsets[block.start_line]
+            if b_start > cursor_char:
+                append_prose(b_start)
+            pieces.extend(self._block_chunks(block, target, strategy, text, b_start))
+            cursor_char = offsets[block.end_line] - 1
+        if text[cursor_char:].strip():
+            append_prose(len(text))
         for idx, chunk in enumerate(pieces):
             chunk.chunk_index = idx
         return pieces
@@ -618,14 +601,8 @@ class DocumentParser:
                             cells.pop()
                         clean: list[Any] = []
                         for v in cells:
-                            if isinstance(v, datetime.datetime):
-                                clean.append(
-                                    v.strftime("%Y-%m-%d")
-                                    if v.time() == datetime.time()
-                                    else v.strftime("%Y-%m-%d %H:%M:%S")
-                                )
-                            elif isinstance(v, datetime.date):
-                                clean.append(v.isoformat())
+                            if isinstance(v, datetime.date):
+                                clean.append(_format_cell_value(v))
                             elif isinstance(v, str):
                                 clean.append(" ".join(v.split()))
                             else:
@@ -684,6 +661,4 @@ class DocumentParser:
         tabular = self._split_table_blocks(text, strategy=strategy, size=size, overlap=overlap)
         if tabular is not None:
             return tabular
-        if strategy == "semantic":
-            return self._chunker.split_by_semantic(text)
-        return self._chunker.split_by_fixed(text, chunk_size=size, chunk_overlap=overlap)
+        return self._split_prose(text, strategy=strategy, size=size, overlap=overlap)

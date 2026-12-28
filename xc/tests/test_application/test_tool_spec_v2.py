@@ -8,6 +8,7 @@ import pytest
 from app.application.agent_orchestrator.run_models import AgentStep
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import (
+    _default_fixture,
     _string_constraint_error,
     build_tool_specs_v2,
     get_tool_action_spec,
@@ -1202,3 +1203,40 @@ def test_shipment_action_permissions_use_the_live_seeded_business_grant(
     assert actor_tool_denial(tool_id, action, editor.context, {}) is None
     denial = actor_tool_denial(tool_id, action, viewer.context, {})
     assert denial is not None and denial["reason"] == "permission_denied"
+
+
+def test_dynamic_mod_examples_keep_schema_order_and_isolate_mutable_defaults():
+    schema = {
+        "properties": {
+            "lines": {"default": [{"qty": 1}]},
+            "ids": {"anyOf": [{"enum": ["first", "second"]}]},
+            "hash": {"pattern": "^[a-f0-9]{64}$"},
+        },
+        "required": ["other", "ids"],
+    }
+    row = _default_fixture("mod", "check", schema, {})[0]
+    assert list(row["input"]) == ["lines", "ids", "hash", "other"]
+    assert row["input"]["ids"] == "first" and len(row["input"]["hash"]) == 64
+    row["input"]["lines"].clear()
+    assert _default_fixture("mod", "check", schema, {})[0]["input"]["lines"] == [{"qty": 1}]
+
+
+@pytest.mark.parametrize("field", ["employee_id", "pack_id", "tool_name", "id"])
+def test_employee_identity_and_workbook_conditions_agree(field):
+    from xcagi_core import employee_payload, requested_employee
+
+    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
+        workbook_input_schemas,
+    )
+    from app.domain.workbook_write_contract import WORKBOOK_WRITE_INPUT, WORKBOOK_WRITER
+
+    params = {field: f" {WORKBOOK_WRITER} ", "task": "edit", "x": 1, "input": {"x": 2}}
+    assert requested_employee(params) == WORKBOOK_WRITER
+    assert employee_payload(params) == {"x": 2}
+    employee = workbook_input_schemas()["employee", "execute"]
+    writer = employee["allOf"][0]
+    assert writer["then"]["properties"]["input"] is WORKBOOK_WRITE_INPUT
+    assert any(item["properties"].get(field) == {"const": WORKBOOK_WRITER}
+               for item in writer["if"]["anyOf"])
+    params["employee_id"] = "primary"
+    assert requested_employee(params) == "primary"

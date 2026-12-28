@@ -6,50 +6,42 @@ import copy
 import re
 from typing import Any
 
+from xcagi_core import (
+    WORKBOOK_WRITER,
+    goal_source_spans,
+    goal_span_errors,
+    review_manifest_match,
+    review_tally,
+)
+
+from app.domain.task_lifecycle import goal_review_models as models
 from app.domain.task_lifecycle.goal_file_evidence import _verified_evidence, runtime_file_evidence
 from app.domain.task_lifecycle.goal_review_models import (
     GOAL_REVIEW_BATCH_SIZE,
+    MAX_GOAL_REVIEW_ITEMS,
     goal_review_spans,
     obligation_review_errors,
     review_obligations,
     reviews_at_delivery,
     validate_inventory_contract,
 )
-from app.domain.task_lifecycle.goal_review_models import (
-    REPAIRABLE_GOAL_REVIEW_ERRORS as REPAIRABLE_GOAL_REVIEW_ERRORS,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    FileCitation as FileCitation,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    GoalAssessment as GoalAssessment,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    GoalReview as GoalReview,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    PlannedNavigation as PlannedNavigation,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    PlannedToolCall as PlannedToolCall,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    PlanToolAction as PlanToolAction,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    goal_source_catalogue as goal_source_catalogue,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    plan_navigation_entries as plan_navigation_entries,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    review_schema as review_schema,
-)
 from app.domain.task_lifecycle.results import (
     goal_receipt_evidence,
     verified_document_navigation,
 )
 from app.utils.path_io.json_records import canonical_digest as canonical_digest
+
+# Public model aliases retained for existing contract consumers.
+REPAIRABLE_GOAL_REVIEW_ERRORS = models.REPAIRABLE_GOAL_REVIEW_ERRORS
+FileCitation = models.FileCitation
+GoalAssessment = models.GoalAssessment
+GoalReview = models.GoalReview
+PlannedNavigation = models.PlannedNavigation
+PlannedToolCall = models.PlannedToolCall
+PlanToolAction = models.PlanToolAction
+goal_source_catalogue = models.goal_source_catalogue
+plan_navigation_entries = models.plan_navigation_entries
+review_schema = models.review_schema
 
 
 class AgentRuntimeContractError(ValueError):
@@ -60,54 +52,33 @@ class AgentRuntimeContractError(ValueError):
 
 GOAL_PROTOCOL = "xcmax.agent-goal.v2"
 _SCOPE_FIELDS = (
-    "user_id",
-    "actor_id",
-    "tenant_id",
-    "mod_id",
-    "active_mod_id",
-    "employee_id",
-    "session_id",
-    "conversation_id",
-    "workspace_id",
-    "parent_run_id",
-    "parent_task_id",
-    "root_run_id",
-    "employee_tool_allowlist",
-    "_employee_gate_contract",
+    "user_id", "actor_id", "tenant_id", "mod_id", "active_mod_id", "employee_id",
+    "session_id", "conversation_id", "workspace_id", "parent_run_id", "parent_task_id",
+    "root_run_id", "employee_tool_allowlist", "_employee_gate_contract",
 )
 
 
 def goal_scope(run: Any) -> dict[str, Any]:
     """Bind host identity and restrictions without copying authentication secrets."""
-    context = run.metadata.get("runtime_context") or {}
-    return {
+    metadata = run.metadata
+    context = metadata.get("runtime_context") or {}
+    scope = {
         "run_id": run.run_id,
         "owner_id": run.user_id,
-        "allowed_actions": copy.deepcopy(run.metadata.get("runtime_allowed_actions")),
+        "allowed_actions": copy.deepcopy(metadata.get("runtime_allowed_actions")),
         "entity_binding_digest": canonical_digest(context.get("enterprise_cognition")),
         **{key: copy.deepcopy(context.get(key)) for key in _SCOPE_FIELDS},
-        **(
-            {"_employee_event_binding": copy.deepcopy(context["_employee_event_binding"])}
-            if "_employee_event_binding" in context else {}
-        ),
-        "constraints": copy.deepcopy(context.get("_runtime_goal_constraints") or {}),
-        **(
-            {"completion_basis": "receipts", "completion_mode": run.metadata["runtime_completion_mode"]}
-            if run.metadata.get("runtime_completion_basis") == "receipts" else {}
-        ),
-        **(
-            {
-                "requested_deliverable": "action_plan",
-                **(
-                    {"plan_delivery_version": 1}
-                    if run.metadata.get("plan_delivery_version") == 1
-                    else {}
-                ),
-            }
-            if run.metadata.get("runtime_requested_deliverable") == "action_plan"
-            else {}
-        ),
     }
+    if "_employee_event_binding" in context:
+        scope["_employee_event_binding"] = copy.deepcopy(context["_employee_event_binding"])
+    scope["constraints"] = copy.deepcopy(context.get("_runtime_goal_constraints") or {})
+    if metadata.get("runtime_completion_basis") == "receipts":
+        scope.update(completion_basis="receipts", completion_mode=metadata["runtime_completion_mode"])
+    if metadata.get("runtime_requested_deliverable") == "action_plan":
+        scope["requested_deliverable"] = "action_plan"
+        if metadata.get("plan_delivery_version") == 1:
+            scope["plan_delivery_version"] = 1
+    return scope
 
 
 def build_goal_contract(
@@ -173,11 +144,7 @@ def validate_runtime_goal(run: Any) -> str:
     contract = validate_goal_contract(run.metadata.get("runtime_goal_contract"))
     # 冻结合同已保存原始历史；重启后的暂存任务可能尚无运行期历史副本，
     # 此时以合同内的同一份历史重建，避免把“未重建”误判为原目标改变。
-    history = (
-        None
-        if run.metadata.get("_xiaox_history") is not None
-        else contract["request"].get("history")
-    )
+    history = contract["request"].get("history") if run.metadata.get("_xiaox_history") is None else None
     if contract != build_goal_contract(
         run,
         history=history,
@@ -233,15 +200,10 @@ def goal_evidence_snapshot(
             "state": row.get("state"),
             "created_at": row.get("created_at"),
             "receipt": receipt,
-            **(
-                {
-                    "goal_node_id": row.get("goal_node_id"),
-                    "repair_source_node_ids": row.get("repair_source_node_ids", []),
-                }
-                if child in repaired or row.get("repair_source_node_ids")
-                else {}
-            ),
         }
+        if child in repaired or row.get("repair_source_node_ids"):
+            item["goal_node_id"] = row.get("goal_node_id")
+            item["repair_source_node_ids"] = row.get("repair_source_node_ids", [])
         from app.domain.office_draft import draft_action
 
         if draft_action(row):
@@ -305,7 +267,7 @@ def _batch_goal_capacity(row: dict[str, Any]) -> int:
         params, dict
     ):
         return 1
-    if params.get("employee_id") != "excel-template-write-employee":
+    if params.get("employee_id") != WORKBOOK_WRITER:
         return 1
     for step in row["receipt"].get("verification", {}).get("steps") or []:
         for check in step.get("checks") or []:
@@ -373,6 +335,11 @@ def _quotes_planned_action(call: PlannedToolCall, output: str) -> bool:
     )
 
 
+def _proved_objective(goal: GoalAssessment, verified: dict) -> bool:
+    receipts = set(goal.evidence_ids) - {"response"}
+    return goal.status == "satisfied" and bool(receipts) and receipts <= verified.keys()
+
+
 def validate_goal_review(
     raw: Any,
     contract: dict[str, Any],
@@ -400,11 +367,18 @@ def validate_goal_review(
         and goal.source in sources[goal.source_id]["text"]
         for goal in review.goals
     )
-    prior_requests = [
-        source["text"] for key, source in sources.items() if key.startswith("history:")
-    ]
+    prior_requests = [source["text"] for key, source in sources.items() if key.startswith("history:")]
     evidence = {row["evidence_id"]: row for row in snapshot["evidence"]}
     verified = _verified_evidence(snapshot)
+    attempts: set[str] = set()
+    if contract["scope"].get("completion_basis") == "receipts" and verified.keys() != evidence.keys():
+        from app.domain.task_lifecycle.runtime_read_failures import terminal_read_failure
+
+        failed = [dict(row, child_run_id=k, child_task_id=row["task_id"]) for k, row in evidence.items() if k not in verified]
+        if any(g.kind == "write" and g.status == "satisfied" for g in review.goals) and all(
+            row["state"] == "failed" for row in failed
+        ) and terminal_read_failure(failed):
+            attempts = evidence.keys() - verified.keys()
     if file_evidence is None:
         file_evidence = runtime_file_evidence(contract, snapshot)
     errors = list(snapshot["conflicts"]) + obligation_review_errors(
@@ -414,28 +388,10 @@ def validate_goal_review(
         require_completion=require_completion,
         source_batch=source_batch,
     )
-    spans = goal_review_spans(contract, snapshot["answers"])
+    spans = goal_source_spans(sources, MAX_GOAL_REVIEW_ITEMS)
     if reviews_at_delivery(contract) or source_batch is not None or len(spans) > GOAL_REVIEW_BATCH_SIZE:
-        expected = {row["span_id"]: row for row in source_batch or spans}
-        covered = set()
-        for goal in review.goals:
-            if goal.source_id.startswith("history:") and not goal.source_span_ids:
-                continue  # The ordinary history-scope checks below still apply.
-            if len(goal.source_span_ids) != 1:
-                errors.append(f"目标 {goal.goal_id} 缺少唯一原文段绑定")
-                continue
-            span_id = goal.source_span_ids[0]
-            span = expected.get(span_id)
-            if (
-                span is None
-                or goal.source_id != span["source_id"]
-                or goal.source not in span["text"]
-            ):
-                errors.append(f"目标 {goal.goal_id} 与原文段或核验批次不一致")
-            else:
-                covered.add(span_id)
-        if expected.keys() - covered:
-            errors.append("原始来源段未完整覆盖：" + ",".join(sorted(expected.keys() - covered)))
+        expected = {s["span_id"]: (s["source_id"], s["text"]) for s in source_batch or spans}
+        errors.extend(goal_span_errors(expected, review.goals))
     if file_evidence is not None and review.feedback_disposition is None:
         errors.append("附件核验缺少反馈结论")
     # A reviewer veto is a completion fence for every goal, not only attachments.
@@ -446,7 +402,6 @@ def validate_goal_review(
             or ("附件事实未通过核验" if file_evidence is not None else "独立核验未通过")
         )
     seen: set[str] = set()
-    used_writes: set[str] = set()
     assigned: dict[str, list[str]] = {}
     deferred_preferences = 0
     planned_delivery = contract["scope"].get("requested_deliverable") == "action_plan"
@@ -548,8 +503,7 @@ def validate_goal_review(
             if goal.status != "satisfied" or selected != {"response"} or not output.strip():
                 errors.append(f"回复目标 {goal.goal_id} 没有完整正文")
         elif goal.kind in {"read", "write"}:
-            # The advertised evidence enum admits "response" beside a receipt; the
-            # reply citation is not itself a business receipt to verify.
+            # Only verified receipts prove a read or write.
             receipts = selected - {"response"}
             if not receipts or not receipts <= verified.keys():
                 errors.append(f"业务目标 {goal.goal_id} 缺少独立核验的原任务回执")
@@ -564,18 +518,15 @@ def validate_goal_review(
                 }
                 if not writes:
                     errors.append(f"写入目标 {goal.goal_id} 不能用只读结果冒充完成")
-                used_writes.update(writes)
                 for key in writes:
-                    owners = assigned.get(key)
-                    if owners is None:
-                        assigned[key] = [goal.goal_id]
-                    elif len(owners) < _batch_goal_capacity(verified[key]):
+                    owners = assigned.setdefault(key, [])
+                    if not owners or len(owners) < _batch_goal_capacity(verified[key]):
                         owners.append(goal.goal_id)
                     else:
                         errors.append(f"目标 {goal.goal_id} 重用了 {owners[0]} 的同一写入回执")
             elif any(not verified.get(key, {}).get("read_only", True) for key in receipts):
                 errors.append(f"只读目标 {goal.goal_id} 包含额外写入")
-        elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys():
+        elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys() - attempts:
             errors.append(f"约束 {goal.goal_id} 的核验无效")
     if deferred_preferences and not any(
         goal.kind == "reply"
@@ -590,7 +541,7 @@ def validate_goal_review(
         for key, row in evidence.items()
         if not row["read_only"] and not row.get("published_draft") and row["receipt"].get("success") is True
     }
-    if source_batch is None and successful_writes - used_writes:
+    if source_batch is None and successful_writes - assigned.keys():
         errors.append("存在未被原始目标覆盖的写入回执")
     bound = constraints.get("objective")
     if bound and (
@@ -601,14 +552,7 @@ def validate_goal_review(
             errors.append("未核对宿主绑定的经营目标")
         elif any(
             goal.kind not in {"read", "write"}
-            or (
-                (require_completion or goal.status != "unmet")
-                and (
-                    goal.status != "satisfied"
-                    or not (set(goal.evidence_ids) - {"response"})
-                    or not (set(goal.evidence_ids) - {"response"}) <= verified.keys()
-                )
-            )
+            or ((require_completion or goal.status != "unmet") and not _proved_objective(goal, verified))
             for goal in bound_goals
         ):
             # 宿主已结构化的经营义务不能用回复或空证据降级为完成。
@@ -624,20 +568,10 @@ def valid_compensation_review(
     *,
     file_evidence: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
-    """A missing outcome is actionable only when its original provenance is valid.
-
-    This does not authorize any tool or new goal. The ordinary review validator
-    still checks schema, source, evidence, completed effects and scope; only
-    incompleteness itself is allowed through this continuation boundary.
-    """
+    """Allow incomplete outcomes only with valid provenance, never new authority."""
     try:
         review, errors = validate_goal_review(
-            raw,
-            contract,
-            snapshot,
-            output,
-            file_evidence=file_evidence,
-            require_completion=False,
+            raw, contract, snapshot, output, file_evidence=file_evidence, require_completion=False
         )
         if errors:
             return False
@@ -686,6 +620,18 @@ def _missing_attachment_evidence(contract: dict, snapshot: dict) -> bool:
     )
 
 
+def review_result(review, errors):
+    issues = errors + review["violations"] + review["uncovered_sources"]
+    mode, verified, delivered = review_tally(
+        [
+            (g["kind"], g["status"], g["file_basis"], bool(g["planned_calls"] or g["planned_navigation"]))
+            for g in review["goals"]
+        ],
+        not issues,
+    )
+    return mode, verified, delivered, issues
+
+
 def goal_report_coverage(
     contract: Any,
     rows: list[dict[str, Any]],
@@ -704,7 +650,7 @@ def goal_report_coverage(
             or report.get("protocol") != GOAL_PROTOCOL
             or report.get("goal_digest") != contract["digest"]
             or report.get("evidence_digest") != snapshot["digest"]
-            or report.get("response_digest") != canonical_digest(output)
+            or report.get("response_digest") != snapshot["response_digest"]
             or report.get("report_digest")
             != canonical_digest(
                 {key: value for key, value in report.items() if key != "report_digest"}
@@ -712,7 +658,10 @@ def goal_report_coverage(
         ):
             result["errors"] = ["目标、补答、执行回执或回复已改变，需要重新核验"]
             return result
-        if contract["scope"].get("completion_basis") == "receipts":
+        from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
+
+        direct = contract["scope"].get("completion_basis") == "receipts"
+        if direct:
             from app.domain.task_lifecycle.runtime_receipts import (
                 ordered_reply,
                 receipt_read_complete,
@@ -728,7 +677,7 @@ def goal_report_coverage(
                     **result, "required": 1, "error_code": "attachment_evidence_missing",
                     "errors": ["图片识别文字尚未核实，请上传可读取的原文件或补充原文。"],
                 }
-            if report.get("status") != "not_required" or snapshot["conflicts"] or verified != len(rows):
+            if snapshot["conflicts"]:
                 return result
             # A read can deliver a verified file or navigation. An empty data
             # reply cannot be replaced by the number of successful tool calls.
@@ -741,7 +690,14 @@ def goal_report_coverage(
             if ordered_reply(contract, rows, output, answers) == "":
                 return {**result, "error_code": "read_answer_mismatch",
                         "errors": ["答复与原清单、已核验档案或补充要求不一致，未发送资料。"]}
-            return {**result, "completed": bool(rows) if business else bool(output.strip())}
+            if verified == len(rows):
+                result["completed"] = report.get("status") == "not_required" and (bool(rows) if business else bool(output.strip()))
+                return result
+            if not output.strip() or not recovered_read_candidate(rows) or not (report.get("review") or report.get("error_code")):
+                return result
+            result["basis"] = "goal_review"
+            if not report.get("review"):
+                return result
         result["required"] = len(review_obligations(contract, snapshot["answers"]))
         proof = report.get("plan_delivery")
         if contract["scope"].get("plan_delivery_version") == 1 and (
@@ -757,57 +713,33 @@ def goal_report_coverage(
         review, errors = validate_goal_review(
             report.get("review"), contract, snapshot, output, file_evidence=file_evidence
         )
-        # All final projections share the same frozen-obligation fence, including
-        # cached reports, classification and independent outcome learning. The
-        # local import avoids coupling module initialization to selection DTOs.
+        # All projections share the frozen-obligation fence.
         from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
 
         errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers or ()))
         spans = goal_review_spans(contract, snapshot["answers"])
-        required_spans = [span["span_id"] for span in spans]
         source_proof = report.get("source_coverage")
-        if (reviews_at_delivery(contract) or len(spans) > GOAL_REVIEW_BATCH_SIZE) and (
-            not isinstance(source_proof, dict)
-            or source_proof.get("version") != 1
-            or source_proof.get("manifest_digest") != canonical_digest(spans)
-            or source_proof.get("required_span_ids") != required_spans
-            or source_proof.get("covered_span_ids") != required_spans
-        ):
+        manifest_matches = exact = False
+        if isinstance(source_proof, dict):
+            manifest_matches, exact = review_manifest_match(
+                source_proof, canonical_digest(spans), [span["span_id"] for span in spans]
+            )
+        if (reviews_at_delivery(contract) or len(spans) > GOAL_REVIEW_BATCH_SIZE) and not exact:
             errors.append("大规模目标缺少完整原文覆盖证明")
-        plan_verified = _plan_proofs_match(review, report.get("plan_capabilities", []))
-        if not plan_verified:
+        if not _plan_proofs_match(review, report.get("plan_capabilities", [])):
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")
         goals = review["goals"]
-        mode = "business" if any(g["kind"] in {"read", "write"} for g in goals) else "reply"
-        complete = not (errors or review["violations"] or review["uncovered_sources"])
+        mode, verified, delivered, issues = review_result(review, errors)
+        if direct and mode != "business":
+            return result
         return {
-            "completed": complete
-            and report.get("status") == "verified"
-            and report.get("accepted") is True
-            and all(g["status"] != "unmet" for g in goals),
+            "completed": delivered and report.get("status") == "verified" and report.get("accepted") is True,
             "required": result["required"] if contract.get("obligations") else len(goals),
             "source_required": len(spans),
-            "source_coverage_proven": bool(
-                isinstance(source_proof, dict)
-                and source_proof.get("manifest_digest") == canonical_digest(spans)
-                and source_proof.get("covered_span_ids") == required_spans
-                and not errors
-            ),
-            "verified": sum(
-                g["status"] == "satisfied"
-                and (g.get("file_basis") not in {"passages", "complete"} or complete)
-                and (
-                    g["kind"] != "planned_action"
-                    or (
-                        complete
-                        and plan_verified
-                        and bool(g["planned_calls"] or g["planned_navigation"])
-                    )
-                )
-                for g in goals
-            ),
+            "source_coverage_proven": manifest_matches and not errors,
+            "verified": verified,
             "mode": mode,
-            "errors": errors + review["violations"] + review["uncovered_sources"],
+            "errors": issues,
         }
     except (TypeError, ValueError, KeyError):
         result["errors"] = ["原始目标核验报告无效"]

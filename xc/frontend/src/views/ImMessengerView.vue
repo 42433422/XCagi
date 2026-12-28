@@ -426,7 +426,7 @@ const activeDutyEmployeeMessages = computed(() => {
   return [...reports, ...dutyReceipts.value].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
 })
 
-/** 会话头部头像与列表一致：账号池持久化头像，企业专属客服使用管理端小C头像。 */
+/** 会话头部头像与列表一致：账号池持久化头像，企业专属客服使用小X头像。 */
 const activeAvatarSrc = computed(() => {
   const conv = conversations.value.find((c) => c.id === activeConversationId.value)
   return conv ? conversationAvatarSrc(conv) : null

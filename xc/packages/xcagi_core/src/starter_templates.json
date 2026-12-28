@@ -1,0 +1,22 @@
+[
+  {"id": "seed:customer-ledger", "name": "客户资料初始化表", "template_type": "客户", "category": "excel",
+   "fields": [["customer_code", "客户编码", true], ["customer_name", "客户名称", true], ["contact", "联系人", false], ["phone", "联系电话", false], ["address", "地址", false]]},
+  {"id": "seed:product-ledger", "name": "产品资料初始化表", "template_type": "产品", "category": "excel",
+   "fields": [["product_code", "产品编码", true], ["product_name", "产品名称", true], ["specification", "规格型号", false], ["unit", "单位", false], ["unit_price", "单价", false]]},
+  {"id": "seed:sales-order", "name": "销售订单标准表", "template_type": "销售订单", "category": "excel",
+   "fields": [["order_no", "订单号", true], ["customer_name", "客户名称", true], ["product_name", "产品名称", true], ["quantity", "数量", true], ["delivery_date", "交付日期", false]]},
+  {"id": "seed:shipment", "name": "出货记录初始化表", "template_type": "出货记录", "category": "excel",
+   "fields": [["shipment_no", "出货单号", true], ["shipment_date", "出货日期", true], ["customer_name", "客户名称", true], ["product_name", "产品名称", true], ["quantity", "出货数量", true]]},
+  {"id": "seed:inventory", "name": "库存盘点表", "template_type": "库存盘点", "category": "excel",
+   "fields": [["material_code", "物料编码", true], ["material_name", "物料名称", true], ["book_quantity", "账面数量", false], ["actual_quantity", "实盘数量", false], ["difference", "盘点差异", false]]},
+  {"id": "seed:purchase-request", "name": "采购申请表", "template_type": "采购申请", "category": "excel",
+   "fields": [["request_no", "申请单号", true], ["material_name", "物料名称", true], ["quantity", "申请数量", true], ["required_date", "需求日期", false], ["applicant", "申请人", false]]},
+  {"id": "seed:quotation", "name": "客户报价单", "template_type": "报价单", "category": "excel",
+   "fields": [["quotation_no", "报价单号", true], ["customer_name", "客户名称", true], ["product_name", "产品名称", true], ["unit_price", "报价单价", true], ["valid_until", "有效期至", false]]},
+  {"id": "seed:reconciliation", "name": "客户对账单", "template_type": "对账单", "category": "excel",
+   "fields": [["period", "对账期间", true], ["customer_name", "客户名称", true], ["document_no", "单据编号", false], ["receivable", "应收金额", false], ["received", "已收金额", false]]},
+  {"id": "seed:sales-contract", "name": "销售合同（通用）", "template_type": "Word", "category": "word",
+   "fields": [["contract_no", "合同编号", true], ["party_a", "甲方", true], ["party_b", "乙方", true], ["contract_amount", "合同金额", false], ["sign_date", "签订日期", false]]},
+  {"id": "seed:work-report", "name": "工作报告（通用）", "template_type": "Word", "category": "word",
+   "fields": [["title", "报告标题", true], ["author", "编制人", false], ["period", "报告周期", false], ["summary", "工作摘要", false], ["next_plan", "下一步计划", false]]}
+]

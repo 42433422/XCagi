@@ -7,31 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from scripts.deploy.lib.verify_release_archive import REQUIRED_RUNTIME_MEMBERS as RUNTIME_FILES
+
 FHD_ROOT = Path(__file__).resolve().parents[2]
 VERIFIER = FHD_ROOT / "scripts/deploy/lib/verify_release_archive.py"
-REQUIRED_RUNTIME_MEMBERS = [
-    "./.build-identity.json",
-    "./requirements-langgraph-runtime.txt",
-    "./templates/admin-vue-dist/index.html",
-    "./packages/xcagi_langgraph_core/langgraph/graph/state.py",
-    "./packages/xcagi_langgraph_checkpoint/langgraph/checkpoint/base/__init__.py",
-    "./packages/xcagi_langgraph_checkpoint_backends/checkpoint-sqlite/langgraph/checkpoint/sqlite/__init__.py",
-    "./packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres/langgraph/checkpoint/postgres/__init__.py",
-    "./packages/xcagi_langgraph_prebuilt/langgraph/prebuilt/tool_node.py",
-    "./packages/xcagi_langgraph_sdk/langgraph_sdk/client.py",
-    "./scripts/deploy/xcmax-release-sync.sh",
-    "./scripts/deploy/xcmax_release_sync_prune.py",
-    "./scripts/deploy/lib/mod_tree_guard.py",
-    "./scripts/deploy/lib/verify_release_archive.py",
-    "./scripts/deploy/lib/service_quiescence.sh",
-    "./scripts/deploy/lib/apply_recovery.sh",
-    "./scripts/deploy/lib/version.sh",
-    "./scripts/deploy/fhd-load-release-image.sh",
-    "./scripts/autonomy/corp_site_health_probe.py",
-    "./scripts/autonomy/cvm_autonomy_watcher.py",
-    "./scripts/ci/_approval_ledger_client.py",
-    "./scripts/ci/_im_notify_client.py",
-]
+REQUIRED_RUNTIME_MEMBERS = [f"./{name}" for name in sorted(RUNTIME_FILES)]
 
 
 def _write_archive(path: Path, names: list[str]) -> None:
@@ -182,6 +162,14 @@ def test_every_deployment_tar_extractor_verifies_before_unpacking() -> None:
     ).read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("missing", ["xcagi_core/__init__.py", "xcagi_core/xcagi_core.abi3.so"])
+def test_release_archive_requires_native_kernel(tmp_path: Path, missing: str) -> None:
+    archive = tmp_path / "missing-core.tar.gz"
+    _write_archive(archive, [name for name in REQUIRED_RUNTIME_MEMBERS if name != f"./{missing}"])
+    result = _verify(archive)
+    assert result.returncode and missing in result.stderr
+
+
 def test_release_archive_rejects_missing_vendored_runtime(tmp_path: Path) -> None:
     archive = tmp_path / "missing-runtime.tar.gz"
     _write_archive(archive, ["./app/main.py", "./templates/admin-vue-dist/index.html"])
@@ -305,6 +293,9 @@ def test_server_release_materializes_admin_employee_packs_in_apply_and_staging(
         check=True,
     )
     assert (stage / member).is_file()
+    native = Path("xcagi_core/xcagi_core.abi3.so")
+    (stage / native).parent.mkdir()
+    (stage / native).write_bytes(b"candidate")
     for name in ("fhd-apply-release.sh", "fhd-bootstrap-staging-cvm.sh"):
         destination = tmp_path / name
         destination.mkdir()
@@ -330,6 +321,7 @@ def test_server_release_materializes_admin_employee_packs_in_apply_and_staging(
             check=True,
         )
         assert (destination / member).read_text() == "{}"
+        assert (destination / native).read_bytes() == b"candidate"
     docker = (FHD_ROOT / "ops/docker/Dockerfile.fhd-api").read_text()
     assert "COPY --chown=appuser:appuser mods_admin /app/mods_admin" in docker
     assert "ENV XCAGI_ADMIN_MODS_ROOT=/app/mods_admin" in docker

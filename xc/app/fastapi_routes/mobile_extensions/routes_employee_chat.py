@@ -34,6 +34,87 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def _native_direct_chat_enabled(manifest: dict[str, Any]) -> bool:
+    v2 = manifest.get("employee_config_v2") if isinstance(manifest, dict) else None
+    actions = (v2 or {}).get("actions") if isinstance(v2, dict) else None
+    dp = (actions or {}).get("direct_python") if isinstance(actions, dict) else None
+    return isinstance(dp, dict) and dp.get("native_chat") is True
+
+
+def _native_pack_call_llm(request: Request):
+    def call_llm(messages: list[dict], max_tokens: int = 1500, temperature: float = 0.4) -> dict[str, Any]:
+        from app.domain.shared_services.conversation.modstore_adapter import (
+            create_modstore_openai_client_from_request,
+        )
+        from app.infrastructure.llm.client import (
+            get_openai_compatible_client,
+            llm_client_factory_scope,
+            request_llm_mode,
+            resolve_chat_model,
+        )
+
+        with (
+            request_llm_mode("normal"),
+            llm_client_factory_scope(lambda: create_modstore_openai_client_from_request(request)),
+        ):
+            client = get_openai_compatible_client()
+            model = None if getattr(client, "is_modstore_openai_compatible", False) else resolve_chat_model()
+            resp = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=float(temperature),
+                max_tokens=int(max_tokens),
+            )
+        content = str(resp.choices[0].message.content or "").strip()
+        return {"ok": bool(content), "content": content}
+
+    return call_llm
+
+
+def run_native_direct_chat_turn(
+    employee_id: str, message: str, user_id: int, request: Request
+) -> dict[str, Any] | None:
+    """仅对 manifest 显式声明 native_chat 的 direct_python 员工包走本地直聊，其余员工返回 None 走原运行时。"""
+    from app.application.employee_runtime.loader import resolve_pack_dir
+
+    pdir = resolve_pack_dir(str(employee_id or ""))
+    if not pdir:
+        return None
+    manifest_path = pdir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not _native_direct_chat_enabled(manifest):
+        return None
+    import importlib.util
+
+    dp_cfg = ((manifest.get("employee_config_v2") or {}).get("actions") or {}).get("direct_python") or {}
+    mod_name = str(dp_cfg.get("module") or "").strip()
+    module_path = pdir / "backend" / "employees" / f"{mod_name}.py"
+    if not mod_name or not module_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(f"_native_pack_{mod_name}_{user_id}", module_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    ctx = {"call_llm": _native_pack_call_llm(request), "user_id": int(user_id)}
+    out = mod.run({"op": "chat", "message": message, "user_id": int(user_id)}, ctx)
+    out = out if isinstance(out, dict) else {}
+    reply = str(out.get("reply") or out.get("output") or "").strip() or "（员工未返回内容）"
+    ok = out.get("ok", True) is not False
+    item = {"handler": "direct_python", "ok": ok, "success": ok, "output": reply, "execution_state": "completed" if ok else "failed"}
+    inner = {"outputs": [item], "success": ok, "execution_state": "completed" if ok else "failed"}
+    return {
+        "success": ok,
+        "execution_state": "completed" if ok else "failed",
+        "result": inner,
+        "outputs": [item],
+        "response": reply,
+    }
+
+
 def _employee_receipt(result: dict[str, Any]) -> dict[str, Any]:
     """Project existing result envelopes without treating delivery as task completion."""
     from app.application.agent_orchestrator.trace_payloads import _payload_status
@@ -291,7 +372,8 @@ class EmployeeChatRoutes:
                             "conversation_id": conversation_id,
                         }
                     try:
-                        result = ports.execute_employee(
+                        native = run_native_direct_chat_turn(pid, message, user_id, request)
+                        result = native if native is not None else ports.execute_employee(
                             pid,
                             message,
                             payload,

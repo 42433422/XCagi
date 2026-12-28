@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from itertools import islice
 from typing import Any
+
+from xcagi_core import resolve_application_domain as resolve_application_domain
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -85,34 +88,23 @@ def publish_shipment_creation(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_APPLICATION_SERVICE_DOMAIN: tuple[tuple[str, str], ...] = (
-    ("ShipmentApplicationService", "order"),
-    ("ProductImportApplicationService", "product"),
-    ("UnitProductsImportService", "product"),
-    ("ProductApplicationService", "product"),
-    ("PrintApplicationService", "print"),
-    ("TemplateApplicationService", "print"),
-    ("OCRApplicationService", "ocr"),
-    ("CustomerApplicationService", "customer"),
-    ("UserApplicationService", "customer"),
-    ("UserPreferenceApplicationService", "customer"),
-    ("AuthApplicationService", "safety"),
-    ("MaterialApplicationService", "product"),
-    ("ExcelVectorIngestApplicationService", "ai_service"),
-    ("ExcelVectorSearchApplicationService", "ai_service"),
-    ("ExtractLogApplicationService", "ai_service"),
-    ("FileAnalysisService", "ai_service"),
-    ("UserMemoryVectorIngestApplicationService", "ai_service"),
-    ("UserMemoryRagApplicationService", "ai_service"),
-    ("ApprovalService", "safety"),
-)
-
-
-def resolve_application_domain(service_class_name: str) -> str:
-    for cls_name, dom in _APPLICATION_SERVICE_DOMAIN:
-        if cls_name == service_class_name:
-            return dom
-    return "ai_service"
+def _trace_payload(
+    payload: dict[str, Any],
+    duration_ms: float | None,
+    error: str | None,
+    extra: dict[str, Any] | None,
+    limit: int,
+) -> None:
+    if duration_ms is not None:
+        payload["duration_ms"] = round(duration_ms, 4)
+    if error:
+        payload["error"] = error[:500]
+    if extra:
+        for key, value in islice(extra.items(), limit):
+            payload[str(key)[:64]] = (
+                value if isinstance(value, (str, int, float, bool)) or value is None
+                else type(value).__name__
+            )
 
 
 def neuro_trace_app_service_call(
@@ -130,16 +122,7 @@ def neuro_trace_app_service_call(
         "method": method,
         "phase": phase,
     }
-    if duration_ms is not None:
-        payload["duration_ms"] = round(duration_ms, 4)
-    if error:
-        payload["error"] = error[:500]
-    if extra:
-        for k, v in list(extra.items())[:24]:
-            if isinstance(v, (str, int, float, bool)) or v is None:
-                payload[str(k)[:64]] = v
-            else:
-                payload[str(k)[:64]] = str(type(v).__name__)
+    _trace_payload(payload, duration_ms, error, extra, 24)
     _publish("application.service.trace", payload, resolve_application_domain(service_name))
 
 
@@ -163,16 +146,7 @@ def neuro_trace_service_call(
     if not _stack_on():
         return
     payload: dict[str, Any] = {"module": module, "function": func_name, "phase": phase}
-    if duration_ms is not None:
-        payload["duration_ms"] = round(duration_ms, 4)
-    if error:
-        payload["error"] = error[:500]
-    if extra:
-        for k, v in list(extra.items())[:20]:
-            if isinstance(v, (str, int, float, bool)) or v is None:
-                payload[str(k)[:64]] = v
-            else:
-                payload[str(k)[:64]] = str(type(v).__name__)
+    _trace_payload(payload, duration_ms, error, extra, 20)
     dom = "intent" if "intent" in module.lower() else "ai_service"
     _publish("service.module.trace", payload, dom)
 

@@ -110,6 +110,16 @@ export const xcmaxAdminApi = {
   getUserPrivateDelivery(userId: number) {
     return api.get(`/api/xcmax/admin/market/users/${userId}/private-delivery`)
   },
+  listUserCustomEmployees(userId: number, username = '') {
+    const query = username ? `?username=${encodeURIComponent(username)}` : ''
+    return api.get(`/api/xcmax/admin/market/users/${userId}/private-delivery/employees${query}`)
+  },
+  sendCustomEmployee(
+    userId: number,
+    payload: { mod_id: string; username?: string; note?: string },
+  ) {
+    return api.post(`/api/xcmax/admin/market/users/${userId}/private-delivery/send-employee`, payload)
+  },
   bindUserMod(userId: number, modId: string) {
     return api.post(`/api/xcmax/admin/market/users/${userId}/mods/${encodeURIComponent(modId)}`, {})
   },

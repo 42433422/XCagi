@@ -9,12 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from xcagi_core import perception_options
+
+from app.domain.employee.events import option_name
+
 PERCEPTION_TEXT = "text"
 PERCEPTION_DOCUMENT = "document"
 PERCEPTION_IMAGE = "image"
 PERCEPTION_AUDIO = "audio"
-
-_VALID_TYPES = frozenset({PERCEPTION_TEXT, PERCEPTION_DOCUMENT, PERCEPTION_IMAGE, PERCEPTION_AUDIO})
 
 
 def _truthy_enabled(obj: Any) -> bool:
@@ -31,30 +33,13 @@ class PerceptionSpec:
 
     @classmethod
     def from_config(cls, config: dict[str, Any] | None) -> PerceptionSpec:
-        perc = {}
-        if isinstance(config, dict) and isinstance(config.get("perception"), dict):
-            perc = config["perception"]
-        modalities: list[str] = []
-        if _truthy_enabled(perc.get("document")):
-            modalities.append(PERCEPTION_DOCUMENT)
-        if _truthy_enabled(perc.get("vision")):
-            modalities.append(PERCEPTION_IMAGE)
-        if _truthy_enabled(perc.get("audio")):
-            modalities.append(PERCEPTION_AUDIO)
-
-        explicit = str(perc.get("type") or "").strip().lower()
-        if explicit in _VALID_TYPES:
-            primary = explicit
-            if explicit not in modalities:
-                modalities.insert(0, explicit)
-        elif modalities:
-            primary = modalities[0]
-        else:
-            primary = PERCEPTION_TEXT
-
-        if PERCEPTION_TEXT not in modalities:
-            modalities.append(PERCEPTION_TEXT)
-        return cls(type=primary, modalities=tuple(dict.fromkeys(modalities)))
+        raw = config.get("perception") if isinstance(config, dict) else None
+        perc = raw if isinstance(raw, dict) else {}
+        primary, modes = perception_options(
+            option_name(str(perc.get("type") or "")),
+            [_truthy_enabled(perc.get(key)) for key in ("document", "vision", "audio")],
+        )
+        return cls(primary, tuple(modes))
 
 
 __all__ = [

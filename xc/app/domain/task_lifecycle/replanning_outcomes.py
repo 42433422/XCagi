@@ -11,6 +11,9 @@ import json
 import math
 from typing import Any
 
+from xcagi_core import event_delta, execution_scope_matches, revision_response
+from xcagi_core import revision_judgments as _selected_judgments
+
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     goal_answers,
@@ -55,8 +58,8 @@ LOCAL_RULES = {
 }
 
 
-def _finished(value: dict[str, Any], key: str) -> dict[str, Any]:
-    return {**value, key: digest(value)}
+def _finished(value: dict[str, Any]) -> dict[str, Any]:
+    return {**value, "sha256": digest(value)}
 
 
 def original_obligations(run: Any) -> list[dict[str, Any]]:
@@ -95,31 +98,24 @@ def _revision_goals(run: Any, plan: dict, decision: dict) -> tuple[dict, dict]:
     if len(original) != 1:
         return {}, {}
     requirements = plan.get("requirements") or []
-    by_text = {row["text"]: row for row in spans}
-    if (
-        not spans
-        or len(by_text) != len(spans)
-        or len(requirements) != len(spans)
-        or any(
-            not isinstance(row, dict)
-            or not isinstance(row.get("source"), str)
-            or not isinstance(row.get("requirement_id"), str)
-            or not row["requirement_id"]
-            for row in requirements
-        )
-        or len({row["requirement_id"] for row in requirements}) != len(requirements)
-        or {row["source"] for row in requirements} != by_text.keys()
-    ):
+    by_text = {row["text"]: row["span_id"] for row in spans}
+    if not spans or len(by_text) != len(spans) or len(requirements) != len(spans):
         return {}, {}
-    goals = {
-        row["requirement_id"]: {
-            "goal_id": row["requirement_id"],
-            "source": row["source"],
+    goals = {}
+    for row in requirements:
+        if not isinstance(row, dict):
+            return {}, {}
+        key, text = row.get("requirement_id"), row.get("source")
+        if not isinstance(key, str) or not key or key in goals:
+            return {}, {}
+        if not isinstance(text, str) or text not in by_text:
+            return {}, {}
+        goals[key] = {
+            "goal_id": key,
+            "source": text,
             "source_id": "request",
-            "span_id": by_text[row["source"]]["span_id"],
+            "span_id": by_text.pop(text),
         }
-        for row in requirements
-    }
     return goals, {
         "source_binding_event_id": original[0].event_id,
         "declared_source_spans": goals,
@@ -150,13 +146,10 @@ def _satisfied_before(review: dict, source_spans: dict | None) -> set[str]:
         return {row["goal_id"] for row in satisfied}
     # Reviewers assign their own goal IDs. Even a partially satisfied span
     # cannot be counted as a new accomplishment of a later revision.
+    covered = {(row["source_id"], span) for row in satisfied for span in row["source_span_ids"]}
     return {
-        key
-        for key, source in source_spans.items()
-        if any(
-            row["source_id"] == source["source_id"] and source["span_id"] in row["source_span_ids"]
-            for row in satisfied
-        )
+        key for key, source in source_spans.items()
+        if (source["source_id"], source["span_id"]) in covered
     }
 
 
@@ -168,21 +161,17 @@ def local_contract_for_revision(run: Any, plan: dict, proposal: dict, decision: 
         "rules_sha256": digest(LOCAL_RULES),
         "verifier_version": VERIFIER_VERSION,
     }
+
+    def unavailable(reason):
+        return _finished({**base, "status": "unavailable", "reason": reason})
+
     goals, original = _revision_goals(run, plan, decision)
     requirements = plan.get("requirements") or []
-    if not goals or (
-        len(requirements) != len(goals)
-        or {row.get("requirement_id") for row in requirements} != goals.keys()
-        or any(row.get("source") != goals[row["requirement_id"]]["source"] for row in requirements)
-    ):
-        return _finished(
-            {
-                **base,
-                "status": "unavailable",
-                "reason": "original_obligation_mapping_unavailable",
-            },
-            "sha256",
-        )
+    declared = {row.get("requirement_id"): row.get("source") for row in requirements} if goals else {}
+    if not goals or len(requirements) != len(goals) or declared != {
+        key: goal["source"] for key, goal in goals.items()
+    }:
+        return unavailable("original_obligation_mapping_unavailable")
     parent = proposal["parent_node_id"]
     covered = set(plan["nodes"][parent]["covers"])
     baseline: set[str] = set()
@@ -194,10 +183,7 @@ def local_contract_for_revision(run: Any, plan: dict, proposal: dict, decision: 
             baseline.update(_satisfied_before(review, original.get("declared_source_spans")))
         except (KeyError, TypeError, ValueError):
             if "declared_source_spans" in original:
-                return _finished(
-                    {**base, "status": "unavailable", "reason": "prior_review_unavailable"},
-                    "sha256",
-                )
+                return unavailable("prior_review_unavailable")
             # An unavailable historical report cannot supply a completed baseline.
     for old in run.metadata.get("replanning_decisions") or []:
         observed = validated_local_outcome(run, old)
@@ -209,10 +195,7 @@ def local_contract_for_revision(run: Any, plan: dict, proposal: dict, decision: 
         if key in goals and ("span_id" in goals[key] or goals[key]["kind"] in {"read", "write"})
     )
     if not selected or not covered <= goals.keys():
-        return _finished(
-            {**base, "status": "unavailable", "reason": "new_original_business_scope_required"},
-            "sha256",
-        )
+        return unavailable("new_original_business_scope_required")
     nodes = _scope_nodes(plan, parent)
     contract = run.metadata["runtime_goal_contract"]
     return _finished(
@@ -235,8 +218,7 @@ def local_contract_for_revision(run: Any, plan: dict, proposal: dict, decision: 
             "after_version": decision["after_version"],
             "after_plan_digest": decision["after_plan_digest"],
             "existing_call_ids": sorted(decision["before_state"]["calls"]),
-        },
-        "sha256",
+        }
     )
 
 
@@ -269,7 +251,7 @@ def _contract(run: Any, decision: dict) -> dict:
         or value.get("decision_id") != decision.get("decision_id")
         or value.get("goal_contract_digest") != current.get("digest")
         or not original
-        or any(value.get(k) != v for k, v in original.items())
+        or not execution_scope_matches(value, original)
         or value.get("answers_sha256") != digest(goal_answers(run))
         or value.get("before_state_sha256") != decision.get("before_state_sha256")
         or value.get("after_version") != decision.get("after_version")
@@ -367,24 +349,8 @@ def _model_source(
             continue
         if not isinstance(row, dict):
             raise ValueError("original model request is malformed")
-        raw = row.get("verification_response")
-        if (
-            row.get("state") != "completed"
-            or row.get("purpose") != "verification"
-            or row.get("verification_job_id") != job["job_id"]
-            or row.get("verification_input_digest") != job["input_digest"]
-            or row.get("verification_version") != VERIFIER_VERSION
-            or row.get("model_identity_verified") is not True
-            or not isinstance(raw, dict)
-            or raw.get("status") != "completed"
-            or row.get("verification_response_digest") != digest(raw)
-            or not isinstance(row.get("usage"), dict)
-            or type(row.get("cost_units")) is not int
-            or row["cost_units"] < 0
-            or not any(
-                call.call_id == request_id and call.status == "completed" for call in run.llm_calls
-            )
-        ):
+        raw = revision_response(job, row, VERIFIER_VERSION, digest)
+        if raw is None:
             continue
         try:
             settled_call = _settled_model_call(run, request_id, row)
@@ -401,22 +367,11 @@ def _model_source(
                 continue
         except (KeyError, TypeError, ValueError):
             continue
-        proof = {
-            "request_id": request_id,
-            "llm_call_sha256": digest(settled_call),
-            **{
-                key: row[key]
-                for key in (
-                    "verification_job_id",
-                    "verification_input_digest",
-                    "verification_version",
-                    "verification_response_digest",
-                    "usage",
-                    "cost_units",
-                    "model_identity_verified",
-                )
-            },
-        }
+        proof = {key: row[key] for key in (
+            "verification_job_id", "verification_input_digest", "verification_version",
+            "verification_response_digest", "usage", "cost_units", "model_identity_verified",
+        )}
+        proof.update(request_id=request_id, llm_call_sha256=digest(settled_call))
         completed = [
             event
             for event in run.events
@@ -457,10 +412,11 @@ def _review_basis(
         "route_digest": job["route_digest"],
         **({"hierarchy_digest": job["hierarchy_digest"]} if "hierarchy_digest" in job else {}),
     }
+    stamp = digest(identity)
     if (
-        any(job.get(key) != value for key, value in identity.items())
-        or job.get("input_digest") != digest(identity)
-        or job.get("job_id") != "verify_" + digest(identity)
+        not execution_scope_matches(job, identity)
+        or job.get("input_digest") != stamp
+        or job.get("job_id") != "verify_" + stamp
         or report.get("protocol") != GOAL_PROTOCOL
         or report.get("verifier_version") != VERIFIER_VERSION
         or report.get("status") not in {"verified", "needs_work"}
@@ -520,30 +476,6 @@ def _review_basis(
     return review, snapshot, _model_source(run, report, job, pinned_request_id=pinned_request_id)
 
 
-def _selected_judgments(contract: dict, review: dict) -> list[dict]:
-    if "declared_source_spans" in contract:
-        selected = []
-        for key in contract["goal_ids"]:
-            source = contract["declared_source_spans"][key]
-            matches = [
-                row for row in review["goals"] if source["span_id"] in row["source_span_ids"]
-            ]
-            if (
-                len(matches) != 1
-                or matches[0]["source_span_ids"] != [source["span_id"]]
-                or matches[0]["source_id"] != source["source_id"]
-                or matches[0]["source"] != source["source"]
-                or matches[0]["kind"] not in {"read", "write"}
-            ):
-                raise ValueError(
-                    "independent business judgment does not match the predeclared original source"
-                )
-            selected.append(matches[0])
-    else:
-        selected = [row for row in review["goals"] if row["goal_id"] in contract["goal_ids"]]
-    return selected
-
-
 def _label(
     run: Any,
     decision: dict,
@@ -560,12 +492,13 @@ def _label(
     review, _, model = _review_basis(
         run, rows, report, job, current=current, pinned_request_id=pinned_request_id
     )
+    existing, nodes = set(contract["existing_call_ids"]), set(contract["scope_node_ids"])
     owned = [
         row
         for row in rows
-        if row["call_id"] not in contract["existing_call_ids"]
+        if row["call_id"] not in existing
         and row.get("hierarchy_plan_version") == contract["after_version"]
-        and row.get("goal_node_id") in contract["scope_node_ids"]
+        and row.get("goal_node_id") in nodes
     ]
     if not owned or any(
         not receipt_verified(row)
@@ -586,28 +519,32 @@ def _label(
         for row in selected
     ):
         raise ValueError("local goal lacks exclusively new scoped execution evidence")
-    used = sorted({item for row in selected for item in row["evidence_ids"]})
+    used = {item for row in selected for item in row["evidence_ids"]}
     for key, other in (run.metadata.get(LOCAL_OUTCOMES_KEY) or {}).items():
-        if key != decision["decision_id"] and set(other.get("evidence_ids") or []) & set(used):
+        if key != decision["decision_id"] and not used.isdisjoint(other.get("evidence_ids") or []):
             raise ValueError("original local evidence already belongs to another decision")
-    return all(row["status"] == "satisfied" for row in selected), used, model
+    return all(row["status"] == "satisfied" for row in selected), sorted(used), model
 
 
-def _unknown(decision: dict, reason: str) -> dict:
+def _outcome(decision: dict, reason: str, observed: dict | None = None) -> dict:
     contract = decision.get("local_contract") or {}
     if not isinstance(contract, dict):
         contract = {}
     return {
-        "status": "unknown",
-        "independent": False,
-        "success": None,
-        "action": decision.get("selected_strategy"),
+        "status": "verified" if observed else "unknown",
+        "independent": observed is not None,
+        "success": observed["success"] if observed else None,
+        "action": decision["selected_strategy"] if observed else decision.get("selected_strategy"),
         "decision_id": decision.get("decision_id"),
-        "evidence_sha256": None,
+        "evidence_sha256": observed["sha256"] if observed else None,
         "contract_sha256": contract.get("sha256"),
         "goal_ids": list(contract.get("goal_ids") or []),
         "reason": reason,
     }
+
+
+def _revised(run, start, end):
+    return any(row.event_type == "runtime.hierarchy.revised" for row in run.events[start:end])
 
 
 def _window(
@@ -621,11 +558,7 @@ def _window(
         or event.data.get("status") != report["status"]
         or event.data.get("attempt") != job["attempts"]
         or event.data.get("report_digest") != report["report_digest"]
-        or any(
-            decision["event_sequence"] < index <= position
-            and row.event_type == "runtime.hierarchy.revised"
-            for index, row in enumerate(run.events, 1)
-        )
+        or _revised(run, decision["event_sequence"], position)
     ):
         raise ValueError("local revision was superseded before independent verification")
     return position
@@ -660,7 +593,7 @@ def seal_local_outcomes(run: Any, *, rows: list[dict], report: dict, job: dict) 
                 raise ValueError("original verification commit event unavailable")
             _window(run, decision, events[0].event_id, model, report=report, job=job)
         except (KeyError, TypeError, ValueError) as exc:
-            results.append(_unknown(decision, str(exc)))
+            results.append(_outcome(decision, str(exc)))
             continue
         event = run.add_event(
             "runtime.replanning.local_observed", data={"decision_id": decision["decision_id"]}
@@ -679,8 +612,7 @@ def seal_local_outcomes(run: Any, *, rows: list[dict], report: dict, job: dict) 
                 "job": copy.deepcopy(job),
                 "receipt_manifest": {row["call_id"]: digest(row) for row in rows},
                 "event_id": event.event_id,
-            },
-            "sha256",
+            }
         )
         event.data["observation_sha256"] = observation["sha256"]
         run.metadata.setdefault(LOCAL_OUTCOMES_KEY, {})[decision["decision_id"]] = observation
@@ -708,61 +640,30 @@ def validated_local_outcome(run: Any, decision: dict) -> dict:
         rows = [row for row in _rows(run) if row["call_id"] in manifest]
         if {row["call_id"]: digest(row) for row in rows} != manifest:
             raise ValueError("original local receipt source changed")
+        report, job = observed["report"], observed["job"]
         success, evidence_ids, model = _label(
-            run,
-            decision,
-            contract,
-            rows,
-            observed["report"],
-            observed["job"],
-            current=False,
-            pinned_request_id=observed["model_source"]["request_id"],
+            run, decision, contract, rows, report, job,
+            current=False, pinned_request_id=observed["model_source"]["request_id"],
         )
         position = _window(
-            run,
-            decision,
-            observed["verification_event_id"],
-            model,
-            report=observed["report"],
-            job=observed["job"],
+            run, decision, observed["verification_event_id"], model, report=report, job=job
         )
         sealed_position, event = _event(
             run, observed["event_id"], "runtime.replanning.local_observed"
         )
-        _, verification = _event(run, observed["verification_event_id"], "runtime.goal.verified")
         if (
             success is not observed["success"]
             or evidence_ids != observed["evidence_ids"]
             or model != observed["model_source"]
-            or verification.data.get("report_digest") != observed["report"]["report_digest"]
             or sealed_position <= position
-            or any(
-                decision["event_sequence"] < index <= sealed_position
-                and row.event_type == "runtime.hierarchy.revised"
-                for index, row in enumerate(run.events, 1)
-            )
-            or any(
-                event.data.get(key) != value
-                for key, value in {
-                    "decision_id": decision["decision_id"],
-                    "observation_sha256": observed["sha256"],
-                }.items()
-            )
+            or _revised(run, position, sealed_position)
+            or event.data.get("decision_id") != decision["decision_id"]
+            or event.data.get("observation_sha256") != observed["sha256"]
         ):
             raise ValueError("local outcome differs from its original verification")
-        return {
-            "status": "verified",
-            "independent": True,
-            "success": success,
-            "action": decision["selected_strategy"],
-            "decision_id": decision["decision_id"],
-            "evidence_sha256": observed["sha256"],
-            "contract_sha256": contract["sha256"],
-            "goal_ids": list(contract["goal_ids"]),
-            "reason": "original_local_goal_review",
-        }
+        return _outcome(decision, "original_local_goal_review", observed)
     except (KeyError, TypeError, ValueError) as exc:
-        return _unknown(decision, str(exc))
+        return _outcome(decision, str(exc))
 
 
 def preserve_local_outcomes(run: Any, previous: Any, *, cas: bool) -> None:
@@ -781,29 +682,19 @@ def preserve_local_outcomes(run: Any, previous: Any, *, cas: bool) -> None:
         or any(incoming.get(key) != value for key, value in old.items())
     ):
         raise ValueError("original local observations cannot change")
-    old_events = {event.event_id for event in previous.events} if previous else set()
     additions = incoming.keys() - old.keys()
-    events = {
-        event.event_id
-        for event in run.events
-        if event.event_type == "runtime.replanning.local_observed"
-        and event.event_id not in old_events
-    }
+    appended = event_delta(previous, run, "runtime.replanning.local_observed")
+    events = {event.event_id for event in appended}
     if events != {incoming[key].get("event_id") for key in additions}:
         raise ValueError("local observations require their original append events")
+    if not additions:
+        return
+    old_events = {event.event_id for event in previous.events} if previous else set()
+    decisions = run.metadata.get("replanning_decisions") or []
+    previous_job = (previous.metadata.get("runtime_goal_verification_task") or {}) if previous else {}
     for key in additions:
-        decision: dict[str, Any] = next(
-            (
-                row
-                for row in run.metadata.get("replanning_decisions") or []
-                if row["decision_id"] == key
-            ),
-            {},
-        )
+        decision = next((row for row in decisions if row["decision_id"] == key), {})
         observed = incoming[key]
-        previous_job = (
-            (previous.metadata.get("runtime_goal_verification_task") or {}) if previous else {}
-        )
         if (
             previous is None
             or previous_job.get("state") != "running"

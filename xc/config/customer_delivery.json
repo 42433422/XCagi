@@ -144,6 +144,28 @@
         "employees": []
       },
       "notes": "首家涂料客户定制；产品引导仅展示「涂料行业包」；tracks 为空时回退到定制 Mod manifest 的 menu / workflow_employees"
+    },
+    {
+      "delivery_id": "customer-wuxinghua",
+      "industry_id": "涂料",
+      "industry_mod_id": "coating-industry",
+      "legacy_mod_id": "wuxinghua-accountant",
+      "delivery_mode": "private_mod",
+      "customer_account": "wuxinghua1",
+      "market_user_id": 61,
+      "customer_brand": "五星花定制会计",
+      "customer_name": "五星花",
+      "tracks": {
+        "modules": [],
+        "employees": [
+          {
+            "id": "wuxinghua-accountant",
+            "label": "五星花定制会计",
+            "summary": "五星花送货单开单、连续单号、台账入账与对账、90% 折点应收、材料采购应付、标签生成与微信只读来件入账"
+          }
+        ]
+      },
+      "notes": "管理端可直接发送给 wuxinghua1 的账号专属定制员工；宿主使用 main 共享版，不生成客户专属宿主"
     }
   ]
 }

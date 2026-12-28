@@ -160,6 +160,7 @@ def test_utc_conversion_overflow_stays_a_validation_error(timestamp):
         ("aaaa", "aa", False),
         ("éaa中", "aa", True),
         ("a.a.a", "a.a", True),
+        ("x... ", "..", True),
         ("x_ a-", "a-", True),
         ("a\n", "a", True),
         ("项目甲", "项目", True),
@@ -175,18 +176,10 @@ def test_relation_literal_matching_preserves_ascii_boundaries(query, name, expec
 
 
 def test_relation_matching_does_not_compile_entity_specific_patterns(monkeypatch):
-    from types import SimpleNamespace
-
-    from app.application.user_memory import relation_retrieval
-
     def reject_dynamic_search(*args, **kwargs):
         pytest.fail("entity-specific regex search should not be used")
 
-    monkeypatch.setattr(
-        relation_retrieval,
-        "re",
-        SimpleNamespace(fullmatch=relation_retrieval.re.fullmatch, search=reject_dynamic_search),
-    )
+    monkeypatch.setattr("re.search", reject_dynamic_search)
     for owner in range(2):
         rows = [
             fact(f"{owner}-{i}", f"owner{owner}-project-{i:04}", f"product-{i:04}")
@@ -195,6 +188,14 @@ def test_relation_matching_does_not_compile_entity_specific_patterns(monkeypatch
         paths, truncated = relation_paths(f"查 owner{owner}-project-0000", rows, max_hops=2)
         assert set(paths) == {("owner", f"{owner}-0")}
         assert not truncated
+
+
+def test_relation_budget_counts_distinct_records_in_stable_order():
+    rows = [fact(f"{i:03}", "Straße", f"branch-{i}") for i in reversed(range(161))]
+    rows.append({**rows[-1], "revision": 2})
+    paths, truncated = relation_paths("STRASSE", rows, max_hops=3)
+    assert truncated and list(paths) == [("owner", f"{i:03}") for i in range(160)]
+    assert paths["owner", "000"][0]["revision"] == 2
 
 
 def test_feature_channel_applies_to_every_relation_step_and_rechecks_old_paths():
@@ -235,3 +236,28 @@ def test_existing_text_and_optional_entity_roles_remain_compatible(role):
     assert validate_relation_value({"entities": [{"role": role}]}) is None
     assert validate_relation_value({"entities": [{}]}) is None
     assert validate_relation_value({"statement": "plain"}) is None
+
+
+def test_changed_bridge_revokes_direct_and_related_hits_together(monkeypatch):
+    from app.application.user_memory.retrieve import recall_authoritative_memories
+    from app.domain.shared_services import user_memory_service as authority
+
+    a, b = fact("a", "Acme", "Alice"), fact("b", "Alice", "Phoenix")
+    service = MagicMock()
+    monkeypatch.setattr(authority, "get_user_memory_service", lambda: service)
+    service.list_memories.side_effect = [[a, b], [{**a, "revision": 2}, b]]
+    assert recall_authoritative_memories("personal-memory:v1:test", "Acme") == []
+    assert service.list_memories.call_count == 2
+
+
+def test_recall_preserves_unicode_identity_and_never_accepts_a_truncated_reference():
+    from xcagi_core import exact_identifiers, exact_matches
+
+    from app.application.user_memory.retrieve import identifier_window, score_memory
+
+    assert score_memory("ß\x1c\ud800", {"text": "SS\ud800"}) == 1
+    assert score_memory("\ud800", {"text": "\ud801"}) == 0
+    prefix = "😀" * 7996 + "XY-7"
+    terms = exact_identifiers(identifier_window(prefix))
+    assert terms == {"xy-7"}
+    assert exact_matches(terms, [identifier_window(prefix + end) for end in (".", ".A", "2")]) == [0]

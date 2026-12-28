@@ -481,3 +481,15 @@ def test_read_only_shape_cannot_grant_an_unrelated_completion_scope(fault):
         )
         is False
     )
+
+
+def test_verification_rejects_cycles_but_accepts_shared_summary():
+    from app.domain.task_lifecycle.results import verification_supports_business_completion
+
+    check = {"source": "readback", "status": "passed", "evidence": {"order": 1}}
+    step = {"status": "verified", "checks": [check]}
+    branch = {"status": "verified", "steps": [step]}
+    report = {"status": "verified", "steps": [branch, branch]}
+    assert verification_supports_business_completion(report)
+    branch["steps"].append(report)
+    assert not verification_supports_business_completion(report)

@@ -7,6 +7,13 @@ from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
+from xcagi_core import (
+    clarification_candidates,
+    clarification_fields,
+    clarification_target,
+    same_planned_call,
+)
+
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
 from app.application.workflow.clarification_inputs import (
@@ -15,10 +22,19 @@ from app.application.workflow.clarification_inputs import (
     input_field_schema,
     missing_tool_fields,
 )
+from app.utils.path_io.json_records import canonical_digest
 
 
 class ClarificationAnswerError(ValueError):
     """The answer does not resolve the currently pending input request."""
+
+
+def _waiting_question(run: AgentRun, step_id: str) -> AgentStep | None:
+    step = next((item for item in run.steps if item.step_id == step_id), None)
+    if run.status == "waiting_user" and step and step.status == "waiting_user":
+        if (step.tool_id, step.action) == ("clarify", "ask"):
+            return step
+    return None
 
 
 def validate_workbook_upload_answer(
@@ -27,8 +43,8 @@ def validate_workbook_upload_answer(
     """Preflight the explicit single-workbook answer without changing the original run."""
     if parameters != {"file_path": upload_id} or run.status != "waiting_user":
         raise ClarificationAnswerError("文件答案必须对应当前待补答步骤")
-    step = next((item for item in run.steps if item.step_id == step_id), None)
-    if step is None or (step.tool_id, step.action, step.status) != ("clarify", "ask", "waiting_user"):
+    step = _waiting_question(run, step_id)
+    if step is None:
         raise ClarificationAnswerError("当前没有对应的待回答问题")
     detail = step.params.get("clarification")
     target = next((item for item in run.steps if item.node_id == step.params.get("target_node_id")), None)
@@ -113,7 +129,6 @@ def _workbook_pair_question(target: AgentStep, detail: dict[str, Any]) -> bool:
 
 def _control_binding(run: AgentRun, step: AgentStep) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import _scope
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 
     return {
         "scope": _scope(run, run.metadata.get("runtime_context") or {}),
@@ -121,8 +136,8 @@ def _control_binding(run: AgentRun, step: AgentStep) -> dict[str, Any]:
         "node_id": step.node_id,
         "tool_id": step.tool_id,
         "action": step.action,
-        "input_sha256": canonical_hash(step.params),
-        "output_sha256": canonical_hash(step.output),
+        "input_sha256": canonical_digest(step.params),
+        "output_sha256": canonical_digest(step.output),
     }
 
 
@@ -135,7 +150,6 @@ def control_verification_report(run: AgentRun, step: AgentStep) -> dict[str, Any
     ):
         return None
     from app.application.agent_orchestrator.result_verification import PROTOCOL
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 
     try:
         expected = _control_binding(run, step)
@@ -159,7 +173,7 @@ def control_verification_report(run: AgentRun, step: AgentStep) -> dict[str, Any
                             "source": "host_confirmation_event",
                             "evidence": {
                                 "event_id": event.event_id,
-                                "binding_sha256": canonical_hash(expected),
+                                "binding_sha256": canonical_digest(expected),
                                 "business_effect_verified": False,
                             },
                         }
@@ -225,13 +239,8 @@ def is_plan_confirmation(step: AgentStep) -> bool:
 
 def apply_plan_confirmation(run: AgentRun, *, step_id: str, confirmed: bool) -> None:
     """把计划级确认的答复写回同一个持久化计划（不重建计划）。"""
-    step = next((item for item in run.steps if item.step_id == step_id), None)
-    if (
-        run.status != "waiting_user"
-        or step is None
-        or step.status != "waiting_user"
-        or not is_plan_confirmation(step)
-    ):
+    step = _waiting_question(run, step_id)
+    if step is None or not is_plan_confirmation(step):
         raise ClarificationAnswerError("当前没有等待确认的计划")
     step.status = "completed" if confirmed else "failed"
     step.output = {
@@ -240,13 +249,10 @@ def apply_plan_confirmation(run: AgentRun, *, step_id: str, confirmed: bool) -> 
         "requires_confirmation": False,
         "confirmed": bool(confirmed),
     }
+    run.status = "queued" if confirmed else "cancelled"
+    run.error = "" if confirmed else "用户取消确认"
     if not confirmed:
-        step.error = "用户取消确认"
-        run.status = "cancelled"
-        run.error = "用户取消确认"
-    else:
-        run.status = "queued"
-        run.error = ""
+        step.error = run.error
     run.final_output = {}
     run.add_event(
         "step.plan_confirmation_answered",
@@ -274,13 +280,8 @@ def apply_clarification_answer(
     previous = deepcopy(run) if run.metadata.get("subtask_contract") else None
     if previous is not None and str(answered_by or "") != run.user_id:
         raise ClarificationAnswerError("子任务合同修订须由原任务所有者答复")
-    step = next((item for item in run.steps if item.step_id == step_id), None)
-    if (
-        run.status != "waiting_user"
-        or step is None
-        or step.status != "waiting_user"
-        or (step.tool_id, step.action) != ("clarify", "ask")
-    ):
+    step = _waiting_question(run, step_id)
+    if step is None:
         raise ClarificationAnswerError("当前没有对应的待回答问题")
     target_id = step.params.get("target_node_id")
     target = next((item for item in run.steps if item.node_id == target_id), None)
@@ -312,22 +313,23 @@ def apply_clarification_answer(
     reason = str(detail.get("reason") or "")
     candidate = deepcopy(target.params)
     pending_fields: set[str] = set()
+    siblings = []
     for other in run.steps:
         if (
-            other is step
-            or other.status != "pending"
+            other.status != "pending"
             or (other.tool_id, other.action) != ("clarify", "ask")
             or other.params.get("target_node_id") != target.node_id
         ):
             continue
-        pending_detail = other.params.get("clarification") or {}
-        if not isinstance(pending_detail, dict):
+        question = other.params.get("clarification")
+        if not isinstance(question, dict):
             continue
-        if pending_detail.get("reason") == "missing_required":
-            pending_fields.update(str(key) for key in pending_detail.get("missing_fields", []))
-        elif pending_detail.get("reason") == "ambiguous_target":
-            pending_fields.add(str(pending_detail.get("field") or "id"))
-    allowed_missing: set[str] = set()
+        if question.get("reason") == "missing_required":
+            keys = question.get("missing_fields", [])
+            pending_fields.update(map(str, keys))
+            siblings.append((other, {str(k) for k in keys if isinstance(k, (str, int))}))
+        elif question.get("reason") == "ambiguous_target":
+            pending_fields.add(str(question.get("field") or "id"))
     if reason == "missing_required":
         allowed_missing = {str(value) for value in detail.get("missing_fields", [])}
         if not parameters or not set(parameters) <= (missing & allowed_missing):
@@ -352,38 +354,15 @@ def apply_clarification_answer(
         remaining = set(missing_tool_fields(target.tool_id, target.action, candidate))
         if remaining & allowed_missing or remaining - pending_fields:
             raise ClarificationAnswerError("请一次补齐当前问题列出的有效必填参数")
-        allowed_missing.clear()
     elif reason in {"ambiguous_target", "missing_target"}:
-        if target.tool_id == "business_db" and target.action == "write":
-            if set(parameters) == {"id"}:
-                candidate_id = parameters.get("id")
-            elif set(parameters) == {"payload"} and isinstance(parameters.get("payload"), dict):
-                payload_patch = parameters["payload"]
-                if set(payload_patch) != {"id"}:
-                    raise ClarificationAnswerError("答案只能指定一个唯一目标 ID")
-                candidate_id = payload_patch.get("id")
-            else:
-                raise ClarificationAnswerError("答案只能指定一个唯一目标 ID")
-            if candidate_id in (None, ""):
-                raise ClarificationAnswerError("请提供唯一目标 ID")
-        else:
-            candidate_id = parameters.get("id")
-            if candidate_id in (None, "") or set(parameters) != {"id"}:
-                raise ClarificationAnswerError("答案只能指定一个唯一目标 ID")
-        candidates = detail.get("candidates") or []
-        selected = [
-            item
-            for item in candidates
-            if isinstance(item, dict)
-            and item.get("id") not in (None, "")
-            and str(item["id"]) == str(candidate_id)
-        ]
-        if reason == "ambiguous_target" or candidates:
-            if len(selected) != 1:
-                raise ClarificationAnswerError(
-                    "请选择当前问题列出的候选对象，目标范围不能在回答中更换"
-                )
-            candidate_id = selected[0]["id"]
+        nested = (target.tool_id, target.action) == ("business_db", "write")
+        try:
+            selected = clarification_target(
+                parameters, detail.get("candidates") or [], nested, reason == "ambiguous_target"
+            )
+        except ValueError as exc:
+            raise ClarificationAnswerError(str(exc)) from exc
+        candidate_id = selected["id"]
         destination = detail.get("field_path")
         if destination:
             from app.application.agent_orchestrator.param_references import (
@@ -399,60 +378,30 @@ def apply_clarification_answer(
                 if not isinstance(original, str):
                     raise UnresolvedReference("澄清目标引用已变化")
                 parent[destination[-1]] = substitute_selected_reference(
-                    original, detail["reference"], selected[0]["source_value"]
+                    original, detail["reference"], selected["source_value"]
                 )
             except (KeyError, IndexError, TypeError, UnresolvedReference) as exc:
                 raise ClarificationAnswerError("澄清目标引用已变化，请重新规划任务") from exc
-        elif target.tool_id == "business_db" and target.action == "write":
-            payload = dict(candidate.get("payload") or {})
-            payload["id"] = candidate_id
-            candidate["payload"] = payload
+        elif nested:
+            candidate["payload"] = {**dict(candidate.get("payload") or {}), "id": candidate_id}
         else:
             candidate[str(detail.get("field") or "id")] = candidate_id
-    elif reason in {
-        "multi_unit",
-        "report_scope",
-        "reversal_confirm",
-        "inventory_count_diff",
-        "journal_entry_reverse",
-        "batch_scope",
-        "credit_limit_exceed",
-    }:
-        allowed = set(allowed_fields or ())
-        if parameters and (not allowed or set(parameters) - allowed):
-            raise ClarificationAnswerError("答案包含当前澄清步骤未授权的参数")
-        if parameters:
-            candidate.update(deepcopy(parameters))
-        if not confirmed and detail.get("requires_confirmation", True):
-            raise ClarificationAnswerError("请明确回答该操作的澄清问题")
     else:
-        field_rows = step.output.get("fields") if isinstance(step.output, dict) else []
-        allowed = {
-            str(item.get("key"))
-            for item in field_rows or []
-            if isinstance(item, dict) and item.get("key")
-        }
-        allowed.update(allowed_fields or ())
+        fields = step.output.get("fields") if isinstance(step.output, dict) else None
+        error = clarification_fields(reason, parameters, fields, set(allowed_fields or ()))
+        if error:
+            raise ClarificationAnswerError(error)
         if parameters:
-            if not allowed or set(parameters) - allowed:
-                raise ClarificationAnswerError("答案参数与当前澄清字段不匹配")
             candidate.update(deepcopy(parameters))
         if not confirmed and detail.get("requires_confirmation", True):
             raise ClarificationAnswerError("请明确回答该操作的澄清问题")
-    if (
-        confirmed
-        and reference_receipt is None
-        and spec is not None
-        and isinstance(spec.input_schema, dict)
-    ):
-        properties = spec.input_schema.get("properties") or {}
-        if "confirmed" in properties:
+    if confirmed and reference_receipt is None and spec is not None:
+        if isinstance(spec.input_schema, dict) and "confirmed" in (spec.input_schema.get("properties") or {}):
             candidate["confirmed"] = True
     candidate.pop("candidates", None)
     candidate.pop("_candidates", None)
-    allowed_missing.update(
-        pending_fields & set(missing_tool_fields(target.tool_id, target.action, candidate))
-    )
+    candidate_missing = set(missing_tool_fields(target.tool_id, target.action, candidate))
+    allowed_missing = pending_fields & candidate_missing
     if spec is not None:
         allowed_missing.update(
             key
@@ -477,52 +426,29 @@ def apply_clarification_answer(
         validate_plan_graph,
     )
 
-    persisted_plan = plan_from_dict(run.metadata.get("plan"))
-    if persisted_plan is None:
+    candidate_plan = plan_from_dict(run.metadata.get("plan"))
+    if candidate_plan is None:
         raise ClarificationAnswerError("持久化计划缺失，请重新规划后补充信息")
-    plan_target = next(
-        (node for node in persisted_plan.nodes if node.node_id == target.node_id),
-        None,
-    )
-    plan_clarification = next(
-        (node for node in persisted_plan.nodes if node.node_id == step.node_id),
-        None,
-    )
-    if plan_target is None or (
-        plan_target.tool_id,
-        plan_target.action,
-        plan_target.params,
-        plan_target.depends_on,
-    ) != (target.tool_id, target.action, target.params, target.depends_on):
+    nodes = candidate_plan.nodes
+    plan_target = next((node for node in nodes if node.node_id == target.node_id), None)
+    if plan_target is None or not same_planned_call(plan_target, target):
         raise ClarificationAnswerError("澄清目标与持久化计划不一致，请重新规划")
-    candidate_plan = deepcopy(persisted_plan)
-    candidate_target = next(node for node in candidate_plan.nodes if node.node_id == target.node_id)
-    candidate_target.params = candidate
-    candidate_clarification = next(
-        (node for node in candidate_plan.nodes if node.node_id == step.node_id),
-        None,
-    )
+    candidate_clarification = next((node for node in nodes if node.node_id == step.node_id), None)
     if (
-        plan_clarification is None
-        or plan_clarification.tool_id != "clarify"
-        or plan_clarification.action != "ask"
-        or plan_clarification.params != step.params
-        or candidate_clarification is None
+        candidate_clarification is None
+        or (candidate_clarification.tool_id, candidate_clarification.action) != ("clarify", "ask")
+        or candidate_clarification.params != step.params
     ):
         raise ClarificationAnswerError("澄清步骤与持久化计划不一致，请重新规划")
+    plan_target.params = candidate
     # Remove the temporary incomplete-input exception before the graph can resume.
-    candidate_clarification.params = {
-        **candidate_clarification.params,
-        "target_node_id": "",
-        "clarification": {},
-    }
-    graph_error = validate_plan_graph(candidate_plan)
-    if graph_error:
-        raise ClarificationAnswerError(f"补充信息后计划校验失败：{graph_error}")
+    candidate_clarification.params.update(target_node_id="", clarification={})
     from app.application.workflow.planning_graph_policy import validate_required_params
     from app.application.workflow_registry_app import get_workflow_tool_registry
 
-    plan_error = validate_required_params(candidate_plan, get_workflow_tool_registry())
+    plan_error = validate_plan_graph(candidate_plan) or validate_required_params(
+        candidate_plan, get_workflow_tool_registry()
+    )
     if plan_error:
         raise ClarificationAnswerError(f"补充信息后计划校验失败：{plan_error}")
     # Keep the left/right order in the original plan. Freeze both digests only
@@ -558,27 +484,11 @@ def apply_clarification_answer(
         "confirmed": bool(confirmed),
     }
     answered_steps = [step]
-    for other in run.steps:
-        detail = other.params.get("clarification") or {}
-        if (
-            other.status == "pending"
-            and (other.tool_id, other.action) == ("clarify", "ask")
-            and other.params.get("target_node_id") == target.node_id
-            and isinstance(detail, dict)
-            and detail.get("reason") == "missing_required"
-        ):
-            fields = {
-                str(value)
-                for value in detail.get("missing_fields", [])
-                if isinstance(value, (str, int))
-            }
-            unresolved = fields & set(
-                missing_tool_fields(target.tool_id, target.action, target.params)
-            )
-            if not unresolved:
-                other.status = "completed"
-                other.output = {"answer_confirmed": True, "resolved_by_step_id": step.step_id}
-                answered_steps.append(other)
+    for other, fields in siblings:
+        if fields.isdisjoint(candidate_missing):
+            other.status = "completed"
+            other.output = {"answer_confirmed": True, "resolved_by_step_id": step.step_id}
+            answered_steps.append(other)
     run.final_output = {}
     run.error = ""
     run.add_event(
@@ -673,24 +583,18 @@ def pause_for_clarification(run: AgentRun, step: AgentStep, outputs: dict | None
         for key in required_fields
         for field in [input_field_schema(spec.input_schema if spec else {}, key)]
     ]
-    if (
+    single = (
         target and spec and (target.tool_id, target.action) == ("excel_analysis", "structure")
         and detail.get("reason") == "missing_required"
         and detail.get("missing_fields") == required_fields == ["file_path"]
-    ):
+    )
+    if single or (target and spec and _workbook_pair_question(target, detail)):
         from app.application.agent_orchestrator.attachment_inputs import MAX_ATTACHMENT_BYTES
 
         step.output["fields"][0].update(
-            label="工作簿", input_kind="workbook_upload", accept=".xlsx", max_bytes=MAX_ATTACHMENT_BYTES
-        )
-    if target and spec and _workbook_pair_question(target, detail):
-        from app.application.agent_orchestrator.attachment_inputs import MAX_ATTACHMENT_BYTES
-
-        step.output["fields"][0].update(
-            label="合并工作簿",
-            input_kind="workbook_pair",
-            accept=".xlsx",
-            max_bytes=MAX_ATTACHMENT_BYTES,
+            label="工作簿" if single else "合并工作簿",
+            input_kind="workbook_upload" if single else "workbook_pair",
+            accept=".xlsx", max_bytes=MAX_ATTACHMENT_BYTES,
         )
     if target and target.tool_id == "sales" and target.action in {"quote", "create_order"}:
         from app.domain.product.sales_quote_inputs import quote_question_fields
@@ -706,39 +610,12 @@ def pause_for_clarification(run: AgentRun, step: AgentStep, outputs: dict | None
 
 
 def _candidate_rows(rows: list[Any], projections: list[Any] | None = None) -> list[dict[str, Any]]:
-    candidates: list[dict[str, Any]] = []
-    for index, row in enumerate(rows[:20]):
-        source = {"source_value": deepcopy(projections[index])} if projections is not None else {}
-        if not isinstance(row, dict):
-            if row not in (None, ""):
-                candidates.append({"id": row, **source})
-            continue
-        candidate_id = next(
-            (
-                row[key]
-                for key in ("id", "product_id", "customer_id", "material_id", "record_id")
-                if row.get(key) not in (None, "")
-            ),
-            None,
-        )
-        if candidate_id in (None, ""):
-            continue
-        name = next(
-            (
-                str(row[key]).strip()
-                for key in (
-                    "name",
-                    "product_name",
-                    "unit_name",
-                    "customer_name",
-                    "material_name",
-                    "model_number",
-                )
-                if str(row.get(key) or "").strip()
-            ),
-            "",
-        )
-        candidates.append({"id": candidate_id, **({"name": name} if name else {}), **source})
+    sources = None if projections is None else [deepcopy(projections[i]) for i in range(min(20, len(rows)))]
+    candidates = []
+    for index, row in clarification_candidates(rows):
+        if sources is not None:
+            row["source_value"] = sources[index]
+        candidates.append(row)
     return candidates
 
 
@@ -747,17 +624,14 @@ def _ambiguous_field(params: Any, path: str) -> list[str | int]:
 
     def walk(value: Any, destination: list[str | int]) -> list[str | int]:
         if isinstance(value, dict):
-            for child_key, child in value.items():
-                found = walk(child, [*destination, str(child_key)])
-                if found:
-                    return found
+            children = ((str(k), v) for k, v in value.items())
         elif isinstance(value, (list, tuple)):
-            for index, child in enumerate(value):
-                found = walk(child, [*destination, index])
-                if found:
-                    return found
-        elif isinstance(value, str) and token in value:
-            return destination
+            children = enumerate(value)
+        else:
+            return destination if isinstance(value, str) and token in value else []
+        for key, child in children:
+            if found := walk(child, [*destination, key]):
+                return found
         return []
 
     return walk(params, [])
@@ -811,23 +685,14 @@ def pause_for_ambiguous_target(
         "target_node_id": step.node_id,
         "clarification": detail,
     }
-    clarify_node = WorkflowNode(
-        node_id=clarify_node_id,
-        tool_id="clarify",
-        action="ask",
-        params=params,
-        risk="low",
-        idempotent=True,
-        description="多候选目标澄清",
-    )
+    question_node: dict[str, Any] = {
+        "node_id": clarify_node_id, "tool_id": "clarify", "action": "ask",
+        "risk": "low", "idempotent": True, "description": "多候选目标澄清",
+    }
+    clarify_node = WorkflowNode(**question_node, params=params)
     clarify_step = AgentStep(
-        node_id=clarify_node_id,
-        tool_id="clarify",
-        action="ask",
+        **question_node,
         params=dict(params),
-        risk="low",
-        idempotent=True,
-        description="多候选目标澄清",
         status="waiting_user",
         output={
             "requires_confirmation": True,
@@ -837,8 +702,6 @@ def pause_for_ambiguous_target(
         },
     )
     if reference and field_path:
-        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
         receipts = run.metadata.setdefault("reference_clarifications", {})
         receipts[clarify_step.step_id] = {
             "version": 1,

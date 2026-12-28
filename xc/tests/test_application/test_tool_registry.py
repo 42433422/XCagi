@@ -21,7 +21,11 @@ def test_each_model_action_uses_its_authoritative_schema(trusted_actor):
         tool_id, action = fields["tool_id"]["enum"][0], fields["action"]["enum"][0]
         assert (tool_id, action) not in seen
         seen.add((tool_id, action))
-        assert fields["params"] == authority[tool_id]["actions"][action]["input_schema"]
+        schema = authority[tool_id]["actions"][action]["input_schema"]
+        # Embedded definitions need their own reference base in the compound schema.
+        if "$defs" in schema and "$id" not in schema:
+            schema = {**schema, "$id": f"urn:xcagi:tool:{tool_id}:{action}"}
+        assert fields["params"] == schema
     assert seen == {
         (tool_id, action) for tool_id, tool in authority.items() for action in tool["actions"]
     }

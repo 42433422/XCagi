@@ -3,17 +3,38 @@
 from __future__ import annotations
 
 import copy
+import random
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-from app.application.agent_orchestrator.run_audit_scope import _step_results
+import xcagi_core
+from xcagi_core import owns_lease as owns_lease
+from xcagi_core import valid_claim as valid_claim
+
+from app.application.agent_orchestrator.run_audit_scope import (
+    _clarification_wait,
+    _manual_reconciliation,
+    _step_results,
+)
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
-from app.application.agent_orchestrator.task_progress import _wait_reason
-from app.domain.task_lifecycle.machine import TaskState
+from app.application.agent_orchestrator.task_progress import _WAIT_STATES, _wait_reason
+from app.domain.task_lifecycle.adapters import (
+    APPROVAL_STATES,
+    LEASED_STATES,
+    canonical_execution_state,
+    execution_transition_allowed,
+)
+from app.domain.task_lifecycle.control import (
+    TaskLifecycleError,
+    jittered_delay,
+    remember,
+    settle_target,
+)
+from app.domain.task_lifecycle.machine import TERMINAL, TaskState
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_pending_state,
@@ -26,8 +47,6 @@ ExecutionState = TaskState | Literal["claimed", "completed"]
 
 
 def can_park_unclaimed_execution(row: Any) -> bool:
-    from app.domain.task_lifecycle.adapters import LEASED_STATES, execution_transition_allowed
-
     return bool(
         row is not None
         and row.state not in LEASED_STATES
@@ -42,102 +61,65 @@ def resumed_execution_state(run: AgentRun) -> str:
     if run.status != "waiting_user":
         return run.status
     # Keep legacy, unclassified gates on the existing approval path.
-    return {"authorization": "waiting_auth", "input": "waiting_input"}.get(
-        _wait_reason(run), "waiting_approval"
-    )
+    return _WAIT_STATES.get(_wait_reason(run), "waiting_approval")
+
+
+def _pending(receipt: dict[str, Any], check: bool = True) -> str | None:
+    # Embedded execution summaries can prove uncertainty, but do not impose a wait.
+    if execution_result_outcome_unknown(receipt, include_execution=True):
+        return None
+    return execution_result_pending_state(receipt) if check else ""
+
+
+def _token(status: str) -> str:
+    return status if isinstance(status, str) and status.isascii() else ""
 
 
 def dispatched_run_state(run: AgentRun) -> tuple[str, str]:
-    """Project the persisted run receipt when its worker yields execution."""
     from app.application.agent_orchestrator.result_verification import verified_step_output
-    from app.domain.task_lifecycle.adapters import LegacyTransitionError, canonicalize
 
-    recovery = run.metadata.get("recovery")
     receipt = _step_results(run, (verified_step_output(run, s) for s in run.steps if s.output))
-    if (
-        isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-    ) or execution_result_outcome_unknown(receipt, include_execution=True):
-        return "unknown", "needs_verification"
-    pending = execution_result_pending_state(receipt)
-    if pending in {"waiting_input", "waiting_auth", "waiting_approval", "paused", "blocked"}:
-        # A prior approval/input wait cannot resurrect a cancelled or rejected run.
-        return (run.status if run.status in {"cancelled", "rejected"} else pending), ""
-    if pending:
-        return "unknown", "worker_incomplete_state"
-    if run.status == "waiting_user":
-        waiting = next((step for step in run.steps if step.status == "waiting_user"), None)
-        if waiting is None or waiting.tool_id == "clarify":
-            return "waiting_input", ""
-        return "waiting_approval", ""
-    try:
-        state = canonicalize("agent", run.status)
-    except LegacyTransitionError:
-        return "unknown", "worker_incomplete_state"
-    if state in {"created", "queued", "running"}:
-        # A worker returning is not a completion receipt for the work it accepted.
-        return "unknown", "worker_incomplete_state"
-    return state, "needs_verification" if state == "unknown" else ""
+    pending = None if _manual_reconciliation(run) else _pending(receipt)
+    status = str(run.status or "").strip().lower()
+    clarify = run.status == "waiting_user" and _clarification_wait(run)
+    return xcagi_core.dispatched_state(_token(status), status == run.status, clarify, pending)
 
 
 def xiaox_queue_outcome(result: dict[str, Any]) -> tuple[str, str]:
-    """Project the original Xiaox receipt onto the existing SQL queue contract.
-
-    A stopped worker is not evidence of failure, approval, or completion.
-    Preserve known waits and fence unresolved outcomes against automatic replay.
-    """
-    state = str(result.get("execution_state") or "").strip()
-    if state in {"unknown", "partial"} or execution_result_outcome_unknown(
-        result, include_execution=True
+    state = _token(str(result.get("execution_state") or "").strip())
+    completed = state == "completed" and result.get("ok") is True
+    pending = _pending(result, completed)
+    error = result.get("error_code")
+    if (
+        not error
+        and state == "failed"
+        and result.get("failure_stage") == "model"
+        and result.get("failure_kind") == "model_admission_denied"
     ):
-        return "unknown", "needs_verification"
-    if state in {"cancelled", "rejected"}:
-        return state, ""
-    if state == "completed":
-        # Like the graph executor, read the original nested execution envelopes.
-        # A contradictory completion is not a new approval or retry permission.
-        if result.get("ok") is True and not execution_result_pending_state(result):
-            return "succeeded", ""
-        return "unknown", "needs_verification"
-    if state in {"paused", "blocked", "waiting_input", "waiting_auth", "waiting_approval"}:
-        return state, str(result.get("error_code") or "")
-    if state == "waiting_user":
-        if result.get("requires_token") is True:
-            return "waiting_auth", ""
-        if result.get("needs_user_input") is True:
-            return "waiting_input", ""
-        return "waiting_approval", ""
-    if state == "running":
-        # Preserve the existing unleased child-continuation queue marker.
-        # A dedicated child-wait state requires coordinated lifecycle migration.
-        return "waiting_approval", ""
-    if state == "failed":
-        denied = result.get("failure_stage") == "model" and result.get("failure_kind") == "model_admission_denied"
-        return "failed", str(result.get("error_code") or ("model_admission_denied" if denied else "xiaox_request_failed"))
-    return "unknown", "needs_verification"
+        error = "model_admission_denied"
+    status, code = xcagi_core.xiaox_outcome(
+        state,
+        pending is None,
+        completed and not pending,
+        result.get("requires_token") is True,
+        result.get("needs_user_input") is True,
+        bool(error),
+    )
+    return status, code if code is not None else str(error or "")
 
 
 def cross_module_queue_outcome(run: AgentRun, receipt: dict[str, Any]) -> tuple[str, str]:
-    """Use the same settlement rules for HTTP-driven and background cross-module runs.
-
-    A verified import with reported row anomalies is still a completed execution;
-    the business verification status remains separate from the queue lifecycle.
-    """
-    if (
-        execution_result_outcome_unknown(receipt, include_execution=True)
-        or execution_result_pending_state(receipt)
-        or receipt.get("workflow_executed") is not True
-    ):
-        return "unknown", "needs_verification"
-    if receipt.get("success") is True and run.status == "completed":
-        return "succeeded", ""
-    if receipt.get("success") is False:
-        context = run.metadata.get("runtime_context")
-        checkpoint = context.get("cross_module_checkpoint") if isinstance(context, dict) else None
-        if run.status == "rejected" or not isinstance(checkpoint, dict):
-            return "failed", "approval_rejected"
-        if run.status == "failed":
-            return "failed", "cross_module_failed"
-    return "unknown", "needs_verification"
+    context = run.metadata.get("runtime_context")
+    checkpoint = isinstance(context, dict) and isinstance(
+        context.get("cross_module_checkpoint"), dict
+    )
+    success = receipt.get("success")
+    return xcagi_core.cross_module_outcome(
+        _token(run.status),
+        _pending(receipt) == "" and receipt.get("workflow_executed") is True,
+        checkpoint,
+        success if isinstance(success, bool) else None,
+    )
 
 
 def same_execution_run(run: AgentRun | None, execution: Any) -> bool:
@@ -168,11 +150,6 @@ def require_execution_identity(run: AgentRun, row: Any) -> None:
 
 
 def cancellation_preserves_unknown(row: Any) -> bool:
-    from app.domain.task_lifecycle.adapters import (
-        canonical_execution_state,
-        execution_transition_allowed,
-    )
-
     state = canonical_execution_state(row.state)
     if state == "unknown":
         return True
@@ -232,8 +209,6 @@ def approval_deadline_elapsed(
     requested_at: str, current: str, timeout_seconds: float, *, expiry_scan: bool = False
 ) -> bool:
     """A sweep may leave an unreadable request pending; a decision needs its original time."""
-    from app.domain.task_lifecycle.control import TaskLifecycleError
-
     observed = _parse_timestamp(current)
     try:
         started = _parse_timestamp(requested_at)
@@ -269,25 +244,7 @@ class AgentTaskExecution:
     finished_at: str = ""
 
     def to_dict(self) -> dict[str, str | int]:
-        return {
-            "run_id": self.run_id,
-            "task_id": self.task_id,
-            "user_id": self.user_id,
-            "tenant_id": self.tenant_id,
-            "state": self.state,
-            "priority": self.priority,
-            "available_at": self.available_at,
-            "lease_owner": self.lease_owner,
-            "lease_expires_at": self.lease_expires_at,
-            "heartbeat_at": self.heartbeat_at,
-            "execution_count": self.execution_count,
-            "recovery_count": self.recovery_count,
-            "requested_by": self.requested_by,
-            "last_error_code": self.last_error_code,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "finished_at": self.finished_at,
-        }
+        return {field.name: getattr(self, field.name) for field in fields(AgentTaskExecution)}
 
 
 class TaskExecutionRepository(Protocol):
@@ -366,8 +323,6 @@ class TaskExecutionRepository(Protocol):
 
 
 def record_to_execution(record: Any) -> AgentTaskExecution:
-    from app.domain.task_lifecycle.adapters import canonical_execution_state
-
     return AgentTaskExecution(
         run_id=str(record.run_id),
         task_id=str(record.task_id),
@@ -433,3 +388,104 @@ __all__ = [
     "record_to_execution",
     "xiaox_queue_outcome",
 ]
+
+
+def queue_transition(source: str, target: str) -> str | None:
+    """None rejects the command. The empty target preserves the current receipt."""
+    return xcagi_core.queue_transition(
+        _token(str(source or "").strip().lower()), _token(str(target or "").strip().lower())
+    )
+
+
+def lease_fields(now: str, seconds: float) -> dict[str, str]:
+    return {"heartbeat_at": now, "lease_expires_at": _deadline(now, seconds), "updated_at": now}
+
+
+def claim_fields(row: Any, owner: str, now: str, seconds: float, recovered: bool) -> dict[str, Any]:
+    """Pass the SQL model to increment the live counters in the fenced UPDATE."""
+    return {
+        **lease_fields(now, seconds),
+        "state": "running",
+        "lease_owner": str(owner or ""),
+        "execution_count": row.execution_count + 1,
+        "recovery_count": row.recovery_count + int(recovered),
+    }
+
+
+def parked_fields(state: str, code: str, now: str) -> dict[str, str | None]:
+    # An unknown effect is parked without a lease or a business completion time.
+    return {**released_fields(state, code, now), "finished_at": now if state in TERMINAL else None}
+
+
+def approval_timeout_fields(now: str) -> dict[str, str]:
+    return {
+        "state": "rejected", "last_error_code": "approval_timeout",
+        "finished_at": now, "updated_at": now,
+    }
+
+
+def remember_approval_timeout(body: dict[str, Any], previous: str, now: str) -> None:
+    remember(body, at=now, source=previous, target="rejected", code="approval_timeout", actor="")
+
+
+def record_open_effect(body: dict[str, Any], effect_id: str) -> None:
+    body["effects"] = sorted(set(body.get("effects") or []) | {str(effect_id or "dispatch")})
+
+
+def released_fields(state: str, code: str, now: str) -> dict[str, str | None]:
+    return {
+        "state": state,
+        "lease_owner": None,
+        "lease_expires_at": None,
+        "heartbeat_at": None,
+        "last_error_code": code[:64] or None,
+        "updated_at": now,
+    }
+
+
+def enqueue_fields(now: str, priority: int, requested_by: str) -> dict[str, str | int | None]:
+    return {
+        **released_fields("queued", "", now),
+        "available_at": now,
+        "priority": int(priority),
+        "requested_by": str(requested_by or "") or None,
+        "finished_at": None,
+    }
+
+
+def execution_update(
+    row: Any,
+    body: dict[str, Any],
+    requested: str,
+    code: str,
+    now: str,
+    *,
+    jitter_ratio: float,
+    rng: random.Random,
+    approver: str | None = None,
+    preserve_paused_deadline: bool = False,
+) -> dict[str, str | None]:
+    """Stage the receipt locally. SQL publishes it only after the fenced update wins."""
+    count = int(row.execution_count or 0)
+    state, code = settle_target(requested, code, count, open_effects=bool(body.get("effects")))
+    values = released_fields(state, code, now)
+    if state == "queued" and requested == "failed":
+        delay = jittered_delay(count, jitter_ratio=jitter_ratio, rng=rng)
+        values["available_at"] = body["available_at"] = _deadline(now, delay)
+        values["finished_at"] = None
+    elif state in TERMINAL:
+        values["finished_at"] = now
+    if code != "needs_verification":
+        body["effects"] = []
+    if state in APPROVAL_STATES:
+        body["approver"] = (
+            approver if approver is not None else body.get("approver") or row.user_id or ""
+        )
+        if (
+            not preserve_paused_deadline
+            or row.state != "paused"
+            or "approval_requested_at" not in body
+        ):
+            body["approval_requested_at"] = now
+    remember(body, at=now, source=row.state, target=state, code=code, actor="")
+    return values

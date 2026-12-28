@@ -1,0 +1,182 @@
+//! A validated plan has two orders. Schedule in declaration order, propagate
+//! failures once in topological order. No tool calls, payloads or leases live here.
+#[cfg(feature = "python")]
+use pyo3::prelude::*;
+use std::collections::{HashMap, HashSet};
+
+type Node = (String, Vec<String>, Vec<String>, bool);
+#[cfg_attr(feature = "python", pyclass(frozen))]
+pub struct WorkflowSchedule {
+    nodes: Vec<Node>,
+    order: Vec<usize>,
+    sources: HashMap<String, Vec<usize>>,
+}
+
+impl WorkflowSchedule {
+    pub fn new(nodes: Vec<Node>, order: Vec<usize>) -> Self {
+        let mut sources = HashMap::<String, Vec<usize>>::new();
+        for (i, (_, _, targets, _)) in nodes.iter().enumerate() {
+            for t in targets {
+                sources.entry(t.clone()).or_default().push(i);
+            }
+        }
+        Self {
+            nodes,
+            order,
+            sources,
+        }
+    }
+}
+#[cfg_attr(feature = "python", pymethods)]
+impl WorkflowSchedule {
+    #[cfg(feature = "python")]
+    #[new]
+    fn compile(nodes: Vec<Node>, order: Vec<usize>) -> Self {
+        Self::new(nodes, order)
+    }
+
+    pub fn serial(&self) -> bool {
+        !self.sources.is_empty()
+            || self
+                .nodes
+                .iter()
+                .any(|(_, deps, _, writer)| *writer || deps.len() > 1)
+    }
+
+    pub fn ready(
+        &self,
+        done: HashSet<String>,
+        mut blocked: HashSet<String>,
+        selected: HashMap<String, Option<String>>,
+    ) -> (Option<&str>, Vec<&str>, bool) {
+        let mut skipped = Vec::new();
+        loop {
+            let before = skipped.len();
+            let mut waiting = false;
+            for (id, deps, _, _) in &self.nodes {
+                if done.contains(id) || blocked.contains(id) {
+                    continue;
+                }
+                if !deps.iter().any(|d| blocked.contains(d)) {
+                    if !deps.iter().all(|d| done.contains(d)) {
+                        waiting = true;
+                        continue;
+                    }
+                    let Some(sources) = self.sources.get(id) else {
+                        return (Some(id), skipped, false);
+                    };
+                    let mut live = sources
+                        .iter()
+                        .map(|&i| &self.nodes[i].0)
+                        .filter(|s| !blocked.contains(*s));
+                    if live.clone().any(|s| !done.contains(s)) {
+                        waiting = true;
+                        continue;
+                    }
+                    // Every live parent must have evidence, even if one chose us.
+                    if live.clone().any(|s| !selected.contains_key(s)) {
+                        return (Some(id), skipped, true);
+                    }
+                    if live.any(|s| selected[s].as_ref() == Some(id)) {
+                        return (Some(id), skipped, false);
+                    }
+                }
+                blocked.insert(id.clone());
+                skipped.push(id.as_str());
+            }
+            if before == skipped.len() {
+                return ((!waiting).then_some("__end__"), skipped, false);
+            }
+        }
+    }
+
+    pub fn failure(
+        &self,
+        failed: &str,
+        local: bool,
+        mut done: HashSet<String>,
+        blocked: HashSet<String>,
+    ) -> (bool, Vec<&str>) {
+        done.insert(failed.to_owned());
+        let mut lost = HashSet::from([failed.to_owned()]);
+        if local {
+            self.propagate(&mut lost);
+        }
+        let isolated = local
+            && self.nodes.iter().all(|(id, _, _, writer)| {
+                !writer || lost.contains(id) || done.contains(id) || blocked.contains(id)
+            });
+        let mut affected: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|n| n.0.as_str())
+            .filter(|id| !done.contains(*id) && (!isolated || lost.contains(*id)))
+            .collect();
+        if isolated {
+            affected.sort_unstable()
+        }
+        (isolated, affected)
+    }
+
+    pub fn impact(&self, failed: HashSet<String>) -> (HashSet<String>, HashSet<String>) {
+        // Revision-only resource and consistency edges can introduce cycles.
+        let closure = |mut lost: HashSet<String>| {
+            while self.propagate(&mut lost) {}
+            lost
+        };
+        let mut roots = failed.clone();
+        for id in &failed {
+            let mut others = failed.clone();
+            others.remove(id);
+            if closure(others).contains(id) {
+                roots.remove(id);
+            }
+        }
+        if roots.is_empty() {
+            roots.clone_from(&failed);
+        }
+        (roots, closure(failed))
+    }
+}
+
+impl WorkflowSchedule {
+    fn propagate(&self, lost: &mut HashSet<String>) -> bool {
+        let count = lost.len();
+        for &i in &self.order {
+            let Some((id, deps, _, _)) = self.nodes.get(i) else {
+                continue;
+            };
+            if deps.iter().any(|d| lost.contains(d))
+                || self
+                    .sources
+                    .get(id)
+                    .is_some_and(|s| s.iter().all(|&j| lost.contains(&self.nodes[j].0)))
+            {
+                lost.insert(id.clone());
+            }
+        }
+        count != lost.len()
+    }
+}
+
+#[test]
+fn alternate_route_needs_evidence_and_cannot_exclude_a_writer() {
+    let plan = WorkflowSchedule::new(
+        vec![
+            ("write".into(), vec![], vec![], true),
+            ("a".into(), vec![], vec!["write".into()], false),
+            ("b".into(), vec![], vec!["write".into()], false),
+        ],
+        vec![1, 2, 0],
+    );
+    let done = HashSet::from(["a".into(), "b".into()]);
+    let routes = HashMap::from([("a".into(), Some("write".into()))]);
+    assert_eq!(
+        plan.ready(done.clone(), HashSet::new(), routes),
+        (Some("write"), vec![], true)
+    );
+    assert_eq!(
+        plan.failure("a", true, done, HashSet::new()),
+        (false, vec!["write"])
+    );
+}

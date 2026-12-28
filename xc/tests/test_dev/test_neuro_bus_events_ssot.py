@@ -117,7 +117,7 @@ def test_all_orchestrator_run_add_event_strings_exist_in_ssot():
 
 def test_frontend_useAgentRunEvents_strings_exist_in_ssot():
     """扫 useAgentRunEvents.ts 的 dot.notation 字符串字面量,
-    assert 全部在 agent_run 流(用 subprocess 读派生文件,避免 app import cycle)。
+    assert 全部在 agent_run 流(用 runpy 读派生文件,避免 app import cycle)。
     """
     import re
 
@@ -145,15 +145,13 @@ def test_frontend_useAgentRunEvents_strings_exist_in_ssot():
 
     assert event_strings, "未扫描到任何 agent_run 事件字符串 — 扫描器或测试可能失效"
 
-    # 从生成的派生文件直接提取 AGENT_RUN_EVENT_TYPES(避免 import app.neuro_bus 触发 3.9 语法错误)
-    derived_text = DERIVED_PY.read_text(encoding="utf-8")
-    ar_block_match = re.search(
-        r"AGENT_RUN_EVENT_TYPES: frozenset\[str\] = frozenset\(\{(.*?)\}\)",
-        derived_text,
-        re.DOTALL,
-    )
-    assert ar_block_match, "未在派生文件中找到 AGENT_RUN_EVENT_TYPES frozenset"
-    ar_types = set(re.findall(r'"([^"]+)"', ar_block_match.group(1)))
+    # 直接读取运行时集合，避免正则误读名称相近的终态子集。
+    import runpy
+
+    catalog = runpy.run_path(str(DERIVED_PY))
+    ar_types = catalog["AGENT_RUN_EVENT_TYPES"]
+    assert isinstance(ar_types, frozenset)
+    assert catalog["TERMINAL_AGENT_RUN_EVENT_TYPES"] <= ar_types <= catalog["ALL_EVENT_TYPES"]
 
     missing = event_strings - ar_types
     assert not missing, f"useAgentRunEvents.ts 中以下字符串未登记在 agent_run 流: {sorted(missing)}"

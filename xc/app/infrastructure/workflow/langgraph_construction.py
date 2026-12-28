@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import operator
-from collections import deque
-from collections.abc import Hashable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
+
+from xcagi_core import WorkflowSchedule
 
 from app.application.workflow.ports import CheckpointStore
 from app.application.workflow.workflow_types import (
@@ -16,8 +16,10 @@ from app.application.workflow.workflow_types import (
     StateSchema,
     WorkflowNode,
     WorkflowRunResult,
+    _plan_order,
     apply_state_schema,
     plan_fingerprint,
+    workflow_schedule,
 )
 from app.infrastructure.workflow.langgraph_runtime import (
     _INTERNAL_CHANNELS,
@@ -80,23 +82,14 @@ class LangGraphConstructionMixin:
         parallel: bool = True,
     ) -> StateGraph:
         """Compile-stage: build the vendored ``StateGraph`` for ``plan`` (uncompiled)."""
-        from app.application.workflow.workflow_types import validate_plan_graph
-
-        if error := validate_plan_graph(plan):
+        order, error = _plan_order(plan)
+        if error:
             raise ValueError(f"工作流计划无效：{error}")
-        # LangGraph's parallel edge triggers do not express an AND-join when a
-        # child also sits behind a conditional route. Use the explicit ready
-        # scheduler whenever routing, multiple prerequisites, or any
-        # non-verified reader is present, so independent writers still pause
-        # for their own approval instead of starting together.
-        exclusive_node_ids = frozenset(
-            node.node_id for node in plan.nodes if not _ReadersWriterGate.is_reader(node)
-        )
-        serial_scheduler = (
-            not parallel
-            or bool(exclusive_node_ids)
-            or any(node.branches or node.next or len(node.depends_on) > 1 for node in plan.nodes)
-        )
+        # Only simple reader forests can use LangGraph's fan-out. Mixed
+        # AND/OR edges require all route receipts before releasing a join.
+        writers = {n.node_id for n in plan.nodes if not _ReadersWriterGate.is_reader(n)}
+        topology = workflow_schedule(plan, order, writers=writers)
+        serial_scheduler = not parallel or topology.serial()
         if serial_scheduler and "__xcagi_schedule__" in {node.node_id for node in plan.nodes}:
             raise ValueError("计划节点占用了 LangGraph 调度保留标识")
         gate = _ReadersWriterGate(parallel)
@@ -105,19 +98,10 @@ class LangGraphConstructionMixin:
         for node in plan.nodes:
             graph.add_node(
                 node.node_id,
-                self._make_node_fn(
-                    node,
-                    max_retries,
-                    [n.node_id for n in plan.nodes],
-                    gate,
-                    effective,
-                    block_unselected=parallel and not serial_scheduler,
-                    dependent_node_ids=self._dependent_nodes(plan, node.node_id),
-                    exclusive_node_ids=exclusive_node_ids,
-                ),
+                self._make_node_fn(node, max_retries, topology, gate, effective),
             )
         if serial_scheduler:
-            self._add_serial_scheduler(graph, plan)
+            self._add_serial_scheduler(graph, plan, topology)
         else:
             self._add_edges(graph, plan)
         return graph
@@ -426,37 +410,22 @@ class LangGraphConstructionMixin:
         return rc
 
     def _add_edges(self, graph: StateGraph, plan: PlanGraph) -> None:
-        nodes = list(plan.nodes)
-        node_ids = {n.node_id for n in nodes}
-        cand_by: dict[str, set[str]] = {}
-        all_candidates: set[str] = set()
-        for n in nodes:
-            cands = self._candidates(n)
-            cand_by[n.node_id] = set(cands)
-            all_candidates.update(cands)
-        succ: dict[str, list[str]] = {n.node_id: [] for n in nodes}
-        for n in nodes:
-            for dep in n.depends_on:
-                if dep in node_ids and dep != n.node_id:
-                    if n.node_id in cand_by.get(dep, set()):
-                        continue  # reached via the router's conditional edge
-                    succ[dep].append(n.node_id)
-        roots = [n.node_id for n in nodes if not n.depends_on and n.node_id not in all_candidates]
-        for r in roots:
-            graph.add_edge(START, r)
-        for n in nodes:
-            targets = list(dict.fromkeys(succ[n.node_id]))
-            path_map: dict[Hashable, str] = {t: t for t in targets}
-            for c in cand_by.get(n.node_id, set()):
-                path_map[c] = c
-            path_map["__end__"] = END
-            graph.add_conditional_edges(n.node_id, self._make_route_fn(n, targets), path_map)
+        children: dict[str, list[str]] = {n.node_id: [] for n in plan.nodes}
+        for node in plan.nodes:
+            if node.depends_on:
+                children[node.depends_on[0]].append(node.node_id)
+            else:
+                graph.add_edge(START, node.node_id)
+        for nid, targets in children.items():
+            graph.add_conditional_edges(
+                nid, self._make_route_fn(nid, targets), {**{t: t for t in targets}, "__end__": END}
+            )
 
-    def _add_serial_scheduler(self, graph: StateGraph, plan: PlanGraph) -> None:
-        """Schedule one ready node per graph turn, preserving AND deps and OR routes."""
+    def _add_serial_scheduler(
+        self, graph: StateGraph, plan: PlanGraph, topology: WorkflowSchedule
+    ) -> None:
         schedule_id = "__xcagi_schedule__"
-        nodes = list(plan.nodes)
-        node_ids = {node.node_id for node in nodes}
+        nodes = {node.node_id: node for node in plan.nodes}
 
         def schedule(state: dict[str, Any]) -> dict[str, Any]:
             if self._failure_halts_graph(state):
@@ -464,67 +433,30 @@ class LangGraphConstructionMixin:
             executed = set(state.get("executed") or [])
             blocked = set(state.get("blocked") or [])
             outputs = state.get("node_outputs") or {}
-            if any(
-                isinstance(outputs.get(nid), dict)
-                and outputs[nid].get("success") is True
-                and not self._settled_node_success(True, outputs[nid])
-                for nid in executed
-            ):
-                return {"next_node": "__end__"}
-            newly_blocked: list[str] = []
-            while True:
-                progressed = False
-                for node in nodes:
-                    nid = node.node_id
-                    if nid in executed or nid in blocked or nid in newly_blocked:
-                        continue
-                    if any(dep in blocked or dep in newly_blocked for dep in node.depends_on):
-                        newly_blocked.append(nid)
-                        progressed = True
-                        continue
-                    if any(dep not in executed for dep in node.depends_on):
-                        continue
-                    routers = [source for source in nodes if nid in self._candidates(source)]
-                    if any(
-                        source.node_id not in executed | blocked | set(newly_blocked)
-                        for source in routers
-                    ):
-                        continue
-                    if any(
-                        source.node_id in executed
-                        and source.node_id not in blocked
-                        and not isinstance(outputs.get(source.node_id), dict)
-                        for source in routers
-                    ):
-                        return {
-                            "next_node": "__end__",
-                            "blocked": newly_blocked,
-                            "failure": {
-                                "node_id": nid,
-                                "error": "条件路由缺少已执行节点的结果证据",
-                                "recovery_hint": "检查 checkpoint 中的路由输出后再恢复。",
-                            },
-                            "workflow_status": {"state": "blocked", "message": "路由证据不完整"},
-                        }
-                    selected_by_router = any(
-                        source.node_id in executed
-                        and source.node_id not in blocked
-                        and isinstance(outputs.get(source.node_id), dict)
-                        and self._settled_node_success(
-                            outputs[source.node_id].get("success") is True, outputs[source.node_id]
-                        )
-                        and self._resolve_successor(source, outputs[source.node_id]) == nid
-                        for source in routers
-                    )
-                    if routers and not selected_by_router:
-                        newly_blocked.append(nid)
-                        progressed = True
-                        continue
-                    return {"next_node": nid, "blocked": newly_blocked}
-                if not progressed:
-                    break
-            remaining = node_ids - executed - blocked - set(newly_blocked)
-            if remaining:
+            selected = {}
+            for nid in executed:
+                output = outputs.get(nid)
+                if not isinstance(output, dict):
+                    continue
+                success = output.get("success") is True
+                if success and not self._settled_node_success(True, output):
+                    return {"next_node": "__end__"}
+                node = nodes.get(nid)
+                if node and (node.branches or node.next) and nid not in blocked:
+                    selected[nid] = self._resolve_successor(node, output) if success else None
+            target, newly_blocked, missing = topology.ready(executed, blocked, selected)
+            if missing:
+                return {
+                    "next_node": "__end__",
+                    "blocked": newly_blocked,
+                    "failure": {
+                        "node_id": target,
+                        "error": "条件路由缺少已执行节点的结果证据",
+                        "recovery_hint": "检查 checkpoint 中的路由输出后再恢复。",
+                    },
+                    "workflow_status": {"state": "blocked", "message": "路由证据不完整"},
+                }
+            if target is None:
                 return {
                     "next_node": "__end__",
                     "blocked": newly_blocked,
@@ -535,69 +467,22 @@ class LangGraphConstructionMixin:
                     },
                     "workflow_status": {"state": "blocked", "message": "计划执行进入死端"},
                 }
-            return {"next_node": "__end__", "blocked": newly_blocked}
+            return {"next_node": target, "blocked": newly_blocked}
 
         def route(state: dict[str, Any]) -> str:
             target = str(state.get("next_node") or "__end__")
-            return target if target in node_ids else "__end__"
+            return target if target in nodes else "__end__"
 
         # The state schema is generated at runtime, so its TypedDict is not static.
         cast(Any, graph).add_node(schedule_id, schedule)
         graph.add_edge(START, schedule_id)
-        for node in nodes:
-            graph.add_edge(node.node_id, schedule_id)
+        for nid in nodes:
+            graph.add_edge(nid, schedule_id)
         graph.add_conditional_edges(
             schedule_id,
             route,
-            {**{node_id: node_id for node_id in node_ids}, "__end__": END},
+            {**{nid: nid for nid in nodes}, "__end__": END},
         )
-
-    @staticmethod
-    def _candidates(node: WorkflowNode) -> list[str]:
-        out: list[str] = []
-        if node.branches:
-            out.extend(b.target for b in node.branches if b.target)
-        if node.next and node.next not in out:
-            out.append(node.next)
-        return out
-
-    @classmethod
-    def _dependent_nodes(cls, plan: PlanGraph, failed_node_id: str) -> list[str]:
-        """Compute loss of mandatory (AND) inputs and all alternative (OR) routes.
-
-        A routed target with another potentially successful router is not yet
-        unreachable. The ready scheduler will still require actual successful
-        route evidence before dispatch; this calculation never grants permission.
-        """
-        data_successors: dict[str, set[str]] = {}
-        route_successors: dict[str, set[str]] = {}
-        route_counts: dict[str, int] = {}
-        for node in plan.nodes:
-            for dependency in node.depends_on:
-                data_successors.setdefault(dependency, set()).add(node.node_id)
-            targets = set(cls._candidates(node))
-            route_successors[node.node_id] = targets
-            for target in targets:
-                route_counts[target] = route_counts.get(target, 0) + 1
-
-        affected = {failed_node_id}
-        pending = deque([failed_node_id])
-
-        def block(target: str) -> None:
-            if target not in affected:
-                affected.add(target)
-                pending.append(target)
-
-        while pending:
-            source = pending.popleft()
-            for target in data_successors.get(source, set()):
-                block(target)
-            for target in route_successors.get(source, set()):
-                route_counts[target] -= 1
-                if route_counts[target] == 0:
-                    block(target)
-
-        return sorted(affected - {failed_node_id})
 
     @staticmethod
     def _failure_halts_graph(state: dict[str, Any]) -> bool:
@@ -606,10 +491,7 @@ class LangGraphConstructionMixin:
         # overwrite an earlier control/unknown-effect stop in the dict reducer.
         return bool(failure and (failure.get("halt") or not failure.get("isolated")))
 
-    def _make_route_fn(self, node: WorkflowNode, successors: list[str]) -> Any:
-        nid = node.node_id
-        candidates = set(self._candidates(node))
-
+    def _make_route_fn(self, nid: str, successors: list[str]) -> Any:
         def route(state: dict[str, Any]) -> Any:
             if self._failure_halts_graph(state) or nid in (state.get("blocked") or []):
                 return "__end__"
@@ -621,9 +503,6 @@ class LangGraphConstructionMixin:
                 output.get("success") is True, output
             ):
                 return "__end__"
-            if candidates:
-                chosen = self._resolve_successor(node, output)
-                return chosen if chosen in candidates else "__end__"
             return successors if successors else "__end__"
 
         return route
@@ -632,15 +511,11 @@ class LangGraphConstructionMixin:
         self,
         node: WorkflowNode,
         max_retries: int,
-        plan_node_ids: list[str],
+        topology: WorkflowSchedule,
         gate: _ReadersWriterGate,
         effective_schema: StateSchema | None = None,
-        block_unselected: bool = True,
-        dependent_node_ids: list[str] | None = None,
-        exclusive_node_ids: frozenset[str] = frozenset(),
     ) -> Any:
         nid = node.node_id
-        candidates = set(self._candidates(node))
         schema_fields = effective_schema.fields if effective_schema is not None else {}
 
         def fn(state: dict[str, Any]) -> dict[str, Any]:
@@ -672,18 +547,12 @@ class LangGraphConstructionMixin:
                     apply_state_schema({}, effective_schema, writes={key: value})
                     update[key] = self._contribute(sf, value)
             else:
-                done = set(state.get("executed") or [])
-                done.add(nid)
-                # Preserve fail-stop for a write batch. Only explicit dependency
-                # or route closures can exclude pending writes from this boundary.
-                isolated = self._failure_is_local(node, result) and not (
-                    exclusive_node_ids
-                    - done
-                    - set(state.get("blocked") or [])
-                    - set(dependent_node_ids or [])
+                isolated, update["blocked"] = topology.failure(
+                    nid,
+                    self._failure_is_local(node, result),
+                    set(state.get("executed") or ()),
+                    set(state.get("blocked") or ()),
                 )
-                affected = dependent_node_ids if isolated else plan_node_ids
-                update["blocked"] = [p for p in (affected or []) if p not in done]
                 update["failure"] = {
                     "node_id": nid,
                     "error": result.error,
@@ -696,12 +565,6 @@ class LangGraphConstructionMixin:
                     "message": result.error,
                     "recovery_hint": result.recovery_hint,
                 }
-            if candidates and block_unselected:
-                chosen = self._resolve_successor(node, result.output)
-                to_block = [c for c in candidates if c != chosen]
-                if to_block:
-                    update.setdefault("blocked", [])
-                    update["blocked"].extend(c for c in to_block if c not in update["blocked"])
             self._emit_state_update(result)
             return update
 

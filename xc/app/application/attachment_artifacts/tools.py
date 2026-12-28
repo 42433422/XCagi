@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
+
+from xcagi_core import attachment_tools
 
 from app.application.attachment_artifacts.models import SheetInfo
 from app.application.attachment_artifacts.store import ArtifactStore
@@ -166,70 +169,7 @@ def aggregate_rows(
     }
 
 
-TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "name": "list_attachments",
-        "description": "列出当前会话可用的附件工件（id、文件名、sheet 数、数据行总数）。",
-        "parameters": {"type": "object", "properties": {}, "required": []},
-    },
-    {
-        "name": "describe_attachment",
-        "description": "查看指定附件的每个工作表名称、列名与数据行数。",
-        "parameters": {
-            "type": "object",
-            "properties": {"artifact_id": {"type": "string", "description": "附件工件 id"}},
-            "required": ["artifact_id"],
-        },
-    },
-    {
-        "name": "read_slice",
-        "description": "按行窗口读取某个工作表的数据行，limit 最大 200 行。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string", "description": "附件工件 id"},
-                "sheet": {"type": "string", "description": "工作表名称"},
-                "start": {"type": "integer", "description": "起始数据行下标，默认 0"},
-                "limit": {
-                    "type": "integer",
-                    "description": "返回行数，默认 50，最大 200",
-                },
-            },
-            "required": ["artifact_id", "sheet"],
-        },
-    },
-    {
-        "name": "search_rows",
-        "description": "在附件所有工作表的单元格文本中做不区分大小写的包含匹配。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string", "description": "附件工件 id"},
-                "query": {"type": "string", "description": "要查找的文本"},
-                "limit": {"type": "integer", "description": "命中上限，默认 20，最大 50"},
-            },
-            "required": ["artifact_id", "query"],
-        },
-    },
-    {
-        "name": "aggregate_rows",
-        "description": "按列做数值聚合：count/sum/avg/min/max，非数值行自动跳过。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "artifact_id": {"type": "string", "description": "附件工件 id"},
-                "sheet": {"type": "string", "description": "工作表名称"},
-                "column": {"type": "string", "description": "列名（表头文本）"},
-                "op": {
-                    "type": "string",
-                    "enum": sorted(_AGGREGATE_OPS),
-                    "description": "聚合方式",
-                },
-            },
-            "required": ["artifact_id", "sheet", "column", "op"],
-        },
-    },
-]
+TOOL_SPECS: list[dict[str, Any]] = json.loads(attachment_tools(sorted(_AGGREGATE_OPS)))
 
 _HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "list_attachments": list_attachments,

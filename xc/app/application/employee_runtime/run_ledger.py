@@ -73,9 +73,9 @@ def finish_employee_run_log(
     tenant_id = _require_tenant(tenant_id)
     with get_db() as db:
         from app.domain.task_lifecycle.control import (
-            failure_retries,
             jittered_delay,
             remember,
+            settle_target,
         )
 
         row = db.get(EmployeeRunLog, int(run_id))
@@ -85,13 +85,10 @@ def finish_employee_run_log(
         target = str(status or "failed")
         book = SessionBook(db)
         body = book.get("employee", str(tenant_id), str(run_id))
-        if (
-            target == "failed"
-            and error_code == "timeout"
-            and not failure_retries(int(attempts), error_code or "")
-        ):
-            target = "timed_out"
-        scheduled = target == "failed" and failure_retries(int(attempts), error_code or "")
+        scheduled = False
+        if target == "failed":
+            target, _ = settle_target(target, error_code, attempts, open_effects=False)
+            scheduled = target == "queued"
         try:
             assert_legacy_transition("employee", current, "failed" if scheduled else target)
         except LegacyTransitionError as exc:

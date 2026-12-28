@@ -39,6 +39,7 @@ class PackagePorts:
     invalidate: Callable[[], None]
     load: Callable[[str], bool]
     unload: Callable[[str], bool]
+    register_http: Callable[[str], bool]
     install: InstallPackage
     extract: ExtractPackage
     parse: ParseManifest
@@ -136,6 +137,15 @@ class ModPackages:
                 if activate:
                     if self._ports.load(mod_id):
                         metadata = self._ports.parse(target_path)
+                        if metadata and (metadata.backend_entry or "").strip():
+                            try:
+                                self._ports.register_http(mod_id)
+                            except RECOVERABLE_ERRORS:
+                                self._ports.logger.warning(
+                                    "MOD %s HTTP routes registration after install failed",
+                                    mod_id,
+                                    exc_info=True,
+                                )
                         if verify_signature and normalize_artifact(manifest) != ARTIFACT_BUNDLE:
                             from app.application.tools.mod_tool_registry import (
                                 mount_installed_tools,

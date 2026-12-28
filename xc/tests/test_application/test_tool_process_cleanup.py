@@ -498,12 +498,7 @@ def test_reap_requires_complete_tree_and_confirmed_shutdown(monkeypatch, conditi
 def test_namespace_loss_after_real_effect_stays_unknown_and_blocks_reuse(
     tmp_path, monkeypatch, failure
 ):
-    # Simulate inspection becoming invalid after spawn, without consulting the
-    # mismatched procfs of the test host or changing the real worker adapter.
-    matches = iter([True, False])
-    monkeypatch.setattr(tool_process, "_process_namespace_matches", lambda: next(matches))
     monkeypatch.setattr(tool_process, "_caller_business_db_url", lambda: "")
-    monkeypatch.setattr(psutil, "Process", Mock(side_effect=AssertionError("untrusted PID")))
     transport = tmp_path / "transport"
     transport.mkdir()
     monkeypatch.setattr(tool_process.tempfile, "mkdtemp", lambda **_: str(transport))
@@ -520,6 +515,9 @@ def test_namespace_loss_after_real_effect_stays_unknown_and_blocks_reuse(
     reap = tool_process._reap
 
     def fail_cleanup(process, **kwargs):
+        # Lose namespace ownership only at cleanup, after all live RSS samples.
+        monkeypatch.setattr(tool_process, "_process_namespace_matches", lambda: False)
+        monkeypatch.setattr(psutil, "Process", Mock(side_effect=AssertionError("untrusted PID")))
         if failure == "kill_denied":
             process.kill = Mock(side_effect=PermissionError("cleanup denied"))
             injected_faults.append(process.kill)

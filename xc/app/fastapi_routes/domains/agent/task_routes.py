@@ -16,6 +16,7 @@ from anyio import Event
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from xcagi_core import requested_employee
 
 from app.application.agent_orchestrator import AgentOrchestrator, get_agent_run_repository
 from app.application.agent_orchestrator.cross_module_chain import (
@@ -745,10 +746,7 @@ def _management_task_response(
     from app.application.employee_runtime.loader import candidate_pack_ids
     from app.mod_sdk.duty_roster import is_retired_duty_employee_id
 
-    raw_id = next(
-        (params[k] for k in ("employee_id", "pack_id", "tool_name", "id") if params.get(k)), ""
-    )
-    ids = candidate_pack_ids(str(raw_id))
+    ids = candidate_pack_ids(requested_employee(params))
     if any(is_retired_duty_employee_id(item) for item in ids):
         return JSONResponse({"success": False, "error_code": "employee_retired"}, status_code=410)
     target = next((item for item in ids if management_dispatch_target(item)), None)

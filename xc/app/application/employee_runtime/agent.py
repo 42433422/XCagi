@@ -53,6 +53,10 @@ def _employee_gate_contract(
     return canonical_digest({"manifest": manifest, "config": config, "tools": tools})
 
 
+class PackLookupFailure(dict[str, Any]):
+    """Local pre-dispatch proof. An adapter JSON payload cannot originate this type."""
+
+
 class EmployeeAgent:
     """单个已安装 employee_pack 的运行时实例。"""
 
@@ -366,7 +370,7 @@ class EmployeeAgent:
                     if hints:
                         detail = f"{detail}。当前可用员工包（ID（名称））：{'、'.join(hints)}"
                     logger.info("employee pack pre-execution refusal %s: %s", employee_id, detail)
-                    return {
+                    return PackLookupFailure({
                         "employee_id": employee_id,
                         "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
                         "success": False,
@@ -377,7 +381,7 @@ class EmployeeAgent:
                         "execution_state": "failed",
                         "execution": {"outcome": "not_executed", "committed": False},
                         "effect": "none",
-                    }
+                    })
             from app.application.employee_runtime.tool_scope import store_employee_denial
 
             if denial := store_employee_denial(

@@ -7,6 +7,7 @@ import 'package:cryptography/cryptography.dart';
 import '../api/mobile_api.dart';
 import '../api/mobile_models.dart';
 import '../models/conversation.dart';
+import '../platform/speech_output.dart';
 import '../policy/mobile_runtime_policy.dart';
 import '../policy/avatar_policy.dart';
 import '../policy/pinned_ids.dart';
@@ -33,6 +34,8 @@ part 'mobile_repository_extensions.part.dart';
 
 class MobileRepository extends _RepoBusinessBase {
   MobileRepository({super.client, super.imWebSocket});
+
+  SpeechOutput createSpeechOutput() => SpeechOutput(client.speechAudio);
 
   static const customerServiceRequestType = 'mobile_ai_customer_service';
 }
