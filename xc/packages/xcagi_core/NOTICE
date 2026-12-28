@@ -44,6 +44,9 @@ projection from app-server-protocol/src/protocol/thread_history.rs. Host authent
 billing, SQL transactions and evidence ownership remain XCAGI-specific.
 XCAGI adapted ItemStarted, ItemCompleted and TurnCompleted processing from
 exec/src/event_processor_with_jsonl_output.rs, retaining scoped receipt checks and late readback.
+XCAGI adapted Unix session creation from app-server-daemon/src/backend/pid_start.rs,
+scoped thread start, resume, injection and turn input from app-server-protocol/src/protocol/v2/{thread,turn}.rs.
+The host retains the environment allowlist, Windows Job and durable binding publication.
 XCAGI adapted request correlation from app-server-client/src/remote.rs and stdio approval
 responses from sdk/python/src/openai_codex/client.py. XCAGI adapted codex-rs/core/src/stream_events_utils.rs, sdk/python/src/openai_codex/_run.py,
 the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,

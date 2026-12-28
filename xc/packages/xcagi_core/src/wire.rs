@@ -1,12 +1,7 @@
 //! Codex 0.171.0 app-server-protocol v1 and v2/{thread,thread_data,turn,item}.
 //! Check wire shapes here. The host owns the scoped identity and pinned policy.
 #[cfg(feature = "python")]
-use pyo3::{
-    exceptions::PyValueError,
-    intern,
-    prelude::*,
-    types::{IntoPyDict, PyDict, PyList, PyString},
-};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use serde_json::{json, Value};
 
 pub(crate) fn denial(method: &str) -> Value {
@@ -147,34 +142,175 @@ pub fn validate(method: &str, result: &Value) -> bool {
     }
 }
 
+/// XCAGI never inherits the parent application's provider, sandbox or approval policy.
+pub struct ThreadPolicy<'a> {
+    pub cwd: &'a str,
+    pub model: &'a str,
+    pub workspace: bool,
+}
+
+impl ThreadPolicy<'_> {
+    pub fn request(
+        &self,
+        instructions: Option<&str>,
+        resume: Option<&str>,
+    ) -> (&'static str, Value) {
+        let mut p = json!({"cwd": self.cwd, "model": self.model, "modelProvider": PROVIDER, "approvalPolicy": APPROVAL});
+        if self.workspace {
+            p["permissions"] = WORKSPACE.into();
+        } else {
+            p["sandbox"] = "read-only".into();
+        }
+        if let Some(text) = instructions {
+            p["developerInstructions"] = text.into();
+        }
+        if let Some(id) = resume {
+            p["threadId"] = id.into();
+            p["excludeTurns"] = true.into();
+            ("thread/resume", p)
+        } else {
+            ("thread/start", p)
+        }
+    }
+
+    pub fn thread_id<'r>(&self, reply: &'r Value) -> Option<&'r str> {
+        let policy = &reply["sandbox"];
+        let profile = &reply["activePermissionProfile"];
+        if reply["modelProvider"] != PROVIDER
+            || reply["model"] != self.model
+            || reply["cwd"] != self.cwd
+            || reply["approvalPolicy"] != APPROVAL
+            || !(reply["instructionSources"].is_null()
+                || reply["instructionSources"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty))
+        {
+            return None;
+        }
+        if self.workspace {
+            if policy["type"] != "workspaceWrite"
+                || profile["id"] != WORKSPACE
+                || !profile["extends"].is_null()
+                || policy["networkAccess"] != false
+                || policy["excludeTmpdirEnvVar"] != true
+                || policy["excludeSlashTmp"] != true
+                || !policy["writableRoots"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+            {
+                return None;
+            }
+        } else if policy["type"] != "readOnly" {
+            return None;
+        }
+        reply["thread"]["id"].as_str()
+    }
+}
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn thread_binding<'a>(
+    scope: &'a str,
+    thread: &'a str,
+    model: &'a str,
+    workspace: bool,
+) -> std::collections::BTreeMap<&'static str, &'a str> {
+    let mut fields = std::collections::BTreeMap::from([
+        ("scope", scope),
+        ("thread_id", thread),
+        ("model", model),
+        ("provider", PROVIDER),
+        ("runtime_version", PROTOCOL),
+    ]);
+    if workspace {
+        fields.insert("permissions", WORKSPACE);
+    }
+    fields
+}
+
+/// Only caller text and published assistant text can cross a thread boundary.
+#[derive(serde::Serialize)]
+#[cfg_attr(feature = "python", derive(IntoPyObject))]
+pub struct HistoryMessage<T> {
+    #[serde(rename = "type")]
+    #[cfg_attr(feature = "python", pyo3(item("type")))]
+    kind: &'static str,
+    role: &'static str,
+    content: [TextPart<T>; 1],
+}
+#[derive(serde::Serialize)]
+#[cfg_attr(feature = "python", derive(IntoPyObject))]
+struct TextPart<T> {
+    #[serde(rename = "type")]
+    #[cfg_attr(feature = "python", pyo3(item("type")))]
+    kind: &'static str,
+    text: T,
+}
+
+pub fn history_message<T, E>(
+    role: &str,
+    text: impl FnOnce() -> Result<T, E>,
+) -> Result<Option<HistoryMessage<T>>, E> {
+    let (role, kind) = match role {
+        "user" => ("user", "input_text"),
+        "assistant" => ("assistant", "output_text"),
+        _ => return Ok(None),
+    };
+    Ok(Some(HistoryMessage {
+        kind: "message",
+        role,
+        content: [TextPart {
+            kind,
+            text: text()?,
+        }],
+    }))
+}
+
+pub fn turn_params(
+    thread_id: &str,
+    text: Option<&str>,
+    feedback: Option<&str>,
+) -> Result<Value, &'static str> {
+    match (text, feedback) {
+        (Some(text), None) => {
+            Ok(json!({"threadId":thread_id,"input":[{"type":"text","text":text}]}))
+        }
+        (None, Some(output)) => Ok(
+            json!({"threadId":thread_id,"toolOutput":{"name":"verify_runtime_goal","output":output,"retain":false},"input":[]}),
+        ),
+        _ => Err("Supply either user text or host goal feedback"),
+    }
+}
+
+#[cfg(feature = "python")]
+fn dictionary<'py>(py: Python<'py>, value: Value) -> PyResult<Bound<'py, PyDict>> {
+    Ok(py
+        .import("json")?
+        .call_method1("loads", (value.to_string(),))?
+        .cast_into()?)
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 fn wire_history<'py>(thread_id: &str, history: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-    let py = history.py();
-    let items = PyList::empty(py);
+    let items = pyo3::types::PyList::empty(history.py());
     for record in history.try_iter()? {
         let record = record?;
         let role = record.get_item("role")?;
         role.hash()?;
-        let kind = match role.extract::<&str>() {
-            Ok("user") => "input_text",
-            Ok("assistant") => "output_text",
-            _ => continue,
-        };
-        let part = [("type", kind)].into_py_dict(py)?;
-        part.set_item("text", record.get_item("content")?)?;
-        let message = [("type", "message")].into_py_dict(py)?;
-        message.set_item("role", role)?;
-        message.set_item("content", [part])?;
-        items.append(message)?;
+        if let Some(message) = history_message(role.extract::<&str>().unwrap_or(""), || {
+            record.get_item("content")
+        })? {
+            items.append(message)?;
+        }
     }
-    let params = [("items", items)].into_py_dict(py)?;
+    let params = PyDict::new(history.py());
+    params.set_item("items", items)?;
     params.set_item("threadId", thread_id)?;
     Ok(params)
 }
 
 #[cfg(feature = "python")]
-#[pyfunction(signature=(thread_id, text=None, feedback=None, schema=None))]
+#[pyfunction(signature=(thread_id,text=None,feedback=None,schema=None))]
 fn wire_turn<'py>(
     py: Python<'py>,
     thread_id: &str,
@@ -182,26 +318,57 @@ fn wire_turn<'py>(
     feedback: Option<&str>,
     schema: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let params = [("threadId", thread_id)].into_py_dict(py)?;
-    let input = PyList::empty(py);
-    match (text, feedback) {
-        (Some(text), None) => input.append([("type", "text"), ("text", text)].into_py_dict(py)?)?,
-        (None, Some(reply)) => {
-            let output = [("name", "verify_runtime_goal"), ("output", reply)].into_py_dict(py)?;
-            output.set_item("retain", false)?;
-            params.set_item("toolOutput", output)?;
-        }
-        _ => {
-            return Err(PyValueError::new_err(
-                "Supply either user text or host goal feedback",
-            ))
-        }
-    }
-    params.set_item("input", input)?;
+    let params = dictionary(
+        py,
+        turn_params(thread_id, text, feedback).map_err(PyValueError::new_err)?,
+    )?;
     if let Some(schema) = schema.filter(|d| !d.is_empty()) {
         params.set_item("outputSchema", schema)?;
     }
     Ok(params)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn wire_thread<'py>(
+    py: Python<'py>,
+    cwd: &str,
+    model: &str,
+    instructions: Option<&str>,
+    resume: Option<&str>,
+    workspace: bool,
+) -> PyResult<(&'static str, Bound<'py, PyDict>)> {
+    let (method, params) = ThreadPolicy {
+        cwd,
+        model,
+        workspace,
+    }
+    .request(instructions, resume);
+    Ok((method, dictionary(py, params)?))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn wire_thread_id(
+    cwd: &str,
+    model: &str,
+    reply: &Bound<'_, PyDict>,
+    workspace: bool,
+) -> PyResult<Option<String>> {
+    let data = reply
+        .py()
+        .import("json")?
+        .call_method1("dumps", (reply,))?
+        .extract::<String>()?;
+    let value: Value =
+        serde_json::from_str(&data).map_err(|_| PyValueError::new_err("Invalid thread reply"))?;
+    Ok(ThreadPolicy {
+        cwd,
+        model,
+        workspace,
+    }
+    .thread_id(&value)
+    .map(str::to_owned))
 }
 
 const PROVIDER: &str = "xcmax_gateway";
@@ -331,107 +498,6 @@ fn py_wire_config(
 ) -> PyResult<String> {
     wire_config(model, window, limit, provider, mcp, tools, workspace)
         .map_err(PyValueError::new_err)
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn thread_binding<'py>(
-    py: Python<'py>,
-    scope: &str,
-    thread: &str,
-    model: &str,
-    workspace: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let row = [
-        ("scope", scope),
-        ("thread_id", thread),
-        ("model", model),
-        ("provider", PROVIDER),
-        ("runtime_version", PROTOCOL),
-    ]
-    .into_py_dict(py)?;
-    if workspace {
-        row.set_item("permissions", WORKSPACE)?;
-    }
-    Ok(row)
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn wire_thread<'py>(
-    py: Python<'py>,
-    cwd: &Bound<'py, PyString>,
-    model: &Bound<'py, PyString>,
-    instructions: Option<&Bound<'py, PyString>>,
-    resume: Option<&Bound<'py, PyString>>,
-    workspace: bool,
-) -> PyResult<(&'static str, Bound<'py, PyDict>)> {
-    let params = [
-        (intern!(py, "cwd"), cwd),
-        (intern!(py, "model"), model),
-        (intern!(py, "modelProvider"), intern!(py, PROVIDER)),
-        (intern!(py, "approvalPolicy"), intern!(py, APPROVAL)),
-        if workspace {
-            (intern!(py, "permissions"), intern!(py, "xcagi-task"))
-        } else {
-            (intern!(py, "sandbox"), intern!(py, "read-only"))
-        },
-    ]
-    .into_py_dict(py)?;
-    if let Some(value) = instructions {
-        params.set_item(intern!(py, "developerInstructions"), value)?;
-    }
-    if let Some(id) = resume {
-        params.set_item(intern!(py, "threadId"), id)?;
-        params.set_item(intern!(py, "excludeTurns"), true)?;
-        Ok(("thread/resume", params))
-    } else {
-        Ok(("thread/start", params))
-    }
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn wire_thread_id<'py>(
-    cwd: &Bound<'py, PyString>,
-    model: &Bound<'py, PyString>,
-    reply: &Bound<'py, PyDict>,
-    workspace: bool,
-) -> PyResult<Option<Bound<'py, PyString>>> {
-    let py = reply.py();
-    if !dict_field!(reply, "modelProvider").eq(intern!(py, PROVIDER))?
-        || !dict_field!(reply, "model").eq(model)?
-        || !dict_field!(reply, "cwd").eq(cwd)?
-        || !dict_field!(reply, "approvalPolicy").eq(intern!(py, APPROVAL))?
-        || dict_field!(reply, "instructionSources").is_truthy()?
-    {
-        return Ok(None);
-    }
-    let sandbox = dict_field!(reply, "sandbox");
-    let thread = dict_field!(reply, "thread");
-    if let (Ok(policy), Ok(row)) = (sandbox.cast::<PyDict>(), thread.cast::<PyDict>()) {
-        let kind = dict_field!(policy, "type");
-        if workspace {
-            let active = dict_field!(reply, "activePermissionProfile");
-            let Ok(profile) = active.cast::<PyDict>() else {
-                return Ok(None);
-            };
-            if !kind.eq("workspaceWrite")?
-                || !dict_field!(profile, "id").eq(WORKSPACE)?
-                || !dict_field!(profile, "extends").is_none()
-                || !dict_field!(policy, "networkAccess").is(false.into_pyobject(py)?)
-                || !dict_field!(policy, "excludeTmpdirEnvVar").is(true.into_pyobject(py)?)
-                || !dict_field!(policy, "excludeSlashTmp").is(true.into_pyobject(py)?)
-                || !dict_field!(policy, "writableRoots").eq(PyList::empty(py))?
-            {
-                return Ok(None);
-            }
-        } else if !kind.eq(intern!(py, "readOnly"))? {
-            return Ok(None);
-        }
-        return Ok(dict_field!(row, "id").cast_into::<PyString>().ok());
-    }
-    Ok(None)
 }
 
 #[cfg(feature = "python")]

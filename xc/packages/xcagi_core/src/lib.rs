@@ -38,8 +38,7 @@ pub mod contract_samples;
 mod cost;
 #[cfg(feature = "python")]
 mod development;
-#[cfg(feature = "python")]
-mod dialogue;
+pub mod dialogue;
 #[cfg(feature = "python")]
 mod dimensions;
 #[cfg(feature = "python")]
@@ -70,8 +69,7 @@ mod goal_admission;
 mod goal_receipts;
 #[cfg(feature = "python")]
 mod hierarchy;
-#[cfg(feature = "python")]
-mod history;
+pub mod history;
 #[cfg(feature = "python")]
 mod host;
 pub mod input_schemas;
@@ -102,13 +100,11 @@ mod quality;
 pub mod queue;
 #[cfg(feature = "python")]
 mod queue_state;
-#[cfg(feature = "python")]
-mod recall;
+pub mod recall;
 #[cfg(feature = "python")]
 mod record;
 pub mod recovery;
-#[cfg(feature = "python")]
-mod relations;
+pub mod relations;
 pub mod repair;
 #[cfg(feature = "python")]
 mod request;

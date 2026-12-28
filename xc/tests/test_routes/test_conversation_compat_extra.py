@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import errno
-import time
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from app.fastapi_routes.domains.conversation.history_routes import (
-    _conversation_lock,
     _xcagi_evict_oldest_session_if_needed,
     _xcagi_iso_from_ts,
     _xcagi_normalize_chat_role,
@@ -21,7 +20,6 @@ from app.fastapi_routes.domains.conversation.history_routes import (
     _xcagi_strip_html,
     _xcagi_summary_from_messages,
     _xcagi_title_from_messages,
-    _xcagi_user_sessions,
     router,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
@@ -246,47 +244,29 @@ def test_message_permission_error_does_not_expose_storage_path(
     assert response.json() == expected
 
 
+def _post_message(client, *, patch_local=False, **payload):
+    local = "app.fastapi_routes.domains.conversation.history_routes.publish_simple_event"
+    with (
+        patch(local, create=True) if patch_local else nullcontext(),
+        patch("app.neuro_bus.route_event_publisher.publish_simple_event"),
+    ):
+        return client.post("/conversations/message", json=payload)
+
+
 class TestConversationsSaveMessage:
     def test_empty_session_id_returns_saved_false(self):
         client = TestClient(_make_app())
-        with (
-            patch(
-                "app.fastapi_routes.domains.conversation.history_routes.publish_simple_event",
-                create=True,
-            ),
-            patch(
-                "app.neuro_bus.route_event_publisher.publish_simple_event",
-            ),
-        ):
-            resp = client.post("/conversations/message", json={"session_id": "", "content": "hi"})
-        data = resp.json()
+        data = _post_message(client, session_id="", content="hi", patch_local=True).json()
         assert data["saved"] is False
 
     def test_empty_content_returns_saved_false(self):
         client = TestClient(_make_app())
-        with (
-            patch(
-                "app.fastapi_routes.domains.conversation.history_routes.publish_simple_event",
-                create=True,
-            ),
-            patch(
-                "app.neuro_bus.route_event_publisher.publish_simple_event",
-            ),
-        ):
-            resp = client.post("/conversations/message", json={"session_id": "s1", "content": ""})
-        data = resp.json()
+        data = _post_message(client, session_id="s1", content="", patch_local=True).json()
         assert data["saved"] is False
 
     def test_valid_message_saved(self):
         client = TestClient(_make_app())
-        with patch(
-            "app.neuro_bus.route_event_publisher.publish_simple_event",
-        ):
-            resp = client.post(
-                "/conversations/message",
-                json={"session_id": "s1", "content": "hello", "user_id": "u1"},
-            )
-        data = resp.json()
+        data = _post_message(client, session_id="s1", content="hello", user_id="u1").json()
         assert data["saved"] is True
 
 
@@ -302,14 +282,7 @@ class TestConversationsSessionsList:
 class TestConversationsSessionsClear:
     def test_clear_empty(self):
         client = TestClient(_make_app())
-        with patch(
-            "app.neuro_bus.route_event_publisher.publish_simple_event",
-        ):
-            # First save a message to ensure there's data
-            client.post(
-                "/conversations/message",
-                json={"session_id": "s1", "content": "hi", "user_id": "u_clear"},
-            )
+        _post_message(client, session_id="s1", content="hi", user_id="u_clear")
         resp = client.post(
             "/conversations/sessions/clear",
             json={"user_id": "u_clear"},
@@ -330,13 +303,7 @@ class TestConversationsSessionsClear:
 class TestConversationsDelete:
     def test_delete_saved_in_memory_session(self):
         client = TestClient(_make_app())
-        with patch(
-            "app.neuro_bus.route_event_publisher.publish_simple_event",
-        ):
-            client.post(
-                "/conversations/message",
-                json={"session_id": "delete-me", "content": "hi", "user_id": "u_delete"},
-            )
+        _post_message(client, session_id="delete-me", content="hi", user_id="u_delete")
         resp = client.delete("/conversations/delete-me", params={"user_id": "u_delete"})
         data = resp.json()
         assert resp.status_code == 200

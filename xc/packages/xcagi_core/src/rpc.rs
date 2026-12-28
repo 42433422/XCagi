@@ -24,6 +24,7 @@ pub enum RouteError {
 
 /// None is a rejected frame. A disconnected channel means process shutdown.
 pub type Inbox<T> = Receiver<Option<T>>;
+pub type ThreadOpen = Result<String, (&'static str, &'static str)>;
 
 /// Native and embedded callers own their buffers. No JSON re-encoding or
 /// extra frame copy is required when forwarding a validated notification.
@@ -135,6 +136,36 @@ pub struct Client {
 }
 
 impl Client {
+    /// A private session before exec, matching Codex daemon pid_start.rs.
+    /// The host passes only scoped runtime variables, never inherited state.
+    #[cfg(unix)]
+    pub fn launch(
+        binary: &std::path::Path,
+        cwd: &std::path::Path,
+        env: HashMap<String, String>,
+    ) -> io::Result<(Arc<Self>, Child)> {
+        use std::os::unix::process::CommandExt;
+        if !binary.is_absolute() || !cwd.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut command = Command::new(binary);
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env)
+            .args(["app-server", "--listen", "stdio://"]);
+        // SAFETY: after fork, use only async-signal-safe setsid and errno.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Self::spawn(&mut command)
+    }
+
     pub fn spawn(command: &mut Command) -> io::Result<(Arc<Self>, Child)> {
         let mut child = command
             .stdin(Stdio::piped())
@@ -210,6 +241,92 @@ impl Client {
         }
         msg.push('\n');
         stdin.write_all(msg.as_bytes())
+    }
+    /// The same reply validation and connection shutdown wake both host and
+    /// native callers. The owner closes the client on deadline or cancellation.
+    pub fn call(&self, method: &str, params: Value) -> io::Result<Value> {
+        let data = self
+            .request(method, &params.to_string())?
+            .recv()
+            .map_err(|_| io::ErrorKind::ConnectionAborted)?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut envelope: Value = serde_json::from_slice(&data)?;
+        Ok(envelope["result"].take())
+    }
+
+    pub fn handshake(&self, workspace: bool) -> io::Result<bool> {
+        let reply = self.call(
+            "initialize",
+            json!({
+                "clientInfo":{"name":"xcmax_runtime","title":"XCAGI","version":wire::PROTOCOL},
+                "capabilities":{"experimentalApi":workspace}
+            }),
+        )?;
+        self.initialized()?;
+        let version = reply["serverInfo"]["version"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                reply["userAgent"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+            });
+        Ok(version.split_whitespace().next() == Some(wire::PROTOCOL))
+    }
+
+    /// A host can publish a binding only after any history injection succeeds.
+    /// Read it before sending a resume and verify the peer's identity afterwards.
+    pub fn open_thread(
+        &self,
+        policy: &wire::ThreadPolicy<'_>,
+        binding: (&str, &std::path::Path),
+        instructions: Option<&str>,
+        resume: Option<&str>,
+    ) -> io::Result<ThreadOpen> {
+        let (scope, path) = binding;
+        if let Some(id) = resume {
+            let expected = json!(wire::thread_binding(
+                scope,
+                id,
+                policy.model,
+                policy.workspace
+            ));
+            let saved = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if id.trim().is_empty() || saved.as_ref() != Some(&expected) {
+                return Ok(Err((
+                    "xiaox_scope_mismatch",
+                    "Thread is not bound to this runtime scope",
+                )));
+            }
+        } else if path.try_exists()? {
+            return Ok(Err((
+                "xiaox_resume_required",
+                "Existing runtime scope must be resumed",
+            )));
+        }
+        let (method, params) = policy.request(instructions, resume);
+        let reply = self.call(method, params)?;
+        Ok(match policy.thread_id(&reply) {
+            Some(id) if !id.trim().is_empty() => {
+                if resume.is_some_and(|original| original != id) {
+                    Err((
+                        "xiaox_scope_mismatch",
+                        "Runtime returned a different thread",
+                    ))
+                } else {
+                    Ok(id.to_owned())
+                }
+            }
+            _ => Err((
+                "xiaox_policy_mismatch",
+                "Runtime did not retain the scoped policy",
+            )),
+        })
     }
     pub fn initialized(&self) -> io::Result<()> {
         self.write(r#"{"method":"initialized"}"#.into())
@@ -323,12 +440,22 @@ mod python {
             Self(Arc::default())
         }
         #[staticmethod]
-        fn start(py: Python<'_>, argv: Vec<OsString>, cwd: PathBuf) -> PyResult<(Self, Process)> {
+        #[pyo3(signature = (argv, cwd, env=None))]
+        fn start(
+            py: Python<'_>,
+            argv: Vec<OsString>,
+            cwd: PathBuf,
+            env: Option<HashMap<String, String>>,
+        ) -> PyResult<(Self, Process)> {
             let (binary, args) = argv
                 .split_first()
                 .ok_or_else(|| PyValueError::new_err("Empty command"))?;
-            let (client, child) =
-                py.detach(|| Client::spawn(Command::new(binary).args(args).current_dir(cwd)))?;
+            let (client, child) = py.detach(|| match env {
+                #[cfg(unix)]
+                Some(env) if args.is_empty() => Client::launch(binary.as_ref(), &cwd, env),
+                Some(_) => Err(io::ErrorKind::InvalidInput.into()),
+                None => Client::spawn(Command::new(binary).args(args).current_dir(cwd)),
+            })?;
             Ok((
                 Self(client),
                 Process {
@@ -347,6 +474,36 @@ mod python {
                 }
             })?;
             Ok(Mailbox(Mutex::new(inbox)))
+        }
+        fn handshake(&self, py: Python<'_>, workspace: bool) -> io::Result<bool> {
+            py.detach(|| self.0.handshake(workspace))
+        }
+        fn open_thread(
+            &self,
+            py: Python<'_>,
+            policy: (&str, &str, bool),
+            binding: (&str, PathBuf),
+            instructions: Option<&str>,
+            resume: Option<&str>,
+            error: &Bound<'_, PyAny>,
+        ) -> PyResult<String> {
+            let (cwd, model, workspace) = policy;
+            let (scope, path) = binding;
+            match py.detach(|| {
+                self.0.open_thread(
+                    &wire::ThreadPolicy {
+                        cwd,
+                        model,
+                        workspace,
+                    },
+                    (scope, &path),
+                    instructions,
+                    resume,
+                )
+            })? {
+                Ok(id) => Ok(id),
+                Err(detail) => Err(PyErr::from_value(error.call1(detail)?)),
+            }
         }
         fn initialized(&self, py: Python<'_>) -> io::Result<()> {
             py.detach(|| self.0.initialized())

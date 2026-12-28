@@ -230,6 +230,31 @@ def test_frozen_launcher_reenters_backend_without_starting_the_server(monkeypatc
     assert launched == [str(plan)]
 
 
+async def test_native_resume_checks_binding_and_returned_identity(config, fake_runtime, monkeypatch):
+    from app.infrastructure.xiaox import transport
+
+    monkeypatch.setattr(transport, "launch_arguments", lambda _: pytest.fail("Python launcher invoked"))
+    binary, log = fake_runtime
+    settings = replace(config, codex_bin=str(binary))
+    async with XiaoxTransport(settings) as runtime:
+        original = await runtime.start_thread()
+        path = runtime.runtime_dir / "binding.json"
+        binding = path.read_bytes()
+    binary.write_text(binary.read_text().replace('"id":"thread-1"', '"id":"foreign"'))
+    async with XiaoxTransport(settings) as runtime:
+        with pytest.raises(XiaoxTransportError, match="must be resumed"):
+            await runtime.start_thread()
+        path.write_text(json.dumps({**json.loads(binding), "scope": "different"}))
+        with pytest.raises(XiaoxTransportError, match="not bound"):
+            await runtime.resume_thread(original)
+        path.write_bytes(binding)
+        with pytest.raises(XiaoxTransportError, match="different thread"):
+            await runtime.resume_thread(original)
+        assert not runtime.thread_id and path.read_bytes() == binding
+    assert _methods(log).count("thread/resume") == 1
+    assert "turn/start" not in _methods(log)
+
+
 async def test_pinned_cli_stream_resume_and_denied_approval(config, fake_runtime, monkeypatch):
     binary, log = fake_runtime
     monkeypatch.setenv("XCMAX_TEST_HOST_SECRET", "do-not-inherit")
