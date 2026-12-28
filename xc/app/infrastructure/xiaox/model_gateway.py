@@ -31,6 +31,7 @@ from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL_STATES
 from xcagi_core import (
     EventSequence,
     GatewayAttempts,
+    admit_sampling,
     gateway_completion,
     gateway_rejection,
     gateway_settlement,
@@ -326,6 +327,10 @@ def _claim(
             if inventory_job or metadata.get("active_phase") == "goal_inventory":
                 inventory_context = _inventory_context(run, metadata, prepared_body or {}, inventory_job)
                 inventory_context["inventory_wire_digest"] = canonical_digest(prepared_body)
+            sampling = (
+                {} if verification_job or inventory_job
+                else admit_sampling(metadata, prepared_body, canonical_digest, HTTPException)
+            )
             configured_calls = config.get("max_model_calls", route.max_model_calls)
             if (
                 type(configured_calls) is not int
@@ -393,6 +398,7 @@ def _claim(
                 "purpose": "verification" if verification_job else "execution",
                 **({"request_digest": request_digest} if request_digest else {}),
                 **inventory_context,
+                **sampling,
             }
             if verification_job:
                 job = run.metadata.get(JOB_KEY) or {}
@@ -439,6 +445,7 @@ def _finish(
     platform_receipt: Any = None,
     observation: dict[str, Any] | None = None,
     verification_response: dict[str, Any] | None = None,
+    execution_response: dict[str, Any] | None = None,
     reconciled_response: dict[str, Any] | None = None,
     reconciled_rejection: dict[str, Any] | None = None,
     expected_request: dict[str, Any] | None = None,
@@ -530,7 +537,7 @@ def _finish(
                 )
         retain_model_response(
             call, state, verification_response, inventory_response, canonical_digest,
-            ModelGatewayContractError,
+            ModelGatewayContractError, None if terminal else execution_response,
         )
         if terminal:
             return
@@ -1296,6 +1303,7 @@ async def forward_responses(request: Request):
                 lambda: finish_usage(
                     usage, "completed" if response["status"] == "completed" else "failed",
                     verification_response=response if verification_job else None,
+                    execution_response=response if not (verification_job or inventory_job) else None,
                     inventory_response=response if inventory_job and envelope is None else None,
                 )
             )

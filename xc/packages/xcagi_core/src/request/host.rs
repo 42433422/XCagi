@@ -411,9 +411,92 @@ fn gateway_settlement(
     Ok(Some(action == super::Accounting::AlreadyPosted))
 }
 
+/// Inside the existing run CAS, before either the wallet or the network.
+/// Use the admitted host attempt because MCP may beat the turn/start ACK.
+/// Failed routes do not consume a tool batch. JSON object order is irrelevant.
+#[pyfunction]
+fn admit_sampling<'py>(
+    metadata: &Row<'py>,
+    body: &Obj<'py>,
+    digest: &Obj<'py>,
+    http: &Bound<'py, PyType>,
+) -> PyResult<Row<'py>> {
+    let py = metadata.py();
+    let fields = PyDict::new(py);
+    let Some(attempt) = metadata.get_item("runtime_attempt")? else {
+        return Ok(fields);
+    };
+    let conflict = || {
+        http.call1((409, "Model continuation requires the original tool results"))
+            .map(PyErr::from_value)
+    };
+    let Ok(attempt) = attempt.cast::<PyDict>() else {
+        return Err(conflict()?);
+    };
+    let generation = dict_field!(attempt, "generation");
+    let host = dict_field!(attempt, "host_attempt");
+    let thread = dict_field!(metadata, "thread_id");
+    if !generation.is_exact_instance_of::<PyInt>()
+        || !generation.gt(0)?
+        || !dict_field!(metadata, "generation").is_exact_instance_of::<PyInt>()
+        || !generation.eq(dict_field!(metadata, "generation"))?
+        || !host.is_exact_instance_of::<PyInt>()
+        || !host.gt(0)?
+        || thread
+            .extract::<&str>()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    {
+        return Err(conflict()?);
+    }
+    let scope = digest.call1(((thread, generation, host),))?;
+    let requests = dict_field!(metadata, "model_requests");
+    let calls = requests.cast::<PyDict>()?;
+    let mut previous = None;
+    let mut highest = 0;
+    let mut seen = std::collections::HashSet::new();
+    for (id, row) in calls.iter() {
+        let row = row.cast::<PyDict>()?;
+        let Some(sampling) = row.get_item("sampling")? else {
+            continue;
+        };
+        let sampling = sampling.cast::<PyDict>()?;
+        if !dict_field!(sampling, "scope").eq(&scope)? || !text(row, "state", "completed")? {
+            continue;
+        }
+        let index = dict_field!(sampling, "index")
+            .extract::<usize>()
+            .unwrap_or_default();
+        if index == 0 || index > calls.len() || !seen.insert(index) {
+            return Err(conflict()?);
+        }
+        if index > highest {
+            highest = index;
+            previous = Some((id, sampling.clone()));
+        }
+    }
+    let sampling = PyDict::new(py);
+    if let Some((id, prior)) = previous {
+        let Ok(ids) = dict_field!(&prior, "pending").extract::<Vec<[String; 2]>>() else {
+            return Err(conflict()?);
+        };
+        if !super::ToolBatch(ids).ready(&crate::context::View::field(body, "input")?, |key| {
+            digest.call1((key,))?.extract()
+        })? {
+            return Err(conflict()?);
+        }
+        sampling.set_item("parent", id)?;
+    }
+    sampling.set_item("scope", scope)?;
+    sampling.set_item("index", calls.len() + 1)?;
+    fields.set_item("sampling", sampling)?;
+    Ok(fields)
+}
+
 /// Retain only authorized, completed read-only responses. A terminal reread
 /// may fill missing evidence, never replace the original payload or digest.
-#[pyfunction]
+#[pyfunction(signature=(call,state,verification,inventory,digest,error,execution=None))]
 fn retain_model_response(
     call: &Row<'_>,
     state: &str,
@@ -421,9 +504,14 @@ fn retain_model_response(
     inventory: &Obj<'_>,
     digest: &Obj<'_>,
     error: &Bound<'_, PyType>,
+    execution: Option<&Obj<'_>>,
 ) -> PyResult<()> {
     if state != "completed" || !text(call, "state", "completed")? {
         return Ok(());
+    }
+    if let (Some(response), Some(batch)) = (execution, call.get_item("sampling")?) {
+        let ids = super::ToolBatch::settled(response, |key| digest.call1((key,))?.extract())?;
+        batch.set_item("pending", ids.0)?;
     }
     let (key, proof, response) = if text(call, "purpose", "verification")? {
         (
@@ -514,6 +602,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MODEL_TERMINAL_STATES",
         pyo3::types::PyFrozenSet::new(m.py(), super::TERMINAL_STATES)?,
     )?;
+    m.add_function(wrap_pyfunction!(admit_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_completion, m)?)?;
     m.add_function(wrap_pyfunction!(normal_finish_reason, m)?)?;
     m.add_function(wrap_pyfunction!(termination_reason, m)?)?;

@@ -52,7 +52,6 @@ trait Envelope: Receipt {
     type Steps;
     fn store(self) -> Self::Stored;
     fn identity(&self) -> usize;
-    fn list(&self) -> bool;
     fn host(&self, steps: &Self::Steps) -> Result<bool, Self::Error>;
     fn direct(&self) -> Result<bool, Self::Error>;
     fn empty_list(&self) -> Result<bool, Self::Error>;
@@ -157,8 +156,9 @@ impl<S> Walk<S> {
             let Some(values) = row.get(key)? else {
                 continue;
             };
-            let host = values.list() && matches!(source, Root) && values.host(steps)?;
-            let handler = values.list() && key == "outputs" && row.field("handlers")?.direct()?;
+            let host = values.is_list() && matches!(source, Root) && values.host(steps)?;
+            let handler =
+                values.is_list() && key == "outputs" && row.field("handlers")?.direct()?;
             values.visit_children(|v| {
                 push(
                     v,
@@ -219,9 +219,6 @@ impl<'a> Envelope for &'a Value {
     }
     fn identity(&self) -> usize {
         std::ptr::from_ref(*self) as usize
-    }
-    fn list(&self) -> bool {
-        self.is_array()
     }
     fn host(&self, steps: &Self::Steps) -> Result<bool, Self::Error> {
         Ok(steps.is_some_and(|v| std::ptr::eq(v, *self)))
@@ -316,9 +313,6 @@ impl<'py> Envelope for Bound<'py, PyAny> {
     }
     fn identity(&self) -> usize {
         self.as_ptr() as usize
-    }
-    fn list(&self) -> bool {
-        self.is_instance_of::<PyList>()
     }
     fn host(&self, steps: &Self::Steps) -> PyResult<bool> {
         self.is_instance(steps)

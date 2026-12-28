@@ -905,3 +905,34 @@ def test_native_workspace_tools_require_bound_grant(gateway, stream):
     reply = post(client, tools=tools, stream=stream)
     assert reply.status_code == 200 and "exec_command" in reply.text
     assert json.loads(calls[0].content)["tools"] == tools
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_native_followup_requires_one_output_per_proposal_before_charge(gateway, stream):
+    client, store, calls, reply, app = gateway
+    meta = store.binding.metadata
+    meta.update(generation=1, thread_id="original", runtime_attempt={"generation": 1, "host_attempt": 1})
+    first, second = [provider.tool_call(f"private-call-{n}") for n in (1, 2)]
+    reply["output"] = [first, second]
+    provider.mock(app, calls, lambda _: provider.reply(stream, reply))
+    assert post(client, stream=stream).status_code == 200
+    ledger_rows = meta["model_requests"] = json.loads(json.dumps(meta["model_requests"]))
+    [(key, original)] = ledger_rows.items()
+    assert len(original["sampling"]["pending"]) == 2
+    assert "private-call" not in json.dumps(original["sampling"])
+    reply.update(id="resp_2", output=[])
+    a, b = [
+        {"type": "function_call_output", "call_id": row["call_id"], "output": "denied"}
+        for row in (first, second)
+    ]
+    for invalid in ([], [first, a], [first, second, a, a], [a, first, second, b], [first, second, a, b, b],
+                    [{**first, "name":"update_plan"}, second, a, b],
+                    [{**first, "arguments":'{"x":1}'}, second, a, b],
+                    [{**first, "namespace":"other"}, second, a, b]):
+        assert post(client, stream=stream, input=invalid).status_code == 409
+    assert len(calls) == len(ledger_rows) == 1
+    assert ledger.get_model_wallet("71")["balance_units"] == 98
+    assert post(client, stream=stream, input=[first, second, b, a]).status_code == 200
+    assert len(calls) == len(ledger_rows) == 2
+    assert list(ledger_rows.values())[-1]["sampling"]["parent"] == key
+    assert ledger.get_model_wallet("71")["balance_units"] == 96

@@ -24,6 +24,7 @@ pub trait View: Clone {
     fn null(&self) -> Self;
     fn is_null(&self) -> bool;
     fn is_object(&self) -> bool;
+    fn is_list(&self) -> bool;
     fn is_string(&self) -> bool;
     fn string(&self) -> Option<&str>;
     fn truthy(&self) -> Result<bool, Self::Error>;
@@ -62,6 +63,9 @@ impl View for &Value {
     }
     fn is_null(&self) -> bool {
         Value::is_null(self)
+    }
+    fn is_list(&self) -> bool {
+        self.is_array()
     }
     fn is_object(&self) -> bool {
         Value::is_object(self)
@@ -149,7 +153,11 @@ impl View for Obj<'_> {
             legacy_tool_records _tool_records handler read_only ok side_effects run_id agent_run_id
             runtime business_completed error_code error validation_scope assignment_protocol
             business_success retryable verified receipt error_type exception_type failure_kind
-            success
+            properties required user_id tenant_id items allOf anyOf oneOf
+            success purpose verification_job_id verification_input_digest verification_version
+            verification_response verification_response_digest verification_batch_id job_id
+            input_digest inventory_job_id inventory_phase cost_units reconciled_response report_digest
+            verifier_version goal_digest evidence_digest response_digest hierarchy_digest call_id
         )
     }
     fn null(&self) -> Self {
@@ -157,6 +165,9 @@ impl View for Obj<'_> {
     }
     fn is_null(&self) -> bool {
         self.is_none()
+    }
+    fn is_list(&self) -> bool {
+        self.is_instance_of::<PyList>()
     }
     fn is_object(&self) -> bool {
         self.is_instance_of::<PyDict>()

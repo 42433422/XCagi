@@ -346,11 +346,14 @@ impl Client {
     }
 
     pub fn handshake(&self, workspace: bool) -> io::Result<bool> {
+        // Codex token_usage_replay.rs emits the prior turn's display snapshot
+        // after resume ACK. XCAGI meters the original model gateway receipt.
         let reply = self.call(
             "initialize",
             json!({
                 "clientInfo":{"name":"xcmax_runtime","title":"XCAGI","version":wire::PROTOCOL},
-                "capabilities":{"experimentalApi":workspace}
+                "capabilities":{"experimentalApi":workspace,
+                    "optOutNotificationMethods":["thread/tokenUsage/updated"]}
             }),
         )?;
         self.initialized()?;

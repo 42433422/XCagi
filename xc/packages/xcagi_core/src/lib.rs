@@ -17,8 +17,7 @@ pub mod actionable;
 pub mod admission;
 pub mod agent_thread;
 pub mod agent_turn;
-#[cfg(feature = "python")]
-mod arguments;
+pub mod arguments;
 pub mod attention;
 #[cfg(feature = "python")]
 mod audit;
@@ -60,10 +59,8 @@ pub mod executor;
 pub mod failure;
 #[cfg(feature = "python")]
 mod feedback;
-#[cfg(feature = "python")]
-mod goal_admission;
-#[cfg(feature = "python")]
-mod goal_receipts;
+pub mod goal_admission;
+pub mod goal_receipts;
 #[cfg(feature = "python")]
 mod hierarchy;
 pub mod history;

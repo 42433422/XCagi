@@ -321,6 +321,7 @@ async def test_pinned_cli_stream_resume_and_denied_approval(config, fake_runtime
     }
     assert all(
         m["params"]["capabilities"]["experimentalApi"] is False
+        and m["params"]["capabilities"]["optOutNotificationMethods"] == ["thread/tokenUsage/updated"]
         for m in messages
         if m.get("method") == "initialize"
     )

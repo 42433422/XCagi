@@ -213,3 +213,123 @@ fn plan_replay_requires_explicit_platform_consent() {
         (None, false, "")
     );
 }
+/// Codex core/src/session/turn.rs waits for the entire tool batch before
+/// sampling again. XCAGI persists only opaque keys, never tool arguments or
+/// outputs. The gateway has already validated every proposal and its usage.
+#[derive(Debug, PartialEq)]
+pub struct ToolBatch(pub Vec<[String; 2]>);
+
+impl ToolBatch {
+    fn signature<V: View>(
+        row: &V,
+        id: &str,
+        mut key: impl FnMut(&[&str]) -> Result<String, V::Error>,
+    ) -> Result<String, V::Error> {
+        key(&[
+            id,
+            row.field("namespace")?.string().unwrap_or_default(),
+            row.field("name")?.string().unwrap_or_default(),
+            row.field("arguments")?.string().unwrap_or_default(),
+        ])
+    }
+
+    pub fn settled<V: View>(
+        response: &V,
+        mut key: impl FnMut(&[&str]) -> Result<String, V::Error>,
+    ) -> Result<Self, V::Error> {
+        let mut ids = Vec::new();
+        if completion(response)?.is_none() {
+            response.field("output")?.any(|item| {
+                if item.field("type")?.string() == Some("function_call") {
+                    if let Some(id) = item.field("call_id")?.string() {
+                        ids.push([key(&[id])?, Self::signature(&item, id, &mut key)?]);
+                    }
+                }
+                Ok(false)
+            })?;
+        }
+        Ok(Self(ids))
+    }
+
+    /// Only correlate the current batch. Older history, text inside outputs
+    /// and a named host feedback message cannot fill an outstanding call.
+    /// Pairing proves transport continuity, never a successful business effect.
+    pub fn ready<V: View>(
+        &self,
+        input: &V,
+        mut key: impl FnMut(&[&str]) -> Result<String, V::Error>,
+    ) -> Result<bool, V::Error> {
+        use std::collections::HashMap;
+        if self.0.is_empty() {
+            return Ok(true);
+        }
+        let mut pending: HashMap<_, _> = self
+            .0
+            .iter()
+            .map(|[id, sig]| (id.as_str(), (sig.as_str(), 0u8)))
+            .collect();
+        if pending.len() != self.0.len() {
+            return Ok(false);
+        }
+        let conflict = input.any(|row| {
+            let kind = row.field("type")?;
+            if !matches!(
+                kind.string(),
+                Some("function_call" | "function_call_output")
+            ) {
+                return Ok(false);
+            }
+            let id = row.field("call_id")?;
+            let Some(id) = id.string() else {
+                return Ok(false);
+            };
+            let Some((signature, state)) = pending.get_mut(key(&[id])?.as_str()) else {
+                return Ok(false);
+            };
+            match (kind.string(), *state) {
+                (Some("function_call"), 0)
+                    if Self::signature(&row, id, &mut key)? == *signature =>
+                {
+                    *state = 1
+                }
+                (Some("function_call_output"), 1) => {
+                    let output = row.field("output")?;
+                    if !output.is_string() && !output.is_list() {
+                        return Ok(true);
+                    }
+                    *state = 2;
+                }
+                _ => return Ok(true),
+            }
+            Ok(false)
+        })?;
+        Ok(!conflict && pending.values().all(|(_, s)| *s == 2))
+    }
+}
+
+#[test]
+fn a_tool_turn_waits_for_each_original_result_exactly_once() {
+    use serde_json::json;
+    let response = json!({"status":"completed","output":[{"type":"function_call","call_id":"A","name":"read","arguments":"{}"},{"type":"function_call","call_id":"B","name":"list","arguments":"{}"}]});
+    let key = |parts: &[&str]| Ok(parts.join("#"));
+    let batch = ToolBatch::settled(&&response, key).unwrap();
+    let mut items = json!([{"type":"function_call","call_id":"A","name":"read","arguments":"{}"},{"type":"function_call","call_id":"B","name":"list","arguments":"{}"},
+        {"type":"function_call_output","call_id":"B","output":"denied"},{"type":"function_call_output","call_id":"A","output":[]}]);
+    assert!(batch.ready(&&items, key).unwrap());
+    for change in [
+        json!({"type":"function_call_output","call_id":"A"}),
+        json!({"type":"function_call_output","call_id":"B","output":"stale"}),
+        json!({"type":"message","content":"done"}),
+    ] {
+        items[3] = change;
+        assert!(!batch.ready(&&items, key).unwrap());
+    }
+    assert!(!batch.ready(&&json!([]), key).unwrap());
+    assert!(ToolBatch::settled(
+        &&json!({"status":"failed","output":response["output"]}),
+        key
+    )
+    .unwrap()
+    .0
+    .is_empty());
+}

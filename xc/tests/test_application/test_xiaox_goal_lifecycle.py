@@ -24,6 +24,7 @@ from tests.fixtures.xiaox_http_runtime import (
     fixture_goal_review,
     fixture_task_complexity,
     seed_pre_receipt_job,
+    use_model_transport,
 )
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
@@ -255,9 +256,11 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
             import httpx
             from fastapi.testclient import TestClient
 
-            from app.infrastructure.xiaox.model_gateway import MODEL_PATH
+            from tests.fixtures.xiaox_model_gateway import post
 
-            upstream = httpx.MockTransport(
+            app = state.servers[-1]
+            use_model_transport(
+                app,
                 lambda request: httpx.Response(
                     200,
                     json={
@@ -266,19 +269,14 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
                         "status": "completed",
                         "output": [],
                     },
-                )
-            )
-            app = state.servers[-1]
-            app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-                transport=upstream, **kwargs
+                ),
             )
             with TestClient(app) as client:
-                response = client.post(
-                    MODEL_PATH,
-                    headers={
-                        "authorization": f"Bearer {state.transports[-1].config.provider_token}"
-                    },
-                    json={"model": state.settings.route.model, "input": "read original receipts"},
+                response = post(
+                    client,
+                    auth_token=state.transports[-1].config.provider_token,
+                    model=state.settings.route.model,
+                    input="read original receipts",
                 )
             assert response.status_code == 502, response.text
         return "原客户已创建并通过独立读回核验。"
@@ -410,52 +408,41 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
             "runtime_status": "completed",
         },
     )
-    read = {
-        "call_id": "read-call",
-        "child_run_id": "read",
-        "child_task_id": "read-task",
-        "tool_id": "products",
-        "action": "query",
-        "params": {},
-        "read_only": True,
-        "state": read_state,
-        "receipt": {
-            "run_id": "read",
-            "task_id": "read-task",
-            "status": read_state,
-            "success": False,
-            "verified": False,
-            "outcome": "not_started" if read_state == "failed" else "unknown",
-        },
-    }
-    write = {
-        "call_id": "write-call",
-        "child_run_id": "write",
-        "child_task_id": "write-task",
-        "tool_id": "shipment",
-        "action": "create",
-        "params": {},
-        "read_only": False,
-        "state": "completed",
-        "receipt": {
-            "run_id": "write",
-            "task_id": "write-task",
-            "status": "completed",
-            "success": True,
-            "verified": True,
-            "verification": {
-                "status": "verified",
-                "accepted": True,
-                "checks": [
-                    {"status": "passed", "source": "tool", "evidence": {"effect_committed": True}}
-                ],
+
+    def child(name, tool_id, action, *, state, read_only, **evidence):
+        operation = {"tool_id": tool_id, "action": action, "params": {}}
+        return {
+            "call_id": f"{name}-call",
+            "child_run_id": name,
+            "child_task_id": f"{name}-task",
+            **operation,
+            "read_only": read_only,
+            "state": state,
+            "receipt": {
+                "run_id": name,
+                "task_id": f"{name}-task",
+                "status": state,
+                "success": state == "completed",
+                "verified": state == "completed",
+                **evidence,
             },
+            "fingerprint": canonical_digest(operation),
+        }
+
+    read = child(
+        "read", "products", "query", state=read_state, read_only=True,
+        outcome="not_started" if read_state == "failed" else "unknown",
+    )
+    write = child(
+        "write", "shipment", "create", state="completed", read_only=False,
+        verification={
+            "status": "verified",
+            "accepted": True,
+            "checks": [
+                {"status": "passed", "source": "tool", "evidence": {"effect_committed": True}}
+            ],
         },
-    }
-    for row in (read, write):
-        row["fingerprint"] = canonical_digest(
-            {key: row[key] for key in ("tool_id", "action", "params")}
-        )
+    )
     waiting = copy.deepcopy(write)
     waiting.update(state="waiting_approval")
     waiting["receipt"].update(status="waiting_approval", success=False, verified=False)

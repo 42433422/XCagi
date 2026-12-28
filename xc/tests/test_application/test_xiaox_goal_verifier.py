@@ -22,6 +22,25 @@ from tests.fixtures.xiaox_goal_review import review as review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 
+def _freeze_goals(verifier, kind, *sources, **contract_options):
+    run = verifier.run
+    run.metadata["runtime_goal_contract"] = build_goal_contract(run, **contract_options)
+    targets = sources or (run.message,)
+    verifier.freeze(*({"source": source, "kind": kind} for source in targets))
+    verifier.rows = []
+
+
+def _review_payload(request):
+    envelope = json.loads(request.content)
+    return json.loads(envelope["input"][1]["content"])
+
+
+def _refresh_digest(report):
+    report["report_digest"] = canonical_digest(
+        {key: value for key, value in report.items() if key != "report_digest"}
+    )
+
+
 def _verify_goals(verifier, *goals, **options):
     verifier.replies = [response(review(*goals, **options))]
     return verifier.verify()
@@ -94,9 +113,7 @@ def test_review_evidence_keeps_business_facts_without_duplicate_transport_metada
 
 def _review_reply(verifier, message, output, *, kind="reply"):
     verifier.run.message = message
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": message, "kind": "reply"})
-    verifier.rows = []
+    _freeze_goals(verifier, "reply")
     verifier.output = output
     return _verify_goals(verifier, goal(message, kind=kind, evidence_ids=["response"]))
 
@@ -130,13 +147,11 @@ def test_manual_plan_routes_are_bound_to_frozen_display_context(verifier, truste
     verifier.run.message = "给我查看待办列表的能力方案"
     verifier.run.metadata["runtime_requested_deliverable"] = "action_plan"
     entry = {"id": "pending", "kind": "page", "label": "待办", "breadcrumb": ["工作台"]}
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
-        verifier.run, context_evidence=[{"source": "desktop_navigation", "entries": [entry]}]
+    _freeze_goals(
+        verifier, "planned_action", context_evidence=[{"source": "desktop_navigation", "entries": [entry]}]
     )
-    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
     path = "设置 → 待办" if variant == "different_path" else "工作台 → 待办"
     verifier.output = f"从「{path}」查看当前账号的待办列表。只读，无需审批。"
-    verifier.rows = []
     reference = {
         **goal(
             verifier.run.message,
@@ -152,8 +167,7 @@ def test_manual_plan_routes_are_bound_to_frozen_display_context(verifier, truste
     }
     report = _verify_goals(verifier, reference)
     assert report["accepted"] is (variant == "visible"), report["feedback"]
-    body = json.loads(verifier.requests[0].content)
-    evidence = json.loads(body["input"][1]["content"])
+    evidence = _review_payload(verifier.requests[0])
     schema = evidence["output_schema"]["$defs"]
     assert evidence["desktop_navigation"] == [entry]
     assert "read" not in schema["GoalAssessment"]["properties"]["kind"]["enum"]
@@ -192,9 +206,7 @@ def test_business_plan_validates_current_contract_without_executing(
     if failure == "denied":
         verifier.run.metadata["xiaox_runtime"]["allowed_actions"] = ["customers.query"]
         verifier.run.metadata["runtime_allowed_actions"] = ["customers.query"]
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
-    verifier.rows = []
+    _freeze_goals(verifier, "planned_action")
     source = {
         **goal(verifier.run.message, kind="planned_action", evidence_ids=["response"]),
         "planned_calls": [
@@ -237,8 +249,7 @@ def test_business_plan_validates_current_contract_without_executing(
     report = _verify_goals(verifier, source)
     assert report["accepted"] is (not failure), report["feedback"]
     if failure == "denied":
-        envelope = json.loads(verifier.requests[0].content)
-        schema = json.loads(envelope["input"][1]["content"])["output_schema"]
+        schema = _review_payload(verifier.requests[0])["output_schema"]
         assert schema["$defs"]["PlannedToolCall"]["oneOf"] == [
             {"properties": {"tool_id": {"const": "customers"}, "action": {"enum": ["query"]}}}
         ]
@@ -253,9 +264,7 @@ def test_business_plan_validates_current_contract_without_executing(
         verifier.replies = [response(review(source))]
         assert verifier.verify()["accepted"] is False
         report.pop("plan_capabilities")
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        _refresh_digest(report)
         assert verifier.classify(report)[0] == "blocked"
 
 
@@ -282,9 +291,7 @@ def test_plan_catalog_auth_failure_preserves_unaccepted_receipt_without_model(
     verifier.run.metadata.update(
         runtime_context=context, runtime_requested_deliverable="action_plan"
     )
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
-    verifier.rows = []
+    _freeze_goals(verifier, "planned_action")
     report = verifier.verify()
     assert report["accepted"] is False
     assert report["error_code"] == "permission_denied"
@@ -440,10 +447,7 @@ def test_unknown_effect_inside_completed_receipt_blocks_goal_success(verifier):
 
 def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
     verifier.run.message = "确认first，再确认second"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze(
-        {"source": "确认first", "kind": "write"}, {"source": "再确认second", "kind": "write"}
-    )
+    _freeze_goals(verifier, "write", "确认first", "再确认second")
     verifier.rows = [receipt("first", read_only=False)]
     report = _verify_goals(
         verifier,
@@ -457,8 +461,7 @@ def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
 
 def test_query_cannot_be_write_completion_and_extra_write_is_not_ignored(verifier):
     verifier.run.message = "确认first"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "write"})
+    _freeze_goals(verifier, "write")
     verifier.rows = [receipt("first")]
     verifier.replies = [response(review(goal("确认first", kind="write")))]
     assert not verifier.verify()["accepted"]
@@ -480,7 +483,7 @@ def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
     report = _review_reply(verifier, "解释库存是什么意思", "库存是当前持有的货物数量。")
     assert report["mode"] == "reply" and report["accepted"]
     (request,) = verifier.requests
-    payload = json.loads(json.loads(request.content)["input"][1]["content"])
+    payload = _review_payload(request)
     assert payload["original_request"]["text"] == verifier.run.message
     assert payload["response"] == verifier.output
     assert verifier.classify(report, mode="business")[1]["reply_completed"]
@@ -493,7 +496,7 @@ def test_verifier_tells_model_to_merge_alternative_wording_into_one_reply_goal(v
         "以中文作答：以开头。",
     )
     assert report["accepted"]
-    rules = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])["rules"]
+    rules = _review_payload(verifier.requests[0])["rules"]
     assert any("替代" in rule for rule in rules)
 
 
@@ -503,7 +506,7 @@ def test_verifier_treats_code_answer_without_file_request_as_reply(verifier):
         "```python\nfrom collections import Counter\n```",
     )
     assert report["accepted"]
-    rules = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])["rules"]
+    rules = _review_payload(verifier.requests[0])["rules"]
     assert any("代码块本身就是交付" in rule for rule in rules)
 
 
@@ -547,16 +550,11 @@ def test_blocked_goal_review_diagnostics_are_not_chat_copy(verifier):
 
 def test_verifier_instructs_model_to_treat_text_requirements_as_reply_goals(verifier):
     verifier.run.message = "解释库存。每段以同一个字开头。"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze(
-        {"source": "解释库存", "kind": "reply"}, {"source": "每段以同一个字开头", "kind": "reply"}
-    )
-    verifier.rows = []
+    _freeze_goals(verifier, "reply", "解释库存", "每段以同一个字开头")
     verifier.output = "库：库存是当前持有的货物数量。\n\n库：入库会增加库存。"
 
     def evaluate_instructions(request):
-        messages = json.loads(request.content)["input"]
-        rules = json.loads(messages[1]["content"])["rules"]
+        rules = _review_payload(request)["rules"]
         is_reply_constraint = any("仅约束回复正文" in rule for rule in rules)
         verifier.replies.append(
             response(
@@ -614,9 +612,7 @@ def test_report_revalidation_rejects_tampered_verdict(verifier):
         goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
     )
     report["status"], report["accepted"] = "verified", True
-    report["report_digest"] = canonical_digest(
-        {key: value for key, value in report.items() if key != "report_digest"}
-    )
+    _refresh_digest(report)
     coverage = goal_report_coverage(
         verifier.run.metadata["runtime_goal_contract"], verifier.rows, verifier.output, [], report
     )
@@ -649,9 +645,7 @@ def test_non_attachment_review_veto_blocks_completion_and_delivery(
 
         # Previously accepted reports must not bypass the same delivery fence.
         report["status"], report["accepted"] = "verified", True
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        _refresh_digest(report)
     coverage = goal_report_coverage(
         verifier.run.metadata["runtime_goal_contract"], verifier.rows, verifier.output, [], report
     )
@@ -661,7 +655,7 @@ def test_non_attachment_review_veto_blocks_completion_and_delivery(
 def test_optional_reply_branches_are_one_goal_not_two_required_operations(verifier):
     report = _review_reply(verifier, "用英文解释库存；若用中文作答，可改为给出中文定义", "Inventory is the goods held by a business.")
     assert report["accepted"] and report["mode"] == "reply"
-    payload = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])
+    payload = _review_payload(verifier.requests[0])
     assert any("二选一" in rule and "任一" in rule for rule in payload["rules"])
 
 

@@ -1,5 +1,28 @@
 //! Like Codex state::try_claim_stage1_job, separate exhausted, delayed and
 //! runnable work. An XCAGI checkpoint never renews a spent attempt on new input.
+use crate::context::View;
+
+const REQUIRED_INPUTS: [&str; 3] = ["goal_digest", "evidence_digest", "response_digest"];
+const HIERARCHY: &str = "hierarchy_digest";
+
+pub fn reviewable(status: &str) -> bool {
+    !crate::task::TERMINAL.contains(&status) && !matches!(status, "paused" | "completed")
+}
+
+/// Compare the projected fields directly. An omitted optional hierarchy
+/// is different from one explicitly bound to null.
+pub fn same_input<V: View>(left: &V, right: &V) -> Result<bool, V::Error> {
+    for key in REQUIRED_INPUTS {
+        if !left.field(key)?.same(&right.field(key)?)? {
+            return Ok(false);
+        }
+    }
+    match (left.get(HIERARCHY)?, right.get(HIERARCHY)?) {
+        (Some(a), Some(b)) => a.same(&b),
+        (a, b) => Ok(a.is_none() && b.is_none()),
+    }
+}
+
 pub type Decision = (&'static str, &'static str);
 pub const ATTEMPT_LIMIT: u8 = 3;
 const EXHAUSTED: Decision = ("blocked", "goal_verification_budget_exhausted");
@@ -113,16 +136,12 @@ impl Schedule {
                 && (!spent()? || replay()?)
                 && !matches!(now, Some(t) if self.next_attempt_at > t)
         };
-        Ok(eligible
-            && ready()?
-            && !crate::task::TERMINAL.contains(&status)
-            && !matches!(status, "paused" | "completed")
-            && (compensation.is_none() || !spent()?))
+        Ok(eligible && ready()? && reviewable(status) && (compensation.is_none() || !spent()?))
     }
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::{register, review_input_identity, review_recovery, valid_recovery_time};
+pub(crate) use python::{register, review_recovery, valid_recovery_time};
 
 #[cfg(feature = "python")]
 mod python {
@@ -376,11 +395,11 @@ mod python {
     #[pyfunction]
     pub(crate) fn review_input_identity<'py>(source: &Row<'py>) -> PyResult<Row<'py>> {
         let identity = PyDict::new(source.py());
-        for key in ["goal_digest", "evidence_digest", "response_digest"] {
+        for key in REQUIRED_INPUTS {
             identity.set_item(key, source.get_item(key)?)?;
         }
-        if let Some(tree) = source.get_item("hierarchy_digest")? {
-            identity.set_item("hierarchy_digest", tree)?;
+        if let Some(tree) = source.get_item(HIERARCHY)? {
+            identity.set_item(HIERARCHY, tree)?;
         }
         Ok(identity)
     }
