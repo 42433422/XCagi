@@ -21,6 +21,43 @@ fn member<R: Receipt>(value: R, allowed: &[&str]) -> Result<bool, R::Error> {
     Ok(value.string().is_some_and(|s| allowed.contains(&s)))
 }
 
+// Codex session/turn.rs separates usage limits from model failures. Old hosts
+// can signal an outstanding hold or balance problem, never a current PASS.
+pub fn unavailable<R: Receipt>(
+    row: &R,
+    route: &R,
+    host: Option<impl FnOnce() -> Result<R, R::Error>>,
+) -> Result<bool, R::Error> {
+    if !row.field("route_identity")?.same(route)? {
+        return Ok(false);
+    }
+    let current = host.is_some();
+    if let Some(host) = host {
+        if !row.field("host_identity")?.same(&host()?)? {
+            return Ok(false);
+        }
+    }
+    if row.marked("pending_request_id")? {
+        return Ok(true);
+    }
+    if current && !row.field("state")?.equals("failed")? {
+        return Ok(false);
+    }
+    let code = row.field("error_code")?;
+    code.hash_check()?;
+    Ok(match code.string() {
+        Some("runtime_model_quota_exhausted" | "runtime_model_account_overdue") => true,
+        Some(
+            "runtime_model_request_conflict"
+            | "runtime_model_rate_limited"
+            | "runtime_model_gateway_unavailable"
+            | "runtime_qualification_receipt_pending"
+            | "runtime_qualification_receipt_unknown",
+        ) => current,
+        _ => false,
+    })
+}
+
 pub fn market_route<R: Meter + Receipt>(
     snapshot: &R,
     version: &str,
@@ -175,6 +212,14 @@ mod python {
     }
 
     #[pyfunction]
+    fn route_setup_unavailable<'py>(
+        row: &Row<'py>,
+        route: &Obj<'py>,
+        host: Option<&Obj<'py>>,
+    ) -> PyResult<bool> {
+        super::unavailable(row.as_any(), route, host.map(|f| move || f.call0()))
+    }
+    #[pyfunction]
     fn market_route_contract<'py>(
         snapshot: &Row<'py>,
         version: &str,
@@ -214,6 +259,7 @@ mod python {
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::ledger::host::register(m)?;
+        m.add_function(wrap_pyfunction!(route_setup_unavailable, m)?)?;
         m.add_function(wrap_pyfunction!(market_route_contract, m)?)?;
         m.add_function(wrap_pyfunction!(qualification_superseded, m)?)?;
         m.add_function(wrap_pyfunction!(qualification_probe, m)?)?;

@@ -108,6 +108,41 @@ pub fn audit<K, V: Record + Receipt>(
     Ok(route.map(|value| (value, inventory_seen)))
 }
 
+/// Missing authorization history falls back only to the original primary.
+pub fn authorized<V: Receipt>(config: &V, route: &V) -> Result<bool, V::Error> {
+    let Some(routes) = config.get("authorized_model_routes")? else {
+        return config.field("route_identity")?.same(route);
+    };
+    let mut found = false;
+    let valid = routes.is_list()
+        && routes.every(|v| {
+            found |= v.same(route)?;
+            Ok(v.is_string())
+        })?;
+    Ok(found && valid)
+}
+
+/// A validated incomplete judgment is a negative sample. Missing provenance
+/// remains unobserved, even on a blocked execution.
+pub fn outcome<V: Receipt>(
+    positive: bool,
+    coverage: &V,
+    review: &V,
+    valid: impl FnOnce() -> Result<bool, V::Error>,
+) -> Result<Option<bool>, V::Error> {
+    if positive {
+        return Ok(coverage.marked("completed")?.then_some(true));
+    }
+    let failed = review.is_object()
+        && valid()?
+        && (review
+            .field("goals")?
+            .any(|g| g.field("status")?.equals("unmet"))?
+            || review.marked("violations")?
+            || review.marked("uncovered_sources")?);
+    Ok(failed.then_some(false))
+}
+
 /// A failed final attempt cannot inherit an earlier review.
 pub fn reviewed_response<V: Receipt>(last: &V) -> Result<Option<V>, V::Error> {
     if last.field("state")?.string() == Some("reviewed")
@@ -143,6 +178,15 @@ fn mixed_routes_and_unobserved_histories_are_not_feedback() {
     };
     assert!(check(&a).is_some());
     assert!(check(&b).is_none());
+    let route = &a["route_identity"];
+    assert!(authorized(&&a, &route).unwrap());
+    assert!(!authorized(&&json!({"authorized_model_routes":[route,null]}), &route).unwrap());
+    let gap = &json!({"goals":[{"status":"unmet"}]});
+    assert_eq!(outcome(false, &gap, &gap, || Ok(false)).unwrap(), None);
+    assert_eq!(
+        outcome(false, &gap, &gap, || Ok(true)).unwrap(),
+        Some(false)
+    );
     assert_eq!(pass_rate([].into_iter()), None);
     assert_eq!(pass_rate([false].into_iter()), Some(0.0));
 }
@@ -173,6 +217,14 @@ mod python {
         version: &Value<'py>,
         digest: &Value<'py>,
     ) -> PyResult<Option<Evidence<'py>>> {
+        if let Some(calls) = runtime.get_item(intern!(runtime.py(), "calls"))? {
+            let Ok(calls) = calls.cast::<PyDict>() else {
+                return Ok(None);
+            };
+            if calls.len() > 1024 || !calls.iter().all(|(_, c)| c.is_instance_of::<PyDict>()) {
+                return Ok(None);
+            }
+        }
         let Some(requests) = child(runtime, "model_requests")? else {
             return Ok(None);
         };
@@ -212,6 +264,9 @@ mod python {
         else {
             return Ok(None);
         };
+        if !super::authorized(&dict_field!(runtime, "runtime_config"), &route)? {
+            return Ok(None);
+        }
         let attempts = dict_field!(report, "attempts");
         let attempts = attempts.cast::<PyList>()?;
         if attempts.is_empty() || !attempts.iter().all(|a| a.is_instance_of::<PyDict>()) {
@@ -224,6 +279,48 @@ mod python {
         let raw = responses.get_item(id)?;
         let Some(raw) = raw else { return Ok(None) };
         Ok(Some((route, positive, inventory_seen, raw.cast_into()?)))
+    }
+
+    #[pyfunction]
+    fn feedback_identity(job: &Row<'_>, report: &Row<'_>, identity: &Row<'_>) -> PyResult<bool> {
+        if !crate::permission::execution_scope_matches(job, identity)? {
+            return Ok(false);
+        }
+        for key in ["goal_digest", "evidence_digest", "response_digest"] {
+            if report
+                .call_method1("get", (key,))?
+                .ne(identity.as_any().get_item(key)?)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[pyfunction]
+    fn feedback_outcome(
+        positive: bool,
+        coverage: &Row<'_>,
+        review: &Value<'_>,
+        valid: &Value<'_>,
+    ) -> PyResult<Option<bool>> {
+        super::outcome(positive, coverage.as_any(), review, || {
+            valid.call0()?.is_truthy()
+        })
+    }
+
+    #[pyfunction]
+    fn feedback_scores<'py>(observations: &Row<'py>) -> PyResult<Row<'py>> {
+        let scores = PyDict::new(observations.py());
+        for (route, row) in observations {
+            if row.get_item("observed")?.is_truthy()? && row.get_item("samples")?.ge(5)? {
+                let rate = row.get_item("pass_rate")?;
+                if !rate.is_none() {
+                    scores.set_item(route, rate)?;
+                }
+            }
+        }
+        Ok(scores)
     }
 
     /// Only complete, authorized observations enter the denominator. An empty
@@ -248,6 +345,9 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(feedback_identity, m)?)?;
+        m.add_function(wrap_pyfunction!(feedback_outcome, m)?)?;
+        m.add_function(wrap_pyfunction!(feedback_scores, m)?)?;
         m.add_function(wrap_pyfunction!(feedback_rates, m)?)?;
         m.add_function(wrap_pyfunction!(feedback_evidence, m)?)
     }

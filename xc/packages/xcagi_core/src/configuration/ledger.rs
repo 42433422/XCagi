@@ -15,6 +15,94 @@ pub const CHECKS: [&str; 8] = [
     "forced_compaction_restart_same_task_no_replay",
     "multi_step_restart_continuation",
 ];
+
+pub type Admission<R> = Result<Vec<R>, &'static str>;
+
+/// Only the original local observations can upgrade a route. Keep host and
+/// evidence reads lazy: invalid routes never trigger I/O, and an old certificate
+/// must still prove every earlier check before a paid upgrade may be scheduled.
+pub fn qualify<R: super::Journal + crate::verification::Report>(
+    receipt: &R,
+    route: &str,
+    version: &str,
+    transport: &str,
+    host: impl FnOnce() -> Result<R, R::Error>,
+    lookup: impl Fn(&R, &R) -> Result<Option<R>, R::Error>,
+    read: impl Fn(R, R) -> Result<R, R::Error>,
+) -> Result<Admission<R>, R::Error> {
+    const INVALID: &str = "Exact route has not passed independent runtime qualification";
+    const MISSING: &str = "Runtime qualification evidence digests are missing";
+    let checks = receipt.field("checks")?;
+    let refs = receipt.field("evidence_refs")?;
+    let (last, prior) = CHECKS.split_last().unwrap();
+    if !receipt.text("schema", "xcmax.runtime-qualification.v1")?
+        || !receipt.text("route_identity", route)?
+        || !receipt.text("codex_version", version)?
+        || !receipt.text("runtime_transport", transport)?
+        || !receipt.text("model_kind", "real")?
+        || !refs.is_list()
+        || !refs.every(|v| Ok(v.is_string() && v.nonblank()?))?
+        || !checks.is_object()
+    {
+        return Ok(Err(INVALID));
+    }
+    for check in prior {
+        if !checks.text(check, "PASS")? {
+            return Ok(Err(INVALID));
+        }
+    }
+    if !receipt.field("host_identity")?.same(&host()?)? {
+        return Ok(Err("host"));
+    }
+    let digests = receipt.field("evidence_sha256")?;
+    let mut files: Vec<(R, R)> = Vec::new();
+    if !(1..=8).contains(&digests.fields())
+        || refs.any(|path| {
+            if files.len() >= digests.fields() {
+                return Ok(true);
+            }
+            for (other, _) in &files {
+                if other.same(&path)? {
+                    return Ok(true);
+                }
+            }
+            let Some(hash) = lookup(&digests, &path)? else {
+                return Ok(true);
+            };
+            files.push((path, hash));
+            Ok(false)
+        })?
+        || files.len() != digests.fields()
+    {
+        return Ok(Err(MISSING));
+    }
+    let mut evidence = Vec::with_capacity(files.len());
+    for (path, hash) in files {
+        let data = read(path, hash)?;
+        const MISMATCH: &str = "Runtime qualification evidence binding mismatch";
+        if !data.text("schema", "xcmax.runtime-qualification-evidence.v1")? || !data.yes("ok")? {
+            return Ok(Err(MISMATCH));
+        }
+        for key in [
+            "route_identity",
+            "host_identity",
+            "codex_version",
+            "runtime_transport",
+            "checks",
+        ] {
+            if !data.field(key)?.same(&receipt.field(key)?)? {
+                return Ok(Err(MISMATCH));
+            }
+        }
+        evidence.push(data);
+    }
+    Ok(match checks.get(last)? {
+        None => Err("upgrade"),
+        Some(v) if v.equals("PASS")? => Ok(evidence),
+        _ => Err(INVALID),
+    })
+}
+
 pub const MAX_CALLS: usize = 64;
 type Call = (String, String, i64, i64);
 
@@ -251,7 +339,32 @@ pub(super) mod host {
             Ok(checks)
         }
     }
+    #[pyfunction]
+    fn qualification_evidence<'py>(
+        receipt: &Bound<'py, PyAny>,
+        route: &str,
+        version: &str,
+        transport: &str,
+        host: &Bound<'py, PyAny>,
+        read: &Bound<'py, PyAny>,
+    ) -> PyResult<(&'static str, Vec<Bound<'py, PyAny>>)> {
+        Ok(
+            match qualify(
+                receipt,
+                route,
+                version,
+                transport,
+                || host.call0(),
+                |map, key| map.cast::<PyDict>()?.get_item(key),
+                |path, hash| read.call1((path, hash)),
+            )? {
+                Ok(rows) => ("", rows),
+                Err(reason) => (reason, vec![]),
+            },
+        )
+    }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(qualification_evidence, m)?)?;
         m.add("QUALIFICATION_CHECKS", PyTuple::new(m.py(), CHECKS)?)?;
         m.add("MAX_PROBE_CALLS", MAX_CALLS)?;
         m.add_class::<Ledger>()
@@ -293,4 +406,47 @@ fn independent_replay_checks_order_and_restart_identity() {
         recovery["second_process_id"] = pid;
         assert!(!checks(&proof, &recovery)[7]);
     }
+}
+
+#[test]
+fn upgrade_requires_bound_observations_even_before_the_last_check() {
+    use serde_json::json;
+    let mut row = json!({"schema":"xcmax.runtime-qualification.v1", "model_kind":"real",
+        "host_identity":"h", "route_identity":"r","runtime_transport":"t","codex_version":"v",
+        "evidence_refs":["a"],"evidence_sha256":{"a":"hash"},"checks":{}});
+    for key in &CHECKS[..CHECKS.len() - 1] {
+        row["checks"][key] = "PASS".into();
+    }
+    let examine = |row: &Value, host: &str| {
+        let mut observation = row.clone();
+        observation["schema"] = "xcmax.runtime-qualification-evidence.v1".into();
+        observation["ok"] = true.into();
+        observation["host_identity"] = host.into();
+        qualify(
+            &row,
+            "r",
+            "v",
+            "t",
+            || Ok(&row["host_identity"]),
+            |map, key| Ok(map.get(key.as_str().unwrap())),
+            |path, hash| {
+                assert_eq!((path, hash), (&json!("a"), &json!("hash")));
+                Ok(&observation)
+            },
+        )
+        .unwrap()
+        .map(|items| items.len())
+    };
+    assert_eq!(
+        examine(&row, "other"),
+        Err("Runtime qualification evidence binding mismatch")
+    );
+    assert_eq!(examine(&row, "h"), Err("upgrade"));
+    row["checks"][CHECKS.last().unwrap()] = "PASS".into();
+    assert_eq!(examine(&row, "h"), Ok(1));
+    row["evidence_refs"] = json!(["a", "a"]);
+    assert_eq!(
+        examine(&row, "h"),
+        Err("Runtime qualification evidence digests are missing")
+    );
 }

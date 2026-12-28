@@ -14,7 +14,14 @@ from typing import Any, TypedDict
 
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
-from xcagi_core import feedback_evidence, feedback_rates
+from xcagi_core import (
+    feedback_evidence,
+    feedback_identity,
+    feedback_outcome,
+    feedback_rates,
+    feedback_scores,
+    route_setup_unavailable,
+)
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
@@ -30,8 +37,10 @@ from app.application.agent_runtime.goal_admission import (
     validate_saved_review_segments,
 )
 from app.application.agent_runtime.goal_verification_task import (
-    _identity,
+    _current_rows,
+    _review_snapshot,
     file_citation_catalogue,
+    report_intact,
     resolve_file_citations,
     verbatim_blocks,
 )
@@ -39,8 +48,6 @@ from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_
 from app.db.models.agent import AgentRunRecord
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
-    goal_answers,
-    goal_evidence_snapshot,
     goal_report_coverage,
     runtime_file_evidence,
     valid_compensation_review,
@@ -154,9 +161,6 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
     report = run.metadata.get("runtime_goal_verification")
     if not isinstance(metadata, dict) or not isinstance(job, dict) or not isinstance(report, dict):
         return None
-    calls = metadata.get("calls", {})
-    if not isinstance(calls, dict) or len(calls) > 1024 or not all(isinstance(c, dict) for c in calls.values()):
-        return None
     evidence = feedback_evidence(
         metadata, job, report, run.status, run.metadata.get(INVENTORY_KEY), VERIFIER_VERSION, canonical_digest
     )
@@ -166,50 +170,23 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
     contract = run.metadata["runtime_goal_contract"]
     if has_inventory or contract.get("obligations"):
         require_goal_inventory(run)
-    config = metadata.get("runtime_config") or {}
-    authorized = config.get("authorized_model_routes", [config.get("route_identity")])
-    if (
-        not isinstance(authorized, list)
-        or not all(isinstance(item, str) for item in authorized)
-        or route not in authorized
-    ):
-        return None
-    rows = [{"call_id": key, **row} for key, row in calls.items()]
+    rows = _current_rows(metadata)
     if not all(map(receipt_verified, rows)):
         return None
     output = job.get("output")
-    if (
-        not isinstance(output, str)
-        or not output.strip()
-        or report.get("report_digest")
-        != canonical_digest({key: value for key, value in report.items() if key != "report_digest"})
-    ):
+    if not isinstance(output, str) or not output.strip() or not report_intact(report):
         return None
-    identity = _identity(run, rows, output)
-    if any(job.get(key) != value for key, value in identity.items()) or any(
-        report.get(key) != identity[key]
-        for key in ("goal_digest", "evidence_digest", "response_digest")
-    ):
+    identity, snapshot = _review_snapshot(run, rows, output)
+    if not feedback_identity(job, report, identity):
         return None
-    answers = goal_answers(run)
-    snapshot = goal_evidence_snapshot(contract, rows, output, answers)
     if not _recorded_review(metadata, job, report, contract, snapshot, output, raw):
         return None
-    coverage = goal_report_coverage(contract, rows, output, answers, report)
-    if positive:
-        return (route, True) if coverage["completed"] else None
+    coverage = goal_report_coverage(contract, rows, output, snapshot["answers"], report)
     review = report.get("review")
-    if (
-        isinstance(review, dict)
-        and valid_compensation_review(review, contract, snapshot, output)
-        and (
-            any(goal["status"] == "unmet" for goal in review["goals"])
-            or review["violations"]
-            or review["uncovered_sources"]
-        )
-    ):
-        return route, False
-    return None
+    observed = feedback_outcome(
+        positive, coverage, review, lambda: valid_compensation_review(review, contract, snapshot, output)
+    )
+    return None if observed is None else (route, observed)
 
 
 def model_quality_feedback(
@@ -310,33 +287,6 @@ class RoutingScope:
     mod_id: str
 
 
-def _route_setup_unavailable(settings: RuntimeSettings, attempt: dict[str, Any]) -> bool:
-    """Exclude a bound failed setup without resolving or replaying its original request."""
-    route = settings.route
-    assert route is not None
-    if (
-        attempt.get("route_identity") != route.identity
-        or attempt.get("host_identity") != qualification_host_identity()
-    ):
-        return False
-    # The journal belongs to this account, model configuration and host. A pending
-    # qualification request is not a business run, and excluding its route from
-    # NEW tasks neither proves its outcome nor releases its original wallet hold.
-    return bool(attempt.get("pending_request_id")) or (
-        attempt.get("state") == "failed"
-        and attempt.get("error_code")
-        in {
-            "runtime_model_quota_exhausted",
-            "runtime_model_account_overdue",
-            "runtime_model_request_conflict",
-            "runtime_model_rate_limited",
-            "runtime_model_gateway_unavailable",
-            "runtime_qualification_receipt_pending",
-            "runtime_qualification_receipt_unknown",
-        }
-    )
-
-
 def account_task_routes(
     owner: str,
     settings: RuntimeSettings,
@@ -383,7 +333,7 @@ def account_task_routes(
         attempt = read_qualification_attempt(
             settings.qualification_file.with_name("setup-attempt.json"), settings.qualification_file
         )
-        unavailable = _route_setup_unavailable(settings, attempt)
+        unavailable = route_setup_unavailable(attempt, route.identity, qualification_host_identity)
         if not attempt:
             # An upgrade invalidates a PASS, but it does not top up the provider
             # or settle a pending hold. Only use the last same-account refusal to
@@ -395,10 +345,7 @@ def account_task_routes(
             )
             if last:
                 prior = read_qualification_attempt(last, last.with_name("qualification.json"))
-                unavailable = prior.get("route_identity") == route.identity and (
-                    bool(prior.get("pending_request_id"))
-                    or prior.get("error_code") in {"runtime_model_quota_exhausted", "runtime_model_account_overdue"}
-                )
+                unavailable = route_setup_unavailable(prior, route.identity, None)
     cold = None
     primary_fallbacks: list[RuntimeSettings] = []
     discovery = FailoverDiscovery(
@@ -418,7 +365,7 @@ def account_task_routes(
                 attempt_path = candidate.qualification_file.with_name("setup-attempt.json")
                 if attempt_path.exists():
                     attempt = read_qualification_attempt(attempt_path, candidate.qualification_file)
-                    if _route_setup_unavailable(candidate, attempt):
+                    if route_setup_unavailable(attempt, candidate.route.identity, qualification_host_identity):
                         continue
                 if unavailable and not attempt_path.exists() and cold is None:
                     # Stage a cold route for the explicit diagnostic only.
@@ -475,13 +422,7 @@ def account_task_routes(
                     candidate.route.identity for candidate in candidates if candidate.route
                 ],
             )
-            quality_scores = {
-                identity: observation["pass_rate"]
-                for identity, observation in observations.items()
-                if observation["observed"]
-                and observation["samples"] >= 5
-                and observation["pass_rate"] is not None
-            }
+            quality_scores = feedback_scores(observations)
         select = router.select_qualified if diagnostic else router.select_authorized
         selected = select(
             routing_request, candidates, quality_scores=quality_scores

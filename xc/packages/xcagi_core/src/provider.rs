@@ -3,6 +3,7 @@
 //! provider identity, settlement and fresh authorization before tool release.
 use crate::stream::delta_channel;
 mod responses;
+pub mod routing;
 pub use responses::Responses;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -807,6 +808,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::routing::python::register(m)?;
         m.add_class::<PyGatewayAttempts>()?;
         m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
         m.add_class::<EventSequence>()

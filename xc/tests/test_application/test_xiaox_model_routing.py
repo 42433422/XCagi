@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -26,9 +27,8 @@ from tests.test_application.test_xiaox_model_gateway import post
 
 @pytest.fixture(autouse=True)
 def routing_config(monkeypatch):
-    monkeypatch.delenv("FHD_MODEL_ROUTING_ENABLED", raising=False)
-    monkeypatch.delenv("FHD_MODEL_SMALL", raising=False)
-    monkeypatch.delenv("FHD_MODEL_LARGE", raising=False)
+    for name in ("FHD_MODEL_ROUTING_ENABLED", "FHD_MODEL_SMALL", "FHD_MODEL_LARGE"):
+        monkeypatch.delenv(name, raising=False)
     reset_model_router()
     yield
     reset_model_router()
@@ -68,7 +68,23 @@ def _pending_code(expired):
     return "runtime_qualification_receipt_unknown" if expired else "runtime_qualification_receipt_pending"
 
 
-def _pending_journal(settings, *, key="a" * 32, expired=None):
+_REQUEST_ID = "a" * 32
+_RECEIPT_PATH = "/api/llm/chat/requests/" + _REQUEST_ID
+
+
+def _receipt_calls(account, start):
+    return [(c.method, c.url.path) for c in account.calls[start:] if "/chat/requests/" in c.url.path]
+
+
+@contextmanager
+def _preserve_setup(account, *paths, attempts=2):
+    originals = {path: path.read_bytes() for path in paths}
+    yield len(account.calls)
+    assert {path: path.read_bytes() for path in paths} == originals
+    assert len(account.attempts) == attempts
+
+
+def _pending_journal(settings, *, key=_REQUEST_ID, expired=None):
     journal = settings.qualification_file.with_name("setup-attempt.json")
     attempt = json.loads(journal.read_text())
     attempt.update(
@@ -81,6 +97,19 @@ def _pending_journal(settings, *, key="a" * 32, expired=None):
         attempt["pending_receipt_until"] = 0 if expired else 10_000_000_000
     journal.write_text(json.dumps(attempt))
     return journal
+
+
+def _restrict_backup(monkeypatch, restriction, alternate):
+    if restriction == "pinned":
+        _pin_model(monkeypatch, "team-model")
+    elif restriction == "disabled":
+        monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "0")
+        reset_model_router()
+    elif restriction == "unqualified":
+        alternate.qualification_file.write_text("{}")
+    else:
+        assert restriction == "stale_alternate"
+        expire_qualification(alternate)
 
 
 def _check_unsettled_routes(qualify, code):
@@ -188,16 +217,23 @@ def test_nonfinite_model_routing_counts_use_existing_defaults(tmp_path, literal)
     assert (request.tool_count, request.conversation_history_len) == (0, 0)
 
 
-def test_capability_filter_records_original_primary_switch(account, monkeypatch):
-    primary, alternate, _ = qualified_routes(account, monkeypatch)
-    original_capabilities = type(primary).qualification_capabilities
+def _vision_capabilities(monkeypatch, primary, allowed, *, deny_others=False):
+    original = type(primary).qualification_capabilities
 
     def capabilities(settings):
-        matrix = original_capabilities(settings)
-        matrix["vision"] = "PASS" if settings.route.identity == alternate.route.identity else "FAIL"
+        matrix = original(settings)
+        if allowed and settings.route.identity == allowed.route.identity:
+            matrix["vision"] = "PASS"
+        elif deny_others:
+            matrix["vision"] = "FAIL"
         return matrix
 
     monkeypatch.setattr(type(primary), "qualification_capabilities", capabilities)
+
+
+def test_capability_filter_records_original_primary_switch(account, monkeypatch):
+    primary, alternate, _ = qualified_routes(account, monkeypatch)
+    _vision_capabilities(monkeypatch, primary, alternate, deny_others=True)
     router = get_model_router()
     before = router.status()["primary_changes"]
     assert (
@@ -226,40 +262,23 @@ def test_capability_matching_uses_existing_evidence_without_new_probe(account, m
     "body,required",
     [
         (
-            {
-                "input": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "input_image", "image_url": "data:image/png;base64,fixture"}
-                        ],
-                    }
-                ]
-            },
+            {"input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,fixture"}
+            ]}]},
             ("vision",),
         ),
         (
-            {
-                "text": {
-                    "format": {
-                        "type": "json_schema",
-                        "name": "fixture",
-                        "schema": {"type": "object"},
-                    }
-                }
-            },
+            {"text": {"format": {
+                "type": "json_schema", "name": "fixture", "schema": {"type": "object"}
+            }}},
             ("schema",),
         ),
         (
-            {
-                "tools": [
-                    {
-                        "type": "function",
-                        "name": "mcp__xcmax__execute_action",
-                        "parameters": {"type": "object"},
-                    }
-                ]
-            },
+            {"tools": [{
+                "type": "function",
+                "name": "mcp__xcmax__execute_action",
+                "parameters": {"type": "object"},
+            }]},
             ("tools",),
         ),
     ],
@@ -428,36 +447,31 @@ def test_new_task_can_use_qualified_backup_after_confirmed_provider_refusal(
 
 
 def _pending_primary(account, monkeypatch):
-    account.pending_request_id = "a" * 32
+    _, alternate, discovery = qualified_routes(account, monkeypatch)
+    account.pending_request_id = _REQUEST_ID
     account.receipt = {"client_request_id": account.pending_request_id, "state": "settling"}
-    return _refuse_new_primary_revision(
-        account, monkeypatch, error_code="runtime_qualification_receipt_pending"
-    )
+    failed = _refuse_new_primary_revision(account, monkeypatch, error_code=_pending_code(False))
+    return failed, alternate, discovery, failed.qualification_file.with_name("setup-attempt.json")
 
 
 @pytest.mark.parametrize("expired", [False, True])
 def test_independent_new_task_ignores_old_probe_and_preserves_original(
     account, monkeypatch, expired
 ):
-    _, alternate, discovery = qualified_routes(account, monkeypatch)
-    failed = _pending_primary(account, monkeypatch)
-    journal = failed.qualification_file.with_name("setup-attempt.json")
+    failed, alternate, discovery, journal = _pending_primary(account, monkeypatch)
     if expired:
         attempt = json.loads(journal.read_text())
         attempt["pending_receipt_until"] = 0
         journal.write_text(json.dumps(attempt))
-    original = journal.read_bytes()
-    calls = len(account.calls)
-    request = RoutingRequest("查市场商品数量和客户交付中心统计")
-    staged = _task_routes(qualify=False, routing_request=request)
-    assert set(staged.authorized_route_identities()) == {failed.route.identity, alternate.route.identity}
-    frozen = _route_snapshot(staged)
-    discovery.side_effect = AssertionError("A frozen task must not rediscover models")
-    resumed = _task_routes(qualify=False, previous=frozen, routing_request=request)
-    assert resumed.authorized_route_identities() == staged.authorized_route_identities()
-    assert len(account.attempts) == 3
-    assert journal.read_bytes() == original
-    assert not any("/chat/requests/" in call.url.path for call in account.calls[calls:])
+    with _preserve_setup(account, journal, attempts=3) as calls:
+        request = RoutingRequest("查市场商品数量和客户交付中心统计")
+        staged = _task_routes(qualify=False, routing_request=request)
+        assert set(staged.authorized_route_identities()) == {failed.route.identity, alternate.route.identity}
+        frozen = _route_snapshot(staged)
+        discovery.side_effect = AssertionError("A frozen task must not rediscover models")
+        resumed = _task_routes(qualify=False, previous=frozen, routing_request=request)
+        assert resumed.authorized_route_identities() == staged.authorized_route_identities()
+    assert not _receipt_calls(account, calls)
     _assert_route_blocked(_pending_code(expired), previous=failed.route.runtime_identity())
     assert json.loads(journal.read_text())["pending_request_id"] == account.pending_request_id
     assert len(account.attempts) == 3
@@ -465,20 +479,10 @@ def test_independent_new_task_ignores_old_probe_and_preserves_original(
 
 @pytest.mark.parametrize("restriction", ["pinned", "disabled", "stale_alternate"])
 def test_unsettled_primary_does_not_relax_new_task_authorization(account, monkeypatch, restriction):
-    _, alternate, _ = qualified_routes(account, monkeypatch)
-    failed = _pending_primary(account, monkeypatch)
-    journal = failed.qualification_file.with_name("setup-attempt.json")
-    original = journal.read_bytes()
-    if restriction == "pinned":
-        _pin_model(monkeypatch, "team-model")
-    elif restriction == "disabled":
-        monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "0")
-        reset_model_router()
-    else:
-        expire_qualification(alternate)
-    _check_unsettled_routes(True, "runtime_qualification_receipt_pending")
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 3
+    _, alternate, _, journal = _pending_primary(account, monkeypatch)
+    with _preserve_setup(account, journal, attempts=3):
+        _restrict_backup(monkeypatch, restriction, alternate)
+        _check_unsettled_routes(True, "runtime_qualification_receipt_pending")
 
 
 @pytest.mark.parametrize("blocked_primary", [False, True])
@@ -488,12 +492,10 @@ def test_old_probe_cannot_change_new_pool(
     primary, alternate, _ = qualified_routes(account, monkeypatch)
     failed, healthy = (primary, alternate) if blocked_primary else (alternate, primary)
     journal = _pending_journal(failed)
-    original = journal.read_bytes()
-    monkeypatch.setenv("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", "0")
-    staged = _task_routes(qualify=False, routing_request=RoutingRequest("你好"))
-    assert set(staged.authorized_route_identities()) == {healthy.route.identity, failed.route.identity}
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 2
+    with _preserve_setup(account, journal):
+        monkeypatch.setenv("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", "0")
+        staged = _task_routes(qualify=False, routing_request=RoutingRequest("你好"))
+        assert set(staged.authorized_route_identities()) == {healthy.route.identity, failed.route.identity}
 
 
 @pytest.mark.parametrize("backup_state", ["missing", "pending"])
@@ -508,36 +510,23 @@ def test_unsettled_primary_without_eligible_backup_blocks_new_task(
     for index, settings in enumerate(unavailable):
         _pending_journal(settings, key=("a" if index == 0 else "b") * 32, expired=False)
         settings.require_qualified()  # The original PASS still exists.
-    account.receipt = {"client_request_id": "a" * 32, "state": "settling"}
-    originals = {
-        path: path.read_bytes()
-        for settings in (primary, alternate)
-        for path in (
-            settings.qualification_file,
-            settings.qualification_file.with_name("setup-attempt.json"),
-        )
-    }
-    calls = len(account.calls)
-    monkeypatch.setenv("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", "0")
-    _check_unsettled_routes(qualify, "runtime_qualification_receipt_pending")
-    assert {path: path.read_bytes() for path in originals} == originals
-    assert len(account.attempts) == 2
+    account.receipt = {"client_request_id": _REQUEST_ID, "state": "settling"}
+    paths = [
+        path for route in (primary, alternate)
+        for path in (route.qualification_file, route.qualification_file.with_name("setup-attempt.json"))
+    ]
+    with _preserve_setup(account, *paths) as calls:
+        monkeypatch.setenv("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", "0")
+        _check_unsettled_routes(qualify, _pending_code(False))
     assert all(call.method == "GET" for call in account.calls[calls:])
-    receipt_calls = [call for call in account.calls[calls:] if "/chat/requests/" in call.url.path]
-    assert [(call.method, call.url.path) for call in receipt_calls] == (
-        [("GET", "/api/llm/chat/requests/" + "a" * 32)] if qualify else []
-    )
+    assert _receipt_calls(account, calls) == ([("GET", _RECEIPT_PATH)] if qualify else [])
 
 
 def test_unsettled_primary_does_not_authorize_an_unaffordable_backup(account, monkeypatch):
-    qualified_routes(account, monkeypatch)
-    failed = _pending_primary(account, monkeypatch)
-    journal = failed.qualification_file.with_name("setup-attempt.json")
-    original = journal.read_bytes()
-    with pytest.raises(RuntimePolicyError, match="budget"):
-        _task_routes(routing_request=RoutingRequest("你好", cost_budget_units=0))
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 3
+    _, _, _, journal = _pending_primary(account, monkeypatch)
+    with _preserve_setup(account, journal, attempts=3):
+        with pytest.raises(RuntimePolicyError, match="budget"):
+            _task_routes(routing_request=RoutingRequest("你好", cost_budget_units=0))
 
 
 @pytest.mark.parametrize("capable", [True, False])
@@ -549,15 +538,7 @@ def test_quota_fallback_selects_only_capable_routes_and_preserves_original_on_re
     discovery.return_value = [
         ("litellm", name) for name in ("team-model", "large-qualified", "second-alternate")
     ]
-    original_capabilities = type(primary).qualification_capabilities
-
-    def capabilities(settings):
-        matrix = original_capabilities(settings)
-        if capable and settings.route.identity == second_alternate.route.identity:
-            matrix["vision"] = "PASS"
-        return matrix
-
-    monkeypatch.setattr(type(primary), "qualification_capabilities", capabilities)
+    _vision_capabilities(monkeypatch, primary, second_alternate if capable else None)
     assert first_alternate.qualification_capabilities()["vision"] != "PASS"
     failed_primary = _refuse_new_primary_revision(account, monkeypatch)
     request = RoutingRequest("read this image", required_capabilities=("vision",))
@@ -695,7 +676,7 @@ def test_unaffordable_pinned_model_refuses_before_paid_qualification(account, mo
 def _unsettled_old_certificate(account, monkeypatch, expired):
     primary, alternate, discovery = qualified_routes(account, monkeypatch)
     journal = _pending_journal(primary, expired=expired)
-    account.receipt = {"client_request_id": "a" * 32, "state": "settling"}
+    account.receipt = {"client_request_id": _REQUEST_ID, "state": "settling"}
     return primary, alternate, discovery, journal, _pending_code(expired)
 
 
@@ -719,23 +700,13 @@ def test_unsettled_old_pass_cannot_freeze_when_no_backup_is_authorized(
     )
     if restriction == "missing":
         discovery.return_value = [("litellm", "team-model")]
-    elif restriction == "unqualified":
-        alternate.qualification_file.write_text("{}")
-    elif restriction == "pinned":
-        _pin_model(monkeypatch, "team-model")
     else:
-        monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "0")
-        reset_model_router()
+        _restrict_backup(monkeypatch, restriction, alternate)
     monkeypatch.setenv("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", max_age)
-    original = journal.read_bytes()
-    calls = len(account.calls)
-    _check_unsettled_routes(qualify, code)
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 2
+    with _preserve_setup(account, journal) as calls:
+        _check_unsettled_routes(qualify, code)
     assert all(call.method == "GET" for call in account.calls[calls:])
-    assert {
-        call.url.path for call in account.calls[calls:] if "/chat/requests/" in call.url.path
-    } <= {"/api/llm/chat/requests/" + "a" * 32}
+    assert set(_receipt_calls(account, calls)) <= {("GET", _RECEIPT_PATH)}
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -746,15 +717,9 @@ def test_frozen_old_pass_still_checks_its_original_unsettled_receipt(
     primary, _, discovery, journal, code = _unsettled_old_certificate(account, monkeypatch, expired)
     monkeypatch.setenv("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", max_age)
     discovery.side_effect = AssertionError("Frozen tasks must not discover replacement models")
-    original = journal.read_bytes()
-    calls = len(account.calls)
-    _assert_route_blocked(code, previous=primary.route.runtime_identity())
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 2
-    receipt_calls = [call for call in account.calls[calls:] if "/chat/requests/" in call.url.path]
-    assert len(receipt_calls) == 1
-    assert receipt_calls[0].method == "GET"
-    assert receipt_calls[0].url.path == "/api/llm/chat/requests/" + "a" * 32
+    with _preserve_setup(account, journal) as calls:
+        _assert_route_blocked(code, previous=primary.route.runtime_identity())
+    assert _receipt_calls(account, calls) == [("GET", _RECEIPT_PATH)]
 
 
 @pytest.mark.parametrize(
@@ -774,18 +739,16 @@ def test_current_failed_setup_cannot_reuse_old_pass_but_explicit_retry_can_requa
     attempt = json.loads(journal.read_text())
     attempt.update(error_code=code, pending_request_id=None)
     journal.write_text(json.dumps(attempt))
-    original = journal.read_bytes()
     if retry:
         settings = _task_routes(retry=True)
         assert settings.require_qualified() == settings.route
         assert len(account.attempts) == 3
         assert json.loads(journal.read_text())["state"] == "passed"
     else:
-        _assert_route_blocked(
-            code if code == "runtime_model_quota_exhausted" else "runtime_qualification_required"
-        )
-        assert len(account.attempts) == 2
-        assert journal.read_bytes() == original
+        with _preserve_setup(account, journal):
+            _assert_route_blocked(
+                code if code == "runtime_model_quota_exhausted" else "runtime_qualification_required"
+            )
 
 
 @pytest.mark.parametrize("foreign_binding", ["route_identity", "host_identity"])
@@ -800,12 +763,10 @@ def test_foreign_setup_journal_cannot_deny_current_exact_qualified_route(
         else {**attempt["host_identity"], "git_sha": "b" * 40}
     )
     journal.write_text(json.dumps(attempt))
-    original = journal.read_bytes()
-    for qualify in (False, True):
-        selected = _task_routes(qualify=qualify)
-        assert selected.route.identity == primary.route.identity
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 2
+    with _preserve_setup(account, journal):
+        for qualify in (False, True):
+            selected = _task_routes(qualify=qualify)
+            assert selected.route.identity == primary.route.identity
 
 
 @pytest.mark.parametrize("invalid_binding", ["route_identity", "host_identity"])
@@ -816,7 +777,5 @@ def test_unidentified_pending_setup_does_not_allow_old_certificate_to_run(
     attempt = json.loads(journal.read_text())
     attempt[invalid_binding] = "unidentified-history"
     journal.write_text(json.dumps(attempt))
-    original = journal.read_bytes()
-    _assert_route_blocked(code)
-    assert journal.read_bytes() == original
-    assert len(account.attempts) == 2
+    with _preserve_setup(account, journal):
+        _assert_route_blocked(code)

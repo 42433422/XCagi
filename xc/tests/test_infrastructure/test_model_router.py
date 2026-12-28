@@ -19,21 +19,11 @@ from app.infrastructure.llm.model_router import (
     reset_model_router,
 )
 
+pytestmark = pytest.mark.usefixtures("isolated_model_routing")
 
-@pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """每个用例独立的环境变量上下文。
 
-    - 默认开启路由（``FHD_MODEL_ROUTING_ENABLED=1``），多数用例需要 enabled=True
-    - 清空 FHD_MODEL_SMALL / FHD_MODEL_LARGE，让用例显式设置或退回 config 文件默认
-    - 重置单例，避免上一个用例的实例泄漏
-    """
-    monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "1")
-    monkeypatch.delenv("FHD_MODEL_SMALL", raising=False)
-    monkeypatch.delenv("FHD_MODEL_LARGE", raising=False)
-    reset_model_router()
-    yield
-    reset_model_router()
+def _route(**request):
+    return ModelRouter().route(RoutingRequest(**request))
 
 
 class TestModelRouterRouting:
@@ -41,94 +31,56 @@ class TestModelRouterRouting:
 
     def test_simple_intent_routes_to_small(self) -> None:
         """简单 CRUD 意图 + 短消息 + 无工具 → small。"""
-        router = ModelRouter()
-        decision = router.route(RoutingRequest(message="查询产品列表", intent="product_query"))
+        decision = _route(message="查询产品列表", intent="product_query")
         assert decision.model_tier == "small"
         assert decision.model_name == "deepseek-chat"
         assert decision.reason == "default to small: no large-tier rule matched"
 
     def test_complex_intent_routes_to_large(self) -> None:
         """复杂意图（命中 large_intent_keywords）→ large。"""
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(
-                message="请帮我分析本月销售数据",
-                intent="analysis",
-            )
-        )
+        decision = _route(message="请帮我分析本月销售数据", intent="analysis")
         assert decision.model_tier == "large"
         assert decision.model_name == "deepseek-reasoner"
         assert "large keyword" in decision.reason
 
     def test_long_message_routes_to_large(self) -> None:
         """消息长度 > 2000 字符 → large。"""
-        router = ModelRouter()
         long_message = "a" * 2001  # 2001 > 2000 阈值
-        decision = router.route(RoutingRequest(message=long_message, intent="product_query"))
+        decision = _route(message=long_message, intent="product_query")
         assert decision.model_tier == "large"
         assert "message length" in decision.reason
         assert "2001" in decision.reason
 
     def test_many_tools_routes_to_large(self) -> None:
         """工具数 > 3 → large。"""
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(
-                message="执行多步操作",
-                intent="product_query",
-                tool_count=4,
-            )
-        )
+        decision = _route(message="执行多步操作", intent="product_query", tool_count=4)
         assert decision.model_tier == "large"
         assert "tool_count" in decision.reason
 
     def test_long_history_routes_to_large(self) -> None:
         """对话历史 > 10 轮 → large。"""
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(
-                message="继续",
-                intent="chat",
-                conversation_history_len=11,
-            )
-        )
+        decision = _route(message="继续", intent="chat", conversation_history_len=11)
         assert decision.model_tier == "large"
         assert "history_len" in decision.reason
         assert "11" in decision.reason
 
     def test_profile_reasoning_forces_large(self) -> None:
         """profile=reasoning 强制 large（即使消息很短、意图简单）。"""
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(
-                message="hi",
-                intent="greeting",
-                profile="reasoning",
-            )
-        )
+        decision = _route(message="hi", intent="greeting", profile="reasoning")
         assert decision.model_tier == "large"
         assert decision.model_name == "deepseek-reasoner"
         assert "reasoning" in decision.reason
 
     def test_profile_fast_forces_small(self) -> None:
         """profile=fast 强制 small（即使消息很长、工具很多）。"""
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(
-                message="x" * 5000,
-                intent="analysis",
-                tool_count=10,
-                profile="fast",
-            )
-        )
+        decision = _route(message="x" * 5000, intent="analysis", tool_count=10, profile="fast")
         assert decision.model_tier == "small"
         assert decision.model_name == "deepseek-chat"
         assert "fast" in decision.reason
 
     def test_default_routes_to_small(self) -> None:
         """无任何触发条件 → 采用默认小模型。"""
-        router = ModelRouter()
-        decision = router.route(RoutingRequest(message="你好", intent="greeting"))
+        decision = _route(message="你好", intent="greeting")
         assert decision.model_tier == "small"
         assert decision.reason == "default to small: no large-tier rule matched"
 
@@ -152,14 +104,12 @@ class TestModelRouterTaskComplexity:
     def test_host_simple_assessment_precedes_keyword_and_length_fallback(self, level):
         assessment = self.assessment(level)
         original = deepcopy(assessment)
-        decision = ModelRouter().route(
-            RoutingRequest(
-                message="分析" * 2001,
-                intent="workflow",
-                tool_count=9,
-                conversation_history_len=20,
-                task_complexity=assessment,
-            )
+        decision = _route(
+            message="分析" * 2001,
+            intent="workflow",
+            tool_count=9,
+            conversation_history_len=20,
+            task_complexity=assessment,
         )
         assert decision.model_tier == "small"
         assert decision.reason == f"host task complexity {level}"
@@ -167,9 +117,7 @@ class TestModelRouterTaskComplexity:
 
     @pytest.mark.parametrize("level", ["C2", "C3", "C4", "C5"])
     def test_host_complex_assessment_precedes_short_message_fallback(self, level):
-        decision = ModelRouter().route(
-            RoutingRequest(message="继续", task_complexity=self.assessment(level))
-        )
+        decision = _route(message="继续", task_complexity=self.assessment(level))
         assert decision.model_tier == "large"
         assert decision.reason == f"host task complexity {level}"
 
@@ -190,40 +138,32 @@ class TestModelRouterTaskComplexity:
         ],
     )
     def test_unknown_assessment_cannot_fall_through_to_small(self, overrides):
-        decision = ModelRouter().route(
-            RoutingRequest(message="hi", task_complexity=self.assessment(**overrides))
-        )
+        decision = _route(message="hi", task_complexity=self.assessment(**overrides))
         assert decision.model_tier == "large"
         assert decision.reason == "task complexity unknown"
 
     def test_trusted_flag_cannot_enable_small_model_advice(self):
-        decision = ModelRouter().route(
-            RoutingRequest(message="hi", task_complexity={"level": "C0", "trusted": True})
-        )
+        decision = _route(message="hi", task_complexity={"level": "C0", "trusted": True})
         assert decision.model_tier == "large"
 
     @pytest.mark.parametrize(
         "profile,level,tier", [("fast", "C5", "small"), ("reasoning", "C0", "large")]
     )
     def test_explicit_profile_still_wins(self, profile, level, tier):
-        decision = ModelRouter().route(
-            RoutingRequest(message="hi", profile=profile, task_complexity=self.assessment(level))
-        )
+        decision = _route(message="hi", profile=profile, task_complexity=self.assessment(level))
         assert decision.model_tier == tier
         assert f"profile={profile}" in decision.reason
 
     def test_disabled_router_keeps_existing_configuration(self, monkeypatch):
         monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "0")
-        decision = ModelRouter().route(
-            RoutingRequest(message="hi", task_complexity=self.assessment("C5"))
-        )
+        decision = _route(message="hi", task_complexity=self.assessment("C5"))
         assert decision.model_tier == "small"
         assert "routing disabled" in decision.reason
 
     def test_assessment_cannot_supply_model_or_credentials(self, monkeypatch):
         monkeypatch.setenv("FHD_MODEL_LARGE", "configured-large")
         assessment = self.assessment("C5", model_name="unapproved", api_key="untrusted")
-        decision = ModelRouter().route(RoutingRequest(message="hi", task_complexity=assessment))
+        decision = _route(message="hi", task_complexity=assessment)
         assert decision.model_name == "configured-large"
         assert set(decision.to_dict()) == {"model_tier", "model_name", "reason"}
 
