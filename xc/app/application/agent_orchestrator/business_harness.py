@@ -25,6 +25,21 @@ _ORDER_NEGATED_RE = re.compile(
     r"(?:不要|别|勿|无需|不用).{0,6}(?:开单|开一张|创建销售订单|新建订单|生成单据)"
 )
 
+# Negation belongs to the immediately following mutation(s), not the entire
+# request. For example, "查询商品，不得创建、修改任何记录" is a read, but
+# "创建客户，不要修改现有客户" still needs an original write receipt.
+_BUSINESS_MUTATION = r"(?:新增|添加|创建|新建|修改|更新|删除|移除|写入|入库)"
+_NEGATED_BUSINESS_MUTATIONS_RE = re.compile(
+    r"(?:不允许|不需要|不想再|不想|不可以|不得|不能|不应|不要|不用|不必|不准|"
+    r"禁止|请勿|千万别|别再|无需|勿|别|不)"
+    r"(?:再|先|马上|立刻|帮我|给我|帮|给|去|来|另行|额外)?\s*"
+    + _BUSINESS_MUTATION
+    + r"(?:\s*(?:、|以及|和|或|及)\s*"
+    + _BUSINESS_MUTATION
+    + r")*"
+)
+
+
 _FACT_KEYS = (
     "id",
     "customer_id",
@@ -316,15 +331,18 @@ def forced_order_tool_choice(message: str, tools: list[Any] | None) -> dict[str,
 def business_write_requested(message: str) -> bool:
     from app.domain.conversation.services.chat_tool_intent import looks_like_business_db_write
 
+    # Remove only explicitly prohibited CRUD verbs. Preserve independent
+    # positive instructions and the original execution/authorization guards.
+    positive_text = _NEGATED_BUSINESS_MUTATIONS_RE.sub("", str(message or ""))
     explicit_mutation = bool(
         re.search(
-            r"新增|添加|创建|新建|修改|更新|删除|移除|写入|入库|\b(?:add|create|insert|upsert|update|delete|remove)\b",
-            str(message or ""),
+            _BUSINESS_MUTATION + r"|\b(?:add|create|insert|upsert|update|delete|remove)\b",
+            positive_text,
             re.IGNORECASE,
         )
     )
-    return order_write_requested(message) or (
-        explicit_mutation and looks_like_business_db_write(message)
+    return order_write_requested(positive_text) or (
+        explicit_mutation and looks_like_business_db_write(positive_text)
     )
 
 
