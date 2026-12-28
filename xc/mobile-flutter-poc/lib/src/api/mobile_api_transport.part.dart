@@ -602,7 +602,13 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     Object? decoded;
 
     if (text.trim().isNotEmpty) {
-      decoded = jsonDecode(text);
+      try {
+        decoded = jsonDecode(text);
+      } on FormatException {
+        // A gateway can return HTML or plain text during a temporary outage.
+        // Preserve the server status without exposing the unstructured body.
+        if (status < 500 || status >= 600) rethrow;
+      }
     }
     final body = _asObjectMap(decoded);
     if (status < 200 || status >= 300) {
