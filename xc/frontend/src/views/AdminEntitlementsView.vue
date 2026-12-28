@@ -294,7 +294,7 @@
             </p>
           </div>
         </section>
-        <AdminPrivateDeliveryPanel :user-id="selectedUserId" />
+        <AdminPrivateDeliveryPanel :user-id="selectedUserId" :username="selectedUser?.username || ''" />
         <div class="admin-mod-panel">
           <h4>已绑定客户 Mod</h4>
           <div v-if="userModIds.length" class="admin-mod-chips">

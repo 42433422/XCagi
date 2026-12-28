@@ -71,7 +71,7 @@ _CONSOLE_READS = {
         r"retort-evolution(?:/[\w-]+)?|deploy/(?:check|install-receipts|jobs/[\w-]+)",
         r"mac-control/(?:fleet|tasks(?:/[\w-]+)?|task-requests|facts)",
         r"customer-deliveries/(?:standard|trial)|customer-service/(?:staff|github/workspace|tickets(?:/[0-9]+(?:/github)?)?)",
-        r"market/(?:users/[0-9]+/(?:mods|private-delivery)|assignable-mods|wallets|orders|commerce/(?:orders|refunds/pending))",
+        r"market/(?:users/[0-9]+/(?:mods|private-delivery|private-delivery/employees)|assignable-mods|wallets|orders|commerce/(?:orders|refunds/pending))",
         r"market/entitlement-fast-lane/(?:plans|accounts/[\w-]+)",
         r"autonomy/(?:health|overview|audit-log|actions/pending|maintenance(?:/[0-9]+/evidence)?|deploy-events)",
         r"autonomy/(?:operating-metrics|github-items|cross-tier-gate|audit-cross-tier)",
