@@ -38,63 +38,30 @@
         </MessageFold>
         <template v-else>
           <Trace v-if="msg.role === 'ai' && hasTaskTrace(msg)" class="message-task-trace" data-testid="chat-task-trace">
-            <TraceLine class="message-task-trace__heading">
-              <TraceIcon><i class="fa fa-sitemap"></i></TraceIcon>
-              <TraceTitle>执行链</TraceTitle>
-            </TraceLine>
             <ChatTypingIndicator v-if="isMessageStreaming(msg)" v-bind="activeStage(msg)" :started-at="msg.streamStartedAt" />
-            <ChatTurnTrace v-if="msg.trace?.length" :items="msg.trace" />
-            <TraceCollapsible
-              v-if="standaloneProcessRecord(msg) && hasProcessDetails(msg)"
-              v-slot="{ open }"
-              class="message-task-trace__activity"
-              :default-open="false"
-            >
-              <TraceCollapsibleTrigger class="message-task-trace__trigger">
-                <TraceLine>
-                  <TraceIcon><i class="fa fa-list-ul"></i></TraceIcon>
-                  <TraceTitle>过程记录</TraceTitle>
-                </TraceLine>
-              </TraceCollapsibleTrigger>
-              <TraceCollapsibleContent><pre v-if="open">{{ msg.thinkingSteps }}</pre></TraceCollapsibleContent>
-            </TraceCollapsible>
-            <TraceLine v-else-if="standaloneProcessRecord(msg)" class="message-task-trace__activity">
-              <TraceIcon><i class="fa fa-list-ul"></i></TraceIcon>
-              <TraceTitle>过程记录</TraceTitle>
-              <span>{{ msg.thinkingSteps?.trim() }}</span>
-            </TraceLine>
-            <AgentRunTrace
-              v-if="hasOrchestrationTrace(msg) && !prefersToolSteps(msg)"
-              :trace="orchestrationTraceFor(msg)"
-              :show-diagnostic-metadata="showDiagnosticMetadata"
-              @auto-approve-tool="approveMessage(msg)"
-            />
-            <AgentStepChain
-              v-else-if="stepChainFor(msg).length"
-              :steps="stepChainFor(msg)"
-              :show-diagnostic-metadata="showDiagnosticMetadata"
-            />
-            <div v-if="waitingRunId(msg)" class="run-approve-row">
-              <button type="button" class="run-approve-btn" data-testid="chat-run-approve" @click="approveMessage(msg)">
-                确认执行
-              </button>
-            </div>
+            <EmployeeRunProgress v-if="msg.agentRunTrace?.attachedEmployeeRuns?.length"
+              :parent-run-id="msg.agentRunTrace.run_id" :children="msg.agentRunTrace.attachedEmployeeRuns" />
             <TraceCollapsible v-if="hasReceiptDetails(msg)" class="message-receipt">
               <TraceCollapsibleTrigger class="message-receipt__summary">
                 <TraceLine class="message-receipt__line">
                   <TraceIcon><i class="fa fa-bolt"></i></TraceIcon>
-                  <span class="message-receipt__status" :class="`is-${receiptStatus(msg)}`">{{ receiptStatusLabel(msg) }}</span>
-                  <TraceTitle class="execution-timeline__current" data-testid="chat-business-result">{{ receiptSummary(msg) }}</TraceTitle>
+                  <span class="message-receipt__status" :class="[`is-${receiptStatus(msg)}`, { 'sr-only': isMessageStreaming(msg) }]">{{ receiptStatusLabel(msg) }}</span>
+                  <TraceTitle v-if="isMessageStreaming(msg)">执行记录</TraceTitle>
+                  <TraceTitle v-else class="execution-timeline__current" data-testid="chat-business-result">{{ receiptHeadline(msg) }}</TraceTitle>
                 </TraceLine>
               </TraceCollapsibleTrigger>
               <TraceCollapsibleContent class="message-receipt__body">
+                <div v-if="isMessageStreaming(msg)" class="message-receipt__line">
+                  <span class="message-receipt__status" :class="`is-${receiptStatus(msg)}`">{{ receiptStatusLabel(msg) }}</span>
+                  <span class="execution-timeline__current" data-testid="chat-business-result">{{ receiptSummary(msg) }}</span>
+                </div>
                 <ol v-if="receiptProgress(msg).length" class="execution-timeline__list">
                   <li v-for="(item, progressIndex) in receiptProgress(msg)" :key="`${item.at}-${progressIndex}`" :class="`is-${item.status}`">
                     <span class="execution-timeline__marker">{{ executionMarker(item.status) }}</span>
                     <span>{{ executionProgressDisplayText(item.label) }}</span>
                   </li>
                 </ol>
-                <div v-if="!hasOrchestrationTrace(msg) && msg.todoSteps && msg.todoSteps.length" class="todo-panel">
+                <div v-if="showDiagnosticMetadata && !hasOrchestrationTrace(msg) && msg.todoSteps && msg.todoSteps.length" class="todo-panel">
                   <ul>
                     <li v-for="(step, tIdx) in msg.todoSteps" :key="tIdx">{{ step }}</li>
                   </ul>
@@ -127,11 +94,35 @@
                 </div>
               </TraceCollapsibleContent>
             </TraceCollapsible>
-            <TraceLine v-else-if="receiptSummary(msg)" class="message-receipt message-receipt--plain">
+            <TraceLine v-else-if="!isMessageStreaming(msg) && receiptSummary(msg)" class="message-receipt message-receipt--plain">
               <TraceIcon><i class="fa fa-bolt"></i></TraceIcon>
               <span class="message-receipt__status" :class="`is-${receiptStatus(msg)}`">{{ receiptStatusLabel(msg) }}</span>
-              <TraceTitle class="execution-timeline__current" data-testid="chat-business-result">{{ receiptSummary(msg) }}</TraceTitle>
+              <TraceTitle class="execution-timeline__current" data-testid="chat-business-result">{{ receiptHeadline(msg) }}</TraceTitle>
             </TraceLine>
+            <span v-if="isMessageStreaming(msg) && !hasReceiptDetails(msg)" class="message-receipt__status sr-only" :class="`is-${receiptStatus(msg)}`">{{ receiptStatusLabel(msg) }}</span>
+            <ChatTurnTrace v-if="msg.trace?.length" :items="msg.trace" />
+            <TraceLine v-if="publicProgressLine(msg) && !receiptSummary(msg)" class="message-task-trace__activity" role="status">
+              <TraceIcon><i class="fa fa-list-ul"></i></TraceIcon>
+              <span>{{ publicProgressLine(msg) }}</span>
+            </TraceLine>
+            <AgentRunTrace
+              v-if="hasOrchestrationTrace(msg) && !prefersToolSteps(msg) && (orchestrationTraceFor(msg).phases.length || showDiagnosticMetadata || waitingRunId(msg))"
+              :trace="orchestrationTraceFor(msg)"
+              :compact-summary="Boolean(receiptSummary(msg))"
+              :show-diagnostic-metadata="showDiagnosticMetadata"
+              @auto-approve-tool="approveMessage(msg)"
+            />
+            <AgentStepChain
+              v-else-if="stepChainFor(msg).length"
+              :steps="stepChainFor(msg)"
+              :compact-summary="Boolean(receiptSummary(msg))"
+              :show-diagnostic-metadata="showDiagnosticMetadata"
+            />
+            <div v-if="waitingRunId(msg)" class="run-approve-row">
+              <button type="button" class="run-approve-btn" data-testid="chat-run-approve" @click="approveMessage(msg)">
+                确认执行
+              </button>
+            </div>
           </Trace>
           <div
             v-if="(msg.role !== 'ai' || !shouldCondenseOrchestrationBody(msg)) && shouldDeferMarkdownWhileStreaming(msg.content, isMessageStreaming(msg))"
@@ -360,6 +351,7 @@ import ChatTurnTrace from '@/components/chat/ChatTurnTrace.vue'
 import AgentRunTrace from '@/components/chat/AgentRunTrace.vue'
 import AgentStepChain from '@/components/chat/AgentStepChain.vue'
 import { chainState, isExplicitIncompleteStep, messageToolSteps, type AgentStepView } from '@/utils/agentStepChain'
+import EmployeeRunProgress from '@/components/chat/EmployeeRunProgress.vue'
 import { Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceIcon, TraceLine, TraceTitle } from '@/components/ui/trace'
 import MessageFold from '@/components/chat/MessageFold.vue'
 import MessageCollapseLink from '@/components/chat/MessageCollapseLink.vue'
@@ -449,26 +441,35 @@ function businessResultText(message: ChatMessage): string {
 }
 
 function hasTaskTrace(message: ChatMessage): boolean {
-  return Boolean(isMessageStreaming(message) || message.trace?.length || message.thinkingSteps?.trim()
-    || hasOrchestrationTrace(message) || stepChainFor(message).length
-    || hasReceiptDetails(message) || receiptSummary(message))
+  return Boolean(isMessageStreaming(message) || message.trace?.length
+    || message.agentRunTrace?.attachedEmployeeRuns?.length || hasOrchestrationTrace(message) || stepChainFor(message).length
+    || hasReceiptDetails(message) || receiptSummary(message) || publicProgressLine(message))
 }
 
-function standaloneProcessRecord(message: ChatMessage): boolean {
-  if (message.workflowAction === 'queued' && !hasProcessDetails(message)) return false
-  return Boolean(message.thinkingSteps?.trim() && !stepChainFor(message).length
-    && !(hasOrchestrationTrace(message) && orchestrationTraceFor(message).phases.length))
-}
-
-function hasProcessDetails(message: ChatMessage): boolean {
-  const text = message.thinkingSteps?.trim() || ''
-  return Boolean(text && !/^(?:正在分析你的需求|正在分析需求|正在处理任务|正在生成回复|正在思考)[。.…\s]*$/.test(text))
+/** Only structured public execution facts, never model reasoning fragments. */
+function publicProgressLine(message: ChatMessage): string {
+  if (isBulkScopeReply(message)) return ''
+  const state = receiptStatus(message)
+  if (state === 'cancelled') return '本轮任务已取消。'
+  if (state === 'interrupted') return '本轮任务已中断。'
+  if (state === 'failed') return '本轮任务未能完成，请查看结果。'
+  if (state === 'not_started') return '本轮任务未开始。'
+  if (state === 'authorization') return '需要额外授权后才能继续。'
+  if (state === 'waiting') return '正在等待确认，尚未继续执行。'
+  if (state === 'unknown' && (message.workflowAction || message.execution)) return '暂未取得明确结果，请查看回执。'
+  const steps = stepChainFor(message)
+  if (steps.length && state === 'running') {
+    const finished = steps.filter(step => step.state === 'success').length
+    const active = steps.filter(step => step.state === 'running').length
+    return finished ? `已完成 ${finished} 项执行步骤。${active ? '其余步骤仍在进行。' : '正在等待最终结果。'}` : ''
+  }
+  return ''
 }
 
 function activeStage(message: ChatMessage): { label: string; toolRunning?: boolean } {
   const planning = message.agentRunTrace?.phases.find(phase => phase.kind === 'planner' && phase.status === 'running')
   if (message.workflowAction === 'queued') return { label: executionActorLabel('小C正在等待执行…') }
-  if (planning && !message.liveSteps?.length) return { label: executionActivityLabel(planning.title, '小C正在制定计划…') }
+  if (planning && !message.liveSteps?.length) return { label: executionActorLabel('小C正在制定执行计划…') }
 
   const progress = message.executionProgress?.at(-1)
   const raw = message.waitingHint || message.toolProgressLabel || progress?.label
@@ -493,6 +494,7 @@ function hasReceiptDetails(message: ChatMessage): boolean {
 }
 
 function isMessageStreaming(message: ChatMessage): boolean {
+  if (['cancelled', 'interrupted', 'rejected', 'not_started', 'completed', 'succeeded', 'success', 'failed', 'blocked', 'paused', 'waiting_auth', 'waiting_approval'].includes(message.workflowAction || '')) return false
   if (message.workflowAction === 'running' || message.workflowAction === 'queued') return true
   return message.streamStatus ? message.streamStatus === 'submitted' || message.streamStatus === 'streaming' : Boolean(message.streamingShell)
 }
@@ -527,6 +529,7 @@ function receiptStatus(message: ChatMessage): ReceiptStatus {
   const state = String(message.workflowAction || '')
   const outcome = String(message.execution?.outcome || '')
   const businessState = String(message.businessResult?.status || '')
+  if (state === 'cancelled' || state === 'interrupted' || state === 'rejected') return state
   if (conflictingChatExecution(message.execution, state === 'not_started')
     || outcome === 'unknown' || message.execution?.effect === 'unknown'
     || state === 'unknown' || businessState === 'unknown') return 'unknown'
@@ -560,18 +563,34 @@ function receiptStatusLabel(message: ChatMessage): string {
 function receiptSummary(message: ChatMessage): string {
   if (isBulkScopeReply(message)) return ''
   if (businessResultText(message)) return businessResultText(message)
+  if (!isMessageStreaming(message) && /^(?:小[CX]|模型)?正在/.test(message.toolProgressLabel || '')
+    && publicProgressLine(message)) return publicProgressLine(message)
   if (message.toolProgressLabel && !message.liveSteps?.length
     && (isMessageStreaming(message) || !isGenericStartLabel(message.toolProgressLabel))) return isMessageStreaming(message)
       ? executionActivityLabel(message.toolProgressLabel) : executionProgressDisplayText(message.toolProgressLabel)
   const last = receiptProgress(message).at(-1)
-  return last ? executionProgressDisplayText(last.label) : ''
+  return last ? executionProgressDisplayText(last.label) : publicProgressLine(message)
+}
+
+function receiptHeadline(message: ChatMessage): string {
+  const summary = receiptSummary(message)
+  const state = receiptStatus(message)
+  if (['cancelled','interrupted','failed','not_started','rejected'].includes(state)
+    && summary === publicProgressLine(message)) return ''
+  return summary
 }
 
 function receiptProgress(message: ChatMessage) {
   const progress = message.executionProgress || []
-  return isMessageStreaming(message)
-    ? progress
-    : progress.filter(item => !isGenericStartLabel(item.label))
+  const rows = isMessageStreaming(message) ? progress : progress.filter(item => !isGenericStartLabel(item.label))
+  // Keep the last observation for each phase/status, rather than repeated ticker updates.
+  const dedup = new Map<string, typeof rows[number]>()
+  for (const row of rows) {
+    const key = JSON.stringify([row.phase, row.status])
+    dedup.delete(key)
+    dedup.set(key, row)
+  }
+  return Array.from(dedup.values())
 }
 
 function isGenericStartLabel(label: string): boolean {
@@ -827,6 +846,11 @@ function stepChainFor(message: ChatMessage): AgentStepView[] {
 }
 
 function orchestrationTraceFor(message: ChatMessage): AgentRunTraceData {
+  if (message.agentRunTrace && ['cancelled', 'interrupted'].includes(message.workflowAction || '')) {
+    return { ...message.agentRunTrace, status: 'cancelled', terminal: true, pending_approval: undefined,
+      phases: message.agentRunTrace.phases.map(phase => phase.status === 'running'
+        ? { ...phase, status: 'waiting', title: '执行状态待核对' } : phase) }
+  }
   return (
     message.agentRunTrace ||
     approvalTraceFor(message) || {
@@ -910,14 +934,14 @@ watch(
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #6b7280;
+  color: var(--xc-color-text-secondary, #5f6b7a);
   font-size: 12px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.72;
+  opacity: 1;
   transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 .message:hover .message-recovery-btn {
@@ -927,6 +951,7 @@ watch(
   background: #eef2f7;
   color: #2d7bd6;
 }
+.message-recovery-btn:focus-visible { outline: 2px solid var(--xc-color-primary, #2d7bd6); outline-offset: 2px; }
 .message-recovery-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;

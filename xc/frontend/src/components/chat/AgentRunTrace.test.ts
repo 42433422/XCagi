@@ -113,7 +113,7 @@ describe('AgentRunTrace', () => {
     const toolStep = wrapper.findAll('.art-step').find((node) => node.classes().includes('is-tool'))
 
     expect(toolStep).toBeTruthy()
-    expect(toolStep!.text()).toContain('business_db.write')
+    expect(toolStep!.text()).not.toContain('business_db.write')
     expect(toolStep!.text()).toContain('产品已写入并完成回读验证')
     expect(toolStep!.find('.art-step-chevron').exists()).toBe(true)
   })
@@ -177,14 +177,14 @@ describe('AgentRunTrace', () => {
         },
       ],
     }
-    const wrapper = mount(AgentRunTrace, { props: { trace } })
+    const wrapper = mount(AgentRunTrace, { props: { trace, showDiagnosticMetadata: true } })
 
     expect(wrapper.get('.art-task-title').text()).toBe('多工具协同任务')
     expect(wrapper.get('.art-task-title').text()).not.toContain('research and write')
     expect(wrapper.text()).toContain('执行失败')
     expect(wrapper.text()).toContain('重试 2')
     expect(wrapper.text()).toContain('已记住授权')
-    expect(wrapper.text()).toContain('缺少必要字段')
+    expect(wrapper.text()).not.toContain('缺少必要字段')
     expect(wrapper.text()).toContain('发现一条候选结果')
     expect(wrapper.text()).toContain('已修复查询参数')
     expect(wrapper.text()).toContain('任务未写入业务数据')

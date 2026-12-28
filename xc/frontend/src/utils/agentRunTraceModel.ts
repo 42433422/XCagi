@@ -79,7 +79,14 @@ export interface TraceRunPhase extends TraceBasePhase {
 
 export type TracePhase = TracePlannerPhase | TraceToolPhase | TraceRunPhase
 
+export interface AttachedEmployeeRun {
+  runId: string
+  employeeId: string
+  status: string
+}
+
 export interface AgentRunTraceData extends ExecutionObservation {
+  attachedEmployeeRuns?: AttachedEmployeeRun[]
   run_id: string
   /** 用户消息意图（取自 events data.intent 或 run_id 缩写） */
   intent: string
@@ -262,6 +269,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
   let durationScope: string | undefined
   const seenEvents = new Set<string>()
   const runtimePlanners = new Map<string, TracePlannerPhase>()
+  const children = new Map<string, AttachedEmployeeRun>()
 
   /** 找最近一个未终态的 ToolPhase（用于合并同 step 事件） */
   function findToolPhase(nodeId: string, openOnly = true, identity?: ExecutionObservation): TraceToolPhase | undefined {
@@ -290,6 +298,21 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
         delete runObservation.error_code
         delete runObservation.error_type
       }
+    }
+    if (type === 'task.child_run_attached' && ev.run_id === runId) {
+      const child = asString(data.child_run_id).trim()
+      const employee = asString(data.employee_id).trim()
+      const state = asString(data.status).trim()
+      if (child && child !== runId && employee && state) {
+        const old = children.get(child)
+        // Do not replace identity or downgrade a terminal child with a delayed observation.
+        const terminalChild = ['completed', 'succeeded', 'failed', 'cancelled', 'interrupted', 'timed_out']
+        if (!old || (old.employeeId === employee &&
+          (!terminalChild.includes(old.status) || terminalChild.includes(state)))) {
+          children.set(child, { runId: child, employeeId: employee, status: state })
+        }
+      }
+      continue
     }
     if (!intent) intent = pickString(data, 'intent', 'user_message', 'message_text')
     if (ev.event_id) lastEventId = ev.event_id
@@ -643,6 +666,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     total_duration_ms: totalDurationMs,
     duration_scope: durationScope,
     phases,
+    ...(children.size ? { attachedEmployeeRuns: Array.from(children.values()) } : {}),
     last_event_id: lastEventId,
     ...(status === 'waiting' && !terminal && pendingApproval ? { pending_approval: pendingApproval } : {}),
     terminal,

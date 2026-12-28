@@ -4,13 +4,14 @@
       <TraceCollapsibleTrigger class="asc-summary">
         <TraceLine :status="traceStatus(state)">
           <TraceIcon><i class="fa" :class="steps.length === 1 ? toolIconClass(steps[0].toolId, steps[0].action) : 'fa-sitemap'" aria-hidden="true"></i></TraceIcon>
-          <TraceTitle class="asc-title">工具步骤</TraceTitle>
-          <TraceDescription>{{ steps.length }} 步</TraceDescription>
-          <span :class="['asc-pill', `is-${state}`]"><ToolStatusIcon :state="state" />{{ stateLabel }}</span>
-          <TraceDescription v-if="durationLabel">{{ durationLabel }}</TraceDescription>
+          <TraceTitle class="asc-title">{{ compactSummary ? "工具明细" : "工具步骤" }}</TraceTitle>
+          <TraceDescription v-if="!compactSummary">{{ steps.length }} 步</TraceDescription>
+          <span v-if="!compactSummary" :class="['asc-pill', `is-${state}`]"><ToolStatusIcon :state="state" />{{ stateLabel }}</span>
+          <TraceDescription v-if="durationLabel && !compactSummary">{{ durationLabel }}</TraceDescription>
         </TraceLine>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent>
+        <p v-if="compactSummary" class="asc-compact-meta"><span>{{ steps.length }} 步 · </span><span class="asc-pill" :class="`is-${state}`">{{ stateLabel }}</span></p>
         <ol class="asc-steps">
           <li v-for="step in steps" :key="step.id" :class="['asc-step', `is-${step.state}`]">
             <component :is="hasDetails(step) ? TraceCollapsible : 'div'" :class="{ 'asc-step-details': hasDetails(step) }">
@@ -100,6 +101,7 @@ import { executionObservationDetails } from '@/utils/agentRunTraceModel'
 const props = defineProps<{
   steps: AgentStepView[]
   showDiagnosticMetadata?: boolean
+  compactSummary?: boolean
 }>()
 
 const state = computed<AgentStepState>(() => chainState(props.steps))
@@ -111,6 +113,7 @@ const durationLabel = computed(() => {
 
 /** 执行中或有待处理事项时自动展开，用户手动设置优先。 */
 const autoOpen = computed(() => props.steps.length <= 5
+  && (!props.compactSummary || props.steps.some(step => step.progress !== undefined || ['waiting','unknown','failed','partial','deferred'].includes(step.state)))
   && ['running', 'waiting', 'unknown', 'failed', 'deferred', 'partial'].includes(state.value))
 const userOpen = ref<boolean>()
 

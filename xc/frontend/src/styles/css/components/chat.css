@@ -83,14 +83,14 @@
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #8a94a6;
+  color: var(--xc-color-text-secondary, #5f6b7a);
   font-size: 12px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.72;
+  opacity: 1;
   transition:
     opacity 0.15s ease,
     background 0.15s ease,
@@ -123,6 +123,13 @@
 .message-tts-btn:hover {
   background: #eef2f7;
   color: #2d7bd6;
+}
+
+.message-copy-btn:focus-visible,
+.message-recall-btn:focus-visible,
+.message-tts-btn:focus-visible {
+  outline: 2px solid var(--xc-color-primary, #2d7bd6);
+  outline-offset: 2px;
 }
 
 .message-tts-btn.is-playing {

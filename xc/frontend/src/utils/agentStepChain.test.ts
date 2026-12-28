@@ -123,6 +123,8 @@ describe('执行链中文展示', () => {
     expect(executionActivityLabel('unexpected_status')).toBe('小C正在执行…')
     expect(executionProgressDisplayText('unexpected_status')).toBe('执行记录')
     expect(executionProgressDisplayText('A 已处理 100 行')).toBe('A 已处理 100 行')
+    expect(executionProgressDisplayText('正在调用工具:dataset_rag.clear_dataset')).toBe('执行记录')
+    expect(executionProgressDisplayText('已生成明细.xlsx')).toBe('已生成明细.xlsx')
     expect(toolDisplayName('custom_tool')).toBe('工具')
     expect(executionToolTitle('execute_action', '', 'success', '工具')).toBe('执行任务')
   })

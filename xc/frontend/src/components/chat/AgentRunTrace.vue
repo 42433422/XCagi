@@ -6,14 +6,15 @@
   >
     <summary class="art-summary" @click.prevent="userOpen = !(userOpen ?? defaultOpen)">
       <i class="fa art-trace-icon" :class="toolCount === 1 ? phaseIconClass(toolPhases[0]) : 'fa-sitemap'" aria-hidden="true"></i>
-      <span class="art-task-title">{{ taskTitle }}</span>
-      <span v-if="toolCount" class="art-tool-count">{{ toolCount }} 个工具</span>
-      <span :class="['art-status-pill', `is-${trace.status}`]"><ToolStatusIcon :state="trace.status" />{{ statusLabel }}</span>
-      <span v-if="durationLabel" class="art-duration">{{ durationLabel }}</span>
+      <span class="art-task-title">{{ compactSummary ? "执行详情" : taskTitle }}</span>
+      <span v-if="toolCount && !compactSummary" class="art-tool-count">{{ toolCount }} 个工具</span>
+      <span v-if="!compactSummary" :class="['art-status-pill', `is-${trace.status}`]"><ToolStatusIcon :state="trace.status" />{{ statusLabel }}</span>
+      <span v-if="durationLabel && !compactSummary" class="art-duration">{{ durationLabel }}</span>
       <i class="fa fa-angle-down art-chevron" aria-hidden="true"></i>
     </summary>
 
     <div class="art-body">
+      <div v-if="compactSummary" class="art-compact-meta">{{ taskTitle }} · {{ statusLabel }}<template v-if="toolCount"> · {{ toolCount }} 个工具</template></div>
       <details v-if="showDiagnosticMetadata && trace.trace_id" class="art-tool-meta">
         <summary>诊断信息</summary>
         <pre>{{ executionObservationDetails(trace) }}</pre>
@@ -48,13 +49,13 @@
           <div v-if="hasPhaseDetails(phase)" class="art-step-detail">
             <template v-if="isTool(phase)">
               <div class="art-tool-meta">
-                <code>{{ phase.tool_id || 'tool' }}<template v-if="phase.action">.{{ phase.action }}</template></code>
-                <span v-if="phase.node_id">节点 {{ phase.node_id }}</span>
+                <code v-if="showDiagnosticMetadata">{{ phase.tool_id || 'tool' }}<template v-if="phase.action">.{{ phase.action }}</template></code>
+                <span v-if="showDiagnosticMetadata && phase.node_id">节点 {{ phase.node_id }}</span>
                 <span v-if="getPermissionBadge(phase.tool_id)" :class="['art-permission', `is-${getPermissionBadge(phase.tool_id)}`]">
                   {{ getPermissionBadge(phase.tool_id) === 'session' ? '本次会话已授权' : '已记住授权' }}
                 </span>
               </div>
-              <section v-if="phase.params_json" class="art-detail-section">
+              <section v-if="showDiagnosticMetadata && phase.params_json" class="art-detail-section">
                 <div class="art-detail-label"><i class="fa fa-sign-in" aria-hidden="true"></i>输入</div>
                 <pre>{{ phase.params_json }}</pre>
               </section>
@@ -66,13 +67,13 @@
                 <div class="art-detail-label"><i class="fa fa-exclamation-triangle" aria-hidden="true"></i>错误</div>
                 <pre>{{ phase.error }}</pre>
               </section>
-              <section v-if="phase.observations.length" class="art-detail-section">
+              <section v-if="showDiagnosticMetadata && phase.observations.length" class="art-detail-section">
                 <div class="art-detail-label"><i class="fa fa-eye" aria-hidden="true"></i>观察</div>
                 <ul>
                   <li v-for="(observation, observationIndex) in phase.observations" :key="observationIndex">{{ observation }}</li>
                 </ul>
               </section>
-              <section v-if="phase.repair_history.length" class="art-detail-section">
+              <section v-if="showDiagnosticMetadata && phase.repair_history.length" class="art-detail-section">
                 <div class="art-detail-label"><i class="fa fa-wrench" aria-hidden="true"></i>修复记录</div>
                 <ul>
                   <li v-for="(repair, repairIndex) in phase.repair_history" :key="repairIndex">{{ repair }}</li>
@@ -88,7 +89,7 @@
               </button>
             </template>
             <pre v-else-if="isRun(phase) && phase.final_output_preview" class="art-final-output">{{ phase.final_output_preview }}</pre>
-            <pre v-else-if="phase.detail || phase.error" class="art-final-output is-error">{{ phase.detail || phase.error }}</pre>
+            <pre v-else-if="!isPlanner(phase) && (phase.detail || phase.error)" class="art-final-output is-error">{{ phase.detail || phase.error }}</pre>
             <details v-if="showDiagnosticMetadata && (phase.trace_id || phase.error_code)" class="art-tool-meta">
               <summary>诊断信息</summary>
               <pre>{{ executionObservationDetails(phase) }}</pre>
@@ -119,6 +120,7 @@ import { getToolPermission, setToolPermission, type ToolPermissionScope } from '
 const props = defineProps<{
   trace: AgentRunTraceData
   showDiagnosticMetadata?: boolean
+  compactSummary?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -144,7 +146,7 @@ const INTENT_LABELS: Record<string, string> = {
 }
 
 const statusLabel = computed(() => STATUS_LABELS[props.trace.status] || '状态待核对')
-const defaultOpen = computed(() => props.trace.status === 'waiting' && props.trace.phases.length <= 5)
+const defaultOpen = computed(() => !props.compactSummary && props.trace.status === 'waiting' && props.trace.phases.length <= 5)
 const userOpen = ref<boolean>()
 const phaseOpen = ref<Record<string, boolean>>({})
 watch(() => props.trace.run_id, () => { userOpen.value = undefined; phaseOpen.value = {} })
@@ -199,18 +201,19 @@ function phaseIconClass(phase: TracePhase): string {
 function phaseDisplayTitle(phase: TracePhase): string {
   if (isTool(phase)) return executionToolTitle(phase.tool_id, phase.action, phase.status, toolDisplayName(phase.tool_id))
   if (isPlanner(phase)) return phase.status === 'success' ? '执行计划已生成'
-    : phase.status === 'running' ? executionActivityLabel(phase.title, '小C正在制定计划…')
-      : executionProgressDisplayText(phase.title, '计划状态待核对')
+    : phase.status === 'running' ? executionActivityLabel('planning', '小C正在制定计划…')
+      : '计划未完成'
   return phase.status === 'success' ? '任务执行完成' : executionProgressDisplayText(phase.title, '任务结束')
 }
 
 function phaseDisplaySubtitle(phase: TracePhase): string {
   if (isTool(phase)) return actionDisplayName(phase.action)
-  if (isPlanner(phase) && phase.step_count) return `${phase.step_count} 个计划步骤`
+  if (isPlanner(phase)) return phase.step_count ? `${phase.step_count} 个计划步骤` : ''
   return phase.subtitle ? executionProgressDisplayText(phase.subtitle, '') : ''
 }
 
 function hasPhaseDetails(phase: TracePhase): boolean {
+  if (isPlanner(phase)) return false
   if ((props.showDiagnosticMetadata && (phase.trace_id || phase.error_code)) || phase.error || phase.detail) return true
   if (isTool(phase)) {
     return Boolean(
