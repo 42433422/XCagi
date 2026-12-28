@@ -200,6 +200,7 @@ async def test_fan_respond_verifies_proof_caps_reply_and_skips_bad_signature(sto
         return "哈" * 250
 
     monkeypatch.setattr(reception, "owner_reply", owner_reply)
+    monkeypatch.setattr("app.application.user_cs_im_bridge.reply_douyin", AsyncMock(return_value=None))
     request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
     fan_slug = "MS4wLjABAAAAfanTestSlug00000000000001"
     event_id = "8" * 64

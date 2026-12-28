@@ -299,11 +299,19 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
     campus_role = campus_role_for_contact(uid, contact)
     if campus_role:
         return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
-    prompt = build_wechat_prompt(contact, message, history, bool(body.get("is_group")))
+    from app.application import user_cs_im_bridge
+
+    is_group = bool(body.get("is_group")) or user_cs_im_bridge.looks_like_group(contact)
+    cs_out = await user_cs_im_bridge.reply_wechat(
+        request, context, contact=contact, message=message, history=history, is_group=is_group
+    )
+    if cs_out is not None:
+        return cs_out
+    prompt = build_wechat_prompt(contact, message, history, is_group)
     chat_body = XcagiCompatChatBody(
         message=prompt,
         source="wechat_auto",
-        context=_safe_context(context, contact, message, bool(body.get("is_group"))),
+        context=_safe_context(context, contact, message, is_group),
     )
     try:
         result = await asyncio.wait_for(execute_compat_chat(request, chat_body), timeout=90)
@@ -320,7 +328,7 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
             contact,
             message,
             reply,
-            bool(body.get("is_group")),
+            is_group,
         )
     except Exception:  # noqa: BLE001 - 记忆写入失败不影响已生成的回复
         logger.warning("微信接待记忆写入失败 contact=%s", contact)

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+from pathlib import Path
 from typing import Any, Dict, Optional
+
+_VENDOR = Path(__file__).resolve().parents[1] / "vendor"
+if str(_VENDOR) not in sys.path:
+    sys.path.insert(0, str(_VENDOR))
 
 
 def _incident_blob(payload: dict) -> dict:
@@ -74,6 +80,38 @@ async def serve_turn(invoke):
     from app.mod_sdk.employee_tools.customer_service import support_policy
 
     await support_policy.serve_turn(invoke)
+
+
+async def handle_im_turn(*args, **kwargs):
+    """外部微信/抖音私信与指定微信群接待（宿主传入模型回调与来信）。"""
+    from customer_service_im import handle_im_turn as _impl
+
+    return await _impl(*args, **kwargs)
+
+
+def im_status(user_id: int = 0) -> dict[str, Any]:
+    from customer_service_im import im_status as _impl
+
+    return _impl(user_id)
+
+
+def im_config() -> dict[str, Any]:
+    from customer_service_im import load_im_config
+
+    return load_im_config()
+
+
+def match_im_target(title: str, is_group: bool) -> bool:
+    from customer_service_im import is_excluded_contact, is_target_group, load_im_config
+
+    cfg = load_im_config()
+    if not cfg.get("enabled") or not cfg.get("auto_reply_enabled"):
+        return False
+    if is_excluded_contact(title, cfg):
+        return False
+    if is_group:
+        return is_target_group(title, cfg)
+    return bool(cfg.get("wechat_dm", True))
 
 
 def run(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:

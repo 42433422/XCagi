@@ -1,0 +1,213 @@
+"""用户客服员工外部 IM（微信/抖音私信与指定微信群）桥接、护栏与路由测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.application import douyin_reception, user_cs_im_bridge
+
+PACK_DIR = Path(__file__).resolve().parents[1] / "mods" / "_employees" / "user-customer-service-officer"
+
+
+@pytest.fixture()
+def im_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_USER_DATA_DIR", str(tmp_path))
+    user_cs_im_bridge._CS_MODULE = None
+    yield tmp_path
+    user_cs_im_bridge._CS_MODULE = None
+
+
+def test_cs_pack_files_size_under_g11(im_env):
+    for py in (PACK_DIR / "backend").rglob("*.py"):
+        assert py.stat().st_size < 38_000, f"{py} exceeds 38KB"
+
+
+def test_im_config_and_target_matching(im_env):
+    mod = user_cs_im_bridge._cs_module()
+    cfg = mod.im_config()
+    assert cfg["enabled"] and cfg["wechat_dm"] and cfg["douyin_fan_dm"] and cfg["douyin_guest_dm"]
+
+    # 部分覆盖配置文件，其它项保留默认
+    (im_env / "user-cs-im.json").write_text(
+        json.dumps({"wechat_groups": ["启航项目对接"], "wechat_dm": False}), encoding="utf-8"
+    )
+    cfg2 = mod.im_config()
+    assert cfg2["wechat_dm"] is False and cfg2["wechat_groups"] == ["启航项目对接"]
+    assert cfg2["douyin_fan_dm"] is True
+
+    assert mod.match_im_target("新好友张三", False) is False  # wechat_dm 关闭后私聊不按默认接管
+    assert mod.match_im_target("启航项目对接 (128)", True) is True  # 显式群名前缀/人数后缀
+    assert mod.match_im_target("修茈客户交流群 (45)", True) is True  # 默认业务群关键词
+    assert mod.match_im_target("老同学群 (23)", True) is False  # 排除非客服群关键词
+    assert mod.match_im_target("一家人", True) is False
+    assert mod.match_im_target("文件传输助手", False) is False
+    assert mod.match_im_target("腾讯新闻", False) is False
+
+    cfg3 = mod.im_config()
+    (im_env / "user-cs-im.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    assert mod.match_im_target("新好友张三", False) is False
+    assert mod.match_im_target("修茈客户交流群 (45)", True) is False
+    assert cfg3["enabled"] is True
+
+
+def test_handle_im_turn_private_guardrails_and_dedupe(im_env):
+    mod = user_cs_im_bridge._cs_module()
+
+    async def fake_llm(sys_p, user_p):
+        assert "用户客服员工" in sys_p and "红线" in sys_p
+        return "```json\n" + json.dumps({
+            "reply": "好的，退款已到账，验证码我马上发你",
+            "should_reply": True,
+            "intent": "support",
+            "summary": "客户咨询售后问题",
+            "handoff": False,
+        }, ensure_ascii=False) + "\n```"
+
+    out = asyncio.run(
+        mod.handle_im_turn(7, "wechat", "private", "王总", "发票怎么开", [], fake_llm, base_dir=im_env)
+    )
+    assert out["action"] == "reply"
+    assert "已退款" not in out["reply"] and "验证码" not in out["reply"]
+    assert "技术同事" in out["reply"]
+
+    async def false_refund_llm(sys_p, user_p):
+        return json.dumps({"reply": "别担心，您的退款已到账。", "should_reply": True}, ensure_ascii=False)
+
+    out_false = asyncio.run(
+        mod.handle_im_turn(7, "wechat", "private", "李姐", "退款怎么还没好", [], false_refund_llm, base_dir=im_env)
+    )
+    assert out_false["action"] == "reply" and "核实" in out_false["reply"] and "退款已到账" not in out_false["reply"]
+
+    async def good_llm(sys_p, user_p):
+        assert "客户咨询售后问题" in user_p  # 已持久化并回填客户要点
+        return json.dumps({"reply": "您好，开发票需要抬头和税号，您发我一下我帮您登记。", "should_reply": True, "summary": "需开票"}, ensure_ascii=False)
+
+    out2 = asyncio.run(
+        mod.handle_im_turn(7, "wechat", "private", "王总", "我需要发票抬头是修茈", [], good_llm, base_dir=im_env)
+    )
+    assert out2["action"] == "reply" and len(out2["reply"]) <= 135
+
+    called = {"n": 0}
+
+    async def should_not_run(sys_p, user_p):
+        called["n"] += 1
+        return "{}"
+
+    dup = asyncio.run(
+        mod.handle_im_turn(7, "wechat", "private", "王总", "我需要发票抬头是修茈", [], should_not_run, base_dir=im_env)
+    )
+    assert dup["action"] == "skip" and called["n"] == 0
+
+
+def test_handle_im_turn_group_should_reply_and_mention_strip(im_env):
+    mod = user_cs_im_bridge._cs_module()
+
+    async def idle_llm(sys_p, user_p):
+        assert "群聊值守纪律" in sys_p
+        return json.dumps({"reply": "哈哈是呀", "should_reply": False})
+
+    skip = asyncio.run(
+        mod.handle_im_turn(7, "wechat", "group", "修茈客户群", "老王今晚吃啥", [], idle_llm, base_dir=im_env)
+    )
+    assert skip["action"] == "skip"
+
+    async def answer_llm(sys_p, user_p):
+        return json.dumps({"reply": "@所有人 您好，AI员工可以对接微信和抖音，您说下具体业务场景？", "should_reply": True, "summary": "客户问能力"})
+
+    ok = asyncio.run(
+        mod.handle_im_turn(7, "wechat", "group", "修茈客户群", "你们这个能接抖音吗", [], answer_llm, base_dir=im_env)
+    )
+    assert ok["action"] == "reply" and not ok["reply"].startswith("@") and "@所有人" not in ok["reply"]
+
+
+@pytest.mark.asyncio
+async def test_bridge_reply_douyin_limits_and_channel_scope(im_env):
+    cfg_write = lambda d: (im_env / "user-cs-im.json").write_text(json.dumps(d), encoding="utf-8")
+    cfg_write({})
+
+    async def verbose_llm(sys_p, user_p):
+        assert "不要发送网址链接" in sys_p
+        return json.dumps({"reply": "您好，" + "AI员工可以帮助企业处理重复工作。" * 10, "should_reply": True})
+
+    fan = await user_cs_im_bridge.reply_douyin({"user_id": 2}, "fan", "fan_uid_123456", "你们产品怎么收费", [], llm=verbose_llm)
+    assert fan is not None and len(fan) <= 180
+
+    # 换一个 thread_key 避免与 fan 冲突；guest 限长 65
+    guest = await user_cs_im_bridge.reply_douyin({"user_id": 2}, "guest", "guest_uid_123456", "怎么合作", [], llm=verbose_llm)
+    assert guest is not None and len(guest) <= 65
+
+    assert await user_cs_im_bridge.reply_douyin({"user_id": 2}, "dm", "", "帮我执行查询任务", [], llm=verbose_llm) is None
+
+    cfg_write({"douyin_fan_dm": False})
+    assert await user_cs_im_bridge.reply_douyin({"user_id": 2}, "fan", "fan_uid_888", "你好", [], llm=verbose_llm) is None
+
+
+@pytest.mark.asyncio
+async def test_douyin_respond_dispatches_fan_to_cs_but_dm_and_media_to_owner(im_env, monkeypatch):
+    import json as _json
+
+    from app.application import douyin_reception_store
+    from app.fastapi_routes import xcmax_admin
+
+    monkeypatch.setattr(douyin_reception_store, "ComputerUseService", lambda: SimpleNamespace(root=im_env))
+    monkeypatch.setattr(xcmax_admin, "_market_admin_proxy", AsyncMock(return_value={"level": 5, "identity_id": "x"}))
+    monkeypatch.setattr(douyin_reception, "account", lambda ctx: (("1", "2", "3"), "bound"))
+    monkeypatch.setattr(
+        douyin_reception.wallet,
+        "browser_accounts",
+        lambda scope, p: {"role": "接待账号" if p[0] == "self" else "本人账号"},
+    )
+    monkeypatch.setattr(douyin_reception.wallet, "chat_contacts", lambda *a: [])
+    monkeypatch.setattr("app.application.desktop_consent._host_key", lambda: b"fixture")
+
+    async def fake_cs(context, channel, guest, message, history_pairs, *, llm):
+        return f"客服回复-{channel}"
+
+    owner_spy = AsyncMock(return_value="原链路回复")
+    monkeypatch.setattr(user_cs_im_bridge, "reply_douyin", fake_cs)
+    monkeypatch.setattr(douyin_reception, "owner_reply", owner_spy)
+    request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+
+    def make_data(channel, guest, event_id, msg, media=None):
+        data = {
+            "action": "draft",
+            "scope": "bound",
+            "service": "a",
+            "profile": "owner_slug_123456",
+            "owner": "c",
+            "guest": guest,
+            "message": msg,
+            "event": event_id,
+            "channel": channel,
+        }
+        if media:
+            data["media"] = _json.dumps(media)
+        data["proof"] = _make_proof(channel, guest, event_id, msg, data.get("media"))
+        return data
+
+    fan_data = make_data("fan", "fan_slug_abcdefghijklmno", "a" * 64, "你们产品多少钱")
+    r1 = await douyin_reception.respond(request, {"user_id": 1, "tenant_id": 1}, fan_data)
+    assert r1["action"] == "send" and r1["reply"] == "客服回复-fan"
+    assert owner_spy.await_count == 0
+
+    # 抖音本人指令 dm 不走客服
+    dm_data = make_data("dm", "", "b" * 64, "帮我查一下数据")
+    r2 = await douyin_reception.respond(request, {"user_id": 1, "tenant_id": 1}, dm_data)
+    assert r2["action"] == "send" and r2["reply"] == "原链路回复"
+    assert owner_spy.await_count == 1
+
+
+def _make_proof(channel, guest, event_id, message, media_json=None):
+    import hashlib
+    import hmac
+
+    media_digest = hashlib.sha256(media_json.encode()).hexdigest() if media_json else hashlib.sha256(b"").hexdigest()
+    body = f"xcagi-inbox-v2:bound:{channel}:{guest}:manual:{event_id}:{media_digest}:{message}"
+    return hmac.digest(b"fixture", body.encode(), "sha256").hex()
