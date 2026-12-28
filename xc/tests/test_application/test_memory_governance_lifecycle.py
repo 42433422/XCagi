@@ -480,6 +480,7 @@ def test_bound_receipts_use_one_personal_authority_and_respect_deletion(
             ("else", "dm", "other"),
             ("bound", "dm", "密码 secret"),
             ("bound", "dm", "unsent"),
+            ("bound", "dm", "对方撤回了一条消息"),
         )
     ):
         key = (scope, channel, str(i) * 64)
@@ -491,7 +492,8 @@ def test_bound_receipts_use_one_personal_authority_and_respect_deletion(
     inbox.sync_memory({}, "bound", alias="测试管理员")
     inbox.sync_memory({}, "bound", alias="测试管理员")
     active = authority.list_memories(owner, status="active")
-    assert len(active) == 3 and "蓝色便签" in str(active) and "猫咪" in str(active)
+    assert len(active) == 2 and "蓝色便签" in str(active)
+    assert "猫咪" not in str(active) and "撤回了一条消息" not in str(active)
     assert not authority.list_memories(namespace(access("3")), status="active")
     row = next(r for r in active if "蓝色便签" in str(r))
     authority.delete_memory(owner, row["memory_id"])
