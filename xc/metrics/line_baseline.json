@@ -1,5 +1,5 @@
 {
-  "lines": 3131938,
-  "updated": "2026-12-28",
-  "note": "新增客户专属 Mod 员工包 wuxinghua-accountant（五星花定制会计）：用户 2026-12-28 明确授权基于 xc-smart-accountant 底座定制并要求桌面实测。棘轮口径净增 1372 行（文档 +528：员工包 README、rule_spec/manifest 配置与复用的 3 份会计知识库、CHANGELOG 及员工名册生成视图；代码 +844：direct_python 入口 wuxinghua_accountant.py、宿主通用无客户名硬编码的 wechat_bridge 桥接约 90 行、pytest 单测约 320 行及名册视图；业务内核位于 vendor/ 按既有规则不计入行数）。属独立新能力交付，无对应可删旧模块。"
+  "lines": 3132397,
+  "updated": "2026-12-29",
+  "note": "用户 2026-12-28 明确指令「全部补上」五星花视频工作流缺口（别名/多轮改单、折点汇总、材料应付闭环、BarTender 标签、微信收发 Excel）。棘轮口径净增 459 行：新增 hermetic 单测 tests/test_wuxinghua_gaps.py 约 390 行（CI 无桌面文件自动 skip）、Mod README 组件许可证与边界记录 +12、CHANGELOG +1、入口 wuxinghua_accountant.py 新 op 与 handle_wechat files 参数 +30、宿主 wechat_reception.py 桥 files 透传与纯文件未绑定保护净增约 26 行。新增业务内核位于 vendor/wuxinghua_acct/ 不计入棘轮；本迭代为补齐用户指定的全新业务能力，无对应可删旧模块。"
 }
