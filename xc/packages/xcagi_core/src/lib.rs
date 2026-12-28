@@ -19,23 +19,19 @@ pub mod agent_thread;
 pub mod agent_turn;
 pub mod arguments;
 pub mod attention;
-#[cfg(feature = "python")]
-mod audit;
+pub mod audit;
 pub mod breaker;
-#[cfg(feature = "python")]
-mod complexity;
+pub mod complexity;
 pub mod condense;
 pub mod configuration;
 pub mod context;
 pub mod continuation;
 pub mod contract_samples;
-#[cfg(feature = "python")]
-mod cost;
+pub mod cost;
 #[cfg(feature = "python")]
 mod development;
 pub mod dialogue;
-#[cfg(feature = "python")]
-mod dimensions;
+pub mod dimensions;
 pub mod discovery;
 pub mod dispatch;
 pub mod dispatcher;
@@ -50,12 +46,10 @@ pub mod evolution;
 pub mod execution;
 pub mod executor;
 pub mod failure;
-#[cfg(feature = "python")]
-mod feedback;
+pub mod feedback;
 pub mod goal_admission;
 pub mod goal_receipts;
-#[cfg(feature = "python")]
-mod hierarchy;
+pub mod hierarchy;
 pub mod history;
 pub mod host;
 pub mod input_schemas;
@@ -65,18 +59,15 @@ pub mod manifest;
 pub mod mcp;
 pub mod memory;
 pub mod memory_graph;
-#[cfg(feature = "python")]
-mod migration;
+pub mod migration;
 pub mod model_tools;
 pub mod outcomes;
 pub mod output_schemas;
 pub mod permission;
-#[cfg(feature = "python")]
-mod persy;
+pub mod persy;
 pub mod plan;
 pub mod progress;
-#[cfg(feature = "python")]
-mod projection;
+pub mod projection;
 pub mod provider;
 pub mod quality;
 pub mod queue;
@@ -88,8 +79,7 @@ pub mod recovery;
 pub mod relations;
 pub mod repair;
 pub mod request;
-#[cfg(feature = "python")]
-mod reverify;
+pub mod reverify;
 pub mod review_batches;
 pub mod review_schedule;
 mod risk;
@@ -106,8 +96,7 @@ pub mod step;
 mod stream;
 pub mod stuck;
 pub mod subtasks;
-#[cfg(feature = "python")]
-mod surface;
+pub mod surface;
 pub mod task;
 pub mod time_budget;
 pub mod traffic;

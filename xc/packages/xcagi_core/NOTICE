@@ -1,7 +1,9 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
-XCAGI compared app-server/src/bespoke_event_handling.rs, app-server-client/src/remote.rs,
+XCAGI compared app-server-protocol/src/protocol/thread_history.rs, core/src/rollout_budget.rs,
+core/src/tools/handlers/mcp.rs, secrets/src/sanitizer.rs, core/src/agent/status.rs,
+app-server/src/bespoke_event_handling.rs, app-server-client/src/remote.rs,
 app-server-protocol/src/protocol/v2/item.rs, protocol/src/plan_tool.rs and feedback/src/guardian.rs.
 Readback, compaction and recovery evidence remain scoped to the original host task.
 XCAGI compared core/src/{session/turn,context_manager/normalize,tools/handlers/mod}.rs

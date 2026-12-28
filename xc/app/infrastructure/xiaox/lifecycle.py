@@ -18,8 +18,8 @@ if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun, RunEvent
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
-PROTOCOL = "xiaox.lifecycle.v1"
-METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
+PROTOCOL = core.LIFECYCLE_PROTOCOL
+METHODS = core.LIFECYCLE_METHODS
 _MAX_EXECUTED_CALLS = 256
 MAX_PARALLEL_READ_CEILING = 32
 
@@ -68,13 +68,6 @@ def parallel_read_capacity(metadata: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def _native_status(kind: str, native: dict[str, Any], started: bool = False) -> str | None:
-    status = native.get("status")
-    if "status" in native and not isinstance(status, str):
-        return None  # An explicit null is not an absent field.
-    return core.observation_status(kind, started, status)
-
-
 class RuntimeEventUnchanged(Exception):
     """An existing observation needs no SQL write or repeated public notification."""
 
@@ -86,7 +79,7 @@ def _conflict(message: str) -> NoReturn:
 
 
 def _identity(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+    if not isinstance(value, str) or not core.valid_native_identity(value):
         _conflict("运行事件缺少有效的原生身份")
     return value
 
@@ -148,47 +141,14 @@ def _native_gateway_rejection(message: Any) -> dict[str, Any]:
 
 
 def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    method = event.get("method")
-    if method not in METHODS:
-        _conflict("不支持的运行生命周期事件")
-    thread, turn = _identity(event.get("thread_id")), _identity(event.get("turn_id"))
-    payload = event.get("payload", {})
-    if not isinstance(payload, dict):
-        _conflict("运行事件内容无效")
-    if payload.get("threadId", thread) != thread or payload.get("turnId", turn) != turn:
-        _conflict("运行事件的内外身份不一致")
-    item_event = method.startswith("item/")
-    native = payload.get("item" if item_event else "turn", {})
-    if not isinstance(native, dict):
-        _conflict("运行事件的原生记录无效")
-    native = copy.deepcopy(native)
-    item_id = _identity(event.get("item_id") or native.get("id")) if item_event else ""
-    if item_event and payload.get("itemId", item_id) != item_id:
-        _conflict("运行事件的条目标识不一致")
-    if native.get("id", item_id if item_event else turn) != (item_id if item_event else turn):
-        _conflict("运行事件的原生记录身份不一致")
-    kind = _identity(native.get("type")) if item_event else "turn"
-    native_status = _native_status(kind, native, method.endswith("/started"))
-    if native_status is None:
-        _conflict("运行事件状态与生命周期不一致")
-    # Hash the complete original body; a second completion with changed text,
-    # arguments or output conflicts even if status is unchanged. Private bodies stay unstored.
-    native.update(id=item_id if item_event else turn, status=native_status)
-    fact = {
-        "protocol": PROTOCOL,
-        "method": method,
-        "thread_id": thread,
-        "turn_id": turn,
-        "item_id": item_id or None,
-        "item_type": kind if item_event else None,
-        "status": native_status,
-        "receipt_digest": canonical_digest(native),
-    }
-    if method == "turn/completed" and native_status == "failed":
+    try:
+        fact, native = core.lifecycle_fact(event, copy.deepcopy)
+    except ValueError as exc:
+        _conflict(str(exc))
+    fact["receipt_digest"] = canonical_digest(native)
+    if fact["method"] == "turn/completed" and fact["status"] == "failed":
         fact.update(_native_error_facts(native.get("error")))
-    if event.get("observation_source") == "native_snapshot":
-        fact["observation_source"] = "native_snapshot"
-    if kind == "mcpToolCall":
+    if fact["item_type"] == "mcpToolCall":
         fact.update(
             tool_id=str(native.get("server") or "")[:128],
             action=str(native.get("tool") or "")[:128],
@@ -473,17 +433,10 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         method = fact.get("method")
         if method not in METHODS or event.event_type != "runtime.xiaox." + method.replace("/", "."):
             _conflict("新增运行事件没有绑定原任务和原生生命周期")
-        native = {"id": fact.get("item_id") or fact.get("turn_id"), "status": fact.get("status")}
-        if method.startswith("item/"):
-            native["type"] = fact.get("item_type")
-        _event_fact({**fact, "payload": {"item" if method.startswith("item/") else "turn": native}})
-        digest = fact.get("receipt_digest")
-        if (
-            not isinstance(digest, str)
-            or len(digest) != 64
-            or any(char not in "0123456789abcdef" for char in digest)
-        ):
-            _conflict("新增运行事件缺少原始回执摘要")
+        try:
+            core.validate_lifecycle_fact(fact)
+        except ValueError as exc:
+            _conflict(str(exc))
         try:
             target = _advance_lifecycle(
                 expected,

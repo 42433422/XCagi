@@ -60,6 +60,21 @@ def _notice(method, status=None, **item):
     return event(method, {"turn": turn}, turn_id=turn["id"])
 
 
+def test_replay_checks_saved_receipt_without_rehashing_private_body(monkeypatch):
+    from app.infrastructure.xiaox import lifecycle as journal
+
+    args = {"params": ["private"]}
+    fact, native = journal._event_fact(_notice("item/completed", type="mcpToolCall", arguments=args))
+    args["params"].clear()
+    assert native["arguments"]["params"] == ["private"]
+    assert "private" not in str(fact)
+    monkeypatch.setattr(journal, "canonical_digest", lambda _: pytest.fail("no original body on replay"))
+    journal.core.validate_lifecycle_fact(fact)
+    for change in ({"receipt_digest": "bad"}, {"status": "inProgress"}, {"item_id": None}):
+        with pytest.raises(ValueError):
+            journal.core.validate_lifecycle_fact({**fact, **change})
+
+
 def _reopen(state):
     return XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.factory))
 

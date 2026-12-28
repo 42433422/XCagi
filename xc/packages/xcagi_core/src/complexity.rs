@@ -1,7 +1,11 @@
 //! Source-bound C0–C5 advice. As in Codex context_window, an unknown limit
 //! is distinct from zero. A strategy never reserves a worker or grants a tool.
+use crate::context::{Meter, View};
+#[cfg(feature = "python")]
 use crate::runtime_receipts::attr;
-use crate::verification::{flag, text, Row};
+#[cfg(feature = "python")]
+use crate::verification::{flag, Row};
+#[cfg(feature = "python")]
 use pyo3::{
     exceptions::PyValueError,
     intern,
@@ -10,9 +14,10 @@ use pyo3::{
 };
 use std::collections::{BTreeSet, HashMap};
 
+#[cfg(feature = "python")]
 type Value<'py> = Bound<'py, PyAny>;
 type Text = &'static str;
-const STRATEGIES: [Text; 6] = [
+pub const STRATEGIES: [Text; 6] = [
     "direct_answer",
     "single_tool",
     "single_agent",
@@ -21,52 +26,57 @@ const STRATEGIES: [Text; 6] = [
     "persistent_goal",
 ];
 
-#[derive(FromPyObject)]
-struct Quote {
-    source_id: String,
-    source_excerpt: String,
+#[derive(Default, serde::Deserialize)]
+#[cfg_attr(feature = "python", derive(FromPyObject))]
+pub struct Quote {
+    pub source_id: String,
+    pub source_excerpt: String,
 }
-#[derive(FromPyObject)]
-struct Goal {
-    requested: bool,
-    evidence: Vec<String>,
+#[derive(Default, serde::Deserialize)]
+#[cfg_attr(feature = "python", derive(FromPyObject))]
+pub struct Goal {
+    pub requested: bool,
+    pub evidence: Vec<String>,
 }
-#[derive(FromPyObject)]
-struct Collaboration {
-    needed: bool,
-    benefit: f64,
-    cost: f64,
+#[derive(Default, serde::Deserialize)]
+#[cfg_attr(feature = "python", derive(FromPyObject))]
+pub struct Collaboration {
+    pub needed: bool,
+    pub benefit: f64,
+    pub cost: f64,
 }
-#[derive(FromPyObject)]
-struct Assessment {
-    intent: String,
-    explicit_goals: Vec<Quote>,
-    implicit_prerequisites: Vec<Quote>,
-    constraints: Vec<Quote>,
-    required_tools: Vec<String>,
-    persistent_goal: Goal,
-    collaboration: Collaboration,
-    confidence: f64,
+#[derive(Default, serde::Deserialize)]
+#[cfg_attr(feature = "python", derive(FromPyObject))]
+pub struct Assessment {
+    pub intent: String,
+    pub explicit_goals: Vec<Quote>,
+    pub implicit_prerequisites: Vec<Quote>,
+    pub constraints: Vec<Quote>,
+    pub required_tools: Vec<String>,
+    pub persistent_goal: Goal,
+    pub collaboration: Collaboration,
+    pub confidence: f64,
 }
-#[derive(FromPyObject)]
-struct Host {
-    catalogue_complete: bool,
-    available_tools: Vec<String>,
-    plan_nodes: usize,
-    plan_edges: usize,
-    critical_path: usize,
-    observed_tool_calls: usize,
-    completed_tool_calls: usize,
-    external_wait: bool,
-    unknown_effects: bool,
-    can_delegate: bool,
-    can_plan_graph: bool,
-    can_persist_goal: bool,
-    remaining_tokens: Option<u32>,
-    data_sources: usize,
-    data_formats: Vec<String>,
-    data_bytes: u64,
-    data_coverage_complete: bool,
+#[derive(Default, serde::Deserialize)]
+#[cfg_attr(feature = "python", derive(FromPyObject))]
+pub struct Host {
+    pub catalogue_complete: bool,
+    pub available_tools: Vec<String>,
+    pub plan_nodes: usize,
+    pub plan_edges: usize,
+    pub critical_path: usize,
+    pub observed_tool_calls: usize,
+    pub completed_tool_calls: usize,
+    pub external_wait: bool,
+    pub unknown_effects: bool,
+    pub can_delegate: bool,
+    pub can_plan_graph: bool,
+    pub can_persist_goal: bool,
+    pub remaining_tokens: Option<u32>,
+    pub data_sources: usize,
+    pub data_formats: Vec<String>,
+    pub data_bytes: u64,
+    pub data_coverage_complete: bool,
 }
 
 fn source_errors(a: &Assessment, sources: HashMap<String, String>) -> Vec<String> {
@@ -107,8 +117,15 @@ fn source_errors(a: &Assessment, sources: HashMap<String, String>) -> Vec<String
     errors
 }
 
-type Scores = HashMap<String, (Option<u8>, f64)>;
-fn classify(a: &Assessment, h: &Host, d: &Scores, edges: usize, plan_only: bool) -> usize {
+pub type Scores = HashMap<String, (Option<u8>, f64)>;
+fn classify(
+    a: &Assessment,
+    h: &Host,
+    d: &Scores,
+    edges: usize,
+    plan_only: bool,
+    elevated: bool,
+) -> usize {
     let score = |k: &str| d.get(k).and_then(|x| x.0).unwrap_or(0);
     let data = h.data_sources > 1
         || h.data_bytes > 10_000_000
@@ -139,7 +156,7 @@ fn classify(a: &Assessment, h: &Host, d: &Scores, edges: usize, plan_only: bool)
         || edges > 0
         || h.external_wait
         || data
-        || d.values().any(|v| v.0 >= Some(2))
+        || elevated
     {
         2
     } else {
@@ -147,9 +164,9 @@ fn classify(a: &Assessment, h: &Host, d: &Scores, edges: usize, plan_only: bool)
     }
 }
 
-type Advice = (f64, Option<usize>, (Text, Text, Text), Vec<String>);
-#[pyfunction]
-fn complexity_advice(
+pub type Advice = (f64, Option<usize>, (Text, Text, Text), Vec<String>);
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn complexity_advice(
     a: Assessment,
     h: Host,
     d: Scores,
@@ -159,10 +176,15 @@ fn complexity_advice(
 ) -> Advice {
     let (plan_only, edges, conflicts, old) = bounds;
     let mut reasons = source_errors(&a, sources);
-    let confidence = d.values().fold(a.confidence, |c, v| c.min(v.1));
-    if reasons.is_empty()
-        && (confidence < 0.6 || !h.data_coverage_complete || d.values().any(|v| v.0.is_none()))
-    {
+    let mut confidence = a.confidence;
+    let mut incomplete = !h.data_coverage_complete;
+    let mut elevated = false;
+    for &(score, certainty) in d.values() {
+        confidence = confidence.min(certainty);
+        incomplete |= score.is_none();
+        elevated |= score >= Some(2);
+    }
+    if reasons.is_empty() && (confidence < MIN_CONFIDENCE || incomplete) {
         reasons.push("complexity_evidence_incomplete_or_low_confidence".into());
     }
     if !reasons.is_empty() {
@@ -175,7 +197,7 @@ fn complexity_advice(
         let pause = ("safe_pause", "safe_pause", status);
         return (confidence, None, pause, reasons);
     }
-    let mut level = classify(&a, &h, &d, edges, plan_only);
+    let mut level = classify(&a, &h, &d, edges, plan_only, elevated);
     reasons.push("source_bound_sdk_assessment".into());
     match old {
         Some(prior) if level < prior && (h.unknown_effects || h.completed_tool_calls > 0) => {
@@ -234,13 +256,13 @@ fn complexity_advice(
     )
 }
 
-#[pyfunction]
-fn complexity_budget(
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn complexity_budget(
     checks: Vec<(String, Option<f64>, Option<f64>)>,
     reliable: bool,
 ) -> (Text, Vec<Text>, Vec<String>) {
     let mut errors = vec![];
-    let mut statuses = vec![];
+    let mut statuses = Vec::with_capacity(checks.len());
     for (name, amount, limit) in checks {
         statuses.push(match amount.zip(limit) {
             None => "unknown",
@@ -263,75 +285,122 @@ fn complexity_budget(
 
 // Model and cognitive routers accept only host assessments of the exact
 // protocol, independent from a conservative floor used while gathering facts.
-fn level(value: &Value<'_>) -> Option<usize> {
-    match value.extract::<&str>().ok()?.as_bytes() {
+const MIN_CONFIDENCE: f64 = 0.6;
+fn level<V: View>(value: &V) -> Option<usize> {
+    match value.string()?.as_bytes() {
         [b'C', n @ b'0'..=b'5'] => Some((n - b'0') as usize),
         _ => None,
     }
 }
 
-#[pyfunction]
-fn routing_level(raw: &Value<'_>, protocol: &str, policy: &str) -> PyResult<Option<usize>> {
-    let Ok(row) = raw.cast::<PyDict>() else {
-        return Ok(None);
-    };
-    let value = dict_field!(row, "level");
+pub trait Routing: Meter {
+    fn fits(&self, limit: usize) -> Result<bool, Self::Error>;
+    fn credible(&self, min: f64) -> Result<bool, Self::Error>;
+}
+impl Routing for &serde_json::Value {
+    fn fits(&self, limit: usize) -> Result<bool, Self::Error> {
+        Ok(self.as_str().is_some_and(|s| s.chars().count() <= limit))
+    }
+    fn credible(&self, min: f64) -> Result<bool, Self::Error> {
+        Ok(self.as_f64().is_some_and(|v| (min..=1.).contains(&v)))
+    }
+}
+
+pub fn route<V: Routing>(raw: &V, protocol: &str, policy: &str) -> Result<Option<usize>, V::Error> {
+    let value = raw.field("level")?;
     let Some(number) = level(&value) else {
         return Ok(None);
     };
-    let confidence = dict_field!(row, "confidence");
-    let id = dict_field!(row, "run_id");
-    let valid = text(row, "protocol", protocol)?
-        && text(row, "policy_version", policy)?
-        && text(row, "status", "assessed")?
-        && dict_field!(row, "minimum_level").eq(value)?
-        && id.is_instance_of::<PyString>()
-        && id.len()? <= 160
-        && id.call_method0(intern!(row.py(), "strip"))?.is_truthy()?
-        && dict_field!(row, "goal_digest")
-            .extract::<&str>()
-            .is_ok_and(crate::digest_text)
-        && !confidence.is_instance_of::<PyBool>()
-        && (confidence.is_instance_of::<PyInt>() || confidence.is_instance_of::<PyFloat>())
-        && confidence.ge(0.6)?
-        && confidence.le(1)?;
+    let confidence = raw.field("confidence")?;
+    let id = raw.field("run_id")?;
+    let valid = raw.field("protocol")?.string() == Some(protocol)
+        && raw.field("policy_version")?.string() == Some(policy)
+        && raw.field("status")?.string() == Some("assessed")
+        && raw.field("minimum_level")?.same(&value)?
+        && id.fits(160)?
+        && id.nonblank()?
+        && raw
+            .field("goal_digest")?
+            .string()
+            .is_some_and(crate::digest_text)
+        && confidence.credible(MIN_CONFIDENCE)?;
     Ok(valid.then_some(number))
 }
 
-#[pyfunction]
-fn previous_complexity(
-    previous: &Value<'_>,
-    contract: &Row<'_>,
+pub type Previous = Result<(Option<usize>, usize), Text>;
+pub fn prior_level<V: crate::plan::Record>(
+    previous: &V,
     protocol: &str,
-) -> PyResult<(Option<usize>, usize)> {
-    if !previous.is_truthy()? {
-        return Ok((None, 2));
+    required: impl Fn(Text) -> Result<Option<V>, V::Error>,
+) -> Result<Previous, V::Error> {
+    if !previous.truthy()? {
+        return Ok(Ok((None, 2)));
     }
-    let row = previous.cast::<PyDict>()?;
-    let current = dict_field!(row, "level");
-    let raw = if current.is_truthy()? {
-        current.clone()
+    let invalid = Err("previous_assessment_level_invalid");
+    if !previous.dictionary()? {
+        return Ok(invalid);
+    }
+    let current = previous.field("level")?;
+    let number = if current.truthy()? {
+        level(&current)
     } else {
-        dict_field!(row, "minimum_level")
+        level(&previous.field("minimum_level")?)
     };
-    let number =
-        level(&raw).ok_or_else(|| PyValueError::new_err("previous_assessment_level_invalid"))?;
-    let floor = 2.max(number);
-    if current.is_none() && text(row, "source", "awaiting_sdk_semantics")? {
-        return Ok((None, floor));
+    let Some(number) = number else {
+        return Ok(invalid);
+    };
+    let floor = number.max(2);
+    if current.is_null() && previous.field("source")?.string() == Some("awaiting_sdk_semantics") {
+        return Ok(Ok((None, floor)));
     }
-    let scope = contract.as_any().get_item("scope")?.cast_into::<PyDict>()?;
-    if !text(row, "protocol", protocol)?
-        || !dict_field!(row, "goal_digest").eq(contract.as_any().get_item("digest")?)?
-        || !dict_field!(row, "run_id").eq(dict_field!(&scope, "run_id"))?
-    {
-        return Err(PyValueError::new_err(
-            "previous_assessment_identity_mismatch",
-        ));
+    let mismatch = Err("previous_assessment_identity_mismatch");
+    let Some(scope) = required("scope")? else {
+        return Ok(mismatch);
+    };
+    if !scope.dictionary()? || previous.field("protocol")?.string() != Some(protocol) {
+        return Ok(mismatch);
     }
-    Ok(((!current.is_none()).then_some(number), floor))
+    let goal = previous.field("goal_digest")?;
+    let Some(digest) = required("digest")? else {
+        return Ok(mismatch);
+    };
+    if !goal.same(&digest)? || !previous.field("run_id")?.same(&scope.field("run_id")?)? {
+        return Ok(mismatch);
+    }
+    Ok(Ok(((!current.is_null()).then_some(number), floor)))
 }
 
+#[cfg(feature = "python")]
+impl Routing for Value<'_> {
+    fn fits(&self, limit: usize) -> PyResult<bool> {
+        Ok(self.is_instance_of::<PyString>() && self.len()? <= limit)
+    }
+    fn credible(&self, min: f64) -> PyResult<bool> {
+        Ok(!self.is_instance_of::<PyBool>()
+            && (self.is_instance_of::<PyInt>() || self.is_instance_of::<PyFloat>())
+            && self.ge(min)?
+            && self.le(1)?)
+    }
+}
+#[cfg(feature = "python")]
+#[pyfunction]
+fn routing_level(raw: &Value<'_>, protocol: &str, policy: &str) -> PyResult<Option<usize>> {
+    route(raw, protocol, policy)
+}
+#[cfg(feature = "python")]
+#[pyfunction]
+fn previous_complexity<'py>(
+    previous: &Value<'py>,
+    contract: &Row<'py>,
+    protocol: &str,
+) -> PyResult<(Option<usize>, usize)> {
+    prior_level(previous, protocol, |key| {
+        contract.as_any().get_item(key).map(Some)
+    })?
+    .map_err(PyValueError::new_err)
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 fn complexity_receipts(
     calls: &Row<'_>,
@@ -386,6 +455,7 @@ fn complexity_receipts(
 
 // Preserve the original rejection precedence. Validate both complete trial
 // batches before comparing identities, and pass the same indexes to scoring.
+#[cfg(feature = "python")]
 #[pyfunction]
 fn complexity_evaluation<'py>(
     dataset: &Value<'py>,
@@ -462,6 +532,7 @@ fn complexity_evaluation<'py>(
     )
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "COMPLEXITY_STRATEGIES",
@@ -473,4 +544,32 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(complexity_evaluation, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_budget, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_advice, m)?)
+}
+
+#[test]
+fn authority_and_budget_are_independent() {
+    let a = Assessment {
+        intent: "execution".into(),
+        explicit_goals: vec![Quote {
+            source_id: "history:1".into(),
+            source_excerpt: "write".into(),
+        }],
+        confidence: 1.,
+        ..Default::default()
+    };
+    let budget = complexity_budget(vec![("tokens".into(), Some(1.), None)], true);
+    assert_eq!(budget.0, "unknown");
+    let advice = complexity_advice(
+        a,
+        Host::default(),
+        Scores::new(),
+        HashMap::from([("history:1".into(), "write".into())]),
+        (false, 0, false, None),
+        budget.2,
+    );
+    assert_eq!(advice.1, None);
+    assert_eq!(
+        advice.3[0],
+        "historical_context_cannot_authorize_new_actions"
+    );
 }

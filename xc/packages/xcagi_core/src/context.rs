@@ -141,6 +141,17 @@ impl View for Obj<'_> {
             return Ok(None);
         };
         cached!(obj, get_item, key;
+            expected_sha256 assertion_sha256 observed_sha256 expected steps downloads
+            url size_bytes selector ref url_contains check
+            request_id structuredContent structured_content content_blocks result_type resultType
+            event_type
+            repair_source_node_ids hierarchy_plan_version goal_node_id child_task_id definitive_failure
+            artifacts subtask_contract parent_run_id parent_task_id task_context
+            admin_employee_id
+            level minimum_level confidence waiting_input approval_decision decision
+            approval_timeout approval_status state_dimensions approval_receipt params_sha256 runtime_goal_verification_task
+            runtime_goal_verification method item_id item_type receipt_digest native_status
+            observation_source server native_error_kind
             checks artifact_id sha256 draft_sha256 evidence child_results calls child_run_id xiaox_result reply_completed
             candidate_id policy_version strategy_digest basis_digest
             threadId turnId itemId item turn id status type content text input tools prompt
@@ -205,7 +216,14 @@ impl View for Obj<'_> {
     }
     #[inline(always)]
     fn equals(&self, text: &'static str) -> PyResult<bool> {
+        if text == crate::lifecycle::PROTOCOL {
+            return self.eq(intern!(self.py(), crate::lifecycle::PROTOCOL));
+        }
         cached!(self, eq, text;
+            errors description goal_coverage
+            waiting_user rejected expired unknown pending running
+            cancelled failed needs_work not_required verified delivered
+            native_snapshot
             input_text output_text message completed responses market litellm text
             user assistant tool function error stalled stopped stopping blocked
             device_binding_required

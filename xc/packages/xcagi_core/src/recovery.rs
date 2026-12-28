@@ -4,6 +4,12 @@ use super::{observation_status, TurnItems};
 use crate::context::View;
 use std::collections::{hash_map::Entry, HashMap};
 
+// Match str.strip(), including the four information separators.
+pub(crate) fn blank(id: &str) -> bool {
+    id.chars()
+        .all(|c| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
 pub fn notice_turn<'a>(
     thread: &str,
     expected: &'a str,
@@ -16,11 +22,6 @@ pub fn notice_turn<'a>(
     if actual != Some(thread) {
         return Err(FOREIGN);
     }
-    // Match str.strip(), including the four information separators.
-    let blank = |id: &str| {
-        id.chars()
-            .all(|c| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
-    };
     let turn = turns[0].or(turns[1]).ok_or(INVALID)?;
     if turns.into_iter().flatten().any(blank) {
         return Err(INVALID);
