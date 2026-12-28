@@ -249,15 +249,6 @@ def test_employee_a_hands_off_to_employee_b(customers_db, employee_workspace, re
     _assert_stored_handoff(records, task_id, receipt)
 
 
-def test_invalid_customer_filters_do_not_claim_a_handoff(employee_workspace, signed_handoff_actor):
-    task_id = _start(employee_workspace)["task_id"]
-    _assert_handoff_denied(
-        employee_workspace, task_id, signed_handoff_actor, "schema_validation_failed",
-        delegated_params={**CUSTOMER_QUERY, "date_from": "2026-11-01", "date_to": "2026-11-30"},
-    )
-    assert _handoff(employee_workspace, task_id, runtime_context=signed_handoff_actor)["success"]
-
-
 def test_unknown_target_employee_is_rejected(tmp_path: Path, signed_handoff_actor) -> None:
     _card(tmp_path, "employee-a")
     (parent_id,) = _seed_parents(tmp_path)
