@@ -72,6 +72,7 @@ def test_generate_reply_routes_non_campus_to_user_cs(monkeypatch):
 def test_generate_reply_campus_takes_priority_over_cs(monkeypatch):
     from app.application import user_cs_im_bridge
 
+    monkeypatch.setattr(user_cs_im_bridge, "is_explicit_wechat_contact", lambda c: False)
     monkeypatch.setattr(wechat_reception, "campus_role_for_contact", lambda uid, c: "client")
     called = {"cs": False}
 
@@ -86,6 +87,20 @@ def test_generate_reply_campus_takes_priority_over_cs(monkeypatch):
     monkeypatch.setattr(wechat_reception, "_generate_campus_reply", campus_reply)
     out = asyncio.run(generate_reply(object(), {"user_id": 2}, {"contact": "变树", "message": "你好"}))
     assert out == {"action": "queued"} and called["cs"] is False
+
+
+def test_generate_reply_explicit_cs_contact_overrides_campus(monkeypatch):
+    from app.application import user_cs_im_bridge
+
+    monkeypatch.setattr(user_cs_im_bridge, "is_explicit_wechat_contact", lambda c: True)
+    monkeypatch.setattr(wechat_reception, "campus_role_for_contact", lambda uid, c: "client")
+
+    async def cs_reply(*args, **kwargs):
+        return {"action": "reply", "reply": "用户客服专属接管"}
+
+    monkeypatch.setattr(user_cs_im_bridge, "reply_wechat", cs_reply)
+    out = asyncio.run(generate_reply(object(), {"user_id": 2}, {"contact": "变树", "message": "你好"}))
+    assert out["reply"] == "用户客服专属接管"
 
 
 def test_generate_reply_skip_empty():

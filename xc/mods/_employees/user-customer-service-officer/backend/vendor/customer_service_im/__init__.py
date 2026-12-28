@@ -6,8 +6,11 @@ from .core import (
     handle_im_turn,
     im_status,
     is_excluded_contact,
+    is_explicit_contact,
     is_target_group,
     load_im_config,
+    match_target,
+    name_matches,
 )
 
 __all__ = [
@@ -16,6 +19,9 @@ __all__ = [
     "handle_im_turn",
     "im_status",
     "is_excluded_contact",
+    "is_explicit_contact",
     "is_target_group",
     "load_im_config",
+    "match_target",
+    "name_matches",
 ]

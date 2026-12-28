@@ -101,17 +101,22 @@ def im_config() -> dict[str, Any]:
     return load_im_config()
 
 
-def match_im_target(title: str, is_group: bool) -> bool:
-    from customer_service_im import is_excluded_contact, is_target_group, load_im_config
+def match_im_target(title: str, is_group: bool, in_allow: bool = False) -> bool:
+    from customer_service_im import match_target
 
-    cfg = load_im_config()
-    if not cfg.get("enabled") or not cfg.get("auto_reply_enabled"):
-        return False
-    if is_excluded_contact(title, cfg):
-        return False
-    if is_group:
-        return is_target_group(title, cfg)
-    return bool(cfg.get("wechat_dm", True))
+    return match_target(title, is_group, in_allow=in_allow)
+
+
+def is_explicit_im_contact(title: str) -> bool:
+    from customer_service_im import is_explicit_contact
+
+    return is_explicit_contact(title)
+
+
+def im_name_matches(name: str, patterns: list[str]) -> bool:
+    from customer_service_im import name_matches
+
+    return name_matches(name, patterns)
 
 
 def run(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:

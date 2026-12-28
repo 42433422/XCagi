@@ -102,6 +102,8 @@ export interface CsImConfig {
   enabled: boolean
   auto_reply_enabled: boolean
   wechat_dm: boolean
+  wechat_contacts: string[]
+  follow_allowlist: boolean
   wechat_groups: string[]
   wechat_group_keywords: string[]
   wechat_all_groups: boolean
@@ -111,7 +113,7 @@ export interface CsImConfig {
 }
 
 const CS_GROUP_KEYWORDS_DEFAULT = ['客户', '客服', '售后', '咨询', '对接', '服务群', '交流群']
-const CS_EXCLUDE_CONTACTS_DEFAULT = ['文件传输助手', '微信团队', '腾讯新闻', '微信支付', '服务通知', 'QQ邮箱提醒']
+const CS_EXCLUDE_CONTACTS_DEFAULT = ['文件传输助手', '微信团队', '腾讯新闻', '騰訊新聞', '微信支付', '服务通知', 'QQ邮箱提醒']
 const CS_EXCLUDE_GROUP_KW_DEFAULT = ['家人', '家庭', '亲友', '同学', '老乡', '闺蜜', '兄弟', '姐妹', '游戏', '娱乐']
 
 export function parseCsImConfig(raw: unknown): CsImConfig {
@@ -122,7 +124,9 @@ export function parseCsImConfig(raw: unknown): CsImConfig {
   return {
     enabled: bool(r.enabled, true),
     auto_reply_enabled: bool(r.auto_reply_enabled, true),
-    wechat_dm: bool(r.wechat_dm, true),
+    wechat_dm: bool(r.wechat_dm, false),
+    wechat_contacts: list(r.wechat_contacts, []),
+    follow_allowlist: bool(r.follow_allowlist, true),
     wechat_groups: list(r.wechat_groups, []),
     wechat_group_keywords: list(r.wechat_group_keywords, CS_GROUP_KEYWORDS_DEFAULT),
     wechat_all_groups: bool(r.wechat_all_groups, false),
@@ -136,9 +140,15 @@ function csNameMatch(name: string, patterns: string[]): boolean {
   return allowMatch(name, patterns)
 }
 
+export function csIsExplicitContact(title: string, cfg: CsImConfig): boolean {
+  return csNameMatch(title, cfg.wechat_contacts)
+}
+
 export function csExcludedContact(title: string, cfg: CsImConfig): boolean {
-  if (/(公众号|服务号|小程序)/.test(title) && !csNameMatch(title, cfg.wechat_groups)) return true
-  return csNameMatch(title, cfg.exclude_contacts)
+  const explicit = csIsExplicitContact(title, cfg) || csNameMatch(title, cfg.wechat_groups)
+  if (/(公众号|服务号|小程序|新闻|新聞|搜一搜)/.test(title) && !explicit) return true
+  if (title.trim().startsWith('六搜') && !explicit) return true
+  return csNameMatch(title, cfg.exclude_contacts) && !explicit
 }
 
 export function csGroupTargetMatch(title: string, cfg: CsImConfig): boolean {
@@ -151,28 +161,34 @@ export function csGroupTargetMatch(title: string, cfg: CsImConfig): boolean {
 }
 
 export function csShouldHandleChat(title: string, isGroup: boolean, cfg: CsImConfig, allow: string[]): boolean {
+  if (csExcludedContact(title, cfg)) return false
+  if (csIsExplicitContact(title, cfg)) return isGroup ? csGroupTargetMatch(title, cfg) : true
   if (allowMatch(title, allow)) return true
-  if (!cfg.enabled || !cfg.auto_reply_enabled || csExcludedContact(title, cfg)) return false
-  return isGroup ? csGroupTargetMatch(title, cfg) : cfg.wechat_dm
+  if (!cfg.enabled || !cfg.auto_reply_enabled) return false
+  if (isGroup) return csGroupTargetMatch(title, cfg)
+  return cfg.wechat_dm && !cleanTitle(title).includes('群')
 }
 
 export function csUnreadCandidate(name: string, cfg: CsImConfig, allow: string[]): boolean {
+  if (csExcludedContact(name, cfg)) return false
+  if (csIsExplicitContact(name, cfg)) return true
   if (allowMatch(name, allow)) return true
-  if (!cfg.enabled || !cfg.auto_reply_enabled || csExcludedContact(name, cfg)) return false
+  if (!cfg.enabled || !cfg.auto_reply_enabled) return false
   if (csGroupTargetMatch(name, cfg)) return true
+  if (name.includes('群')) return false
   return cfg.wechat_dm
 }
 
 export function isGroupChatTitle(scan: Scan, paneLeft: number, title: string, cfg: CsImConfig): boolean {
   const clean = cleanTitle(title)
-  if (csNameMatch(clean, cfg.wechat_groups)) return true
+  if (csNameMatch(clean, cfg.wechat_groups) || clean.includes('群')) return true
   const header = scan.items
     .filter(it => it.x >= paneLeft && it.x < paneLeft + 430 && it.y < 42)
     .sort((a, b) => a.x - b.x)
     .map(it => it.t)
     .join(' ')
   if (/[（(]\s*\d{1,6}\s*[）)]/.test(header) || /[（(]\s*\d{1,6}\s*[）)]/.test(title)) return true
-  return /群聊|客户群|交流群|工作群|同学群|对接群|售后群|服务群/.test(clean)
+  return false
 }
 
 export function findUnreadTargets(scan: Scan): { name: string; rowY: number; key: string }[] {
@@ -795,7 +811,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   async function step(): Promise<string> {
     const allow = await readAllowlist()
     const csCfg = await readCsImConfig()
-    if (!allow.length && !(csCfg.enabled && csCfg.auto_reply_enabled && csCfg.wechat_dm)) {
+    const hasCsScope = csCfg.enabled && csCfg.auto_reply_enabled && (csCfg.wechat_contacts.length > 0 || csCfg.wechat_groups.length > 0 || csCfg.wechat_dm)
+    if (!allow.length && !hasCsScope) {
       return '微信在线 · 请先添加接待名单（好友昵称或群名）'
     }
     if (!live()) { if (recover) await recover() }

@@ -32,29 +32,35 @@ def test_cs_pack_files_size_under_g11(im_env):
 def test_im_config_and_target_matching(im_env):
     mod = user_cs_im_bridge._cs_module()
     cfg = mod.im_config()
-    assert cfg["enabled"] and cfg["wechat_dm"] and cfg["douyin_fan_dm"] and cfg["douyin_guest_dm"]
+    assert cfg["enabled"] and cfg["wechat_dm"] is False and cfg["follow_allowlist"] is True
+    assert cfg["douyin_fan_dm"] and cfg["douyin_guest_dm"]
 
-    # 部分覆盖配置文件，其它项保留默认
     (im_env / "user-cs-im.json").write_text(
-        json.dumps({"wechat_groups": ["启航项目对接"], "wechat_dm": False}), encoding="utf-8"
+        json.dumps({"wechat_groups": ["启航项目对接"], "wechat_contacts": ["蒋客户"]}), encoding="utf-8"
     )
-    cfg2 = mod.im_config()
-    assert cfg2["wechat_dm"] is False and cfg2["wechat_groups"] == ["启航项目对接"]
-    assert cfg2["douyin_fan_dm"] is True
-
-    assert mod.match_im_target("新好友张三", False) is False  # wechat_dm 关闭后私聊不按默认接管
-    assert mod.match_im_target("启航项目对接 (128)", True) is True  # 显式群名前缀/人数后缀
-    assert mod.match_im_target("修茈客户交流群 (45)", True) is True  # 默认业务群关键词
-    assert mod.match_im_target("老同学群 (23)", True) is False  # 排除非客服群关键词
+    assert mod.match_im_target("蒋客户", False) is True  # 客服专属名单里的人必管
+    assert mod.match_im_target("名单客户李四", False, in_allow=True) is True  # 原接待名单里的非专属人客服管
+    assert mod.match_im_target("新好友张三", False, in_allow=False) is False  # 不在任何名单的人不乱回
+    assert mod.match_im_target("启航项目对接 (128)", True) is True
+    assert mod.match_im_target("修茈客户交流群 (45)", True) is True
+    assert mod.match_im_target("博安D1打印群", True) is False
+    assert mod.match_im_target("博安D1打印群", False) is False
+    assert mod.match_im_target("老同学群 (23)", True) is False
     assert mod.match_im_target("一家人", True) is False
+    assert mod.match_im_target("騰讯新闻", False) is False
+    assert mod.match_im_target("六搜一搜", False) is False
     assert mod.match_im_target("文件传输助手", False) is False
-    assert mod.match_im_target("腾讯新闻", False) is False
 
-    cfg3 = mod.im_config()
-    (im_env / "user-cs-im.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
-    assert mod.match_im_target("新好友张三", False) is False
-    assert mod.match_im_target("修茈客户交流群 (45)", True) is False
-    assert cfg3["enabled"] is True
+    (im_env / "user-cs-im.json").write_text(
+        json.dumps({"follow_allowlist": False}), encoding="utf-8"
+    )
+    assert mod.match_im_target("名单客户李四", False, in_allow=True) is False  # follow_allowlist 可关
+
+    (im_env / "user-cs-im.json").write_text(
+        json.dumps({"wechat_dm": True}), encoding="utf-8"
+    )
+    assert mod.match_im_target("博安D1打印群", False) is False  # 即使开全私聊也不把名字带「群」的当私聊
+    assert mod.match_im_target("张玉龙", False) is True
 
 
 def test_handle_im_turn_private_guardrails_and_dedupe(im_env):

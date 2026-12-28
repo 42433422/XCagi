@@ -296,10 +296,17 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
     raw_history = body.get("history")
     history = [str(item) for item in raw_history] if isinstance(raw_history, list) else []
     uid = int(context.get("user_id") or 0)
+    from app.application import user_cs_im_bridge
+
+    if user_cs_im_bridge.is_explicit_wechat_contact(contact):
+        cs_first = await user_cs_im_bridge.reply_wechat(
+            request, context, contact=contact, message=message, history=history, is_group=bool(body.get("is_group"))
+        )
+        if cs_first is not None:
+            return cs_first
     campus_role = campus_role_for_contact(uid, contact)
     if campus_role:
         return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
-    from app.application import user_cs_im_bridge
 
     is_group = bool(body.get("is_group")) or user_cs_im_bridge.looks_like_group(contact)
     cs_out = await user_cs_im_bridge.reply_wechat(

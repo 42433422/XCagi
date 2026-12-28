@@ -60,20 +60,25 @@ describe('wechat transfer card grouping and direction', () => {
 describe('用户客服员工接线目标与群聊判定', () => {
   const allow = ['泷', '变树']
 
-  it('非名单私聊默认交客服，保留原名单并排除系统号', () => {
-    const cfg = parseCsImConfig({})
-    expect(csShouldHandleChat('张玉龙', false, cfg, allow)).toBe(true)
-    expect(csUnreadCandidate('新加的陌生客户', cfg, allow)).toBe(true)
-    expect(csShouldHandleChat('泷', false, cfg, allow)).toBe(true)
+  it('接管名单与专属名单里的人，排除系统号/新闻号和搜一搜噪声', () => {
+    const cfg = parseCsImConfig({ wechat_contacts: ['蒋客户'] })
+    expect(csShouldHandleChat('蒋客户', false, cfg, allow)).toBe(true)
+    expect(csUnreadCandidate('蒋客户', cfg, allow)).toBe(true)
+    expect(csShouldHandleChat('张玉龙', false, cfg, ['泷', '变树', '张玉龙'])).toBe(true)
+    expect(csShouldHandleChat('张玉龙', false, cfg, allow)).toBe(false)
+    expect(csUnreadCandidate('博安D1打印群', cfg, allow)).toBe(false)
     expect(csShouldHandleChat('文件传输助手', false, cfg, allow)).toBe(false)
-    expect(csShouldHandleChat('腾讯新闻', false, cfg, allow)).toBe(false)
+    expect(csShouldHandleChat('騰讯新闻', false, cfg, allow)).toBe(false)
+    expect(csShouldHandleChat('六搜一搜', false, cfg, allow)).toBe(false)
   })
 
-  it('只接业务相关对应群聊，排除家人同学闲聊群', () => {
-    const cfg = parseCsImConfig({ wechat_groups: ['启航项目对接'] })
+  it('只接业务相关对应群聊，任何带群字但未指派的群不当私聊', () => {
+    const cfg = parseCsImConfig({ wechat_groups: ['启航项目对接'], wechat_dm: true })
     expect(csShouldHandleChat('启航项目对接 (128)', true, cfg, allow)).toBe(true)
     expect(csShouldHandleChat('修茈客户交流群 (45)', true, cfg, allow)).toBe(true)
     expect(csUnreadCandidate('客户售后对接…', cfg, allow)).toBe(true)
+    expect(csShouldHandleChat('博安D1打印群', true, cfg, allow)).toBe(false)
+    expect(csShouldHandleChat('博安D1打印群', false, cfg, allow)).toBe(false)
     expect(csShouldHandleChat('老同学群 (23)', true, cfg, allow)).toBe(false)
     expect(csShouldHandleChat('一家人', true, cfg, allow)).toBe(false)
   })

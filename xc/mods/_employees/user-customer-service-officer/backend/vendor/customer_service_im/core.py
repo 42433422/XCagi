@@ -19,6 +19,7 @@ _DEFAULT_EXCLUDE_CONTACTS = [
     "文件传输助手",
     "微信团队",
     "腾讯新闻",
+    "騰訊新聞",
     "微信支付",
     "服务通知",
     "QQ邮箱提醒",
@@ -35,7 +36,9 @@ def default_im_config() -> dict[str, Any]:
     return {
         "enabled": True,
         "auto_reply_enabled": True,
-        "wechat_dm": True,
+        "wechat_dm": False,
+        "wechat_contacts": [],
+        "follow_allowlist": True,
         "wechat_groups": [],
         "wechat_group_keywords": list(_DEFAULT_GROUP_KEYWORDS),
         "wechat_all_groups": False,
@@ -90,7 +93,7 @@ def _norm(name: Any) -> str:
     return re.sub(r"\s+", "", clean_group_title(name)).lower()
 
 
-def _name_matches(name: Any, patterns: list[str]) -> bool:
+def name_matches(name: Any, patterns: list[str]) -> bool:
     a = _norm(name)
     if not a:
         return False
@@ -103,12 +106,18 @@ def _name_matches(name: Any, patterns: list[str]) -> bool:
     return False
 
 
+_name_matches = name_matches
+
+
 def is_excluded_contact(contact: Any, cfg: dict[str, Any] | None = None) -> bool:
     c = cfg or load_im_config()
     text = str(contact or "")
-    if any(k in text for k in ("公众号", "服务号", "小程序")) and not _name_matches(text, c.get("wechat_groups") or []):
+    explicit = name_matches(text, c.get("wechat_contacts") or []) or name_matches(text, c.get("wechat_groups") or [])
+    if any(k in text for k in ("公众号", "服务号", "小程序", "新闻", "新聞", "搜一搜")) and not explicit:
         return True
-    return _name_matches(text, list(c.get("exclude_contacts") or []))
+    if text.strip().startswith("六搜") and not explicit:
+        return True
+    return name_matches(text, list(c.get("exclude_contacts") or [])) and not explicit
 
 
 def is_target_group(title: Any, cfg: dict[str, Any] | None = None) -> bool:
@@ -123,6 +132,37 @@ def is_target_group(title: Any, cfg: dict[str, Any] | None = None) -> bool:
     if any(k and k in clean for k in (c.get("exclude_group_keywords") or [])):
         return False
     return any(k and k in clean for k in (c.get("wechat_group_keywords") or []))
+
+
+def is_explicit_contact(title: Any, cfg: dict[str, Any] | None = None) -> bool:
+    c = cfg or load_im_config()
+    return name_matches(title, list(c.get("wechat_contacts") or []))
+
+
+def private_allowed(title: Any, cfg: dict[str, Any] | None = None, *, in_allow: bool = False) -> bool:
+    c = cfg or load_im_config()
+    if is_excluded_contact(title, c):
+        return False
+    if is_explicit_contact(title, c):
+        return True
+    if c.get("follow_allowlist", True) and in_allow:
+        return True
+    if c.get("wechat_dm") and "群" not in clean_group_title(title):
+        return True
+    return False
+
+
+def match_target(title: Any, is_group: bool, in_allow: bool = False, cfg: dict[str, Any] | None = None) -> bool:
+    c = cfg or load_im_config()
+    if not c.get("enabled") or not c.get("auto_reply_enabled"):
+        return False
+    if is_excluded_contact(title, c):
+        return False
+    if is_group:
+        if name_matches(title, c.get("wechat_groups") or []):
+            return True
+        return is_target_group(title, c)
+    return private_allowed(title, c, in_allow=in_allow)
 
 
 def _state_path(user_id: int, base_dir: Path) -> Path:
@@ -232,7 +272,7 @@ def _scene_prompt(channel: str, scene: str, contact: str, limit: int, form_url: 
     extra = (
         "当前场景：抖音私信（对方是粉丝或聊天好友）。不要发送网址链接（抖音容易屏蔽），对方想提交需求时请对方直接在这里说清业务场景或留联系方式。"
         if channel == "douyin"
-        else f"当前场景：微信好友私信。若对方明确问需求怎么提、要采集表/表单链接时，可以发需求采集入口：{form_url}；平时不用每轮都发链接。"
+        else f"当前场景：微信好友私信。若对方明确问需求怎么提、要采集表/表单链接时，可以发需求采集入口：{form_url}；平时不用每轮都发链接。若对方只是转发了一大段文章/资讯/广告而没有提问或打招呼，should_reply=false 不插话，不要说「很有参考价值」之类的客套话。"
     )
     return base + extra
 
@@ -307,11 +347,11 @@ async def handle_im_turn(
         obj = {"reply": raw, "should_reply": True}
     should_reply = obj.get("should_reply", True)
     reply_text = str(obj.get("reply") or "").strip()
-    if sc == "group" and (should_reply is False or str(should_reply).lower() == "false" or not reply_text):
+    if should_reply is False or str(should_reply).lower() == "false" or not reply_text:
         thread.update({"last_fp": fp, "last_ts": now, "ts": now})
         state["threads"][tkey] = thread
         _save_state(int(user_id or 0), bdir, state)
-        return {"action": "skip", "reason": "群聊本条无需客服插话"}
+        return {"action": "skip", "reason": "客服判断本条无需插话"}
 
     clean = _guard_reply(reply_text, channel=ch, limit=limit)
     if not clean or clean == str(thread.get("last_reply") or ""):

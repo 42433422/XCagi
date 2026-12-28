@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import logging
+import os
 import re
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger(__name__)
@@ -50,12 +53,35 @@ def clean_contact(title: str) -> str:
 
 
 def looks_like_group(contact: str) -> bool:
-    return bool(re.search(r"[（(]\s*\d+\s*[）)]\s*$", str(contact or "")) or re.search(r"群聊|客户群|交流群|工作群|同学群|对接群|售后群|服务群", clean_contact(contact)))
+    return "群" in clean_contact(contact)
+
+
+def _data_dir() -> Path:
+    explicit = os.environ.get("XCAGI_DATA_DIR") or os.environ.get("XCAGI_DESKTOP_USER_DATA_DIR") or os.environ.get("XCAGI_DESKTOP_DATA_DIR")
+    return Path(explicit).expanduser() if explicit else Path.home() / ".xcagi"
+
+
+def read_wechat_allowlist() -> list[str]:
+    try:
+        raw = json.loads((_data_dir() / "wechat-allowlist.json").read_text(encoding="utf-8"))
+        return [str(x).strip() for x in raw if str(x).strip()][:50] if isinstance(raw, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def is_explicit_wechat_contact(contact: str) -> bool:
+    try:
+        return bool(_cs_module().is_explicit_im_contact(str(contact or "")))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("用户客服微信专属名单读取跳过：%s", str(exc)[:80])
+        return False
 
 
 def match_wechat_target(contact: str, is_group: bool) -> bool:
     try:
-        return bool(_cs_module().match_im_target(str(contact or ""), bool(is_group)))
+        mod = _cs_module()
+        in_allow = bool(mod.im_name_matches(contact, read_wechat_allowlist()))
+        return bool(mod.match_im_target(str(contact or ""), bool(is_group), in_allow=in_allow))
     except Exception as exc:  # noqa: BLE001
         logger.warning("用户客服微信目标匹配跳过：%s", str(exc)[:80])
         return False
