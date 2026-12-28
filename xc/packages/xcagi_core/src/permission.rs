@@ -675,7 +675,12 @@ pub(crate) fn tool_http_error(
     if code.lt(400)? {
         return Ok(None);
     }
-    Ok(Some(match code.extract::<u16>().unwrap_or(u16::MAX) {
+    Ok(http_error(code.extract::<u16>().unwrap_or(u16::MAX)))
+}
+
+pub fn http_error(code: u16) -> Option<(&'static str, bool)> {
+    Some(match code {
+        0..400 => return None,
         400 => ("tool_bad_request", false),
         401 | 403 => ("tool_auth_failure", false),
         404 => ("tool_not_found", false),
@@ -683,7 +688,7 @@ pub(crate) fn tool_http_error(
         503 => ("tool_unavailable", true),
         500.. => ("tool_upstream_failure", false),
         _ => ("tool_http_failure", false),
-    }))
+    })
 }
 
 #[cfg(feature = "python")]

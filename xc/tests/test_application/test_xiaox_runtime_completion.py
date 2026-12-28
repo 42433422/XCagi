@@ -35,6 +35,11 @@ def turn(setup_runtime):
     return run
 
 
+def _business_receipt(status):
+    done = status == "completed"
+    return receipt(status=status, success=done, verified=done)
+
+
 def test_reply_with_verified_actions_never_claims_business_completion(turn):
     store = Store(goal_kind="reply", rows=[receipt()])
     result = turn(store, completion_mode="reply")
@@ -105,9 +110,7 @@ def test_unsettled_model_request_blocks_resume_before_proxy_marks_reconciliation
 def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(turn, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(runtime.time, "time", lambda: now[0])
-    store = Store(
-        goal_kind="reply", rows=[receipt(status="waiting_approval", verified=False, success=False)]
-    )
+    store = Store(goal_kind="reply", rows=[_business_receipt("waiting_approval")])
 
     def elapsed(event):
         if event["method"] == "turn/completed":
@@ -175,8 +178,7 @@ def test_planning_stops_preserve_business_receipts_and_control_state(
         elif business_state == "waiting_input":
             metadata["waiting_input"] = {"question": "哪个月份？"}
         else:
-            done = business_state == "completed"
-            store.rows = [receipt(status=business_state, success=done, verified=done)]
+            store.rows = [_business_receipt(business_state)]
 
     result = turn(store, transport, on_event=stop_after_admission)
     assert result["planning_stop_reason"] == reason
@@ -215,7 +217,7 @@ def test_unverified_and_failed_receipts_never_report_success(turn, status, verif
 
 
 def test_unknown_outcome_is_durable_and_never_replayed(turn):
-    store = Store(rows=[receipt(status="unknown", verified=False, success=False)])
+    store = Store(rows=[_business_receipt("unknown")])
     result = turn(store)
     assert result["reconciliation_required"] is True
     assert store.run.status == "blocked" and store.run.metadata["non_retryable"] is True
@@ -293,7 +295,7 @@ def test_history_import_is_once_and_cannot_become_instructions(turn):
 
 
 def test_business_unknown_is_not_classified_as_a_recovered_model_failure(turn):
-    store = Store(rows=[receipt(status="unknown", success=False, verified=False)])
+    store = Store(rows=[_business_receipt("unknown")])
     store.run.metadata.update(
         runtime_failure_kind="rate_limited",
         runtime_failure_reason="已恢复的旧模型限流",
@@ -331,10 +333,7 @@ def test_waiting_input_requires_explicit_new_user_answer(turn):
 
 
 def test_resume_waits_for_authoritative_child_approval_without_starting_model(turn):
-    store = Store(
-        rows=[receipt(status="waiting_user", verified=False, success=False)],
-        metadata={"thread_id": "thread-one"},
-    )
+    store = Store(rows=[_business_receipt("waiting_user")], metadata={"thread_id": "thread-one"})
     transport = Transport(store)
     waiting = turn(store, transport, answer_to_waiting_input=True)
     assert waiting["pending_approval"] is True and waiting["ok"] is False
@@ -392,7 +391,7 @@ def _lost_transport(store, events):
 
 
 def test_transport_loss_does_not_restart_or_fallback(turn):
-    store = Store(rows=[receipt(status="unknown", verified=False, success=False)])
+    store = Store(rows=[_business_receipt("unknown")])
     transport = _lost_transport(store, completed()[:1])
     result = turn(store, transport)
     assert result["ok"] is False and result["reconciliation_required"] is True
@@ -436,7 +435,7 @@ async def _idle_turn(setup_runtime, store):
 
 
 async def test_cancel_revokes_before_interrupt_and_preserves_child_uncertainty(setup_runtime):
-    store = Store(rows=[receipt(status="unknown", verified=False, success=False)])
+    store = Store(rows=[_business_receipt("unknown")])
     running = await _idle_turn(setup_runtime, store)
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -449,7 +448,7 @@ async def test_cancel_revokes_before_interrupt_and_preserves_child_uncertainty(s
 def test_controlled_cancellation_preserves_new_unknown_receipts_on_already_cancelled_parent(
     turn,
 ):
-    store = Store(rows=[receipt(status="unknown", verified=False, success=False)])
+    store = Store(rows=[_business_receipt("unknown")])
 
     def cancelled_by_control(_event):
         store.run.status = "cancelled"
@@ -787,7 +786,7 @@ def test_receipt_recovery_requires_original_goal_review(setup_runtime, case):
     from tests.fixtures.xiaox_goal_review import receipt as effect
 
     store = _receipt_basis_store("交付对账表和催收表", kind="write")
-    failed = receipt(status="unknown" if case == "unknown" else "failed", verified=False, success=False)
+    failed = _business_receipt("unknown" if case == "unknown" else "failed")
     failed.update(call_id="earlier", read_only=case != "write")
     failed["receipt"].update(verification={"accepted": False}, pending_approval=case == "pending")
     store.rows = [effect("first", read_only=False), failed, effect("second", read_only=False)]

@@ -75,6 +75,10 @@ async def _started(config, peer, **options):
         yield runtime, log
 
 
+async def _collect_turn(runtime, text, **options):
+    return [event async for event in runtime.stream_turn(text, **options)]
+
+
 @contextmanager
 def _unknown(*codes):
     with pytest.raises(XiaoxTransportError) as caught:
@@ -268,12 +272,12 @@ async def test_pinned_cli_stream_resume_and_denied_approval(config, fake_runtime
                 {"role": "tool", "content": "prior tool authority is not carried"},
             ],
         )
-        events = [event async for event in runtime.stream_turn("approval")]
+        events = await _collect_turn(runtime, "approval")
         assert events[-1]["payload"]["turn"]["status"] == "completed"
         assert not (runtime.runtime_dir / "launch.json").exists()
     async with XiaoxTransport(config) as runtime:
         assert await runtime.resume_thread(thread_id) == thread_id
-        events = [event async for event in runtime.stream_turn("failure")]
+        events = await _collect_turn(runtime, "failure")
         assert events[-1]["payload"]["turn"]["status"] == "failed"
         assert (
             next(e for e in events if e["method"] == "item/completed")["item_id"] == "message-1"
@@ -330,8 +334,8 @@ async def test_goal_feedback_is_tool_output_not_user_input(config, fake_runtime,
     } if structured else None
     task, feedback = ("Plan the inventory", "Submit one action") if structured else ("Revise the email", "Keep English")
     async with _started(config, fake_runtime) as (runtime, log):
-        _ = [e async for e in runtime.stream_turn(task, output_schema=schema)]
-        _ = [e async for e in runtime.stream_turn(None, goal_feedback=feedback, output_schema=schema)]
+        await _collect_turn(runtime, task, output_schema=schema)
+        await _collect_turn(runtime, None, goal_feedback=feedback, output_schema=schema)
     first, retry = [m["params"] for m in _messages(log) if m.get("method") == "turn/start"]
     assert first["threadId"] == retry["threadId"]
     assert first["input"][0]["text"] == task and "toolOutput" not in first
@@ -353,7 +357,7 @@ async def test_interruption_is_a_terminal_event_not_business_success(config, fak
 async def test_disconnect_never_replays_turn(config, fake_runtime):
     async with _started(config, fake_runtime) as (runtime, log):
         with _unknown("xiaox_connection_lost"):
-            _ = [event async for event in runtime.stream_turn("disconnect")]
+            await _collect_turn(runtime, "disconnect")
     assert _methods(log).count("turn/start") == 1
 
 
@@ -373,16 +377,14 @@ async def test_notification_eof_exits_without_replaying_turn(
         if not readback:
             monkeypatch.setattr(runtime, "_read_terminal_turn", AsyncMock(return_value=None))
 
-        async def collect():
-            return [event async for event in runtime.stream_turn("wait")]
-
+        pending = _collect_turn(runtime, "wait")
         if readback:
-            events = await asyncio.wait_for(collect(), timeout=5)
+            events = await asyncio.wait_for(pending, timeout=5)
             assert [event["method"] for event in events] == ["turn/started", "turn/completed"]
             assert events[-1]["observation_source"] == "native_snapshot"
         else:
             with _unknown("xiaox_connection_lost"):
-                await asyncio.wait_for(collect(), timeout=5)
+                await asyncio.wait_for(pending, timeout=5)
             assert runtime._client is None
         assert not runtime._streaming and runtime.turn_id == ""
     assert _methods(log).count("turn/start") == 1

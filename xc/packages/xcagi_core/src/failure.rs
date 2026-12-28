@@ -1,13 +1,6 @@
 //! Codex RetryPolicy separates terminal errors from transient faults. XCAGI
 //! also requires a read or proof that dispatch never happened before replay.
-use crate::{
-    outcomes::{message, result_error, scan},
-    verification::{flag, Row},
-};
-use pyo3::{
-    prelude::*,
-    types::{PyInt, PyList},
-};
+use crate::outcomes::{Outcome, Receipt};
 
 const PRIORITY: [&str; 11] = [
     "programming_error",
@@ -41,22 +34,19 @@ fn classify(code: &str) -> &'static str {
     }
 }
 
-#[pyfunction]
-fn http_failure_kind(status: &Bound<'_, PyInt>) -> PyResult<&'static str> {
-    if status.as_any().eq(422)? {
-        return Ok("invalid_input");
+pub fn http_failure_kind(status: u16) -> &'static str {
+    if status == 422 {
+        return "invalid_input";
     }
-    Ok(
-        match crate::permission::tool_http_error(status)?.map(|(code, _)| classify(code)) {
-            None | Some("") => "dependency_failure",
-            Some(kind) => kind,
-        },
-    )
+    match crate::permission::http_error(status).map(|(code, _)| classify(code)) {
+        Some(kind) if !kind.is_empty() => kind,
+        _ => "dependency_failure",
+    }
 }
 
-type Decision = (String, &'static str, String);
-#[pyfunction]
-fn exception_recovery(
+pub type Decision = (String, &'static str, String);
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn exception_recovery(
     kind: String,
     read_only: bool,
     dispatched: bool,
@@ -78,15 +68,22 @@ fn exception_recovery(
     )
 }
 
-#[pyfunction]
-fn receipt_recovery(result: &Row<'_>, rows: &Bound<'_, PyList>) -> PyResult<Decision> {
+/// First collect failure metadata across *all* envelopes. Only the second
+/// pass may short-circuit on uncertainty, after cancellation and veto facts
+/// have been captured. Read optional error details only on a success path.
+pub fn recover<R: Receipt, I: IntoIterator<Item = Result<R, R::Error>>>(
+    result: &R,
+    rows: impl IntoIterator<Item = R>,
+    rescan: impl FnOnce() -> Result<I, R::Error>,
+    message: impl Fn(&R, &[&str], &str) -> Result<String, R::Error>,
+    clean: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<Decision, R::Error> {
     let mut rank = PRIORITY.len();
     let (mut cancel, mut unknown, mut veto) = (false, false, false);
     let (mut blocked, mut rejected) = (false, false);
-    for item in rows.iter() {
-        let row = item.cast::<pyo3::types::PyDict>()?;
+    for row in rows {
         if matches!(
-            message(row, &["error_type", "exception_type"], "")?.as_str(),
+            message(&row, &["error_type", "exception_type"], "")?.as_str(),
             "TypeError"
                 | "AttributeError"
                 | "KeyError"
@@ -100,8 +97,8 @@ fn receipt_recovery(result: &Row<'_>, rows: &Bound<'_, PyList>) -> PyResult<Deci
         ) {
             rank = 0;
         }
-        let code = message(row, &["error_code"], "")?;
-        let kind = message(row, &["failure_kind"], "")?;
+        let code = message(&row, &["error_code"], "")?;
+        let kind = message(&row, &["failure_kind"], "")?;
         for label in [classify(&code), kind.as_str()] {
             cancel |= label == "cancelled";
             if let Some(i) = PRIORITY[..rank].iter().position(|k| *k == label) {
@@ -111,21 +108,18 @@ fn receipt_recovery(result: &Row<'_>, rows: &Bound<'_, PyList>) -> PyResult<Deci
         let code = code.to_lowercase();
         unknown |=
             code.contains("unknown") && !matches!(code.as_str(), "unknown_tool" | "unknown_action");
-        veto |= flag(row, "retryable", false)?;
-        // A read-only verdict is masked in the aggregate. The handler still
-        // owns a pending/error signal, but cannot cancel its parent task.
-        if dict_field!(row, "handler").eq("direct_python")? {
-            if let Ok(output) = dict_field!(row, "output").cast::<pyo3::types::PyDict>() {
-                blocked |= crate::verification::text(output, "status", "blocked")?;
-                rejected |= crate::verification::text(output, "status", "rejected")?;
-            }
+        veto |= row.no("retryable")?;
+        if row.field("handler")?.equals("direct_python")? {
+            let status = row.field("output")?.field("status")?;
+            blocked |= status.string() == Some("blocked");
+            rejected |= status.string() == Some("rejected");
         }
     }
     let kind = match PRIORITY.get(rank) {
         Some(k) => k.to_string(),
         None => message(result, &["failure_kind"], "unclassified")?,
     };
-    let (facts, error) = scan(rows, true, true)?;
+    let (facts, error) = Outcome::scan_deferred(rescan()?, true, true)?;
     let (wait, pending, uncertain, _) = facts.project();
     if unknown || uncertain {
         return Ok((kind, "reconcile", "unknown".into()));
@@ -151,10 +145,7 @@ fn receipt_recovery(result: &Row<'_>, rows: &Bound<'_, PyList>) -> PyResult<Deci
             "stop"
         }
         _ if matches!(kind.as_str(), "invalid_input" | "not_found") => "repair",
-        _ if !rejected
-            && (flag(result, "success", true)? || flag(result, "ok", true)?)
-            && result_error(rows)?.is_empty() =>
-        {
+        _ if !rejected && (result.yes("success")? || result.yes("ok")?) && clean()? => {
             return Ok((
                 String::new(),
                 "none",
@@ -162,14 +153,72 @@ fn receipt_recovery(result: &Row<'_>, rows: &Bound<'_, PyList>) -> PyResult<Deci
             ))
         }
         _ if veto => "stop",
-        _ if flag(result, "retryable", true)? => "retry",
+        _ if result.yes("retryable")? => "retry",
         _ => "repair",
     };
     Ok((kind, action, outcome))
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(http_failure_kind, m)?)?;
-    m.add_function(wrap_pyfunction!(exception_recovery, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_recovery, m)?)
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use super::{exception_recovery, Decision};
+    use crate::{
+        outcomes::{message, result_error},
+        verification::Row,
+    };
+    use pyo3::{
+        prelude::*,
+        types::{PyInt, PyList},
+    };
+    #[pyfunction]
+    fn http_failure_kind(status: &Bound<'_, PyInt>) -> &'static str {
+        super::http_failure_kind(status.extract().unwrap_or(u16::MAX))
+    }
+    #[pyfunction]
+    fn receipt_recovery(result: &Row<'_>, rows: &Bound<'_, PyList>) -> PyResult<Decision> {
+        super::recover(
+            result.as_any(),
+            rows.iter(),
+            || rows.try_iter(),
+            |row, keys, default| message(row.cast()?, keys, default),
+            || Ok(result_error(rows)?.is_empty()),
+        )
+    }
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(http_failure_kind, m)?)?;
+        m.add_function(wrap_pyfunction!(exception_recovery, m)?)?;
+        m.add_function(wrap_pyfunction!(receipt_recovery, m)?)
+    }
+}
+#[test]
+fn uncertain_writes_do_not_inherit_transport_retries() {
+    let kind = http_failure_kind(503);
+    assert_eq!(
+        exception_recovery(kind.into(), false, true, false).1,
+        "reconcile"
+    );
+    assert_eq!(
+        exception_recovery(kind.into(), true, true, false).1,
+        "retry"
+    );
+    use serde_json::json;
+    let result = &json!({"retryable":true});
+    let rows = [
+        json!({"error_code":"tool_unavailable"}),
+        json!({"error_code":"tool_auth_failure","state":"partial"}),
+    ];
+    let decision = recover(
+        &result,
+        rows.iter(),
+        || Ok(rows.iter().map(Ok)),
+        |row, keys, fallback| Ok(row[keys[0]].as_str().unwrap_or(fallback).to_owned()),
+        || panic!(),
+    )
+    .unwrap();
+    assert_eq!(
+        decision,
+        ("authorization".into(), "reconcile", "unknown".into())
+    );
 }

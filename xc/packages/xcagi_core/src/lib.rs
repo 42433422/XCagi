@@ -48,8 +48,7 @@ pub mod employee;
 pub mod employee_catalog;
 pub mod employee_spawn;
 pub mod employee_wait;
-#[cfg(feature = "python")]
-mod envelopes;
+pub mod envelopes;
 #[cfg(feature = "python")]
 mod evaluation;
 #[cfg(feature = "python")]
@@ -58,8 +57,7 @@ mod events;
 mod evolution;
 pub mod execution;
 pub mod executor;
-#[cfg(feature = "python")]
-mod failure;
+pub mod failure;
 #[cfg(feature = "python")]
 mod feedback;
 #[cfg(feature = "python")]
@@ -111,8 +109,7 @@ pub mod review_batches;
 pub mod review_schedule;
 mod risk;
 pub mod rpc;
-#[cfg(feature = "python")]
-mod run_result;
+pub mod run_result;
 #[cfg(feature = "python")]
 mod runtime_receipts;
 pub mod schedule;
@@ -121,8 +118,7 @@ mod schema;
 mod selection;
 #[cfg(feature = "python")]
 mod stale;
-#[cfg(feature = "python")]
-mod step;
+pub mod step;
 mod stream;
 pub mod stuck;
 #[cfg(feature = "python")]
@@ -220,7 +216,7 @@ impl TurnItems {
         expected: &str,
         turn: &Bound<'_, pyo3::types::PyDict>,
     ) -> PyResult<Vec<usize>> {
-        recovery::python::indices(self, expected, turn)
+        recovery::readback(self, expected, turn.as_any())
     }
 
     pub fn pending_kind(&self, id: &str) -> Option<&str> {

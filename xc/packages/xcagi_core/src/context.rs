@@ -46,7 +46,10 @@ pub trait View: Clone {
         })?;
         Ok(seen && !invalid)
     }
-    fn push_children(&self, stack: &mut Vec<Self>);
+    fn visit_children(&self, visit: impl FnMut(Self));
+    fn push_children(&self, stack: &mut Vec<Self>) {
+        self.visit_children(|child| stack.push(child));
+    }
 }
 
 impl View for &Value {
@@ -104,10 +107,10 @@ impl View for &Value {
         }
         Ok(false)
     }
-    fn push_children(&self, stack: &mut Vec<Self>) {
+    fn visit_children(&self, visit: impl FnMut(Self)) {
         match self {
-            Value::Array(v) => stack.extend(v),
-            Value::Object(v) => stack.extend(v.values()),
+            Value::Array(v) => v.iter().for_each(visit),
+            Value::Object(v) => v.values().for_each(visit),
             _ => {}
         }
     }
@@ -117,7 +120,7 @@ impl View for &Value {
 // Every intern! site has one compile-time literal. Dynamic keys bypass the cache.
 #[cfg(feature = "python")]
 macro_rules! cached {
-    ($obj:expr, $method:ident, $name:expr, $($key:ident),+) => {
+    ($obj:expr, $method:ident, $name:expr; $($key:ident)+) => {
         match $name {
             $(stringify!($key)=>$obj.$method(intern!($obj.py(),stringify!($key))),)+
             _=>$obj.$method($name)
@@ -133,40 +136,20 @@ impl View for Obj<'_> {
         let Ok(obj) = self.cast::<PyDict>() else {
             return Ok(None);
         };
-        cached!(
-            obj,
-            get_item,
-            key,
-            type,
-            content,
-            text,
-            input,
-            tools,
-            prompt,
-            previous_response_id,
-            usage,
-            prompt_tokens,
-            completion_tokens,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            _native_context_config,
-            generation,
-            window,
-            compact_at,
-            route_identity,
-            _context_window,
-            _context_compact_at,
-            attempt,
-            _context_input_receipt,
-            observed_at,
-            basis,
-            gateway_kind,
-            count,
-            state,
-            model_identity_verified,
-            gateway_attempts_verified,
-            _context_input_kind
+        cached!(obj, get_item, key;
+            threadId turnId itemId item turn id status type content text input tools prompt
+            previous_response_id usage prompt_tokens completion_tokens input_tokens output_tokens
+            total_tokens _native_context_config generation window compact_at route_identity
+            _context_window _context_compact_at attempt _context_input_receipt observed_at basis
+            gateway_kind count state model_identity_verified gateway_attempts_verified
+            _context_input_kind reconciliation_required requires_reconciliation outcome_unknown
+            requires_token pending_approval needs_user_input execution_accepted accepted
+            verification protocol execution_state result output data payload final_output
+            business_result chat_payload execution outputs node_outputs handlers tool_records
+            legacy_tool_records _tool_records handler read_only ok side_effects run_id agent_run_id
+            runtime business_completed error_code error validation_scope assignment_protocol
+            business_success retryable verified receipt error_type exception_type failure_kind
+            success
         )
     }
     fn null(&self) -> Self {
@@ -195,18 +178,8 @@ impl View for Obj<'_> {
     }
     #[inline(always)]
     fn equals(&self, text: &'static str) -> PyResult<bool> {
-        cached!(
-            self,
-            eq,
-            text,
-            input_text,
-            output_text,
-            message,
-            completed,
-            responses,
-            market,
-            litellm,
-            text
+        cached!(self, eq, text;
+            input_text output_text message completed responses market litellm text
         )
     }
     fn first(&self) -> PyResult<Option<Self>> {
@@ -225,11 +198,11 @@ impl View for Obj<'_> {
         }
         Ok(false)
     }
-    fn push_children(&self, stack: &mut Vec<Self>) {
+    fn visit_children(&self, visit: impl FnMut(Self)) {
         if let Ok(values) = self.cast::<PyDict>() {
-            stack.extend(values.iter().map(|(_, v)| v))
+            values.iter().map(|(_, v)| v).for_each(visit)
         } else if let Ok(list) = self.cast::<PyList>() {
-            stack.extend(list.iter())
+            list.iter().for_each(visit)
         }
     }
 }
@@ -680,15 +653,8 @@ mod python {
         )?;
         Ok((
             adopt,
-            cached!(
-                reasons,
-                getattr,
-                reason,
-                NEW_TASK,
-                SPECIAL_INTENT_PRESERVED,
-                MERGE_SLOTS,
-                SWITCH_REQUESTED,
-                LOW_PRIORITY_SWITCH,
+            cached!(reasons, getattr, reason;
+                NEW_TASK SPECIAL_INTENT_PRESERVED MERGE_SLOTS SWITCH_REQUESTED LOW_PRIORITY_SWITCH
                 INTENT_PRESERVED
             )?,
             pending,

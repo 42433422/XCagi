@@ -26,6 +26,85 @@ pub enum RouteError {
 pub type Inbox<T> = Receiver<Option<T>>;
 pub type ThreadOpen = Result<String, (&'static str, &'static str)>;
 
+// App-server v2 ThreadReadResponse. Preserve the original item bodies, including
+// business identifiers too large for a JSON number round trip through f64.
+#[derive(Debug, PartialEq)]
+pub enum TurnRead {
+    Missing,
+    Foreign,
+    Retry(std::time::Duration),
+    Terminal(String),
+}
+
+fn original_turn(bytes: &[u8], thread: &str, turn: &str, attempt: usize) -> io::Result<TurnRead> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        result: ResultRow<'a>,
+    }
+    #[derive(Deserialize)]
+    struct ResultRow<'a> {
+        #[serde(borrow)]
+        thread: Snapshot<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot<'a> {
+        id: String,
+        #[serde(borrow)]
+        turns: Vec<&'a serde_json::value::RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        id: String,
+        status: String,
+    }
+
+    let snapshot = serde_json::from_slice::<Reply>(bytes)?.result.thread;
+    if snapshot.id != thread {
+        return Ok(TurnRead::Foreign);
+    }
+    let mut found = TurnRead::Missing;
+    for row in snapshot.turns {
+        let header: Header = serde_json::from_str(row.get())?;
+        if header.id != turn {
+            continue;
+        }
+        if found != TurnRead::Missing {
+            return Ok(TurnRead::Missing);
+        }
+        found = match header.status.as_str() {
+            "inProgress" => match [200, 500].get(attempt) {
+                Some(ms) => TurnRead::Retry(std::time::Duration::from_millis(*ms)),
+                None => return Ok(TurnRead::Missing),
+            },
+            s if crate::TURN_ENDS.contains(&s) => TurnRead::Terminal(row.get().to_owned()),
+            _ => return Ok(TurnRead::Missing),
+        };
+    }
+    Ok(found)
+}
+
+#[test]
+fn terminal_lookup_preserves_original_output_and_never_guesses() {
+    let done = r#"{"id":"a","status":"completed","items":[{"n":92233720368547758081234}]}"#;
+    let live = r#"{"id":"a","status":"inProgress"}"#;
+    let result = |id: &str, rows: &str, n| {
+        let wire = format!(r#"{{"result":{{"thread":{{"id":"{id}","turns":[{rows}]}}}}}}"#);
+        original_turn(wire.as_bytes(), "t", "a", n).unwrap()
+    };
+    assert_eq!(result("other", done, 0), TurnRead::Foreign);
+    assert_eq!(result("t", &format!("{done},{live}"), 0), TurnRead::Missing);
+    assert_eq!(result("t", &format!("{live},{done}"), 0), TurnRead::Missing);
+    assert_eq!(result("t", "", 0), TurnRead::Missing);
+    assert_eq!(
+        result("t", live, 0),
+        TurnRead::Retry(std::time::Duration::from_millis(200))
+    );
+    assert_eq!(result("t", live, 2), TurnRead::Missing);
+    assert_eq!(result("t", done, 1), TurnRead::Terminal(done.to_owned()));
+}
+
 /// Native and embedded callers own their buffers. No JSON re-encoding or
 /// extra frame copy is required when forwarding a validated notification.
 pub struct Router<T = Vec<u8>> {
@@ -244,12 +323,24 @@ impl Client {
     }
     /// The same reply validation and connection shutdown wake both host and
     /// native callers. The owner closes the client on deadline or cancellation.
-    pub fn call(&self, method: &str, params: Value) -> io::Result<Value> {
-        let data = self
-            .request(method, &params.to_string())?
+    fn reply(&self, method: &str, params: Value) -> io::Result<Vec<u8>> {
+        self.request(method, &params.to_string())?
             .recv()
             .map_err(|_| io::ErrorKind::ConnectionAborted)?
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+    pub fn read_turn(&self, thread: &str, turn: &str, attempt: usize) -> io::Result<TurnRead> {
+        if thread.trim().is_empty() || turn.trim().is_empty() || attempt > 2 {
+            return Ok(TurnRead::Missing);
+        }
+        let data = self.reply(
+            "thread/read",
+            json!({"threadId":thread,"includeTurns":true}),
+        )?;
+        original_turn(&data, thread, turn, attempt)
+    }
+    pub fn call(&self, method: &str, params: Value) -> io::Result<Value> {
+        let data = self.reply(method, params)?;
         let mut envelope: Value = serde_json::from_slice(&data)?;
         Ok(envelope["result"].take())
     }
@@ -474,6 +565,28 @@ mod python {
                 }
             })?;
             Ok(Mailbox(Mutex::new(inbox)))
+        }
+        fn read_turn<'py>(
+            &self,
+            py: Python<'py>,
+            thread: &str,
+            turn: &str,
+            attempt: usize,
+            error: &Bound<'py, PyAny>,
+        ) -> PyResult<(Option<f64>, Option<Bound<'py, PyAny>>)> {
+            use pyo3::types::IntoPyDict;
+            match py.detach(|| self.0.read_turn(thread, turn, attempt))? {
+                TurnRead::Foreign => Err(PyErr::from_value(error.call(
+                    ("xiaox_scope_mismatch", "Readback belongs to another thread"),
+                    Some(&[("outcome_unknown", true)].into_py_dict(py)?),
+                )?)),
+                TurnRead::Retry(wait) => Ok((Some(wait.as_secs_f64()), None)),
+                TurnRead::Terminal(raw) => Ok((
+                    None,
+                    Some(py.import("json")?.call_method1("loads", (raw,))?),
+                )),
+                TurnRead::Missing => Ok((None, None)),
+            }
         }
         fn handshake(&self, py: Python<'_>, workspace: bool) -> io::Result<bool> {
             py.detach(|| self.0.handshake(workspace))

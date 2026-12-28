@@ -22,11 +22,11 @@ from urllib.parse import urlsplit
 
 from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
-    TURN_ENDS,
     RuntimeRouter,
     TurnItems,
     TurnMessages,
     compact_notice,
+    notice_scope,
     project_notice,
     thread_binding,
     wire_config,
@@ -374,32 +374,22 @@ class XiaoxTransport:
         """Read the original scoped turn, never start a second execution."""
         try:
             async with asyncio.timeout(min(self.config.timeout_seconds, 5.0)):
-                # The notification can disappear just before the original turn
-                # commits. Only an exact in-progress match warrants another read.
-                for delay in (0, 0.2, 0.5):
-                    if delay:
-                        await asyncio.sleep(delay)
-                    try:
-                        response = await self._call(
-                            self._client.request, "thread/read", {"threadId": self.thread_id, "includeTurns": True}
-                        )
-                    except XiaoxTransportError:
-                        return None
-                    if response["thread"]["id"] != self.thread_id:
-                        raise XiaoxTransportError(
-                            "xiaox_scope_mismatch", "Readback belongs to another thread",
-                            outcome_unknown=True,
-                        )
-                    matches = [turn for turn in response["thread"]["turns"] if turn["id"] == turn_id]
-                    if len(matches) != 1:
-                        return None
-                    status = matches[0]["status"]
-                    if status in TURN_ENDS:
-                        return matches[0]
-                    if status != "inProgress":
-                        return None
+                attempt = 0
+                while True:
+                    delay, terminal = await self._call(
+                        self._client._router.read_turn,
+                        self.thread_id, turn_id, attempt, XiaoxTransportError,
+                        outcome_unknown=True,
+                    )
+                    if delay is None:
+                        return terminal
+                    await asyncio.sleep(delay)
+                    attempt += 1
+        except XiaoxTransportError as exc:
+            if exc.code == "xiaox_scope_mismatch":
+                raise
         except TimeoutError:
-            return None
+            pass
         return None
 
     def _event(self, method, payload, **extra):
@@ -418,11 +408,12 @@ class XiaoxTransport:
         self, terminal: dict[str, Any], observations: TurnItems
     ) -> Iterator[dict[str, Any]]:
         """Project the original native terminal and only its observed items."""
-        yield self._event(
-            "turn/completed", {"threadId": self.thread_id, "turn": terminal},
-            observation_source="native_snapshot",
-            terminal_readback_pending=terminal["status"] == "completed" and observations.unsettled(),
+        event = project_notice(
+            self.thread_id, self.turn_id, observations, "turn/completed",
+            {"threadId": self.thread_id, "turn": terminal},
         )
+        event["observation_source"] = "native_snapshot"
+        yield event
         yield from self._readback_items(terminal, observations)
 
     async def stream_turn(
@@ -432,25 +423,24 @@ class XiaoxTransport:
         goal_feedback: str | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        if (text is None) == (goal_feedback is None):
-            raise ValueError("Supply either user text or host goal feedback")
+        params = wire_turn(self.thread_id, text, goal_feedback, output_schema)
         client, subscription = self._subscribe()
         completed = False
         observations = TurnItems()
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 result = await self._call(
-                    client.request, "turn/start", wire_turn(self.thread_id, text, goal_feedback, output_schema),
+                    client.request, "turn/start", params,
                     outcome_unknown=True,
                 )
-                self.turn_id = result["turn"]["id"]
-                if not isinstance(self.turn_id, str) or not self.turn_id.strip():
+                payload = {"threadId": self.thread_id, "turn": result["turn"]}
+                try:
+                    self.turn_id = notice_scope(self.thread_id, "", payload)
+                except (TypeError, ValueError) as exc:
                     raise XiaoxTransportError(
-                        "xiaox_invalid_event",
-                        "Runtime started an invalid turn",
-                        outcome_unknown=True,
-                    )
-                yield self._event("turn/started", {"threadId": self.thread_id, "turn": result["turn"]})
+                        "xiaox_invalid_event", "Runtime started an invalid turn", outcome_unknown=True
+                    ) from exc
+                yield self._event("turn/started", payload)
                 while True:
                     try:
                         event = await self._next_notice(client, subscription, project_notice, self.turn_id, observations)
@@ -471,9 +461,6 @@ class XiaoxTransport:
                         # Persist the authenticated terminal before any optional
                         # readback can block, fail, or be cancelled by the host.
                         completed = True
-                        event["terminal_readback_pending"] = (
-                            turn["status"] == "completed" and observations.unsettled()
-                        )
                         yield event
                         if event["terminal_readback_pending"]:
                             for recovered in self._readback_items(turn, observations):
