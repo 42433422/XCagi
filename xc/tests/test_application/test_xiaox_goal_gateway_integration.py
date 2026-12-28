@@ -205,7 +205,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             system_prompt="发现已授权能力，观察实际结果后逐步完成原任务，再独立核验。",
             runtime_context={
                 **actor.context,
-                "turn_id": f"real-cli-host-goal-fixture-{queued}",
+                "turn_id": f"real-host-goal-fixture-{native}-{queued}",
                 # Discovery, actions and corrective review share the original
                 # budget; none may consume the guaranteed final review.
                 "ai_cost_budget_units": task_budget,

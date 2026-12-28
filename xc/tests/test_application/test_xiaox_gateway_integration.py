@@ -97,7 +97,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         # while execution settles its smaller actual usage.
         context = {
             **actor.context,
-            "turn_id": "cli-integration-one",
+            "turn_id": f"host-integration-{native}-one",
             "ai_cost_budget_units": task_budget,
         }
         events = []
@@ -137,7 +137,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         second = gateway.run_runtime_task(
             task="五月",
             run_id=first["run_id"],
-            runtime_context={**context, "turn_id": "cli-integration-two"},
+            runtime_context={**context, "turn_id": f"host-integration-{native}-two"},
             answer_to_waiting_input=True,
             **options,
         )
