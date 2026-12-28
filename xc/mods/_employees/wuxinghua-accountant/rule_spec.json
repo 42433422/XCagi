@@ -1,0 +1,16 @@
+{
+  "rule_kind": "employee_pack_business",
+  "description": "五星花定制会计：查价、送货单草稿与确认入台账副本、对账单、收款登记、对账核查、产品库与模板库（backend/employees/wuxinghua_accountant.py）",
+  "actions": {
+    "status": "status",
+    "handle_message": "handle_message",
+    "import_sources": "import_sources",
+    "create_delivery": "create_delivery",
+    "confirm_delivery": "confirm_delivery",
+    "record_payment": "record_payment",
+    "make_statement": "make_statement",
+    "lookup_price": "lookup_price",
+    "queue_message": "queue_message",
+    "retry_failed": "retry_failed"
+  }
+}
