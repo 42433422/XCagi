@@ -16,8 +16,8 @@ def main() -> None:
     build_employee_pack(
         Path(__file__).resolve().parent,
         pack_id="wuxinghua-accountant",
-        backend_suffixes=[".py", ".md", ".json"],
-        extra_files=["README.md", "asset_manifest.json", "rule_spec.json"],
+        backend_suffixes=[".py", ".xlsx", ".xlsm", ".xls"],
+        extra_files=["README.md"],
     )
 
 
