@@ -92,7 +92,7 @@ onMounted(async () => {
   if (!loginViewActive) return
   productSku.value = sku
   if (typeof document !== 'undefined') document.title = loginPageTitle(productSku.value)
-  if (await canResumeRecentDesktopSession(isDesktopShell(), isEnterpriseEdition.value, route.query))
+  if (!(typeof route.query.username === 'string' && route.query.username.trim()) && await canResumeRecentDesktopSession(isDesktopShell(), isEnterpriseEdition.value, route.query))
     return void router.replace(redirectPath.value)
   try {
     const st = await authApi.getOidcStatus()
@@ -147,7 +147,7 @@ onUnmounted(() => {
 
     <!-- 右侧登录区 -->
     <section class="login-panel" aria-labelledby="login-heading" aria-describedby="login-data-processing-notice">
-      <LoginAccountActions v-if="!isAdminConsoleSpa()" />
+      <LoginAccountActions v-if="!isAdminConsoleSpa()" :product-sku="productSku" />
 
       <div class="login-panel-inner">
         <h1 id="login-heading" class="login-heading">{{ loginHeading }}</h1>

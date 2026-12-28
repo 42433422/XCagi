@@ -36,6 +36,9 @@ export function useLoginViewActions(
   let autoLoginAttempted = false
 
   function applySavedLoginPreferences() {
+    // Explicit account handoff (e.g. after registration) must not restore or
+    // auto-login a different remembered identity.
+    if (username.value.trim()) return
     const prefs = loadLoginPreferences()
     rememberPassword.value = prefs.rememberPassword
     autoLogin.value = prefs.autoLogin

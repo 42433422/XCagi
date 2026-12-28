@@ -10,7 +10,7 @@ import { normalizeLoginRedirect, stripAppBase } from '@/utils/startupRedirect'
  * 各行为 composable 共享同一组 ref，保证与拆分前同一实例。
  */
 export function useLoginViewState(route: RouteLocationNormalizedLoaded) {
-  const username = ref('')
+  const username = ref(typeof route.query.username === 'string' ? route.query.username : '')
   const accountKind = ref<AccountKind>(isAdminConsoleSpa() ? 'admin' : 'enterprise')
   const password = ref('')
   const invitationCode = ref('')
