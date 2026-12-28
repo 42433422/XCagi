@@ -276,7 +276,8 @@ pub fn failed_wait<V: CheckpointFields>(result: &V, id: &V, call: &V) -> Result<
         let proof = call.field("reconciled_rejection")?;
         let mut count = 0;
         proof.visit_children(|_| count += 1);
-        return Ok(proof.is_object() && count == 3
+        return Ok(proof.is_object()
+            && count == 3
             && proof.field("state")?.equals("failed")?
             && proof.field("client_request_id")?.same(id)?
             && proof.field("retry_safe")?.is_true());
@@ -877,7 +878,6 @@ fn recovery_counter_rejects_bool_and_exhausted_attempts() {
     }
 }
 
-
 #[test]
 fn failed_checkpoint_requires_exact_released_original_receipt() {
     use serde_json::json;
@@ -888,7 +888,10 @@ fn failed_checkpoint_requires_exact_released_original_receipt() {
     assert!(failed_wait(&&result, &&id, &&call).unwrap());
     call["reconciled_rejection"]["unexpected"] = json!(true);
     assert!(!failed_wait(&&result, &&id, &&call).unwrap());
-    call["reconciled_rejection"].as_object_mut().unwrap().remove("unexpected");
+    call["reconciled_rejection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unexpected");
     call["reconciled_rejection"]["retry_safe"] = json!(1);
     assert!(!failed_wait(&&result, &&id, &&call).unwrap());
     call["reconciled_rejection"]["retry_safe"] = json!(true);
