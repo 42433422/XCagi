@@ -38,6 +38,7 @@ FILE_SPECS: list[tuple[str, str, str]] = [
     ("grade_docx", "成绩评定表 Word", "grade_docx"),
     ("grade_pdf", "成绩评定表 PDF", "grade_pdf"),
     ("calc_xlsx", "计算底稿 Excel", "calc_xlsx"),
+    ("division_xlsx", "小组分工与原始资料清单 Excel", "division_xlsx"),
 ]
 
 
@@ -172,17 +173,19 @@ def update(user_id: int, fn: Callable[[dict[str, Any]], Any]) -> Any:
 
 
 def ensure_builder_dir(user_id: int) -> Path:
-    """把文档生成脚本与校徽持久化到 profile 下并在每次构建前同步最新版本，避免 /tmp 清理或旧缓存。"""
-    st = load(user_id)
+    """持久 docs-builder 为唯一权威目录；仅在缺 run_all.py 时从 builder_dir 一次性播种，不从 /tmp 反向覆盖。"""
     persistent = _state_dir(user_id) / "docs-builder"
-    src_dir = Path(str(st["config"].get("builder_dir") or "/tmp/xc-campus-docs-build"))
-    if (src_dir / "run_all.py").is_file() and src_dir.resolve() != persistent.resolve():
+    if (persistent / "run_all.py").is_file():
+        return persistent
+    src = Path(str(load(user_id)["config"].get("builder_dir") or ""))
+    if (src / "run_all.py").is_file() and src.resolve() != persistent.resolve():
         persistent.mkdir(parents=True, exist_ok=True)
-        for f in list(src_dir.glob("*.py")) + [src_dir / "logo.jpeg"]:
+        for f in list(src.glob("*.py")) + [src / "logo.jpeg"]:
             if f.is_file():
                 shutil.copyfile(f, persistent / f.name)
-        return persistent
-    return src_dir
+        if (src / "templates").is_dir():
+            shutil.copytree(src / "templates", persistent / "templates", dirs_exist_ok=True)
+    return persistent
 
 
 def missing_cover_fields(user_id: int) -> list[str]:
@@ -253,6 +256,7 @@ def file_catalog(user_id: int) -> dict[str, dict[str, Any]]:
         "grade_docx": _match_first(root, ["*成绩评定*.docx"]),
         "grade_pdf": _match_first(root, ["*成绩评定*.pdf"]),
         "calc_xlsx": _match_first(support, ["*计算底稿*.xlsx", "*.xlsx"]),
+        "division_xlsx": _match_first(support, ["*分工*清单*.xlsx", "*分工*.xlsx"]),
     }
     catalog: dict[str, dict[str, Any]] = {}
     labels = {k: label for k, label, _ in FILE_SPECS}
@@ -616,12 +620,13 @@ def claim_outbox(user_id: int) -> dict[str, Any] | None:
 
     def _do(st: dict[str, Any]) -> dict[str, Any] | None:
         now = time.time()
-        for it in st.get("outbox") or []:
-            if it.get("status") == "pending":
-                it["status"] = "sending"
-                it["attempts"] = int(it.get("attempts") or 0) + 1
-                it["updated_at"] = now
-                return copy.deepcopy(it)
+        todo = [it for it in st.get("outbox") or [] if it.get("status") == "pending" and float(it.get("next_try") or 0) <= now]
+        if todo:
+            it = sorted(todo, key=lambda x: float(x.get("created_at") or 0))[0]
+            it["status"] = "sending"
+            it["attempts"] = int(it.get("attempts") or 0) + 1
+            it["updated_at"] = now
+            return copy.deepcopy(it)
         return None
 
     return update(uid, _do)
@@ -668,19 +673,25 @@ def ack_outbox(user_id: int, item_id: str, ok: bool, detail: str = "", error: st
 
 
 def retry_failed(user_id: int, item_ids: list[str] | None = None) -> dict[str, Any]:
-    st = load(user_id)
-    failed = [it for it in st.get("outbox", []) if it.get("status") in ("failed",) or (it.get("status") == "sending" and time.time() - float(it.get("updated_at") or 0) > 180)]
-    if item_ids:
-        failed = [it for it in failed if it["id"] in set(item_ids)]
-    created = []
-    for it in failed[:5]:
-        r = enqueue_outbox(
-            user_id, it["target"], it.get("text") or "", it.get("files") or [],
-            source="explicit_retry", kind=it.get("kind", "chat"), visibility=it.get("visibility", ""),
-        )
-        if r.get("ok"):
-            created.append(r["id"])
-    return {"ok": True, "queued_ids": created}
+    uid = int(user_id or 0)
+    wanted = set(item_ids) if item_ids else None
+
+    def _do(st: dict[str, Any]) -> list[str]:
+        now = time.time()
+        ids: list[str] = []
+        for it in st.get("outbox") or []:
+            stale_send = it.get("status") == "sending" and now - float(it.get("updated_at") or 0) > 180
+            if it.get("status") == "failed" or stale_send:
+                if wanted is not None and it["id"] not in wanted:
+                    continue
+                it.update(status="pending", attempts=0, done_at=0.0, updated_at=now, next_try=0.0)
+                ids.append(it["id"])
+                if len(ids) >= 5:
+                    break
+        return ids
+
+    ids = update(uid, _do)
+    return {"ok": True, "queued_ids": ids, "requeued_existing": bool(ids)}
 
 
 def is_new_incoming(user_id: int, contact: str, text: str) -> bool:
