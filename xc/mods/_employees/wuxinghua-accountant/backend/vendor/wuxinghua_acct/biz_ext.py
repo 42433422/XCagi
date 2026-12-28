@@ -88,6 +88,8 @@ def _create_draft_and_reply(
     if r.get("ok"):
         sess["last_order_no"] = r["order_no"]
         sess["last_order_unit"] = r["unit"]
+        sess["last_draft_order_no"] = r["order_no"]
+        sess["last_draft_unit"] = r["unit"]
         sess["last_order_date"] = r["order_date"]
         if r["status"] != "confirmed":
             sess["last_draft"] = {
@@ -261,6 +263,8 @@ def try_chat(
                     last_draft["contact"] = r.get("contact_person")
                     last_draft["raw_items"] = raw_items
                     last_draft["ts"] = store.now()
+                    sess["last_draft_order_no"] = r["order_no"]
+                    sess["last_draft_unit"] = r["unit"]
                     store.set_kv(user_id, "last_draft_session", last_draft)
                     return {"reply": prefix + "\n" + fmt_delivery_reply(r), "intent": "edit_delivery_draft", "files": [r["dn_file"]]}
             else:

@@ -281,13 +281,11 @@ def chat(
         m_no = re.search(r"(\d{4}-\d{2}-\d{2}-\d{3}|\d{4,}-[A-Za-z0-9\-]+|26-\d+[A-Z]?)", msg)
         o_no = m_no.group(1) if m_no else sess.get("last_draft_order_no")
         conn = store.connect(user_id)
-        q = "SELECT order_no, unit FROM orders WHERE status='draft' "
-        args: tuple = ()
+        row = None
         if o_no:
-            q += "AND order_no=? "
-            args = (o_no,)
-        q += "ORDER BY created_at DESC LIMIT 1"
-        row = conn.execute(q, args).fetchone()
+            row = conn.execute("SELECT order_no, unit FROM orders WHERE status='draft' AND order_no=? ORDER BY created_at DESC LIMIT 1", (o_no,)).fetchone()
+        if row is None and not m_no:
+            row = conn.execute("SELECT order_no, unit FROM orders WHERE status='draft' ORDER BY created_at DESC LIMIT 1").fetchone()
         conn.close()
         if not row:
             return done("没有找到待确认的送货单草稿。您可以先发我开单明细，例如：「给宗南开一张送货单：6821AA 10件×28KG 单价9」", "confirm_none")

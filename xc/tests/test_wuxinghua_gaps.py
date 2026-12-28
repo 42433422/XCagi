@@ -400,3 +400,30 @@ def test_material_closed_loop_repeated_increment_and_balance(pack):
     assert c2 and "确认入账" in c2["reply"] and "写后回读一致=True" in c2["reply"]
     assert materials_svc.query_supplier(base, uid, "方鑫")["detail_balance"] == pytest.approx(bal0 + 9790.0 - 20000.0)
     assert _sha(MAT_BOOK) == src_sha
+
+
+def test_stale_session_draft_pointer_does_not_block_next_confirm(pack, tmp_path, monkeypatch):
+    """同一会话前一张草稿已确认（last_draft_order_no 指向已确认旧单）后，再开新草稿必须能「确认入账」新单。"""
+    from wuxinghua_acct import store
+
+    sub = tmp_path / "26年出货单打印"
+    sub.mkdir()
+    src = _make_synthetic_customer(sub, "侯雪梅", "金汉武")
+    src_sha = _sha(src)
+    uid = 105
+    store.set_kv(uid, "source_dir", str(tmp_path))
+
+    r1 = pack.run({"op": "chat", "message": "给侯雪梅开一张送货单：M001 1件×25KG 单价17", "user_id": uid, "session_key": "default"}, {"user_id": uid})
+    assert r1["intent"] == "delivery_draft"
+    old_no = r1["reply"].split("单号 **", 1)[1].split("**", 1)[0]
+    c1 = pack.run({"op": "chat", "message": "确认入账", "user_id": uid, "session_key": "default"}, {"user_id": uid})
+    assert c1["intent"] == "confirm_order" and old_no in c1["reply"]
+
+    r2 = pack.run({"op": "chat", "message": "金汉武送货单：M001 2桶 单价17，2026年12月28日", "user_id": uid, "session_key": "default"}, {"user_id": uid})
+    assert r2["intent"] == "create_delivery" and "未入账" in r2["reply"]
+    new_no = r2["reply"].split("订单编号：", 1)[1].split("（", 1)[0].strip()
+    assert new_no != old_no
+
+    c2 = pack.run({"op": "chat", "message": "确认入账", "user_id": uid, "session_key": "default"}, {"user_id": uid})
+    assert c2["intent"] == "confirm_order" and new_no in c2["reply"] and "没有找到待确认" not in c2["reply"]
+    assert _sha(src) == src_sha
