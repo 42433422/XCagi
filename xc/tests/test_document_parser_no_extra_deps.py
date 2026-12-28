@@ -103,6 +103,7 @@ def test_xlsx_merge_cells_still_extract_values(tmp_path: Path) -> None:
     assert "客户\t数量" in text
     assert meta["sheet_count"] == 1
 
+
 def test_xlsx_chunk_long_cell_keeps_distinct_tail_within_budget(tmp_path: Path) -> None:
     parser = _parser(tmp_path)
     for tail in ("APPROVED", "REJECTED"):

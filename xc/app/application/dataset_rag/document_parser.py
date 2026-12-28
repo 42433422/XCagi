@@ -459,7 +459,8 @@ class DocumentParser:
                         break
                     pairs: list[str] = []
                     # Preserve row atomicity while sharing the minimum batch budget.
-                    cell_limit = max(150, 900 // max(1, len(arr)))
+                    populated = sum(val is not None for val in arr)
+                    cell_limit = max(150, 900 // max(1, populated))
                     for c_idx, val in enumerate(arr, start=1):
                         if val is None:
                             continue
