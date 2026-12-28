@@ -121,7 +121,7 @@ def classify_runtime_result(
     status = project_runtime_receipts(
         result, rows, metadata, runtime_status,
         (_snapshot, model_unsettled, receipt_verified, StepOutputs),
-        (terminal_read_failure, READ_FAILURE_MESSAGE, read_failure_message, _unknown_message),
+        (READ_FAILURE_MESSAGE, read_failure_message, _unknown_message),
     )
     if status is not None:
         return status

@@ -4,39 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.domain.task_lifecycle.results import (
-    execution_result_envelopes,
-    execution_result_outcome_unknown,
-    execution_result_states,
-    verification_supports_business_completion,
-)
-from app.domain.task_lifecycle.runtime_receipts import receipt_state, receipt_verified
+from xcagi_core import matching_read_failure, read_failure_batch
+
+from app.domain.task_lifecycle.results import StepOutputs
+from app.domain.task_lifecycle.runtime_receipts import receipt_verified
 
 READ_FAILURE_MESSAGE = "业务数据读取未完成，统计结果不完整。请重新查询。"
-
-_READ_FAILURE_STATES = (
-    "failed", "timed_out", "interrupted", "unknown", "not_started", "not_executed", "cancelled", "rejected",
-)
-
-
-def _read_receipt_conflicts(row: dict[str, Any], receipt: dict[str, Any]) -> bool:
-    # Older failed reads can lack identifiers. Never ignore an explicit mismatch.
-    for key in ("run_id", "task_id"):
-        if receipt.get(key) and receipt[key] != row.get("child_" + key):
-            return True
-    for part in execution_result_envelopes(receipt, include_execution=True):
-        if (
-            part.get("pending_approval")
-            or part.get("committed")
-            or part.get("verified")
-            or part.get("reconciliation_required")
-            or part.get("requires_reconciliation")
-            or part.get("success") is True
-            or part.get("ok") is True
-            or not execution_result_states(part).issubset(_READ_FAILURE_STATES)
-        ):
-            return True
-    return False
 
 
 def read_failure_message(rows: list[dict[str, Any]]) -> str:
@@ -97,16 +70,14 @@ def read_failure_message(rows: list[dict[str, Any]]) -> str:
         receipt = row.get("receipt") or {}
         if (
             row.get("read_only") is True
-            and row.get("state") == receipt.get("status") == "failed"
+            and row.get("state") == "failed"
             and receipt.get("error_code") == "worker_execution_failed"
             and receipt.get("failure_stage") == "dispatch"
             and receipt.get("success") is False
             and receipt.get("tool_calls") == []
             and row.get("child_run_id")
-            and row["child_run_id"] == receipt.get("run_id")
             and row.get("child_task_id")
-            and row["child_task_id"] == receipt.get("task_id")
-            and not _read_receipt_conflicts(row, receipt)
+            and matching_read_failure(row, receipt, StepOutputs, False)
             and isinstance(kind := receipt.get("failure_kind"), str)
             and kind in dispatch_reasons
         ):
@@ -116,11 +87,9 @@ def read_failure_message(rows: list[dict[str, Any]]) -> str:
         message = str(receipt.get("message") or "").strip()
         if (
             row.get("read_only") is True
-            and row.get("state") in _READ_FAILURE_STATES
-            and row.get("state") == receipt.get("status")
             and message
             and message != READ_FAILURE_MESSAGE
-            and not _read_receipt_conflicts(row, receipt)
+            and matching_read_failure(row, receipt, StepOutputs, False)
         ):
             if row.get("state") in {"cancelled", "rejected"}:
                 message = "操作已取消，未执行。"
@@ -130,45 +99,9 @@ def read_failure_message(rows: list[dict[str, Any]]) -> str:
 
 def terminal_read_failure(rows: list[dict[str, Any]]) -> bool:
     """Every business call must be a verified read or a matching failed read."""
-    failed = False
-    for row in rows:
-        if not isinstance(row, dict) or row.get("read_only") is not True:
-            return False
-        if receipt_verified(row):
-            continue
-        receipt = row.get("receipt")
-        if (
-            not isinstance(receipt, dict)
-            or row.get("state") not in _READ_FAILURE_STATES
-            or receipt.get("status") != row["state"]
-            or receipt.get("success") is not False
-            or _read_receipt_conflicts(row, receipt)
-            or receipt.get("needs_user_input")
-            or receipt.get("run_id") != row.get("child_run_id")
-            or receipt.get("task_id") != row.get("child_task_id")
-        ):
-            return False
-        # A negative review of an unknown outcome cannot establish a terminal failure.
-        report = receipt.get("verification")
-        if report is not None and (
-            not isinstance(report, dict)
-            or report.get("accepted")
-            or (row["state"] == "unknown" and report.get("accepted") is False)
-            or verification_supports_business_completion(report)
-        ):
-            return False
-        if execution_result_outcome_unknown(
-            {key: value for key, value in receipt.items() if key != "status"},
-            include_execution=True,
-        ):
-            return False
-        failed = True
-    return failed
+    return read_failure_batch(rows, receipt_verified, StepOutputs, False)
 
 
 def recovered_read_candidate(rows: list[dict]) -> bool:
     """Only settled read failures followed by verified progress may request goal review."""
-    if len(rows) < 2 or not any(row.get("state") == "failed" for row in rows) or not receipt_verified(rows[-1]):
-        return False
-    failed = [row for row in rows if not receipt_verified(row)]
-    return bool(failed) and all(receipt_state(row) == "failed" for row in failed) and terminal_read_failure(failed)
+    return read_failure_batch(rows, receipt_verified, StepOutputs, True)

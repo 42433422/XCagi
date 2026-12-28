@@ -63,10 +63,10 @@ fn project_runtime_receipts<'py>(
     metadata: &Row<'py>,
     runtime: &str,
     evidence: (Value<'py>, Value<'py>, Value<'py>, Value<'py>),
-    display: (Value<'py>, Value<'py>, Value<'py>, Value<'py>),
+    display: (Value<'py>, Value<'py>, Value<'py>),
 ) -> PyResult<Option<&'static str>> {
     let (snapshot, unsettled, verify, steps) = &evidence;
-    let (terminal, read_error, read_message, unknown_message) = &display;
+    let (read_error, read_message, unknown_message) = &display;
     publish!(result, ok: false, business_completed: false, verified_operations: false, reply_completed: false);
     let sql = text(result, "error_code", "raw_sql_refused")?;
     if sql || text(result, "error_code", "tool_evidence_missing")? {
@@ -98,7 +98,6 @@ fn project_runtime_receipts<'py>(
         runtime,
         unsettled.call1((metadata,))?.is_truthy()?,
         verify,
-        terminal,
         steps,
     )?;
     let state = match status {

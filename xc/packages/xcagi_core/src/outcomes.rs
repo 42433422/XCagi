@@ -114,7 +114,7 @@ impl Outcome {
 #[cfg(feature = "python")]
 pub(crate) use python::{
     execution_outcome, execution_phase, execution_wait_flags, finish_outcome, legacy_rejection,
-    message, register, result_error, scan, step_approval,
+    message, register, result_error, scan, step_approval, visit,
 };
 
 #[cfg(feature = "python")]
@@ -127,7 +127,7 @@ mod python {
     };
 
     // Preserve Python str(value).strip().lower() on protocol envelopes only.
-    fn visit(
+    pub(crate) fn visit(
         row: &Bound<'_, PyDict>,
         verdict: bool,
         states: Option<&Bound<'_, PySet>>,

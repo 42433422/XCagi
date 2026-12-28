@@ -1,5 +1,6 @@
 //! Codex agent/status.rs leaves interrupted turns unresolved. Only the
 //! original XCAGI child receipt can prove its files and business outcome.
+pub(crate) mod reads;
 use crate::verification::{
     child, flag, nonempty, text, verification_supports_business_completion, verified_surface,
 };
@@ -114,6 +115,38 @@ fn employee_brief(message: &str) -> Option<(&str, String)> {
     Some((trim(matched.get(1)?.as_str()), brief))
 }
 
+enum Binding {
+    Complete,
+    Failed,
+    Display,
+}
+
+fn bound_ids(row: &Dict<'_>, receipt: &Dict<'_>, mode: Binding) -> PyResult<bool> {
+    let py = row.py();
+    for (parent, key) in [
+        (intern!(py, "child_run_id"), intern!(py, "run_id")),
+        (intern!(py, "child_task_id"), intern!(py, "task_id")),
+    ] {
+        let actual = receipt.get_item(key)?;
+        if matches!(mode, Binding::Display)
+            && !actual
+                .as_ref()
+                .map(|v| v.is_truthy())
+                .transpose()?
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let expected = row
+            .get_item(parent)?
+            .unwrap_or_else(|| py.None().into_bound(py));
+        if (matches!(mode, Binding::Complete) && !expected.is_truthy()?) || expected.ne(actual)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[pyfunction(signature=(row,receipt,complete,steps=None))]
 fn receipt_agreement<'py>(
     row: &Dict<'py>,
@@ -127,24 +160,10 @@ fn receipt_agreement<'py>(
     if !state.is_truthy()? || !status.is_truthy()? {
         return Ok(None);
     }
-    if complete {
-        if !dict_field!(receipt, "success").is(PyBool::new(row.py(), true)) {
-            return Ok(None);
-        }
-        for (id, actual) in [
-            (
-                dict_field!(row, "child_run_id"),
-                dict_field!(receipt, "run_id"),
-            ),
-            (
-                dict_field!(row, "child_task_id"),
-                dict_field!(receipt, "task_id"),
-            ),
-        ] {
-            if !id.is_truthy()? || !actual.eq(id)? {
-                return Ok(None);
-            }
-        }
+    if complete
+        && (!flag(receipt, "success", true)? || !bound_ids(row, receipt, Binding::Complete)?)
+    {
+        return Ok(None);
     }
     let state = state.str()?.call_method0(intern!(py, "strip"))?;
     let pending = matches!(
@@ -1193,6 +1212,7 @@ fn continuation_refusal(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    reads::register(m)?;
     m.add_function(wrap_pyfunction!(reservation_settled, m)?)?;
     m.add_function(wrap_pyfunction!(models_closed, m)?)?;
     m.add_function(wrap_pyfunction!(continuation_refusal, m)?)?;

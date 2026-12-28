@@ -32,7 +32,6 @@ fn runtime_receipt_status(
     runtime: &str,
     unsettled: bool,
     verify: &Value<'_>,
-    terminal_read: &Value<'_>,
     steps: &Value<'_>,
 ) -> PyResult<&'static str> {
     let calls = dict_field!(result, "tool_calls").cast_into::<PyList>()?;
@@ -62,7 +61,7 @@ fn runtime_receipt_status(
         && !unsettled
         && !crate::runtime_receipts::unknown_output(result.as_any(), steps)?
         && !dict_field!(result, "pending_approval").is_truthy()?
-        && terminal_read.call1((rows,))?.is_truthy()?
+        && crate::runtime_receipts::reads::read_failure_batch(rows, verify, steps, false)?
     {
         return Ok("business_read_failed");
     }
