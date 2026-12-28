@@ -228,6 +228,8 @@ def market_gateway(gateway, monkeypatch):
                 request_id="platform-" + request_id,
                 hold_no="hold-" + request_id,
             )
+        if control.get("stream_frames") is not None:
+            return provider.sse(control["stream_frames"](payload), list(headers.items()))
         return provider.reply(b'"stream":true' in request.content, payload, list(headers.items()))
 
     provider.mock(app, calls, handler)
@@ -746,3 +748,96 @@ def test_subscription_switch_settles_only_backup(
         "failed",
         "completed",
     ]
+
+
+def test_market_stream_optional_null_delta_is_not_a_missing_model_identity(market_gateway):
+    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
+
+    client, store, calls, _, _, control = market_gateway
+
+    def frames(payload):
+        return [
+            {"type": "response.created", "response": {
+                "id": payload["id"], "model": payload["model"], "status": "in_progress", "output": [],
+            }},
+            {"type": "response.output_text.delta", "delta": "fixture", "response": None},
+            {"type": "response.completed", "response": payload},
+        ]
+
+    control["stream_frames"] = frames
+    received = post(client, model="enterprise/local-agent", stream=True)
+    assert received.status_code == 200
+    row = _first_attempt(store)
+    trace = runtime_model_observation(store.run)["llm_trace"]
+    assert row["state"] == "completed", (
+        row["state"], row.get("model_identity_verified"), row.get("usage"),
+        row.get("diagnostic", {}).get("failure_kind"), trace["status"],
+    )
+    assert trace["model_identity_verified"] is True
+    assert trace["total_tokens"] == 2000
+    assert row["usage"]["total_tokens"] == 2000
+    assert "response.completed" in received.text and "model_identity_missing" not in received.text
+    assert len(calls) == 1
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    assert len(ledger.list_model_usage_entries(run_id=store.run.run_id)) == 1
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_market_null_tool_frames_still_wait_for_original_terminal_receipt(market_gateway, receipt):
+    client, store, calls, response, _, control = market_gateway
+    control["receipt"] = receipt
+    tool = provider.tool_call("nullable-tool", "update_plan", id="fc")
+    response["output"] = [tool, {"type": "message", "id": "msg"}]
+
+    def frames(payload):
+        return [
+            {"type": "response.created", "response": {
+                "id": payload["id"], "model": payload["model"], "status": "in_progress", "output": [],
+            }},
+            {"type": "response.output_item.added", "output_index": 0, "item": tool, "response": None},
+            {"type": "response.output_text.delta", "output_index": 1, "delta": "held", "response": None},
+            {"type": "response.completed", "response": payload},
+        ]
+
+    control["stream_frames"] = frames
+    received = post(client, model="enterprise/local-agent", stream=True)
+    assert len(calls) == 1
+    assert ("nullable-tool" in received.text) is receipt
+    assert _first_attempt(store)["state"] == ("completed" if receipt else "unknown")
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    assert len(ledger.list_model_usage_entries(run_id=store.run.run_id)) == int(receipt)
+
+
+@pytest.mark.parametrize("invalid", ["unbound_delta", "created_null", "terminal_null", "malformed_delta", "wrong_identity"])
+def test_market_null_identity_frames_remain_fail_closed(market_gateway, invalid):
+    client, store, calls, _, _, control = market_gateway
+
+    def frames(payload):
+        created = {"type": "response.created", "response": {
+            "id": payload["id"], "model": payload["model"], "status": "in_progress", "output": [],
+        }}
+        delta = {"type": "response.output_text.delta", "delta": "must-not-escape", "response": None}
+        terminal = {"type": "response.completed", "response": payload}
+        if invalid == "unbound_delta":
+            return [delta, created, terminal]
+        if invalid == "created_null":
+            created["response"] = None
+        elif invalid == "terminal_null":
+            terminal["response"] = None
+        elif invalid == "malformed_delta":
+            delta["response"] = "malformed"
+        elif invalid == "wrong_identity":
+            delta["response"] = {"id": payload["id"], "model": "wrong-model"}
+        return [created, delta, terminal]
+
+    control["stream_frames"] = frames
+    received = post(client, model="enterprise/local-agent", stream=True)
+    assert received.status_code == 200
+    assert _first_attempt(store)["state"] == "unknown"
+    assert _first_attempt(store).get("usage") is None
+    assert store.binding.metadata["model_reconciliation_required"] is True
+    assert len(calls) == 1 and not ledger.list_model_usage_entries(run_id=store.run.run_id)
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    assert "response.completed" not in received.text
+    assert post(client, model="enterprise/local-agent").status_code == 409
+    assert len(calls) == 1
