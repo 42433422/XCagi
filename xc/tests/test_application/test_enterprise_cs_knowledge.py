@@ -164,3 +164,53 @@ async def test_draft_support_reply_keeps_answer_when_model_writes_known_url(monk
     assert draft.action == "reply"
     assert draft.text.startswith("可以正常回复。")
     assert draft.text.endswith("https://xiu-ci.com/download")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        ("您好！我是企业软件客服，很高兴为您服务。请问您想了解什么？", "clarify"),
+        ("软件支持批量导出报表，点右上角按钮即可。", "unresolved"),
+        ("您好！保证给您退款到账，请稍等。", "unresolved"),
+    ],
+)
+async def test_draft_support_reply_greeting_fallback(monkeypatch, reply, expected):
+    import json
+
+    from app.application.customer_service_agent import draft_support_reply
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr("app.application.customer_service_agent.company_platform_host", lambda: False)
+
+    async def fake_completion(messages, **kwargs):
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": reply,
+                                "summary": "测试",
+                                "confidence": 0.9,
+                                "risk_level": "low",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+    evidence = await retrieve_product_knowledge("XCAGI 下载")
+    draft = await draft_support_reply(turn_id="t:greet", text="你好", history=[], evidence=evidence, bridge=False)
+    assert draft.action == expected
+    if expected == "clarify":
+        assert draft.text == reply
+    else:
+        assert "暂时没查到可靠答案" in draft.text
