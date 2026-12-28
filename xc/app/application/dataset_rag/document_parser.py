@@ -458,12 +458,17 @@ class DocumentParser:
                     if arr is None:
                         break
                     pairs: list[str] = []
+                    # Preserve row atomicity while sharing the minimum batch budget.
+                    cell_limit = max(150, 900 // max(1, len(arr)))
                     for c_idx, val in enumerate(arr, start=1):
                         if val is None:
                             continue
                         s = str(val).strip()
                         if s:
-                            pairs.append(f"{_col_letter(c_idx)}={s[:150]}")
+                            omitted = len(s) - cell_limit
+                            if omitted > 0:
+                                s = f"{s[:cell_limit]}…[未索引后续 {omitted} 字符]"
+                            pairs.append(f"{_col_letter(c_idx)}={s}")
                     rows.append(
                         (offsets[j], offsets[j] + len(lines[j]), f"R{len(rows) + 1}: " + " | ".join(pairs))
                     )
