@@ -416,6 +416,88 @@ def test_negated_business_mutation_is_not_treated_as_unexecuted():
     assert ensure_terminal_business_result(run)["success"] is True
 
 
+_NEGATED_READ_TASK = (
+    "请只读查找商品编码 XCAGI-TEACHER-NONEXIST-20261229-A91D 对应的商品及库存。"
+    "若没有该商品，明确返回“未找到商品，库存未知”，不要把未知写成库存0，不得创建、修改任何记录。"
+)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        _NEGATED_READ_TASK,
+        "请查询商品，不得创建、修改或删除任何商品记录。",
+        "查询产品，请勿修改和删除记录。",
+        "查询客户，不能删除或更新任何客户。",
+        "请查看销售订单，不得创建销售订单。",
+    ],
+)
+def test_explicitly_negated_mutations_are_not_write_requests(message):
+    from app.application.agent_orchestrator.business_harness import business_write_requested
+
+    assert not business_write_requested(message)
+    run = AgentRun(user_id="2", message=message, status="completed")
+    assert ensure_terminal_business_result(run)["success"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "请创建客户：测试客户，但不要修改已有客户。",
+        "不得删除现有客户，但是请创建客户：测试客户。",
+        "请更新产品的型号，禁止删除产品。",
+        "查询商品后创建销售订单，但不得修改库存。",
+    ],
+)
+def test_positive_mutation_with_negative_constraint_still_requires_write_receipt(message):
+    from app.application.agent_orchestrator.business_harness import business_write_requested
+
+    assert business_write_requested(message)
+    run = AgentRun(user_id="2", message=message, status="completed")
+    assert ensure_terminal_business_result(run)["status"] == "failed"
+
+
+def test_empty_read_with_prohibited_mutations_preserves_sql_terminal_cas(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'negative-read-cas.db'}")
+    repo = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
+    try:
+        run = AgentRun(user_id="teacher-fixture", message=_NEGATED_READ_TASK, status="running")
+        previous = repo.save(run)
+        current = repo.get(run.run_id)
+        current.status = "completed"
+        current.tool_calls = [
+            ToolCall(
+                step_id="s1",
+                node_id="read",
+                tool_id="products",
+                action="query",
+                status="completed",
+                output={"success": True, "data": []},
+            )
+        ]
+        current.final_output = {
+            "xiaox_result": {
+                "runtime": "xiaox",
+                "ok": True,
+                "business_completed": True,
+                "output": "未找到商品，库存未知。",
+            }
+        }
+        assert repo.save_if_unchanged(current, previous)
+        saved = repo.get(run.run_id)
+        assert saved.status == "completed"
+        assert saved.final_output["business_result"]["success"] is True
+        assert saved.final_output["xiaox_result"]["output"] == "未找到商品，库存未知。"
+        assert saved.tool_calls[0].output["data"] == []
+    finally:
+        engine.dispose()
+
+
 def test_unplanned_tool_request_cannot_return_success_payload():
     from unittest.mock import patch
 
