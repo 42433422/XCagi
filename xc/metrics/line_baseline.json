@@ -1,5 +1,5 @@
 {
-  "lines": 3130566,
+  "lines": 3131938,
   "updated": "2026-12-28",
-  "note": "修复校园业务员修改需求卡死不交付：新增持久docs-builder保护、超时sending与未发出失败自动恢复（含上限）、retry_failed去重绕过及客户修订自动重出交付逻辑与回归测试，净增211行已在PR说明"
+  "note": "新增客户专属 Mod 员工包 wuxinghua-accountant（五星花定制会计）：用户 2026-12-28 明确授权基于 xc-smart-accountant 底座定制并要求桌面实测。棘轮口径净增 1372 行（文档 +528：员工包 README、rule_spec/manifest 配置与复用的 3 份会计知识库、CHANGELOG 及员工名册生成视图；代码 +844：direct_python 入口 wuxinghua_accountant.py、宿主通用无客户名硬编码的 wechat_bridge 桥接约 90 行、pytest 单测约 320 行及名册视图；业务内核位于 vendor/ 按既有规则不计入行数）。属独立新能力交付，无对应可删旧模块。"
 }

@@ -100,21 +100,92 @@ async def _generate_campus_reply(
     return {"action": "skip", "reason": str(out.get("reason") or "校园业务员本轮无外发"), "queued": False}
 
 
+_WX_BRIDGE_MODULES: dict[str, tuple[int, Any]] = {}
+
+
+def _wechat_bridge_modules() -> list[Any]:
+    """发现并加载声明了 actions.direct_python.wechat_bridge=true 且通过可信校验的员工包入口模块（不含校园包）。"""
+    import json
+    from pathlib import Path
+
+    from app.application.employee_runtime.loader import _employee_roots, verify_direct_python_pack_trust
+
+    mods: list[Any] = []
+    seen: set[str] = set()
+    for root in _employee_roots():
+        if not root.is_dir():
+            continue
+        for pdir in sorted(root.iterdir()):
+            if not pdir.is_dir() or pdir.name in seen or pdir.name == _CAMPUS_EMPLOYEE_ID:
+                continue
+            mf = pdir / "manifest.json"
+            if not mf.is_file():
+                continue
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+                dp = (data.get("actions") or {}).get("direct_python") or {}
+                if not isinstance(dp, dict) or not dp.get("wechat_bridge"):
+                    continue
+                mod_name = str(dp.get("module") or "").strip()
+                if not mod_name or "/" in mod_name or "\\" in mod_name or not mod_name.isidentifier():
+                    continue
+                ok, _reason = verify_direct_python_pack_trust(pdir)
+                if not ok:
+                    continue
+                mp = pdir / "backend" / "employees" / f"{mod_name}.py"
+                if not mp.is_file():
+                    continue
+                seen.add(pdir.name)
+                mtime = mp.stat().st_mtime_ns
+                cache_key = str(mp.resolve())
+                cached = _WX_BRIDGE_MODULES.get(cache_key)
+                if cached and cached[0] == mtime:
+                    mods.append(cached[1])
+                    continue
+                spec = importlib.util.spec_from_file_location(f"_xcagi_wxbridge_{mod_name}", mp)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _WX_BRIDGE_MODULES[cache_key] = (mtime, mod)
+                    mods.append(mod)
+            except Exception as exc:  # noqa: BLE001 - 单个扩展包损坏不影响主微信链路
+                logger.warning("wechat_bridge 扩展包加载跳过 %s：%s", pdir.name, str(exc)[:100])
+    return mods
+
+
 async def campus_outbox_claim(context: dict[str, Any]) -> dict[str, Any]:
     uid = int(context.get("user_id") or 0)
-    item = await asyncio.to_thread(_campus_module().outbox_claim, uid)
+    item = None
+    try:
+        item = await asyncio.to_thread(_campus_module().outbox_claim, uid)
+    except Exception as exc:  # noqa: BLE001 - 校园包不可用时仍允许其它已声明桥接的员工包出队
+        logger.warning("校园外发队列读取跳过：%s", exc)
+    if not item:
+        for mod in _wechat_bridge_modules():
+            if hasattr(mod, "outbox_claim"):
+                item = await asyncio.to_thread(mod.outbox_claim, uid)
+                if item:
+                    break
     return {"item": item}
 
 
 async def campus_outbox_ack(context: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     uid = int(context.get("user_id") or 0)
+    item_id = str(body.get("id") or "")
+    ok_flag = bool(body.get("ok"))
+    detail = str(body.get("detail") or "")
+    error = str(body.get("error") or "")
+    for mod in _wechat_bridge_modules():
+        owns_fn = getattr(mod, "outbox_owns", None)
+        if callable(owns_fn) and await asyncio.to_thread(owns_fn, uid, item_id):
+            return await asyncio.to_thread(mod.outbox_ack, uid, item_id, ok_flag, detail, error)
     return await asyncio.to_thread(
         _campus_module().outbox_ack,
         uid,
-        str(body.get("id") or ""),
-        bool(body.get("ok")),
-        str(body.get("detail") or ""),
-        str(body.get("error") or ""),
+        item_id,
+        ok_flag,
+        detail,
+        error,
     )
 
 
@@ -307,6 +378,22 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
     campus_role = campus_role_for_contact(uid, contact)
     if campus_role:
         return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
+
+    # 通用员工包微信桥：只接管显式绑定到桥接包联系人的私聊，位于校园包之后、微信客服兜底之前
+    if not body.get("is_group"):
+        for mod in _wechat_bridge_modules():
+            try:
+                route_fn = getattr(mod, "route_contact", None)
+                handle_fn = getattr(mod, "handle_wechat", None)
+                if callable(route_fn) and callable(handle_fn) and await asyncio.to_thread(route_fn, uid, contact):
+                    llm = _campus_llm_caller(request, context, contact, uid)
+                    out = await handle_fn(uid, contact, message, history, llm)
+                    if out and out.get("queued"):
+                        return {"action": "queued", "reason": "员工包已受理并写入外发队列", "queued_ids": out.get("queued_ids") or []}
+                    if out and out.get("reply"):
+                        return {"action": "send", "reply": str(out["reply"]), "event": str(body.get("event") or ""), "status": "已生成回复"}
+            except Exception as exc:  # noqa: BLE001 - 桥接包异常时回落原有客服/小X链路
+                logger.warning("wechat_bridge 入站处理跳过 contact=%s：%s", contact, str(exc)[:120])
 
     is_group = bool(body.get("is_group")) or user_cs_im_bridge.looks_like_group(contact)
     cs_out = await user_cs_im_bridge.reply_wechat(
