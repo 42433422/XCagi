@@ -1,5 +1,5 @@
 {
-  "lines": 3144321,
+  "lines": 3145081,
   "updated": "2026-12-29",
-  "note": "棘轮下调"
+  "note": "Synced main a2be4f71da..17c773d6db including knowledge gap receipts, Mod regressions and PR coordination (+778 maintained lines). d40199a197 retires 3 Python modules (-18); combined +760."
 }
