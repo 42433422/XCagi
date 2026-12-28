@@ -17,8 +17,13 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from xcagi_core import preserve_llm_receipts
-from xcagi_core import event_delta, merge_actions, merge_run_events
+from xcagi_core import (
+    event_delta,
+    merge_actions,
+    merge_run_events,
+    preserve_llm_receipts,
+    queue_enqueue,
+)
 
 from app.application.agent_orchestrator import run_terminal_metrics
 from app.application.agent_orchestrator.run_events import (
@@ -1088,14 +1093,8 @@ class SQLAlchemyAgentRunRepository:
                         actor=run.user_id,
                     )
                     book.put("agent", tenant_id_of_run(run), run.run_id, body)
-                    record.state = "queued"
-                    record.lease_owner = None
-                    record.lease_expires_at = None
-                    record.heartbeat_at = None
-                    record.finished_at = None
-                    record.last_error_code = None
-                    record.available_at = now
-                    record.updated_at = now
+                    for field, value in queue_enqueue(now).items():
+                        setattr(record, field, value)
         except (RevisionConflict, IntegrityError):
             return False
         return True

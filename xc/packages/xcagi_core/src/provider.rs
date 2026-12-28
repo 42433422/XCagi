@@ -76,6 +76,16 @@ pub struct Stage {
     pub item_done: bool,
 }
 
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn response_terminal_status(kind: &str) -> Option<&'static str> {
+    match kind {
+        "response.completed" => Some("completed"),
+        "response.failed" => Some("failed"),
+        "response.incomplete" => Some("incomplete"),
+        _ => None,
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum End {
     Open,
@@ -279,12 +289,7 @@ impl<F, T> ModelStream<F, T> {
                 channel = Some(name);
             }
         }
-        self.end = match kind {
-            "response.completed" => End::Pending("completed"),
-            "response.failed" => End::Pending("failed"),
-            "response.incomplete" => End::Pending("incomplete"),
-            _ => End::Open,
-        };
+        self.end = response_terminal_status(kind).map_or(End::Open, End::Pending);
         Ok(Stage {
             channel,
             terminal: self.end != End::Open,
@@ -867,6 +872,7 @@ mod python {
         m.add_function(wrap_pyfunction!(single_gateway_attempt, m)?)?;
         m.add_class::<PyGatewayAttempts>()?;
         m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
+        m.add_function(wrap_pyfunction!(response_terminal_status, m)?)?;
         m.add_class::<EventSequence>()
     }
 }

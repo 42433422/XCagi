@@ -22,7 +22,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable
 
-from xcagi_core import stale_checkpoint, stale_handoff, stale_interruption
+from xcagi_core import queue_release, stale_checkpoint, stale_handoff, stale_interruption
 
 from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict, utc_now_iso
 from app.application.agent_orchestrator.stale_handoff_authority import (
@@ -77,21 +77,11 @@ def _desktop_single_process() -> bool:
 
 
 def _remember_queue_recovery(db: Any, execution: Any, target: str, now: str) -> None:
-    from app.domain.task_lifecycle.control import SessionBook, remember
+    from app.domain.task_lifecycle.control import SessionBook, record_queue_event
 
-    book = SessionBook(db)
-    tenant = str(execution.tenant_id or "")
-    body = book.get("agent", tenant, execution.run_id)
-    remember(
-        body,
-        at=now,
-        source=str(execution.state),
-        target=target,
-        code=INTERRUPTED_ERROR_CODE,
-        actor="startup",
+    record_queue_event(
+        SessionBook(db), execution, now, str(execution.state), target, INTERRUPTED_ERROR_CODE, "startup"
     )
-    body["history"][-1]["execution_count"] = int(execution.execution_count or 0)
-    book.put("agent", tenant, execution.run_id, body)
 
 
 def _awaiting_employee_receipt(payload: dict, now: datetime) -> bool:
@@ -375,9 +365,8 @@ def _park_checkpoint_readback(
     repository.save_in_session(db, run)
     _remember_queue_recovery(db, execution, "blocked", now)
     execution.recovery_count = int(execution.recovery_count or 0) + 1
-    execution.state, execution.last_error_code = "blocked", "needs_verification"
-    execution.lease_owner = execution.lease_expires_at = execution.heartbeat_at = None
-    execution.finished_at, execution.updated_at = None, now
+    for field, value in queue_release("blocked", "needs_verification", now).items():
+        setattr(execution, field, value)
     return True
 
 
@@ -771,10 +760,8 @@ def reconcile_stale_running_runs(
                 # Park dead desktop claims, obsolete attempts and stopped
                 # descendants before the dispatcher can reclaim them.
                 _remember_queue_recovery(db, execution, status, current)
-                from app.application.agent_orchestrator.task_execution_models import parked_fields
-
                 code = "needs_verification" if status == "unknown" else INTERRUPTED_ERROR_CODE
-                for field, value in parked_fields(status, code, current).items():
+                for field, value in queue_release(status, code, current).items():
                     setattr(execution, field, value)
             reconciled += 1
     if reconciled:

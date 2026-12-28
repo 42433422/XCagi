@@ -5,6 +5,17 @@ use crate::{
     task::{task_state, TERMINAL},
 };
 
+/// Only an explicit decision on the original request can release this wait.
+/// Actor and expiry checks remain fenced by the repository transaction.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn queue_approval(decision: &str) -> Option<(&'static str, &'static str)> {
+    match decision {
+        "approve" => Some(("queued", "approved")),
+        "reject" => Some(("rejected", "approval_rejected")),
+        _ => None,
+    }
+}
+
 /// All releases clear lease_owner, lease_expires_at and heartbeat_at.
 /// finished is absent to leave the timestamp alone, false to clear or true
 /// to stamp it. The full code remains available for the history record.
@@ -63,7 +74,7 @@ impl<'a> Release<'a> {
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use super::Release;
+    use super::{queue_approval, Release};
     use crate::queue::queue_parent_status;
     use crate::{memory_graph::object, verification::Row};
     use pyo3::{
@@ -100,6 +111,13 @@ mod python {
         parked: bool,
     ) -> PyResult<Row<'py>> {
         fields(&Release::parked(state, code, parked), now, None)
+    }
+
+    #[pyfunction]
+    fn queue_enqueue<'py>(now: &Value<'py>) -> PyResult<Row<'py>> {
+        let values = queue_release("queued", "", now, true)?;
+        values.set_item("available_at", now)?;
+        Ok(values)
     }
 
     #[pyfunction]
@@ -180,12 +198,20 @@ mod python {
         m.add_function(wrap_pyfunction!(queue_effects_open, m)?)?;
         m.add_function(wrap_pyfunction!(queue_verdict, m)?)?;
         m.add_function(wrap_pyfunction!(queue_release, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
         m.add_function(wrap_pyfunction!(queue_change, m)?)
     }
 }
 
 #[test]
 fn release_waits_for_unresolved_effects() {
+    assert_eq!(queue_approval("approve"), Some(("queued", "approved")));
+    assert_eq!(
+        queue_approval("reject"),
+        Some(("rejected", "approval_rejected"))
+    );
+    assert_eq!(queue_approval("Approve"), None);
     let attempt = ("failed", "timeout", true);
     let hold = Release::change(attempt, true, true, false);
     assert_eq!((hold.state, hold.code), VERIFY);

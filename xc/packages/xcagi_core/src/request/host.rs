@@ -824,6 +824,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         pyo3::types::PyFrozenSet::new(m.py(), super::TERMINAL_STATES)?,
     )?;
     m.add("MODEL_CALL_LIMIT", super::MODEL_CALL_LIMIT)?;
+    m.add_function(wrap_pyfunction!(super::model_wait_seconds, m)?)?;
+    m.add_function(wrap_pyfunction!(super::model_gate_limits, m)?)?;
+    m.add_function(wrap_pyfunction!(super::model_rate_limits, m)?)?;
     m.add_function(wrap_pyfunction!(super::remediation_budget, m)?)?;
     m.add_function(wrap_pyfunction!(verify_sample, m)?)?;
     m.add_function(wrap_pyfunction!(sample_cost, m)?)?;

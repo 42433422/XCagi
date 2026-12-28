@@ -337,6 +337,50 @@ fn portable_history_retains_business_strings_and_rejects_provider_state() {
 /// before sampling, including the last independent review slot.
 pub const MODEL_CALL_LIMIT: usize = 1000;
 
+/// As in Codex model-provider-info, separate stream and connection waits.
+/// The task deadline still bounds all attempts together.
+#[cfg_attr(feature = "python", pyo3::pyfunction(signature = (value, phase=None)))]
+pub fn model_wait_seconds(value: f64, phase: Option<(&str, f64)>) -> f64 {
+    let Some((name, request)) = phase else {
+        return if value.is_finite() {
+            value.clamp(30., 600.)
+        } else {
+            300.
+        };
+    };
+    match name {
+        _ if value.is_finite() && value > 0. => value.clamp(0.1, 600.),
+        "connect" | "pool" | "write" => 15.,
+        "cleanup" => 2.,
+        _ => request,
+    }
+}
+
+/// A single actor cannot take the last shared slot unless capacity is one.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn model_gate_limits(
+    global: usize,
+    route: usize,
+    actor: usize,
+    threshold: usize,
+    cooldown: f64,
+) -> (usize, usize, usize, usize, f64) {
+    let global = global.clamp(1, 1000);
+    let route = route.clamp(1, global);
+    let actor = actor.min(route - 1).max(1);
+    let cooldown = if cooldown.is_nan() {
+        600.
+    } else {
+        cooldown.clamp(1., 600.)
+    };
+    (global, route, actor, threshold.clamp(1, 100), cooldown)
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn model_rate_limits(actor: usize, tenant: usize) -> (usize, usize) {
+    (actor.clamp(1, 600), tenant.clamp(1, 10000))
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SamplingStop {
     Invalid,

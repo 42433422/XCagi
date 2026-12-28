@@ -69,7 +69,10 @@ Recovery also checks original effects, child scope and independent readback.
 XCAGI adapted provider checks, retry limits and recovery boundaries from
 config/src/config_toml.rs, model-provider-info/src/lib.rs, codex-client/src/retry.rs,
 core/src/tools/parallel.rs and core/src/session/rollout_reconstruction.rs.
-Platform qualification, billing witnesses and original child effects remain XCAGI rules.
+Provider waits, terminal status, task release and handoff grants also reference
+codex-api/src/sse/responses.rs, core/src/tools/native_tool_review.rs,
+core/src/agent/control/spawn.rs and state/src/runtime/memories.rs. Tenant quotas,
+role and Mod permissions, billing and original child effects remain XCAGI rules.
 XCAGI compared core/src/session/mod.rs, ext/goal/src/runtime.rs, core/src/agent/status.rs
 and core/src/session/rollout_reconstruction.rs for pending inputs, budget and terminal events.
 Business fields, per-revision evidence and reservation settlement are XCAGI-specific.

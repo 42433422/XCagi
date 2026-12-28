@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import xcagi_core
 from xcagi_core import owns_lease as owns_lease
-from xcagi_core import queue_release as parked_fields
 from xcagi_core import valid_claim as valid_claim
 
 from app.application.agent_orchestrator.run_audit_scope import (
@@ -421,6 +420,13 @@ def claim_fields(row: Any, owner: str, now: str, seconds: float, recovered: bool
     }
 
 
+def approval_outcome(decision: str) -> tuple[str, str]:
+    outcome = xcagi_core.queue_approval(_token(decision))
+    if outcome is None:
+        raise TaskLifecycleError("未知审批决定")
+    return outcome
+
+
 def approval_timeout_fields(now: str) -> dict[str, str]:
     return {
         "state": "rejected", "last_error_code": "approval_timeout",
@@ -438,11 +444,9 @@ def record_open_effect(body: dict[str, Any], effect_id: str) -> None:
 
 def enqueue_fields(now: str, priority: int, requested_by: str) -> dict[str, str | int | None]:
     return {
-        **parked_fields("queued", "", now, False),
-        "available_at": now,
+        **xcagi_core.queue_enqueue(now),
         "priority": int(priority),
         "requested_by": str(requested_by or "") or None,
-        "finished_at": None,
     }
 
 

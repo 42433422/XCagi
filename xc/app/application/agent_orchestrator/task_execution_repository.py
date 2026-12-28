@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
-from xcagi_core import dispatch_candidates
+from xcagi_core import dispatch_candidates, queue_enqueue, queue_release
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_execution_models import (
@@ -20,6 +20,7 @@ from app.application.agent_orchestrator.task_execution_models import (
     TaskExecutionRepository,
     _approval_timeout_run,
     approval_deadline_elapsed,
+    approval_outcome,
     approval_request_time,
     approval_timeout_fields,
     can_park_unclaimed_execution,
@@ -31,7 +32,6 @@ from app.application.agent_orchestrator.task_execution_models import (
     execution_update,
     lease_fields,
     owns_lease,
-    parked_fields,
     queue_transition,
     record_open_effect,
     remember_approval_timeout,
@@ -254,7 +254,7 @@ class InMemoryTaskExecutionRepository:
                 if target == "running":
                     _apply(row, claim_fields(row, owner_id, current, lease_seconds, recovered))
                 else:
-                    _apply(row, parked_fields(target, code, current))
+                    _apply(row, queue_release(target, code, current))
                 record_queue_event(self._book, row, current, previous, target, code, owner_id)
                 self._publish_locked(row)
                 if target == "running":
@@ -378,9 +378,7 @@ class InMemoryTaskExecutionRepository:
             body = self._book.get("agent", row.tenant_id, row.run_id)
             if not approval_actor_allowed(body, actor):
                 raise TaskLifecycleError("无权审批该任务")
-            target = "queued" if decision == "approve" else "rejected"
-            if decision not in {"approve", "reject"}:
-                raise TaskLifecycleError("未知审批决定")
+            target, code = approval_outcome(decision)
             if self.expire_approval_if_due(run_id):
                 return None
             if target == "queued":
@@ -388,19 +386,11 @@ class InMemoryTaskExecutionRepository:
                     return None
                 previous = row.state
                 now = utc_now_iso()
-                row.state = "queued"
-                row.available_at = now
-                row.lease_owner = ""
-                row.lease_expires_at = ""
-                row.finished_at = ""
-                row.last_error_code = ""
-                row.updated_at = now
-                remember(
-                    body, at=now, source=previous, target="queued", code="approved", actor=actor
-                )
+                _apply(row, queue_enqueue(now))
+                remember(body, at=now, source=previous, target=target, code=code, actor=actor)
                 self._book.put("agent", row.tenant_id, row.run_id, body)
                 return self._publish_locked(row)
-            return self._transition_locked(row, target, error_code="approval_rejected")
+            return self._transition_locked(row, target, error_code=code)
 
     def lifecycle(self, run_id: str) -> dict[str, object]:
         with self._lock:

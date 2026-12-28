@@ -17,6 +17,7 @@ from xcagi_core import (
     goal_report_intact,
     goal_report_matches,
     goal_review_active,
+    response_terminal_status,
     review_outcome,
     verified_goal_receipt,
 )
@@ -82,25 +83,28 @@ def terminal_stream_response(stream: Any) -> dict[str, Any]:
         timeouts += (httpx2.TimeoutException,)
         errors += (httpx2.HTTPError,)
 
+    # Drain through close before accepting a single model terminal, even on long reviews.
+    terminal = None
+    conflicting = False
     try:
         with stream:
-            events = list(stream)
+            for event in stream:
+                if expected := response_terminal_status(event.type):
+                    response = event.response
+                    if terminal is not None or response is None or response.status != expected:
+                        conflicting = True
+                    terminal = response
     except timeouts as exc:
         raise APITimeoutError(request=stream.response.request) from exc
     except errors as exc:
         raise APIError(
             "Verification stream interrupted", request=stream.response.request, body=None
         ) from exc
-    for event in reversed(events):
-        if event.type.startswith("response.") and event.type.endswith(
-            (".completed", ".incomplete", ".failed")
-        ):
-            if event.response is None:
-                break
-            payload: dict[str, Any] = event.response.model_dump()
-            return payload
+    if terminal is not None and not conflicting:
+        payload: dict[str, Any] = terminal.model_dump()
+        return payload
     raise APIError(
-        "Verification stream ended without a terminal response",
+        "Verification stream ended without a unique matching terminal response",
         request=stream.response.request,
         body=None,
     )

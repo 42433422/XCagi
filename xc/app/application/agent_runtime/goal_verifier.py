@@ -31,6 +31,7 @@ from app.application.agent_runtime.goal_admission import (
 )
 from app.application.agent_runtime.goal_verification_batches import (
     _apply_review,
+    _matched_report,
     _review_report,
     bind_source_batch,
 )
@@ -40,7 +41,6 @@ from app.application.agent_runtime.goal_verification_batches import (
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs,
     file_citation_catalogue,
-    report_intact,
     resolve_file_citations,
     restore_review_repair,
     review_repair_checkpoint,
@@ -220,12 +220,7 @@ def _verify_runtime_goal_batch(
     previous = (
         binding.run.metadata.get("runtime_goal_verification") if source_batch is None else None
     )
-    if (
-        isinstance(previous, dict)
-        and previous.get("verifier_version") == VERIFIER_VERSION
-        and previous.get("status") in {"verified", "needs_work"}
-        and previous.get("hierarchy_digest") == report.get("hierarchy_digest")
-    ):
+    if _matched_report(previous, input_identity, VERIFIER_VERSION):
         coverage = goal_report_coverage(contract, rows, output, answers, previous)
         # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
         if coverage["completed"]:
@@ -249,9 +244,6 @@ def _verify_runtime_goal_batch(
         if (
             previous.get("status") == "needs_work"
             and contract["scope"].get("requested_deliverable") != "action_plan"
-            and previous.get("evidence_digest") == snapshot["digest"]
-            and previous.get("response_digest") == snapshot["response_digest"]
-            and report_intact(previous)
         ):
             if not valid_compensation_review(
                 previous.get("review"),

@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import sqlite3
 import sys
 import time
@@ -27,7 +26,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
-from xcagi_core import MODEL_CALL_LIMIT as _MODEL_CALL_ABSOLUTE_LIMIT
 from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL_STATES
 from xcagi_core import (
     EventSequence,
@@ -38,6 +36,7 @@ from xcagi_core import (
     gateway_settlement,
     gateway_terminal,
     model_requests_unsettled,
+    model_wait_seconds,
     original_request,
     prepare_provider_request,
     provider_identity,
@@ -89,6 +88,7 @@ from app.infrastructure.xiaox.policy import (
     RuntimePolicyError,
     receipt_endpoint,
 )
+from app.utils.deployment import env_float
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -110,41 +110,13 @@ _REFUSALS = {
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
-def _timeout(phase: str, default: float) -> float:
-    try:
-        value = float(os.environ.get(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", default))
-    except ValueError:
-        return default
-    return min(value, 600.0) if math.isfinite(value) else default
-
-
 def model_request_timeout_seconds() -> float:
-    """Upstream wait budget for one model request; the turn deadline still clamps it."""
-    return max(30.0, _timeout("request", 300.0))
-
-
-
-def model_call_ceiling() -> int:
-    """Additional live cap inside each task's frozen model-call allowance.
-
-    A lower process ceiling can tighten admission. Raising it cannot enlarge
-    the original SQL run's pinned limit or replenish settled call usage.
-    """
-    raw = os.environ.get("XCAGI_XIAOX_MAX_MODEL_CALLS", "").strip()
-    try:
-        value = int(raw) if raw else _MODEL_CALL_ABSOLUTE_LIMIT
-    except ValueError:
-        value = _MODEL_CALL_ABSOLUTE_LIMIT
-    return max(1, min(value, _MODEL_CALL_ABSOLUTE_LIMIT))
+    return model_wait_seconds(env_float("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", math.nan))
 
 
 def model_phase_timeout_seconds(phase: str) -> float:
-    """Separate transport/header/inference guards under the same request clock."""
-    default = {"connect": 15.0, "pool": 15.0, "write": 15.0, "cleanup": 2.0}.get(
-        phase, model_request_timeout_seconds()
-    )
-    value = _timeout(phase, default)
-    return max(0.1, value) if value > 0 else default
+    setting = env_float(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", math.nan)
+    return model_wait_seconds(setting, (phase, model_request_timeout_seconds()))
 
 
 class ModelRequestTimeout(TimeoutError):
@@ -268,7 +240,7 @@ def _claim(
     from app.application.agent_orchestrator.task_context import ensure_run_trace
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
-    from app.infrastructure.llm.model_admission import admit_model_call
+    from app.infrastructure.llm.model_admission import admit_model_call, model_call_ceiling
 
     reserve = estimate_llm_cost_units(total_tokens=route.context_window)
     with store.scope(token, audience="model") as binding:

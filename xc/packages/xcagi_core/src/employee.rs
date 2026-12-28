@@ -119,6 +119,45 @@ fn employee_action_bindings(
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
+fn grants_action(grant: &indexmap::IndexSet<&str>, token: &str, tool: &str) -> bool {
+    grant.contains(token) || grant.contains(tool)
+}
+
+// A handoff must cover the entire proposal, unlike discovery which can narrow
+// it. Only a historical task grant can contain a wildcard. Keep the exact
+// grant spelling, permission order and duplicates for the actor checks.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_handoff_actions(
+    scope: Vec<String>,
+    grant: Vec<String>,
+    legacy: bool,
+) -> Option<Vec<(String, String)>> {
+    let allowed = grant
+        .iter()
+        .map(String::as_str)
+        .collect::<indexmap::IndexSet<_>>();
+    let wildcard = legacy && allowed.contains("*");
+    scope
+        .iter()
+        .map(|token| {
+            let (tool, action) = token.split_once('.')?;
+            if tool.is_empty() || action.is_empty() || action.contains('.') {
+                return None;
+            }
+            (wildcard || grants_action(&allowed, token, tool)).then(|| (tool.into(), action.into()))
+        })
+        .collect()
+}
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_handoff_pending(state: &str) -> bool {
+    (crate::task::WAITING.contains(&state) && state != "blocked")
+        || matches!(
+            state,
+            "queued" | "planning" | "running" | "retrying" | "pending" | "accepted" | "processing"
+        )
+}
+
 // Codex agent/control/spawn.rs intersects inherited authority with the
 // worker profile. XCAGI accepts both whole tools and exact tool.action names.
 // Preserve manifest order and distinguish absence from an explicit denial.
@@ -146,7 +185,7 @@ pub fn employee_tool_intersection(layers: Vec<Vec<String>>) -> Option<Vec<String
         let mut next = IndexSet::new();
         for name in previous {
             if let Some((tool, _)) = name.split_once('.') {
-                if declared.contains(name) || declared.contains(tool) {
+                if grants_action(&declared, name, tool) {
                     next.insert(name);
                 }
             } else if let Some(names) = by_tool.get(name) {
@@ -681,12 +720,31 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_memory_owner, m)?)?;
     m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;
     m.add_function(wrap_pyfunction!(employee_memory_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_handoff_actions, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_handoff_pending, m)?)?;
     m.add_function(wrap_pyfunction!(employee_tool_intersection, m)?)?;
     m.add_function(wrap_pyfunction!(employee_default_tools, m)?)?;
     m.add_function(wrap_pyfunction!(employee_conversation, m)?)?;
     m.add_function(wrap_pyfunction!(employee_flag, m)?)?;
     m.add_function(wrap_pyfunction!(memory_options, m)?)?;
     m.add_function(wrap_pyfunction!(perception_options, m)?)
+}
+
+#[test]
+fn handoff_cannot_widen_live_grants_or_drop_ungranted_actions() {
+    let grant = |token: &str, legacy| {
+        employee_handoff_actions(
+            vec!["db.read".into(), "db.write".into()],
+            vec![token.into()],
+            legacy,
+        )
+    };
+    assert!(grant("db.read", true).is_none());
+    assert!(grant("*", false).is_none());
+    assert_eq!(grant("*", true).unwrap(), grant("db", false).unwrap());
+    assert!(employee_handoff_actions(vec!["db.read.all".into()], vec!["*".into()], true).is_none());
+    assert!(employee_handoff_pending("waiting_approval"));
+    assert!(!employee_handoff_pending("blocked"));
 }
 
 #[test]

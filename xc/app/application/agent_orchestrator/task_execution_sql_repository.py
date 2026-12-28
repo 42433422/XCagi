@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
+from xcagi_core import queue_release
 
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
@@ -23,6 +24,7 @@ from app.application.agent_orchestrator.task_execution_models import (
     ExecutionControlConflict,
     _approval_timeout_run,
     approval_deadline_elapsed,
+    approval_outcome,
     approval_request_time,
     approval_timeout_fields,
     can_park_unclaimed_execution,
@@ -36,7 +38,6 @@ from app.application.agent_orchestrator.task_execution_models import (
     execution_update,
     lease_fields,
     owns_lease,
-    parked_fields,
     queue_transition,
     record_open_effect,
     record_to_execution,
@@ -606,11 +607,8 @@ class SQLAlchemyTaskExecutionRepository:
                 actor=str(approver or ""),
             )
             book.put("agent", tenant, run.run_id, body)
-            record.state = "waiting_approval"
-            record.lease_owner = None
-            record.lease_expires_at = None
-            record.heartbeat_at = None
-            record.updated_at = now
+            for field, value in queue_release("waiting_approval", "", now).items():
+                setattr(record, field, value)
 
     def claim(
         self,
@@ -779,7 +777,7 @@ class SQLAlchemyTaskExecutionRepository:
                         AgentTaskExecutionRecord.run_id == candidate.run_id,
                         AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
                     ).update(
-                        parked_fields(target, code, current),
+                        queue_release(target, code, current),
                         synchronize_session=False,
                     )
                     record_queue_event(
@@ -1068,14 +1066,8 @@ class SQLAlchemyTaskExecutionRepository:
         )
 
     def resolve_approval(self, run_id: str, decision: str, actor: str) -> AgentTaskExecution | None:
-        if decision not in {"approve", "reject"}:
-            raise TaskLifecycleError("未知审批决定")
-        return self._transition(
-            run_id,
-            "queued" if decision == "approve" else "rejected",
-            error_code="approved" if decision == "approve" else "approval_rejected",
-            approval_actor=actor,
-        )
+        target, code = approval_outcome(decision)
+        return self._transition(run_id, target, error_code=code, approval_actor=actor)
 
     def lifecycle(self, run_id: str) -> dict[str, Any]:
         with self.transaction() as db:

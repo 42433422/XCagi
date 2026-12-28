@@ -905,7 +905,7 @@ async def run_xiaox_agent(
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal timeout
-            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+            from app.infrastructure.llm.model_admission import model_call_ceiling
 
             # A control command can arrive after the answer was committed but
             # before this continuation is admitted. Recheck the original grant.
