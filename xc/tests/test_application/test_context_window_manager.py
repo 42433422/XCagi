@@ -28,12 +28,8 @@ from app.application.agent_orchestrator.context_window_manager import (
 )
 
 
-def _setup_shared_0():
-    m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
-    provider = MagicMock()
-    provider.provider_id = "openai_compatible"
-    provider._adapter = SimpleNamespace(provider_name="xcauto", model_name="xcauto")
-    return (ContextWindowManager, m, provider)
+def _summary_manager():
+    return ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
 
 
 @pytest.fixture(autouse=True)
@@ -141,6 +137,11 @@ class TestCompressNoop:
             await m.compress(msgs, user_id="u1")
 
 
+async def _compress_with_provider(manager, messages, provider, **options):
+    with patch("app.infrastructure.llm.providers.registry.get_active_provider", return_value=provider):
+        return await manager.compress(messages, user_id="u1", provider=provider, **options)
+
+
 class TestCompressSummarize:
     """``compress`` summarize 策略测试。"""
 
@@ -150,11 +151,7 @@ class TestCompressSummarize:
         m = ContextWindowManager(token_budget=8000, recent_keep=2, summarize_threshold=3)
         provider = _make_provider()
         msgs = _make_messages(6)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider)
         assert r.strategy == "noop"
         assert r.messages == msgs
         assert r.summary_llm_call is None
@@ -167,31 +164,22 @@ class TestCompressSummarize:
         m = ContextWindowManager(token_budget=700, recent_keep=2, summarize_threshold=100)
         provider = _make_provider()
         provider.chat_completion.return_value["choices"][0]["finish_reason"] = finish_reason
-        # 5 条消息，每条 ~3 token，总 ~15 token > budget 10
         msgs = _make_messages(5)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider)
         assert r.strategy == "summarize"
         assert r.tokens_saved > 0
 
     @pytest.mark.asyncio
     async def test_compress_preserves_system_prompt(self) -> None:
         """system 消息永不裁剪。"""
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         provider = _make_provider()
         msgs = [
             {"role": "system", "content": "你是助手"},
             {"role": "system", "content": "额外系统指令"},
             *_make_messages(6),
         ]
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider)
         # 2 system + 1 summary + 2 recent = 5
         assert r.post_message_count == 5
         system_msgs = [m for m in r.messages if m["role"] == "system"]
@@ -206,11 +194,7 @@ class TestCompressSummarize:
         m = ContextWindowManager(token_budget=800, recent_keep=3, summarize_threshold=5)
         provider = _make_provider()
         msgs = _make_messages(10)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider)
         # 最后 3 条应在结果中
         result_contents = [m["content"] for m in r.messages]
         assert any("第 9 条" in c for c in result_contents)
@@ -220,14 +204,10 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_records_summary_as_separate_llm_call(self) -> None:
         """摘要调用被记为独立 LLMCall。"""
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         provider = _make_provider(model="xcauto-summarizer")
         msgs = _make_messages(6)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider)
         assert r.summary_llm_call is not None
         call = r.summary_llm_call
         assert call.status == "completed"
@@ -251,14 +231,10 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_summary_llm_call_has_correct_metadata(self) -> None:
         """summary_llm_call.metadata.source 正确。"""
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         provider = _make_provider()
         msgs = _make_messages(6)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", trace_id="trace-abc", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider, trace_id="trace-abc")
         assert r.summary_llm_call is not None
         assert r.summary_llm_call.metadata["source"] == "context_window_manager.summarize"
         assert r.summary_llm_call.metadata["trace_id"] == "trace-abc"
@@ -270,14 +246,10 @@ class TestCompressSummarize:
     @pytest.mark.asyncio
     async def test_compress_propagates_trace_id(self) -> None:
         """trace_id 正确传递到 LLMCall.metadata。"""
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         provider = _make_provider()
         msgs = _make_messages(6)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            r = await m.compress(msgs, user_id="u1", trace_id="trace-xyz-123", provider=provider)
+        r = await _compress_with_provider(m, msgs, provider, trace_id="trace-xyz-123")
         assert r.summary_llm_call is not None
         assert r.summary_llm_call.metadata["trace_id"] == "trace-xyz-123"
 
@@ -289,14 +261,10 @@ class TestCompressSummarize:
             model_usage_database_path,
         )
 
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         provider = _make_provider()
         msgs = _make_messages(6)
-        with patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ):
-            await m.compress(msgs, user_id="u1", provider=provider)
+        await _compress_with_provider(m, msgs, provider)
 
         assert model_usage_database_path().exists()
         entries = list_model_usage_entries()
@@ -331,7 +299,10 @@ class TestCompressionFailure:
         ],
     )
     async def test_summary_failure_rejects_without_mutating_history(self, answer):
-        _, manager, provider = _setup_shared_0()
+        manager = _summary_manager()
+        provider = MagicMock()
+        provider.provider_id = "openai_compatible"
+        provider._adapter = SimpleNamespace(provider_name="xcauto", model_name="xcauto")
         provider.chat_completion = AsyncMock(
             **(
                 {"side_effect": answer}
@@ -360,7 +331,7 @@ class TestCompressionFailure:
 
     @pytest.mark.asyncio
     async def test_missing_provider_rejects_without_losing_history(self):
-        _, manager, _ = _setup_shared_0()
+        manager = _summary_manager()
         with patch(
             "app.infrastructure.llm.providers.registry.get_active_provider", return_value=None
         ):
@@ -376,7 +347,7 @@ class TestCompressConcurrency:
         """多用户并发无竞态。"""
         from app.infrastructure.llm.providers import registry
 
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         provider = _make_provider()
         original_provider_resolver = registry.get_active_provider
 
@@ -434,7 +405,7 @@ class TestSingleton:
     ) -> None:
         """An environment toggle cannot disable the provider safety boundary."""
         monkeypatch.setenv("FHD_CONTEXT_WINDOW_MANAGER_ENABLED", "0")
-        m = ContextWindowManager(token_budget=800, recent_keep=2, summarize_threshold=3)
+        m = _summary_manager()
         msgs = _make_messages(20)
         with pytest.raises(ContextWindowExceeded):
             await m.compress(msgs, user_id="u1")

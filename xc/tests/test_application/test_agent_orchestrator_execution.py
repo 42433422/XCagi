@@ -11,27 +11,75 @@ from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.infrastructure.billing import model_usage
+from app.infrastructure.billing.model_usage import get_model_wallet
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_agent_orchestrator import (
     _isolated_agent_usage_ledger as _isolated_agent_usage_ledger,
 )
 
+_DISPATCH = "app.application.facades.tools_facade.execute_registered_workflow_tool"
 
-def _product_read_plan(plan_id: str) -> PlanGraph:
+
+def _read_node(node_id, params, *, depends_on=(), tool_id="business_db", action="read"):
+    return WorkflowNode(
+        node_id=node_id,
+        tool_id=tool_id,
+        action=action,
+        params=params,
+        risk="low",
+        idempotent=True,
+        depends_on=list(depends_on),
+    )
+
+
+def _product_read_plan(
+    plan_id, *, tool_id="business_db", action="read", params=None, metadata=None
+) -> PlanGraph:
+    if params is None:
+        params = {"entity": "products", "keyword": "5003"}
     return PlanGraph(
         plan_id=plan_id,
         intent="business_db_read",
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
+        nodes=[_read_node("read_products", params, tool_id=tool_id, action=action)],
+        metadata={} if metadata is None else metadata,
     )
+
+
+def _customer_write(name):
+    # The planner advertises this write as safe. The tool spec must override it.
+    return WorkflowNode(
+        node_id="write_customer",
+        tool_id="business_db",
+        action="write",
+        params={"entity": "customers", "operation": "create", "payload": {"unit_name": name}},
+        risk="low",
+        idempotent=True,
+    )
+
+
+def _approve_plan(repo, plan, message, source):
+    orchestrator = AgentOrchestrator(repository=repo)
+    waiting = orchestrator.start_run_from_plan(
+        user_id="u1", message=message, plan=plan, runtime_context={"source": source}
+    )
+    return waiting, orchestrator.continue_run(waiting.run_id, approved_by="tester")
+
+
+def _lookup_product(repo, plan, source, *, fail=False):
+    result = (
+        {"success": False, "message": "temporary database error"}
+        if fail
+        else {"success": True, "data": [{"model_number": "5003"}]}
+    )
+    with patch(_DISPATCH, return_value=result) as execute:
+        run = AgentOrchestrator(repository=repo).start_run_from_plan(
+            user_id="u1",
+            message="查数据库产品 5003",
+            plan=plan,
+            runtime_context={"source": source},
+        )
+    return run, execute
 
 
 def test_agent_orchestrator_blocks_approved_step_when_budget_exceeded():
@@ -40,39 +88,17 @@ def test_agent_orchestrator_blocks_approved_step_when_budget_exceeded():
         plan_id="p-budget",
         intent="business_db_write",
         metadata={"ai_cost_budget_units": 1},
-        nodes=[
-            WorkflowNode(
-                node_id="write_customer",
-                tool_id="business_db",
-                action="write",
-                params={
-                    "entity": "customers",
-                    "operation": "create",
-                    "payload": {"unit_name": "Acme Trading"},
-                },
-                risk="low",
-                idempotent=True,
-            )
-        ],
+        nodes=[_customer_write("Acme Trading")],
     )
 
     with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool"
-        ) as mock_execute,
+        patch(_DISPATCH) as mock_execute,
         patch(
             "app.application.agent_orchestrator.tool_permission.actor_tool_denial",
             return_value=None,
         ),
     ):
-        orchestrator = AgentOrchestrator(repository=repo)
-        waiting = orchestrator.start_run_from_plan(
-            user_id="u1",
-            message="写入客户",
-            plan=plan,
-            runtime_context={"source": "budget-test"},
-        )
-        blocked = orchestrator.continue_run(waiting.run_id, approved_by="tester")
+        waiting, blocked = _approve_plan(repo, plan, "写入客户", "budget-test")
 
     assert waiting.status == "waiting_user"
     assert blocked is not None
@@ -104,33 +130,11 @@ def test_agent_orchestrator_blocks_tool_execution_when_wallet_insufficient(monke
     plan = PlanGraph(
         plan_id="p-tool-wallet-block",
         intent="business_db_write",
-        nodes=[
-            WorkflowNode(
-                node_id="write_customer",
-                tool_id="business_db",
-                action="write",
-                params={
-                    "entity": "customers",
-                    "operation": "create",
-                    "payload": {"unit_name": "Wallet Blocked Trading"},
-                },
-                risk="low",
-                idempotent=True,
-            )
-        ],
+        nodes=[_customer_write("Wallet Blocked Trading")],
     )
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool"
-    ) as mock_execute:
-        orchestrator = AgentOrchestrator(repository=repo)
-        waiting = orchestrator.start_run_from_plan(
-            user_id="u1",
-            message="写入客户但钱包不足",
-            plan=plan,
-            runtime_context={"source": "tool-wallet-test"},
-        )
-        blocked = orchestrator.continue_run(waiting.run_id, approved_by="tester")
+    with patch(_DISPATCH) as mock_execute:
+        waiting, blocked = _approve_plan(repo, plan, "写入客户但钱包不足", "tool-wallet-test")
 
     assert waiting.status == "waiting_user"
     assert blocked is not None
@@ -153,23 +157,12 @@ def test_agent_orchestrator_blocks_tool_execution_when_wallet_insufficient(monke
 
 
 def test_agent_orchestrator_refunds_local_wallet_when_charged_tool_fails(monkeypatch):
-    from app.infrastructure.billing.model_usage import get_model_wallet, set_model_wallet_balance
-
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
-    set_model_wallet_balance("u1", 3, reason="tool-refund-test")
+    model_usage.set_model_wallet_balance("u1", 3, reason="tool-refund-test")
     repo = InMemoryAgentRunRepository()
     plan = _product_read_plan("p-tool-refund")
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": False, "message": "temporary database error"},
-    ) as mock_execute:
-        run = AgentOrchestrator(repository=repo).start_run_from_plan(
-            user_id="u1",
-            message="查数据库产品 5003",
-            plan=plan,
-            runtime_context={"source": "tool-refund-test"},
-        )
+    run, mock_execute = _lookup_product(repo, plan, "tool-refund-test", fail=True)
 
     assert run.status == "failed"
     assert run.error == "temporary database error"
@@ -192,8 +185,6 @@ def test_agent_orchestrator_refunds_local_wallet_when_charged_tool_fails(monkeyp
 
 
 def test_agent_orchestrator_refunds_market_wallet_when_charged_tool_fails(monkeypatch):
-    from app.infrastructure.billing import model_usage
-
     class FakeMarketResponse:
         def __init__(self, body, status_code=200):
             self._body = body
@@ -266,16 +257,7 @@ def test_agent_orchestrator_refunds_market_wallet_when_charged_tool_fails(monkey
     repo = InMemoryAgentRunRepository()
     plan = _product_read_plan("p-tool-market-refund")
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": False, "message": "temporary database error"},
-    ):
-        run = AgentOrchestrator(repository=repo).start_run_from_plan(
-            user_id="u1",
-            message="查数据库产品 5003",
-            plan=plan,
-            runtime_context={"source": "tool-market-refund-test"},
-        )
+    run, _ = _lookup_product(repo, plan, "tool-market-refund-test", fail=True)
 
     assert run.status == "failed"
     assert run.tool_calls[0].metadata["billing_status"] == "debited"
@@ -297,18 +279,7 @@ def test_agent_orchestrator_refunds_market_wallet_when_charged_tool_fails(monkey
 
 
 def test_agent_orchestrator_uses_tool_spec_risk_over_planner_claim():
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
-    node = WorkflowNode(
-        node_id="write_customer",
-        tool_id="business_db",
-        action="write",
-        params={"entity": "customers", "operation": "create", "payload": {"unit_name": "A"}},
-        risk="low",
-        idempotent=True,
-    )
-
-    step = AgentOrchestrator._step_from_node(node)
+    step = AgentOrchestrator._step_from_node(_customer_write("A"))
 
     assert step.action == "write"
     assert step.risk == "medium"
@@ -333,9 +304,10 @@ def test_agent_orchestrator_starts_from_existing_plan(trusted_actor, monkeypatch
             )
         )
     repo = InMemoryAgentRunRepository()
-    plan = PlanGraph(
-        plan_id="p-existing",
-        intent="business_db_read",
+    plan = _product_read_plan(
+        "p-existing",
+        tool_id=tool_id,
+        action=action,
         metadata={
             "artifacts": [
                 {
@@ -346,16 +318,6 @@ def test_agent_orchestrator_starts_from_existing_plan(trusted_actor, monkeypatch
                 }
             ]
         },
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id=tool_id,
-                action=action,
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
     )
 
     run = AgentOrchestrator(repository=repo).start_run_from_plan(
@@ -381,9 +343,9 @@ def test_agent_orchestrator_starts_from_existing_plan(trusted_actor, monkeypatch
 
 def test_agent_orchestrator_rejects_missing_required_params_before_tool_execution():
     repo = InMemoryAgentRunRepository()
-    plan = PlanGraph(
-        plan_id="p-repair",
-        intent="business_db_read",
+    plan = _product_read_plan(
+        "p-repair",
+        params={"keyword": "5003"},
         metadata={
             "repair_overrides": {
                 "read_products": {
@@ -392,28 +354,9 @@ def test_agent_orchestrator_rejects_missing_required_params_before_tool_executio
                 }
             }
         },
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
     )
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": [{"model_number": "5003"}]},
-    ) as mock_execute:
-        run = AgentOrchestrator(repository=repo).start_run_from_plan(
-            user_id="u1",
-            message="查数据库产品 5003",
-            plan=plan,
-            runtime_context={"source": "repair-test"},
-        )
+    run, mock_execute = _lookup_product(repo, plan, "repair-test")
 
     assert run.status == "blocked"
     assert run.steps[0].status == "pending"
@@ -436,23 +379,8 @@ def test_agent_orchestrator_rejects_invalid_multistep_plan_before_first_side_eff
             }
         },
         nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            ),
-            WorkflowNode(
-                node_id="read_materials",
-                tool_id="business_db",
-                action="read",
-                params={"keyword": "PVC"},
-                risk="low",
-                idempotent=True,
-                depends_on=["read_products"],
-            ),
+            _read_node("read_products", {"entity": "products", "keyword": "5003"}),
+            _read_node("read_materials", {"keyword": "PVC"}, depends_on=["read_products"]),
         ],
     )
 
@@ -465,10 +393,7 @@ def test_agent_orchestrator_rejects_invalid_multistep_plan_before_first_side_eff
         )
         return {"success": True, "data": [{"material_name": "PVC"}]}
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        side_effect=fake_execute,
-    ) as mock_execute:
+    with patch(_DISPATCH, side_effect=fake_execute) as mock_execute:
         run = AgentOrchestrator(repository=repo).start_run_from_plan(
             user_id="u1",
             message="先查产品 5003，再查 PVC 材料",
@@ -492,21 +417,10 @@ def test_agent_orchestrator_executes_three_ordered_tools_in_one_conversation():
         plan_id="p-first-order-three-tools",
         intent="first_order_multistep",
         nodes=[
-            WorkflowNode(
-                node_id="find_customer",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "customers", "keyword": "新手演示客户"},
-                risk="low",
-                idempotent=True,
-            ),
-            WorkflowNode(
-                node_id="find_product",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "新手演示商品"},
-                risk="low",
-                idempotent=True,
+            _read_node("find_customer", {"entity": "customers", "keyword": "新手演示客户"}),
+            _read_node(
+                "find_product",
+                {"entity": "products", "keyword": "新手演示商品"},
                 depends_on=["find_customer"],
             ),
             WorkflowNode(
@@ -545,10 +459,7 @@ def test_agent_orchestrator_executes_three_ordered_tools_in_one_conversation():
         assert outputs["find_product"]["data"][0]["product_id"] == 20
         return {"success": True, "data": {"shipment_id": 30}}
 
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        side_effect=fake_execute,
-    ) as mock_execute:
+    with patch(_DISPATCH, side_effect=fake_execute) as mock_execute:
         repository = InMemoryAgentRunRepository()
         orchestrator = AgentOrchestrator(repository=repository)
         run = orchestrator.start_run_from_plan(
@@ -579,34 +490,13 @@ def test_agent_orchestrator_skips_llm_repair_for_invalid_plan(tmp_path, monkeypa
     monkeypatch.setenv("LLM_PROVIDER", "xcauto")
     monkeypatch.setenv("XCAUTO_API_KEY", "pat-test")
     repo = InMemoryAgentRunRepository()
-    plan = PlanGraph(
-        plan_id="p-llm-repair",
-        intent="business_db_read",
+    plan = _product_read_plan(
+        "p-llm-repair",
+        params={"keyword": "5003"},
         metadata={"repair_policy": {"mode": "llm", "max_attempts": 1}},
-        nodes=[
-            WorkflowNode(
-                node_id="read_products",
-                tool_id="business_db",
-                action="read",
-                params={"keyword": "5003"},
-                risk="low",
-                idempotent=True,
-            )
-        ],
     )
 
-    with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
-            return_value={"success": True, "data": [{"model_number": "5003"}]},
-        ) as mock_execute,
-    ):
-        run = AgentOrchestrator(repository=repo).start_run_from_plan(
-            user_id="u1",
-            message="查数据库产品 5003",
-            plan=plan,
-            runtime_context={"source": "llm-repair-test"},
-        )
+    run, mock_execute = _lookup_product(repo, plan, "llm-repair-test")
 
     assert run.status == "blocked"
     assert run.error.startswith("执行前计划审核未通过")
@@ -655,14 +545,7 @@ def test_unverified_pickup_token_is_not_a_verified_download_after_approval():
             return_value=None,
         ),
     ):
-        orchestrator = AgentOrchestrator(repository=repo)
-        waiting = orchestrator.start_run_from_plan(
-            user_id="u1",
-            message="生成测试合同",
-            plan=plan,
-            runtime_context={"source": "test"},
-        )
-        run = orchestrator.continue_run(waiting.run_id, approved_by="tester")
+        waiting, run = _approve_plan(repo, plan, "生成测试合同", "test")
 
     assert waiting.status == "waiting_user"
     assert run is not None
@@ -703,15 +586,7 @@ def test_approval_resume_without_durable_snapshot_fails_closed():
                 },
                 risk="high",
             ),
-            WorkflowNode(
-                node_id="export",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "shipment_records"},
-                risk="low",
-                idempotent=True,
-                depends_on=["shipment"],
-            ),
+            _read_node("export", {"entity": "shipment_records"}, depends_on=["shipment"]),
         ],
     )
     observed = []
@@ -729,10 +604,7 @@ def test_approval_resume_without_durable_snapshot_fails_closed():
             "app.application.agent_orchestrator.AgentOrchestrator",
             return_value=orchestrator,
         ),
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
-            side_effect=execute,
-        ),
+        patch(_DISPATCH, side_effect=execute),
     ):
         waiting = orchestrator.start_run_from_plan(
             user_id="u1",
@@ -765,32 +637,9 @@ def test_in_memory_approval_snapshot_cannot_resume_protected_plan():
         plan_id="two-approvals",
         intent="test",
         nodes=[
-            WorkflowNode(
-                "first",
-                "business_db",
-                "read",
-                params={"entity": "products"},
-                risk="low",
-                idempotent=True,
-            ),
-            WorkflowNode(
-                "second",
-                "business_db",
-                "read",
-                params={"entity": "customers"},
-                risk="low",
-                idempotent=True,
-                depends_on=["first"],
-            ),
-            WorkflowNode(
-                "third",
-                "business_db",
-                "read",
-                params={"entity": "products"},
-                risk="low",
-                idempotent=True,
-                depends_on=["second"],
-            ),
+            _read_node("first", {"entity": "products"}),
+            _read_node("second", {"entity": "customers"}, depends_on=["first"]),
+            _read_node("third", {"entity": "products"}, depends_on=["second"]),
         ],
     )
 
@@ -852,10 +701,7 @@ def test_in_memory_approval_snapshot_cannot_resume_protected_plan():
         patch(
             "app.application.workflow.approval_persistence.claim_agent_approval", return_value=True
         ),
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
-            side_effect=execute,
-        ),
+        patch(_DISPATCH, side_effect=execute),
     ):
         plan.metadata["approval_required_node_ids"] = ["first", "second"]
         waiting = agent.start_run_from_plan(user_id="u1", message="顺序执行", plan=plan)
@@ -880,30 +726,20 @@ def test_in_memory_approval_snapshot_cannot_resume_protected_plan():
 
 
 def test_unknown_nested_tool_receipt_blocks_repair_followups_and_refund(monkeypatch):
-    from app.infrastructure.billing.model_usage import get_model_wallet, set_model_wallet_balance
-
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
-    set_model_wallet_balance("u1", 3, reason="uncertain-tool-test")
+    model_usage.set_model_wallet_balance("u1", 3, reason="uncertain-tool-test")
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="p-uncertain-tool",
         intent="business_db_read",
         metadata={"repair_overrides": {"read": {"retry": True, "max_attempts": 2}}},
         nodes=[
-            WorkflowNode(
-                node_id=node,
-                tool_id="business_db",
-                action="read",
-                params={"entity": "products", "keyword": "5003"},
-                risk="low",
-                idempotent=True,
-                depends_on=[] if node == "read" else ["read"],
-            )
-            for node in ("read", "followup")
+            _read_node("read", {"entity": "products", "keyword": "5003"}),
+            _read_node("followup", {"entity": "products", "keyword": "5003"}, depends_on=["read"]),
         ],
     )
     with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
+        _DISPATCH,
         return_value={
             "success": True,
             "data": [{"model_number": "5003"}],
@@ -944,7 +780,7 @@ def test_tool_billing_uncertainty_never_dispatches_tool(monkeypatch, failure):
     monkeypatch.setattr("app.infrastructure.billing.model_usage.record_tool_usage", uncertain)
     repo = InMemoryAgentRunRepository()
     plan = _product_read_plan("p-tool-billing-uncertain")
-    with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as execute:
+    with patch(_DISPATCH) as execute:
         run = AgentOrchestrator(repository=repo).start_run_from_plan(
             user_id="u1", message="查产品", plan=plan, runtime_context={"source": "billing-test"}
         )
@@ -1002,8 +838,6 @@ def test_cached_failed_usage_is_not_billing_authority():
 
 
 def test_employee_tool_charge_is_scoped_to_the_original_task(tmp_path, monkeypatch):
-    from app.infrastructure.billing import model_usage
-
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
     model_usage.set_model_wallet_balance("u1", 10)
@@ -1027,7 +861,7 @@ def test_employee_tool_charge_is_scoped_to_the_original_task(tmp_path, monkeypat
 
 
 def test_employee_tool_denial_creates_no_wallet_debit_or_new_usage(tmp_path, monkeypatch):
-    from app.infrastructure.billing import model_usage, tenant_budget
+    from app.infrastructure.billing import tenant_budget
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
@@ -1051,8 +885,6 @@ def test_real_market_billing_blocks_tool_on_unconfirmed_receipt(tmp_path, monkey
     from contextlib import closing
 
     import httpx
-
-    from app.infrastructure.billing import model_usage
 
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "market")
     monkeypatch.setenv("MODEL_USAGE_MARKET_AUTH_TOKEN", "fixture-owner")
@@ -1097,7 +929,7 @@ def test_real_market_billing_blocks_tool_on_unconfirmed_receipt(tmp_path, monkey
         lambda **kwargs: client_type(transport=httpx.MockTransport(dispatch), **kwargs),
     )
     plan = _product_read_plan("receipt")
-    with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as execute:
+    with patch(_DISPATCH) as execute:
         run = AgentOrchestrator(repository=InMemoryAgentRunRepository()).start_run_from_plan(
             user_id="u1", message="查产品", plan=plan, runtime_context={"source": "billing-test"}
         )

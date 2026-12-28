@@ -38,67 +38,69 @@ def _read_node(node_id: str, marker: str = "", **kw) -> WorkflowNode:
     )
 
 
+def _artifact_write(node_id, output):
+    return WorkflowNode(
+        node_id=node_id,
+        tool_id="excel_analyzer",
+        action="analyze",
+        params={"file_path": "input.xlsx", "output_json": output},
+        risk="low",
+        idempotent=True,
+    )
+
+
+class _ConcurrentCalls:
+    """A fresh counter per workflow. Wait outside the lock so calls can overlap."""
+
+    def __init__(self, wait, *, return_tool=False):
+        self.wait = wait
+        self.return_tool = return_tool
+        self.lock = threading.Lock()
+        self.active = self.peak = 0
+
+    def __call__(self, tool_id, action, params):
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            self.wait()
+        finally:
+            with self.lock:
+                self.active -= 1
+        return {"success": True, "data": [tool_id]} if self.return_tool else {"success": True}
+
+
 class TestWorkflowParallel:
     def test_read_only_nodes_run_concurrently(self):
-        lock = threading.Lock()
         rendezvous = threading.Barrier(3, timeout=3)
-        active = 0
-        max_active = 0
-
-        def dispatch(tool_id, action, params):
-            nonlocal active, max_active
-            with lock:
-                active += 1
-                max_active = max(max_active, active)
-            rendezvous.wait()
-            with lock:
-                active -= 1
-            return {"success": True, "data": [tool_id]}
+        dispatch = _ConcurrentCalls(rendezvous.wait, return_tool=True)
 
         engine = _engine_with_dispatch(dispatch)
         plan = _plan([_read_node("n1"), _read_node("n2"), _read_node("n3")])
 
         result = engine.run(plan)
-
+        max_active = dispatch.peak
         assert result.success is True
         assert len(result.node_results) == 3
         assert max_active >= 3
 
     def test_write_nodes_run_serially(self):
-        lock = threading.Lock()
-        active = 0
-        max_active = 0
-
-        def dispatch(tool_id, action, params):
-            nonlocal active, max_active
-            with lock:
-                active += 1
-                max_active = max(max_active, active)
-            time.sleep(0.05)
-            with lock:
-                active -= 1
-            return {"success": True}
+        dispatch = _ConcurrentCalls(lambda: time.sleep(0.05))
 
         engine = _engine_with_dispatch(dispatch)
         nodes = [
             WorkflowNode(
-                node_id="w1",
+                node_id=node_id,
                 tool_id="business_db",
                 action="write",
                 params={},
                 risk="high",
                 idempotent=False,
-            ),
-            WorkflowNode(
-                node_id="w2",
-                tool_id="business_db",
-                action="write",
-                params={},
-                risk="high",
-                idempotent=False,
-            ),
+            )
+            for node_id in ("w1", "w2")
         ]
         result = engine.run(_plan(nodes))
+        max_active = dispatch.peak
         assert result.success is True
         assert max_active == 1
 
@@ -124,23 +126,12 @@ class TestWorkflowParallel:
         assert len(result.final_context["workflow_trace"]) == 3
 
     def test_parallel_false_falls_back_to_serial(self):
-        lock = threading.Lock()
-        active = 0
-        max_active = 0
-
-        def dispatch(tool_id, action, params):
-            nonlocal active, max_active
-            with lock:
-                active += 1
-                max_active = max(max_active, active)
-            time.sleep(0.02)
-            with lock:
-                active -= 1
-            return {"success": True, "data": [tool_id]}
+        dispatch = _ConcurrentCalls(lambda: time.sleep(0.02), return_tool=True)
 
         engine = _engine_with_dispatch(dispatch)
         plan = _plan([_read_node("n1"), _read_node("n2")])
         result = engine.run(plan, parallel=False)
+        max_active = dispatch.peak
         assert result.success is True
         assert max_active == 1
         assert "n1" in result.final_context["node_outputs"]
@@ -203,14 +194,7 @@ def test_local_read_failure_preserves_the_write_batch_boundary(parallel, write_b
 
     failed = _read_node("failed", "failed")
     independent = _read_node("independent", "independent")
-    write = WorkflowNode(
-        node_id="write",
-        tool_id="excel_analyzer",
-        action="analyze",
-        params={"file_path": "input.xlsx", "output_json": "result.json"},
-        risk="low",
-        idempotent=True,
-    )
+    write = _artifact_write("write", "result.json")
     nodes = [failed, write, independent]
     if write_boundary == "dependency":
         write.depends_on = [failed.node_id]
@@ -304,31 +288,10 @@ def test_control_and_unsettled_failures_do_not_release_independent_work(failure)
 
 
 def test_low_risk_idempotent_artifact_writes_are_exclusive():
-    active = maximum = 0
-    lock = threading.Lock()
-
-    def dispatch(_tool, _action, _params):
-        nonlocal active, maximum
-        with lock:
-            active += 1
-            maximum = max(maximum, active)
-        time.sleep(0.03)
-        with lock:
-            active -= 1
-        return {"success": True}
-
-    nodes = [
-        WorkflowNode(
-            node_id=node_id,
-            tool_id="excel_analyzer",
-            action="analyze",
-            params={"file_path": "input.xlsx", "output_json": "same-output.json"},
-            risk="low",
-            idempotent=True,
-        )
-        for node_id in ("one", "two")
-    ]
+    dispatch = _ConcurrentCalls(lambda: time.sleep(0.03))
+    nodes = [_artifact_write(node_id, "same-output.json") for node_id in ("one", "two")]
     assert WorkflowEngine(dispatch).run(_plan(nodes)).success is True
+    maximum = dispatch.peak
     assert maximum == 1
 
 

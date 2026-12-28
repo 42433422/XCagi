@@ -28,10 +28,39 @@ def _complete_review():
     return review(goal(), goal("再查询second", goal_id="second"))
 
 
+def _unmet_review(goal_id):
+    report = review(
+        goal(),
+        goal("再查询second", goal_id=goal_id, status="unmet", evidence_ids=[]),
+        violations=["成稿遗漏查询范围"],
+        feedback="second 的结果还没有交付",
+        feedback_disposition="blocking",
+    )
+    report["uncovered_sources"] = ["尚未核对 second 的完整内容"]
+    return report
+
+
 def _duplicate_id_review():
     rejected = _complete_review()
     rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     return rejected
+
+
+def _attach_note(verifier, preview):
+    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
+        verifier.run,
+        attachments=[
+            {
+                "name": "note.csv",
+                "source": "owned_elt_upload",
+                "metadata": {"upload_id": "current-note", "sha256": "c" * 64},
+                "preview": {
+                    "text": preview,
+                    "coverage": {"truncated": False},
+                },
+            }
+        ],
+    )
 
 
 def _verify_repair(verifier, original, replacement):
@@ -87,14 +116,7 @@ def test_provenance_repair_only_rechecks_the_same_candidate(verifier, defect):
 
 
 def test_repaired_report_retains_unmet_goal_and_every_gap(verifier):
-    corrected = review(
-        goal(),
-        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
-        violations=["成稿遗漏查询范围"],
-        feedback="second 的结果还没有交付",
-        feedback_disposition="blocking",
-    )
-    corrected["uncovered_sources"] = ["尚未核对 second 的完整内容"]
+    corrected = _unmet_review("second")
     rejected = copy.deepcopy(corrected)
     rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     report = _verify_repair(verifier, rejected, corrected)
@@ -115,14 +137,7 @@ def test_repaired_report_retains_unmet_goal_and_every_gap(verifier):
     "mutation", ["status", "drop_goal", "reorder", "reason", "violations", "uncovered", "feedback"]
 )
 def test_repair_cannot_change_substantive_judgments(verifier, mutation):
-    rejected = review(
-        goal(),
-        goal("再查询second", goal_id="first", status="unmet", evidence_ids=[]),
-        violations=["成稿遗漏查询范围"],
-        feedback="second 的结果还没有交付",
-        feedback_disposition="blocking",
-    )
-    rejected["uncovered_sources"] = ["尚未核对 second 的完整内容"]
+    rejected = _unmet_review("first")
     rejected["goals"][1]["goal_id"] = rejected["goals"][0]["goal_id"]
     changed = copy.deepcopy(rejected)
     changed["goals"][1]["goal_id"] = goal("再查询second")["goal_id"]
@@ -261,20 +276,7 @@ def test_settled_invalid_report_replays_before_one_reserved_correction(verifier)
 @pytest.mark.parametrize("defect", ["duplicate_id", "unknown_source"])
 def test_attachment_report_repair_retains_wire_block_references(verifier, defect):
     verifier.run.message = "Summarize the shipment and state the handling requirement."
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
-        verifier.run,
-        attachments=[
-            {
-                "name": "note.csv",
-                "source": "owned_elt_upload",
-                "metadata": {"upload_id": "current-note", "sha256": "c" * 64},
-                "preview": {
-                    "text": "Shipment\nFragile, ship upright",
-                    "coverage": {"truncated": False},
-                },
-            }
-        ],
-    )
+    _attach_note(verifier, "Shipment\nFragile, ship upright")
     verifier.freeze(
         {"source": "Summarize the shipment", "kind": "reply"},
         {"source": "state the handling requirement", "kind": "reply"},
@@ -406,20 +408,7 @@ def test_file_schema_cannot_launder_authority_errors_through_format_retry(
         verifier.run.metadata["runtime_context"]["_runtime_goal_constraints"] = {
             "objective": "查询first"
         }
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
-        verifier.run,
-        attachments=[
-            {
-                "name": "note.csv",
-                "source": "owned_elt_upload",
-                "metadata": {"upload_id": "current-note", "sha256": "c" * 64},
-                "preview": {
-                    "text": "Fragile, ship upright",
-                    "coverage": {"truncated": False},
-                },
-            }
-        ],
-    )
+    _attach_note(verifier, "Fragile, ship upright")
     requirements = [{"source": verifier.run.message, "kind": "reply"}]
     if source_type == "objective":
         requirements.append({"source": "查询first", "source_id": "objective", "kind": "read"})

@@ -114,10 +114,8 @@ pub mod repair;
 mod request;
 #[cfg(feature = "python")]
 mod reverify;
-#[cfg(feature = "python")]
-mod review_batches;
-#[cfg(feature = "python")]
-mod review_schedule;
+pub mod review_batches;
+pub mod review_schedule;
 mod risk;
 pub mod rpc;
 #[cfg(feature = "python")]
@@ -140,8 +138,7 @@ mod subtasks;
 mod surface;
 pub mod task;
 pub mod time_budget;
-#[cfg(feature = "python")]
-mod traffic;
+pub mod traffic;
 pub mod tutorial;
 #[cfg(feature = "python")]
 mod verification;

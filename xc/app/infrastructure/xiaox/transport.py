@@ -11,12 +11,9 @@ import logging
 import math
 import os
 import secrets
-import subprocess
 import sys
 import tempfile
-import threading
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -142,56 +139,14 @@ def _write_private(path: Path, text: str) -> None:
 
 
 class _RuntimeClient:
-    """One isolated stdio process. The Rust router owns request and stream state."""
+    """The host owns launch policy and isolation. Rust owns the process and pipes."""
 
-    def __init__(self):
-        self._router = RuntimeRouter()
-        self._lock = threading.Lock()
-        self._proc = self._reader_thread = self._stderr_thread = None
-
-    def start(self, plan, workspace):
-        pipe = subprocess.PIPE
-        self._proc = subprocess.Popen(
-            launch_arguments(plan), cwd=workspace, stdin=pipe, stdout=pipe, stderr=pipe
-        )
-        self._stderr_thread = threading.Thread(target=self._drain, args=(self._proc.stderr,), daemon=True)
-        self._reader_thread = threading.Thread(target=self._read, args=(self._proc.stdout,), daemon=True)
-        self._stderr_thread.start()
-        self._reader_thread.start()
-
-    @staticmethod
-    def _drain(stream):
-        while stream.read(65536):
-            pass
-
-    def _read(self, stream):
-        try:
-            for line in stream:
-                # Teardown detaches the process before waking waiters. A final
-                # buffered line no longer belongs to a live router.
-                if self._proc is None:
-                    break
-                reply = self._router.route(line)
-                if reply is not None:
-                    self._write(reply)
-        except (OSError, ValueError) as exc:
-            logger.warning("Runtime reader stopped (%s)", type(exc).__name__)
-        finally:
-            self._router.close()
-
-    def _write(self, message):
-        with self._lock:
-            proc = self._proc
-            if proc is None:
-                raise ConnectionError("Runtime closed")
-            stream = proc.stdin
-            stream.write((message + "\n").encode())
-            stream.flush()
+    def __init__(self, plan, workspace):
+        self._router, self._proc = RuntimeRouter.start(launch_arguments(plan), workspace)
 
     def request(self, method, params):
-        identity, inbox = self._router.reserve(method)
         try:
-            self._write(json.dumps({"id": identity, "method": method, "params": params}, allow_nan=False))
+            inbox = self._router.request(method, json.dumps(params, allow_nan=False))
         except (ValueError, TypeError, OSError):
             self._router.close()
             raise
@@ -202,7 +157,7 @@ class _RuntimeClient:
             "clientInfo": {"name": "xcmax_runtime", "title": "XCAGI", "version": CODEX_PROTOCOL_VERSION},
             "capabilities": {"experimentalApi": workspace},
         })
-        self._write('{"method":"initialized"}')
+        self._router.initialized()
         return result
 
     def unsubscribe(self):
@@ -219,45 +174,17 @@ class _RuntimeClient:
 
 def _close_runtime_client(client, job: WindowsRuntimeJob | None = None) -> None:
     process, client._proc = client._proc, None
-    client._router.close()
-
+    if client._router.close():
+        logger.warning("Runtime reader stopped before EOF")
     try:
         if job is not None:
             job.close()
-        if process is not None:
-            # POSIX launchers enter a private session before exec. Stop the
-            # whole owned group before polling/reaping the leader.
-            if job is None and stop_owned_posix_group(process):
-                process.wait(timeout=3)
-            elif process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=3)
+        elif process is not None:
+            # Signal only the owned private session, before reaping its leader.
+            stop_owned_posix_group(process)
     finally:
         if process is not None:
-            # A surviving pipe writer can leave a reader holding the buffered
-            # stream lock. Never block close() on that lock after a timeout.
-            streams = (
-                (process.stdout, client._reader_thread),
-                (process.stderr, client._stderr_thread),
-            )
-            for stream, reader in streams:
-                if reader is not None and reader.is_alive():
-                    reader.join(timeout=0.5)
-                if stream is not None and (reader is None or not reader.is_alive()):
-                    stream.close()
-            # The client serializes every stdin write with this lock. Do not wait
-            # on a blocked writer when a descendant still owns the pipe reader.
-            if process.stdin is not None and client._lock.acquire(blocking=False):
-                try:
-                    # Buffered close can flush a failed readback to a dead process.
-                    with suppress(BrokenPipeError):
-                        process.stdin.close()
-                finally:
-                    client._lock.release()
+            process.finish()
 
 
 class XiaoxTransport:
@@ -331,8 +258,7 @@ class XiaoxTransport:
                     }
                 ),
             )
-            self._client = _RuntimeClient()
-            self._client.start(plan_path, self.workspace)
+            self._client = _RuntimeClient(plan_path, self.workspace)
             metadata = await self._call(self._client.initialize, self.config.native_workspace)
             version = (metadata.get("serverInfo") or {}).get("version")
             if not version:

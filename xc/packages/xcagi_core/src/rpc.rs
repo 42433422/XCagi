@@ -5,7 +5,14 @@ use crate::wire;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::mpsc::{channel, Receiver, Sender},
+    io::{self, BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, Receiver, Sender},
+        Arc, Mutex,
+    },
+    thread,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,22 +83,11 @@ impl<T> Router<T> {
     where
         T: AsRef<[u8]>,
     {
-        self.route_frame(line, AsRef::as_ref, std::convert::identity)
-    }
-
-    // Move only accepted frames into the queue. For Python bytes this retains
-    // the original pointer without a per-message buffer adapter or a copy.
-    fn route_frame<F>(
-        &mut self,
-        line: F,
-        bytes: impl FnOnce(&F) -> &[u8],
-        own: impl FnOnce(F) -> T,
-    ) -> Result<Option<String>, RouteError> {
         if self.closed {
             return Err(RouteError::Closed);
         }
         let invalid = || RouteError::Invalid;
-        let msg: Value = serde_json::from_slice(bytes(&line)).map_err(|_| invalid())?;
+        let msg: Value = serde_json::from_slice(line.as_ref()).map_err(|_| invalid())?;
         let msg = msg.as_object().ok_or_else(invalid)?;
         let id = msg.get("id");
         if let Some(method) = msg.get("method") {
@@ -112,7 +108,7 @@ impl<T> Router<T> {
                     }
                     _ => true,
                 };
-                let _ = events.send(valid.then(|| own(line)));
+                let _ = events.send(valid.then_some(line));
             }
         } else if let Some((method, reply)) = id
             .and_then(Value::as_u64)
@@ -123,9 +119,121 @@ impl<T> Router<T> {
                 && msg
                     .get("result")
                     .is_some_and(|v| wire::validate(&method, v));
-            let _ = reply.send(ok.then(|| own(line)));
+            let _ = reply.send(ok.then_some(line));
         }
         Ok(None)
+    }
+}
+
+/// A single reader delivers both responses and notifications. Never hold the
+/// routing lock across pipe IO: a blocked child must not delay cancellation.
+#[derive(Default)]
+pub struct Client {
+    router: Mutex<Router>,
+    input: Mutex<Option<ChildStdin>>,
+    failed: AtomicBool,
+}
+
+impl Client {
+    pub fn spawn(command: &mut Command) -> io::Result<(Arc<Self>, Child)> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let client = Arc::new(Self {
+            input: Mutex::new(child.stdin.take()),
+            ..Self::default()
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let reader = client.clone();
+        // Detached drains may outlive the leader when an unrelated descendant
+        // inherits a pipe. Closing the router wakes waiters independently of EOF.
+        let launch = || -> io::Result<()> {
+            thread::Builder::new()
+                .name("xcagi-stderr".into())
+                .spawn(move || {
+                    let _ = io::copy(&mut stderr, &mut io::sink());
+                })?;
+            thread::Builder::new()
+                .name("xcagi-rpc".into())
+                .spawn(move || {
+                    if reader.pump(BufReader::new(stdout)).is_err() {
+                        reader.failed.store(true, Ordering::Release);
+                    }
+                    reader.close();
+                })?;
+            Ok(())
+        };
+        if let Err(err) = launch() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok((client, child))
+    }
+
+    fn pump(&self, mut stream: impl BufRead) -> io::Result<()> {
+        loop {
+            let mut line = Vec::new();
+            if stream.read_until(b'\n', &mut line)? == 0 {
+                return Ok(());
+            }
+            let reply = self.router.lock().unwrap().route(line);
+            match reply {
+                Ok(Some(msg)) => self.write(msg)?,
+                Ok(None) => (),
+                Err(RouteError::Closed) => return Ok(()),
+                Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+    }
+    pub fn subscribe(&self) -> Result<Inbox<Vec<u8>>, RouteError> {
+        self.router.lock().unwrap().subscribe()
+    }
+    pub fn unsubscribe(&self) {
+        self.router.lock().unwrap().unsubscribe()
+    }
+    pub fn close(&self) -> bool {
+        self.router.lock().unwrap().close();
+        if let Ok(mut input) = self.input.try_lock() {
+            input.take();
+        }
+        self.failed.load(Ordering::Acquire)
+    }
+    fn write(&self, mut msg: String) -> io::Result<()> {
+        let mut guard = self.input.lock().unwrap();
+        let stdin = guard.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        if self.router.lock().unwrap().closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        msg.push('\n');
+        stdin.write_all(msg.as_bytes())
+    }
+    pub fn initialized(&self) -> io::Result<()> {
+        self.write(r#"{"method":"initialized"}"#.into())
+    }
+    /// Validate exactly one JSON value without rounding numbers from the host.
+    pub fn request(&self, method: &str, params: &str) -> io::Result<Inbox<Vec<u8>>> {
+        if params.contains(['\r', '\n']) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let params: &serde_json::value::RawValue = serde_json::from_str(params)?;
+        let (id, rx) = self
+            .router
+            .lock()
+            .unwrap()
+            .reserve(method.to_owned())
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        let method = serde_json::to_string(method)?;
+        if let Err(err) = self.write(format!(
+            r#"{{"id":{id},"method":{method},"params":{params}}}"#
+        )) {
+            self.close();
+            return Err(err);
+        }
+        Ok(rx)
     }
 }
 
@@ -134,13 +242,17 @@ pub(crate) use python::RuntimeRouter;
 
 #[cfg(feature = "python")]
 mod python {
-    use super::{RouteError, Router};
+    use super::*;
     use pyo3::{
-        exceptions::{PyConnectionError, PyValueError},
+        exceptions::{PyConnectionError, PyTimeoutError, PyValueError},
         prelude::*,
         types::PyBytes,
     };
-    use std::sync::Mutex;
+    use std::{
+        ffi::OsString,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     impl From<RouteError> for PyErr {
         fn from(err: RouteError) -> Self {
@@ -155,46 +267,123 @@ mod python {
     }
 
     #[pyclass(module = "xcagi_core")]
-    struct Inbox(Mutex<super::Inbox<Py<PyBytes>>>);
+    struct Mailbox(Mutex<Inbox<Vec<u8>>>);
 
     #[pymethods]
-    impl Inbox {
-        fn receive(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
-            py.detach(|| self.0.lock().unwrap().recv())
+    impl Mailbox {
+        fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+            let data = py
+                .detach(|| self.0.lock().unwrap().recv())
                 .map_err(|_| RouteError::Closed)?
                 .ok_or_else(|| {
                     PyValueError::new_err("Runtime rejected request or returned invalid data")
-                })
+                })?;
+            Ok(PyBytes::new(py, &data))
         }
     }
 
     #[pyclass(module = "xcagi_core")]
-    pub(crate) struct RuntimeRouter(Router<Py<PyBytes>>);
+    struct Process {
+        #[pyo3(get)]
+        pid: u32,
+        #[pyo3(get)]
+        returncode: Option<i32>,
+        child: Child,
+    }
+    #[pymethods]
+    impl Process {
+        fn poll(&mut self) -> io::Result<Option<i32>> {
+            self.returncode = self.child.try_wait()?.map(|s| s.code().unwrap_or(-1));
+            Ok(self.returncode)
+        }
+        fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| {
+                if self.poll()?.is_none() {
+                    self.child.kill()?;
+                    let start = Instant::now();
+                    while self.poll()?.is_none() {
+                        if start.elapsed() >= Duration::from_secs(3) {
+                            return Err(PyTimeoutError::new_err("Runtime did not exit"));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[pyclass(module = "xcagi_core")]
+    pub(crate) struct RuntimeRouter(Arc<Client>);
 
     #[pymethods]
     impl RuntimeRouter {
         #[new]
         fn new() -> Self {
-            Self(Router::default())
+            Self(Arc::default())
         }
-
-        fn reserve(&mut self, method: String) -> PyResult<(u64, Inbox)> {
-            let (id, inbox) = self.0.reserve(method)?;
-            Ok((id, Inbox(Mutex::new(inbox))))
+        #[staticmethod]
+        fn start(py: Python<'_>, argv: Vec<OsString>, cwd: PathBuf) -> PyResult<(Self, Process)> {
+            let (binary, args) = argv
+                .split_first()
+                .ok_or_else(|| PyValueError::new_err("Empty command"))?;
+            let (client, child) =
+                py.detach(|| Client::spawn(Command::new(binary).args(args).current_dir(cwd)))?;
+            Ok((
+                Self(client),
+                Process {
+                    pid: child.id(),
+                    child,
+                    returncode: None,
+                },
+            ))
         }
-        fn subscribe(&mut self) -> PyResult<Inbox> {
-            Ok(Inbox(Mutex::new(self.0.subscribe()?)))
+        fn request(&self, py: Python<'_>, method: &str, params: &str) -> PyResult<Mailbox> {
+            let inbox = py.detach(|| self.0.request(method, params)).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotConnected {
+                    PyErr::from(RouteError::Closed)
+                } else {
+                    e.into()
+                }
+            })?;
+            Ok(Mailbox(Mutex::new(inbox)))
         }
-        fn unsubscribe(&mut self) {
+        fn initialized(&self, py: Python<'_>) -> io::Result<()> {
+            py.detach(|| self.0.initialized())
+        }
+        fn reserve(&self, method: String) -> PyResult<(u64, Mailbox)> {
+            let (id, inbox) = self.0.router.lock().unwrap().reserve(method)?;
+            Ok((id, Mailbox(Mutex::new(inbox))))
+        }
+        fn subscribe(&self) -> PyResult<Mailbox> {
+            Ok(Mailbox(Mutex::new(self.0.subscribe()?)))
+        }
+        fn unsubscribe(&self) {
             self.0.unsubscribe()
         }
-        fn close(&mut self) {
+        fn close(&self) -> bool {
             self.0.close()
         }
-        fn route(&mut self, line: Bound<'_, PyBytes>) -> PyResult<Option<String>> {
-            Ok(self.0.route_frame(line, |v| v.as_bytes(), Bound::unbind)?)
+        fn route(&self, line: &[u8]) -> PyResult<Option<String>> {
+            Ok(self.0.router.lock().unwrap().route(line.to_vec())?)
         }
     }
+}
+
+#[test]
+fn shutdown_and_malformed_frames_wake_waiters() {
+    let client = Client::default();
+    let events = client.subscribe().unwrap();
+    for bad in ["{}\n{}", "{"] {
+        assert!(client.request("turn/start", bad).is_err());
+    }
+    assert_eq!(
+        client.pump(&b"bad"[..]).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    client.close();
+    assert!(events.try_recv().is_err());
+    assert!(client.pump(&b"bad"[..]).is_ok());
 }
 
 #[test]
