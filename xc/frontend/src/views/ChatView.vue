@@ -617,6 +617,11 @@ function toggleSidePanel() {
 watch(hasPanelTasks, (now, prev) => {
   if (now && !prev && desktopPanelOverride.value === false) desktopPanelOverride.value = null
 })
+watch(() => (visibleTaskList.value || []).map(task => task.id), (now, prev) => {
+  if (desktopPanelOverride.value === false && now.some(id => !prev.includes(id))) {
+    desktopPanelOverride.value = null
+  }
+})
 watch(currentSessionId, () => {
   desktopPanelOverride.value = null
 })

@@ -94,4 +94,33 @@ describe('market catalog tab selection boundary', () => {
     expect(fetchMarketCatalog).not.toHaveBeenCalled()
     expect(apiFetch).toHaveBeenCalledWith('/api/mod-store/catalog', { timeoutMs: 90_000 })
   })
+
+  it('falls back to local installed rows when remote market fails, separating modules and employee packs', async () => {
+    vi.mocked(fetchMarketCatalog).mockRejectedValueOnce(new Error('远端 Catalog 不可达'))
+    vi.mocked(apiFetch).mockImplementation(async () => new Response(JSON.stringify({
+      success: true,
+      data: {
+        available: [
+          { id: 'xcagi-long-recorder', pkg_id: 'xcagi-long-recorder', name: '长录屏', is_installed: true },
+          { id: 'xc-smart-accountant', pkg_id: 'xc-smart-accountant', name: 'XC智能会计', is_installed: true, artifact: 'employee_pack' },
+        ],
+      },
+    })))
+    const state = useModStoreState()
+    const catalog = useModStoreCatalog(state)
+    state.marketType.value = 'module'
+
+    await catalog.switchTab('industry_mod')
+
+    expect(state.filteredMods.value.map(m => m.id)).toEqual(['xcagi-long-recorder'])
+    expect(state.filteredMods.value[0].is_installed).toBe(true)
+    expect(state.loadError.value).toContain('已显示本地目录')
+
+    await catalog.switchTab('installed')
+    expect(state.filteredMods.value.map(m => m.id)).toEqual(['xcagi-long-recorder'])
+
+    state.marketType.value = 'employee'
+    await catalog.switchTab('installed')
+    expect(state.filteredMods.value.map(m => m.id)).toEqual(['xc-smart-accountant'])
+  })
 })

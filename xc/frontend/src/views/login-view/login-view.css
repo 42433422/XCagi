@@ -1,6 +1,6 @@
 .login-mode-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   align-items: end;
   margin: 4px 0 22px;
   padding: 0;
@@ -524,6 +524,14 @@
 
 .login-footer-sep {
   color: var(--xc-color-border-strong);
+}
+
+.login-version {
+  margin: 10px 0 0;
+  text-align: center;
+  font-size: var(--xc-font-xs, 12px);
+  color: var(--xc-color-disabled, #9ca3af);
+  letter-spacing: 0.2px;
 }
 
 /* ─── 管理员入口 ────────────────────────────────────────── */

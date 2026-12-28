@@ -15,6 +15,7 @@ import 'package:xcagi_flutter_poc/src/features/circle/ai_circle_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/discover/discover_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/discover/platform_panel.dart';
 import 'package:xcagi_flutter_poc/src/features/market/module_workspace.dart';
+import 'package:xcagi_flutter_poc/src/features/market/market_list_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/approval/native_approval_workspace.dart';
 import 'package:xcagi_flutter_poc/src/features/tasks/task_list_screen.dart';
 import 'package:xcagi_flutter_poc/src/features/webview/desktop_tool_webview_screen.dart';
@@ -85,6 +86,39 @@ void main() {
     expect((await repo.loadWorkbench()).nativeModules, isEmpty);
     expect(api.catalogCalls, 0);
   });
+
+  for (final scenario in ['verified', 'empty', 'offline', 'admin', 'personal']) {
+    testWidgets('market opens only native workbench modules: $scenario', (tester) async {
+      final repo = _Repository()
+        ..kind = scenario == 'admin' || scenario == 'personal' ? scenario : 'enterprise'
+        ..navError = scenario == 'offline'
+        ..nativeModuleIds = scenario == 'empty' ? <String>{} : {'xcagi-oa'}
+        ..modules = const [
+          MarketCapability(id: 'xcagi-module-maker', title: '模块制作', subtitle: '', payload: {'is_installed': true}),
+          MarketCapability(id: 'xcagi-employee-maker', title: '员工制作', subtitle: '', payload: {'is_installed': true}),
+          MarketCapability(id: 'xcagi-oa', title: '原生审批', subtitle: '', payload: {'is_installed': true}),
+        ];
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(430, 1000);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(() async {
+        await repo.dispose();
+        repo.client.dispose();
+      });
+      await tester.pumpWidget(MaterialApp(home: MarketListScreen(repository: repo)));
+      await tester.pumpAndSettle();
+      expect(find.text('打开'), scenario == 'verified' ? findsOneWidget : findsNothing);
+      for (final title in ['模块制作', '员工制作']) {
+        await tester.tap(find.text(title));
+        await tester.pumpAndSettle();
+        expect(find.text('确认卸载'), findsOneWidget);
+        expect(find.byType(ModuleWorkspace), findsNothing);
+        Navigator.of(tester.element(find.text('确认卸载'))).pop();
+        await tester.pumpAndSettle();
+      }
+    });
+  }
 
   test('admin pages match the desktop navigation catalog in order', () {
     final catalog = jsonDecode(File('../config/core_navigation.json').readAsStringSync());
@@ -646,6 +680,7 @@ class _Repository extends MobileRepository {
                 MobileApiClient(sessionStore: MemoryMobileSessionStore()));
   String kind = 'enterprise';
   List<MarketCapability> modules = [];
+  Set<String>? nativeModuleIds;
   @override
   Future<List<MarketCapability>> loadMarketCapabilities({required bool employees}) async => modules;
   List<MobileNavMenuItem> menu = [];
@@ -660,7 +695,9 @@ class _Repository extends MobileRepository {
     if (navError) throw StateError('offline');
     return MobileNavMenuData(items: pendingNav == null ? menu : await pendingNav!.future,
       accountKind: kind, nativeModules: [
-        for (final m in modules) if (m.payload['is_installed'] == true) {'id':m.id,'name':m.title}
+        for (final m in modules)
+          if (m.payload['is_installed'] == true && (nativeModuleIds?.contains(m.id) ?? true))
+            {'id':m.id,'name':m.title}
       ]);
   }
 
