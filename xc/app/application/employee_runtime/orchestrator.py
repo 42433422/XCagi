@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from xcagi_core import employee_spawn
+from xcagi_core import (
+    employee_assignment_scope_matches,
+    employee_authority_matches,
+    employee_spawn,
+)
+from xcagi_core import (
+    employee_request_scope as _request_scope,
+)
 
 from app.application.employee_runtime.loader import (
     list_installed_pack_records,
@@ -39,50 +46,34 @@ class CollaborationPlanError(ValueError):
         self.code = code
 
 
-def _request_scope(employee_id: str, task: str, context: dict[str, Any]) -> dict[str, Any]:
-    """Only host execution fields scope proposal-local task IDs."""
+def _assignment_lineage(plan_id: str, parent: str, context: dict[str, Any]) -> dict[str, str]:
+    """Dispatch and readback derive the same child IDs from the parent, never from a proposal."""
+    task = context.get("task_id") or parent
     return {
-        "employee_id": employee_id,
-        "task": task,
-        **{
-            key: str(context.get(key) or "")
-            for key in (
-                "user_id",
-                "tenant_id",
-                "mod_id",
-                "session_id",
-                "conversation_id",
-                "task_id",
-                "run_id",
-                "agent_run_id",
-                "step_id",
-                "node_id",
-            )
-        },
+        "parent_run_id": parent,
+        "parent_task_id": str(task),
+        "root_run_id": str(context.get("root_run_id") or parent),
+        "root_task_id": str(context.get("root_task_id") or task),
+        "task_id": "task_" + plan_id,
     }
 
 
 def _bound_plan_id(plan: PlanGraph, context: dict[str, Any]) -> str:
-    return (
-        "emp-collab-"
-        + canonical_digest(
+    meta = plan.metadata
+    binding = {
+        "scope": _request_scope(str(meta["root_employee_id"]), str(meta["objective"]), context),
+        "include_root": meta["include_root"],
+        "nodes": [
             {
-                "scope": _request_scope(
-                    str(plan.metadata["root_employee_id"]), str(plan.metadata["objective"]), context
-                ),
-                "include_root": plan.metadata["include_root"],
-                "nodes": [
-                    {
-                        "node_id": node.node_id,
-                        "depends_on": node.depends_on,
-                        "tool_id": node.tool_id,
-                        "action": node.action,
-                    }
-                    for node in plan.nodes
-                ],
+                "node_id": node.node_id,
+                "depends_on": node.depends_on,
+                "tool_id": node.tool_id,
+                "action": node.action,
             }
-        )[:32]
-    )
+            for node in plan.nodes
+        ],
+    }
+    return "emp-collab-" + canonical_digest(binding)[:32]
 
 
 def _collaboration_failure(employee_id: str, code: str, message: str) -> dict[str, Any]:
@@ -109,20 +100,17 @@ def _resolve_depends_on(manifest: dict[str, Any], config: dict[str, Any]) -> lis
             for key in manifest["management_skill_dependencies"]
             if (owners.get(key) or key) != owner
         ]
-    deps: list[str] = []
-    collab = config.get("collaboration") if isinstance(config.get("collaboration"), dict) else {}
-    if not isinstance(collab, dict):
-        collab = {}
-    for item in collab.get("depends_on") or []:
-        s = str(item or "").strip()
-        if s:
-            deps.append(s)
-    if not deps:
-        for item in manifest.get("depends_on") or []:
-            s = str(item or "").strip()
-            if s:
-                deps.append(s)
-    return list(dict.fromkeys(deps))
+    for source in (config.get("collaboration"), manifest):
+        if isinstance(source, dict):
+            values = (str(item or "").strip() for item in source.get("depends_on") or ())
+            if deps := list(dict.fromkeys(filter(None, values))):
+                return deps
+    return []
+
+
+def _collaboration_root(employee: str, context: dict | None, owners: dict) -> str:
+    skill = (context or {}).get("_management_skill_id")
+    return "skill:" + skill if isinstance(skill, str) and owners.get(skill) == employee else employee
 
 
 def build_global_collaboration_graph() -> CollaborationGraph:
@@ -201,8 +189,7 @@ class EmployeeOrchestrator:
         if assignments is not None:
             return self._assignment_plan(eid, task, assignments, scope)
         owners = load_duty_roster_document().get("management_skill_owners", {})
-        skill = (runtime_context or {}).get("_management_skill_id")
-        root = "skill:" + skill if isinstance(skill, str) and owners.get(skill) == eid else eid
+        root = _collaboration_root(eid, runtime_context, owners)
         from app.mod_sdk.product_plane import company_duty_session
 
         if runtime_context and company_duty_session(eid, runtime_context):
@@ -298,33 +285,21 @@ class EmployeeOrchestrator:
                     description=f"员工协作节点 {node_eid}",
                 )
             )
+        metadata = {
+            "root_employee_id": eid,
+            "include_root": include_root,
+            "objective": task,
+            "employee_task_ids": task_ids,
+        }
+        if groups:
+            shared = {tuple(sorted(group)) for group in groups.values() if len(group) > 1}
+            metadata["reciprocal_context_groups"] = [list(group) for group in sorted(shared)]
         return PlanGraph(
             plan_id=f"emp-collab-{eid}",
             intent=f"员工 {eid} 协作编排",
             todo_steps=[f"执行 {n}" for n in exec_order],
             nodes=nodes,
-            metadata={
-                "root_employee_id": eid,
-                "include_root": include_root,
-                "objective": task,
-                "employee_task_ids": task_ids,
-                **(
-                    {
-                        "reciprocal_context_groups": [
-                            list(group)
-                            for group in sorted(
-                                {
-                                    tuple(sorted(group))
-                                    for group in groups.values()
-                                    if len(group) > 1
-                                }
-                            )
-                        ]
-                    }
-                    if groups
-                    else {}
-                ),
-            },
+            metadata=metadata,
         )
 
     @staticmethod
@@ -434,17 +409,10 @@ class EmployeeOrchestrator:
         assignments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """执行 depends_on 链并返回 WorkflowRunResult 摘要。"""
-        manifest = manifest or {}
-        config = config or {}
         if assignments is None:
-            owner = (runtime_context or {}).get("_management_skill_id")
             owners = load_duty_roster_document().get("management_skill_owners", {})
-            graph_id = (
-                "skill:" + owner
-                if isinstance(owner, str) and owners.get(owner) == employee_id
-                else employee_id
-            )
-            self.depends_on(graph_id, manifest, config)
+            graph_id = _collaboration_root(employee_id, runtime_context, owners)
+            self.depends_on(graph_id, manifest or {}, config or {})
         try:
             plan = self.build_plan(
                 employee_id,
@@ -454,11 +422,7 @@ class EmployeeOrchestrator:
                 runtime_context=runtime_context,
             )
         except CollaborationPlanError as exc:
-            return _collaboration_failure(
-                employee_id,
-                exc.code,
-                str(exc),
-            )
+            return _collaboration_failure(employee_id, exc.code, str(exc))
         if plan is None:
             return {"skipped": True, "reason": "no depends_on", "employee_id": employee_id}
 
@@ -514,11 +478,9 @@ class EmployeeOrchestrator:
             ctx["employee_collaboration_skip"] = True
         parent_run_id = str(ctx.get("run_id") or ctx.get("agent_run_id") or "").strip()
         if parent_run_id:
-            ctx["parent_run_id"] = parent_run_id
-            ctx["parent_task_id"] = str(ctx.get("task_id") or parent_run_id)
-            ctx["root_run_id"] = str(ctx.get("root_run_id") or parent_run_id)
-            ctx["root_task_id"] = str(ctx.get("root_task_id") or ctx["parent_task_id"])
-        ctx["task_id"] = "task_" + plan.plan_id
+            ctx.update(_assignment_lineage(plan.plan_id, parent_run_id, ctx))
+        else:
+            ctx["task_id"] = "task_" + plan.plan_id
         orchestrator = AgentOrchestrator()
         run = orchestrator.start_run_from_plan(
             user_id=str(user_id),
@@ -729,35 +691,11 @@ def verify_assignment_completion(
         or data.get("employee_id") != employee
         or saved.get("employee_id") != employee
         or saved.get("_employee_assignment_plan") is not True
-        or saved.get("parent_run_id") != run.run_id
-        or saved.get("parent_task_id") != str(context.get("task_id") or run.run_id)
-        or saved.get("root_run_id") != str(context.get("root_run_id") or run.run_id)
-        or saved.get("root_task_id")
-        != str(context.get("root_task_id") or context.get("task_id") or run.run_id)
-        or saved.get("task_id") != "task_" + plan.plan_id
         or data.get("task_id") != saved.get("task_id")
-        or any(
-            str(saved.get(key) or "") != str(context.get(key) or "")
-            for key in ("user_id", "tenant_id")
+        or not employee_authority_matches(saved, context, False)
+        or not employee_assignment_scope_matches(
+            saved, context, _assignment_lineage(plan.plan_id, run.run_id, context), frozen, plan.metadata
         )
-        or any(
-            saved.get(key) != context.get(key)
-            for key in (
-                "mod_id",
-                "active_mod_id",
-                "session_id",
-                "conversation_id",
-                "_actor_authorization",
-                "_mod_authorization",
-                "_credential_authorization",
-                "workspace_root",
-                "workspace_path",
-                "run_id",
-                "step_id",
-                "node_id",
-            )
-        )
-        or any(frozen.get(key) != value for key, value in plan.metadata.items())
     ):
         return _report("failed", "employee_assignment_scope_changed", source)
     projected = _project_collaboration_result(employee, plan, child)
