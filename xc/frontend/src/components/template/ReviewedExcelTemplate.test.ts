@@ -80,6 +80,20 @@ describe('reviewed Excel template', () => {
     })
   })
 
+  it('opens the file picker when clicking the central dropzone', async () => {
+    const clickSpy = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {})
+    const wrapper = mount(ReviewedExcelTemplate)
+    try {
+      const zone = wrapper.get('.elt-intake-dropzone')
+      expect(zone.attributes('role')).toBe('button')
+      await zone.trigger('click')
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      clickSpy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('lists distinct archived checkpoints for the same filename without starting analysis', async () => {
     api.recentClassifications.mockResolvedValueOnce({ files: [
       { name: '合成.xlsx', classification_id: 'aaaaaaaa-1', archive_version_id: 'v1', latest: { version: 'v1' }, checkpoint: { completed: 0, total: 4 } },
@@ -122,7 +136,7 @@ describe('reviewed Excel template', () => {
     expect(archived.find('input[type=file]').attributes('accept')).toBe('.xlsx,.xls,.docx')
     expect(archived.find('.elt-admin-panel').exists()).toBe(false)
     expect(archived.find('.elt-composer__input').exists()).toBe(true)
-    expect(archived.text()).toContain('上传文件，挑选模板')
+    expect(archived.text()).toContain('上传业务文件，交给 AI 整理')
     expect(archived.text()).not.toContain('管理员与档案')
     archived.unmount()
   })

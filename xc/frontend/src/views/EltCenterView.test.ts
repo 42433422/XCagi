@@ -88,7 +88,7 @@ describe('data docking user-only intake', () => {
     const { wrapper, choose, openDocument } = await setup()
     expect(wrapper.find('.elt-admin-panel').exists()).toBe(false)
     expect(wrapper.find('.elt-composer__input').exists()).toBe(true)
-    expect(wrapper.text()).toContain('上传文件，挑选模板')
+    expect(wrapper.text()).toContain('上传业务文件，交给 AI 整理')
     const source = await choose()
     expect(archive.archiveClassifyExcel).toHaveBeenCalledTimes(1)
     expect(archive.analyzeClassification).toHaveBeenCalledTimes(1)
@@ -113,7 +113,7 @@ describe('data docking user-only intake', () => {
     expect(wrapper.get('.reviewed-document-picker__original').text()).toContain('生产单原件')
     expect(wrapper.findAll('.reviewed-template__select-candidate')).toHaveLength(3)
     expect(archive.reviewExcel).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[aria-current="step"]')?.text()).toContain('选模板')
+    expect(wrapper.find('[aria-current="step"]')?.text()).toContain('确认入库')
     expect(legacy.upload).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -196,7 +196,7 @@ describe('data docking user-only intake', () => {
 
   it('shows chatlike empty composer guidance', async () => {
     const { wrapper } = await setup()
-    expect(wrapper.text()).toContain('上传文件，挑选模板')
+    expect(wrapper.text()).toContain('上传业务文件，交给 AI 整理')
     expect(wrapper.text()).not.toContain('历史导入任务')
     expect(wrapper.find('.elt-composer__input').exists()).toBe(true)
     expect(wrapper.find('.elt-admin-panel').exists()).toBe(false)

@@ -215,7 +215,7 @@ export function useConversationList(params: UseConversationListParams) {
     return item.kind === 'pinned' ? pinnedAvatarText(item.entry) : avatarText(item.conversation.title)
   }
 
-  /** 账号池持久化头像（企业专属客服走管理端小C头像）。 */
+  /** 账号池持久化头像（企业专属客服固定用小X头像）。 */
   function sidebarItemAvatarSrc(item: ImSidebarListItem): string | null {
     if (item.kind === 'pinned') {
       const src = pinnedContactAvatarSrc(item.entry)
