@@ -112,7 +112,7 @@ export interface CsImConfig {
   group_cooldown_sec: number
 }
 
-const CS_GROUP_KEYWORDS_DEFAULT = ['客户', '客服', '售后', '咨询', '对接', '服务群', '交流群']
+const CS_GROUP_KEYWORDS_DEFAULT = ['客户', '客服', '售后', '咨询', '对接', '服务群', '交流群', 'AI']
 const CS_EXCLUDE_CONTACTS_DEFAULT = ['文件传输助手', '微信团队', '腾讯新闻', '騰訊新聞', '微信支付', '服务通知', 'QQ邮箱提醒']
 const CS_EXCLUDE_GROUP_KW_DEFAULT = ['家人', '家庭', '亲友', '同学', '老乡', '闺蜜', '兄弟', '姐妹', '游戏', '娱乐']
 
@@ -156,8 +156,9 @@ export function csGroupTargetMatch(title: string, cfg: CsImConfig): boolean {
   const clean = cleanTitle(title)
   if (csNameMatch(clean, cfg.wechat_groups)) return true
   if (cfg.wechat_all_groups) return true
-  if (cfg.exclude_group_keywords.some(k => k && clean.includes(k))) return false
-  return cfg.wechat_group_keywords.some(k => k && clean.includes(k))
+  const low = clean.toLowerCase()
+  if (cfg.exclude_group_keywords.some(k => k && low.includes(k.toLowerCase()))) return false
+  return cfg.wechat_group_keywords.some(k => k && low.includes(k.toLowerCase()))
 }
 
 export function csShouldHandleChat(title: string, isGroup: boolean, cfg: CsImConfig, allow: string[]): boolean {

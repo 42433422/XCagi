@@ -83,6 +83,17 @@ describe('用户客服员工接线目标与群聊判定', () => {
     expect(csShouldHandleChat('一家人', true, cfg, allow)).toBe(false)
   })
 
+  it('带 AI 的群不区分大小写接入，私聊人名含 AI 不被误当群', () => {
+    const cfg = parseCsImConfig({})
+    expect(csShouldHandleChat('AI实战交流群 (88)', true, cfg, allow)).toBe(true)
+    expect(csShouldHandleChat('ai工具研习社 (120)', true, cfg, allow)).toBe(true)
+    expect(csShouldHandleChat('Ai 应用先锋圈', true, cfg, allow)).toBe(true)
+    expect(csUnreadCandidate('AI玩家大本营', cfg, allow)).toBe(true)
+    expect(csShouldHandleChat('家人AI闲聊群', true, cfg, allow)).toBe(false)
+    expect(csShouldHandleChat('博安D1打印群', true, cfg, allow)).toBe(false)
+    expect(csShouldHandleChat('AI小张', false, cfg, allow)).toBe(false)
+  })
+
   it('微信群标题带人数后缀（分两个OCR块）时正确识别为群聊', () => {
     const cfg = parseCsImConfig({})
     const scan = {

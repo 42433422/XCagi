@@ -63,6 +63,31 @@ def test_im_config_and_target_matching(im_env):
     assert mod.match_im_target("张玉龙", False) is True
 
 
+def test_ai_groups_matched_case_insensitively_without_misclassifying_people(im_env):
+    mod = user_cs_im_bridge._cs_module()
+    assert "AI" in mod.im_config()["wechat_group_keywords"]
+    assert mod.match_im_target("AI实战交流群 (88)", True, in_allow=False) is True
+    assert mod.match_im_target("ai工具研习社 (120)", True, in_allow=False) is True
+    assert mod.match_im_target("Ai 应用先锋圈", True, in_allow=False) is True
+    assert mod.match_im_target("家人AI闲聊群", True, in_allow=False) is False
+    assert mod.match_im_target("博安D1打印群", True, in_allow=False) is False
+    # 人名含「AI」或「客户」但调用方为私聊时绝不当群处理
+    assert mod.match_im_target("名单客户李四", False, in_allow=True) is True  # 走私聊 follow_allowlist 分支
+    assert mod.match_im_target("AI小张", False, in_allow=False) is False
+
+    captured = {}
+
+    async def fake_llm(sys_p, user_p):
+        captured["sys"] = sys_p
+        return json.dumps({"reply": "可以的，AI员工能按你的场景接入，你想做哪块自动化？", "should_reply": True})
+
+    out = asyncio.run(
+        mod.handle_im_turn(2, "wechat", "group", "ai工具研习社", "你们这个AI能接私域客服吗", [], fake_llm, base_dir=im_env)
+    )
+    assert out["action"] == "reply"
+    assert "AI 技术/工具/行业资讯" in captured["sys"]
+
+
 def test_handle_im_turn_private_guardrails_and_dedupe(im_env):
     mod = user_cs_im_bridge._cs_module()
 
