@@ -27,8 +27,12 @@ type Result<T> = std::result::Result<T, ToolError>;
 
 // Borrow the provider objects. In particular, converting Python objects to
 // JSON first would erase their original identity and strict input types.
-trait Node: crate::context::View<Error: Into<ToolError>> {
+pub trait CallIds: crate::context::View {
     type Set;
+    fn set(&self) -> std::result::Result<Self::Set, Self::Error>;
+    fn seen(&self, set: &mut Self::Set, add: bool) -> std::result::Result<bool, Self::Error>;
+}
+trait Node: CallIds<Error: Into<ToolError>> {
     type Digest;
     fn list(&self) -> Option<impl Iterator<Item = Self>>;
     fn required(&self, k: &'static str) -> Result<Self> {
@@ -59,8 +63,6 @@ trait Node: crate::context::View<Error: Into<ToolError>> {
     }
     fn index(&self) -> (bool, Option<usize>);
     fn valid(&self, optional: bool) -> Result<bool>;
-    fn set(&self) -> Result<Self::Set>;
-    fn seen(&self, set: &mut Self::Set, add: bool) -> Result<bool>;
     fn equal_digest(a: &Self::Digest, b: &Self::Digest) -> Result<bool>;
 }
 
@@ -70,8 +72,20 @@ impl From<std::convert::Infallible> for ToolError {
     }
 }
 
-impl<'a> Node for &'a Value {
+impl<'a> CallIds for &'a Value {
     type Set = HashSet<&'a Value>;
+    fn set(&self) -> std::result::Result<Self::Set, Self::Error> {
+        Ok(HashSet::new())
+    }
+    fn seen(&self, set: &mut Self::Set, add: bool) -> std::result::Result<bool, Self::Error> {
+        Ok(if add {
+            !set.insert(self)
+        } else {
+            set.contains(self)
+        })
+    }
+}
+impl Node for &Value {
     type Digest = Arg;
     fn list(&self) -> Option<impl Iterator<Item = Self>> {
         self.as_array().map(|a| a.iter())
@@ -88,16 +102,6 @@ impl<'a> Node for &'a Value {
                 .any(|c| !c.is_whitespace() && !('\x1c'..='\x1f').contains(&c))
                 && (optional || s.chars().count() <= 256)
         }))
-    }
-    fn set(&self) -> Result<Self::Set> {
-        Ok(HashSet::new())
-    }
-    fn seen(&self, set: &mut Self::Set, add: bool) -> Result<bool> {
-        Ok(if add {
-            !set.insert(self)
-        } else {
-            set.contains(self)
-        })
     }
     fn equal_digest(a: &Arg, b: &Arg) -> Result<bool> {
         Ok(a == b)
@@ -242,7 +246,10 @@ impl ModelToolContract {
         };
         let entries = output.list().ok_or(Response)?;
         let complete = row.value("status")?.text() == "completed";
-        let (mut calls, mut items) = (row.set()?, row.set()?);
+        let (mut calls, mut items) = (
+            row.set().map_err(Into::into)?,
+            row.set().map_err(Into::into)?,
+        );
         for call in entries {
             if !check(&call)? || !complete {
                 continue;
@@ -255,7 +262,7 @@ impl ModelToolContract {
                 if optional && id.is_null() {
                     continue;
                 }
-                if !id.valid(optional)? || id.seen(seen, true)? {
+                if !id.valid(optional)? || id.seen(seen, true).map_err(Into::into)? {
                     return Err(Identity);
                 }
             }
@@ -280,7 +287,7 @@ fn reconcile<N: Node, F>(
     mut retain: impl FnMut(F) -> Result<()>,
 ) -> Result<()> {
     let mut calls = HashMap::new();
-    let mut ids = output.set()?;
+    let mut ids = output.set().map_err(Into::into)?;
     for (i, row) in output.list().ok_or(Response)?.enumerate() {
         if !row.function_call()? {
             continue;
@@ -288,7 +295,7 @@ fn reconcile<N: Node, F>(
         let expected = digest(&[row.value("arguments")?])?;
         let id = row.value("id")?;
         if !id.is_null() {
-            id.seen(&mut ids, true)?;
+            id.seen(&mut ids, true).map_err(Into::into)?;
         }
         calls.insert(i, (row, expected));
     }
@@ -316,7 +323,8 @@ fn reconcile<N: Node, F>(
         if !item_event && !arg_event {
             if crate::stream::delta_channel(kind).is_some()
                 && ((!index.is_null() && (!valid || idx.is_some_and(|i| calls.contains_key(&i))))
-                    || (!id.is_null() && (!id.is_string() || id.seen(&mut ids, false)?)))
+                    || (!id.is_null()
+                        && (!id.is_string() || id.seen(&mut ids, false).map_err(Into::into)?)))
             {
                 return Err(Conflict);
             }
@@ -421,8 +429,21 @@ impl From<PyErr> for ToolError {
     }
 }
 #[cfg(feature = "python")]
-impl<'py> Node for Bound<'py, PyAny> {
+impl<'py> CallIds for Bound<'py, PyAny> {
     type Set = Bound<'py, PySet>;
+    fn set(&self) -> std::result::Result<Self::Set, Self::Error> {
+        PySet::empty(self.py())
+    }
+    fn seen(&self, set: &mut Self::Set, add: bool) -> std::result::Result<bool, Self::Error> {
+        let seen = set.contains(self)?;
+        if add && !seen {
+            set.add(self)?;
+        }
+        Ok(seen)
+    }
+}
+#[cfg(feature = "python")]
+impl Node for Bound<'_, PyAny> {
     type Digest = Self;
     fn list(&self) -> Option<impl Iterator<Item = Self>> {
         self.cast::<PyList>().ok().map(|l| l.iter())
@@ -463,16 +484,6 @@ impl<'py> Node for Bound<'py, PyAny> {
                 .call_method0(intern!(self.py(), "strip"))?
                 .is_truthy()?
             && (optional || self.len()? <= 256))
-    }
-    fn set(&self) -> Result<Self::Set> {
-        Ok(PySet::empty(self.py())?)
-    }
-    fn seen(&self, set: &mut Self::Set, add: bool) -> Result<bool> {
-        let seen = set.contains(self)?;
-        if add && !seen {
-            set.add(self)?;
-        }
-        Ok(seen)
     }
     fn equal_digest(a: &Self, b: &Self) -> Result<bool> {
         Ok(a.eq(b)?)

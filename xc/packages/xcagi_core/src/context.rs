@@ -158,6 +158,13 @@ impl View for Obj<'_> {
             verification_response verification_response_digest verification_batch_id job_id
             input_digest inventory_job_id inventory_phase cost_units reconciled_response report_digest
             verifier_version goal_digest evidence_digest response_digest hierarchy_digest call_id
+            xiaox_runtime runtime_type coordinator_active expires_at non_retryable trace_mode control recovery
+            conversation encrypted_content encrypted_function_args file_id container_id approval_request_id
+            namespace name arguments parent sampling scope index
+            compensation_results compensation_failure compensated_node_ids node_id step_id
+            runtime_context task source employee_id task_id plan_id verification_contract
+            verification_output_sha256 _actor_authorization _mod_authorization _credential_authorization
+            mod_id active_mod_id session_id conversation_id _conversation_revision
         )
     }
     fn null(&self) -> Self {

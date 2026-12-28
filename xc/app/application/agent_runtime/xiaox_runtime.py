@@ -46,6 +46,11 @@ from app.application.agent_runtime.verification_budget import (
     initialize_verification_budget,
     observe_read_completion,
 )
+from app.application.agent_runtime.xiaox_runtime_hierarchy import (
+    _compensation_feedback,
+    _hierarchy_feedback,
+    _recall_decomposition_context,
+)
 from app.application.tool_execution_deadline import remaining_invocation_seconds
 from app.domain.conversation.services.chat_tool_intent import requested_office_suffix
 from app.domain.task_lifecycle import agent_runtime_results as outcomes
@@ -85,17 +90,6 @@ if TYPE_CHECKING:
 
 _CONTROL_POLL_SECONDS = 2.0  # Cross-process changes and expiring credentials.
 logger = logging.getLogger(__name__)
-
-
-from app.application.agent_runtime.xiaox_runtime_hierarchy import (
-    _compensation_feedback as _compensation_feedback,
-)
-from app.application.agent_runtime.xiaox_runtime_hierarchy import (
-    _hierarchy_feedback as _hierarchy_feedback,
-)
-from app.application.agent_runtime.xiaox_runtime_hierarchy import (
-    _recall_decomposition_context as _recall_decomposition_context,
-)
 
 
 def _event_data(committed):
@@ -246,6 +240,9 @@ async def run_xiaox_agent(
         mutate(reserve)
         return consumed
 
+    def structured_delivery(binding):
+        return binding.run.metadata["runtime_goal_contract"]["scope"].get("plan_delivery_version") == 1
+
     async def review_candidate(output, rows, *, plan_delivery=None):
         from app.application.agent_runtime.goal_verifier import verify_runtime_goal
         from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -365,13 +362,12 @@ async def run_xiaox_agent(
         # Review new receipts before repeating gap instructions or any potentially satisfied write.
         new_facts = decision == "progress"
         feedback = None if new_facts or hierarchy else _compensation_feedback(current, rows)
-        payload = hierarchy or (json.loads(feedback) if feedback else {})
         state = current.metadata[CONTROL_KEY]
         from app.application.agent_orchestrator.decomposition_quality import decomposition_feedback
 
         return json.dumps(
             {
-                **payload,
+                **(hierarchy or feedback or {}),
                 "repair_task": (None if new_facts else state.get("repair"))
                 or {
                     "protocol": "xcagi.react-repair.v1",
@@ -386,7 +382,8 @@ async def run_xiaox_agent(
                 else "reply",
                 "new_receipts_require_review": new_facts,
                 "rejected_output_channel": channel,
-                "decomposition_quality": decomposition_feedback(current.run),
+                "decomposition_quality": feedback["decomposition_quality"]
+                if feedback else decomposition_feedback(current.run),
                 "preserve_original_authority": True,
             },
             ensure_ascii=False,
@@ -476,7 +473,7 @@ async def run_xiaox_agent(
             native_end_missing = bool(native.get("runtime_attempt")) and not native_terminal_observed(native)
             budget_stop = runtime_budget_stop_reason(native)
             discovery_stopped = (
-                budget_stop == "tool_loop_detected" and not outcomes.has_blocking_receipt(rows)
+                budget_stop == "tool_loop_detected"
                 and all(row.get("read_only") is True and outcomes.receipt_verified(row) for row in rows)
                 and all(call.get("read_only") is True and call.get("state") == "completed"
                         for call in (native.get("calls") or {}).values())
@@ -1205,10 +1202,7 @@ async def run_xiaox_agent(
             mutate(resume_review)
             output = job["raw_output"]
             plan_delivery = None
-            if (
-                binding.run.metadata["runtime_goal_contract"]["scope"].get("plan_delivery_version")
-                == 1
-            ):
+            if structured_delivery(binding):
                 from app.application.agent_runtime.plan_delivery import render_action_plan
 
                 plan_delivery = await asyncio.to_thread(render_action_plan, binding, output)
@@ -1238,12 +1232,8 @@ async def run_xiaox_agent(
             result["thread_id"] = binding.thread_id
             runtime_status = "completed"
         else:
-            hierarchy_feedback = _hierarchy_feedback(binding, rows)
-            goal_feedback = (
-                json.dumps(hierarchy_feedback, ensure_ascii=False)
-                if hierarchy_feedback
-                else _compensation_feedback(binding, rows)
-            )
+            feedback = _hierarchy_feedback(binding, rows) or _compensation_feedback(binding, rows)
+            goal_feedback = json.dumps(feedback, ensure_ascii=False) if feedback is not None else None
             remaining = float(binding.run.metadata["xiaox_runtime"]["deadline_at"]) - time.time()
             if remaining <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
@@ -1283,9 +1273,6 @@ async def run_xiaox_agent(
                     def started(run: AgentRun, metadata: dict[str, Any]) -> None:
                         from app.application.agent_orchestrator.decomposition_quality import (
                             freeze_decomposition_rules,
-                        )
-                        from app.application.agent_orchestrator.run_terminal_metrics import (
-                            observed_source_sha,
                         )
                         from app.application.agent_orchestrator.trace_observation import (
                             freeze_trace_rules,
@@ -1329,7 +1316,7 @@ async def run_xiaox_agent(
                         decomposition_experiences=recalled_patterns,
                     )
                     result["session_messages"] = [{"role": "user", "content": task}]
-                    delivery_schema = None
+                    action_schema = None
                     if frozen := binding.run.metadata.get("subtask_contract"):
                         from app.domain.task_lifecycle.subtask_contract import validate_contract
 
@@ -1339,16 +1326,10 @@ async def run_xiaox_agent(
                                 "subtask_delivery_kind_invalid", "原生执行不能冒充节点图交付"
                             )
                         if contract.delivery_kind == "json_text":
-                            delivery_schema = copy.deepcopy(contract.delivery_schema)
-                    action_schema = delivery_schema
-                    structured_plan = (
-                        binding.run.metadata["runtime_goal_contract"]["scope"].get(
-                            "plan_delivery_version"
-                        )
-                        == 1
-                    )
+                            action_schema = copy.deepcopy(contract.delivery_schema)
+                    structured_plan = structured_delivery(binding)
                     if structured_plan:
-                        if delivery_schema is not None:
+                        if action_schema is not None:
                             raise XiaoxBindingError(
                                 "subtask_delivery_schema_conflict",
                                 "方案渲染协议与原子任务 JSON 交付协议冲突",
@@ -1619,18 +1600,11 @@ async def run_xiaox_agent(
                             continue
                         review = await review_candidate(output, rows, plan_delivery=plan_delivery)
                         binding = store.get(run_id)
-                        goal_feedback = turn.compensation(review, lambda: _compensation_feedback(binding, rows))
-                        if goal_feedback is None:
+                        feedback = turn.compensation(review, lambda: _compensation_feedback(binding, rows))
+                        if feedback is None:
                             break
-                        goal_feedback = json.dumps(
-                            {
-                                **json.loads(goal_feedback),
-                                "repair_task": binding.metadata[CONTROL_KEY]["repair"],
-                            },
-                            ensure_ascii=False,
-                        )
-                        if not structured_plan:
-                            action_schema = delivery_schema
+                        feedback["repair_task"] = binding.metadata[CONTROL_KEY]["repair"]
+                        goal_feedback = json.dumps(feedback, ensure_ascii=False)
                     if runtime_status != "completed":
                         await stop(runtime_status)
 

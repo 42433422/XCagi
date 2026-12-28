@@ -936,3 +936,13 @@ def test_native_followup_requires_one_output_per_proposal_before_charge(gateway,
     assert len(calls) == len(ledger_rows) == 2
     assert list(ledger_rows.values())[-1]["sampling"]["parent"] == key
     assert ledger.get_model_wallet("71")["balance_units"] == 96
+    # A valid latest pair cannot repair an orphaned or forked chain after restart.
+    for patch in ({"parent": "gone"}, {"parent": None}, {"index": True}, {"index": 1}):
+        meta["model_requests"] = json.loads(json.dumps(ledger_rows))
+        list(meta["model_requests"].values())[-1]["sampling"].update(patch)
+        assert post(client, stream=stream).status_code == 409
+    assert len(calls) == 2 and ledger.get_model_wallet("71")["balance_units"] == 96
+    meta["model_requests"] = dict(reversed(ledger_rows.items()))
+    reply["id"] = "resp_3"
+    assert post(client, stream=stream).status_code == 200
+    assert len(calls) == 3 and ledger.get_model_wallet("71")["balance_units"] == 94

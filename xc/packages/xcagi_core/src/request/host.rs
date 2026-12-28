@@ -5,7 +5,7 @@ use crate::verification::{child, flag, text, Row};
 use pyo3::{
     intern,
     prelude::*,
-    types::{IntoPyDict, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyType},
+    types::{IntoPyDict, PyDict, PyFloat, PyInt, PyList, PyString, PyType},
 };
 
 fn tag(item: &Bound<'_, PyDict>, strict: bool) -> PyResult<Option<String>> {
@@ -18,113 +18,22 @@ fn tag(item: &Bound<'_, PyDict>, strict: bool) -> PyResult<Option<String>> {
     Ok((!value.is_none()).then(|| value.extract().unwrap_or_default()))
 }
 
-/// Only original, self-contained tool exchanges can move to another route.
-/// Arguments and output strings are business data, never parsed as provider IDs.
+impl super::HistoryItem for Obj<'_> {
+    fn valid_scalar(&self) -> bool {
+        self.is_none()
+            || self.is_instance_of::<PyString>()
+            || self.is_instance_of::<PyInt>()
+            || self.is_instance_of::<PyFloat>()
+    }
+
+    fn enter(&self, path: &mut Vec<usize>, depth: usize) -> PyResult<()> {
+        enter(path, depth, self.as_ptr() as usize)
+    }
+}
+
 #[pyfunction]
 pub(crate) fn portable_fallback_body(body: &Bound<'_, PyDict>) -> PyResult<bool> {
-    let py = body.py();
-    for key in ["prompt", "conversation", "previous_response_id"] {
-        if let Some(value) = body.get_item(key)? {
-            if value.is_truthy()? {
-                return Ok(false);
-            }
-        }
-    }
-    let Some(history) = body.get_item(intern!(py, "input"))? else {
-        return Ok(true);
-    };
-    // Pair top-level outputs before checking the nested wire shape. Function
-    // declarations may arrive in any order. Never reinterpret JSON strings.
-    if let Ok(items) = history.cast::<PyList>() {
-        let calls = PySet::empty(py)?;
-        let mut outputs = Vec::new();
-        for item in items.iter() {
-            let Ok(item) = item.cast::<PyDict>() else {
-                continue;
-            };
-            let kind = item.get_item(intern!(py, "type"))?;
-            let kind = kind.as_ref().and_then(|x| x.extract::<&str>().ok());
-            if let Some(name @ ("function_call" | "function_call_output")) = kind {
-                let id = item
-                    .get_item(intern!(py, "call_id"))?
-                    .filter(|v| v.is_instance_of::<PyString>());
-                if name == "function_call" {
-                    if let Some(id) = id {
-                        calls.add(id)?;
-                    }
-                } else if let Some(id) = id {
-                    outputs.push(id);
-                } else {
-                    return Ok(false);
-                }
-            }
-        }
-        for id in outputs {
-            if !calls.contains(id)? {
-                return Ok(false);
-            }
-        }
-    }
-    let mut todo = vec![(history, 0)];
-    let mut path = Vec::new();
-    while let Some((value, depth)) = todo.pop() {
-        if let Ok(items) = value.cast::<PyList>() {
-            enter(&mut path, depth, value.as_ptr() as usize)?;
-            todo.extend(items.iter().rev().map(|item| (item, depth + 1)));
-            continue;
-        }
-        let Ok(item) = value.cast::<PyDict>() else {
-            if value.is_none()
-                || value.is_instance_of::<PyString>()
-                || value.is_instance_of::<PyInt>()
-                || value.is_instance_of::<PyFloat>()
-            {
-                continue;
-            }
-            return Ok(false);
-        };
-        enter(&mut path, depth, value.as_ptr() as usize)?;
-        let start = todo.len();
-        for (key, child) in item.iter() {
-            let key = key.extract::<&str>().unwrap_or_default();
-            let private = matches!(
-                key,
-                "encrypted_content"
-                    | "encrypted_function_args"
-                    | "file_id"
-                    | "container_id"
-                    | "approval_request_id"
-            );
-            if private && child.is_truthy()? {
-                return Ok(false);
-            }
-            todo.push((child, depth + 1));
-        }
-        todo[start..].reverse();
-        let kind = tag(item, true)?;
-        match kind.as_deref() {
-            None => {
-                let role = dict_field!(item, "role");
-                role.hash()?;
-                let role = role.extract::<&str>().ok();
-                if !matches!(role, Some("system" | "developer" | "user" | "assistant"))
-                    || !item.contains(intern!(py, "content"))?
-                {
-                    return Ok(false);
-                }
-            }
-            Some(
-                "message"
-                | "input_text"
-                | "output_text"
-                | "function_call"
-                | "function_call_output"
-                | "refusal",
-            ) => {}
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
+    super::portable(body.as_any())
 }
 
 // Iterative traversal accepts repeated containers but not a cyclic input.
@@ -453,31 +362,42 @@ fn admit_sampling<'py>(
     let scope = digest.call1(((thread, generation, host),))?;
     let requests = dict_field!(metadata, "model_requests");
     let calls = requests.cast::<PyDict>()?;
-    let mut previous = None;
-    let mut highest = 0;
-    let mut seen = std::collections::HashSet::new();
+    let mut history = super::SamplingChain::new();
     for (id, row) in calls.iter() {
         let row = row.cast::<PyDict>()?;
         let Some(sampling) = row.get_item("sampling")? else {
             continue;
         };
-        let sampling = sampling.cast::<PyDict>()?;
+        let Ok(sampling) = sampling.cast::<PyDict>() else {
+            return Err(conflict()?);
+        };
         if !dict_field!(sampling, "scope").eq(&scope)? || !text(row, "state", "completed")? {
             continue;
         }
-        let index = dict_field!(sampling, "index")
-            .extract::<usize>()
-            .unwrap_or_default();
-        if index == 0 || index > calls.len() || !seen.insert(index) {
+        let index = dict_field!(sampling, "index");
+        let parent = match sampling.get_item("parent")? {
+            None => None,
+            Some(value) => match value.extract::<String>() {
+                Ok(s) => Some(s),
+                Err(_) => return Err(conflict()?),
+            },
+        };
+        if !index.is_exact_instance_of::<PyInt>()
+            || !history.record(
+                index.extract().unwrap_or_default(),
+                id.extract().unwrap_or_default(),
+                parent,
+                sampling.clone(),
+            )
+        {
             return Err(conflict()?);
-        }
-        if index > highest {
-            highest = index;
-            previous = Some((id, sampling.clone()));
         }
     }
     let sampling = PyDict::new(py);
-    if let Some((id, prior)) = previous {
+    let Ok(last) = history.latest(calls.len()) else {
+        return Err(conflict()?);
+    };
+    if let Some((id, prior)) = last {
         let Ok(ids) = dict_field!(&prior, "pending").extract::<Vec<[String; 2]>>() else {
             return Err(conflict()?);
         };
@@ -492,6 +412,53 @@ fn admit_sampling<'py>(
     sampling.set_item("index", calls.len() + 1)?;
     fields.set_item("sampling", sampling)?;
     Ok(fields)
+}
+
+/// Evaluate on the locked ledger, before the host reserves wallet units.
+/// Keep Python's unbounded monetary values opaque to this count-only policy.
+#[pyfunction]
+fn reserve_sample<'py>(
+    metadata: &Row<'py>,
+    limits: (Obj<'py>, usize),
+    verification: bool,
+    review_reserve: &Obj<'py>,
+    http: &Bound<'py, PyType>,
+    exhausted: &Bound<'py, PyType>,
+) -> PyResult<Obj<'py>> {
+    use super::SamplingStop::*;
+    let used = dict_field!(metadata, "model_requests").len()?;
+    let reject = |stop| -> PyResult<PyErr> {
+        let (code, message) = match stop {
+            Invalid => (409, "Task model-call limit is invalid"),
+            Exhausted(maximum) => return Ok(PyErr::from_value(exhausted.call1((maximum, used))?)),
+            ReviewExhausted => (429, "Independent verification call budget is exhausted"),
+            Reserved => (
+                429,
+                "Remaining model calls are reserved for independent verification",
+            ),
+        };
+        Ok(PyErr::from_value(http.call1((code, message))?))
+    };
+    let (configured, ceiling) = limits;
+    if !configured.is_exact_instance_of::<PyInt>() {
+        return Err(reject(Invalid)?);
+    }
+    let available =
+        match super::sampling_limit(configured.extract().unwrap_or_default(), ceiling, used) {
+            Ok(n) => n,
+            Err(reason) => return Err(reject(reason)?),
+        };
+    let (calls, cost): (Obj<'_>, Obj<'_>) = review_reserve.call1((metadata,))?.extract()?;
+    let promised = verification && dict_field!(metadata, "verification_budget").is_truthy()?;
+    if let Err(reason) = super::protect_review(
+        available,
+        calls.extract().unwrap_or(usize::MAX),
+        verification,
+        promised,
+    ) {
+        return Err(reject(reason)?);
+    }
+    Ok(cost)
 }
 
 /// Retain only authorized, completed read-only responses. A terminal reread
@@ -602,6 +569,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MODEL_TERMINAL_STATES",
         pyo3::types::PyFrozenSet::new(m.py(), super::TERMINAL_STATES)?,
     )?;
+    m.add("MODEL_CALL_LIMIT", super::MODEL_CALL_LIMIT)?;
+    m.add_function(wrap_pyfunction!(reserve_sample, m)?)?;
     m.add_function(wrap_pyfunction!(admit_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_completion, m)?)?;
     m.add_function(wrap_pyfunction!(normal_finish_reason, m)?)?;

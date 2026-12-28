@@ -208,27 +208,87 @@ fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String
     invalid(format!("计划依赖或条件边形成环: {path}"))
 }
 
-/// Plan identity and node ID are checked by the owning repository. Compare
-/// the four mutable call fields without JSON coercion or a second parameter copy.
+/// Persisted records are Python model attributes or fields of original JSON.
+/// Missing required attributes must never compare equal as two null values.
+pub trait Record: crate::context::View {
+    fn attribute(&self, key: &'static str) -> Result<Option<Self>, Self::Error>;
+    fn dictionary(&self) -> Result<bool, Self::Error> {
+        Ok(self.is_object())
+    }
+    fn different(&self, other: &Self) -> Result<bool, Self::Error> {
+        Ok(!self.same(other)?)
+    }
+    fn matches_id(&self, id: &str) -> Result<bool, Self::Error> {
+        Ok(self.string() == Some(id))
+    }
+    fn identical(&self, other: &Self) -> bool;
+}
+
+impl Record for &serde_json::Value {
+    fn attribute(&self, key: &'static str) -> Result<Option<Self>, Self::Error> {
+        crate::context::View::get(self, key)
+    }
+    fn identical(&self, other: &Self) -> bool {
+        std::ptr::eq(*self, *other)
+    }
+}
+
 #[cfg(feature = "python")]
-#[pyfunction]
-pub(crate) fn same_planned_call(
-    node: &Bound<'_, PyAny>,
-    step: &Bound<'_, PyAny>,
-) -> PyResult<bool> {
-    let py = node.py();
-    for key in [
-        intern!(py, "tool_id"),
-        intern!(py, "action"),
-        intern!(py, "params"),
-        intern!(py, "depends_on"),
-    ] {
-        let (a, b) = (node.getattr(key)?, step.getattr(key)?);
-        if !a.is(&b) && !a.eq(b)? {
+impl Record for Bound<'_, PyAny> {
+    #[inline(always)]
+    fn attribute(&self, key: &'static str) -> PyResult<Option<Self>> {
+        macro_rules! fields {
+            ($($name:ident)+) => { match key {
+                $(stringify!($name)=>self.getattr(intern!(self.py(),stringify!($name))),)+
+                _=>self.getattr(key)
+            }}
+        }
+        fields!(step_id node_id action tool_id params depends_on status output risk idempotent
+                read_only call_id metadata run_id employee_id message)
+        .map(Some)
+    }
+    fn dictionary(&self) -> PyResult<bool> {
+        self.cast::<PyDict>()?;
+        Ok(true)
+    }
+    fn different(&self, other: &Self) -> PyResult<bool> {
+        self.ne(other)
+    }
+    fn matches_id(&self, id: &str) -> PyResult<bool> {
+        self.eq(id)
+    }
+    fn identical(&self, other: &Self) -> bool {
+        self.is(other)
+    }
+}
+
+macro_rules! required {
+    ($obj:expr,$key:expr) => {
+        match $obj.attribute($key)? {
+            Some(value) => value,
+            None => return Ok(false),
+        }
+    };
+}
+pub(crate) use required;
+
+pub fn same_call<R: Record>(node: &R, step: &R) -> Result<bool, R::Error> {
+    for key in ["tool_id", "action", "params", "depends_on"] {
+        let (a, b) = (required!(node, key), required!(step, key));
+        if !a.identical(&b) && !a.same(&b)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn same_planned_call<'py>(
+    node: &Bound<'py, PyAny>,
+    step: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    same_call(node, step)
 }
 
 /// Index once and require a one-to-one binding. A duplicate persisted step
@@ -287,63 +347,87 @@ pub(crate) fn plan_approvals<'py>(
     Ok(Some(ids))
 }
 
-#[cfg(feature = "python")]
-#[pyfunction]
-pub(crate) fn can_replay_interrupted_read(
-    step: &Bound<'_, PyAny>,
-    spec: &Bound<'_, PyAny>,
-) -> PyResult<bool> {
-    let py = step.py();
-    let safe = intern!(py, "idempotent");
-    let risk = intern!(py, "risk");
-    Ok(step.getattr(safe)?.is_truthy()?
-        && !spec.is_none()
-        && spec.getattr(safe)?.is_truthy()?
-        && spec.getattr(intern!(py, "read_only"))?.is_truthy()?
-        && step.getattr(risk)?.eq("low")?
-        && spec.getattr(risk)?.eq("low")?)
+pub fn can_replay<R: Record>(step: &R, spec: &R) -> Result<bool, R::Error> {
+    Ok(required!(step, "idempotent").truthy()?
+        && !spec.is_null()
+        && required!(spec, "idempotent").truthy()?
+        && required!(spec, "read_only").truthy()?
+        && required!(step, "risk").equals("low")?
+        && required!(spec, "risk").equals("low")?)
 }
 
-/// The Codex retry path reviews the actual retry authority. Here an untouched
-/// successor can only re-enter its own approval flow. It inherits no grant.
+/// A verified frontier admits untouched work to its own approval flow. It
+/// does not confer a previous step's permission on a retry.
+pub fn allowed<R: Record>(
+    node: &R,
+    step: &R,
+    spec: &R,
+    needs_approval: impl FnOnce(R) -> Result<bool, R::Error>,
+    frontier: bool,
+    approved: &str,
+    checkpoint: &str,
+) -> Result<bool, R::Error> {
+    if spec.is_null() {
+        return Ok(false);
+    }
+    let status = required!(step, "status");
+    let pending = status.equals("pending")?;
+    let grade = required!(step, "risk");
+    if frontier
+        && pending
+        && required!(node, "risk").same(&grade)?
+        && grade.same(&required!(spec, "risk"))?
+    {
+        let frozen = required!(step, "idempotent");
+        if required!(node, "idempotent").same(&frozen)?
+            && frozen.same(&required!(spec, "idempotent"))?
+        {
+            return Ok(true);
+        }
+    }
+    if grade.equals("high")? {
+        let id = required!(step, "step_id");
+        return Ok(
+            (!approved.is_empty() && pending && id.matches_id(approved)?)
+                || (!checkpoint.is_empty()
+                    && (pending || status.equals("running")?)
+                    && id.matches_id(checkpoint)?),
+        );
+    }
+    Ok(!needs_approval(required!(node, "node_id"))?
+        && (pending || status.equals("running")? || status.equals("failed")?)
+        && required!(node, "idempotent").truthy()?
+        && required!(node, "risk").same(&grade)?
+        && can_replay(step, spec)?)
+}
 #[cfg(feature = "python")]
 #[pyfunction]
-pub(crate) fn continuation_allowed(
-    node: &Bound<'_, PyAny>,
-    step: &Bound<'_, PyAny>,
-    spec: &Bound<'_, PyAny>,
-    approvals: &Bound<'_, PySet>,
+pub(crate) fn can_replay_interrupted_read<'py>(
+    step: &Bound<'py, PyAny>,
+    spec: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    can_replay(step, spec)
+}
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn continuation_allowed<'py>(
+    node: &Bound<'py, PyAny>,
+    step: &Bound<'py, PyAny>,
+    spec: &Bound<'py, PyAny>,
+    approvals: &Bound<'py, PySet>,
     frontier: bool,
     approved: &str,
     checkpoint: &str,
 ) -> PyResult<bool> {
-    if spec.is_none() {
-        return Ok(false);
-    }
-    let py = step.py();
-    let risk = intern!(py, "risk");
-    let idem = intern!(py, "idempotent");
-    let status = step.getattr(intern!(py, "status"))?;
-    let pending = status.eq("pending")?;
-    let grade = step.getattr(risk)?;
-    if frontier && pending && node.getattr(risk)?.eq(&grade)? && grade.eq(spec.getattr(risk)?)? {
-        let frozen = step.getattr(idem)?;
-        if node.getattr(idem)?.eq(&frozen)? && frozen.eq(spec.getattr(idem)?)? {
-            return Ok(true);
-        }
-    }
-    if grade.eq("high")? {
-        let id = step.getattr(intern!(py, "step_id"))?;
-        return Ok((!approved.is_empty() && pending && id.eq(approved)?)
-            || (!checkpoint.is_empty()
-                && (pending || status.eq("running")?)
-                && id.eq(checkpoint)?));
-    }
-    Ok(!approvals.contains(node.getattr(intern!(py, "node_id"))?)?
-        && (pending || status.eq("running")? || status.eq("failed")?)
-        && node.getattr(idem)?.is_truthy()?
-        && node.getattr(risk)?.eq(grade)?
-        && can_replay_interrupted_read(step, spec)?)
+    allowed(
+        node,
+        step,
+        spec,
+        |id| approvals.contains(id),
+        frontier,
+        approved,
+        checkpoint,
+    )
 }
 
 /// Compare frozen calls before live authorization. Compare policy only after

@@ -29,8 +29,7 @@ mod condense;
 #[cfg(feature = "python")]
 mod configuration;
 pub mod context;
-#[cfg(feature = "python")]
-mod continuation;
+pub mod continuation;
 pub mod contract_samples;
 #[cfg(feature = "python")]
 mod cost;
@@ -91,8 +90,7 @@ pub mod provider;
 #[cfg(feature = "python")]
 mod quality;
 pub mod queue;
-#[cfg(feature = "python")]
-mod queue_state;
+pub mod queue_state;
 pub mod recall;
 #[cfg(feature = "python")]
 mod record;
@@ -113,13 +111,11 @@ pub mod schedule;
 mod schema;
 #[cfg(feature = "python")]
 mod selection;
-#[cfg(feature = "python")]
-mod stale;
+pub mod stale;
 pub mod step;
 mod stream;
 pub mod stuck;
-#[cfg(feature = "python")]
-mod subtasks;
+pub mod subtasks;
 #[cfg(feature = "python")]
 mod surface;
 pub mod task;

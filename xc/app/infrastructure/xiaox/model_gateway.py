@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
+from xcagi_core import MODEL_CALL_LIMIT as _MODEL_CALL_ABSOLUTE_LIMIT
 from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL_STATES
 from xcagi_core import (
     EventSequence,
@@ -39,6 +40,7 @@ from xcagi_core import (
     model_requests_unsettled,
     prepare_provider_request,
     provider_identity,
+    reserve_sample,
     response_usage,
     retain_model_response,
 )
@@ -113,8 +115,6 @@ def model_request_timeout_seconds() -> float:
     """Upstream wait budget for one model request; the turn deadline still clamps it."""
     return max(30.0, _timeout("request", 300.0))
 
-
-_MODEL_CALL_ABSOLUTE_LIMIT = 1000
 
 
 def model_call_ceiling() -> int:
@@ -331,23 +331,11 @@ def _claim(
                 {} if verification_job or inventory_job
                 else admit_sampling(metadata, prepared_body, canonical_digest, HTTPException)
             )
-            configured_calls = config.get("max_model_calls", route.max_model_calls)
-            if (
-                type(configured_calls) is not int
-                or not 0 < configured_calls <= _MODEL_CALL_ABSOLUTE_LIMIT
-            ):
-                raise HTTPException(409, "Task model-call limit is invalid")
-            maximum_calls = min(configured_calls, model_call_ceiling())
-            if len(calls) >= maximum_calls:
-                raise _ModelCallLimitReached(maximum_calls, len(calls))
-            reserved_calls, reserved_cost = verification_reserve(metadata)
-            if verification_job:
-                if metadata.get("verification_budget") and reserved_calls <= 0:
-                    raise HTTPException(429, "Independent verification call budget is exhausted")
-            elif len(calls) + reserved_calls >= maximum_calls:
-                raise HTTPException(
-                    429, "Remaining model calls are reserved for independent verification"
-                )
+            reserved_cost = reserve_sample(
+                metadata,
+                (config.get("max_model_calls", route.max_model_calls), model_call_ceiling()),
+                bool(verification_job), verification_reserve, HTTPException, _ModelCallLimitReached,
+            )
             from app.application.agent_orchestrator.subtask_contracts import (
                 recorded_budget_units,
                 unaccounted_child_budget,

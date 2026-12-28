@@ -4,6 +4,9 @@ Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
 XCAGI compared core/src/{session/turn,context_manager/normalize,tools/handlers/mod}.rs
 and app-server/src/request_processors/token_usage_replay.rs. The gateway pairs the
 original proposals before admitting another sample and owns usage accounting.
+XCAGI compared protocol/src/models.rs, core/src/client.rs and core/src/agent/types.rs
+for portable history, resumption and worker release. Host approvals, independent
+review slots and evidence checks remain scoped to the original task.
 XCAGI uses the scoped permission profiles and native exec and patch handlers in
 core/src/config/permissions.rs and core/src/tools/handlers/{unified_exec,apply_patch}.rs.
 XCAGI adapted employee dispatch, thread ownership and waiting semantics from
