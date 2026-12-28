@@ -1,9 +1,33 @@
+import pytest
+
 from app.application.wechat_reception import build_wechat_prompt, clean_wechat_reply, generate_reply
+
+
+def test_validate_moment_request(tmp_path):
+    from app.application.wechat_reception import validate_moment_request
+
+    img = tmp_path / "a.png"
+    img.write_bytes(b"\x89PNG\r\n")
+    spec = validate_moment_request({"text": "  你好  ", "images": [str(img)], "visibility": "private"})
+    assert spec == {"text": "你好", "images": [str(img.resolve())], "visibility": "private", "file_keys": []}
+    assert validate_moment_request({"text": "默认公开"})["visibility"] == "public"
+
+    for bad in (
+        {"text": "x", "visibility": "friends"},
+        {"text": ""},
+        {"images": ["a.pdf"], "text": "图"},
+        {"images": [str(tmp_path / "missing.png")], "text": "图"},
+        {"text": "x", "images": [str(img)] * 10},
+        {"text": "x" * 1801},
+    ):
+        with pytest.raises(ValueError):
+            validate_moment_request(bad)
 
 
 def test_prompt_and_clean_reply():
     p = build_wechat_prompt("张三", "在吗", ["对方: 你好", "我: 在"], False)
     assert "张三" in p and "在吗" in p and "微信好友" in p
+    assert "收钱" in p and "发钱" in p and "已收款/已到账" in p
     assert clean_wechat_reply("```\n你好呀！  \n```") == "你好呀！"
 
 

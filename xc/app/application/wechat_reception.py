@@ -118,12 +118,54 @@ async def campus_outbox_ack(context: dict[str, Any], body: dict[str, Any]) -> di
     )
 
 
+MOMENT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif"}
+
+
+def validate_moment_request(body: dict[str, Any]) -> dict[str, Any]:
+    """校验朋友圈发布参数：可见范围只允许 private/public，图片限定格式与已存在文件。"""
+    from pathlib import Path
+
+    text = str(body.get("text") or body.get("caption") or "").strip()
+    if len(text) > 1800:
+        raise ValueError("朋友圈文案过长（上限 1800 字）")
+    visibility = str(body.get("visibility") or "public").strip().lower()
+    if visibility not in ("private", "public"):
+        raise ValueError("visibility 仅支持 private（仅自己可见）或 public（公开）")
+    raw_images = body.get("images") if isinstance(body.get("images"), list) else body.get("image_paths")
+    raw_images = raw_images if isinstance(raw_images, list) else []
+    if len(raw_images) > 9:
+        raise ValueError("朋友圈图片最多 9 张")
+    images: list[str] = []
+    for item in raw_images:
+        p = Path(str(item or "").strip()).expanduser()
+        if not p.name or p.suffix.lower() not in MOMENT_IMAGE_EXTS:
+            raise ValueError(f"非支持的朋友圈图片格式：{item}")
+        if not p.is_file():
+            raise ValueError(f"图片文件不存在：{item}")
+        images.append(str(p.resolve()))
+    keys = [str(k) for k in body.get("file_keys", []) if str(k).strip()] if isinstance(body.get("file_keys"), list) else []
+    if not text and not images and not keys:
+        raise ValueError("朋友圈文案与图片不能同时为空")
+    return {"text": text, "images": images, "visibility": visibility, "file_keys": keys}
+
+
 async def campus_control(request: Any, context: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     uid = int(context.get("user_id") or 0)
     op = str(body.get("op") or "status").strip()
     mod = _campus_module()
     if op == "status":
         return await asyncio.to_thread(mod.status_snapshot, uid)
+    if op == "post_moment":
+        try:
+            spec = validate_moment_request(body)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return await asyncio.to_thread(
+            mod.queue_moment, uid, spec["text"], spec["images"], spec["visibility"], spec["file_keys"]
+        )
+    if op == "moment_status":
+        item_id = str(body.get("id") or body.get("item_id") or "")
+        return await asyncio.to_thread(mod.moment_status, uid, item_id)
     if op == "queue_message":
         return await asyncio.to_thread(
             mod.queue_message,
@@ -173,6 +215,8 @@ def build_wechat_prompt(contact: str, message: str, history: list[str], is_group
         f"{history_block}对方最新发来：{message[:_MAX_MESSAGE]}\n\n"
         "请用自然、真诚的中文口语直接回复对方（1到3句，不要Markdown、不要代码块、不要解释你是模型，"
         "只输出要发给对方的那句话）。这里只做聊天对话，不要执行电脑操作，也不要调用有副作用的工具。"
+        "涉及转账/红包/收付款时严格区分对方付给我们（收钱）与我们付给对方（发钱），只说上下文和最新消息里明确出现的金额与状态，"
+        "没有明确写「已收款/已到账」时绝不可声称钱已到账。"
     )
 
 

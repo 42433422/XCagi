@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -322,6 +323,8 @@ async def handle_wechat_turn(
     brief = _state_brief(user_id)
     hist_txt = _format_history(user_id, contact, screen_history)
     sys_prompt = pack_system_prompt()
+    me = store.parse_money_event(message, role=role)
+    money_block = store.money_prompt_block(me, contact) if me else ""
 
     if role == "client":
         task_prompt = (
@@ -354,11 +357,15 @@ async def handle_wechat_turn(
             '- cover_updates: object，老板明确给出客户这单实习报告的封面信息时才填（name/student_id/class_name/group/advisor），老板本人的私人信息不要填进实习封面。\n'
             '- run_deliverables: boolean，老板要求重新生成/重新做一套/按新封面重出时 true。\n'
             '- deliver_client_after_gen: boolean，重新生成后是否直接发给客户（老板要求发给客户时 true）。\n'
+            '- post_moment: object|null，老板明确要求发朋友圈时才填 {"text":"朋友圈文案","file_keys":[],"visibility":"public"}'
+            '（老板没明说公开/私密时默认 public，老板说仅自己可见/测试用 private；file_keys 只放图片类交付文件 key），不发圈填 null。\n'
             '- remember: string[]，需要记住的老板指示（0到3条）。\n'
             "注意：如果老板只是普通聊天或问进展，如实简短回答即可；老板说「你先别发」「暂停」这类指令时记住并停止主动外发建议（系统仍受老板控制）。\n"
             '若本轮 send_files_to_boss 非空（本轮会随消息一起发文件给老板），reply 里说“发您了/给您发过去”，不要矛盾地说“已经发过了”。\n'
             "只输出纯 JSON 对象，不要加 ```json 代码块围栏，也不要输出任何 JSON 以外的说明文字。"
         )
+    if money_block:
+        task_prompt += "\n\n" + money_block
 
     def _clean_reply_candidate(raw: Any) -> dict[str, Any] | None:
         s = str(raw or "").strip()
@@ -397,6 +404,7 @@ async def handle_wechat_turn(
         store.record_note(user_id, contact, f"AI处理异常（已拦截不外发标签内容）：{last_err or '返回为空'}")
         return {"queued": False, "reason": f"校园业务员模型处理未完成：{last_err[:80]}", "llm_error": True}
 
+    data, money_report = store.guard_money_decision(data, me, contact, role, message)
     store.record_incoming(user_id, contact, message)
 
     if data.get("remember"):
@@ -410,6 +418,7 @@ async def handle_wechat_turn(
         store.apply_cover_updates(user_id, cover_updates)
 
     queued: list[str] = []
+    moment_ids: list[str] = []
     if role == "client":
         sfiles = data.get("send_files")
         if sfiles is True:
@@ -423,7 +432,13 @@ async def handle_wechat_turn(
             if r.get("id"):
                 queued.append(r["id"])
         b_report = str(data.get("boss_report") or "").strip()
-        if b_report and len(b_report) >= 6 and not store.get_notified(user_id, "last_client_boss_report", 600):
+        if money_report:
+            mkey = "money_boss_report:" + hashlib.sha1(money_report.encode("utf-8")).hexdigest()[:16]
+            if not store.get_notified(user_id, mkey, 3600):
+                rb = store.enqueue_outbox(user_id, boss_target, f"【校园业务员资金核对】{money_report}", [], source="wechat_money_boss_report")
+                if rb.get("ok") and not rb.get("deduped"):
+                    store.mark_notified(user_id, mkey, time.time())
+        elif b_report and len(b_report) >= 6 and not store.get_notified(user_id, "last_client_boss_report", 600):
             rb = store.enqueue_outbox(user_id, boss_target, f"【校园业务员汇报】客户{client_target}进展：{b_report}", [], source="wechat_boss_report")
             if rb.get("ok") and not rb.get("deduped"):
                 store.mark_notified(user_id, "last_client_boss_report", time.time())
@@ -460,8 +475,17 @@ async def handle_wechat_turn(
                 redeliver_cover=bool(cover_updates),
                 background=True,
             )
+        pm = data.get("post_moment")
+        if isinstance(pm, dict):
+            pm_vis = str(pm.get("visibility") or "public")
+            rm = store.enqueue_moment(
+                user_id, str(pm.get("text") or ""), None, pm_vis,
+                [str(k) for k in pm["file_keys"]] if isinstance(pm.get("file_keys"), list) else None,
+            )
+            if rm.get("ok") and rm.get("id"):
+                moment_ids.append(rm["id"])
 
-    return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role}
+    return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role, "moment_ids": moment_ids}
 
 
 async def chat_reply(user_id: int, message: str, llm: LlmFn) -> dict[str, Any]:
