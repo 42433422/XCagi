@@ -22,6 +22,30 @@ from tests.fixtures.xiaox_goal_review import review as review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 
+def _freeze_goals(verifier, kind, *sources, **contract_options):
+    run = verifier.run
+    run.metadata["runtime_goal_contract"] = build_goal_contract(run, **contract_options)
+    targets = sources or (run.message,)
+    verifier.freeze(*({"source": source, "kind": kind} for source in targets))
+    verifier.rows = []
+
+
+def _review_payload(request):
+    envelope = json.loads(request.content)
+    return json.loads(envelope["input"][1]["content"])
+
+
+def _refresh_digest(report):
+    report["report_digest"] = canonical_digest(
+        {key: value for key, value in report.items() if key != "report_digest"}
+    )
+
+
+def _verify_goals(verifier, *goals, **options):
+    verifier.replies = [response(review(*goals, **options))]
+    return verifier.verify()
+
+
 def test_review_evidence_keeps_business_facts_without_duplicate_transport_metadata():
     row = {
         "evidence_id": "child-1",
@@ -87,6 +111,13 @@ def test_review_evidence_keeps_business_facts_without_duplicate_transport_metada
     assert len(serialized) < len(json.dumps(row, ensure_ascii=False))
 
 
+def _review_reply(verifier, message, output, *, kind="reply"):
+    verifier.run.message = message
+    _freeze_goals(verifier, "reply")
+    verifier.output = output
+    return _verify_goals(verifier, goal(message, kind=kind, evidence_ids=["response"]))
+
+
 @pytest.mark.parametrize(
     ("deliverable", "kind", "accepted"),
     [
@@ -101,17 +132,11 @@ def test_planned_actions_are_bound_to_the_requested_deliverable(
     verifier, trusted_actor, deliverable, kind, accepted
 ):
     verifier.run.metadata["runtime_context"] = trusted_actor(user_id=71, tenant_id=7).context
-    verifier.run.message = "写出库存盘点方案"
     if deliverable:
         verifier.run.metadata["runtime_requested_deliverable"] = deliverable
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.output = "按仓位列清单，逐项记录实点数，比较账面数并复核差异。"
-    verifier.rows = []
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind=kind, evidence_ids=["response"])))
-    ]
-    report = verifier.verify()
+    report = _review_reply(
+        verifier, "写出库存盘点方案", "按仓位列清单，逐项记录实点数，比较账面数并复核差异。", kind=kind
+    )
     assert report["accepted"] is accepted
     assert verifier.classify(report)[1]["business_completed"] is False
 
@@ -122,13 +147,11 @@ def test_manual_plan_routes_are_bound_to_frozen_display_context(verifier, truste
     verifier.run.message = "给我查看待办列表的能力方案"
     verifier.run.metadata["runtime_requested_deliverable"] = "action_plan"
     entry = {"id": "pending", "kind": "page", "label": "待办", "breadcrumb": ["工作台"]}
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
-        verifier.run, context_evidence=[{"source": "desktop_navigation", "entries": [entry]}]
+    _freeze_goals(
+        verifier, "planned_action", context_evidence=[{"source": "desktop_navigation", "entries": [entry]}]
     )
-    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
     path = "设置 → 待办" if variant == "different_path" else "工作台 → 待办"
     verifier.output = f"从「{path}」查看当前账号的待办列表。只读，无需审批。"
-    verifier.rows = []
     reference = {
         **goal(
             verifier.run.message,
@@ -142,11 +165,9 @@ def test_manual_plan_routes_are_bound_to_frozen_display_context(verifier, truste
             }
         ],
     }
-    verifier.replies = [response(review(reference))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, reference)
     assert report["accepted"] is (variant == "visible"), report["feedback"]
-    body = json.loads(verifier.requests[0].content)
-    evidence = json.loads(body["input"][1]["content"])
+    evidence = _review_payload(verifier.requests[0])
     schema = evidence["output_schema"]["$defs"]
     assert evidence["desktop_navigation"] == [entry]
     assert "read" not in schema["GoalAssessment"]["properties"]["kind"]["enum"]
@@ -185,9 +206,7 @@ def test_business_plan_validates_current_contract_without_executing(
     if failure == "denied":
         verifier.run.metadata["xiaox_runtime"]["allowed_actions"] = ["customers.query"]
         verifier.run.metadata["runtime_allowed_actions"] = ["customers.query"]
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
-    verifier.rows = []
+    _freeze_goals(verifier, "planned_action")
     source = {
         **goal(verifier.run.message, kind="planned_action", evidence_ids=["response"]),
         "planned_calls": [
@@ -227,12 +246,10 @@ def test_business_plan_validates_current_contract_without_executing(
         )
     if failure == "quote":
         verifier.output = verifier.output.replace("customers.create", "customers.creates")
-    verifier.replies = [response(review(source))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, source)
     assert report["accepted"] is (not failure), report["feedback"]
     if failure == "denied":
-        envelope = json.loads(verifier.requests[0].content)
-        schema = json.loads(envelope["input"][1]["content"])["output_schema"]
+        schema = _review_payload(verifier.requests[0])["output_schema"]
         assert schema["$defs"]["PlannedToolCall"]["oneOf"] == [
             {"properties": {"tool_id": {"const": "customers"}, "action": {"enum": ["query"]}}}
         ]
@@ -247,9 +264,7 @@ def test_business_plan_validates_current_contract_without_executing(
         verifier.replies = [response(review(source))]
         assert verifier.verify()["accepted"] is False
         report.pop("plan_capabilities")
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        _refresh_digest(report)
         assert verifier.classify(report)[0] == "blocked"
 
 
@@ -276,9 +291,7 @@ def test_plan_catalog_auth_failure_preserves_unaccepted_receipt_without_model(
     verifier.run.metadata.update(
         runtime_context=context, runtime_requested_deliverable="action_plan"
     )
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "planned_action"})
-    verifier.rows = []
+    _freeze_goals(verifier, "planned_action")
     report = verifier.verify()
     assert report["accepted"] is False
     assert report["error_code"] == "permission_denied"
@@ -290,16 +303,12 @@ def test_plan_catalog_auth_failure_preserves_unaccepted_receipt_without_model(
 
 def test_all_original_goals_need_independent_receipts(verifier):
     verifier.rows = verifier.rows[:1]
-    verifier.replies = [
-        response(
-            review(
-                goal(),
-                goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
-                feedback="还没有second的查询回执",
-            )
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal(),
+        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
+        feedback="还没有second的查询回执",
+    )
     assert report["status"] == "needs_work" and not report["accepted"]
     state, result = verifier.classify(report)
     assert state == "blocked" and not result["business_completed"]
@@ -330,8 +339,7 @@ def test_verified_report_binds_all_goals_and_uses_only_scoped_gateway(verifier, 
 
 @pytest.mark.parametrize("mutation", ["params", "receipt", "child", "answer", "output", "report"])
 def test_old_report_cannot_cover_changed_evidence_or_answer(verifier, mutation):
-    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, goal(), goal("再查询second", goal_id="second"))
     if mutation == "params":
         verifier.rows[0]["params"]["target"] = "other"
     elif mutation == "receipt":
@@ -417,8 +425,7 @@ def test_claimed_verified_receipt_cannot_override_rejected_host_verification(ver
         "status": "inconclusive",
         "accepted": False,
     }
-    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
-    report = verifier.verify()
+    report = _verify_goals(verifier, goal(), goal("再查询second", goal_id="second"))
     assert report["status"] == "unavailable" and not report["accepted"]
     assert report["error_code"] == "goal_verification_invalid_gap"
     assert "缺少独立核验" in report["feedback"]
@@ -440,20 +447,13 @@ def test_unknown_effect_inside_completed_receipt_blocks_goal_success(verifier):
 
 def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
     verifier.run.message = "确认first，再确认second"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze(
-        {"source": "确认first", "kind": "write"}, {"source": "再确认second", "kind": "write"}
-    )
+    _freeze_goals(verifier, "write", "确认first", "再确认second")
     verifier.rows = [receipt("first", read_only=False)]
-    verifier.replies = [
-        response(
-            review(
-                goal("确认first", kind="write"),
-                goal("再确认second", goal_id="second", kind="write", evidence_ids=["child-first"]),
-            )
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal("确认first", kind="write"),
+        goal("再确认second", goal_id="second", kind="write", evidence_ids=["child-first"]),
+    )
     assert report["status"] == "unavailable" and "重用" in report["feedback"]
     assert report["error_code"] == "goal_verification_invalid_gap"
     assert verifier.classify(report)[0] == "blocked"
@@ -461,8 +461,7 @@ def test_one_write_receipt_cannot_complete_two_distinct_effects(verifier):
 
 def test_query_cannot_be_write_completion_and_extra_write_is_not_ignored(verifier):
     verifier.run.message = "确认first"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "write"})
+    _freeze_goals(verifier, "write")
     verifier.rows = [receipt("first")]
     verifier.replies = [response(review(goal("确认first", kind="write")))]
     assert not verifier.verify()["accepted"]
@@ -481,18 +480,10 @@ def test_known_failed_exploration_can_be_followed_by_verified_success(verifier):
 
 
 def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
-    verifier.run.message = "解释库存是什么意思"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.rows = []
-    verifier.output = "库存是当前持有的货物数量。"
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    report = verifier.verify()
+    report = _review_reply(verifier, "解释库存是什么意思", "库存是当前持有的货物数量。")
     assert report["mode"] == "reply" and report["accepted"]
     (request,) = verifier.requests
-    payload = json.loads(json.loads(request.content)["input"][1]["content"])
+    payload = _review_payload(request)
     assert payload["original_request"]["text"] == verifier.run.message
     assert payload["response"] == verifier.output
     assert verifier.classify(report, mode="business")[1]["reply_completed"]
@@ -500,41 +491,28 @@ def test_pure_reply_needs_no_tool_but_does_need_complete_review(verifier):
 
 
 def test_verifier_tells_model_to_merge_alternative_wording_into_one_reply_goal(verifier):
-    verifier.run.message = "每句以A开头；若用中文，可改为每句以同一汉字开头并注明。"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.rows = []
-    verifier.output = "以中文作答：以开头。"
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    assert verifier.verify()["accepted"]
-    rules = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])["rules"]
+    report = _review_reply(
+        verifier, "每句以A开头；若用中文，可改为每句以同一汉字开头并注明。",
+        "以中文作答：以开头。",
+    )
+    assert report["accepted"]
+    rules = _review_payload(verifier.requests[0])["rules"]
     assert any("替代" in rule for rule in rules)
 
 
 def test_verifier_treats_code_answer_without_file_request_as_reply(verifier):
-    verifier.run.message = (
-        "编写一个 Python 程序，读取某个目录下的所有文本文件，并返回出现次数最多的前 5 个单词。"
+    report = _review_reply(
+        verifier, "编写一个 Python 程序，读取某个目录下的所有文本文件，并返回出现次数最多的前 5 个单词。",
+        "```python\nfrom collections import Counter\n```",
     )
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.rows = []
-    verifier.output = "```python\nfrom collections import Counter\n```"
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    assert verifier.verify()["accepted"]
-    rules = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])["rules"]
+    assert report["accepted"]
+    rules = _review_payload(verifier.requests[0])["rules"]
     assert any("代码块本身就是交付" in rule for rule in rules)
 
 
 def test_unmet_goal_is_named_in_verification_feedback(verifier):
     verifier.rows = []
-    verifier.replies = [
-        response(review(goal("查询first", kind="reply", status="unmet", evidence_ids=[])))
-    ]
-    report = verifier.verify()
+    report = _verify_goals(verifier, goal("查询first", kind="reply", status="unmet", evidence_ids=[]))
     assert not report["accepted"]
     assert "first" in report["feedback"]
 
@@ -548,10 +526,7 @@ def test_kind_downgrade_without_an_original_obligation_cannot_request_id_repair(
         first["goal_id"] = verifier.run.metadata["runtime_goal_contract"]["obligations"]["goals"][
             0
         ]["goal_id"]
-    verifier.replies = [
-        response(review(first, goal("再查询second", evidence_ids=["child-second"])))
-    ]
-    report = verifier.verify()
+    report = _verify_goals(verifier, first, goal("再查询second", evidence_ids=["child-second"]))
     assert not report["accepted"]
     assert "goal_obligation_kind_changed" in report["feedback"]
     assert len(verifier.requests) == 1
@@ -560,10 +535,10 @@ def test_kind_downgrade_without_an_original_obligation_cannot_request_id_repair(
 def test_blocked_goal_review_diagnostics_are_not_chat_copy(verifier):
     from app.application.agent_runtime.chat import runtime_chat_payload
 
-    verifier.replies = [
-        response(review(goal(status="unmet", evidence_ids=[]), feedback="memory-private-test"))
-    ]
-    status, result = verifier.classify(verifier.verify())
+    report = _verify_goals(
+        verifier, goal(status="unmet", evidence_ids=[]), feedback="memory-private-test"
+    )
+    status, result = verifier.classify(report)
     assert status == "blocked"
     assert "memory-private-test" in result["verification_feedback"]
     result["failure_reason"] = result["verification_feedback"]
@@ -575,16 +550,11 @@ def test_blocked_goal_review_diagnostics_are_not_chat_copy(verifier):
 
 def test_verifier_instructs_model_to_treat_text_requirements_as_reply_goals(verifier):
     verifier.run.message = "解释库存。每段以同一个字开头。"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze(
-        {"source": "解释库存", "kind": "reply"}, {"source": "每段以同一个字开头", "kind": "reply"}
-    )
-    verifier.rows = []
+    _freeze_goals(verifier, "reply", "解释库存", "每段以同一个字开头")
     verifier.output = "库：库存是当前持有的货物数量。\n\n库：入库会增加库存。"
 
     def evaluate_instructions(request):
-        messages = json.loads(request.content)["input"]
-        rules = json.loads(messages[1]["content"])["rules"]
+        rules = _review_payload(request)["rules"]
         is_reply_constraint = any("仅约束回复正文" in rule for rule in rules)
         verifier.replies.append(
             response(
@@ -636,16 +606,13 @@ def test_bound_business_objective_cannot_pass_without_receipt(verifier, kind):
 
 
 def test_report_revalidation_rejects_tampered_verdict(verifier):
-    verifier.replies = [
-        response(
-            review(goal(), goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]))
-        )
-    ]
-    report = verifier.verify()
-    report["status"], report["accepted"] = "verified", True
-    report["report_digest"] = canonical_digest(
-        {key: value for key, value in report.items() if key != "report_digest"}
+    report = _verify_goals(
+        verifier,
+        goal(),
+        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
     )
+    report["status"], report["accepted"] = "verified", True
+    _refresh_digest(report)
     coverage = goal_report_coverage(
         verifier.run.metadata["runtime_goal_contract"], verifier.rows, verifier.output, [], report
     )
@@ -663,17 +630,13 @@ def test_report_revalidation_rejects_tampered_verdict(verifier):
 def test_non_attachment_review_veto_blocks_completion_and_delivery(
     verifier, disposition, feedback, accepted
 ):
-    verifier.replies = [
-        response(
-            review(
-                goal(),
-                goal("再查询second", goal_id="second"),
-                feedback=feedback,
-                feedback_disposition=disposition,
-            )
-        )
-    ]
-    report = verifier.verify()
+    report = _verify_goals(
+        verifier,
+        goal(),
+        goal("再查询second", goal_id="second"),
+        feedback=feedback,
+        feedback_disposition=disposition,
+    )
     assert report["accepted"] is accepted
     assert verifier.classify(report)[0] == ("completed" if accepted else "blocked")
     if not accepted:
@@ -682,9 +645,7 @@ def test_non_attachment_review_veto_blocks_completion_and_delivery(
 
         # Previously accepted reports must not bypass the same delivery fence.
         report["status"], report["accepted"] = "verified", True
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        _refresh_digest(report)
     coverage = goal_report_coverage(
         verifier.run.metadata["runtime_goal_contract"], verifier.rows, verifier.output, [], report
     )
@@ -692,17 +653,9 @@ def test_non_attachment_review_veto_blocks_completion_and_delivery(
 
 
 def test_optional_reply_branches_are_one_goal_not_two_required_operations(verifier):
-    verifier.run.message = "用英文解释库存；若用中文作答，可改为给出中文定义"
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
-    verifier.rows = []
-    verifier.output = "Inventory is the goods held by a business."
-    verifier.replies = [
-        response(review(goal(verifier.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    report = verifier.verify()
+    report = _review_reply(verifier, "用英文解释库存；若用中文作答，可改为给出中文定义", "Inventory is the goods held by a business.")
     assert report["accepted"] and report["mode"] == "reply"
-    payload = json.loads(json.loads(verifier.requests[0].content)["input"][1]["content"])
+    payload = _review_payload(verifier.requests[0])
     assert any("二选一" in rule and "任一" in rule for rule in payload["rules"])
 
 

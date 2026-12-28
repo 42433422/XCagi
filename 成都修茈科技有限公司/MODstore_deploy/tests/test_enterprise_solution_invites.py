@@ -19,7 +19,6 @@ from modstore_server.db.identity import LandingContactSubmission, User
 from modstore_server.production_line_business import create_prospect_requirement
 from modstore_server.solution_reception import CUSTOMER, PARTNER
 from modstore_server.solution_reception import router as intake_router
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 ROOT = "/api/enterprise-solutions"
 SUBJECT = "test-enterprise-1"

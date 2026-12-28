@@ -18,6 +18,7 @@ from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.fixtures.xiaox_qualification import synthetic_qualification
 from tests.test_application.test_model_original_receipt_reconciliation import (
+    _mock_reads,
     _original_billing_receipt,
 )
 
@@ -153,7 +154,6 @@ def test_worker_resumes_only_after_original_checkpoint_response(
     assert enqueue_pending_goal_verifications(repository=state.repository) == 0
 
     reads = []
-    real_client = httpx.Client
 
     def read(request):
         assert request.method == "GET" and request.url.path.endswith(
@@ -182,14 +182,12 @@ def test_worker_resumes_only_after_original_checkpoint_response(
         )
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(
-            "app.application.agent_runtime.configuration._account_connection",
-            lambda owner: Connection(
+        _mock_reads(
+            scoped,
+            read,
+            connection=lambda owner: Connection(
                 route.base_url.removesuffix("/v1"), "fixture-session", None, 5
             ),
-        )
-        scoped.setattr(
-            httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(read), **kw)
         )
         settled = refresh_xiaox_receipts(stopped, repository=state.repository)
         refresh_xiaox_receipts(settled, repository=state.repository)
@@ -231,15 +229,11 @@ def test_worker_resumes_only_after_original_checkpoint_response(
     missing.metadata.pop(job_key)
     drifted = copy.deepcopy(queued)
     drifted.metadata["_xiaox_queued_request"]["request_key"] = "unrelated"
-    for changed in (missing, drifted):
-        with pytest.raises(XiaoxBindingError):
-            queued_checkpoint_source(changed, verification_only=False)
-    if verification_only:
-        with pytest.raises(XiaoxBindingError):
-            queued_checkpoint_source(queued, verification_only=False)
-    else:
-        changed = copy.deepcopy(queued)
-        changed.metadata["runtime_goal_contract"]["request"]["review_at_delivery"] = True
+    wrong_mode = queued
+    if not verification_only:
+        wrong_mode = copy.deepcopy(queued)
+        wrong_mode.metadata["runtime_goal_contract"]["request"]["review_at_delivery"] = True
+    for changed in (missing, drifted, wrong_mode):
         with pytest.raises(XiaoxBindingError):
             queued_checkpoint_source(changed, verification_only=False)
     finished = state.drain(run_id)
@@ -257,3 +251,69 @@ def test_worker_resumes_only_after_original_checkpoint_response(
     assert (
         len([call for call in finished.llm_calls if call.call_id == lost["client_request_id"]]) == 1
     )
+
+
+@pytest.mark.parametrize("broken", ["runtime_attempt", "lifecycle", "progress"])
+def test_malformed_original_evidence_cannot_release_review(broken):
+    from types import SimpleNamespace
+
+    from app.infrastructure.xiaox.model_checkpoint import settled_model_checkpoint
+
+    call = {"purpose": "verification", "gateway_kind": "market", "receipt_endpoint": "fixture"}
+    job = {"batch_checkpoint": {}, "progress": {"batch_id": "batch-0"}}
+    call["verification_batch_id"] = "batch-0"
+    runtime = {"runtime_attempt": {"turn_id": "original"}, "model_requests": {"id": call}}
+    if broken == "progress":
+        runtime.pop("runtime_attempt")
+        job[broken] = "invalid"
+    else:
+        runtime[broken] = "invalid"
+    parent = SimpleNamespace(
+        metadata={"xiaox_runtime": runtime, JOB_KEY: job},
+        final_output={"xiaox_result": {"pending_model_checkpoint": "id"}},
+    )
+    with pytest.raises(AttributeError, match="get"):
+        settled_model_checkpoint(parent, [], "id")
+
+
+@pytest.mark.parametrize("field", ["_xiaox_queued_request", "runtime_requests", JOB_KEY])
+def test_damaged_queue_mapping_cannot_become_an_unmarked_wakeup(field):
+    from types import SimpleNamespace
+
+    from app.infrastructure.xiaox.model_checkpoint import queued_checkpoint_source
+
+    pin = {"model_checkpoint_request_id": "original", "state": "queued"}
+    meta = {
+        "_xiaox_queued_request": {**pin, "request_key": "key"},
+        "runtime_current_request_key": "key",
+        "runtime_requests": {"key": {**pin, "source": "independent_goal_verification", "digest": "job"}},
+        JOB_KEY: {"job_id": "job"},
+    }
+    parent = SimpleNamespace(metadata=meta)
+    assert queued_checkpoint_source(parent, verification_only=True) == "independent_goal_verification"
+    meta[field] = "damaged"
+    with pytest.raises(AttributeError, match="get"):
+        queued_checkpoint_source(parent, verification_only=True)
+
+
+def test_damaged_recovery_count_and_terminal_evidence_fail_only_when_consulted():
+    from types import SimpleNamespace
+
+    from app.infrastructure.xiaox.model_checkpoint import (
+        checkpoint_recovery_exhausted,
+        record_checkpoint_rejection,
+    )
+
+    call = {"purpose": "verification", "state": "failed", "reconciled_response": "damaged"}
+    parent = SimpleNamespace(
+        status="blocked",
+        metadata={JOB_KEY: "damaged", "xiaox_runtime": {"model_requests": {"id": call}}},
+        final_output={"xiaox_result": {"pending_model_checkpoint": "id"}},
+    )
+    with pytest.raises(AttributeError, match="get"):
+        checkpoint_recovery_exhausted(parent, "id")
+    record_checkpoint_rejection(parent, "id", call)
+    call["gateway_receipt_state"] = "completed"
+    with pytest.raises(AttributeError, match="get"):
+        record_checkpoint_rejection(parent, "id", call)
+    assert parent.final_output["xiaox_result"] == {"pending_model_checkpoint": "id"}

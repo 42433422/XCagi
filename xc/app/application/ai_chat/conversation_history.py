@@ -263,13 +263,15 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
         if not all(isinstance(value, dict) for value in (binding, summary, ui)):
             continue
         # A persisted or client-supplied projection is never historical evidence.
-        projected_fields = {"fileSources", "intermediateArtifacts", "draftArtifacts"}.intersection(
-            ui
-        )
+        def project(**fields):
+            ui.update(fields)
+            row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
+
+        projected_fields = {"fileSources", "intermediateArtifacts", "draftArtifacts"} & ui.keys()
         if projected_fields:
             for field in projected_fields:
                 del ui[field]
-            row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
+            project()
         run_id, turn_id = binding.get("run_id"), binding.get("turn_id")
         if (
             binding.get("recall_bound") is not True
@@ -298,10 +300,7 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
                 uploads = original_conversation_uploads(run)
                 if uploads:
                     files = [{"name": item.name, "reference": item.reference} for item in uploads]
-                    row["metadata"] = json.dumps(
-                        {**metadata, "ui": {**ui, "inputAttachments": files}},
-                        ensure_ascii=False,
-                    )
+                    project(inputAttachments=files)
             continue
         # Summary text is a read-only projection of scoped, committed run events.
         # Match the chat turn in the original event envelope, not the native SDK
@@ -310,17 +309,13 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             summaries[run_id] = _summaries_by_turn(run, run_id, scope.session_id)
         notes = summaries[run_id].get(turn_id)
         if notes:
-            ui = {**ui, "thinkingSteps": "\n".join(notes)}
-            row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
+            project(thinkingSteps="\n".join(notes))
         key = canonical_digest({"turn_id": turn_id, "owner": owner})
         request = (run.metadata.get("runtime_requests") or {}).get(key, {})
         if not isinstance(request, dict):
             continue
-        if queued_chat_binding(metadata) == (
-            turn_id,
-            run_id,
-            conversation_key(context),
-        ):
+        bound = queued_chat_binding(metadata) == (turn_id, run_id, conversation_key(context))
+        if bound:
             from app.infrastructure.xiaox.receipts import published_drafts
 
             if request.get("state") == "returned" and request.get("turn_id") == turn_id and (
@@ -328,21 +323,20 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             ):
                 row["content"], files = delivery
                 ui.pop("execution", None)
-                ui.update(outputArtifacts=files, runtimeContinuation={"runId": None, "status": "partial",
-                                                                     "sessionId": scope.session_id})
-                row["metadata"] = json.dumps(
-                    {**metadata, "summary": {**summary, "status": "partial"}, "ui": ui}, ensure_ascii=False
+                summary["status"] = "partial"
+                project(
+                    outputArtifacts=files,
+                    runtimeContinuation={"runId": None, "status": "partial", "sessionId": scope.session_id},
                 )
                 continue
             if drafts := published_drafts(run, repository.get, source_key=key):
-                ui = {**ui, "draftArtifacts": drafts}
-                row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
+                project(draftArtifacts=drafts)
         # Only the original queued request may replay current child artifacts.
         # A later turn can reuse the run; never attach its files to an old reply.
         pending = run.metadata.get("_xiaox_queued_request") or {}
         original_queued_turn = (
             summary.get("status") == "queued"
-            and queued_chat_binding(metadata) == (turn_id, run_id, conversation_key(context))
+            and bound
             and pending.get("request_key") == key
             and request.get("turn_id") == turn_id
             and request.get("state") in ("queued", "returned")
@@ -351,19 +345,14 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             from app.infrastructure.xiaox.receipts import intermediate_artifacts
 
             if files := intermediate_artifacts(run, repository.get):
-                ui = {**ui, "intermediateArtifacts": files}
-                row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
-        if (summary.get("status") == "queued" and ui.get("outputArtifacts")) or summary.get(
-            "status"
-        ) not in {"completed", "queued"}:
-            continue
+                project(intermediateArtifacts=files)
         if summary.get("status") == "queued":
-            if queued_chat_binding(metadata) != (turn_id, run_id, conversation_key(context)):
+            if ui.get("outputArtifacts") or not bound:
                 continue
             if files := _stopped_workbook_files(repository, run, key, turn_id):
                 status = "unknown"
                 row["content"] = "本轮已结束，原任务结果仍待核对。"
-                ui = {**ui, "intermediateArtifacts": files}
+                ui["intermediateArtifacts"] = files
             elif (
                 original_queued_turn
                 and run.run_id == run_id
@@ -391,25 +380,14 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             else:
                 continue
             if status == "unknown":
-                ui = {**ui, "execution": {"effect": "unknown", "outcome": "unknown"}}
-            row["metadata"] = json.dumps(
-                {
-                    **metadata,
-                    "summary": {**summary, "status": status, "success": False},
-                    "ui": {
-                        **ui,
-                        "workflowAction": status,
-                        "runtimeContinuation": {
-                            "runId": None,
-                            "status": status,
-                            "sessionId": scope.session_id,
-                        },
-                    },
-                },
-                ensure_ascii=False,
+                ui["execution"] = {"effect": "unknown", "outcome": "unknown"}
+            summary.update(status=status, success=False)
+            project(
+                workflowAction=status,
+                runtimeContinuation={"runId": None, "status": status, "sessionId": scope.session_id},
             )
             continue
-        if run.status != "completed":
+        if summary.get("status") != "completed" or run.status != "completed":
             continue
         result = request.get("result")
         if (
@@ -427,9 +405,7 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             ):
                 projected["fileSources"] = sources
             if projected:
-                row["metadata"] = json.dumps(
-                    {**metadata, "ui": {**ui, **projected}}, ensure_ascii=False
-                )
+                project(**projected)
 
 
 def persist_chat_turn(
@@ -491,16 +467,10 @@ def persist_chat_turn(
         _delivery_result_digest = canonical_digest(delivery_attempt[3])
 
     inner = response_data.get("data") if isinstance(response_data.get("data"), dict) else {}
-    if not isinstance(inner, dict):
-        inner = {}
     inner_payload = inner.get("data") if isinstance(inner.get("data"), dict) else {}
     tool_call = (
         response_data.get("toolCall") if isinstance(response_data.get("toolCall"), dict) else {}
     )
-    if not isinstance(inner_payload, dict):
-        inner_payload = {}
-    if not isinstance(tool_call, dict):
-        tool_call = {}
     intent = str(
         inner_payload.get("intent")
         or inner_payload.get("tool_key")
@@ -509,6 +479,7 @@ def persist_chat_turn(
         or ""
     ).strip()
     from app.application.agent_orchestrator.trace_payloads import _payload_status
+    from app.application.ai_chat.dialogue_memory import conversation_key, dispatch_metadata
     from app.domain.task_lifecycle.results import (
         execution_result_proven_not_executed,
         execution_result_requires_reconciliation,
@@ -550,11 +521,7 @@ def persist_chat_turn(
         summary["execution_tool"] = str(context["execution_tool"])
         dispatch = response_data.get("dispatch")
         if isinstance(dispatch, dict):
-            summary["dispatch"] = {
-                key: str(dispatch[key])
-                for key in ("request_id", "task_id", "status")
-                if dispatch.get(key) is not None
-            }
+            summary["dispatch"] = dispatch_metadata(dispatch)
     from app.application.agent_orchestrator.business_harness import (
         extract_payload_business_result,
     )
@@ -606,8 +573,6 @@ def persist_chat_turn(
         "run_id": summary.get("run_id"),
         "recall_bound": True,
     }
-    from app.application.ai_chat.dialogue_memory import conversation_key
-
     harness_metadata["conversation_key"] = conversation_key(context)
     queued = response_data.get("runtime") == "xiaox" and status == "queued"
     if queued or _settle_queued:
@@ -615,62 +580,36 @@ def persist_chat_turn(
     if _delivery_result_digest:
         harness_metadata["delivery_result_digest"] = _delivery_result_digest
     turn_id = str(context.get("turn_id") or "").strip()
-    user_fingerprint = uuid.uuid5(
-        uuid.NAMESPACE_URL,
-        str(message),
-    ).hex
-    assistant_fingerprint = uuid.uuid5(
-        uuid.NAMESPACE_URL,
-        reply,
-    ).hex
-    user_idempotency_key = (
-        f"xcagi.business-harness.v1:{turn_id}:user:{user_fingerprint}" if turn_id else ""
-    )
-    assistant_idempotency_key = (
-        f"xcagi.business-harness.v1:{turn_id}:assistant:{assistant_fingerprint}" if turn_id else ""
-    )
-    meta_user = json.dumps(
-        {
-            "role_hint": "user",
-            "input_fingerprint": context.get("_conversation_input_fingerprint"),
-            "summary": summary,
-            "business_harness": harness_metadata,
-        },
-        ensure_ascii=False,
-        default=str,
-    )
-    clarification_candidates = inner_payload.get("candidates")
-    meta_assistant = json.dumps(
-        {
-            "role_hint": "assistant",
-            **(
-                {"route_metadata": safe_route_metadata(response_data)}
-                if safe_route_metadata(response_data)
-                else {}
-            ),
-            "summary": summary,
-            "business_harness": harness_metadata,
-            "ui": ui_payload,
-            **(
-                {"clarification_candidates": clarification_candidates[:20]}
-                if isinstance(clarification_candidates, list) and clarification_candidates
-                else {}
-            ),
-        },
-        ensure_ascii=False,
-        default=str,
-    )
+
+    def history_row(role, content, metadata):
+        fingerprint = uuid.uuid5(uuid.NAMESPACE_URL, str(content)).hex
+        return {
+            "role": role,
+            "content": content,
+            "intent": intent or ("chat" if role == "user" else "assistant_reply"),
+            "metadata": json.dumps(metadata, ensure_ascii=False, default=str),
+            "idempotency_key": f"xcagi.business-harness.v1:{turn_id}:{role}:{fingerprint}"
+            if turn_id else "",
+        }
+
+    common = {"summary": summary, "business_harness": harness_metadata}
+    user = history_row("user", message, {
+        "role_hint": "user",
+        "input_fingerprint": context.get("_conversation_input_fingerprint"),
+        **common,
+    })
+    details: dict[str, Any] = {"role_hint": "assistant"}
+    if route := safe_route_metadata(response_data):
+        details["route_metadata"] = route
+    details.update(common, ui=ui_payload)
+    candidates = inner_payload.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        details["clarification_candidates"] = candidates[:20]
+    assistant = history_row("assistant", reply, details)
     if store is None:
         from app.services import get_conversation_service
 
         store = get_conversation_service()
-    assistant = {
-        "role": "assistant",
-        "content": reply,
-        "intent": intent or "assistant_reply",
-        "metadata": meta_assistant,
-        "idempotency_key": assistant_idempotency_key,
-    }
     if _settle_queued:
         message_id = store.settle_queued_reply(
             session_id=session_id,
@@ -685,16 +624,7 @@ def persist_chat_turn(
         session_id=session_id,
         user_id=history_user_id,
         expected_revision=context.get("_conversation_revision"),
-        messages=[
-            {
-                "role": "user",
-                "content": message,
-                "intent": intent or "chat",
-                "metadata": meta_user,
-                "idempotency_key": user_idempotency_key,
-            },
-            assistant,
-        ],
+        messages=[user, assistant],
     )
     if delivery_attempt is not None:
         record_persisted_chat_delivery(delivery_attempt, message_ids)
@@ -844,8 +774,6 @@ def persist_recallable_chat_turn(
     )
     assistant_text = str(response_data.get("response") or "").strip()
     if not assistant_text:
-        if not isinstance(inner, dict):
-            inner = {}
         assistant_text = str(inner.get("text") or inner.get("message") or "").strip()
     if not assistant_text or sensitive.search(f"{message}\n{assistant_text}"):
         return

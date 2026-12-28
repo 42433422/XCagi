@@ -442,13 +442,14 @@ def test_admin_status_filter_and_counts_match_display_for_unpublished(client, au
 
 
 def test_employee_listing_preserves_price_across_sync_and_save(
-    client, auth_headers, tmp_path, monkeypatch
+    client, auth_headers, tmp_path, monkeypatch, signing_key
 ):
     from unittest.mock import AsyncMock
 
     from modstore_server import employee_asset_pipeline, employee_bench, workbench_api
     from modstore_server.services import llm
 
+    monkeypatch.setenv("MODSTORE_SIGNING_PRIVATE_KEY_PATH", str(signing_key))
     monkeypatch.setenv("MODSTORE_CATALOG_DIR", str(tmp_path / "catalog"))
     monkeypatch.setattr(workbench_api, "modstore_library_path", lambda: tmp_path)
     monkeypatch.setattr(workbench_api, "materialize_employee_pack_if_missing", lambda *_: False)

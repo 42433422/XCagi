@@ -2,13 +2,9 @@
 import sqlite3
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Query
 
-from app.application.tenant_workspace_prefs import enterprise_intelligence_scope
-from app.infrastructure.auth.dependencies import get_logged_in_user
-from app.infrastructure.mods.mod_auth import get_mod_context
-from app.mod_sdk.industry_handover import display, transaction
-from app.mod_sdk.owner_workspace import owner_workspace
+from app.mod_sdk.industry_handover import display, handover_storage, transaction
 
 MOD_ID = "ecommerce-retail-industry"
 _PAGE = 50
@@ -79,13 +75,7 @@ def register_ecommerce_fulfillment(app, mod_id: str) -> None:
         raise ValueError("ecommerce fulfillment identity mismatch")
     router = APIRouter(prefix=f"/api/mod/{mod_id}/fulfillment-review", tags=[mod_id])
 
-    def storage(request: Request) -> Path:
-        if get_mod_context(request).mod_id != mod_id:
-            raise HTTPException(403, "扩展上下文不匹配")
-        scope = enterprise_intelligence_scope(get_logged_in_user(request))
-        if not scope or not scope[1]:
-            raise HTTPException(403, "须由企业主账号办理")
-        return owner_workspace(mod_id, owner_id=scope[0]).file_path("handovers.db")
+    storage = handover_storage(mod_id)
 
     @router.get("")
     def review(source_ref: str = Query("", max_length=200), after: int = Query(0, ge=0, le=2**63-1),

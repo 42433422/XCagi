@@ -8,6 +8,9 @@ use pyo3::{
     types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple},
 };
 
+#[cfg(feature = "python")]
+mod turn;
+
 type Denial = (&'static str, &'static str);
 
 /// Turn and replay fields have unconditional exclusions. A resumption may
@@ -206,6 +209,23 @@ fn retained_tool_result<'py>(
     let result = output.copy()?;
     result.update(unknown.as_mapping())?;
     Ok(Some(result))
+}
+
+/// A decimal login can name a different account. Use the host's Unicode
+/// decimal table and compare every supplied owner before considering roles.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn memory_owner_matches(actor: &Bound<'_, PyAny>, claims: &Bound<'_, PyList>) -> PyResult<bool> {
+    let py = actor.py();
+    let owner = actor.getattr(intern!(py, "id"))?.str()?;
+    let name = actor.getattr(intern!(py, "username"))?.str()?;
+    let numeric = name.call_method0(intern!(py, "isdecimal"))?.is_truthy()?;
+    for claim in claims.iter() {
+        if !claim.eq(&owner)? && (numeric || !claim.eq(&name)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A local platform overview does not promote the mirrored ERP role.
@@ -456,7 +476,10 @@ fn approval_claims_match(
 // does not bind unrelated receipt fields or normalize false-like values.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn execution_scope_matches(actual: &Fields<'_>, expected: &Fields<'_>) -> PyResult<bool> {
+pub(crate) fn execution_scope_matches(
+    actual: &Fields<'_>,
+    expected: &Fields<'_>,
+) -> PyResult<bool> {
     let get = intern!(actual.py(), "get");
     for (key, value) in expected.iter() {
         if actual.call_method1(get, (key,))?.ne(value)? {
@@ -577,6 +600,100 @@ pub fn tool_cost_units(tool_id: &str, action: &str, risk: &str) -> u8 {
         .map_or(if risk == LOW { LOW_COST } else { COST }, |&(_, v)| v)
 }
 
+// Codex core/src/tools/parallel.rs takes the concurrency decision from the
+// registry. XCAGI binds that decision to the same action as cost and approval.
+#[cfg(any(feature = "python", test))]
+fn declared_access(tool: &str, action: &str, risk: &str, read: bool) -> (&'static str, u8, bool) {
+    let risk = match risk.trim().to_ascii_lowercase().as_str() {
+        "low" => LOW,
+        "high" => "high",
+        _ => DEFAULT_RISK,
+    };
+    (
+        risk,
+        tool_cost_units(tool, action, risk),
+        read || (tool == "dataset_rag" && READ.contains(&action)),
+    )
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_action_policy<'py>(
+    tool: &str,
+    action: &str,
+    meta: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let py = meta.py();
+    let granted = pyo3::types::PyBool::new(py, true);
+    let risk = dict_field!(meta, "risk");
+    let raw = if risk.is_truthy()? {
+        risk.str()?
+    } else {
+        PyString::new(py, DEFAULT_RISK)
+    };
+    let (risk, cost, read) = declared_access(
+        tool,
+        action,
+        raw.to_str()?,
+        dict_field!(meta, "read_only").is(granted),
+    );
+    let fields = PyDict::new(py);
+    fields.set_item("risk", risk)?;
+    fields.set_item("cost_units", cost)?;
+    let permission = dict_field!(meta, "permission");
+    if permission.is_truthy()? {
+        fields.set_item("permission", permission.str()?)?;
+    } else {
+        fields.set_item("permission", tool_permission(tool, action))?;
+    }
+    fields.set_item("read_only", read)?;
+    fields.set_item("idempotent", dict_field!(meta, "idempotent").is(granted))?;
+    let keys = dict_field!(meta, "read_only_if_unset");
+    let mut valid = PyList::empty(py);
+    if let Ok(keys) = keys.cast::<PyList>() {
+        for key in keys.iter() {
+            if !key.is_instance_of::<PyString>() || !key.is_truthy()? {
+                valid = PyList::empty(py);
+                break;
+            }
+            valid.append(key)?;
+        }
+    }
+    fields.set_item("read_only_if_unset", valid)?;
+    let policy = PyDict::new(py);
+    for key in [
+        "approval",
+        "compensate",
+        "required_any",
+        "action_class",
+        "requires_write_approval",
+        "provider_scope",
+        "data_scope",
+        "result_semantics",
+        "execution_alias",
+    ] {
+        if let Some(value) = meta.get_item(key)? {
+            policy.set_item(key, value)?;
+        }
+    }
+    fields.set_item("policy", policy)?;
+    Ok(fields)
+}
+
+#[test]
+fn access_uses_registry_identity_and_default_risk() {
+    assert_eq!(
+        declared_access("example", "list", " Low ", false),
+        (LOW, LOW_COST, false)
+    );
+    assert_eq!(
+        declared_access("example", "get", "unknown", false),
+        (DEFAULT_RISK, COST, false)
+    );
+    assert!(declared_access("dataset_rag", "multi_query", "high", false).2);
+    assert!(!declared_access("mod__dataset_rag", "query", "low", false).2);
+}
+
 // A reviewed read is an explicit route. A generic read-only declaration
 // cannot select it. Business DB and native actions share the same grants.
 fn owned_query(tool: &str, action: &str) -> Option<&'static str> {
@@ -663,11 +780,18 @@ pub fn tool_permission(tool_id: &str, action: &str) -> String {
 // transport failures. Only explicit backoff signals allow a tool retry.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn tool_http_error(code: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Option<(&'static str, bool)>> {
+pub(crate) fn tool_http_error(
+    code: &Bound<'_, pyo3::types::PyInt>,
+) -> PyResult<Option<(&'static str, bool)>> {
     if code.lt(400)? {
         return Ok(None);
     }
-    Ok(Some(match code.extract::<u16>().unwrap_or(u16::MAX) {
+    Ok(http_error(code.extract::<u16>().unwrap_or(u16::MAX)))
+}
+
+pub fn http_error(code: u16) -> Option<(&'static str, bool)> {
+    Some(match code {
+        0..400 => return None,
         400 => ("tool_bad_request", false),
         401 | 403 => ("tool_auth_failure", false),
         404 => ("tool_not_found", false),
@@ -675,7 +799,7 @@ fn tool_http_error(code: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Option<(&'s
         503 => ("tool_unavailable", true),
         500.. => ("tool_upstream_failure", false),
         _ => ("tool_http_failure", false),
-    }))
+    })
 }
 
 #[cfg(feature = "python")]
@@ -708,16 +832,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TOOL_ACTION_COST_OVERRIDES", COSTS.into_py_dict(py)?)?;
     m.add("DEFAULT_COST", COST)?;
     m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
+    turn::register(m)?;
     m.add_function(wrap_pyfunction!(tool_context_fields, m)?)?;
     m.add_function(wrap_pyfunction!(replay_scope_fields, m)?)?;
     m.add_function(wrap_pyfunction!(tool_http_error, m)?)?;
     m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_action_policy, m)?)?;
     m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;
     m.add_function(wrap_pyfunction!(tool_approval_review, m)?)?;
     m.add_function(wrap_pyfunction!(replay_scope_denial, m)?)?;
     m.add_function(wrap_pyfunction!(retained_tool_result, m)?)?;
     m.add_function(wrap_pyfunction!(approval_subject_denial, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_owner_matches, m)?)?;
     m.add_function(wrap_pyfunction!(tool_session_granted, m)?)?;
     m.add_function(wrap_pyfunction!(tool_effect_summary, m)?)?;
     m.add_function(wrap_pyfunction!(execution_scope_matches, m)?)?;

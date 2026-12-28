@@ -10,13 +10,13 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import sqlite3
 import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -27,15 +27,27 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx_sse import EventSource
 from sqlalchemy.exc import DBAPIError
 from starlette.types import Receive, Scope, Send
+from xcagi_core import RESPONSES_TERMINAL_STATES as _TERMINAL_STATES
 from xcagi_core import (
     EventSequence,
+    GatewayAttempts,
+    admit_sampling,
+    gateway_completion,
     gateway_rejection,
     gateway_settlement,
     gateway_terminal,
     model_requests_unsettled,
-    model_response_scope,
-    prepare_request_input,
+    model_wait_seconds,
+    original_request,
+    prepare_provider_request,
+    provider_identity,
+    remediation_budget,
+    reserve_sample,
     response_usage,
+    retain_model_response,
+    sample_cost,
+    single_gateway_attempt,
+    verify_sample,
 )
 from xcagi_core import portable_fallback_body as _portable_fallback_body
 
@@ -62,14 +74,22 @@ from app.infrastructure.xiaox.model_stream import (
     next_model_event,
 )
 from app.infrastructure.xiaox.model_tool_contract import (
+    MODEL_TOOLS,
     ModelGatewayContractError,
-    _controlled_tools,
+    _function_arguments,
     _ModelOutputItemError,
     _validate_model_output,
     _validate_output_item,
     _validated_tool_frames,
+    run_model_tools,
 )
-from app.infrastructure.xiaox.policy import ModelRoute, QualificationHostChanged, RuntimePolicyError
+from app.infrastructure.xiaox.policy import (
+    ModelRoute,
+    QualificationHostChanged,
+    RuntimePolicyError,
+    receipt_endpoint,
+)
+from app.utils.deployment import env_float
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -88,50 +108,16 @@ _REFUSALS = {
     retry_policy.MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
     retry_policy.MODEL_SCHEMA_REJECTED: ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
 }
-_ATTEMPT_PROOF = {
-    "market": {"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"},
-    "litellm": {"x-litellm-attempted-retries": "0", "x-litellm-attempted-fallbacks": "0"},
-}
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
-def _timeout(phase: str, default: float) -> float:
-    try:
-        value = float(os.environ.get(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", default))
-    except ValueError:
-        return default
-    return min(value, 600.0) if math.isfinite(value) else default
-
-
 def model_request_timeout_seconds() -> float:
-    """Upstream wait budget for one model request; the turn deadline still clamps it."""
-    return max(30.0, _timeout("request", 300.0))
-
-
-_MODEL_CALL_ABSOLUTE_LIMIT = 1000
-
-
-def model_call_ceiling() -> int:
-    """Additional live cap inside each task's frozen model-call allowance.
-
-    A lower process ceiling can tighten admission. Raising it cannot enlarge
-    the original SQL run's pinned limit or replenish settled call usage.
-    """
-    raw = os.environ.get("XCAGI_XIAOX_MAX_MODEL_CALLS", "").strip()
-    try:
-        value = int(raw) if raw else _MODEL_CALL_ABSOLUTE_LIMIT
-    except ValueError:
-        value = _MODEL_CALL_ABSOLUTE_LIMIT
-    return max(1, min(value, _MODEL_CALL_ABSOLUTE_LIMIT))
+    return model_wait_seconds(env_float("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", math.nan))
 
 
 def model_phase_timeout_seconds(phase: str) -> float:
-    """Separate transport/header/inference guards under the same request clock."""
-    default = {"connect": 15.0, "pool": 15.0, "write": 15.0, "cleanup": 2.0}.get(
-        phase, model_request_timeout_seconds()
-    )
-    value = _timeout(phase, default)
-    return max(0.1, value) if value > 0 else default
+    setting = env_float(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", math.nan)
+    return model_wait_seconds(setting, (phase, model_request_timeout_seconds()))
 
 
 class ModelRequestTimeout(TimeoutError):
@@ -160,94 +146,74 @@ async def _wait_for_model_retry(request: Request, delay: float) -> bool:
     return True
 
 
-_TERMINAL_STATES = frozenset({"completed", "incomplete", "failed"})
+_encode_schema = partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
 
 
-def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
+@dataclass(frozen=True)
+class _RequestCapacity:
+    """Pickle-safe capacity only; never copy credentials into a sampler worker."""
+    model: str
+    context_window: int
+    max_output_tokens: int
+    upstream_vendor: str
+    gateway_kind: str
+
+
+class _ContextCapacityExceeded(HTTPException):
+    pass
+
+
+def _prepare_body(body: Any, route: ModelRoute | _RequestCapacity, tools=MODEL_TOOLS) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
+    from xcagi_core import estimate_tokens
 
-    from app.domain.neuro.cognition.token_estimator import estimate_tokens
     from app.infrastructure.llm.model_context_windows import ModelLimits
 
-    if not isinstance(body, dict) or body.get("model", route.model) != route.model:
-        raise HTTPException(409, "The model route is pinned to this task")
-    body = dict(body)
-    # Pinned CLI 0.171 sends its own trace metadata; it is not a Responses
-    # provider option or an authorization source. Keep it out of upstream I/O.
-    body.pop("client_metadata", None)
-    # Reuse the installed SDK's Responses field contract. Provider-specific
-    # routing/fallback/retry controls belong to the qualified host, not the CLI.
-    if body.keys() - ResponseCreateParamsBase.__annotations__.keys() - {"stream"}:
-        raise HTTPException(400, "Unsupported Responses fields or provider routing controls")
-    if body.get("background") or body.get("conversation") or body.get("previous_response_id"):
-        raise HTTPException(400, "Remote conversation storage is not enabled")
-    maximum = body.setdefault("max_output_tokens", route.max_output_tokens)
-    body["model"] = route.model
-    text = body.get("text")
-    output_format = text.get("format") if isinstance(text, dict) else None
-    xiaomi = route.upstream_vendor.strip().casefold() == "xiaomi"
-    if (
-        xiaomi and route.model.startswith("mimo-")
-        and isinstance(output_format, dict)
-        and output_format.get("type") == "json_schema"
-    ):
-        schema = output_format.get("schema")
-        instructions = body.get("instructions") or ""
-        if (
-            not isinstance(schema, dict)
-            or schema.get("type") != "object"
-            or not isinstance(instructions, str)
-        ):
-            raise HTTPException(400, "MiMo structured output requires an object schema")
-        # MiMo Responses supports JSON objects. Preserve the requested schema in
-        # its instructions; the host still validates proposals before dispatch.
-        body["text"] = {**text, "format": {"type": "json_object"}}
-        body["instructions"] = (
-            instructions
-            + "\n\nReturn only a JSON object conforming to this JSON Schema:\n"
-            + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-        )
-    tools = _controlled_tools(body.get("tools", []))
-    if type(maximum) is not int or not 0 < maximum <= route.max_output_tokens:
-        raise HTTPException(400, "Requested output exceeds the qualified model capacity")
-    prepared = {
-        **body,
-        "store": False,
-        "tools": tools,
-        # Existing MODstore LiteLLM wire contract; these are not generic
-        # Responses fields and must never be sent to another gateway kind.
-        **(
-            {"num_retries": 0, "disable_fallbacks": True} if route.gateway_kind == "litellm" else {}
+    prepared, budget = prepare_provider_request(
+        body,
+        (
+            route.model,
+            route.max_output_tokens,
+            route.upstream_vendor.strip().casefold() == "xiaomi",
+            route.gateway_kind == "litellm",
         ),
-    }
-
-    # The provider keeps media bytes. Only text counts against this estimate.
-    text = json.dumps(prepare_request_input(prepared, xiaomi), ensure_ascii=False)
+        ResponseCreateParamsBase.__annotations__,
+        tools,
+        _encode_schema,
+        HTTPException,
+    )
+    text = json.dumps(budget, ensure_ascii=False)
     estimated = max(estimate_tokens(text), (len(text.encode("utf-8")) + 3) // 4)
     limits = ModelLimits(
         model=route.model,
         context_window=route.context_window,
         max_output_tokens=route.max_output_tokens,
     )
-    if estimated > limits.input_budget(output_tokens=maximum):
-        raise HTTPException(400, "Model request text exceeds the qualified context capacity")
+    if estimated > limits.input_budget(output_tokens=prepared["max_output_tokens"]):
+        raise _ContextCapacityExceeded(400, "Model request text exceeds the qualified context capacity")
     return prepared
 
 
-def _bound_remediation_request(body: dict[str, Any], route: ModelRoute, available: int) -> int:
-    """Bound a text request and its output before the durable reservation is admitted."""
-    if _portable_fallback_body(body):
-        # UTF-8 bytes give a conservative bound for byte-tokenized text and
-        # include the serialized tool declarations and message framing.
-        prompt_bound = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
-        if prompt_bound < available:
-            body["max_output_tokens"] = min(body["max_output_tokens"], available - prompt_bound)
-            return min(route.context_window, prompt_bound + body["max_output_tokens"])
-    # Media, remote references and encrypted provider state cannot be counted
-    # from their wire text. Their only qualified bound is the route window.
-    if route.context_window <= available:
-        return route.context_window
-    raise HTTPException(402, "Employee remediation token budget is insufficient")
+def _native_request_fits(raw: str, *, capacity: _RequestCapacity, native_workspace: bool, output_tokens: int | None) -> bool:
+    body = strict_json_loads(raw)
+    if output_tokens is not None:
+        body["max_output_tokens"] = output_tokens
+    try:
+        _prepare_body(body, capacity, run_model_tools({"runtime_config": {"native_workspace": native_workspace}}))
+    except _ContextCapacityExceeded:
+        return False
+    except HTTPException:
+        # Other invalid requests are not repaired by discarding context.
+        raise ValueError("xiaox_request_failed") from None
+    return True
+
+
+def native_context_budget(route: ModelRoute, *, native_workspace: bool = False, output_tokens: int | None = None):
+    """Reuse the gateway's capacity check before a native sample is dispatched."""
+    capacity = _RequestCapacity(
+        route.model, route.context_window, route.max_output_tokens, route.upstream_vendor, route.gateway_kind,
+    )
+    return partial(_native_request_fits, capacity=capacity, native_workspace=native_workspace, output_tokens=output_tokens)
 
 
 class _ModelCallLimitReached(Exception):
@@ -283,10 +249,6 @@ def _inventory_context(run: Any, metadata: dict, body: dict, job: str) -> dict:
         raise HTTPException(403, str(exc)) from exc
 
 
-def _identity(value: Any) -> str | None:
-    return value if isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable() else None
-
-
 def _record_input(call: dict, usage: dict) -> None:
     call.setdefault("_context_input_receipt", {
         "basis": "responses.usage.input_tokens",
@@ -310,11 +272,12 @@ def _claim(
     inventory_job: str = "",
     prepared_body: dict[str, Any] | None = None,
 ) -> tuple[Any, int]:
+    from xcagi_core import frozen_context_fields
+
     from app.application.agent_orchestrator.task_context import ensure_run_trace
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
-    from app.domain.task_lifecycle.native_context import frozen_context_fields
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
-    from app.infrastructure.llm.model_admission import admit_model_call
+    from app.infrastructure.llm.model_admission import admit_model_call, model_call_ceiling
 
     reserve = estimate_llm_cost_units(total_tokens=route.context_window)
     with store.scope(token, audience="model") as binding:
@@ -322,8 +285,9 @@ def _claim(
         config = binding.metadata.get("runtime_config") or {}
         primary = config.get("route_identity")
         authorized = config.get("authorized_model_routes", [primary])
-        wrong_model = route.identity == primary and config.get("model") != route.model
-        if wrong_model or not isinstance(authorized, list) or route.identity not in authorized:
+        identity = route.identity  # Recheck inside the fresh grant, then bind that exact route.
+        wrong_model = identity == primary and config.get("model") != route.model
+        if wrong_model or not isinstance(authorized, list) or identity not in authorized:
             raise HTTPException(409, "The configured gateway no longer matches this task")
         admit_model_call(None, profile="xiaox", kwargs={"model": route.model})
 
@@ -333,11 +297,10 @@ def _claim(
             )
             if expected_route_identity is not None and current_route != expected_route_identity:
                 raise HTTPException(409, "The task's effective model changed during this request")
-            expected_job = active_verification_job_id(run, metadata)
-            if (verification_job or metadata.get("active_phase") == "verification") and (
-                not verification_job or verification_job != expected_job
-            ):
-                raise HTTPException(403, "Model request is not bound to the host verification task")
+            verify_sample(
+                metadata, verification_job, active_verification_job_id(run, metadata),
+                prepared_body, HTTPException,
+            )
             if metadata.get("model_reconciliation_required"):
                 raise HTTPException(409, "Previous model usage requires reconciliation")
             calls = metadata.setdefault("model_requests", {})
@@ -355,7 +318,15 @@ def _claim(
                     available = event_model_budget_remaining(patch_limit, calls)
                     if prepared_body is None:
                         raise HTTPException(409, "Employee remediation request is missing")
-                    patch_reservation = _bound_remediation_request(prepared_body, route, available)
+                    prompt = None
+                    if _portable_fallback_body(prepared_body):
+                        prompt = len(json.dumps(prepared_body, ensure_ascii=False).encode("utf-8"))
+                    bound = remediation_budget(
+                        route.context_window, prepared_body["max_output_tokens"], min(available, sys.maxsize), prompt
+                    )
+                    if bound is None:
+                        raise HTTPException(402, "Employee remediation token budget is insufficient")
+                    patch_reservation, prepared_body["max_output_tokens"] = bound
             except ValueError as exc:
                 raise HTTPException(
                     409, "Employee remediation budget requires reconciliation"
@@ -364,23 +335,15 @@ def _claim(
             if inventory_job or metadata.get("active_phase") == "goal_inventory":
                 inventory_context = _inventory_context(run, metadata, prepared_body or {}, inventory_job)
                 inventory_context["inventory_wire_digest"] = canonical_digest(prepared_body)
-            configured_calls = config.get("max_model_calls", route.max_model_calls)
-            if (
-                type(configured_calls) is not int
-                or not 0 < configured_calls <= _MODEL_CALL_ABSOLUTE_LIMIT
-            ):
-                raise HTTPException(409, "Task model-call limit is invalid")
-            maximum_calls = min(configured_calls, model_call_ceiling())
-            if len(calls) >= maximum_calls:
-                raise _ModelCallLimitReached(maximum_calls, len(calls))
-            reserved_calls, reserved_cost = verification_reserve(metadata)
-            if verification_job:
-                if metadata.get("verification_budget") and reserved_calls <= 0:
-                    raise HTTPException(429, "Independent verification call budget is exhausted")
-            elif len(calls) + reserved_calls >= maximum_calls:
-                raise HTTPException(
-                    429, "Remaining model calls are reserved for independent verification"
-                )
+            sampling = (
+                {} if verification_job or inventory_job
+                else admit_sampling(metadata, prepared_body, canonical_digest, HTTPException)
+            )
+            reserved_cost = reserve_sample(
+                metadata,
+                (config.get("max_model_calls", route.max_model_calls), model_call_ceiling()),
+                bool(verification_job), verification_reserve, HTTPException, _ModelCallLimitReached,
+            )
             from app.application.agent_orchestrator.subtask_contracts import (
                 recorded_budget_units,
                 unaccounted_child_budget,
@@ -395,21 +358,16 @@ def _claim(
                 )
             except SubtaskContractError as exc:
                 raise HTTPException(402, str(exc)) from exc
-            required = (
-                held + child_commitments + reserve + (0 if verification_job else reserved_cost)
+            reserved, required = sample_cost(
+                held, child_commitments, reserve, reserved_cost, bool(verification_job)
             )
             if budget_exceeded_payload(run, additional_cost_units=required, scope="xiaox_model"):
                 raise HTTPException(402, "Task model budget is insufficient")
-            run.metadata["reserved_cost_units"] = held + reserve
-            endpoint = ""
-            if route.gateway_kind == "market":
-                address = httpx.URL(route.base_url)
-                root = address.raw_path.rstrip(b"/").removesuffix(b"/v1")
-                endpoint = str(address.copy_with(raw_path=root + b"/api/llm/chat/requests/"))
+            run.metadata["reserved_cost_units"] = reserved
             calls[request_id] = {
                 "state": "reserved",
                 **frozen_context_fields(
-                    route.identity, route.context_window, metadata, prepared_body
+                    identity, route.context_window, metadata, prepared_body
                 ),
                 "reserved_units": reserve,
                 **({"patch_token_reservation": patch_reservation} if patch_limit else {}),
@@ -421,16 +379,17 @@ def _claim(
                 "attempt": attempt,
                 "started_at": time.time(),
                 "trace_id": ensure_run_trace(run, live=False)["trace_id"],
-                "route_identity": route.identity,
+                "route_identity": identity,
                 "receipt_scope": {
                     name: getattr(route, name)
                     for name in PlatformModelReceiptScope.__dataclass_fields__
                 },
-                "receipt_endpoint": endpoint,
+                "receipt_endpoint": receipt_endpoint(route.base_url) if route.gateway_kind == "market" else "",
                 **({"observation": observation} if observation else {}),
                 "purpose": "verification" if verification_job else "execution",
                 **({"request_digest": request_digest} if request_digest else {}),
                 **inventory_context,
+                **sampling,
             }
             if verification_job:
                 job = run.metadata.get(JOB_KEY) or {}
@@ -447,7 +406,7 @@ def _claim(
             # The SDK thread keeps its original logical model. Persist the
             # actual route so its later opaque history never goes back to the
             # previous provider after a successful switch or a host restart.
-            run.metadata["runtime_effective_model_route"] = route.identity
+            run.metadata["runtime_effective_model_route"] = identity
 
         update = partial(
             store.update, binding.run_id, generation=binding.metadata.get("generation")
@@ -477,6 +436,7 @@ def _finish(
     platform_receipt: Any = None,
     observation: dict[str, Any] | None = None,
     verification_response: dict[str, Any] | None = None,
+    execution_response: dict[str, Any] | None = None,
     reconciled_response: dict[str, Any] | None = None,
     reconciled_rejection: dict[str, Any] | None = None,
     expected_request: dict[str, Any] | None = None,
@@ -488,26 +448,13 @@ def _finish(
 
     completed_observation: dict[str, Any] | None = None
 
-    def validate_original(metadata: dict[str, Any]) -> None:
-        if expected_request is None:
-            return
-        current = (metadata.get("model_requests") or {}).get(request_id)
-        if (
-            not isinstance(current, dict)
-            or metadata.get("coordinator_active")
-            or current != expected_request
-        ):
-            raise ModelGatewayContractError(
-                "model_receipt_conflict", "Original request changed during reconciliation"
-            )
-
     settled: dict[str, Any] | None
     if market_route is not None and usage is not None:
         from app.infrastructure.billing.model_reservation import record_platform_model_usage
 
         with _settlement_storage("binding_read"):
             binding = store.get(run_id)
-            validate_original(binding.metadata)
+            original_request(binding.metadata, request_id, expected_request, ModelGatewayContractError)
         with _settlement_storage("usage_ledger"):
             settled = record_platform_model_usage(
                 usage_key=usage_key,
@@ -526,7 +473,7 @@ def _finish(
     def finish(run: Any, metadata: dict[str, Any]) -> None:
         nonlocal completed_observation
         completed_observation = None  # A lost CAS may retry against an already settled request.
-        validate_original(metadata)
+        original_request(metadata, request_id, expected_request, ModelGatewayContractError)
         call = metadata["model_requests"][request_id]
         if observation:
             call["observation"] = observation
@@ -545,15 +492,10 @@ def _finish(
             call.setdefault(field, original)
             call["gateway_receipt_state"] = "completed"
             if reconciled_response is not None:
-                call.update(
-                    observed_model=reconciled_response["model"],
-                    model_identity_verified=True,
-                    gateway_attempts_verified=True,
-                    termination_reason=termination_reason(reconciled_response),
-                    provider_response_digest=canonical_digest(reconciled_response),
+                provider_identity(
+                    call, reconciled_response, None, True, canonical_digest,
+                    termination_reason, ModelGatewayContractError,
                 )
-                if response_id := _identity(reconciled_response.get("id")):
-                    call["provider_response_id"] = response_id
             if reconciled_rejection is not None:
                 kind, reason = _REFUSALS.get(
                     reconciled_rejection["code"], _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED]
@@ -571,22 +513,10 @@ def _finish(
                     "已核对原模型终态与计量，未重放调用",
                     {"model_request_id": request_id},
                 )
-        prefix = model_response_scope(call, state)
-        response = verification_response if prefix == "verification" else inventory_response
-        if prefix and response is not None:
-            # Keep a settled read-only response before publishing to the caller.
-            # Losing that connection never requires a second metered request.
-            response_key, digest_key = f"{prefix}_response", f"{prefix}_response_digest"
-            digest = canonical_digest(response)
-            if (digest_key in call and call[digest_key] != digest) or (
-                response_key in call and canonical_digest(call[response_key]) != digest
-            ):
-                raise ModelGatewayContractError(
-                    f"{prefix}_response_conflict",
-                    "A settled independent review response cannot change",
-                )
-            call.setdefault(response_key, response)
-            call.setdefault(digest_key, digest)
+        retain_model_response(
+            call, state, verification_response, inventory_response, canonical_digest,
+            ModelGatewayContractError, None if terminal else execution_response, _function_arguments,
+        )
         if terminal:
             return
         if (
@@ -730,21 +660,16 @@ async def forward_responses(request: Request):
     if binding.run_id != getattr(request.app.state, "xiaox_run_id", None):
         raise HTTPException(403, "Runtime model authorization belongs to another task")
     routes = tuple(getattr(request.app.state, "xiaox_model_routes", (primary,)))
+    primary_identity = primary.identity
     authorized = (binding.metadata.get("runtime_config") or {}).get(
-        "authorized_model_routes", [primary.identity]
+        "authorized_model_routes", [primary_identity]
     )
-    if (
-        not 1 <= len(routes) <= 3
-        or routes[0] != primary
-        or [item.identity for item in routes] != authorized
-    ):
-        raise HTTPException(409, "Authorized model routes no longer match this task")
-    active = binding.run.metadata.get("runtime_effective_model_route", primary.identity)
-    if active not in authorized:
-        raise HTTPException(409, "The task's effective model route is no longer authorized")
-    route_index = authorized.index(active)
-    expected_active_route = active
-    route = routes[route_index]
+    expected_active_route = binding.run.metadata.get("runtime_effective_model_route", primary_identity)
+    attempts = GatewayAttempts(primary, routes, authorized, expected_active_route, HTTPException)
+    route = routes[attempts.index]
+    tools = run_model_tools(binding.metadata)
+    if binding.metadata.get("active_phase") in ("verification", "goal_inventory"):
+        tools = MODEL_TOOLS
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -753,10 +678,10 @@ async def forward_responses(request: Request):
     try:
         requested_body = strict_json_loads(raw)
         request_digest = canonical_digest(requested_body)
-        body = _prepare_body(requested_body, primary)  # Keep the SDK's original contract.
+        body = _prepare_body(requested_body, primary, tools)  # Keep the SDK's original contract.
         requested_body["max_output_tokens"] = body["max_output_tokens"]
-        if route_index:
-            body = _prepare_body({**requested_body, "model": route.model}, route)
+        if attempts.index:
+            body = _prepare_body({**requested_body, "model": route.model}, route, tools)
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, "Invalid Responses request") from exc
 
@@ -788,13 +713,10 @@ async def forward_responses(request: Request):
     inventory_job = request.headers.get(INVENTORY_HEADER, "")
     if inventory_job or binding.metadata.get("active_phase") == "goal_inventory":
         _inventory_context(binding.run, binding.metadata, body, inventory_job)
-    if verification_job or binding.metadata.get("active_phase") == "verification":
-        if not verification_job or verification_job != active_verification_job_id(
-            binding.run, binding.metadata
-        ):
-            raise HTTPException(403, "Model request is not bound to the host verification task")
-        if body.get("tools"):
-            raise HTTPException(400, "Independent verification must be a tool-free request")
+    verify_sample(
+        binding.metadata, verification_job, active_verification_job_id(binding.run, binding.metadata),
+        body, HTTPException,
+    )
     route.token()  # Validate the account credential without persisting it.
     request_group = "request_" + uuid.uuid4().hex
     observation = None
@@ -813,7 +735,7 @@ async def forward_responses(request: Request):
         logger.warning("model trace initialization unavailable (%s)", type(exc).__name__)
 
     def route_fields() -> dict:
-        return {"provider_id": route.provider_id, "model": route.model, "route_identity": route.identity}
+        return {"provider_id": route.provider_id, "model": route.model, "route_identity": attempts.identity}
 
     def observe(method: str, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -825,7 +747,7 @@ async def forward_responses(request: Request):
                         {
                             "gen_ai.system": route.provider_id,
                             "gen_ai.request.model": route.model,
-                            "xcagi.route_identity": route.identity,
+                            "xcagi.route_identity": attempts.identity,
                         }
                     )
                     observation.span.add_event(
@@ -982,19 +904,15 @@ async def forward_responses(request: Request):
         else:
             reserve_model_usage(usage_key=usage_key, usage_scope=scope, **params)
 
-    def can_change_route() -> bool:
-        return route_index + 1 < len(routes) and _portable_fallback_body(requested_body)
-
     async def retry_route(delay: float) -> bool:
-        nonlocal route_index, route, body, request_phase
+        nonlocal route, body, request_phase
         request_phase = "backoff"
         if not await _wait_for_model_retry(request, delay):
             return False
-        if not can_change_route():  # Recheck the actual request after backoff.
+        if not attempts.advance(requested_body):
             return True
-        route_index += 1
-        route = routes[route_index]
-        body = _prepare_body({**requested_body, "model": route.model}, route)
+        route = routes[attempts.index]
+        body = _prepare_body({**requested_body, "model": route.model}, route, tools)
         require_capabilities(route, body)
         route.token()
         return True
@@ -1111,26 +1029,18 @@ async def forward_responses(request: Request):
                 platform_receipt = response.get("xcagi")
                 if not isinstance(platform_receipt, dict):
                     raise ModelReservationError("Platform terminal settlement receipt is missing")
-            observed = _identity(response.get("model"))
-            matches = observed == route.response_model
             measured = response_usage(response) if final else None
+            matches = False
 
             def record(run: Any, metadata: dict[str, Any]) -> None:
+                nonlocal matches
                 call = metadata["model_requests"][request_id]
-                if final:
-                    call["provider_response_digest"] = canonical_digest(response)
-                response_id = response.get("id")
-                if call.get("provider_response_id") and response_id != call["provider_response_id"]:
-                    raise ModelGatewayContractError(
-                        "model_response_identity_conflict", "Original response identity changed"
-                    )
-                call.update(observed_model=observed, model_identity_verified=matches)
-                if _identity(response_id):
-                    call["provider_response_id"] = response_id
-                if final:
-                    call["termination_reason"] = termination_reason(response)
-                    if matches and measured is not None:
-                        _record_input(call, measured)
+                matches = provider_identity(
+                    call, response, route.response_model, final, canonical_digest,
+                    termination_reason, ModelGatewayContractError,
+                )
+                if matches and measured is not None:
+                    _record_input(call, measured)
                 call["duration_ms"] = round((time.monotonic() - attempt_started) * 1000, 1)
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
@@ -1150,8 +1060,7 @@ async def forward_responses(request: Request):
                 )
             return measured
 
-        admission_retries_left = 2  # Shared by all physical attempts in this request group.
-        for attempt in range(1, 4):
+        while (attempt := attempts.begin()) is not None:
             attempt_started = time.monotonic()
             request_id = "model_" + uuid.uuid4().hex
             usage_key = f"xiaox:{binding.run_id}:{request_id}"
@@ -1196,14 +1105,14 @@ async def forward_responses(request: Request):
                     )
                 except admission_errors as exc:
                     close_slot(exc)
-                    delay = retry_delay(3 - admission_retries_left, str(exc.retry_after))
-                    will_retry = admission_retries_left > 0 and request_remaining(deadline) > delay
-
+                    delay, will_retry = attempts.defer(
+                        str(exc.retry_after), retry_delay, request_remaining, deadline
+                    )
                     await record_event(
                         "runtime.model.admission_deferred" if will_retry else "runtime.model.admission_denied",
                         "模型暂时无法准入，正在等待重试" if will_retry else "模型准入重试未获放行",
                         request_group=request_group,
-                        route_identity=route.identity,
+                        route_identity=attempts.identity,
                         failure_kind=exc.code,
                         retry_after_seconds=delay,
                         retryable=will_retry,
@@ -1211,7 +1120,6 @@ async def forward_responses(request: Request):
                     )
                     if not will_retry:
                         raise
-                    admission_retries_left -= 1
                     request_phase = "backoff"
                     if not await _wait_for_model_retry(request, delay):
                         return Response(status_code=499)
@@ -1220,7 +1128,7 @@ async def forward_responses(request: Request):
             claimed = True
             observe("attempt", request_id, attempt)
             observed_requests[request_id] = None
-            expected_active_route = route.identity
+            expected_active_route = attempts.identity
             await anyio.to_thread.run_sync(reserve_usage)
             # The platform reserves and settles its wallet. _claim still checks
             # the original task's accumulated budget and model-call ceiling.
@@ -1270,7 +1178,7 @@ async def forward_responses(request: Request):
                     raise
                 await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE, "failed")
                 finished = True
-                if attempt == 3:
+                if attempt == attempts.LIMIT:
                     raise
                 await close_attempt()
                 delay = retry_delay(attempt)
@@ -1287,18 +1195,15 @@ async def forward_responses(request: Request):
             )
             headers_ms = round((time.monotonic() - attempt_started) * 1000, 1)
             await update_call(response_headers_ms=headers_ms)
-            proof = _ATTEMPT_PROOF.get(route.gateway_kind)
-            if proof and upstream.status_code < 300:
-                verified = all(
-                    upstream.headers.get_list(name) == [value] for name, value in proof.items()
-                )
-                await update_call(gateway_attempts_verified=verified)
-                if not verified:
-                    raise ModelGatewayContractError(
-                        "gateway_attempts_unverified",
-                        "Gateway did not prove zero hidden retries and fallbacks",
-                    )
             if upstream.status_code < 300:
+                verified = single_gateway_attempt(route.gateway_kind, upstream.headers)
+                if verified is not None:
+                    await update_call(gateway_attempts_verified=verified)
+                    if not verified:
+                        raise ModelGatewayContractError(
+                            "gateway_attempts_unverified",
+                            "Gateway did not prove zero hidden retries and fallbacks",
+                        )
                 break
             slot_failure = httpx.HTTPStatusError(
                 "Qualified gateway rejected request", request=outbound, response=upstream
@@ -1339,8 +1244,7 @@ async def forward_responses(request: Request):
                 retry_policy.retry_after_seconds(upstream.headers.get("retry-after"))
                 if upstream.status_code == 429 else None
             )
-            portable = can_change_route()
-            if attempt < 3 and (retry == "any" or (retry == "portable" and portable)):
+            if attempts.retryable(retry, requested_body):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     await close_attempt()
@@ -1371,21 +1275,24 @@ async def forward_responses(request: Request):
                 lambda: finish_usage(
                     usage, "completed" if response["status"] == "completed" else "failed",
                     verification_response=response if verification_job else None,
+                    execution_response=response if not (verification_job or inventory_job) else None,
                     inventory_response=response if inventory_job and envelope is None else None,
                 )
             )
             return usage
 
         async def check_completion(response, output_started=False):
-            status, reason = response["status"], termination_reason(response)
-            if status == "completed" and reason in {"completed", "tool_calls"}:
+            rejection = gateway_completion(response)
+            if rejection is None:
                 return True
+            reason, withheld = rejection
+            status = response["status"]
             error = ModelGatewayContractError(
                 f"model_response_{status if status != 'completed' else reason}",
                 f"Gateway response ended as {reason}",
             )
             await record_failure(error, output_started=output_started)
-            if any(item.get("type") == "function_call" for item in response.get("output", [])):
+            if withheld:
                 raise error
             return False
 
@@ -1393,7 +1300,7 @@ async def forward_responses(request: Request):
             with anyio.fail_after(request_remaining(inference_deadline)), model_body_read():
                 response = strict_json_loads(await upstream.aread())
             measured = await observe_identity(response)
-            _validate_model_output(response)
+            _validate_model_output(response, tools)
             status = response.get("status")
             if status not in _TERMINAL_STATES:
                 raise ModelGatewayContractError(
@@ -1417,27 +1324,13 @@ async def forward_responses(request: Request):
             reject_custom = partial(
                 _ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call"
             )
-            delta_buffer = {"reasoning": "", "reply": ""}
-            delta_last = 0.0
 
-            async def flush_deltas() -> None:
-                nonlocal delta_last
-                delta_payload = {key: text for key, text in delta_buffer.items() if text}
-                if not delta_payload:
-                    return
-                for key in delta_buffer:
-                    delta_buffer[key] = ""
-                delta_last = time.monotonic()
-
-                try:
-                    await record_event("runtime.model.delta", request_id=request_id, **delta_payload)
-                except BOUNDARY_ERRORS:
-                    pass
-
-            async def publish(channel: str, piece: str) -> None:
-                delta_buffer[channel] = (delta_buffer[channel] + piece)[-4000:]
-                if sum(map(len, delta_buffer.values())) >= 120 or time.monotonic() - delta_last >= 0.8:
-                    await flush_deltas()
+            async def publish(piece: tuple[str, str] | None = None) -> None:
+                if delta := stream.publish(time.monotonic(), piece):
+                    try:
+                        await record_event("runtime.model.delta", request_id=request_id, **delta)
+                    except BOUNDARY_ERRORS:
+                        pass
 
             try:
                 # The parent owns the execution lease. A live stream uses its existing
@@ -1464,17 +1357,18 @@ async def forward_responses(request: Request):
                             measured = await observe_identity(payload["response"])
                         kind = payload.get("type", event.event)
                         channel, ending, done = stream.stage_event(
-                            payload, kind, _validate_output_item, reject_custom, ModelGatewayContractError
+                            payload, kind, partial(_validate_output_item, tools=tools),
+                            reject_custom, ModelGatewayContractError
                         )
                         if channel:
-                            await publish(channel, payload["delta"])
+                            await publish((channel, payload["delta"]))
                         if ending:
-                            await flush_deltas()
+                            await publish()
                             # Held frames are strict-decoded before our own JSON encoding.
                             response = payload.get("response") or {}
                             stream.finish(
-                                kind, response, _validate_model_output,
-                                partial(_validated_tool_frames, decode=json.loads), ModelGatewayContractError,
+                                kind, response, partial(_validate_model_output, tools=tools),
+                                partial(_validated_tool_frames, decode=json.loads, tools=tools), ModelGatewayContractError,
                             )
                             usage = await settle_response(response, measured, payload)
                             if usage is None:
@@ -1489,9 +1383,9 @@ async def forward_responses(request: Request):
                             frame, completed if terminal else None, limit, ModelGatewayContractError
                         )
                         for channel, piece in progress:
-                            await publish(channel, piece)
+                            await publish((channel, piece))
                         if progress:
-                            await flush_deltas()
+                            await publish()
                         for item_frame in frames:
                             output_visible = True
                             yield item_frame

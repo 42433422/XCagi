@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from xcagi_core import WORKBOOK_READER
+from xcagi_core import WORKBOOK_READER, hierarchy_evidence
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.runtime_receipts import (
@@ -30,6 +30,7 @@ def hierarchy_review_payload(
     hierarchy: dict[str, Any], rows: list[dict[str, Any]]
 ) -> tuple[dict[str, Any], str]:
 
+    evidence = hierarchy_evidence(hierarchy["nodes"], rows)
     task_hierarchy = {
         **{
             key: hierarchy[key]
@@ -39,9 +40,7 @@ def hierarchy_review_payload(
         "nodes": {
             key: {
                 **{field: node[field] for field in ("parent_node_id", "kind", "state")},
-                "evidence_ids": sorted(
-                    {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
-                ),
+                "evidence_ids": sorted(evidence.get(key, ())),
             }
             for key, node in hierarchy["nodes"].items()
         },
@@ -90,19 +89,6 @@ def revised_reader_calls(
         == input_data["file_path"]
         and ((call.get("metadata") or {}).get("verification") or {}).get("status") == "verified"
     ]
-
-
-def runtime_budget_stop_reason(metadata: dict[str, Any]) -> str:
-    """Keep durable planning stops distinct from business verification failures."""
-    for key in ("tool_call_limit", "model_call_limit"):
-        reason = ((metadata or {}).get(key) or {}).get("reason")
-        if reason in {
-            "model_call_budget_exhausted",
-            "tool_call_budget_exhausted",
-            "tool_loop_detected",
-        }:
-            return str(reason)
-    return ""
 
 
 def write_goal_unmet(review: dict[str, Any]) -> bool:

@@ -26,7 +26,6 @@ from tests.fixtures.solution_catalog import CUSTOMER_QUESTION as CUSTOMER_QUESTI
 from tests.fixtures.solution_catalog import STANDARD
 from tests.fixtures.solution_catalog import _semantic_fixture as _semantic_fixture
 from tests.fixtures.solution_catalog import catalogue as catalogue
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 def test_public_price_uses_current_listing_and_excludes_unavailable_packages(tmp_path, monkeypatch):

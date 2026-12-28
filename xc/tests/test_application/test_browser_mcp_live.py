@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -106,7 +107,7 @@ def fixture_site():
 
 @dataclass
 class LiveRuntime:
-    config: McpServerConfig
+    config: McpServerConfig | None
     repository: SQLAlchemyAgentRunRepository
     run_ids: tuple[str, str]
     actor: object
@@ -115,6 +116,29 @@ class LiveRuntime:
     tokens: tuple[str, str]
     queue: SQLAlchemyTaskExecutionRepository
     receipts: dict[int, dict] = field(default_factory=dict)
+
+    def approve(self, run_index, receipt, before_worker=None):
+        child = self.repository.get(receipt["run_id"])
+        assert child is not None
+        grant = issue_approval_grant(child, principal_id=child.user_id)
+        assert grant is not None
+        approve_and_enqueue(
+            self.repository,
+            self.queue,
+            run_id=child.run_id,
+            token=grant["grant"],
+            principal_id=child.user_id,
+            runtime_context=self.actor.context,
+            authenticated_actor_binding=self.actor.context["_actor_authorization"],
+        )
+        if before_worker is not None:
+            before_worker()
+        claimed = self.queue.claim("live-browser-worker", lease_seconds=60)
+        assert claimed is not None
+        AgentTaskDispatcher(
+            execution_repository=self.queue, run_repository=self.repository
+        )._execute_claim(claimed, "live-browser-worker")
+        return self.store.receipt_snapshot(self.run_ids[run_index])[-1]["receipt"]
 
     def context(self, run_index: int) -> dict:
         run = self.repository.get(self.run_ids[run_index])
@@ -176,6 +200,12 @@ def browser_runtime(tmp_path, monkeypatch, trusted_actor):
     config_file.write_text(json.dumps({"servers": {config.name: asdict(config)}}), encoding="utf-8")
     monkeypatch.setenv("XCAGI_MCP_ENABLED", "1")
     monkeypatch.setenv("XCAGI_MCP_SERVERS_FILE", str(config_file))
+    with browser_host(tmp_path, monkeypatch, trusted_actor, config) as runtime:
+        yield runtime
+
+
+@contextmanager
+def browser_host(tmp_path, monkeypatch, trusted_actor, config=None):
     monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "idempotency.sqlite"))
     monkeypatch.setenv("XCAGI_TOOL_SANDBOX", "1")
     monkeypatch.setenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", "1")
@@ -184,7 +214,8 @@ def browser_runtime(tmp_path, monkeypatch, trusted_actor):
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     registry.reset_mcp_cache_for_tests()
     invalidate_tool_specs_cache()
-    tool = registry.tool_id_for(config.name)
+    tool = registry.tool_id_for(config.name) if config else "browser"
+    session_tools = config.allowed_tools if config else ("observe", "execute")
     actor = trusted_actor(
         user_id=71,
         permissions=[f"tool.{tool}.{action}" for action in session_tools],
@@ -202,6 +233,7 @@ def browser_runtime(tmp_path, monkeypatch, trusted_actor):
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
         repository.save(run)
     store = XiaoxBindingStore(repository)
+    second_scope = None if config else ["browser.observe"]
     runtime = LiveRuntime(
         config,
         repository,
@@ -209,7 +241,10 @@ def browser_runtime(tmp_path, monkeypatch, trusted_actor):
         actor,
         store,
         XiaoxToolBridge(store, AgentOrchestrator(repository=repository)),
-        (store.create(runs[0].run_id).mcp_token, store.create(runs[1].run_id).mcp_token),
+        (
+            store.create(runs[0].run_id).mcp_token,
+            store.create(runs[1].run_id, allowed_actions=second_scope).mcp_token,
+        ),
         SQLAlchemyTaskExecutionRepository(session_factory=actor.factory),
     )
     for run in runs:
@@ -244,6 +279,7 @@ def _dispatch(
 ) -> dict:
     # The model choice is synthetic; discovery, durable single-action submission,
     # original SQL approval, dispatcher and the pinned MCP browser are real.
+    assert runtime.config is not None
     tool_id = registry.tool_id_for(runtime.config.name)
     token = runtime.tokens[run_index]
     capability = runtime.bridge.invoke(
@@ -278,27 +314,7 @@ def _dispatch(
         },
     )
     if receipt.get("pending_approval"):
-        child = runtime.repository.get(receipt["run_id"])
-        assert child is not None
-        grant = issue_approval_grant(child, principal_id=child.user_id)
-        assert grant is not None
-        approve_and_enqueue(
-            runtime.repository,
-            runtime.queue,
-            run_id=child.run_id,
-            token=grant["grant"],
-            principal_id=child.user_id,
-            runtime_context=runtime.actor.context,
-            authenticated_actor_binding=runtime.actor.context["_actor_authorization"],
-        )
-        if before_worker is not None:
-            before_worker()
-        claimed = runtime.queue.claim("live-browser-worker", lease_seconds=60)
-        assert claimed is not None
-        AgentTaskDispatcher(
-            execution_repository=runtime.queue, run_repository=runtime.repository
-        )._execute_claim(claimed, "live-browser-worker")
-        receipt = runtime.store.receipt_snapshot(runtime.run_ids[run_index])[-1]["receipt"]
+        receipt = runtime.approve(run_index, receipt, before_worker)
     runtime.receipts[run_index] = receipt
     child = runtime.repository.get(receipt["run_id"])
     assert child is not None and len(child.steps) == 1

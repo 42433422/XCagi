@@ -15,18 +15,34 @@ from tests.fixtures.xiaox_runtime import Store, Transport, completed, event
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 
 
-def _reply(setup_runtime, events, *, on_event=None, error=None, transport_type=Transport):
+def _reply(setup_runtime, events, *, on_event=None, error=None, transport_type=Transport, timeout=None):
     invoke, _ = setup_runtime
     store = Store(goal_kind="reply")
     transport = transport_type(store, events, error=error)
-    result = asyncio.run(invoke(store, transport, completion_mode="reply", on_event=on_event))
+    reply = invoke(store, transport, completion_mode="reply", on_event=on_event)
+    result = asyncio.run(reply if timeout is None else asyncio.wait_for(reply, timeout))
     return store, transport, result
+
+
+def _events(store, *suffixes):
+    kinds = {"runtime.xiaox." + suffix for suffix in suffixes}
+    return [row for row in store.run.events if row.event_type in kinds]
 
 
 def _assert_unsettled_reply(result):
     assert not result["ok"] and not result["reply_completed"]
     assert result["error_code"] == "runtime_event_reconciliation_required"
     assert result["reconciliation_required"] is True and result["retryable"] is False
+
+
+def _assert_missing_end(store, transport, result):
+    _assert_unsettled_reply(result)
+    assert result["execution_state"] == "unknown"
+    assert store.run.status == "blocked"
+    assert store.run.metadata["xiaox_runtime"]["coordinator_active"] is False
+    assert len(transport.inputs) == 1
+    assert not _events(store, "turn.completed")
+    assert _events(store, "finished")[0].data["native_terminal_observed"] is False
 
 
 def started_message(**fields):
@@ -55,16 +71,7 @@ def test_repeated_lifecycle_events_publish_once_and_keep_terminal_item(setup_run
         "item/completed",
         "turn/completed",
     ]
-    native_events = [
-        row
-        for row in store.run.events
-        if row.event_type
-        in {
-            "runtime.xiaox.turn.started",
-            "runtime.xiaox.item.completed",
-            "runtime.xiaox.turn.completed",
-        }
-    ]
+    native_events = _events(store, "turn.started", "item.completed", "turn.completed")
     assert len(native_events) == 3
     assert len(result["trajectory"]) == 3
     assert all(
@@ -88,10 +95,7 @@ def test_conflicting_item_completion_cannot_replace_original_candidate(setup_run
     assert result["native_failure_code"] == "runtime_event_conflict"
     assert "另一任务的伪造答复" not in result["output"]
     assert [row["method"] for row in published] == ["turn/started", "item/completed"]
-    assert (
-        len([row for row in store.run.events if row.event_type == "runtime.xiaox.item.completed"])
-        == 1
-    )
+    assert len(_events(store, "item.completed")) == 1
     assert "runtime_goal_verification" not in store.run.metadata
 
 
@@ -102,7 +106,7 @@ def test_inner_event_identity_cannot_override_the_authenticated_envelope(setup_r
     store, _, result = _reply(setup_runtime, [start, message, finish])
 
     assert result["ok"] is False and result["reply_completed"] is False
-    assert not any(row.event_type == "runtime.xiaox.item.completed" for row in store.run.events)
+    assert not _events(store, "item.completed")
     assert "不能交付的跨身份答复" not in result["output"]
     assert result["retryable"] is False
 
@@ -135,38 +139,23 @@ def test_completed_turn_cannot_publish_delta_without_item_completion(setup_runti
     assert store.run.status == "blocked" and len(transport.started) == 1
     assert "未经核验的正文" not in result["output"]
     assert "未经核验的正文" not in store.run.final_output["xiaox_result"]["output"]
-    assert any(row.event_type == "runtime.xiaox.turn.completed" for row in store.run.events)
-    assert not any(row.event_type == "runtime.xiaox.item.completed" for row in store.run.events)
-    exit_event = next(row for row in store.run.events if row.event_type == "runtime.xiaox.finished")
+    assert _events(store, "turn.completed")
+    assert not _events(store, "item.completed")
+    exit_event = _events(store, "finished")[0]
     assert exit_event.data["native_terminal_observed"] is True
     assert exit_event.data["native_item_completion_missing"] is True
 
 
-def test_missing_native_end_never_publishes_partial_message(setup_runtime):
-    invoke, _ = setup_runtime
-    store = Store(goal_kind="reply")
-    start = completed()[0]
-    message = started_message()
+def test_missing_native_end_never_publishes_partial_message(setup_runtime, mocker):
+    # An incomplete native dispatch must not be downgraded to a recoverable model-only wait.
+    checkpoint = mocker.patch("app.infrastructure.xiaox.model_checkpoint.pending_model_checkpoint")
     delta = event("item/agentMessage/delta", {"delta": "未核验的部分答复"}, item_id="message-one")
-    transport = Transport(store, [start, message, delta])
-
-    async def bounded():
-        return await asyncio.wait_for(
-            invoke(store, transport, completion_mode="reply"), timeout=5
-        )
-
-    result = asyncio.run(bounded())
-    _assert_unsettled_reply(result)
-    assert result["execution_state"] == "unknown"
-    assert store.run.status == "blocked"
+    store, transport, result = _reply(setup_runtime, [completed()[0], started_message(), delta], timeout=5)
+    _assert_missing_end(store, transport, result)
+    checkpoint.assert_not_called()
     assert store.run.metadata["xiaox_runtime"]["revoked"] is True
-    assert store.run.metadata["xiaox_runtime"]["coordinator_active"] is False
-    assert len(transport.inputs) == 1
     assert "exit" in store.log
     assert "未核验的部分答复" not in result["output"]
-    assert not any(row.event_type == "runtime.xiaox.turn.completed" for row in store.run.events)
-    exit_event = next(row for row in store.run.events if row.event_type == "runtime.xiaox.finished")
-    assert exit_event.data["native_terminal_observed"] is False
     metadata = store.run.metadata["xiaox_runtime"]
     turn = metadata["lifecycle"]["turns"]["turn-one"]
     assert turn["state"] == "interrupted" and turn["native_status"] == "inProgress"
@@ -175,7 +164,7 @@ def test_missing_native_end_never_publishes_partial_message(setup_runtime):
     from app.infrastructure.xiaox.lifecycle import native_attempt_unsettled
 
     assert native_attempt_unsettled(metadata)
-    assert any(row.event_type == "runtime.xiaox.attempt.interrupted" for row in store.run.events)
+    assert _events(store, "attempt.interrupted")
 
 
 def test_completed_turn_with_open_message_requires_original_readback(setup_runtime):
@@ -210,8 +199,7 @@ def test_transport_interruption_has_durable_unknown_terminal(
         ]
     store, transport, result = _reply(setup_runtime, events, error=failure)
 
-    _assert_unsettled_reply(result)
-    assert store.run.status == "blocked"
+    _assert_missing_end(store, transport, result)
     assert result["native_failure_code"] == expected_code
     assert result["execution_state"] == result["exit_status"] == "unknown"
     assert not result["runtime_completed"]
@@ -219,11 +207,6 @@ def test_transport_interruption_has_durable_unknown_terminal(
     assert store.run.final_output["xiaox_result"]["state_dimensions"]["execution_status"] == "unknown"
     assert "未核验的断线草稿" not in result["output"]
     assert store.run.metadata["non_retryable"] is True
-    assert store.run.metadata["xiaox_runtime"]["coordinator_active"] is False
-    assert len(transport.inputs) == 1
-    assert not any(row.event_type == "runtime.xiaox.turn.completed" for row in store.run.events)
-    finished = next(row for row in store.run.events if row.event_type == "runtime.xiaox.finished")
-    assert finished.data["native_terminal_observed"] is False
 
     assert run_state_dimensions(store.run)["execution_status"] == "unknown"
 
@@ -290,9 +273,7 @@ def test_late_delta_cannot_change_completed_message_or_block_final_answer(setup_
     store, _, result = _reply(setup_runtime, notices)
     assert result["ok"] and result["output"] == "原始完整答复"
     assert "迟到且未经核验" not in repr(store.run.final_output)
-    completions = [
-        row for row in store.run.events if row.event_type == "runtime.xiaox.item.completed"
-    ]
+    completions = _events(store, "item.completed")
     assert len(completions) == (2 if phase == "commentary" else 1)
     assert completions[0].data["item_id"] == "message-one"
 
@@ -326,9 +307,7 @@ def test_native_terminal_commits_before_optional_message_readback(setup_runtime,
         on_event=published.append,
     )
     assert len(transport.inputs) == 1
-    terminal_events = [
-        row for row in store.run.events if row.event_type == "runtime.xiaox.turn.completed"
-    ]
+    terminal_events = _events(store, "turn.completed")
     assert len(terminal_events) == 1
     assert terminal_events[0].data["next_status"] == "completed"
     assert [row["method"] for row in published][:3] == [
@@ -341,9 +320,21 @@ def test_native_terminal_commits_before_optional_message_readback(setup_runtime,
     else:
         _assert_unsettled_reply(result)
         assert store.run.status == "blocked"
-        assert not any(row.event_type == "runtime.xiaox.item.completed" for row in store.run.events)
-    exit_event = next(row for row in store.run.events if row.event_type == "runtime.xiaox.finished")
+        assert not _events(store, "item.completed")
+    exit_event = _events(store, "finished")[0]
     assert exit_event.data["native_terminal_observed"] is True
+
+
+@pytest.mark.parametrize("identity", [None, 7, ["invalid"]])
+def test_readback_requires_valid_item_identity(setup_runtime, identity, caplog):
+    start, message, finish = completed("不得发布")
+    finish["terminal_readback_pending"] = True
+    message["observation_source"] = "native_snapshot"
+    message["item_id"] = message["payload"]["item"]["id"] = identity
+    store, _, result = _reply(setup_runtime, [start, started_message(), finish, message])
+    _assert_unsettled_reply(result)
+    assert "终态后仅允许原生已观察条目回读" in caplog.text
+    assert not _events(store, "item.completed")
 
 
 def test_feedback_projection_uses_committed_item_status_and_event_identity(setup_runtime):
@@ -453,3 +444,39 @@ def test_native_error_does_not_override_unsettled_usage(setup_runtime):
         setup_runtime, _failed_turn("rateLimitExceeded"), model_reconciliation_required=True
     )
     assert result["failure_kind"] == "model_usage_unknown"
+
+
+def test_readback_and_publication_require_the_same_authenticated_attempt():
+    from xcagi_core import AgentTurn
+
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    turn = AgentTurn("thread")
+    event = {"thread_id": "thread", "turn_id": "turn", "method": "turn/started"}
+    turn.observe(event, dict, XiaoxBindingError)
+    turn.commit(dict(event, method="turn/completed", terminal_readback_pending=True), {"status": "completed"})
+    item = {"id": "m", "type": "agentMessage", "text": "verified"}
+    snapshot = dict(event, method="item/completed", observation_source="native_snapshot", payload={"item": item})
+    row = {"type": "agentMessage", "native_status": "inProgress"}
+    ledger = {"thread_id": "thread", "generation": 1, "host_attempt": 1, "native_status": "completed", "items": {"m": row}}
+    attempt = {"turn_id": "turn", "generation": 1, "host_attempt": 1}
+    valid = {"runtime_attempt": attempt, "lifecycle": {"turns": {"turn": ledger}}}
+    for key, value in (("generation", 2), ("host_attempt", 2), ("turn_id", "old"), ("host_attempt", None)):
+        stale = dict(valid, runtime_attempt={**attempt, key: value})
+        with pytest.raises(XiaoxBindingError, match="回读"):
+            turn.observe(snapshot, stale.copy, XiaoxBindingError)
+        assert turn.response(stale) is None
+    ledger["thread_id"] = "other"
+    with pytest.raises(XiaoxBindingError, match="回读"):
+        turn.observe(snapshot, valid.copy, XiaoxBindingError)
+    ledger["thread_id"] = "thread"
+    item["status"] = None
+    with pytest.raises(XiaoxBindingError, match="回读"):
+        turn.observe(snapshot, valid.copy, XiaoxBindingError)
+    del item["status"]
+    turn.observe(snapshot, valid.copy, XiaoxBindingError)
+    turn.commit(snapshot, {"item_type": "agentMessage", "item_id": "m", "status": "completed"})
+    assert turn.response(valid) is None
+    row["native_status"] = "completed"
+    assert turn.response(stale) is None
+    assert turn.response(valid) == "verified"

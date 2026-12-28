@@ -74,6 +74,14 @@ def assert_error(code, callback):
     assert error.value.code == code
 
 
+def reject_call(code, plan, calls, node_id):
+    assert_error(code, lambda: validate_hierarchy_call(plan, calls, node_id=node_id, **CAPABILITY))
+
+
+def reject_revision(code, *args, **kwargs):
+    assert_error(code, lambda: revise(*args, **kwargs))
+
+
 @pytest.mark.parametrize("count", [1, 2])
 def test_model_may_choose_fewer_than_three_children(count):
     plan = revise([node(f"n{i}") for i in range(count)])
@@ -85,9 +93,7 @@ def test_model_may_choose_fewer_than_three_children(count):
 def test_single_atomic_resolution_can_keep_parent_goal_without_recursive_loop():
     plan = revise([node("direct", goal=GOAL)])
     assert plan["nodes"]["direct"]["kind"] == "atomic"
-    assert_error(
-        "hierarchy_duplicate_goal", lambda: revise([node("repeat", kind="composite", goal=GOAL)])
-    )
+    reject_revision("hierarchy_duplicate_goal", [node("repeat", kind="composite", goal=GOAL)])
 
 
 @pytest.mark.parametrize(
@@ -104,7 +110,7 @@ def test_single_atomic_resolution_can_keep_parent_goal_without_recursive_loop():
 )
 def test_strict_model_contract_rejects_authority_and_status_injection(change):
     values = {"nodes": [node("a")], **change}
-    assert_error("hierarchy_invalid", lambda: revise(**values))
+    reject_revision("hierarchy_invalid", **values)
 
 
 def test_three_level_local_refinement_keeps_other_branch_and_original_requirements():
@@ -159,7 +165,7 @@ def test_reordered_tree_still_rejects_duplicate_goals_across_branches():
 
 
 def test_empty_patch_cannot_discard_parent_obligation():
-    assert_error("hierarchy_coverage_gap", lambda: revise([]))
+    reject_revision("hierarchy_coverage_gap", [])
 
 
 def test_only_unstarted_branch_can_be_replaced_and_history_keeps_old_proposal():
@@ -175,24 +181,20 @@ def test_claimed_business_node_and_ancestors_are_never_rewritten(state):
     plan = revise([node("parent", kind="composite")])
     plan = revise([node("leaf")], plan, parent="parent")
     calls = {"c": receipt("leaf", 2, state=state)}
-    assert_error(
-        "hierarchy_started_node",
-        lambda: revise([node("replacement")], plan, parent="parent", calls=calls),
+    reject_revision(
+        "hierarchy_started_node", [node("replacement")], plan, parent="parent", calls=calls
     )
-    assert_error(
+    reject_revision(
         "hierarchy_started_node",
-        lambda: revise(
-            [node("parent", kind="composite", goal="A reinterpreted goal")], plan, calls=calls
-        ),
+        [node("parent", kind="composite", goal="A reinterpreted goal")],
+        plan,
+        calls=calls,
     )
 
 
 def test_stale_version_and_changed_original_goal_cannot_commit():
     plan = revise([node("a")])
-    assert_error(
-        "hierarchy_version_conflict",
-        lambda: revise([node("b")], plan, expected_version=0),
-    )
+    reject_revision("hierarchy_version_conflict", [node("b")], plan, expected_version=0)
     assert_error(
         "hierarchy_goal_changed",
         lambda: revise_hierarchy(
@@ -206,7 +208,7 @@ def test_stale_version_and_changed_original_goal_cannot_commit():
 
 def test_repeated_plan_with_new_rationale_is_not_progress():
     plan = revise([node("a")])
-    assert_error("hierarchy_no_progress", lambda: revise([node("a")], plan, reason="Try it again."))
+    reject_revision("hierarchy_no_progress", [node("a")], plan, reason="Try it again.")
 
 
 def test_depth_limit_keeps_original_unexecuted_tree_intact():
@@ -216,7 +218,7 @@ def test_depth_limit_keeps_original_unexecuted_tree_intact():
         identity = f"level{depth}"
         plan = revise([node(identity, kind="composite")], plan, parent=parent)
         parent = identity
-    assert_error("hierarchy_depth_limit", lambda: revise([node("too_deep")], plan, parent=parent))
+    reject_revision("hierarchy_depth_limit", [node("too_deep")], plan, parent=parent)
     assert plan["quality"]["maximum_depth"] == MAX_DEPTH
     assert not hierarchy_snapshot(plan, {})["completed"]
 
@@ -226,25 +228,20 @@ def test_global_tree_limit_applies_across_all_branches():
     for i in range(4):
         plan = revise([node(f"n{i}_{j}") for j in range(31)], plan, parent=f"p{i}")
     assert plan["quality"]["node_count"] == 128
-    assert_error(
-        "hierarchy_node_limit",
-        lambda: revise([node(f"n0_{j}") for j in range(32)], plan, parent="p0"),
-    )
+    reject_revision("hierarchy_node_limit", [node(f"n0_{j}") for j in range(32)], plan, parent="p0")
 
 
 def test_revision_limit_is_a_block_not_success():
     plan = revise([node("n0")])
     for version in range(1, MAX_REVISIONS):
         plan = revise([node(f"n{version}")], plan)
-    assert_error("hierarchy_revision_limit", lambda: revise([node("too_many")], plan))
+    reject_revision("hierarchy_revision_limit", [node("too_many")], plan)
     assert not hierarchy_snapshot(plan, {})["completed"]
 
 
 @pytest.mark.parametrize("dependency", ["a", "root", "missing"])
 def test_invalid_leaf_dependencies_rejected(dependency):
-    assert_error(
-        "hierarchy_dependency_invalid", lambda: revise([node("a", depends_on=[dependency])])
-    )
+    reject_revision("hierarchy_dependency_invalid", [node("a", depends_on=[dependency])])
 
 
 def test_parent_tree_and_execution_graph_are_distinct_with_recursive_dependencies():
@@ -252,10 +249,7 @@ def test_parent_tree_and_execution_graph_are_distinct_with_recursive_dependencie
     plan = revise([node("a1"), node("a2", depends_on=["a1"])], plan, parent="a")
     assert plan["nodes"]["b"]["parent_node_id"] == "root"
     assert plan["execution_dependencies"]["b"] == ["a1", "a2"]
-    assert_error(
-        "hierarchy_dependency_pending",
-        lambda: validate_hierarchy_call(plan, {}, node_id="b", **CAPABILITY),
-    )
+    reject_call("hierarchy_dependency_pending", plan, {}, "b")
     calls = {"a1": receipt("a1", 2), "a2": receipt("a2", 2)}
     assert validate_hierarchy_call(plan, calls, node_id="b", **CAPABILITY)["node_id"] == "b"
 
@@ -280,10 +274,7 @@ def test_transitive_dependency_rechecks_upstream_receipt_without_blocking_indepe
     assert snapshot["nodes"]["middle"]["state"] == "verified"
     assert snapshot["ready_node_ids"] == ["independent"]
     assert hierarchy_view(snapshot)["ready_node_ids"] == ["independent"]
-    assert_error(
-        "hierarchy_dependency_pending",
-        lambda: validate_hierarchy_call(plan, calls, node_id="delivery", **CAPABILITY),
-    )
+    reject_call("hierarchy_dependency_pending", plan, calls, "delivery")
     assert validate_hierarchy_call(plan, calls, node_id="independent", **CAPABILITY)
     calls["source"] = receipt("source")
     assert hierarchy_snapshot(plan, calls)["ready_node_ids"] == ["delivery", "independent"]
@@ -300,10 +291,7 @@ def test_composite_prerequisite_must_not_bypass_blocked_ancestor_with_leaf_recei
     plan = revise([node("leaf")], plan, parent="source")
     calls = {"leaf": receipt("leaf", 2)}
     assert hierarchy_snapshot(plan, calls)["nodes"]["source"]["state"] == "blocked"
-    assert_error(
-        "hierarchy_dependency_pending",
-        lambda: validate_hierarchy_call(plan, calls, node_id="delivery", **CAPABILITY),
-    )
+    reject_call("hierarchy_dependency_pending", plan, calls, "delivery")
 
 
 @pytest.mark.parametrize("state", ["claimed", "completed"])
@@ -314,32 +302,26 @@ def test_refining_composite_prerequisite_cannot_rewrite_started_leaf_dependencie
     expanded = revise([node("a1"), node("a2")], plan, parent="a", calls=calls)
     assert expanded["execution_dependencies"]["b"] == ["a1", "a2"]
     calls["b"] = receipt("b", 2, state=state)
-    assert_error(
-        "hierarchy_started_node",
-        lambda: revise([node("a1"), node("a2")], plan, parent="a", calls=calls),
+    reject_revision(
+        "hierarchy_started_node", [node("a1"), node("a2")], plan, parent="a", calls=calls
     )
     assert plan["execution_dependencies"]["b"] == ["a1"] and "a2" not in plan["nodes"]
 
 
 def test_composite_dependency_expansion_detects_cross_branch_cycle():
     plan = revise([node("a", kind="composite"), node("b", depends_on=["a"])])
-    assert_error(
-        "hierarchy_dependency_cycle",
-        lambda: revise([node("a1", depends_on=["b"])], plan, parent="a"),
-    )
+    reject_revision("hierarchy_dependency_cycle", [node("a1", depends_on=["b"])], plan, parent="a")
 
 
 def test_node_cannot_move_between_parents_or_become_its_own_child():
     plan = revise([node("a", kind="composite"), node("b")])
     for child in [node("a"), node("b"), node("root")]:
-        assert_error("hierarchy_identity_conflict", lambda: revise([child], plan, parent="a"))
+        reject_revision("hierarchy_identity_conflict", [child], plan, parent="a")
 
 
 @pytest.mark.parametrize("second_goal", ["Complete subgoal a", " COMPLETE SUBGOAL  A "])
 def test_exact_and_normalized_redundant_goals_are_rejected(second_goal):
-    assert_error(
-        "hierarchy_duplicate_goal", lambda: revise([node("a"), node("b", goal=second_goal)])
-    )
+    reject_revision("hierarchy_duplicate_goal", [node("a"), node("b", goal=second_goal)])
 
 
 def test_model_declared_resource_conflict_requires_execution_order():
@@ -347,7 +329,7 @@ def test_model_declared_resource_conflict_requires_execution_order():
         node("a", exclusive_resources=["inventory"]),
         node("b", exclusive_resources=["inventory"]),
     ]
-    assert_error("hierarchy_resource_conflict", lambda: revise(nodes))
+    reject_revision("hierarchy_resource_conflict", nodes)
     nodes[1]["depends_on"] = ["a"]
     assert revise(nodes)["execution_dependencies"]["b"] == ["a"]
 
@@ -356,7 +338,7 @@ def test_inherited_exclusive_resource_requires_a_chain_even_after_a_fork():
     plan = revise([node("group", kind="composite", exclusive_resources=["inventory"])])
     children = [node("first"), node("second", depends_on=["first"])]
     fork = [*children, node("third", depends_on=["first"])]
-    assert_error("hierarchy_resource_conflict", lambda: revise(fork, plan, parent="group"))
+    reject_revision("hierarchy_resource_conflict", fork, plan, parent="group")
     fork[-1]["depends_on"] = ["second"]
     assert revise(fork[::-1], plan, parent="group")["version"] == 2
 
@@ -366,71 +348,59 @@ def test_quote_bound_frozen_requirements_and_full_declared_coverage():
         {"requirement_id": "inventory", "source": "Inspect inventory"},
         {"requirement_id": "report", "source": "prepare the customer report"},
     ]
-    assert_error(
-        "hierarchy_coverage_gap",
-        lambda: revise([node("a", covers=["inventory"])], requirements=requirements),
+    reject_revision(
+        "hierarchy_coverage_gap", [node("a", covers=["inventory"])], requirements=requirements
     )
     plan = revise(
         [node("a", covers=["inventory"]), node("b", covers=["report"])], requirements=requirements
     )
     assert plan["requirements_status"] == "model_proposed_not_independently_verified"
-    assert_error(
+    reject_revision(
         "hierarchy_requirement_changed",
-        lambda: revise([node("c", covers=["inventory"])], plan, requirements=requirements[:1]),
+        [node("c", covers=["inventory"])],
+        plan,
+        requirements=requirements[:1],
     )
-    assert_error(
+    reject_revision(
         "hierarchy_requirement_invalid",
-        lambda: revise(
-            [node("a")], requirements=[{"requirement_id": "original", "source": "invented"}]
-        ),
+        [node("a")],
+        requirements=[{"requirement_id": "original", "source": "invented"}],
     )
 
 
 def test_parent_permission_and_budget_are_upper_bounds_not_new_authority():
     proposal = {"expected_version": 0, "reason": "known scope", "nodes": [node("a")]}
-    plan = revise_hierarchy(
-        None,
-        proposal,
-        original_goal=GOAL,
-        calls={},
-        allowed_actions=["inventory.read"],
-        budget_units=9,
-    )
+
+    def apply(**limits):
+        return revise_hierarchy(None, proposal, original_goal=GOAL, calls={}, **limits)
+
+    plan = apply(allowed_actions=["inventory.read"], budget_units=9)
     permitted = validate_hierarchy_call(plan, {}, node_id="a", **CAPABILITY)
     assert permitted["allowed_actions"] == ["inventory.read"]
     assert permitted["budget_units"] == 9
     proposal["nodes"] = [node("a", allowed_actions=["inventory.read", "inventory.write"])]
-    assert_error(
-        "hierarchy_permission_expansion",
-        lambda: revise_hierarchy(
-            None, proposal, original_goal=GOAL, calls={}, allowed_actions=["inventory.read"]
-        ),
-    )
+    assert_error("hierarchy_permission_expansion", lambda: apply(allowed_actions=["inventory.read"]))
     proposal["nodes"] = [node("a", budget_units=5), node("b", budget_units=5)]
-    assert_error(
-        "hierarchy_budget_exceeded",
-        lambda: revise_hierarchy(None, proposal, original_goal=GOAL, calls={}, budget_units=9),
-    )
+    assert_error("hierarchy_budget_exceeded", lambda: apply(budget_units=9))
 
 
 def test_context_scope_cannot_grow_below_parent_and_blocked_parent_stops_child():
     plan = revise(
         [node("a", kind="composite", context_keys=["upload"], blocked_on="missing source")]
     )
-    assert_error(
+    reject_revision(
         "hierarchy_permission_expansion",
-        lambda: revise([node("a1", context_keys=["upload", "secrets"])], plan, parent="a"),
+        [node("a1", context_keys=["upload", "secrets"])],
+        plan,
+        parent="a",
     )
     plan = revise([node("a1", context_keys=["upload"])], plan, parent="a")
-    assert_error(
-        "hierarchy_precondition_missing",
-        lambda: validate_hierarchy_call(plan, {}, node_id="a1", **CAPABILITY),
-    )
+    reject_call("hierarchy_precondition_missing", plan, {}, "a1")
     assert not hierarchy_snapshot(plan, {"c": receipt("a1", 2)})["completed"]
 
 
 def test_atomic_task_needs_real_capability_or_explicit_unmet_condition():
-    assert_error("hierarchy_capability_required", lambda: revise([node("a", capability=None)]))
+    reject_revision("hierarchy_capability_required", [node("a", capability=None)])
     plan = revise([node("a", capability=None, blocked_on="Need a licensed capability")])
     assert hierarchy_snapshot(plan, {})["nodes"]["a"]["state"] == "blocked"
 
@@ -552,11 +522,11 @@ def test_model_candidate_comparison_is_recorded_as_estimate_without_selecting_fo
     ],
 )
 def test_invalid_estimates_do_not_enter_durable_plan(change):
-    assert_error(
+    reject_revision(
         "hierarchy_invalid",
-        lambda: revise(
-            [node("a")], alternatives=[alternative(**change)], selected_candidate_id="roll"
-        ),
+        [node("a")],
+        alternatives=[alternative(**change)],
+        selected_candidate_id="roll",
     )
 
 
@@ -571,7 +541,7 @@ def test_invalid_estimates_do_not_enter_durable_plan(change):
     ],
 )
 def test_candidate_selection_must_reference_unique_matching_proposal(comparison):
-    assert_error("hierarchy_candidate_invalid", lambda: revise([node("a")], **comparison))
+    reject_revision("hierarchy_candidate_invalid", [node("a")], **comparison)
 
 
 def test_paginated_model_views_reconstruct_original_tree_and_keep_full_evidence_identity():

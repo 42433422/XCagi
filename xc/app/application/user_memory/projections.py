@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
+from xcagi_core import memory_position
+
 from app.application.ai_feature_isolation import memory_channel
 from app.application.user_memory.protocols import MemoryOperation
 from app.domain.employee.memory_scope import (
@@ -165,10 +167,7 @@ def sync_memory_projection(
             list_records = get_user_memory_service().list_memories
 
         def current_record() -> dict[str, Any] | None:
-            return next(
-                (row for row in list_records(user_id) if row.get("memory_id") == source_id),
-                None,
-            )
+            return memory_position(list_records(user_id), source_id, True)[1]
 
         current = current_record()
         for _ in range(2):

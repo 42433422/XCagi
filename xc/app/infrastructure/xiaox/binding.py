@@ -18,6 +18,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
+from xcagi_core import ReadWindow, model_unsettled, thread_identity
+
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import AgentRun, RunEvent, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -30,6 +32,7 @@ from app.application.agent_runtime.verification_budget import (
 )
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
+from app.infrastructure.xiaox import lifecycle
 from app.infrastructure.xiaox.stuck_detection import (
     build_observation_record,
     loop_pattern,
@@ -50,26 +53,6 @@ _TOOL_STOP_MESSAGES = {
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
 }
-_IDENTITY_FIELDS = (
-    "user_id",
-    "actor_id",
-    "tenant_id",
-    "mod_id",
-    "active_mod_id",
-    "_actor_authorization",
-    "_mod_authorization",
-    "session_id",
-    "conversation_id",
-    "_conversation_revision",
-    "workspace_id",
-    "workspace_root",
-    "parent_run_id",
-    "parent_task_id",
-    "root_run_id",
-    "employee_id",
-    "employee_tool_allowlist",
-    "_employee_gate_contract",
-)
 
 
 def has_legacy_runtime_binding(run: AgentRun) -> bool:
@@ -135,13 +118,10 @@ def validate_model_routes(run: AgentRun, identities: list[str]) -> None:
 
 def _identity(run: AgentRun) -> str:
     context = run.metadata.get("runtime_context") or {}
-    identity = {"owner": run.user_id, **{k: context.get(k) for k in _IDENTITY_FIELDS}}
-    if "management_dispatch_sha256" in run.metadata:
-        identity["management_dispatch_sha256"] = run.metadata["management_dispatch_sha256"]
-    if "_credential_authorization" in context:
-        identity["_credential_authorization"] = context["_credential_authorization"]
-    if "_employee_event_binding" in context:
-        identity["_employee_event_binding"] = context["_employee_event_binding"]
+    identity = thread_identity(context, run.user_id)
+    for key in ("management_dispatch_sha256", "runtime_native_workspace"):
+        if key in run.metadata:
+            identity[key] = run.metadata[key]
     return canonical_digest(identity)
 
 
@@ -297,30 +277,10 @@ class XiaoxBindingStore:
                         return self.get(run_id)
         raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
 
-    def publication_error_in_session(
-        self,
-        db: Any,
-        run: AgentRun,
-        metadata: dict[str, Any],
-        *,
-        generation: int | None = None,
-        credential_current: bool | None = None,
-    ) -> XiaoxBindingError | None:
-        from app.infrastructure.xiaox.lifecycle import (
-            publication_error_in_session as _publication_error_in_session,
-        )
-
-        return cast(
-            "XiaoxBindingError | None",
-            _publication_error_in_session(
-                self,
-                db,
-                run,
-                metadata,
-                generation=generation,
-                credential_current=credential_current,
-            ),
-        )
+    # Bind the lifecycle operations directly so every caller uses the same
+    # admission defaults and the same in-transaction publication check.
+    publication_error_in_session = lifecycle.publication_error_in_session
+    claim_call = lifecycle.claim_call_in_store
 
     def reconcile_active_time(self, run_id: str) -> XiaoxBinding:
         return reconcile_runtime_time(self, run_id)
@@ -433,10 +393,7 @@ class XiaoxBindingStore:
             now = time.time()
             if metadata.get("coordinator_active") and float(metadata.get("expires_at", 0)) > now:
                 raise XiaoxBindingError("binding_conflict", "该任务已有活动的 Xiaox 执行者")
-            if metadata.get("model_reconciliation_required") or any(
-                call.get("state") in {"reserved", "unknown"}
-                for call in (metadata.get("model_requests") or {}).values()
-            ):
+            if model_unsettled(metadata):
                 raise XiaoxBindingError("reconciliation_required", "原模型请求或计量结果尚待核对")
             if "runtime_config" in metadata and metadata["runtime_config"] != config:
                 raise XiaoxBindingError("runtime_changed", "在途任务不能更换运行时或模型配置")
@@ -598,7 +555,7 @@ class XiaoxBindingStore:
             raise XiaoxBindingError("token_invalid", "运行凭据不属于此调用通道")
         return binding
 
-    def observe_model_turn(self, token: str) -> None:
+    def observe_model_turn(self, token: str) -> dict[str, Any]:
         """Poll live authority and project child time without taking a publication lock."""
         binding = self._token_binding(token, "model")
         run, metadata = binding.run, binding.metadata
@@ -607,6 +564,7 @@ class XiaoxBindingStore:
         fold_runtime_time(self.repository, run, metadata, initialize=False)
         self._validate_grant(run, metadata, None)
         self._check_model_stop(metadata)
+        return metadata
 
     @staticmethod
     def _check_model_stop(metadata: dict[str, Any]) -> None:
@@ -623,11 +581,20 @@ class XiaoxBindingStore:
             self._check_model_stop(binding.run.metadata[_KEY])
         return binding
 
+    def read_window(self, token: str):
+        """Scheduling snapshot only. Every MCP invocation must claim its original proposal."""
+        binding = self.authenticate(token, "mcp")
+        if binding.run.metadata.get("runtime_hierarchy"):
+            return ()
+        metadata = binding.run.metadata[_KEY]
+        slots = lifecycle.parallel_read_capacity(metadata)["available_parallel_read_slots"]
+        return (slots, ReadWindow(metadata, canonical_digest)) if slots > 1 else ()
+
     def admit_tool_invocation(
         self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int
     ) -> XiaoxBinding:
         """Charge every MCP operation to the original SQL task, including discovery."""
-        from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
+        from xcagi_core import XIAOX_TOOL_NAMES
 
         if name not in XIAOX_TOOL_NAMES or not isinstance(arguments, dict):
             raise XiaoxBindingError("invalid_arguments", "运行工具或参数无效")
@@ -884,19 +851,18 @@ class XiaoxBindingStore:
         host_attempt: int,
     ) -> RunEvent | None:
         """Return the committed original event, never a second feedback identity."""
-        from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
 
         event_id = ""
 
         def record(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal event_id
-            event_id = reduce_runtime_event(
+            event_id = lifecycle.reduce_runtime_event(
                 run, metadata, event, generation=generation, host_attempt=host_attempt
             ).event_id
 
         try:
             committed = self.update(run_id, record, generation=generation)
-        except RuntimeEventUnchanged:
+        except lifecycle.RuntimeEventUnchanged:
             return None
         for row in reversed(committed.run.events):
             if row.event_id == event_id:
@@ -911,11 +877,10 @@ class XiaoxBindingStore:
         host_attempt: int,
         admit: Callable[[AgentRun, dict[str, Any]], None] | None = None,
     ) -> None:
-        from app.infrastructure.xiaox.lifecycle import begin_runtime_attempt
         from app.infrastructure.xiaox.queued_runtime import bind_worker_feedback_window
 
         def begin(run: AgentRun, metadata: dict[str, Any]) -> None:
-            begin_runtime_attempt(run, metadata, generation=generation, host_attempt=host_attempt)
+            lifecycle.begin_runtime_attempt(run, metadata, generation=generation, host_attempt=host_attempt)
             if admit is not None:
                 admit(run, metadata)
             bind_worker_feedback_window(self.repository, metadata, generation, host_attempt)
@@ -935,40 +900,6 @@ class XiaoxBindingStore:
         return cast(
             "XiaoxBinding",
             apply_plan_revision(self, run_id, proposal, generation=generation, validator=validator),
-        )
-
-    def claim_call(
-        self,
-        run_id: str,
-        call_id: str,
-        *,
-        tool_id: str,
-        action: str,
-        params: dict[str, Any],
-        read_only: bool,
-        generation: int,
-        cost_units: int = 0,
-        isolated_artifact: bool = False,
-        parallel_read: bool = False,
-        goal_node_id: str = "",
-        schema_digest: str | None = None,
-    ) -> tuple[dict[str, Any], bool]:
-        from app.infrastructure.xiaox.lifecycle import claim_call_in_store
-
-        return claim_call_in_store(
-            self,
-            run_id,
-            call_id,
-            tool_id=tool_id,
-            action=action,
-            params=params,
-            read_only=read_only,
-            generation=generation,
-            cost_units=cost_units,
-            isolated_artifact=isolated_artifact,
-            parallel_read=parallel_read,
-            goal_node_id=goal_node_id,
-            schema_digest=schema_digest,
         )
 
     def record_call(

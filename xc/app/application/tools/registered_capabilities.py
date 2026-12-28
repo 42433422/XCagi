@@ -7,8 +7,9 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Collection
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any
+
+from xcagi_core import clone_contract
 
 from app.application.workflow.approval_service import ApprovalPersistenceError
 from app.application.workflow.workflow_types import normalize_workflow_risk
@@ -119,7 +120,7 @@ def scoped_registry(
 
 def _embedded_input(schema, tool_id, action):
     # Keep local JSON pointers scoped to their action inside the compound employee schema.
-    embedded = deepcopy(schema)
+    embedded = clone_contract(schema)
     if "$defs" in embedded:
         embedded.setdefault("$id", f"urn:xcagi:tool:{tool_id}:{action}")
     return embedded
@@ -216,11 +217,9 @@ def resolve_registered_capability_call(args: dict[str, Any] | None) -> dict[str,
             "error": f"未登记的 ERP capability: {tool_id or '(empty)'}",
         }
 
-    from app.services.tools_execution.registry import _normalize_action
+    from app.domain.workflow_tool_action import _normalize_action
 
-    action = str(payload.get("action") or "").strip()
-    if not tool_id.startswith("mcp__"):
-        action = _normalize_action(action, params)
+    action = _normalize_action(payload.get("action") or "", params, tool_id=tool_id)
     actions = tool.get("actions")
     spec = actions.get(action) if isinstance(actions, dict) else None
     if not isinstance(spec, dict):

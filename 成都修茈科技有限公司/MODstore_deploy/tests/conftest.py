@@ -213,3 +213,35 @@ def approved_support_assessment(monkeypatch):
 
     monkeypatch.setattr(customer_service_api, "review_report_async", chat_assessment)
     monkeypatch.setattr(customer_issue_api, "review_report_async", typed_assessment)
+
+
+@pytest.fixture
+def signing_key(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "xc"))
+    from app.infrastructure.mods import trusted_keys
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    path = tmp_path / "synthetic-private.pem"
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    monkeypatch.setattr(
+        trusted_keys,
+        "TRUSTED_MOD_PUBLIC_KEYS_PEM",
+        (
+            key.public_key()
+            .public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode(),
+        ),
+    )
+    monkeypatch.delenv("XCAGI_MOD_PUBLIC_KEY", raising=False)
+    return path

@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+from xcagi_core import memory_owner_matches
 
 from app.application.agent_orchestrator.trace_payloads import agent_node_output as agent_output
 
@@ -16,17 +17,12 @@ def user_id_from_request(request: Request, params: dict[str, Any]) -> str:
     from app.infrastructure.auth.dependencies import get_logged_in_user
 
     user = get_logged_in_user(request)
-    owner = str(user.id)
-    aliases = {owner}
-    # A numeric legacy username may be another account's canonical id.
-    if not str(user.username).isdecimal():
-        aliases.add(str(user.username))
     claims = [
         str(value).strip()
         for value in (request.headers.get("X-User-Id"), params.get("user_id"), params.get("userId"))
         if value is not None and str(value).strip() not in {"", "default"}
     ]
-    if any(value not in aliases for value in claims):
+    if not memory_owner_matches(user, claims):
         raise HTTPException(status_code=403, detail="只能访问当前账户的记忆")
     from app.application.agent_task_context import scoped_personal_memory_id
     from app.fastapi_routes.domains.agent.route_support import authenticated_runtime_context

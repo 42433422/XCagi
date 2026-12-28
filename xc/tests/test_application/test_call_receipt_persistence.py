@@ -36,7 +36,8 @@ def storage(tmp_path, monkeypatch):
         return json.loads(payload)
 
     try:
-        yield repository, read
+        owner = repository()
+        yield repository, read, owner, _run(owner)
     finally:
         for engine in engines:
             engine.dispose()
@@ -63,9 +64,7 @@ def _call(request_id, *, status="completed"):
 
 
 def test_old_snapshot_retains_model_and_tool_receipts_after_restart(storage):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     stale = owner.get(run.run_id)
     worker = repository()
     returned = worker.get(run.run_id)
@@ -98,9 +97,7 @@ def test_old_snapshot_retains_model_and_tool_receipts_after_restart(storage):
 
 
 def test_concurrent_identical_usage_keeps_distinct_request_ids(storage):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     writers = [repository(), repository()]
     snapshots = [writer.get(run.run_id) for writer in writers]
     expected = {}
@@ -127,9 +124,7 @@ def test_concurrent_identical_usage_keeps_distinct_request_ids(storage):
 
 @pytest.mark.parametrize("late_status", ["pending", "running", "unknown"])
 def test_late_unsettled_receipt_cannot_rewind_settled_request(storage, late_status):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     original = _call("settled-request")
     original.billing_status = "debited"
     original.metadata["usage_ledger"] = {"usage_id": "original-usage", "status": "recorded"}
@@ -144,9 +139,7 @@ def test_late_unsettled_receipt_cannot_rewind_settled_request(storage, late_stat
 
 
 def test_reconciled_original_request_survives_unknown_snapshot_and_cas(storage):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     uncertain = _call("same-original-request", status="unknown")
     uncertain.error = "response lost"
     run.llm_calls.append(uncertain)
@@ -171,9 +164,7 @@ def test_reconciled_original_request_survives_unknown_snapshot_and_cas(storage):
     [("model", "different-model"), ("total_tokens", 500), ("status", "failed")],
 )
 def test_conflicting_terminal_receipt_cannot_replace_original(storage, field, value):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     original = _call("immutable-request")
     run.llm_calls.append(original)
     owner.save(run)
@@ -185,9 +176,7 @@ def test_conflicting_terminal_receipt_cannot_replace_original(storage, field, va
 
 
 def test_duplicate_terminal_receipt_does_not_count_twice(storage):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     original = _call("duplicate-request")
     original.billing_status = "debited"
     original.metadata["usage_ledger"] = {"usage_id": "single-debit", "status": "recorded"}
@@ -212,9 +201,7 @@ def test_original_unknown_request_keeps_late_settlement_and_first_completed_obse
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "original-usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
     model_usage.set_model_wallet_balance("owner", 100)
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     run.llm_calls.append(_call("original-request", status="unknown"))
     owner.save(run)
     uncertain, late = owner.get(run.run_id), owner.get(run.run_id)
@@ -260,9 +247,7 @@ def test_original_unknown_request_keeps_late_settlement_and_first_completed_obse
 
 @pytest.mark.parametrize("known_key", ["usage_id", "usage_key"])
 def test_partial_historical_settlement_cannot_rebind_its_known_identity(storage, known_key):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     call = _call("original-request")
     call.metadata["usage_ledger"] = {"status": "recorded", known_key: "original-identity"}
     run.llm_calls.append(call)
@@ -276,6 +261,19 @@ def test_partial_historical_settlement_cannot_rebind_its_known_identity(storage,
     with pytest.raises(ValueError, match="model usage receipt cannot change"):
         owner.save(conflicting)
     assert read(run.run_id)["llm_calls"] == [call.to_dict()]
+
+
+def _assert_immutable(storage, receipt, field, replacement, error):
+    _, read, owner, run = storage
+    expected = copy.deepcopy(receipt)
+    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
+    owner.save(run)
+    prior = owner.get(run.run_id)
+    changed = copy.deepcopy(prior)
+    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = replacement
+    with pytest.raises(ValueError, match=error):
+        owner.save_if_unchanged(changed, prior)
+    assert read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"] == expected
 
 
 def _unsettled_request(state="unknown"):
@@ -294,9 +292,7 @@ def _unsettled_request(state="unknown"):
 @pytest.mark.parametrize("state", ["reserved", "unknown"])
 @pytest.mark.parametrize("missing", ["runtime", "requests", "entries"])
 def test_stale_save_cannot_erase_unsettled_gateway_request(storage, state, missing):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     stale = owner.get(run.run_id)
     original = _unsettled_request(state)
     run.metadata["xiaox_runtime"] = {
@@ -318,9 +314,7 @@ def test_stale_save_cannot_erase_unsettled_gateway_request(storage, state, missi
 
 
 def test_only_original_snapshot_can_settle_model_hold_and_late_save_cannot_restore_it(storage):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     run.metadata["xiaox_runtime"] = {
         "version": 1,
         "model_requests": {"original-request": _unsettled_request()},
@@ -357,9 +351,7 @@ def test_only_original_snapshot_can_settle_model_hold_and_late_save_cannot_resto
 
 
 def test_gateway_terminal_usage_is_immutable_but_diagnostics_can_be_added(storage):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    _, read, owner, run = storage
     receipt = {**_unsettled_request(), "state": "failed", "usage": {"total_tokens": 5}}
     run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
     owner.save(run)
@@ -384,9 +376,7 @@ def test_gateway_terminal_usage_is_immutable_but_diagnostics_can_be_added(storag
 
 @pytest.mark.parametrize("state", ["unknown", "completed"])
 def test_exact_snapshot_cannot_move_original_request_back_to_reserved(storage, state):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     original = _unsettled_request(state)
     run.metadata["xiaox_runtime"] = {
         "model_requests": {"original-request": original},
@@ -424,9 +414,6 @@ def test_terminal_gateway_identity_and_verification_body_are_immutable(
 ):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
     receipt = {
         **_unsettled_request("completed"),
         "observed_model": "actual-model",
@@ -437,26 +424,14 @@ def test_terminal_gateway_identity_and_verification_body_are_immutable(
         field: original_value,
     }
     receipt["verification_response_digest"] = canonical_digest(receipt["verification_response"])
-    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
-    owner.save(run)
-    before = owner.get(run.run_id)
-    changed = copy.deepcopy(before)
-    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = replacement
-    with pytest.raises(ValueError, match="model.*receipt"):
-        owner.save_if_unchanged(changed, before)
-    assert (
-        read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"]
-        == receipt
-    )
+    _assert_immutable(storage, receipt, field, replacement, "model.*receipt")
 
 
 @pytest.mark.parametrize("saved_digest", [False, True])
 def test_late_verification_body_must_match_its_original_digest(storage, saved_digest):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
+    repository, read, owner, run = storage
     original_response = {"answer": "original"}
     receipt = _unsettled_request("completed")
     if saved_digest:
@@ -497,38 +472,11 @@ def test_late_verification_body_must_match_its_original_digest(storage, saved_di
     ],
 )
 def test_original_request_location_is_immutable_even_under_current_sql_cas(storage, field, value):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
     receipt = {**_unsettled_request(), field: value}
-    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
-    owner.save(run)
-    prior = owner.get(run.run_id)
-    changed = copy.deepcopy(prior)
-    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = "replacement"
-    with pytest.raises(ValueError, match="identity cannot change"):
-        owner.save_if_unchanged(changed, prior)
-    assert (
-        read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"][field]
-        == value
-    )
+    _assert_immutable(storage, receipt, field, "replacement", "identity cannot change")
 
 
 @pytest.mark.parametrize("field", ["reconciled_response", "reconciled_rejection"])
 def test_original_reconciled_terminal_cannot_be_replaced(storage, field):
-    repository, read = storage
-    owner = repository()
-    run = _run(owner)
     receipt = {**_unsettled_request(), "state": "failed", field: {"original": "evidence"}}
-    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
-    owner.save(run)
-    prior = owner.get(run.run_id)
-    changed = copy.deepcopy(prior)
-    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = {
-        "forged": True
-    }
-    with pytest.raises(ValueError, match="response cannot change"):
-        owner.save_if_unchanged(changed, prior)
-    assert read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"][
-        field
-    ] == {"original": "evidence"}
+    _assert_immutable(storage, receipt, field, {"forged": True}, "response cannot change")

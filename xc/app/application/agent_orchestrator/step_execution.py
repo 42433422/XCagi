@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, cast
 
-from xcagi_core import step_disposition
+from xcagi_core import receipt_retention, step_disposition, step_recovery
 
 from app.application.agent_orchestrator.result_verification import (
     bind_execution_receipt,
@@ -39,7 +39,7 @@ from app.application.agent_orchestrator.verification_cognition import (
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details
 from app.domain.task_lifecycle.results import (
-    execution_result_facts,
+    execution_result_envelopes,
     execution_result_outcome_unknown,
 )
 from app.infrastructure.observability.genai_spans import (
@@ -202,10 +202,7 @@ class StepExecution:
                 "node_id": step.node_id,
                 **task_execution_context(run, observed_step),
             }
-            verify_step_result(run=run, step=observed_step, call=prior, context=context)
-            restore_verified_artifacts(run, step, prior, self.attach_artifacts)
-            self._record_verification(run, step, prior)
-            self._observe_receipt(run, step, prior)
+            self._verify_receipt(run, step, prior, context, observed_step)
             blocked = step_verification_blocked(run, step)
             if not blocked and not preview_resume:
                 node_outputs[step.node_id] = verified_step_output(run, step)
@@ -312,19 +309,21 @@ class StepExecution:
         run.metadata["runtime_context"] = absorb_tool_output(
             dict(run.metadata.get("runtime_context") or {}), step.output
         )
-        _, _, unknown, reconcile = execution_result_facts(step.output)
-        requires_reconciliation = reconcile and not verified_plan_admission(step, step.output, ctx)
-        if requires_reconciliation or (
-            step.output.get("retryable") is False
-            and (step.output.get("success") is not True or step.tool_id == "catalog_products_v1")
-        ):
+        pending, _, reconcile, unknown = receipt_retention(
+            step.output, False, execution_result_envelopes
+        )
+        stop, recovery = step_recovery(
+            reconcile, unknown, reconcile and verified_plan_admission(step, step.output, ctx),
+            step.output, step.tool_id,
+        )
+        if stop:
             run.metadata["non_retryable"] = True
-        if requires_reconciliation:
+        if recovery:
             step.output.update(success=False, retryable=False)
             if unknown:
                 step.output.update(outcome="unknown", reconciliation_required=True)
             run.metadata["recovery"] = {
-                "state": "manual_reconciliation_required" if unknown else "result_pending",
+                "state": recovery,
                 "error_code": str(step.output.get("error_code") or "tool_outcome_unknown"),
                 "step_ids": [step.step_id],
                 "idempotency_key": ctx["idempotency_key"],
@@ -335,7 +334,6 @@ class StepExecution:
         tool_call.finished_at = step.finished_at
         tool_call.duration_ms = step.duration_ms
         success = step.output.get("success") is True
-        pending = pending_execution_receipt(step.output)
         error_code = error_type = ""
         if not (success or pending):
             error_code = redact_log_text(str(step.output.get("error_code") or "tool_failed"))[:128]
@@ -374,10 +372,7 @@ class StepExecution:
         run.metadata["observation_recovery_pending"] = True
         tool_call.metadata["observation_pending"] = True
         self.repository.save(run)
-        verify_step_result(run=run, step=step, call=tool_call, context=ctx)
-        restore_verified_artifacts(run, step, tool_call, self.attach_artifacts)
-        self._record_verification(run, step, tool_call)
-        observation = self._observe_receipt(run, step, tool_call)
+        observation = self._verify_receipt(run, step, tool_call, ctx, step)
         self.repository.save(run)
         if step_verification_blocked(run, step):
             return
@@ -385,8 +380,13 @@ class StepExecution:
         success = projected.get("success") is True
         event_data = self._trace(run, step, ctx, tool_call, spec, execution_status)
         event_data["observation_id"] = observation.get("observation_id")
+        if (
+            not success and not recovery
+            and str(step.output.get("error_code") or "") != "tool_billing_blocked"
+        ):
+            self.usage.record_tool_usage_refund(run, tool_call, reason=step.error)
+        self.usage.refresh_run_cost_metadata(run)
         if success:
-            self.usage.refresh_run_cost_metadata(run)
             node_outputs[step.node_id] = projected
             receipt = run.metadata.get("approval_receipt")
             if isinstance(receipt, dict) and receipt.get("step_id") == step.step_id:
@@ -397,23 +397,47 @@ class StepExecution:
                 f"完成 {step.tool_id}.{step.action}",
                 event_data,
             )
-            self.repository.save(run)
-            return
-        if (
-            str(step.output.get("error_code") or "") != "tool_billing_blocked"
-            and not requires_reconciliation
-        ):
-            self.usage.record_tool_usage_refund(run, tool_call, reason=step.error)
-        self.usage.refresh_run_cost_metadata(run)
-        run.add_event(
-            "tool.failed",
-            f"{step.tool_id}.{step.action} 执行失败",
-            {**event_data, "error": step.error, "reason": step.error},
-        )
+        else:
+            run.add_event(
+                "tool.failed",
+                f"{step.tool_id}.{step.action} 执行失败",
+                {**event_data, "error": step.error, "reason": step.error},
+            )
         self.repository.save(run)
 
-    def _observe_receipt(self, run: AgentRun, step: AgentStep, call: ToolCall) -> dict[str, Any]:
-        """Observe a settled receipt without converting telemetry failure into a retry."""
+    def _verify_receipt(
+        self, run: AgentRun, step: AgentStep, call: ToolCall,
+        context: dict[str, Any], observed_step: AgentStep,
+    ) -> dict[str, Any]:
+        """Verify the original attempt, then observe it without permitting a retry."""
+        verify_step_result(run=run, step=observed_step, call=call, context=context)
+        restore_verified_artifacts(run, step, call, self.attach_artifacts)
+        report = copy.deepcopy(call.metadata.get("verification") or {})
+        project_verification(run)
+        if step_verification_blocked(run, step):
+            run.status = "blocked"
+            run.error = "执行已返回，独立结果核验尚未通过；请核验原结果，勿重复执行业务"
+            recovery = run.metadata.get("recovery") or {}
+            if pending_execution_receipt(call.output) and recovery.get("state") in {
+                None,
+                "result_pending",
+            }:
+                # A known child admission is an observable original receipt.
+                # Record its pending cause before returning to the graph so a
+                # later bound readback can settle it without clearing unknown effects.
+                run.metadata["non_retryable"] = True
+                run.metadata["recovery"] = {
+                    **recovery,
+                    "state": "result_pending",
+                    "error_code": str(report.get("code") or "result_verification_required"),
+                    "step_ids": sorted({*(recovery.get("step_ids") or []), step.step_id}),
+                }
+        run.add_event(
+            "verification." + str(report.get("status") or "inconclusive"),
+            "独立结果核验" if report.get("status") != "not_required" else "只读输出契约检查",
+            {"step_id": step.step_id, "call_id": call.call_id, "verification": report},
+        )
+
         run.metadata["observation_recovery_pending"] = True
         call.metadata["observation_pending"] = True
         # The observer may exit the process. Commit the independent verdict and
@@ -622,34 +646,6 @@ class StepExecution:
             if step.output.get("success") is not True:
                 step.output["success"] = False
             record_tool_result(span, step.output)
-
-    @staticmethod
-    def _record_verification(run: AgentRun, step: AgentStep, call: ToolCall) -> None:
-        report = copy.deepcopy(call.metadata.get("verification") or {})
-        project_verification(run)
-        if step_verification_blocked(run, step):
-            run.status = "blocked"
-            run.error = "执行已返回，独立结果核验尚未通过；请核验原结果，勿重复执行业务"
-            recovery = run.metadata.get("recovery") or {}
-            if pending_execution_receipt(call.output) and recovery.get("state") in {
-                None,
-                "result_pending",
-            }:
-                # A known child admission is an observable original receipt.
-                # Record its pending cause before returning to the graph so a
-                # later bound readback can settle it without clearing unknown effects.
-                run.metadata["non_retryable"] = True
-                run.metadata["recovery"] = {
-                    **recovery,
-                    "state": "result_pending",
-                    "error_code": str(report.get("code") or "result_verification_required"),
-                    "step_ids": sorted({*(recovery.get("step_ids") or []), step.step_id}),
-                }
-        run.add_event(
-            "verification." + str(report.get("status") or "inconclusive"),
-            "独立结果核验" if report.get("status") != "not_required" else "只读输出契约检查",
-            {"step_id": step.step_id, "call_id": call.call_id, "verification": report},
-        )
 
     @staticmethod
     def _redacted_params(params: dict[str, Any] | None) -> dict[str, Any]:

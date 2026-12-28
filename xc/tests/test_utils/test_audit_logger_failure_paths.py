@@ -42,16 +42,14 @@ def test_audit_log_emits_json(monkeypatch: pytest.MonkeyPatch, caplog):
             audit_log("login", "u-1", "127.0.0.1", {"success": True})
     # 主 logger 收到 json
     body = json.loads(caplog.records[0].getMessage())
-    assert body["event_type"] == "login"
-    assert body["user_id"] == "u-1"
-    assert body["ip_address"] == "127.0.0.1"
-    assert body["details"] == {"success": True}
+    assert set(body) == {"audit_id", "timestamp", "success", "persistence_status"}
     assert body["success"] is True
     # 副作用：调用了 append_audit_event
     m.assert_called_once()
     rec = m.call_args[0][0]
     assert rec["action"] == "login"
-    assert rec["actor"] == "u-1"
+    assert rec["actor"] == "u-1" and rec["client_host"] == "127.0.0.1"
+    assert rec["details"] == {"success": True} and rec["audit_id"] == body["audit_id"]
 
 
 def test_audit_log_failure_path(monkeypatch: pytest.MonkeyPatch, caplog):
@@ -69,7 +67,7 @@ def test_audit_log_failure_path(monkeypatch: pytest.MonkeyPatch, caplog):
             audit_log("logout", None, None, {"k": "v"}, success=False)  # 不抛错
     body = json.loads(caplog.records[0].getMessage())
     assert body["success"] is False
-    assert body["user_id"] is None
+    assert body["persistence_status"] == "unconfirmed" and "user_id" not in body
 
 
 def test_audit_log_user_id_none_serialized():
@@ -175,14 +173,16 @@ def test_audit_sinks_remove_credentials_and_keep_event_identity(
     logged = json.loads(caplog.records[0].getMessage())
     stored = json.loads(path.read_text())
     assert logged["audit_id"] == stored["audit_id"] == audit_id
-    assert logged["event_type"] == stored["action"] == "security.tool_permission_denied"
-    assert logged["user_id"] == stored["actor"] == "user-a"
-    assert logged["ip_address"] == stored["client_host"] == "127.0.0.1"
+    assert stored["action"] == "security.tool_permission_denied"
+    assert stored["actor"] == "user-a"
+    assert stored["client_host"] == "127.0.0.1"
     assert logged["success"] is stored["success"] is False
-    assert logged["severity"] == stored["severity"] == "warning"
-    assert logged["details"] == stored["details"]
-    assert "<redacted>" in logged["details"].pop("note")
-    assert logged["details"] == {
+    assert stored["severity"] == "warning"
+    assert logged["persistence_status"] == "persisted"
+    for item in ("task-a", "user-a", "127.0.0.1", "permission_denied"):
+        assert item not in caplog.text
+    assert "<redacted>" in stored["details"].pop("note")
+    assert stored["details"] == {
         "tenant_id": "tenant-a",
         "task_id": "task-a",
         "tool_id": "customers",

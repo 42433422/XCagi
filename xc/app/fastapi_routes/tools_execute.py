@@ -44,7 +44,7 @@ def _resolve_tool_request(body: dict[str, Any]) -> tuple[str, str, dict[str, Any
     action = action or "view"
     return (
         tool_id,
-        action if tool_id.startswith("mcp__") else _normalize_action(action, params),
+        _normalize_action(action, params, tool_id=tool_id),
         dict(params),
     )
 

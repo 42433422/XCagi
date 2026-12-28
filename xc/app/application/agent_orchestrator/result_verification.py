@@ -17,7 +17,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
-from xcagi_core import execution_outcome, preview_proof, readback_policy, verification_totals
+from xcagi_core import preview_proof, readback_policy, receipt_retention, verification_totals
 
 from app.application.agent_orchestrator.artifact_attachment import (
     _declared_files,
@@ -38,7 +38,6 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_pending_state,
-    execution_result_states,
     verification_supports_business_completion,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
@@ -465,51 +464,7 @@ def receipt_retention_state(
     output: dict[str, Any], *, include_blocked: bool = False
 ) -> tuple[bool, str, bool]:
     """Resolve admission, wait and reconciliation from the same canonical envelopes."""
-    states = {"pending", "accepted", "queued", "running", "processing"}
-    rows = tuple(execution_result_envelopes(output))
-    native_pending = {
-        id(row)
-        for row in rows
-        if row.get("runtime") == "xiaox"
-        and row.get("handler") == "agent"
-        and str(row.get("run_id") or "").startswith("run_")
-        and row.get("business_completed") is False
-        and execution_result_pending_state(row) in {"waiting_approval", "waiting_input"}
-    }
-    if native_pending:
-        states.update({"waiting_user", "waiting_approval", "waiting_input"})
-    data = output.get("data")
-    if (
-        isinstance(data, dict)
-        and (
-            (
-                data.get("assignment_protocol") == "employee.assignments.v1"
-                and data.get("validation_scope")
-                in {"agent_run_execution_receipt", "agent_run_admission_receipt"}
-            )
-            or data.get("validation_scope") == "canonical_agent_run"
-        )
-        and str(data.get("agent_run_id") or "").startswith("run_")
-        and data.get("business_success") is False
-    ):
-        # This shape permits observation only. The original SQL assignment
-        # verifier still has to validate every identity, grant and business fact.
-        states.update({"waiting_user", "waiting_approval", "waiting_input"})
-    if include_blocked:
-        states.add("blocked")
-    wait, pending, unknown, reconcile = execution_outcome(rows, check_pending=True, stop_on_unknown=True)
-    admitted = bool(
-        not unknown
-        and pending in states
-        and not any(
-            execution_result_states(row) & {"failed", "rejected", "cancelled", "expired"}
-            or row.get("error_code")
-            or (include_blocked and row.get("error"))
-            or (row.get("ok") is False and id(row) not in native_pending)
-            for row in rows
-        )
-    )
-    return admitted, wait, reconcile
+    return receipt_retention(output, include_blocked, execution_result_envelopes)[:3]
 
 
 def _accepted_report_valid(run: AgentRun, step: AgentStep, call: ToolCall) -> bool:

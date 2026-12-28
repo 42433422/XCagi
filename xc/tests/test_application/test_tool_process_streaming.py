@@ -82,6 +82,10 @@ class StreamingExecutor:
         return {"success": True, "pid": os.getpid(), "tenant_id": runtime_context["tenant_id"]}
 
 
+def _batch_step(run_id, **params):
+    return AgentStep("batch", "elt_import", "execute", params={"run_id": run_id, **params})
+
+
 class FileDeadlineExecutor(AgentToolExecutor):
     def execute(self, step, *, runtime_context):
         from app.application.tool_execution_deadline import remaining_invocation_seconds
@@ -301,16 +305,7 @@ def test_elt_file_deadline_supersedes_startup_and_still_bounds_stalled_stage(
     # Match the other real-spawn tests: cold worker imports can exceed 3 seconds.
     # The stage must still outlive this initial budget; its own stall cap remains 0.2s.
     startup_seconds = 8
-    step = AgentStep(
-        "batch",
-        "elt_import",
-        "execute",
-        params={
-            "run_id": "child-preview",
-            "preview_delay": startup_seconds + 0.1,
-            "phase": stage,
-        },
-    )
+    step = _batch_step("child-preview", preview_delay=startup_seconds + 0.1, phase=stage)
     result = execute_with_tool_deadline(
         FileDeadlineExecutor(), step, runtime_context={}, timeout_seconds=startup_seconds
     )
@@ -329,15 +324,8 @@ def test_elt_stage_cannot_extend_trusted_parent_budget_or_write_after_timeout(tm
     from app.application.tool_execution_deadline import invocation_deadline
 
     began = time.monotonic()
-    step = AgentStep(
-        "batch",
-        "elt_import",
-        "execute",
-        params={
-            "run_id": "existing-preview",
-            "started": str(tmp_path / "started"),
-            "late": str(tmp_path / "late"),
-        },
+    step = _batch_step(
+        "existing-preview", started=str(tmp_path / "started"), late=str(tmp_path / "late")
     )
     with invocation_deadline(began + 8):
         result = execute_with_tool_deadline(
@@ -353,9 +341,19 @@ def test_elt_stage_cannot_extend_trusted_parent_budget_or_write_after_timeout(tm
     assert not (tmp_path / "late").exists()
 
 
+def _encode_event(event):
+    return json.dumps(event).encode()
+
+
+def _stream_events(run, message, sink, *queues, **options):
+    from app.application.ai_chat.compat.stream_worker import _heartbeats
+
+    stream = _heartbeats(run, message, sink, _encode_event, *queues, **options)
+    return [json.loads(row) for row in stream]
+
+
 def test_spawned_deltas_keep_whitespace_through_sse_queue_and_final_deduplication(tmp_path):
     from app.application.ai_chat.compat.stream_worker import (
-        _heartbeats,
         _StreamNoteQueue,
         _token_events,
         _ToolRecordQueue,
@@ -368,24 +366,12 @@ def test_spawned_deltas_keep_whitespace_through_sse_queue_and_final_deduplicatio
     lifetime.observe_deltas(deltas.push)
     sink, streamed = {}, []
 
-    def encode(event):
-        return json.dumps(event).encode()
-
     token = current_lifetime.set(lifetime)
     try:
-        events = [
-            json.loads(event)
-            for event in _heartbeats(
-                lambda: run_tool(tmp_path, lifetime, "receipt"),
-                "执行工具",
-                sink,
-                encode,
-                tools,
-                notes,
-                deltas,
-                streamed,
-            )
-        ]
+        events = _stream_events(
+            lambda: run_tool(tmp_path, lifetime, "receipt"),
+            "执行工具", sink, tools, notes, deltas, streamed,
+        )
     finally:
         current_lifetime.reset(token)
     assert sink["value"]["success"] is True
@@ -394,12 +380,12 @@ def test_spawned_deltas_keep_whitespace_through_sse_queue_and_final_deduplicatio
         " ",
         "第一行\n",
     ]
-    remaining = list(_token_events(encode, "已读取 第一行\n导入完成", already="".join(streamed)))
+    remaining = list(_token_events(_encode_event, "已读取 第一行\n导入完成", already="".join(streamed)))
     assert [json.loads(event)["text"] for event in remaining] == ["导入完成"]
 
 
 def test_model_activity_reaches_existing_chat_sse():
-    from app.application.ai_chat.compat.stream_worker import _heartbeats, _StreamNoteQueue
+    from app.application.ai_chat.compat.stream_worker import _StreamNoteQueue
 
     lifetime = StreamLifetime()
     activity = _StreamNoteQueue()
@@ -410,16 +396,7 @@ def test_model_activity_reaches_existing_chat_sse():
         lifetime.publish_model_activity()
         return {"success": True}
 
-    events = [
-        json.loads(row)
-        for row in _heartbeats(
-            run,
-            "正在处理任务",
-            sink,
-            lambda event: json.dumps(event).encode(),
-            model_activity=activity,
-        )
-    ]
+    events = _stream_events(run, "正在处理任务", sink, model_activity=activity)
     assert [row for row in events if row["type"] == "model_activity"] == [
         {"type": "model_activity"}
     ]

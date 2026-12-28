@@ -98,10 +98,18 @@ def test_first_goal_only_cannot_close_two_original_parent_obligations():
     assert selection_goal_coverage_errors(contract, [row], _complete()) == []
 
 
-def test_outside_child_must_still_be_satisfied_in_final_parent_review():
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "not_applicable"},
+        {"kind": "reply"},
+        {"source": "再查询second plus fabricated source"},
+    ],
+)
+def test_outside_child_must_match_and_be_satisfied_in_parent_review(change):
     contract, row = _fixture()
     review = _complete()
-    review["goals"][1]["status"] = "not_applicable"
+    review["goals"][1].update(change)
     assert selection_goal_coverage_errors(contract, [row], review) == [
         "selection_obligation_unverified:child-1:second"
     ]
@@ -139,35 +147,19 @@ def test_forged_or_rebound_selection_receipt_is_a_blocking_error(field, value, e
 @pytest.mark.parametrize(
     "change,error",
     [
-        (
-            lambda inventory: inventory["unknowns"].append("unresolved"),
-            "selection_inventory_unknown",
-        ),
-        (
-            lambda inventory: inventory["obligations"][1].update(applicability="unknown"),
-            "selection_inventory_unknown",
-        ),
-        (
-            lambda inventory: inventory["obligations"][1].update(obligation_id="first"),
-            "selection_inventory_duplicate",
-        ),
-        (
-            lambda inventory: inventory["obligations"][1].update(source="invented effect"),
-            "selection_obligation_source_mismatch",
-        ),
-        (
-            lambda inventory: inventory["obligations"][1].update(source_id="answer:forged"),
-            "selection_inventory_source_mismatch",
-        ),
-        (
-            lambda inventory: inventory["obligations"][1].update(kind="verification"),
-            "selection_obligation_source_mismatch",
-        ),
+        ({"unknowns": ["unresolved"]}, "selection_inventory_unknown"),
+        ({"applicability": "unknown"}, "selection_inventory_unknown"),
+        ({"obligation_id": "first"}, "selection_inventory_duplicate"),
+        ({"source": "invented effect"}, "selection_obligation_source_mismatch"),
+        ({"source_id": "answer:forged"}, "selection_inventory_source_mismatch"),
+        ({"kind": "verification"}, "selection_obligation_source_mismatch"),
     ],
 )
 def test_rehashed_inventory_still_requires_bound_unique_known_sources(change, error):
     contract, row = _fixture()
-    change(row["receipt"]["candidate_selection"]["inventory"])
+    inventory = row["receipt"]["candidate_selection"]["inventory"]
+    target = inventory if "unknowns" in change else inventory["obligations"][1]
+    target.update(change)
     _sign(row)
     assert selection_goal_coverage_errors(contract, [row], _complete()) == [error]
 
@@ -190,20 +182,6 @@ def test_one_broad_review_entry_cannot_satisfy_two_distinct_obligations():
     # Reassign the broad entry to second; the narrow first entry satisfies first.
     review["goals"].append(_goal("first", "查询first"))
     assert selection_goal_coverage_errors(contract, [row], review) == []
-
-
-def test_wrong_kind_or_source_cannot_relabel_an_original_obligation():
-    contract, row = _fixture()
-    review = _complete()
-    review["goals"][1]["kind"] = "reply"
-    assert selection_goal_coverage_errors(contract, [row], review) == [
-        "selection_obligation_unverified:child-1:second"
-    ]
-    review = _complete()
-    review["goals"][1]["source"] = "再查询second plus fabricated source"
-    assert selection_goal_coverage_errors(contract, [row], review) == [
-        "selection_obligation_unverified:child-1:second"
-    ]
 
 
 def test_snapshot_and_original_rows_share_identity_and_alias_deduplication():

@@ -61,6 +61,8 @@ pub struct Outcome {
     waits: [bool; WAIT.len()],
     active: [bool; ACTIVE.len()],
     unknown: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) rejected_receipt: bool,
     accepted: bool,
     effect: Option<&'static str>,
 }
@@ -71,6 +73,8 @@ impl Outcome {
     }
 
     fn observe_state(&mut self, state: &str) {
+        self.rejected_receipt |= matches!(state, "failed" | "rejected" | "cancelled" | "expired");
+        self.cancelled |= matches!(state, "cancelled" | "canceled" | "rejected" | "expired");
         self.unknown |= UNKNOWN.contains(&state);
         if let Some(i) = WAIT.iter().position(|(_, states)| states.contains(&state)) {
             self.waits[i] = true;
@@ -107,10 +111,168 @@ impl Outcome {
     }
 }
 
+use crate::context::View;
+use serde_json::Value;
+
+/// View the authenticated host object or its original JSON without coercing
+/// numeric and string flags into boolean approval evidence.
+pub trait Receipt: View {
+    fn yes(&self, key: &'static str) -> Result<bool, Self::Error> {
+        Ok(self.get(key)?.is_some_and(|v| v.is_true()))
+    }
+    fn no(&self, key: &'static str) -> Result<bool, Self::Error> {
+        Ok(self.get(key)?.is_some_and(|v| v.is_false()))
+    }
+    fn marked(&self, key: &'static str) -> Result<bool, Self::Error> {
+        self.get(key)?.map_or(Ok(false), |v| v.truthy())
+    }
+    fn is_false(&self) -> bool;
+    fn hash_check(&self) -> Result<(), Self::Error>;
+    fn run_id(&self) -> Result<bool, Self::Error>;
+    fn states(&self, outcome: &mut Outcome) -> Result<bool, Self::Error>;
+}
+
+macro_rules! labels {
+    ($($key:literal),*)=>{
+        const LABELS:[&str;10]=[$($key),*];
+        #[cfg(feature="python")]
+        fn state_keys<'py>(py:pyo3::Python<'py>)->[&'py pyo3::Bound<'py,pyo3::types::PyString>;10]{
+            [$(pyo3::intern!(py,$key)),*]
+        }
+    };
+}
+labels!(
+    "state",
+    "status",
+    "outcome",
+    "execution_state",
+    "execution_status",
+    "agent_status",
+    "run_status",
+    "execution_outcome",
+    "exit_status",
+    "verdict"
+);
+
+impl Receipt for &Value {
+    fn is_false(&self) -> bool {
+        self.as_bool() == Some(false)
+    }
+    fn hash_check(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn run_id(&self) -> Result<bool, Self::Error> {
+        Ok(self.as_str().is_some_and(|s| s.starts_with("run_")))
+    }
+    fn states(&self, outcome: &mut Outcome) -> Result<bool, Self::Error> {
+        let mut completed = false;
+        for &key in &LABELS[..9] {
+            if let Some(label) = Value::get(self, key).and_then(Value::as_str) {
+                let label = label
+                    .trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+                    .to_lowercase();
+                let state = canonical_state(&label);
+                completed |= state == "completed";
+                outcome.observe_state(state);
+            }
+        }
+        Ok(completed)
+    }
+}
+
+impl Outcome {
+    fn flags<R: Receipt>(&mut self, row: &R) -> Result<(), R::Error> {
+        self.waits[0] |= row.marked("requires_token")?;
+        self.waits[1] |= row.marked("pending_approval")?;
+        self.waits[2] |= row.marked("needs_user_input")?;
+        Ok(())
+    }
+    pub(crate) fn scan<R: Receipt>(
+        rows: impl IntoIterator<Item = Result<R, R::Error>>,
+        check_pending: bool,
+        stop_on_unknown: bool,
+    ) -> Result<Self, R::Error> {
+        let (facts, pending_error) = Self::scan_deferred(rows, check_pending, stop_on_unknown)?;
+        if let Some(error) = pending_error {
+            if !facts.unknown && !facts.waits.contains(&true) {
+                return Err(error);
+            }
+        }
+        Ok(facts)
+    }
+
+    pub(crate) fn scan_deferred<R: Receipt>(
+        rows: impl IntoIterator<Item = Result<R, R::Error>>,
+        check_pending: bool,
+        stop_on_unknown: bool,
+    ) -> Result<(Self, Option<R::Error>), R::Error> {
+        let mut facts = Self::default();
+        let mut pending_error = None;
+        for item in rows {
+            let row = item?;
+            let completed = row.states(&mut facts)?;
+            facts.unknown |= row.marked("reconciliation_required")?
+                || row.marked("requires_reconciliation")?
+                || row.yes("outcome_unknown")?;
+            if stop_on_unknown && facts.unknown {
+                break;
+            }
+            facts.flags(&row)?;
+            facts.accepted |=
+                !completed && (row.yes("execution_accepted")? || row.yes("accepted")?);
+            if facts.effect.is_some() || pending_error.is_some() {
+                continue;
+            }
+            if let Some(report) = row.get("verification")?.filter(View::is_object) {
+                if report.field("protocol")?.string() == Some("xcagi.result-verification.v1")
+                    && report.no("accepted")?
+                {
+                    if let Some(state) = row.get("execution_state")? {
+                        if let Some(label) = state.string() {
+                            facts.acknowledge(label)
+                        } else if check_pending {
+                            pending_error = state.hash_check().err();
+                        }
+                    }
+                }
+            }
+        }
+        Ok((facts, pending_error))
+    }
+}
+
+pub fn execution_facts(
+    output: &Value,
+    include_execution: bool,
+) -> (&'static str, &'static str, bool, bool) {
+    let rows = crate::envelopes::records(output, include_execution);
+    Outcome::scan(rows.iter().map(|r| Ok(r.as_ref())), false, false)
+        .unwrap()
+        .project()
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::{
-    execution_outcome, execution_phase, legacy_rejection, register, result_error,
+    execution_outcome, execution_phase, execution_wait_flags, legacy_rejection, message, register,
+    result_error, step_approval, visit,
 };
+
+/// Approval takes precedence over a simultaneous request for user input.
+pub fn workflow_wait<R: Receipt>(
+    rows: impl IntoIterator<Item = Result<R, R::Error>>,
+) -> Result<Option<&'static str>, R::Error> {
+    let mut wait = None;
+    for item in rows {
+        let row = item?;
+        if row.marked("requires_approval")? {
+            return Ok(Some("waiting_approval"));
+        }
+        if row.marked("requires_confirmation")? || row.marked("requires_user_decision")? {
+            wait = Some("waiting_user");
+        }
+    }
+    Ok(wait)
+}
 
 #[cfg(feature = "python")]
 mod python {
@@ -121,8 +283,23 @@ mod python {
         types::{PyBool, PyDict, PyFrozenSet, PySet},
     };
 
+    impl Receipt for Bound<'_, PyAny> {
+        fn is_false(&self) -> bool {
+            self.is(PyBool::new(self.py(), false))
+        }
+        fn hash_check(&self) -> PyResult<()> {
+            self.hash().map(drop)
+        }
+        fn run_id(&self) -> PyResult<bool> {
+            Ok(self.str()?.to_string_lossy().starts_with("run_"))
+        }
+        fn states(&self, outcome: &mut Outcome) -> PyResult<bool> {
+            visit(self.cast()?, false, None, |s| outcome.observe_state(s))
+        }
+    }
+
     // Preserve Python str(value).strip().lower() on protocol envelopes only.
-    fn visit(
+    pub(crate) fn visit(
         row: &Bound<'_, PyDict>,
         verdict: bool,
         states: Option<&Bound<'_, PySet>>,
@@ -130,18 +307,7 @@ mod python {
     ) -> PyResult<bool> {
         let py = row.py();
         let mut completed = false;
-        let keys = [
-            intern!(py, "state"),
-            intern!(py, "status"),
-            intern!(py, "outcome"),
-            intern!(py, "execution_state"),
-            intern!(py, "execution_status"),
-            intern!(py, "agent_status"),
-            intern!(py, "run_status"),
-            intern!(py, "execution_outcome"),
-            intern!(py, "exit_status"),
-            intern!(py, "verdict"),
-        ];
+        let keys = state_keys(py);
         for key in &keys[..if verdict { 10 } else { 9 }] {
             let Some(value) = row.get_item(key)? else {
                 continue;
@@ -240,13 +406,6 @@ mod python {
         Ok(best.1)
     }
 
-    fn wait_flags(row: &Bound<'_, PyDict>, facts: &mut Outcome) -> PyResult<()> {
-        facts.waits[0] |= flag!(row, "requires_token");
-        facts.waits[1] |= flag!(row, "pending_approval");
-        facts.waits[2] |= flag!(row, "needs_user_input");
-        Ok(())
-    }
-
     // Trace priority differs from execution phase: a timed-out call failed,
     // while an interruption blocks further dispatch until reconciliation.
     #[pyfunction]
@@ -276,7 +435,7 @@ mod python {
             {
                 return Ok("blocked");
             }
-            wait_flags(&row, &mut facts)?;
+            facts.flags(row.as_any())?;
         }
         Ok(match facts.project().0 {
             "" => best.1,
@@ -288,7 +447,7 @@ mod python {
     // ThreadActiveFlag distinguishes pending input from approval. XCAGI also
     // requires the host to check a preview against the actual step and call.
     #[pyfunction]
-    fn step_approval(rows: &Bound<'_, PyAny>) -> PyResult<&'static str> {
+    pub(crate) fn step_approval(rows: &Bound<'_, PyAny>) -> PyResult<&'static str> {
         let (mut decision, mut pending) = (false, false);
         for row in rows.try_iter()? {
             let row = row?.cast_into::<PyDict>()?;
@@ -311,7 +470,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn execution_wait_flags(rows: &Bound<'_, PyAny>) -> PyResult<(bool, bool)> {
+    pub(crate) fn execution_wait_flags(rows: &Bound<'_, PyAny>) -> PyResult<(bool, bool)> {
         let (mut auth, mut input) = (false, false);
         for item in rows.try_iter()? {
             let row = item?.cast_into::<PyDict>()?;
@@ -341,52 +500,7 @@ mod python {
         check_pending: bool,
         stop_on_unknown: bool,
     ) -> PyResult<(&'static str, &'static str, bool, bool)> {
-        let py = rows.py();
-        let mut facts = Outcome::default();
-        let mut pending_error = None;
-        for row in rows.try_iter()? {
-            let row = row?.cast_into::<PyDict>()?;
-            let completed = visit(&row, false, None, |state| facts.observe_state(state))?;
-            facts.unknown |= flag!(row, "reconciliation_required")
-                || flag!(row, "requires_reconciliation")
-                || flag!(row, "outcome_unknown", true);
-            if stop_on_unknown && facts.unknown {
-                break;
-            }
-            wait_flags(&row, &mut facts)?;
-            facts.accepted |= !completed
-                && (flag!(row, "execution_accepted", true) || flag!(row, "accepted", true));
-            if facts.effect.is_some() || pending_error.is_some() {
-                continue;
-            }
-            if let Some(report) = row
-                .get_item(intern!(py, "verification"))?
-                .and_then(|r| r.cast_into::<PyDict>().ok())
-            {
-                if report.get_item("protocol")?.is_some_and(|v| {
-                    v.extract::<&str>().ok() == Some("xcagi.result-verification.v1")
-                }) && report
-                    .get_item("accepted")?
-                    .is_some_and(|v| v.is(PyBool::new(py, false)))
-                {
-                    if let Some(state) = row.get_item(intern!(py, "execution_state"))? {
-                        if let Ok(label) = state.extract::<&str>() {
-                            facts.acknowledge(label);
-                        } else if check_pending {
-                            // Python checks membership in a set only after resolving unknowns and waits.
-                            pending_error = state.hash().err();
-                        }
-                    }
-                }
-            }
-        }
-        let result = facts.project();
-        if !facts.unknown && result.0.is_empty() {
-            if let Some(err) = pending_error {
-                return Err(err);
-            }
-        }
-        Ok(result)
+        Ok(Outcome::scan(rows.try_iter()?, check_pending, stop_on_unknown)?.project())
     }
 
     fn unfinished() -> impl Iterator<Item = &'static str> {
@@ -397,7 +511,11 @@ mod python {
             .chain(["failed", "cancelled", "canceled", "rejected", "expired"])
     }
 
-    fn message(row: &Bound<'_, PyDict>, keys: &[&str], default: &str) -> PyResult<String> {
+    pub(crate) fn message(
+        row: &Bound<'_, PyDict>,
+        keys: &[&str],
+        default: &str,
+    ) -> PyResult<String> {
         for key in keys {
             if let Some(value) = row.get_item(key)? {
                 if value.is_truthy()? {
@@ -408,11 +526,75 @@ mod python {
         Ok(default.into())
     }
 
+    fn report_error(row: &Bound<'_, PyDict>) -> PyResult<Option<String>> {
+        const REJECTED: &str = "任务结果未通过核验";
+        for name in ["verification", "artifact_postcondition"] {
+            let Some(report) = row.get_item(name)? else {
+                continue;
+            };
+            if report.is(PyBool::new(row.py(), false)) {
+                return Ok(Some(REJECTED.into()));
+            }
+            let Ok(report) = report.cast::<PyDict>() else {
+                continue;
+            };
+            let (mut reject, mut exempt) = (false, false);
+            visit(report, true, None, |s| {
+                reject |= matches!(s, "unverified" | "not_verified" | "inconclusive")
+                    || unfinished().any(|v| v == s);
+                exempt |= s == "not_required";
+            })?;
+            if reject
+                || flag!(report, "error")
+                || flag!(report, "success", false)
+                || flag!(report, "ok", false)
+                || flag!(report, "passed", false)
+                || flag!(report, "accepted", false)
+                || (!exempt && flag!(report, "verified", false))
+            {
+                return message(report, &["error", "reason", "message"], REJECTED).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    #[pyfunction]
+    fn workflow_interaction(rows: &Bound<'_, PyAny>) -> PyResult<Option<&'static str>> {
+        workflow_wait(rows.try_iter()?)
+    }
+
+    #[pyfunction]
+    fn workflow_rejection(rows: &Bound<'_, PyAny>, codes: &Bound<'_, PyAny>) -> PyResult<bool> {
+        for item in rows.try_iter()? {
+            let row = item?.cast_into::<PyDict>()?;
+            let mut local = true;
+            visit(&row, false, None, |s| {
+                local &= matches!(s, "failed" | "not_started" | "not_executed")
+            })?;
+            if !local
+                || report_error(&row)?.is_some_and(|s| !s.is_empty())
+                || workflow_wait([Ok(row.clone().into_any())])?.is_some()
+            {
+                return Ok(false);
+            }
+            if let Some(code) = row
+                .get_item(intern!(row.py(), "error_code"))?
+                .filter(|v| !v.is_none())
+            {
+                if !code.is_instance_of::<pyo3::types::PyString>()
+                    || (code.is_truthy()? && !codes.contains(code)?)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     // Preserve first explicit negative check. A bare failure flag is weaker
     // than an explanation in any subsequent canonical envelope.
     #[pyfunction]
     pub(crate) fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
-        const REJECTED: &str = "任务结果未通过核验";
         let mut failure = None;
         for item in rows.try_iter()? {
             let row = item?.cast_into::<PyDict>()?;
@@ -420,32 +602,8 @@ mod python {
             if err.is_truthy()? {
                 return err.str()?.extract();
             }
-            for name in ["verification", "artifact_postcondition"] {
-                let Some(report) = row.get_item(name)? else {
-                    continue;
-                };
-                if report.is(PyBool::new(row.py(), false)) {
-                    return Ok(REJECTED.into());
-                }
-                let Ok(report) = report.cast::<PyDict>() else {
-                    continue;
-                };
-                let (mut reject, mut exempt) = (false, false);
-                visit(report, true, None, |s| {
-                    reject |= matches!(s, "unverified" | "not_verified" | "inconclusive")
-                        || unfinished().any(|v| v == s);
-                    exempt |= s == "not_required";
-                })?;
-                if reject
-                    || flag!(report, "error")
-                    || flag!(report, "success", false)
-                    || flag!(report, "ok", false)
-                    || flag!(report, "passed", false)
-                    || flag!(report, "accepted", false)
-                    || (!exempt && flag!(report, "verified", false))
-                {
-                    return message(report, &["error", "reason", "message"], REJECTED);
-                }
+            if let Some(error) = report_error(&row)? {
+                return Ok(error);
             }
             let mut pending = false;
             let complete = visit(&row, false, None, |s| {
@@ -572,6 +730,8 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("UNFINISHED_STATES", PyFrozenSet::new(m.py(), unfinished())?)?;
+        m.add_function(wrap_pyfunction!(workflow_interaction, m)?)?;
+        m.add_function(wrap_pyfunction!(workflow_rejection, m)?)?;
         m.add_function(wrap_pyfunction!(result_error, m)?)?;
         m.add_function(wrap_pyfunction!(proven_not_executed, m)?)?;
         m.add_function(wrap_pyfunction!(legacy_rejection, m)?)?;
@@ -597,4 +757,15 @@ fn uncertainty_survives_known_waits() {
     facts.observe("approval_required");
     facts.observe("partial_failure");
     assert_eq!(facts.project(), ("approval", "unknown", true, true));
+}
+
+#[test]
+fn approval_outranks_user_input_in_workflow_output() {
+    let data =
+        serde_json::json!({"requires_user_decision":true,"execution":{"requires_approval":true}});
+    let rows = crate::envelopes::records(&data, true);
+    assert_eq!(
+        workflow_wait(rows.iter().map(|v| Ok(v.as_ref()))).unwrap(),
+        Some("waiting_approval")
+    );
 }

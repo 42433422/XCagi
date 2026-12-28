@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from xcagi_core import EmployeeGraph
+
 
 @dataclass
 class CollaborationGraph:
@@ -29,71 +31,24 @@ class CollaborationGraph:
             self._rejected_self_references.add(eid)
         self.edges[eid] = list(dict.fromkeys(dep for dep in deps if dep != eid))
 
+    def _snapshot(self) -> EmployeeGraph:
+        # Public edges are mutable. Compile one request at a time without a stale cache.
+        return EmployeeGraph(list(self.edges.items()), self._rejected_self_references)
+
     def detect_cycle(self) -> list[str] | None:
-        """返回检测到的一条环路径（含重复起点）；无环返回 None。"""
-        WHITE, GRAY, BLACK = 0, 1, 2
-        color: dict[str, int] = dict.fromkeys(self.edges, WHITE)
-        path: list[str] = []
-
-        def visit(node: str) -> list[str] | None:
-            if node in self.edges and node in self._rejected_self_references:
-                return [node, node]
-            color[node] = GRAY
-            path.append(node)
-            for dep in self.edges.get(node, []):
-                if dep not in color:
-                    color[dep] = WHITE
-                if color.get(dep) == GRAY:
-                    idx = path.index(dep) if dep in path else 0
-                    return path[idx:] + [dep]
-                if color.get(dep) == WHITE:
-                    found = visit(dep)
-                    if found:
-                        return found
-            color[node] = BLACK
-            path.pop()
-            return None
-
-        for n in list(self.edges.keys()):
-            if color.get(n, WHITE) == WHITE:
-                found = visit(n)
-                if found:
-                    return found
-        return None
+        return self._snapshot().cycle(None)
 
     def execution_cycle(self, root: str) -> list[str] | None:
-        """Find cycles reachable from root; unrelated components are irrelevant."""
-        reachable = self.execution_order(root)
-        graph = CollaborationGraph({node: list(self.edges.get(node, [])) for node in reachable})
-        graph._rejected_self_references = self._rejected_self_references.intersection(
-            self.edges, reachable
-        )
-        return graph.detect_cycle()
+        root = str(root or "").strip()
+        return self._snapshot().cycle(root) if root else None
 
     def execution_order(self, root: str) -> list[str]:
-        """返回执行 root 所需的顺序：依赖在前，root 在最后。
-
-        若存在环，则尽力返回去环后的偏序（避免无限递归）。
-        """
         root = str(root or "").strip()
-        if not root:
-            return []
-        order: list[str] = []
-        visited: set[str] = set()
-        on_stack: set[str] = set()
+        return self._snapshot().order(root) if root else []
 
-        def visit(node: str) -> None:
-            if node in visited or node in on_stack:
-                return
-            on_stack.add(node)
-            for dep in self.edges.get(node, []):
-                visit(dep)
-            on_stack.discard(node)
-            visited.add(node)
-            order.append(node)
-
-        visit(root)
-        return order
+    def context_plan(self, root: str) -> tuple[list[tuple[str, list[str]]], list[list[str]] | None]:
+        root = str(root or "").strip()
+        return self._snapshot().context(root) if root else ([], None)
 
 
 __all__ = ["CollaborationGraph"]

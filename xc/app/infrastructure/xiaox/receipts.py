@@ -8,22 +8,22 @@ import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
-from itertools import chain
 from typing import Any
 
 from xcagi_core import (
-    browser_observation_verified,
     child_call_projection,
     child_completion,
-    legacy_http_rejection,
+    child_effects,
     receipt_attempts,
     receipt_disposition,
     receipt_http_failure,
     receipt_identity_matches,
+    receipt_index,
     receipt_snapshot_matches,
     rejection_history,
     verified_receipt_step,
 )
+from xcagi_core import child_cost_units as _child_cost_units
 
 from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_model_support import read_result_history
@@ -40,11 +40,9 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     model_unsettled,
     receipt_state,
 )
-from app.domain.task_lifecycle.budget import parse_cost_units
 from app.domain.task_lifecycle.results import (
     StepOutputs,
     execution_result_envelopes,
-    execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     verification_supports_owned_screen_completion,
     verification_supports_surface_completion,
@@ -114,10 +112,7 @@ def resume_error(
                 and state == "failed"
                 and row["receipt"].get("execution") == no_effect
                 and isinstance(original, dict)
-                and all(
-                    original.get(key) == row.get(key)
-                    for key in ("fingerprint", "tool_id", "action", "params", "child_task_id")
-                )
+                and receipt_identity_matches(row, original, strict=True)
                 and read_call_receipt(store, binding, original) == row["receipt"]
             ):
                 # Original rejection proves no write; continue without replaying this child.
@@ -140,16 +135,14 @@ def _safe_output(value: Any) -> Any:
     return redact(value, omit_private=True)
 
 
-def _unknown(call: dict[str, Any]) -> dict[str, Any]:
+def _unknown(call: dict[str, Any], *, claimed: bool = False) -> dict[str, Any]:
+    base = {"success": False, "verified": False, "task_id": call["child_task_id"], "retryable": False}
+    if claimed:
+        return {**base, "status": "claimed", "run_id": "", "in_progress": True,
+                "message": "原调用正在登记业务任务，请读取原调用状态"}
     return {
-        "success": False,
-        "verified": False,
-        "status": "unknown",
-        "outcome": "unknown",
-        "task_id": call["child_task_id"],
-        "run_id": call.get("child_run_id", ""),
-        "reconciliation_required": True,
-        "retryable": False,
+        **base, "status": "unknown", "outcome": "unknown",
+        "run_id": call.get("child_run_id", ""), "reconciliation_required": True,
         "message": "原业务调用结果尚未确定；请核对原任务，不可重新提交相同操作",
     }
 
@@ -215,35 +208,16 @@ def _failed_execution_receipt(child: Any, step: Any, record: Any) -> dict[str, A
     return {key: execution[key] for key in ("outcome", "committed", "effect") if key in execution}
 
 
-def _settled_call(child: AgentRun, step: Any, record: Any) -> str:
-    """Check every original attempt, including superseded writes, against its binding."""
+def _attest_attempt(child, step, record, report):
+    original = replace(step, params=record.params, output=record.output)
+    if not report:
+        return _bound_call(child, original, record)
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
-    if step is None or record.status not in {"completed", "failed"}:
-        return ""
-    if execution_result_outcome_unknown(record.output, include_execution=True):
-        return ""
-    contract = record.metadata.get("verification_contract")
-    # Both validators read the original attempt without mutating it. The
-    # accepted report already validates its binding for completed writes.
-    original = replace(step, params=record.params, output=record.output)
-    if not isinstance(contract, dict):
-        return ""
-    if contract.get("read_only") is True:
-        return "read" if _bound_call(child, original, record) else ""
-    if record.status == "failed":
-        return "not_executed" if (
-            _bound_call(child, original, record) and execution_result_proven_not_executed(record.output)
-        ) else ""
     try:
-        if (
-            (record.metadata.get("verification") or {}).get("status") == "verified"
-            and _accepted_report_valid(child, original, record)
-        ):
-            return "verified_effect"
+        return _accepted_report_valid(child, original, record)
     except (KeyError, TypeError, ValueError, OverflowError):
-        pass
-    return ""
+        return False
 
 
 def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
@@ -267,18 +241,10 @@ def _failure_proof(child: AgentRun, settled: dict[str, str]) -> dict[str, Any] |
         return None
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
-    def settle(record):
-        # Reuse only within this immutable observation, after checking unique call IDs.
-        settled[record.call_id] = _settled_call(child, steps.get(record.step_id), record)
-        return settled[record.call_id]
-
+    # Only the uniquely indexed original attempts may share a verdict.
     if not rejection_history(
-        steps, calls, child.artifacts, settle,
-        lambda: any(
-            settled[c.call_id] == "not_executed" or execution_result_proven_not_executed(c.output)
-            for c in calls.values()
-        ),
-        lambda record: _accepted_report_valid(child, steps[record.step_id], record),
+        steps, calls, child, settled, StepOutputs,
+        (_attest_attempt, execution_result_proven_not_executed, _accepted_report_valid),
     ):
         return None
     return {"outcome": "not_executed", "committed": False, "effect": "none"}
@@ -309,20 +275,6 @@ def _failed_step_detail(child: Any) -> str:
     return ""
 
 
-def _child_cost_units(child: AgentRun) -> int | None:
-    """A malformed amount must not settle a reservation or hide sibling receipts."""
-    reported = parse_cost_units(child.metadata.get("ai_cost_units_total", 0))
-    if reported is None:
-        return None
-    recorded = 0
-    for call in chain(child.tool_calls, child.llm_calls):
-        units = parse_cost_units(call.cost_units)
-        if units is None:
-            return None
-        recorded += units
-    return max(reported, recorded)
-
-
 def read_call_receipt(
     store: XiaoxBindingStore,
     binding: XiaoxBinding,
@@ -343,7 +295,7 @@ def _observe_call(store, binding, call, read_child):
     child_run_id = str(call.get("child_run_id") or "")
     # Lost ACKs and independent authorization checks always use live SQL.
     child = (read_child or store.repository.get)(child_run_id) if child_run_id else None
-    if child is None and not child_run_id:
+    if not child_run_id:
         task = store.repository.get_task(
             user_id=binding.run.user_id,
             task_id=call["child_task_id"],
@@ -355,25 +307,15 @@ def _observe_call(store, binding, call, read_child):
                 return _unknown(call)
             child = store.repository.get(task.active_run_id)
     if child is None:
-        if (
+        claimed = (
             not child_run_id
             and call.get("state") == "claimed"
             and call.get("generation") == metadata.get("generation")
             and metadata.get("coordinator_active")
             and not metadata.get("revoked")
             and float(metadata.get("expires_at", 0)) > time.time()
-        ):
-            return {
-                "success": False,
-                "verified": False,
-                "status": "claimed",
-                "task_id": call["child_task_id"],
-                "run_id": "",
-                "in_progress": True,
-                "retryable": False,
-                "message": "原调用正在登记业务任务，请读取原调用状态",
-            }
-        return _unknown(call)
+        )
+        return _unknown(call, claimed=claimed)
     context = child.metadata.get("runtime_context") or {}
     if (
         not _same_owner(child, binding.run)
@@ -390,14 +332,14 @@ def _observe_call(store, binding, call, read_child):
     if history is None:
         # Duplicate IDs break graph indexing, but two readable nodes already
         # contradict the frozen single action when no revision was admitted.
-        from app.application.agent_orchestrator.run_model_support import _readable_plan
+        from xcagi_core import readable_plan
 
         plan = child.metadata.get("plan")
         nodes = plan.get("nodes") if isinstance(plan, dict) else None
         if (
             child.metadata.get("plan_revision", {}) == {}
             and isinstance(nodes, list) and len(nodes) > 1
-            and all(_readable_plan({**plan, "nodes": [node]}, required=True) for node in nodes)
+            and all(readable_plan({**plan, "nodes": [node]}, required=True) for node in nodes)
         ):
             raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
         return unreadable()
@@ -422,17 +364,13 @@ def _observe_call(store, binding, call, read_child):
     settled: dict[str, str] = {}
     execution = _failure_proof(child, settled)
     steps = {step.step_id: step for step in child.steps}
-    pending_calls = {
-        c.call_id for c in child.tool_calls if _pending_step(child, steps.get(c.step_id), c)
-    } if child.status == "blocked" else set()
-    # The executor commits the raw receipt before QC; the active child still owns verification.
-    unverified_effect = child.status not in ACTIVE_STATES and any(
-        (record.metadata.get("verification_contract") or {}).get("read_only") is not True
-        and record.call_id not in pending_calls
-        and not (settled[record.call_id] if settled else _settled_call(child, steps.get(record.step_id), record))
-        and not legacy_http_rejection(child, steps.get(record.step_id), record, StepOutputs)
-        for record in child.tool_calls
-    )
+    if child.status in ACTIVE_STATES:
+        pending_calls, unverified_effect = set(), False  # The live worker still owns QC.
+    else:
+        pending_calls, unverified_effect = child_effects(
+            child, steps, settled, StepOutputs,
+            (_pending_step, _attest_attempt, execution_result_proven_not_executed),
+        )
     unknown = (
         bool(child.metadata.get("non_retryable"))
         and (child.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
@@ -465,20 +403,19 @@ def _observe_call(store, binding, call, read_child):
             or list(node.get("depends_on") or []) != step.depends_on
         ):
             raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    latest = None if unknown or unverified_effect else receipt_attempts(
-        child.steps, child.tool_calls, StepOutputs
-    )
-    if latest is None:
+    latest = None if unknown or unverified_effect else receipt_attempts(child.steps, child.tool_calls, StepOutputs)
+
+    def evidence(records):
         return {
-            **_unknown(call),
-            **(worker_failure(child, call) if unknown else {}),
-            "run_id": child.run_id,
-            "child_updated_at": child.updated_at,
-            "ai_cost_units_total": total_cost,
-            "verification": _safe_output(verification),
-            "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
+            "run_id": child.run_id, "child_updated_at": child.updated_at,
+            "ai_cost_units_total": total_cost, "verification": _safe_output(verification),
+            "tool_calls": [_safe_output(record.to_dict()) for record in records],
             "call_receipts": project_call_receipts(child),
         }
+
+    if latest is None:
+        failure = worker_failure(child, call) if unknown else {}
+        return {**_unknown(call), **failure, **evidence(child.tool_calls)}
     completed_steps = [step for step in active if step.status != "skipped"]
     verified = (
         child.status == "completed"
@@ -530,43 +467,14 @@ def _observe_call(store, binding, call, read_child):
         if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
             status = "running"
         result_manifest = confirm(read_current)
-        control_only = (
-            verified
-            and verification.get("status") == "not_required"
-            and any(
-                (record.metadata.get("verification_contract") or {}).get("result_semantics")
-                == "control"
-                for record in latest.values()
-            )
-        )
         from app.domain.autonomy.browser_policy import BROWSER_OBSERVATIONS
 
-        def _step_surface_verified(step: Any, record: Any) -> bool:
-            if record is None:
-                return False
-            report = record.metadata.get("verification")
-            if step.action in BROWSER_OBSERVATIONS:
-                return browser_observation_verified(report, record.output)
-            contract = record.metadata.get("verification_contract")
-            return verification_supports_owned_screen_completion(
-                report, contract, record.output
-            ) or verification_supports_surface_completion(report, contract, record.output)
-
-        # Keep host evidence lazy. A matched scope must not read weaker proofs.
-        surfaces = (
-            (_step_surface_verified(step, latest.get(step.step_id)) for step in completed_steps)
-            if verified and child.metadata.get("subtask_contract") else None
-        )
-        previews = (
-            (record := latest.get(step.step_id)) is not None
-            and verification_supports_preview_observation(
-                record.metadata.get("verification"), record.output
-            )
-            for step in completed_steps
-        )
         status, reconciliation_required, verdict, default_message = receipt_disposition(
             status, status == "completed" and result_manifest["state"] == "unknown",
-            verified, control_only, verification, surfaces, previews,
+            verified, verification, completed_steps, latest,
+            BROWSER_OBSERVATIONS if verified and child.metadata.get("subtask_contract") else None,
+            (verification_supports_owned_screen_completion, verification_supports_surface_completion,
+             verification_supports_preview_observation),
         )
         approval_card = None
         clarification = None
@@ -639,12 +547,9 @@ def _observe_call(store, binding, call, read_child):
             **diagnostic,
             **details,
             "status": status,
-            "run_id": child.run_id,
+            **evidence(latest.values()),
             "task_id": call["child_task_id"],
-            "child_updated_at": child.updated_at,
-            "verification": _safe_output(verification),
             "result_manifest": result_manifest,
-            "ai_cost_units_total": total_cost,
             "pending_approval": approval_card is not None,
             "approval_card": approval_card,
             "needs_user_input": clarification is not None,
@@ -654,8 +559,6 @@ def _observe_call(store, binding, call, read_child):
             **({"definitive_failure": True} if status == "failed" and execution is not None else {}),
             **({"execution": execution} if execution is not None else {}),
             "message": message,
-            "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],
-            "call_receipts": project_call_receipts(child),
             "artifacts": [_safe_output(artifact.to_dict()) for artifact in child.artifacts],
         }
 
@@ -939,16 +842,16 @@ def _ordered_ids(calls):
     return sorted(calls, key=lambda key: (calls[key].get("created_at", ""), key))
 
 
+def _receipt_index(calls, *, snapshot):
+    index = receipt_index(calls, _ordered_ids(calls), snapshot)
+    if index is None:
+        raise XiaoxBindingError("evidence_mismatch", "重复调用的原任务与成果身份冲突")
+    return index
+
+
 def receipt_groups(calls: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
     """One current read per original child, only after validating every alias."""
-    aliases: dict[str, list[str]] = {}
-    for call_id in _ordered_ids(calls):
-        call = calls[call_id]
-        ids = aliases.setdefault(call["child_task_id"], [])
-        if ids and not receipt_identity_matches(call, calls[ids[0]], True):
-            raise XiaoxBindingError("evidence_mismatch", "重复调用的原任务与成果身份冲突")
-        ids.append(call_id)
-    return aliases
+    return _receipt_index(calls, snapshot=False)[0]
 
 
 def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict[str, Any]]:
@@ -963,18 +866,9 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
     original = binding.run.metadata["xiaox_runtime"]
     store._validate_goal(binding.run, original)
     calls = original.get("calls", {})
-    aliases = receipt_groups(calls)
+    aliases, heads, bound = _receipt_index(calls, snapshot=True)
     # Only completed leaf reads share this frozen goal and two separate SQL
     # observations. Subtasks keep their own live permission and tree checks.
-    heads = {task: calls[ids[0]] for task, ids in aliases.items()}
-    bound = [
-        identity
-        for call in heads.values()
-        if call.get("read_only") is True
-        and isinstance(identity := call.get("child_run_id"), str)
-        and identity
-        and identity.isprintable()
-    ]
     many = getattr(store.repository, "get_many", None)
     batch = (many(bound) if len(bound) > 1 and callable(many) else None) or {}
     observed, pending = {}, {}

@@ -4,7 +4,6 @@ from modstore_server import solution_capabilities as capabilities
 from modstore_server.solution_advisor_catalog import build_solution_manifest
 from scripts.package_advisor_source import package_advisor_source
 from tests.fixtures.solution_catalog import catalogue as catalogue
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 def test_advisor_source_in_short_image_layout(monkeypatch, tmp_path):

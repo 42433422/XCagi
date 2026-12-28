@@ -23,18 +23,18 @@ from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.application.agent_orchestrator.task_progress import _WAIT_STATES, _wait_reason
 from app.domain.task_lifecycle.adapters import (
-    APPROVAL_STATES,
     LEASED_STATES,
     canonical_execution_state,
     execution_transition_allowed,
 )
 from app.domain.task_lifecycle.control import (
+    MemoryBook,
+    SessionBook,
     TaskLifecycleError,
     jittered_delay,
     remember,
-    settle_target,
 )
-from app.domain.task_lifecycle.machine import TERMINAL, TaskState
+from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS, TaskState
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_pending_state,
@@ -113,6 +113,21 @@ def cross_module_queue_outcome(run: AgentRun, receipt: dict[str, Any]) -> tuple[
         checkpoint,
         success if isinstance(success, bool) else None,
     )
+
+
+def claim_enqueue_key(book: MemoryBook | SessionBook, run: AgentRun, key: str, fingerprint: str) -> str:
+    if not key:
+        return ""
+    return book.claim_key("agent", tenant_id_of_run(run), key, fingerprint or run.message, run.run_id)
+
+
+def execution_identity(run: AgentRun) -> dict[str, Any]:
+    return {
+        "run_id": run.run_id,
+        "task_id": task_id_of_run(run),
+        "user_id": run.user_id,
+        "tenant_id": tenant_id_of_run(run),
+    }
 
 
 def same_execution_run(run: AgentRun | None, execution: Any) -> bool:
@@ -405,9 +420,11 @@ def claim_fields(row: Any, owner: str, now: str, seconds: float, recovered: bool
     }
 
 
-def parked_fields(state: str, code: str, now: str) -> dict[str, str | None]:
-    # An unknown effect is parked without a lease or a business completion time.
-    return {**released_fields(state, code, now), "finished_at": now if state in TERMINAL else None}
+def approval_outcome(decision: str) -> tuple[str, str]:
+    outcome = xcagi_core.queue_approval(_token(decision))
+    if outcome is None:
+        raise TaskLifecycleError("未知审批决定")
+    return outcome
 
 
 def approval_timeout_fields(now: str) -> dict[str, str]:
@@ -425,24 +442,11 @@ def record_open_effect(body: dict[str, Any], effect_id: str) -> None:
     body["effects"] = sorted(set(body.get("effects") or []) | {str(effect_id or "dispatch")})
 
 
-def released_fields(state: str, code: str, now: str) -> dict[str, str | None]:
-    return {
-        "state": state,
-        "lease_owner": None,
-        "lease_expires_at": None,
-        "heartbeat_at": None,
-        "last_error_code": code[:64] or None,
-        "updated_at": now,
-    }
-
-
 def enqueue_fields(now: str, priority: int, requested_by: str) -> dict[str, str | int | None]:
     return {
-        **released_fields("queued", "", now),
-        "available_at": now,
+        **xcagi_core.queue_enqueue(now),
         "priority": int(priority),
         "requested_by": str(requested_by or "") or None,
-        "finished_at": None,
     }
 
 
@@ -460,25 +464,17 @@ def execution_update(
 ) -> dict[str, str | None]:
     """Stage the receipt locally. SQL publishes it only after the fenced update wins."""
     count = int(row.execution_count or 0)
-    state, code = settle_target(requested, code, count, open_effects=bool(body.get("effects")))
-    values = released_fields(state, code, now)
-    if state == "queued" and requested == "failed":
-        delay = jittered_delay(count, jitter_ratio=jitter_ratio, rng=rng)
-        values["available_at"] = body["available_at"] = _deadline(now, delay)
-        values["finished_at"] = None
-    elif state in TERMINAL:
-        values["finished_at"] = now
-    if code != "needs_verification":
-        body["effects"] = []
-    if state in APPROVAL_STATES:
-        body["approver"] = (
-            approver if approver is not None else body.get("approver") or row.user_id or ""
-        )
-        if (
-            not preserve_paused_deadline
-            or row.state != "paused"
-            or "approval_requested_at" not in body
-        ):
-            body["approval_requested_at"] = now
-    remember(body, at=now, source=row.state, target=state, code=code, actor="")
+    target = str(requested or "").strip().lower()
+    if target == "waiting_approval" and approver is None:
+        approver = body.get("approver") or row.user_id or ""
+
+    def retry_at() -> str:
+        return _deadline(now, jittered_delay(count, jitter_ratio=jitter_ratio, rng=rng))
+
+    values, code = xcagi_core.queue_change(
+        body, (target, str(code or ""), count < DEFAULT_MAX_ATTEMPTS), now,
+        (approver, preserve_paused_deadline and row.state == "paused"),
+        retry_at if requested == "failed" else None,
+    )
+    remember(body, at=now, source=row.state, target=values["state"], code=code, actor="")
     return values

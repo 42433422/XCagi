@@ -128,3 +128,13 @@ def test_explicit_transient_read_retry_and_clean_success_still_work():
         {"success": False, "error_code": "tool_unavailable", "retryable": True}
     )["recovery_action"] == "retry"
     assert recovery_decision({"success": True})["recovery_action"] == "none"
+
+
+@pytest.mark.parametrize("status,action", [("blocked", "resume"), ("rejected", "repair")])
+def test_read_only_assessment_cannot_cancel_or_confirm_the_parent(status, action):
+    report = {"read_only": True, "ok": True, "side_effects": [], "status": status}
+    handler = {"read_only": True, "ok": True, "handler": "direct_python", "output": report}
+    receipt = {"success": True, "handlers": ["direct_python"], "outputs": [handler]}
+    assert recovery_decision(receipt)["recovery_action"] == action
+    receipt["execution"] = {"outcome": "partial"}
+    assert recovery_decision(receipt)["recovery_action"] == "reconcile"

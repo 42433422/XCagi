@@ -1,12 +1,9 @@
-"""Branch-coverage tests for app/application/agent_orchestrator/chat_trace.py.
-
-Targets the ~83 missing branches reported in coverage_new.json.
-All external I/O (DB, billing, artifact ingestion) is mocked.
-"""
+"""Chat trace decoding, usage ledger events and public projections."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from sqlite3 import OperationalError
 from unittest.mock import MagicMock, Mock, patch
 
@@ -21,10 +18,6 @@ from app.application.agent_orchestrator.run_models import (
     RetrievalCall,
 )
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
-# ---------------------------------------------------------------------------
-# Shared fixtures
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -43,11 +36,6 @@ def _make_run(**kwargs) -> AgentRun:
     defaults = {"user_id": "u1", "message": "hi", "status": "running", "intent": "test"}
     defaults.update(kwargs)
     return AgentRun(**defaults)
-
-
-# ===========================================================================
-# _trace_safe_value — lines 42-61
-# ===========================================================================
 
 
 class TestTraceSafeValue:
@@ -118,82 +106,40 @@ class TestTraceSafeValue:
         assert result["outer"]["inner"] == "value"
 
 
-# ===========================================================================
-# _resolved_user_id — lines 64-81
-# ===========================================================================
+@pytest.mark.parametrize(
+    "context, explicit, expected",
+    [
+        (None, "u123", "u123"),
+        ({"user_id": "ctx_u"}, None, "ctx_u"),
+        ({"userId": "U456"}, None, "U456"),
+        ({"uid": "uid789"}, None, "uid789"),
+        ({"username": "alice"}, None, "alice"),
+        ({}, None, "anonymous"),
+        ({"user_id": "ctx"}, "explicit", "explicit"),
+    ],
+)
+def test_trace_owner(context, explicit, expected):
+    assert ct._resolved_user_id(runtime_context=context, user_id=explicit) == expected
 
 
-class TestResolvedUserId:
-    def test_uses_explicit_user_id(self):
-        result = ct._resolved_user_id(runtime_context=None, user_id="u123")
-        assert result == "u123"
-
-    def test_falls_back_to_context_user_id(self):
-        result = ct._resolved_user_id(runtime_context={"user_id": "ctx_u"}, user_id=None)
-        assert result == "ctx_u"
-
-    def test_falls_back_to_userId(self):
-        result = ct._resolved_user_id(runtime_context={"userId": "U456"}, user_id=None)
-        assert result == "U456"
-
-    def test_falls_back_to_uid(self):
-        result = ct._resolved_user_id(runtime_context={"uid": "uid789"}, user_id=None)
-        assert result == "uid789"
-
-    def test_falls_back_to_username(self):
-        result = ct._resolved_user_id(runtime_context={"username": "alice"}, user_id=None)
-        assert result == "alice"
-
-    def test_returns_anonymous_when_all_empty(self):
-        result = ct._resolved_user_id(runtime_context={}, user_id=None)
-        assert result == "anonymous"
-
-    def test_explicit_user_id_wins_over_context(self):
-        result = ct._resolved_user_id(runtime_context={"user_id": "ctx"}, user_id="explicit")
-        assert result == "explicit"
+@pytest.mark.parametrize("payload, expected", [
+    ({"requires_token": True}, "waiting_user"),
+    ({"data": {"requires_token": True}}, "waiting_user"),
+    ({"success": False}, "failed"),
+    ({"success": True}, "completed"),
+])
+def test_payload_status(payload, expected):
+    assert ct._payload_status(payload) == expected
 
 
-# ===========================================================================
-# _payload_status — lines 89-95
-# ===========================================================================
-
-
-class TestPayloadStatus:
-    def test_requires_token_returns_waiting_user(self):
-        assert ct._payload_status({"requires_token": True}) == "waiting_user"
-
-    def test_data_requires_token_returns_waiting_user(self):
-        assert ct._payload_status({"data": {"requires_token": True}}) == "waiting_user"
-
-    def test_success_false_returns_failed(self):
-        assert ct._payload_status({"success": False}) == "failed"
-
-    def test_default_returns_completed(self):
-        assert ct._payload_status({"success": True}) == "completed"
-
-
-# ===========================================================================
-# _payload_error_message — lines 98-106
-# ===========================================================================
-
-
-class TestPayloadErrorMessage:
-    def test_uses_message_field(self):
-        assert ct._payload_error_message({"message": "oops"}) == "oops"
-
-    def test_falls_back_to_error_field(self):
-        assert ct._payload_error_message({"error": "crash"}) == "crash"
-
-    def test_falls_back_to_data_message(self):
-        assert ct._payload_error_message({"data": {"message": "nested"}}) == "nested"
-
-    def test_falls_back_to_default(self):
-        assert ct._payload_error_message({}) == "Chat run failed"
-
-
-# ===========================================================================
-# _iter_payload_dicts — lines 109-124
-# ===========================================================================
+@pytest.mark.parametrize("payload, expected", [
+    ({"message": "oops"}, "oops"),
+    ({"error": "crash"}, "crash"),
+    ({"data": {"message": "nested"}}, "nested"),
+    ({}, "Chat run failed"),
+])
+def test_payload_error(payload, expected):
+    assert ct._payload_error_message(payload) == expected
 
 
 class TestIterPayloadDicts:
@@ -222,282 +168,157 @@ class TestIterPayloadDicts:
         assert len(items) > 0
 
 
-# ===========================================================================
-# _coerce_trace_int / _coerce_trace_float
-# ===========================================================================
+@pytest.mark.parametrize("value, expected", [("5", 5), ("bad", 0), (None, 0)])
+def test_trace_int(value, expected):
+    assert ct._coerce_trace_int(value) == expected
 
 
-class TestCoerceHelpers:
-    def test_int_valid(self):
-        assert ct._coerce_trace_int("5") == 5
-
-    def test_int_bad_value(self):
-        assert ct._coerce_trace_int("bad") == 0
-
-    def test_int_none(self):
-        assert ct._coerce_trace_int(None) == 0
-
-    def test_float_valid(self):
-        assert ct._coerce_trace_float("3.5") == 3.5
-
-    def test_float_bad_value(self):
-        assert ct._coerce_trace_float("bad") == 0.0
-
-    def test_float_none(self):
-        assert ct._coerce_trace_float(None) == 0.0
+@pytest.mark.parametrize("value, expected", [("3.5", 3.5), ("bad", 0.0), (None, 0.0)])
+def test_trace_float(value, expected):
+    assert ct._coerce_trace_float(value) == expected
 
 
-# ===========================================================================
-# _llm_call_from_trace — lines 253-309
-# ===========================================================================
-
-
-class TestLlmCallFromTrace:
-    def test_returns_none_for_empty_trace(self):
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=0
-        ):
-            result = ct._llm_call_from_trace({})
+@pytest.mark.parametrize(
+    "trace,estimate,expected",
+    [
+        ({}, 0, None),
+        ({"provider_id": "openai", "model": "gpt-4", "prompt_tokens": 100,
+          "completion_tokens": 50, "total_tokens": 150}, 10, {"model": "gpt-4", "provider_id": "openai"}),
+        ({"providerId": "azure", "modelName": "gpt-4o", "promptTokens": 200,
+          "completionTokens": 100, "totalTokens": 300}, 20, {"provider_id": "azure"}),
+        ({"provider": "anthropic", "model": "claude-3", "total_tokens": 100,
+          "status": "weird_status"}, 5, {"status": "unknown"}),
+        ({"provider": "openai", "model": "gpt-3.5", "total_tokens": 50,
+          "call_id": "cid-abc"}, 3, {"call_id": "cid-abc"}),
+        ({"error": "timeout", "provider": "openai", "model": "gpt-4"}, 0, {"error": "timeout"}),
+        ({"provider": "openai", "model": "gpt-4", "total_tokens": 100,
+          "cost_units": 5}, 0, {"billing_status": "metered"}),
+        ({"model": "gpt-4", "cost_units": 999}, None, {"cost_units": 999}),
+        ({"model": "gpt-4", "status": "weird"}, None, {"status": "unknown"}),
+        ({"model": "gpt-4", "status": "failed", "error": "oops"}, None, {"status": "failed"}),
+        ({}, None, None),
+        ({"error": "something went wrong"}, None, {"error": "something went wrong", "status": "failed"}),
+        ({"model": "gpt-4", "call_id": "call-123"}, None, {"call_id": "call-123"}),
+        ({"model": "gpt-4"}, None, {"status": "completed"}),
+        ({"model": "gpt-4", "cost_units": 10}, None, {"billing_status": "metered"}),
+        ({"model": "gpt-4"}, None, {"billing_status": "unmetered"}),
+        ({"model": "gpt-4"}, None, {"billing_source": "estimated_token_units"}),
+    ],
+)
+def test_model_trace_identity_and_charge(trace, estimate, expected, monkeypatch):
+    if estimate is not None:
+        monkeypatch.setattr("app.infrastructure.billing.model_usage.estimate_llm_cost_units", lambda **_: estimate)
+    result = ct._llm_call_from_trace(trace)
+    if expected is None:
         assert result is None
-
-    def test_creates_call_from_valid_trace(self):
-        trace = {
-            "provider_id": "openai",
-            "model": "gpt-4",
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "total_tokens": 150,
-        }
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=10
-        ):
-            result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.model == "gpt-4"
-        assert result.provider_id == "openai"
-
-    def test_camel_case_fields(self):
-        trace = {
-            "providerId": "azure",
-            "modelName": "gpt-4o",
-            "promptTokens": 200,
-            "completionTokens": 100,
-            "totalTokens": 300,
-        }
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=20
-        ):
-            result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.provider_id == "azure"
-
-    def test_invalid_status_normalized(self):
-        trace = {
-            "provider": "anthropic",
-            "model": "claude-3",
-            "total_tokens": 100,
-            "status": "weird_status",
-        }
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=5
-        ):
-            result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.status == "unknown"
-
-    def test_call_id_set_when_present(self):
-        trace = {
-            "provider": "openai",
-            "model": "gpt-3.5",
-            "total_tokens": 50,
-            "call_id": "cid-abc",
-        }
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=3
-        ):
-            result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.call_id == "cid-abc"
-
-    def test_error_field_creates_non_none_call(self):
-        trace = {"error": "timeout", "provider": "openai", "model": "gpt-4"}
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=0
-        ):
-            result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.error == "timeout"
-
-    def test_metered_billing_status_when_cost_units(self):
-        trace = {
-            "provider": "openai",
-            "model": "gpt-4",
-            "total_tokens": 100,
-            "cost_units": 5,
-        }
-        with patch(
-            "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=0
-        ):
-            result = ct._llm_call_from_trace(trace)
-        assert result is not None
-        assert result.billing_status == "metered"
+    else:
+        assert result is not None and result.call_id
+        assert {field: getattr(result, field) for field in expected} == expected
 
 
-# ===========================================================================
-# _append_llm_calls_to_run / _refresh_llm_metadata — lines 446-473
-# ===========================================================================
+def _recorded_usage(status="unmetered", *, cost_units=0, usage_id="u1"):
+    entry = {
+        "billing_status": status,
+        "billing_source": "est",
+        "cost_units": cost_units,
+        "usage_id": usage_id,
+        "usage_key": "k1",
+    }
+    return patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry)
 
 
 class TestAppendLlmCallsToRun:
     def test_skips_duplicate_calls(self, repo):
         run = _make_run()
         # Pre-populate run.llm_calls with a call so its signature is in existing
-        pre_call = LLMCall(
-            provider_id="openai",
+        pre_call = _usage_call(
+            identified=False,
             provider="openai",
-            model="gpt-4",
             prompt_tokens=10,
             completion_tokens=5,
             total_tokens=15,
             billing_status="unmetered",
         )
         run.llm_calls.append(pre_call)
-        # A repeated observation of the original call must not charge it again.
-        dup_call = LLMCall(
-            call_id=pre_call.call_id,
-            provider_id="openai",
-            provider="openai",
-            model="gpt-4",
-            prompt_tokens=10,
-            completion_tokens=5,
-            total_tokens=15,
-            billing_status="unmetered",
-        )
-        entry = {
-            "billing_status": "unmetered",
-            "billing_source": "est",
-            "cost_units": 0,
-            "usage_id": "u1",
-            "usage_key": "k1",
-        }
-        with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
+        # The same request was decoded again as a distinct object.
+        dup_call = replace(pre_call, metadata={})
+        with _recorded_usage():
             ct._append_llm_calls_to_run(run, [dup_call])
         # The duplicate should be skipped
         assert len(run.llm_calls) == 1
 
     def test_adds_new_calls_and_refreshes_metadata(self, repo):
         run = _make_run()
-        call = LLMCall(
-            provider_id="openai",
+        call = _usage_call(
+            identified=False,
             provider="openai",
-            model="gpt-4",
             prompt_tokens=100,
             completion_tokens=50,
             total_tokens=150,
         )
-        with patch(
-            "app.infrastructure.billing.model_usage.record_model_usage",
-            return_value={
-                "billing_status": "metered",
-                "billing_source": "est",
-                "cost_units": 10,
-                "usage_id": "uid1",
-                "usage_key": "k1",
-            },
-        ):
+        with _recorded_usage("metered", cost_units=10, usage_id="uid1"):
             ct._append_llm_calls_to_run(run, [call])
         assert run.metadata["llm_call_count"] == 1
         assert run.metadata["llm_model"] == "gpt-4"
 
 
-# ===========================================================================
-# _record_llm_usage_entry billing branches — lines 351-443
-# ===========================================================================
+def _usage_call(identified, **fields):
+    if identified:
+        return LLMCall(provider_id="x", provider="x", model="m", total_tokens=10, **fields)
+    return LLMCall(provider_id="openai", model="gpt-4", **fields)
 
 
-class TestRecordLlmUsageEntry:
-    def test_non_completed_returns_none(self):
-        run = _make_run()
-        call = LLMCall(provider_id="x", provider="x", model="m", total_tokens=10, status="failed")
-        result = ct._record_llm_usage_entry(run, call)
-        assert result is None
+@pytest.mark.parametrize("identified", [True, False])
+def test_failed_call_has_no_charge(identified):
+    call = _usage_call(identified, status="failed", error="" if identified else "err")
+    assert ct._record_llm_usage_entry(_make_run(), call) is None
 
-    def test_debited_status_sets_balance(self):
-        run = _make_run()
-        call = LLMCall(provider_id="x", provider="x", model="m", total_tokens=10)
-        entry = {
-            "billing_status": "debited",
-            "billing_source": "wallet",
-            "cost_units": 5,
-            "usage_id": "u1",
-            "usage_key": "k1",
-            "wallet_debit": {"balance_after_units": 950, "balance_after_yuan": "9.50"},
-        }
-        with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
-            ct._record_llm_usage_entry(run, call)
-        assert run.metadata.get("model_wallet_balance_units") == 950
-        assert run.metadata.get("model_wallet_balance_yuan") == "9.50"
 
-    def test_insufficient_balance_sets_run_failed(self):
-        run = _make_run()
-        call = LLMCall(provider_id="x", provider="x", model="m", total_tokens=10)
-        entry = {
-            "billing_status": "insufficient_balance",
-            "billing_source": "wallet",
-            "cost_units": 5,
-            "usage_id": "u2",
-            "usage_key": "k2",
-            "wallet_debit": {"balance_after_units": 0},
-        }
-        with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
-            ct._record_llm_usage_entry(run, call)
+@pytest.mark.parametrize("identified,error", [(True, OperationalError), (False, ConnectionError)])
+def test_record_failure_remains_visible(identified, error):
+    run = _make_run()
+    call = _usage_call(identified, **({} if identified else {"status":"completed", "cost_units":5}))
+    with patch("app.infrastructure.billing.model_usage.record_model_usage", side_effect=error("ledger down")):
+        assert ct._record_llm_usage_entry(run, call) is None
+    assert run.metadata["model_usage_ledger_status"] == "failed"
+    assert any(e.event_type == "billing.record_failed" for e in run.events)
+
+
+@pytest.mark.parametrize(
+    "identity,status,source,debit",
+    [
+        (1, "debited", "wallet", {"balance_after_units": 950, "balance_after_yuan": "9.50"}),
+        (2, "insufficient_balance", "wallet", {"balance_after_units": 0}),
+        (3, "market_debit_failed", "market", {}),
+        (4, "unmetered", "estimated", None),
+        (0, "recorded", "", None),
+        (0, "market_debit_failed", "", {}),
+        (0, "recorded", "", {}),
+        (0, "debited", "", {"balance_after_units": 1000, "balance_after_yuan": 9.9}),
+        (0, "insufficient_balance", "", {"balance_after_units": 0}),
+    ],
+)
+def test_usage_entry_preserves_wallet_and_event(identity, status, source, debit):
+    run = _make_run()
+    call = _usage_call(identity, **({} if identity else {"status": "completed", "cost_units": 5}))
+    entry = {"billing_status": status, "cost_units": 0 if status == "unmetered" else 5, "wallet_debit": debit}
+    if identity:
+        entry.update(usage_id=f"u{identity}", usage_key=f"k{identity}", billing_source=source)
+    with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
+        assert ct._record_llm_usage_entry(run, call) == entry
+    assert run.metadata["model_usage_entry_count"] == 1
+    assert run.metadata["model_usage_cost_units_total"] == entry["cost_units"]
+    if not debit:
+        assert "wallet_debit" not in call.metadata
+    if status == "debited":
+        assert run.metadata["model_wallet_balance_units"] == debit["balance_after_units"]
+        assert run.metadata["model_wallet_balance_yuan"] == debit["balance_after_yuan"]
+    elif status in {"market_debit_failed", "insufficient_balance"}:
         assert run.status == "failed"
-
-    def test_market_debit_failed_sets_run_failed(self):
-        run = _make_run()
-        call = LLMCall(provider_id="x", provider="x", model="m", total_tokens=10)
-        entry = {
-            "billing_status": "market_debit_failed",
-            "billing_source": "market",
-            "cost_units": 5,
-            "usage_id": "u3",
-            "usage_key": "k3",
-            "wallet_debit": {},
-        }
-        with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
-            ct._record_llm_usage_entry(run, call)
-        assert run.status == "failed"
-
-    def test_billing_record_failure_adds_event(self):
-        run = _make_run()
-        call = LLMCall(provider_id="x", provider="x", model="m", total_tokens=10)
-        with patch(
-            "app.infrastructure.billing.model_usage.record_model_usage",
-            side_effect=OperationalError("ledger down"),
-        ):
-            result = ct._record_llm_usage_entry(run, call)
-        assert result is None
-        assert any(e.event_type == "billing.record_failed" for e in run.events)
-
-    def test_unmetered_billing_recorded_event(self):
-        run = _make_run()
-        call = LLMCall(provider_id="x", provider="x", model="m", total_tokens=10)
-        entry = {
-            "billing_status": "unmetered",
-            "billing_source": "estimated",
-            "cost_units": 0,
-            "usage_id": "u4",
-            "usage_key": "k4",
-            "wallet_debit": None,
-        }
-        with patch("app.infrastructure.billing.model_usage.record_model_usage", return_value=entry):
-            ct._record_llm_usage_entry(run, call)
+        expected = "insufficient" if status == "insufficient_balance" else "wallet debit failed"
+        assert expected in run.error.lower()
+    else:
         assert any(e.event_type == "billing.recorded" for e in run.events)
-
-
-# ===========================================================================
-# _retrieval_call_from_payload — lines 526-584
-# ===========================================================================
 
 
 class TestRetrievalCallFromPayload:
@@ -530,11 +351,6 @@ class TestRetrievalCallFromPayload:
         result = ct._retrieval_call_from_payload(item, default_query="q")
         assert result is not None
         assert result.top_k == 5
-
-
-# ===========================================================================
-# _memory_reference_from_payload — lines 719-804
-# ===========================================================================
 
 
 class TestMemoryReferenceFromPayload:
@@ -576,11 +392,6 @@ class TestMemoryReferenceFromPayload:
         assert result is not None
 
 
-# ===========================================================================
-# _artifact_from_ocr_payload — lines 903-947
-# ===========================================================================
-
-
 class TestArtifactFromOcrPayload:
     def test_no_text_returns_none(self):
         result = ct._artifact_from_ocr_payload({})
@@ -610,11 +421,6 @@ class TestArtifactFromOcrPayload:
         result = ct._artifact_from_ocr_payload(item)
         assert result is not None
         assert result.artifact_type == "ocr_text"
-
-
-# ===========================================================================
-# _artifact_from_file_analysis_payload — lines 950-1004
-# ===========================================================================
 
 
 class TestArtifactFromFileAnalysisPayload:
@@ -667,11 +473,6 @@ class TestArtifactFromFileAnalysisPayload:
         assert len(result.fields) == 2
 
 
-# ===========================================================================
-# _mime_from_document_name / _artifact_type_from_document
-# ===========================================================================
-
-
 class TestMimeAndArtifactType:
     def test_pdf_mime(self):
         assert ct._mime_from_document_name("report.pdf") == "application/pdf"
@@ -710,11 +511,6 @@ class TestMimeAndArtifactType:
         assert ct._artifact_type_from_document("file", "application/pdf") == "pdf_document"
 
 
-# ===========================================================================
-# _artifact_from_generated_document_payload — lines 1032-1090
-# ===========================================================================
-
-
 class TestArtifactFromGeneratedDocumentPayload:
     def test_no_document_marker_returns_none(self):
         result = ct._artifact_from_generated_document_payload({"other": "data"})
@@ -751,11 +547,6 @@ class TestArtifactFromGeneratedDocumentPayload:
         assert result.mime_type == "application/pdf"
 
 
-# ===========================================================================
-# _artifact_from_excel_analysis_payload — lines 1093-1128
-# ===========================================================================
-
-
 class TestArtifactFromExcelAnalysisPayload:
     def test_no_preview_data_returns_none(self):
         result = ct._artifact_from_excel_analysis_payload({})
@@ -788,15 +579,6 @@ class TestArtifactFromExcelAnalysisPayload:
         assert len(result.fields) == 2
 
 
-# ===========================================================================
-# ===========================================================================
-
-
-# ===========================================================================
-# _attach_run_id — lines 1472-1481
-# ===========================================================================
-
-
 class TestAttachRunId:
     def test_attaches_run_id_to_root(self):
         payload = {"success": True}
@@ -815,11 +597,6 @@ class TestAttachRunId:
         payload = {"success": True, "data": "not a dict"}
         result = ct._attach_run_id(payload, "run-789")
         assert result["data"]["run_id"] == "run-789"
-
-
-# ===========================================================================
-# attach_chat_trace_run — lines 1686-1717
-# ===========================================================================
 
 
 class TestAttachChatTraceRun:
@@ -853,36 +630,22 @@ class TestAttachChatTraceRun:
 
     def test_attaches_run_id_on_success(self, repo):
         payload = {"success": True, "response": "done"}
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             result = ct.attach_chat_trace_run(payload, message="q", user_id="u1")
         assert "run_id" in result
-
-
-# ===========================================================================
-# create_chat_trace_run — lines 1597-1683
-# ===========================================================================
 
 
 class TestCreateChatTraceRun:
     def test_waiting_user_status(self, repo):
         payload = {"requires_token": True, "message": "需要授权", "token_name": "api_key"}
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             run = ct.create_chat_trace_run(payload, message="test", user_id="u1")
         assert run.status == "waiting_user"
         assert any(e.event_type == "step.waiting_user" for e in run.events)
 
     def test_failed_status(self, repo):
         payload = {"success": False, "message": "error occurred", "error": "crashed"}
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             run = ct.create_chat_trace_run(payload, message="test", user_id="u1")
         assert run.status == "failed"
         assert any(e.event_type == "run.failed" for e in run.events)
@@ -899,24 +662,12 @@ class TestCreateChatTraceRun:
                 "completion_tokens": 30,
             },
         }
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
+        with (
+            patch.object(ct, "get_agent_run_repository", return_value=repo),
+            _recorded_usage(),
+            patch("app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=5),
         ):
-            with patch(
-                "app.infrastructure.billing.model_usage.record_model_usage",
-                return_value={
-                    "billing_status": "unmetered",
-                    "billing_source": "est",
-                    "cost_units": 0,
-                    "usage_id": "u1",
-                    "usage_key": "k1",
-                },
-            ):
-                with patch(
-                    "app.infrastructure.billing.model_usage.estimate_llm_cost_units", return_value=5
-                ):
-                    run = ct.create_chat_trace_run(payload, message="test", user_id="u2")
+            run = ct.create_chat_trace_run(payload, message="test", user_id="u2")
         assert run.status == "completed"
 
     def test_with_rag_chunks(self, repo):
@@ -925,25 +676,9 @@ class TestCreateChatTraceRun:
             "chunks": [{"text": "chunk1", "chunk_index": 0}],
             "response": "ok",
         }
-        with patch(
-            "app.application.agent_orchestrator.chat_trace.get_agent_run_repository",
-            return_value=repo,
-        ):
+        with patch.object(ct, "get_agent_run_repository", return_value=repo):
             run = ct.create_chat_trace_run(payload, message="search query", user_id="u3")
         assert run.status == "completed"
-
-
-# ===========================================================================
-# ===========================================================================
-
-
-# ===========================================================================
-# ===========================================================================
-
-
-# ===========================================================================
-# _has_user_memory_marker
-# ===========================================================================
 
 
 class TestHasUserMemoryMarker:
@@ -963,11 +698,6 @@ class TestHasUserMemoryMarker:
         assert ct._has_user_memory_marker({}) is False
 
 
-# ===========================================================================
-# _append_retrieval_calls_to_final_output
-# ===========================================================================
-
-
 class TestAppendRetrievalCallsToFinalOutput:
     def test_empty_calls_does_nothing(self):
         run = _make_run()
@@ -981,11 +711,6 @@ class TestAppendRetrievalCallsToFinalOutput:
         run.retrieval_calls.append(call)
         ct._append_retrieval_calls_to_final_output(run)
         assert "retrieval_calls" in run.final_output
-
-
-# ===========================================================================
-# _append_memory_references_to_final_output
-# ===========================================================================
 
 
 class TestAppendMemoryReferencesToFinalOutput:
@@ -1003,11 +728,6 @@ class TestAppendMemoryReferencesToFinalOutput:
         run.memory_references.append(ref)
         ct._append_memory_references_to_final_output(run)
         assert "memory_references" in run.final_output
-
-
-# ===========================================================================
-# _append_artifacts_to_final_output
-# ===========================================================================
 
 
 class TestAppendArtifactsToFinalOutput:

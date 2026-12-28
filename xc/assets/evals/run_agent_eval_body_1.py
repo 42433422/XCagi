@@ -2367,15 +2367,7 @@ def _run_ocr_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
             skip_when_expected_missing=True,
         )
         _check_tool_calls(checks, run.tool_calls, list(expected.get("tool_calls") or []))
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_business_ocr_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -2439,13 +2431,7 @@ def _run_business_ocr_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
         )
         _check_tool_calls(checks, run.tool_calls, list(expected.get("tool_calls") or []))
         _check_event_types(checks, run.events, list(expected.get("event_types") or []))
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "publish_call_count": ocr_domain.emit_ocr_requested.call_count,
-        },
-        route_contract=client,
+    return _route_result(
+        task, client, checks, payload, run,
+        publish_call_count=ocr_domain.emit_ocr_requested.call_count,
     )

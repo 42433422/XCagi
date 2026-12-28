@@ -40,6 +40,39 @@ from tests.test_application.test_tool_execution_deadline import (
 from tests.test_application.test_xiaox_plan_revision_customer import _exercise_business_replacement
 
 
+def _effect_count(database, action="inspect"):
+    with sqlite3.connect(database) as db:
+        if action == "list_effects":
+            return len(db.execute("SELECT rowid FROM effects").fetchall())
+        return db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+
+
+def _unknown_effect():
+    return {
+        "success": False,
+        "error_code": "tool_outcome_unknown",
+        "outcome": "unknown",
+        "reconciliation_required": True,
+        "execution": {"outcome": "unknown", "effect": "unknown"},
+    }
+
+
+def _dependencies(specs):
+    return SimpleNamespace(
+        action_spec=lambda _tool, action: specs[action],
+        validate=lambda tool, action, _params: ToolValidationResult(
+            ok=True, tool_id=tool, action=action, spec=specs[action]
+        ),
+    )
+
+
+def _node(step):
+    return WorkflowNode(
+        step.node_id, step.tool_id, step.action, copy.deepcopy(step.params),
+        idempotent=step.idempotent, depends_on=list(step.depends_on),
+    )
+
+
 @pytest.fixture
 def recovery_facts(tmp_path, monkeypatch):
     """Collect actual failed calls and real independently read-back business effects."""
@@ -88,14 +121,7 @@ def recovery_facts(tmp_path, monkeypatch):
         initial = PlanGraph(
             plan_id=f"plan-{run.run_id}",
             intent="Create the requested business row",
-            nodes=[
-                WorkflowNode(
-                    original.node_id,
-                    original.tool_id,
-                    original.action,
-                    copy.deepcopy(original.params),
-                )
-            ],
+            nodes=[_node(original)],
         )
         run.plan_id = initial.plan_id
         run.metadata["plan"] = plan_to_dict(initial)
@@ -112,8 +138,7 @@ def recovery_facts(tmp_path, monkeypatch):
         def independent_readback(**kwargs):
             if kwargs["step"].action != inspection_action:
                 return readback(**kwargs)
-            with sqlite3.connect(database) as db:
-                count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+            count = _effect_count(database)
             matches = kwargs["output"].get("count") == count
             return {
                 "status": "verified" if matches else "failed",
@@ -173,16 +198,7 @@ def recovery_facts(tmp_path, monkeypatch):
         replacement = PlanGraph(
             plan_id=run.plan_id,
             intent=initial.intent,
-            nodes=[
-                WorkflowNode("inspect", "custom_business", inspection_action, idempotent=True),
-                WorkflowNode(
-                    "write",
-                    write.tool_id,
-                    write.action,
-                    copy.deepcopy(write.params),
-                    depends_on=["inspect"],
-                ),
-            ],
+            nodes=[_node(inspect), _node(write)],
         )
         proposal = {
             "base_version": 0,
@@ -217,32 +233,17 @@ def recovery_facts(tmp_path, monkeypatch):
         runner.repository = InMemoryAgentRunRepository()
         runner.repository.save(run)
         specs = {inspection_action: read_spec, "create": write_spec}
-        runner.dependencies = SimpleNamespace(
-            action_spec=lambda _tool, action: specs[action],
-            validate=lambda tool, action, _params: ToolValidationResult(
-                ok=True, tool_id=tool, action=action, spec=specs[action]
-            ),
-        )
+        runner.dependencies = _dependencies(specs)
 
         def execute(step, *, runtime_context):
             if step.action == inspection_action:
-                with sqlite3.connect(database) as db:
-                    if inspection_action == "list_effects":
-                        count = len(db.execute("SELECT rowid FROM effects").fetchall())
-                    else:
-                        count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+                count = _effect_count(database, inspection_action)
                 assert count == 0
                 return {"success": True, "count": count}
             if outcome == "failed":
                 return copy.deepcopy(failure)
             if outcome == "unknown":
-                return {
-                    "success": False,
-                    "error_code": "tool_outcome_unknown",
-                    "outcome": "unknown",
-                    "reconciliation_required": True,
-                    "execution": {"outcome": "unknown", "effect": "unknown"},
-                }
+                return _unknown_effect()
             return dispatch_write(step, runtime_context=runtime_context)
 
         runner.executor = SimpleNamespace(execute=execute)
@@ -250,10 +251,7 @@ def recovery_facts(tmp_path, monkeypatch):
         runner.execute_step(run, inspect, runtime_context=context, node_outputs=outputs)
         runner.execute_step(run, write, runtime_context=context, node_outputs=outputs)
         run.status = "completed" if outcome == "completed" else "failed"
-        with sqlite3.connect(database) as db:
-            assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == (
-                1 if outcome == "completed" else 0
-            )
+        assert _effect_count(database) == (1 if outcome == "completed" else 0)
         assert run.tool_calls[0].to_dict() == original_call
         if outcome == "completed":
             assert summarize_verification(run)["accepted"] is True
@@ -304,8 +302,7 @@ def test_generic_reflection_promotion_cannot_authorize_a_recovery_strategy(
 ):
     from app.domain.neuro.evolution.self_reflection import SelfReflectionEngine
 
-    facts = recovery_facts
-    source = facts.make(parent="training-family")
+    source = recovery_facts.make(parent="training-family")
     candidate = recovery_learning_candidate(source)
     monkeypatch.setenv("XCAGI_REFLECTION_LEDGER", str(tmp_path / "reflection.jsonl"))
     engine = SelfReflectionEngine()
@@ -319,43 +316,40 @@ def test_generic_reflection_promotion_cannot_authorize_a_recovery_strategy(
         patch = engine.advance(patch.patch_id, to_stage=stage)
         assert patch is not None
     assert patch.stage == "promoted"
-    target = facts.make(outcome="baseline")
+    target = recovery_facts.make(outcome="baseline")
     before = copy.deepcopy(target.to_dict())
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
-    assert facts.repository.get(target.run_id).to_dict() == before
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
+    assert recovery_facts.repository.get(target.run_id).to_dict() == before
 
 
 def test_same_original_task_cannot_be_both_training_and_holdout_after_restart(recovery_facts):
-    facts = recovery_facts
     for _ in range(3):
-        _observe(facts, facts.make(parent="one-original-task"))
-    _observe(facts, facts.make(parent="only-one-independent-task"))
-    target = facts.make(outcome="baseline")
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
+        _observe(recovery_facts, recovery_facts.make(parent="one-original-task"))
+    _observe(recovery_facts, recovery_facts.make(parent="only-one-independent-task"))
+    target = recovery_facts.make(outcome="baseline")
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
 
 
 def test_real_failed_replacements_without_improvement_do_not_promote(recovery_facts):
-    facts = recovery_facts
-    source = facts.make(parent="training")
-    _observe(facts, source)
+    source = recovery_facts.make(parent="training")
+    _observe(recovery_facts, source)
     for index in range(2):
-        failed = facts.make(parent=f"failed-holdout-{index}", outcome="failed")
+        failed = recovery_facts.make(parent=f"failed-holdout-{index}", outcome="failed")
         assert execution_result_proven_not_executed(failed.tool_calls[-1].output)
-        _observe(facts, failed)
-    target = facts.make(outcome="baseline")
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
-    assert _events(facts.repository, source.run_id, "recovery.strategy_promoted") == []
+        _observe(recovery_facts, failed)
+    target = recovery_facts.make(outcome="baseline")
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
+    assert _events(recovery_facts.repository, source.run_id, "recovery.strategy_promoted") == []
 
 
 @pytest.mark.parametrize("siblings", [("failed", "unknown"), ("unknown", "failed")])
 def test_unknown_sibling_cannot_remove_confirmed_family_failure(recovery_facts, siblings):
-    facts = recovery_facts
-    source = facts.make(parent="training")
+    source = recovery_facts.make(parent="training")
     for family in ("first-success", "second-success"):
-        facts.make(parent=family)
-    mixed = {outcome: facts.make(parent="mixed-outcomes", outcome=outcome) for outcome in siblings}
+        recovery_facts.make(parent=family)
+    mixed = {outcome: recovery_facts.make(parent="mixed-outcomes", outcome=outcome) for outcome in siblings}
 
-    score = observe_recovery_learning(facts.reopen(), source)
+    score = observe_recovery_learning(recovery_facts.reopen(), source)
     assert score["independent_sample_count"] == 3
     assert score["recovery_success_rate"] == pytest.approx(2 / 3)
     family = next(
@@ -364,108 +358,101 @@ def test_unknown_sibling_cannot_remove_confirmed_family_failure(recovery_facts, 
     assert family["success"] is False
     assert family["run_ids"] == [mixed["failed"].run_id]
     assert score["status"] == "shadow"
-    assert _events(facts.reopen(), source.run_id, "recovery.strategy_promoted") == []
-    target = facts.make(outcome="baseline")
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
+    assert _events(recovery_facts.reopen(), source.run_id, "recovery.strategy_promoted") == []
+    target = recovery_facts.make(outcome="baseline")
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
 
 
 def test_mixed_family_withdraws_published_advice_on_read_after_restart(recovery_facts):
-    facts = recovery_facts
-    _, target, advice = _qualify(facts)
+    _, target, advice = _qualify(recovery_facts)
     source_id = advice["source_run_id"]
-    facts.make(parent="mixed-outcomes", outcome="completed")
-    facts.make(parent="mixed-outcomes", outcome="unknown")
-    pending = effective_recovery_strategy(facts.reopen(), target)
+    recovery_facts.make(parent="mixed-outcomes", outcome="completed")
+    recovery_facts.make(parent="mixed-outcomes", outcome="unknown")
+    pending = effective_recovery_strategy(recovery_facts.reopen(), target)
     assert pending["candidate_id"] == advice["candidate_id"]
     assert pending["independent_sample_count"] == 2
 
-    facts.make(parent="mixed-outcomes", outcome="failed")
+    recovery_facts.make(parent="mixed-outcomes", outcome="failed")
     for _ in range(2):
-        assert effective_recovery_strategy(facts.reopen(), target) == {}
-    assert len(_events(facts.reopen(), source_id, "recovery.strategy_withdrawn")) == 1
+        assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
+    assert len(_events(recovery_facts.reopen(), source_id, "recovery.strategy_withdrawn")) == 1
 
 
 @pytest.mark.parametrize("invalid", ["uncommitted", "tampered", "unknown"])
 def test_only_original_committed_independent_business_facts_count_as_holdout(
     recovery_facts, invalid
 ):
-    facts = recovery_facts
-    _observe(facts, facts.make(parent="training"))
-    _observe(facts, facts.make(parent="verified-holdout"))
-    invalid_run = facts.make(
+    _observe(recovery_facts, recovery_facts.make(parent="training"))
+    _observe(recovery_facts, recovery_facts.make(parent="verified-holdout"))
+    invalid_run = recovery_facts.make(
         parent="invalid-holdout",
         committed=invalid != "uncommitted",
         tampered=invalid == "tampered",
         outcome="unknown" if invalid == "unknown" else "completed",
     )
-    _observe(facts, invalid_run)
-    target = facts.make(outcome="baseline")
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
+    _observe(recovery_facts, invalid_run)
+    target = recovery_facts.make(outcome="baseline")
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
 
 
 def test_independent_improvement_is_advisory_scoped_and_replay_safe(recovery_facts):
-    facts = recovery_facts
-    sources, target, advice = _qualify(facts)
+    sources, target, advice = _qualify(recovery_facts)
     assert advice["advisory_only"] is True
     assert advice["independent_sample_count"] >= 2
     assert advice["recovery_success_rate"] >= 0.8
     assert advice["improvement"] >= 0.5
-    original = copy.deepcopy(facts.repository.get(target.run_id).to_dict())
+    original = copy.deepcopy(recovery_facts.repository.get(target.run_id).to_dict())
     for _ in range(2):
         for source in sources:
-            observe_recovery_learning(facts.reopen(), source)
-        repeated = effective_recovery_strategy(facts.reopen(), target)
+            observe_recovery_learning(recovery_facts.reopen(), source)
+        repeated = effective_recovery_strategy(recovery_facts.reopen(), target)
         assert repeated["candidate_id"] == advice["candidate_id"]
-    assert facts.repository.get(target.run_id).to_dict() == original
+    assert recovery_facts.repository.get(target.run_id).to_dict() == original
     assert (
-        len(_events(facts.repository, advice["source_run_id"], "recovery.strategy_promoted")) == 1
+        len(_events(recovery_facts.repository, advice["source_run_id"], "recovery.strategy_promoted")) == 1
     )
-    with sqlite3.connect(facts.databases[target.run_id]) as db:
-        assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert _effect_count(recovery_facts.databases[target.run_id]) == 0
     for owner, tenant in (("10", "7"), ("9", "8")):
-        foreign = facts.make(owner=owner, tenant=tenant, outcome="baseline")
-        assert effective_recovery_strategy(facts.reopen(), foreign) == {}
+        foreign = recovery_facts.make(owner=owner, tenant=tenant, outcome="baseline")
+        assert effective_recovery_strategy(recovery_facts.reopen(), foreign) == {}
 
 
 def test_next_recovery_prefers_the_better_supported_qualified_method(recovery_facts):
-    facts = recovery_facts
-    target = facts.make(outcome="baseline")
+    target = recovery_facts.make(outcome="baseline")
     for _ in range(4):
-        _observe(facts, facts.make())
-    original = effective_recovery_strategy(facts.reopen(), target)
+        _observe(recovery_facts, recovery_facts.make())
+    original = effective_recovery_strategy(recovery_facts.reopen(), target)
     assert original["independent_sample_count"] == 3
 
     # Both methods genuinely read and write their own business database. The
     # newer one initially has only two independent holdouts, versus three.
     for _ in range(3):
-        _observe(facts, facts.make(inspection_action="list_effects"))
-    retained = effective_recovery_strategy(facts.reopen(), target)
+        _observe(recovery_facts, recovery_facts.make(inspection_action="list_effects"))
+    retained = effective_recovery_strategy(recovery_facts.reopen(), target)
     assert retained["candidate_id"] == original["candidate_id"]
 
     # Further independent receipts can change the recommendation after restart.
     for _ in range(2):
-        _observe(facts, facts.make(inspection_action="list_effects"))
-    preferred = effective_recovery_strategy(facts.reopen(), target)
+        _observe(recovery_facts, recovery_facts.make(inspection_action="list_effects"))
+    preferred = effective_recovery_strategy(recovery_facts.reopen(), target)
     assert preferred["strategy_digest"] != original["strategy_digest"]
     assert preferred["independent_sample_count"] == 4
     assert preferred["advisory_only"] is True
 
     # One independently observed failure leaves the method qualified (4/5),
     # but moves the better-supported original method back ahead of it.
-    _observe(facts, facts.make(inspection_action="list_effects", outcome="failed"))
-    restored = effective_recovery_strategy(facts.reopen(), target)
+    _observe(recovery_facts, recovery_facts.make(inspection_action="list_effects", outcome="failed"))
+    restored = effective_recovery_strategy(recovery_facts.reopen(), target)
     assert restored["candidate_id"] == original["candidate_id"]
-    with sqlite3.connect(facts.databases[target.run_id]) as db:
-        assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert _effect_count(recovery_facts.databases[target.run_id]) == 0
 
 
 def test_late_original_outcome_withdraws_advice_once_and_survives_restart(recovery_facts):
-    facts = recovery_facts
-    _, target, advice = _qualify(facts)
+    _, target, advice = _qualify(recovery_facts)
     source_id = advice["source_run_id"]
-    healthy_source = copy.deepcopy(facts.repository.get(source_id))
+    healthy_source = copy.deepcopy(recovery_facts.repository.get(source_id))
     original = copy.deepcopy(healthy_source.tool_calls[0].to_dict())
-    late = copy.deepcopy(facts.original_snapshots[source_id])
+    late = copy.deepcopy(recovery_facts.original_snapshots[source_id])
     late.tool_calls[0].output = {
         "success": False,
         "outcome": "unknown",
@@ -473,50 +460,49 @@ def test_late_original_outcome_withdraws_advice_once_and_survives_restart(recove
         "execution": {"outcome": "unknown", "effect": "unknown"},
     }
     late.steps[0].output = copy.deepcopy(late.tool_calls[0].output)
-    facts.repository.save(late)
-    current = facts.repository.get(source_id)
+    recovery_facts.repository.save(late)
+    current = recovery_facts.repository.get(source_id)
     assert current.tool_calls[0].to_dict() == original
     assert current.metadata["recovery"]["state"] == "manual_reconciliation_required"
-    assert len(_events(facts.repository, source_id, "plan.late_receipt_observed")) == 1
+    assert len(_events(recovery_facts.repository, source_id, "plan.late_receipt_observed")) == 1
     # A lookup itself must audit the withdrawal before a later callback arrives.
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
     assert (
-        facts.repository.get(source_id).metadata["recovery_learning"]["evaluation"]["status"]
+        recovery_facts.repository.get(source_id).metadata["recovery_learning"]["evaluation"]["status"]
         == "withdrawn"
     )
-    assert len(_events(facts.repository, source_id, "recovery.strategy_withdrawn")) == 1
+    assert len(_events(recovery_facts.repository, source_id, "recovery.strategy_withdrawn")) == 1
     for _ in range(2):
-        observe_recovery_learning(facts.reopen(), facts.repository.get(source_id))
-        assert effective_recovery_strategy(facts.reopen(), target) == {}
-        evaluation = facts.repository.get(source_id).metadata["recovery_learning"]["evaluation"]
+        observe_recovery_learning(recovery_facts.reopen(), recovery_facts.repository.get(source_id))
+        assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
+        evaluation = recovery_facts.repository.get(source_id).metadata["recovery_learning"]["evaluation"]
         assert evaluation["status"] == "withdrawn"
-    assert len(_events(facts.repository, source_id, "recovery.strategy_withdrawn")) == 1
-    withdrawn = facts.repository.get(source_id)
+    assert len(_events(recovery_facts.repository, source_id, "recovery.strategy_withdrawn")) == 1
+    withdrawn = recovery_facts.repository.get(source_id)
     # Fault-inject a later restoration of the genuinely verified source bytes.
     # Restoring business evidence must retain the original learning withdrawal.
     healthy_source.metadata["recovery_learning"] = copy.deepcopy(
         withdrawn.metadata["recovery_learning"]
     )
     healthy_source.events = copy.deepcopy(withdrawn.events)
-    inject_sql_snapshot(facts, healthy_source)
-    assert effective_recovery_strategy(facts.reopen(), target) == {}
-    observe_recovery_learning(facts.reopen(), facts.repository.get(source_id))
-    assert len(_events(facts.repository, source_id, "recovery.strategy_withdrawn")) == 1
+    inject_sql_snapshot(recovery_facts, healthy_source)
+    assert effective_recovery_strategy(recovery_facts.reopen(), target) == {}
+    observe_recovery_learning(recovery_facts.reopen(), recovery_facts.repository.get(source_id))
+    assert len(_events(recovery_facts.repository, source_id, "recovery.strategy_withdrawn")) == 1
 
 
 def test_legacy_raw_mod_scope_cannot_mix_holdouts_or_leak_recommendations(recovery_facts):
-    facts = recovery_facts
     for index, mod_id in enumerate(("alpha", "beta", "beta")):
-        run = facts.make(parent=f"initial-{index}", mod_id=mod_id)
+        run = recovery_facts.make(parent=f"initial-{index}", mod_id=mod_id)
         assert "_mod_authorization" not in run.metadata["runtime_context"]
-        _observe(facts, run)
-    alpha = facts.make(parent="alpha-target", mod_id="alpha", outcome="baseline")
-    assert effective_recovery_strategy(facts.reopen(), alpha) == {}
+        _observe(recovery_facts, run)
+    alpha = recovery_facts.make(parent="alpha-target", mod_id="alpha", outcome="baseline")
+    assert effective_recovery_strategy(recovery_facts.reopen(), alpha) == {}
     for index in range(2):
-        _observe(facts, facts.make(parent=f"alpha-holdout-{index}", mod_id="alpha"))
-    assert effective_recovery_strategy(facts.reopen(), alpha)["advisory_only"] is True
-    foreign = facts.make(parent="foreign-target", mod_id="gamma", outcome="baseline")
-    assert effective_recovery_strategy(facts.reopen(), foreign) == {}
+        _observe(recovery_facts, recovery_facts.make(parent=f"alpha-holdout-{index}", mod_id="alpha"))
+    assert effective_recovery_strategy(recovery_facts.reopen(), alpha)["advisory_only"] is True
+    foreign = recovery_facts.make(parent="foreign-target", mod_id="gamma", outcome="baseline")
+    assert effective_recovery_strategy(recovery_facts.reopen(), foreign) == {}
 
 
 @pytest.mark.parametrize("replacement_failure_mode", ["no_effect", "unknown", "qc_rejected"])
@@ -582,82 +568,70 @@ def test_native_recovery_reads_independent_recommendation_and_withdraws_on_degra
 
 @pytest.mark.parametrize("damage", ["missing-history", "changed-method"])
 def test_damaged_adoption_history_withdraws_original_sql_advice(recovery_facts, damage):
-    facts = recovery_facts
-    _, previous, advice = _qualify(facts)
-    source = facts.repository.get(advice["source_run_id"])
-    pending = pending_adoption(facts, source, previous)
+    _, previous, advice = _qualify(recovery_facts)
+    source = recovery_facts.repository.get(advice["source_run_id"])
+    pending = pending_adoption(recovery_facts, source, previous)
     adopted = [event for event in pending.events if event.event_type == "recovery.strategy_adopted"]
     assert len(adopted) == 1 and adopted[0].data["candidate_id"] == advice["candidate_id"]
     original_call = copy.deepcopy(previous.tool_calls[0].to_dict())
     # Storage fault injection is deliberate: ordinary commit_plan_revision
     # forbids publishing an adoption without its corresponding original graph.
-    inject_sql_snapshot(facts, pending)
-    probe = facts.make(parent="later-recovery-context", outcome="baseline")
+    inject_sql_snapshot(recovery_facts, pending)
+    probe = recovery_facts.make(parent="later-recovery-context", outcome="baseline")
     assert (
-        effective_recovery_strategy(facts.reopen(), probe)["candidate_id"] == advice["candidate_id"]
+        effective_recovery_strategy(recovery_facts.reopen(), probe)["candidate_id"] == advice["candidate_id"]
     )
-    damaged = facts.repository.get(pending.run_id)
+    damaged = recovery_facts.repository.get(pending.run_id)
     if damage == "missing-history":
         damaged.metadata["plan_revision"]["history"] = []
     else:
         damaged.metadata["plan_revision"]["history"][-1]["proposal"]["nodes"][0]["action"] = (
             "different_inspection"
         )
-    inject_sql_snapshot(facts, damaged)
+    inject_sql_snapshot(recovery_facts, damaged)
     for _ in range(2):
-        assert effective_recovery_strategy(facts.reopen(), probe) == {}
-        evaluation = facts.repository.get(source.run_id).metadata["recovery_learning"]["evaluation"]
+        assert effective_recovery_strategy(recovery_facts.reopen(), probe) == {}
+        evaluation = recovery_facts.repository.get(source.run_id).metadata["recovery_learning"]["evaluation"]
         assert evaluation["status"] == "withdrawn"
-        observe_recovery_learning(facts.reopen(), facts.repository.get(damaged.run_id))
-    assert len(_events(facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
-    assert facts.repository.get(previous.run_id).tool_calls[0].to_dict() == original_call
-    with sqlite3.connect(facts.databases[previous.run_id]) as db:
-        assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+        observe_recovery_learning(recovery_facts.reopen(), recovery_facts.repository.get(damaged.run_id))
+    assert len(_events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+    assert recovery_facts.repository.get(previous.run_id).tool_calls[0].to_dict() == original_call
+    assert _effect_count(recovery_facts.databases[previous.run_id]) == 0
 
 
 def test_host_adoption_generalizes_business_values_and_random_node_ids(recovery_facts):
-    facts = recovery_facts
-    _, _, advice = _qualify(facts)
-    previous = facts.make(
+    _, _, advice = _qualify(recovery_facts)
+    previous = recovery_facts.make(
         parent="different-business-request",
         name="A different customer",
         original_node_id="original-random-429",
         outcome="baseline",
     )
-    source = facts.repository.get(advice["source_run_id"])
-    candidate = pending_adoption(facts, source, previous, rename=True)
+    source = recovery_facts.repository.get(advice["source_run_id"])
+    candidate = pending_adoption(recovery_facts, source, previous, rename=True)
     adopted = [
         event for event in candidate.events if event.event_type == "recovery.strategy_adopted"
     ]
     assert len(adopted) == 1 and adopted[0].data["candidate_id"] == advice["candidate_id"]
     assert len(candidate.tool_calls) == 1
     assert execution_result_proven_not_executed(candidate.tool_calls[0].output)
-    with sqlite3.connect(facts.databases[previous.run_id]) as db:
-        assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert _effect_count(recovery_facts.databases[previous.run_id]) == 0
 
 
 def test_recovery_method_preserves_distinct_original_output_roles():
     original = [{"node_id": "old-left"}, {"node_id": "old-right"}]
     nodes = [
         {
-            "node_id": "new-left",
+            "node_id": identity,
             "tool_id": "customers",
             "action": "create",
-            "params": {"unit_name": "Customer A"},
-        },
-        {
-            "node_id": "new-right",
-            "tool_id": "customers",
-            "action": "create",
-            "params": {"unit_name": "Customer B"},
-        },
+            "params": {"unit_name": name},
+        }
+        for identity, name in (("new-left", "Customer A"), ("new-right", "Customer B"))
     ]
     proposal = {
         "nodes": nodes,
-        "replacements": {
-            "old-left": ["new-left", "new-right"],
-            "old-right": ["new-left", "new-right"],
-        },
+        "replacements": {slot["node_id"]: ["new-left", "new-right"] for slot in original},
         "output_sources": {"old-left": "new-left", "old-right": "new-right"},
     }
     expected = _method(proposal, original)
@@ -697,32 +671,25 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
     from app.application.agent_orchestrator import step_execution as execution_module
     from app.infrastructure.xiaox.receipts import _pending_step
 
-    facts = recovery_facts
-    _, probe, advice = _qualify(facts)
-    previous = facts.make(parent="adopted-qc-window", outcome="baseline")
-    source = facts.repository.get(advice["source_run_id"])
-    candidate = pending_adoption(facts, source, previous)
+    _, probe, advice = _qualify(recovery_facts)
+    previous = recovery_facts.make(parent="adopted-qc-window", outcome="baseline")
+    source = recovery_facts.repository.get(advice["source_run_id"])
+    candidate = pending_adoption(recovery_facts, source, previous)
     candidate.status = "running"
     # This evaluation fixture seeds the exact host-bound graph on original SQL.
     # Atomic revision admission is covered by the separate native chain.
-    inject_sql_snapshot(facts, candidate)
-    runtime = facts.runtimes[candidate.run_id]
+    inject_sql_snapshot(recovery_facts, candidate)
+    runtime = recovery_facts.runtimes[candidate.run_id]
     runner = runtime.runner
-    runner.repository = facts.repository
+    runner.repository = recovery_facts.repository
     specs = {"inspect": runtime.read_spec, "create": runtime.write_spec}
-    runner.dependencies = SimpleNamespace(
-        action_spec=lambda _tool, action: specs[action],
-        validate=lambda tool, action, _params: ToolValidationResult(
-            ok=True, tool_id=tool, action=action, spec=specs[action]
-        ),
-    )
+    runner.dependencies = _dependencies(specs)
     inspect, write = candidate.steps[-2:]
     initial_call = copy.deepcopy(candidate.tool_calls[0].to_dict())
 
     def execute(step, *, runtime_context):
         if step.action == "inspect":
-            with sqlite3.connect(facts.databases[candidate.run_id]) as db:
-                count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+            count = _effect_count(recovery_facts.databases[candidate.run_id])
             return {"success": True, "count": count}
         if observation == "failed":
             return copy.deepcopy(previous.tool_calls[0].output)
@@ -732,20 +699,13 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
         if observation == "unknown":
             # The real row was committed; the original execution cannot confirm
             # its acknowledgment. Never substitute a no-effect receipt.
-            return {
-                "success": False,
-                "outcome": "unknown",
-                "error_code": "tool_outcome_unknown",
-                "reconciliation_required": True,
-                "execution": {"outcome": "unknown", "effect": "unknown"},
-            }
+            return _unknown_effect()
         return output
 
     def readback(**kwargs):
         if observation != "known_pending" or kwargs["step"].action == "inspect":
             return runtime.readback(**kwargs)
-        with sqlite3.connect(facts.databases[candidate.run_id]) as db:
-            count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+        count = _effect_count(recovery_facts.databases[candidate.run_id])
         assert count == 0
         return {
             "status": "inconclusive",
@@ -776,7 +736,7 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
     def inspect_original_sql_before_qc(*, run, step, call, context):
         if step.step_id != write.step_id:
             return original_verify(run=run, step=step, call=call, context=context)
-        current = facts.reopen().get(run.run_id)
+        current = recovery_facts.reopen().get(run.run_id)
         raw = next(item for item in current.tool_calls if item.call_id == call.call_id)
         assert raw.output == call.output
         assert raw.metadata["verification"] == {
@@ -789,23 +749,23 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
         }
         if observation == "terminal_unverified":
             current.status = "completed"
-            inject_sql_snapshot(facts, current)
+            inject_sql_snapshot(recovery_facts, current)
         elif observation == "invalid_binding":
             raw.metadata["verification_output_sha256"] = "damaged-durable-binding"
-            inject_sql_snapshot(facts, current)
-        observe_recovery_learning(facts.reopen(), current)
-        after = effective_recovery_strategy(facts.reopen(), probe)
-        evaluation = facts.repository.get(source.run_id).metadata["recovery_learning"]["evaluation"]
+            inject_sql_snapshot(recovery_facts, current)
+        observe_recovery_learning(recovery_facts.reopen(), current)
+        after = effective_recovery_strategy(recovery_facts.reopen(), probe)
+        evaluation = recovery_facts.repository.get(source.run_id).metadata["recovery_learning"]["evaluation"]
         if observation in {"active", "known_pending"}:
             assert after["candidate_id"] == advice["candidate_id"]
             assert after["policy_version"] == advice["policy_version"]
             assert after["independent_sample_count"] == advice["independent_sample_count"]
             assert evaluation["status"] == "active"
-            assert _events(facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
+            assert _events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
         else:
             assert after == {}
             assert evaluation["status"] == "withdrawn"
-            assert len(_events(facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+            assert len(_events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
         observed.append(raw.call_id)
         if observation in {"terminal_unverified", "invalid_binding"}:
             # The deliberately terminal or corrupted SQL snapshot must remain
@@ -822,9 +782,9 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
     else:
         runner.execute_step(candidate, write, runtime_context=runtime.context, node_outputs=outputs)
     assert len(observed) == 1
-    current = facts.reopen().get(candidate.run_id)
+    current = recovery_facts.reopen().get(candidate.run_id)
     assert current.tool_calls[0].to_dict() == initial_call
-    with sqlite3.connect(facts.databases[candidate.run_id]) as db:
+    with sqlite3.connect(recovery_facts.databases[candidate.run_id]) as db:
         expected = 0 if observation in {"failed", "known_pending"} else 1
         assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == expected
     if observation == "known_pending":
@@ -835,15 +795,15 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
         assert current_call.metadata["verification"]["accepted"] is False
         assert _pending_step(current, current_write, current_call)
     for _ in range(2):
-        observe_recovery_learning(facts.reopen(), current)
-        after = effective_recovery_strategy(facts.reopen(), probe)
+        observe_recovery_learning(recovery_facts.reopen(), current)
+        after = effective_recovery_strategy(recovery_facts.reopen(), probe)
         if observation in {"active", "known_pending"}:
             assert after["candidate_id"] == advice["candidate_id"]
             assert after["independent_sample_count"] == advice["independent_sample_count"]
-            assert _events(facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
+            assert _events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
         else:
             assert after == {}
-            assert len(_events(facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+            assert len(_events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
 
 
 @pytest.mark.parametrize("parameter", ["sql", "command", "method"])

@@ -244,21 +244,22 @@ def test_alternative_route_cannot_hide_real_data_or_resource_dependency(dependen
 def test_root_cause_does_not_confuse_indirect_downstream_failure_with_root():
     plan = PlanGraph("p", "g", nodes=[_node("a"), _node("b", ["a"]), _node("c", ["b"]), _node("d")])
     assert failure_impact(plan, {"a", "c"}).root_node_ids == ["a"]
-    run = AgentRun(
-        user_id="u",
-        message="g",
-        steps=[
-            AgentStep(
-                node_id=node.node_id,
-                tool_id=node.tool_id,
-                action=node.action,
-                depends_on=node.depends_on,
-                status="failed" if node.node_id in {"a", "c"} else "pending",
-            )
-            for node in plan.nodes
-        ],
-    )
+    from app.application.agent_orchestrator.plan_revision_execution import record_local_failures
+
+    run = AgentRun(user_id="u", message="g", steps=[
+        AgentStep(n.node_id, n.tool_id, n.action, depends_on=n.depends_on,
+                  status="failed" if n.node_id in {"a", "c"} else "pending")
+        for n in plan.nodes
+    ])
     assert classify_local_failure(run, run.steps[2]).root_node_ids == ["a"]
+    for index in (0, 2, 0):
+        step = run.steps[index]
+        run.tool_calls.append(ToolCall(step.step_id, step.node_id, step.tool_id, step.action))
+    record_local_failures(run, plan)
+    first, second = run.metadata["local_failure"]["failures"]
+    assert first["root_node_ids"] == second["root_node_ids"] == ["a"]
+    assert first["evidence_call_ids"] == [run.tool_calls[i].call_id for i in (0, 2)]
+    assert second["evidence_call_ids"] == [run.tool_calls[1].call_id]
 
 
 def test_replanning_root_cause_excludes_superseded_failures_without_erasing_history():

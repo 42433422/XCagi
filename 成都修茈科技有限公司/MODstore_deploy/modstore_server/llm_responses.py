@@ -196,7 +196,11 @@ def _rejection_response(
             headers=headers,
         )
     if code in {ledger.UPSTREAM_ACCOUNT_OVERDUE, ledger.UPSTREAM_PLAN_UNAVAILABLE}:
-        message = "供应商账号欠费" if code == ledger.UPSTREAM_ACCOUNT_OVERDUE else "当前订阅未开通该模型。"
+        message = (
+            "供应商账号欠费"
+            if code == ledger.UPSTREAM_ACCOUNT_OVERDUE
+            else "当前订阅未开通该模型。"
+        )
         return JSONResponse(
             {"detail": {"code": code, "message": message, "retry_safe": True}},
             status_code=403,
@@ -327,7 +331,8 @@ def _confirmed_rejection(status: int | None, detail: Any, upstream_vendor: str) 
         ):
             return ledger.UPSTREAM_PLAN_UNAVAILABLE
         if (
-            status == 400 and isinstance(detail, dict)
+            status == 400
+            and isinstance(detail, dict)
             and detail.get("type") == "invalid_request_error"
             and message == "Your request exceeded k3-256k model token limit: 262144"
         ):

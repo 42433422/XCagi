@@ -1,29 +1,21 @@
-"""Classify employee conversation inputs before canonical runtime admission."""
-
-from __future__ import annotations
+"""Classify only the authenticated surface inherited by the employee."""
 
 from typing import Any
 
+from xcagi_core import employee_conversation
+
+
+def conversation_flags(payload: dict[str, Any]) -> tuple[bool, bool]:
+    return employee_conversation(
+        str(payload.get("invoke_mode") or payload.get("mode") or ""),
+        str(payload.get("source") or payload.get("client_surface") or ""),
+        str(payload.get("client_surface") or ""),
+    )
+
 
 def is_interactive_chat_payload(payload: dict[str, Any]) -> bool:
-    mode = str(payload.get("invoke_mode") or payload.get("mode") or "").strip().lower()
-    source = str(payload.get("source") or payload.get("client_surface") or "").strip().lower()
-    # The dispatcher owns source. Preserve the authenticated chat surface across delegation.
-    if source == "xiaox_runtime":
-        source = str(payload.get("client_surface") or "")
-    return mode in {"interactive_chat", "chat", "dialog"} and source in {
-        "admin_im",
-        "mobile_im",
-        "employee_im",
-        "admin_console",
-        "mobile_app",
-    }
+    return conversation_flags(payload)[0]
 
 
 def is_collaboration_context_payload(payload: dict[str, Any]) -> bool:
-    mode = str(payload.get("invoke_mode") or payload.get("mode") or "").strip().lower()
-    source = str(payload.get("source") or payload.get("client_surface") or "").strip().lower()
-    return mode in {"collaboration_context", "upstream_context"} or source in {
-        "employee_collaboration",
-        "collaboration",
-    }
+    return conversation_flags(payload)[1]

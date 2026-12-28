@@ -151,10 +151,14 @@ def normalize_manifest_legacy_deepseek_to_auto(manifest: dict[str, Any]) -> None
     model["model_name"] = "auto"
 
 
+class EmployeePackNotFound(ValueError):
+    """No installed pack resolved this ID. Other load errors are internal."""
+
+
 def load_employee_pack_from_disk(pack_id: str) -> dict[str, Any]:
     pdir = resolve_pack_dir(pack_id)
     if pdir is None:
-        raise ValueError(f"员工包未安装：{pack_id}")
+        raise EmployeePackNotFound(f"员工包未安装：{pack_id}")
     return _read_pack(pack_id, pdir)
 
 

@@ -13,7 +13,9 @@ import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
+from xcagi_core import claim_model_tool
 
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.tools import (
     CONTRACT_ERRORS,
@@ -138,6 +140,18 @@ def _production_server(app: Any):
     ) -> CallToolResult:
         try:
             arguments = params.arguments or {}
+
+            def claim(_run, metadata):
+                claim_model_tool(
+                    metadata, params.meta or {}, params.name, arguments, canonical_digest, XiaoxBindingError
+                )
+
+            # Claim the provider's exact proposal before normalizing arguments.
+            # Business authorization and I/O remain outside the metadata retry.
+            await anyio.to_thread.run_sync(
+                partial(bridge.store.update, bridge.run_id, claim,
+                        generation=app.state.xiaox_mcp_generation, skip_unchanged=True)
+            )
             if params.name == "assess_task":
                 arguments = _assessment_numbers(arguments)
             elif params.name == "capability_describe":
@@ -199,7 +213,7 @@ def _production_server(app: Any):
                         "工具和动作组合未注册，本次未执行。若 execute_read 已列出所需契约，"
                         "请分别照填 tool_id 和 action 直接读取。缺少契约时再检索一次。"
                     )
-            elif exc.before_dispatch:
+            elif exc.before_dispatch or exc.code == "model_tool_not_admitted":
                 # The current request was rejected before claiming a business
                 # child. This does not establish an earlier call_id's outcome.
                 # Do not invite a replay of an original operation.
@@ -275,6 +289,7 @@ async def xiaox_mcp(request: Request):
     # another grant reuse the existing protocol session, even for the same run.
     bound_token = request.app.state.xiaox_mcp_token
     if bound_token is None:
+        request.app.state.xiaox_mcp_generation = binding.generation
         request.app.state.xiaox_mcp_token = token
     elif not secrets.compare_digest(bound_token, token):
         return JSONResponse({"success": False, "error_code": "scope_conflict"}, status_code=403)

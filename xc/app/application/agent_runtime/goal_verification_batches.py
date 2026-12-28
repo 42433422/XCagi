@@ -10,16 +10,18 @@ import copy
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import execution_scope_matches, merge_goal_reviews, review_manifest_match
+from xcagi_core import (
+    execution_scope_matches,
+    goal_report_matches,
+    merge_goal_reviews,
+    review_manifest_match,
+)
 
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
-from app.application.agent_runtime.goal_verification_task import (
-    report_intact,
-    review_input_identity,
-)
+from app.application.agent_runtime.goal_verification_task import review_input_identity
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     canonical_digest,
@@ -115,12 +117,12 @@ def _apply_review(report, review, errors, *, batched=False, evidence=None):
             report.update(status="unavailable", error_code="goal_verification_invalid_gap")
 
 
-def _matched_report(report, identity):
+def _matched_report(report, identity, version):
     return (
         isinstance(report, dict)
-        and review_input_identity(report) == identity
-        and report_intact(report)
+        and report.get("protocol") == GOAL_PROTOCOL
         and report.get("status") in {"verified", "needs_work"}
+        and goal_report_matches(identity, report, version, canonical_digest) is True
     )
 
 
@@ -159,29 +161,19 @@ def verify_runtime_goal(
     if context_window and estimated_input_tokens >= context_window - 512:
         # Bind the refusal to the same original inputs as begin_verification.
         # No model request, inventory expansion or cached verdict is needed.
-        from app.application.agent_runtime.goal_verification_task import _identity
+        from app.application.agent_runtime.goal_verification_task import _review_snapshot
 
         reviewed_output = plan_delivery.output if plan_delivery is not None else output
-        identity = _identity(binding.run, rows, reviewed_output)
-        return _finish_report(
-            {
-                **review_input_identity(identity),
-                "protocol": GOAL_PROTOCOL,
-                "verifier_version": VERIFIER_VERSION,
-                "status": "unavailable",
-                "mode": "business",
-                "accepted": False,
-                "review": None,
-                "feedback": "原目标超过当前模型容量，全部原文保留；不能删减目标后宣称核验完成。",
-                "error_code": "goal_verification_context_exhausted",
-                "attempts": [
-                    {
-                        "attempt": 1,
-                        "estimated_input_tokens": estimated_input_tokens,
-                    }
-                ],
-            }
+        identity, snapshot = _review_snapshot(binding.run, rows, reviewed_output)
+        report = _review_report(
+            snapshot,
+            identity if "hierarchy_digest" in identity else None,
+            VERIFIER_VERSION,
+            "原目标超过当前模型容量，全部原文保留；不能删减目标后宣称核验完成。",
         )
+        report["error_code"] = "goal_verification_context_exhausted"
+        report["attempts"].append({"attempt": 1, "estimated_input_tokens": estimated_input_tokens})
+        return _finish_report(report)
     validate_runtime_goal(binding.run)
     contract = binding.run.metadata["runtime_goal_contract"]
     answers = goal_answers(binding.run)
@@ -214,12 +206,7 @@ def verify_runtime_goal(
     if (
         replay_response is None
         and job.get("batch_checkpoint") is None
-        and isinstance(previous, dict)
-        and previous.get("protocol") == GOAL_PROTOCOL
-        and previous.get("verifier_version") == VERIFIER_VERSION
-        and previous.get("status") in {"verified", "needs_work"}
-        and previous.get("accepted") is (previous["status"] == "verified")
-        and _matched_report(previous, identity)
+        and _matched_report(previous, identity, VERIFIER_VERSION)
         and review_manifest_match(previous.get("source_coverage"), manifest, required)[1]
     ):
         cached = _verify_runtime_goal_batch(binding, config, **common, cache_only=True)
@@ -261,7 +248,7 @@ def verify_runtime_goal(
             not isinstance(saved, dict)
             or saved.get("batch_id") != f"batch-{index}"
             or saved.get("source_digest") != canonical_digest(batches[index])
-            or not _matched_report(saved.get("report"), identity)
+            or not _matched_report(saved.get("report"), identity, VERIFIER_VERSION)
         ):
             report["error_code"] = "goal_verification_evidence_changed"
             return _finish_report(report)

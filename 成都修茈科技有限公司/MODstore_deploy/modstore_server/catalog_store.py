@@ -413,9 +413,7 @@ def sign_market_archive_bytes(raw: bytes) -> bytes:
         manifest_name = (
             "manifest.json"
             if "manifest.json" in names
-            else next(
-                (n for n in names if n.count("/") == 1 and n.endswith("/manifest.json")), ""
-            )
+            else next((n for n in names if n.count("/") == 1 and n.endswith("/manifest.json")), "")
         )
         if not infos or not manifest_name:
             raise ValueError("员工包缺少有效 manifest.json，无法签名")
@@ -423,7 +421,9 @@ def sign_market_archive_bytes(raw: bytes) -> bytes:
         members = [(info.filename, data) for info, data in entries]
         manifest = json.loads(zf.read(manifest_name))
 
-    key_path = Path((os.environ.get("MODSTORE_SIGNING_PRIVATE_KEY_PATH") or "").strip()).expanduser()
+    key_path = Path(
+        (os.environ.get("MODSTORE_SIGNING_PRIVATE_KEY_PATH") or "").strip()
+    ).expanduser()
     tmp_key: Path | None = None
     try:
         if not key_path.is_file():

@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.infrastructure.billing import model_usage as ledger
+from app.infrastructure.billing import model_usage_ledger as ledger
 from app.infrastructure.billing.model_reservation import (
     ModelReservationError,
     record_platform_model_usage,

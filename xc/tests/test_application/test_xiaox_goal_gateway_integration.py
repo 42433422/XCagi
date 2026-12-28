@@ -1,4 +1,4 @@
-"""Real CLI -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
+"""Rust and CLI -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
 
 Only the upstream model and business data are synthetic. The pinned CLI,
 authorization, LangGraph action execution, SQL, original thread and billing run
@@ -13,9 +13,12 @@ from contextlib import contextmanager
 
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
 
+from app.application.agent_orchestrator import task_dispatcher
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.task_execution_sql_repository import (
+    SQLAlchemyTaskExecutionRepository,
+)
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.agent_runtime import gateway
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
@@ -24,15 +27,27 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 
 
-def goal_message(index, text):
-    return fixture.message(index, text, prefix="msg-goal-fixture")
+def _tool_outputs(body):
+    return [row for row in body["input"] if row.get("type") == "function_call_output"]
+
+
+def _goal_stream(index, text, body):
+    item = fixture.message(index, text, prefix="msg-goal-fixture")
+    return fixture.model_stream(index, item, body["model"])
+
+
+def _execute_claim(repository, queue, execution, worker):
+    dispatcher = task_dispatcher.AgentTaskDispatcher(
+        execution_repository=queue, run_repository=repository
+    )
+    dispatcher._execute_claim(execution, worker)
 
 
 @contextmanager
-def _pinned_runtime(upstream, tmp_path, monkeypatch):
+def _pinned_runtime(upstream, tmp_path, monkeypatch, native=False):
     with LocalRuntimeServer(upstream) as server:
         settings = fixture.cli_settings(
-            tmp_path, server.url, model="goal-integration-fixture-model",
+            tmp_path, server.url, native=native, model="goal-integration-fixture-model",
             provider_id="goal-integration-fixture", api_key_env="XIAOX_GOAL_FIXTURE_KEY",
         )
         monkeypatch.setattr(gateway, "runtime_settings", lambda: settings)
@@ -40,10 +55,6 @@ def _pinned_runtime(upstream, tmp_path, monkeypatch):
 
 
 def _queued_host(actor, tmp_path, monkeypatch):
-    from app.application.agent_orchestrator import task_dispatcher
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.infrastructure.xiaox import queued_runtime
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -60,11 +71,11 @@ def _queued_host(actor, tmp_path, monkeypatch):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
 @pytest.mark.parametrize("queued", [False, True])
 def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
-    trusted_actor, tmp_path, monkeypatch, local_tools, queued
+    trusted_actor, tmp_path, monkeypatch, local_tools, queued, native
 ):
-    from app.application.agent_orchestrator import task_dispatcher
     from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
     from app.application.facades import tools_facade
     from app.db.models import Product
@@ -142,8 +153,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             assert body["stream"] is True
             cite_review_sources(content, prompt["source_batch"])
             index = f"review-{verify_count}"
-            item = goal_message(index, json.dumps(content, ensure_ascii=False))
-            return fixture.model_stream(index, item, body["model"])
+            return _goal_stream(index, json.dumps(content, ensure_ascii=False), body)
         assert body.get("stream") is True
         stream_count += 1
         index = stream_count
@@ -157,9 +167,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             action, params = "capability_describe", {"tool_id": "products", "action": "query"}
         elif index in {2, 4}:
             if index == 2:
-                outputs = [
-                    row for row in body["input"] if row.get("type") == "function_call_output"
-                ]
+                outputs = _tool_outputs(body)
                 assert "schema_digest" in json.dumps(outputs), "CLI must return the actual ToolSpec"
             else:
                 assert "还缺少 second 产品查询" in json.dumps(body["input"], ensure_ascii=False)
@@ -177,29 +185,27 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             )
         else:
             assert index in {3, 5}, "Unexpected model call or retired planner fallback"
-            outputs = [row for row in body["input"] if row.get("type") == "function_call_output"]
+            outputs = _tool_outputs(body)
             assert outputs, "CLI must return original action receipts to the model"
             expected = [("products", "query", "first")]
             if index == 5:
                 expected.append(("products", "query", "second"))
             assert dispatched == expected
-            item = goal_message(
-                index, "已查询 first。" if index == 3 else "已按顺序查询 first 和 second。"
-            )
-            return fixture.model_stream(index, item, body["model"])
+            text = "已查询 first。" if index == 3 else "已按顺序查询 first 和 second。"
+            return _goal_stream(index, text, body)
         item = fixture.function_call(
             f"goal-fixture-{index}", fixture.tool_target(body["tools"], action), json.dumps(params)
         )
         return fixture.model_stream(index, item, body["model"])
 
-    with _pinned_runtime(upstream, tmp_path, monkeypatch) as settings:
+    with _pinned_runtime(upstream, tmp_path, monkeypatch, native) as settings:
         route = settings.route
         result = gateway.run_runtime_task(
             task=task,
             system_prompt="发现已授权能力，观察实际结果后逐步完成原任务，再独立核验。",
             runtime_context={
                 **actor.context,
-                "turn_id": f"real-cli-host-goal-fixture-{queued}",
+                "turn_id": f"real-host-goal-fixture-{native}-{queued}",
                 # Discovery, actions and corrective review share the original
                 # budget; none may consume the guaranteed final review.
                 "ai_cost_budget_units": task_budget,
@@ -214,10 +220,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             run_id = result["run_id"]
             execution = queue.claim("integration-worker", lease_seconds=120)
             assert execution is not None and execution.run_id == run_id
-            task_dispatcher.AgentTaskDispatcher(
-                execution_repository=queue,
-                run_repository=repository,
-            )._execute_claim(execution, "integration-worker")
+            _execute_claim(repository, queue, execution, "integration-worker")
             result = repository.get(run_id).final_output["xiaox_result"]
             assert queue.get(run_id).state == "succeeded", json.dumps(
                 result, ensure_ascii=False, default=str
@@ -232,6 +235,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     assert observed_parents == [result["run_id"]]
     parent = repository.get(result["run_id"])
     metadata = parent.metadata["xiaox_runtime"]
+    assert metadata["thread_id"].startswith("xcagi-") is native
     assert len([event for event in parent.events if event.event_type == "runtime.goal.bound"]) == 1
     assert set(metadata["calls"]) == {"first-product", "second-product"}
     children = []
@@ -273,10 +277,6 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
 def test_original_greeting_after_worker_reconnect(
     trusted_actor, tmp_path, monkeypatch, local_tools, pre_receipt
 ):
-    from app.application.agent_orchestrator import task_dispatcher
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.application.agent_runtime.chat import run_runtime_chat
 
     actor = trusted_actor(permissions=[])
@@ -290,15 +290,13 @@ def test_original_greeting_after_worker_reconnect(
         body = await request.json()
         requests.append(body)
         if body.get("tools") == []:
-
             prompt = json.loads(body["input"][1]["content"])
             assert prompt["task"] == "verify_runtime_goal"
             assert prompt["original_request"]["text"] == "你好"
             assert response in json.dumps(prompt, ensure_ascii=False)
             review = fixture.fixture_goal_review(prompt, kind="reply")
-            item = goal_message(2, json.dumps(review, ensure_ascii=False))
-            return fixture.model_stream(2, item, body["model"])
-        return fixture.model_stream(1, goal_message(1, response), body["model"])
+            return _goal_stream(2, json.dumps(review, ensure_ascii=False), body)
+        return _goal_stream(1, response, body)
 
     with _pinned_runtime(upstream, tmp_path, monkeypatch):
         result = run_runtime_chat(
@@ -323,10 +321,7 @@ def test_original_greeting_after_worker_reconnect(
         monkeypatch.setattr(gateway, "get_agent_run_repository", lambda: repository)
         execution = queue.claim("greeting-worker", lease_seconds=120)
         assert execution is not None and execution.run_id == run_id
-        task_dispatcher.AgentTaskDispatcher(
-            execution_repository=queue,
-            run_repository=repository,
-        )._execute_claim(execution, "greeting-worker")
+        _execute_claim(repository, queue, execution, "greeting-worker")
         parent = repository.get(run_id)
         result = parent.final_output["xiaox_result"]
         assert queue.get(run_id).state == "succeeded", result
@@ -340,3 +335,90 @@ def test_original_greeting_after_worker_reconnect(
         assert result["reply_completed"] and not result["business_completed"]
         assert queue.get(run_id).execution_count == 1
         assert queue.claim("second-worker", lease_seconds=120) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("capacity", [2, 1])
+def test_native_parallel_reads_keep_original_grants_and_receipts(
+    trusted_actor, tmp_path, monkeypatch, local_tools, capacity
+):
+    import threading
+
+    from app.application.facades import tools_facade
+    from app.db.models import Product
+    from app.infrastructure.billing import model_usage as ledger
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    actor = trusted_actor(permissions=["product.view"])
+    with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
+        db.add_all(Product(name=name, model_number=name) for name in ("first", "second"))
+    repository, _, initial_balance, budget = _queued_host(actor, tmp_path, monkeypatch)
+    monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", str(capacity))
+    dispatch = tools_facade.execute_registered_workflow_tool
+    barrier = threading.Barrier(capacity, timeout=6)
+    finished = threading.Event()
+    observed = []
+
+    def query(tool, action, params):
+        key = params["keyword"]
+        assert (tool, action) == ("products", "query")
+        observed.append(("start", key))
+        barrier.wait()
+        if capacity == 2 and key == "first":
+            assert finished.wait(6)
+        result = dispatch(tool, action, params)
+        observed.append(("end", key))
+        finished.set()
+        return result
+
+    monkeypatch.setattr(tools_facade, "execute_registered_workflow_tool", query)
+    upstream = FastAPI()
+    reads = []
+
+    @upstream.post("/v1/responses")
+    async def respond(request: Request):
+        body = await request.json()
+        if not body["tools"]:
+            prompt = json.loads(body["input"][1]["content"])
+            review = fixture.fixture_goal_review(prompt, kind="read")
+            return _goal_stream("review", json.dumps(review, ensure_ascii=False), body)
+        reads.append(body)
+        target = {"tool_id": "products", "action": "query"}
+        if len(reads) == 1:
+            call = fixture.function_call("catalog", fixture.tool_target(body["tools"], "capability_describe"),
+                                         json.dumps(target))
+            return fixture.model_stream(1, call, body["model"])
+        if len(reads) == 2:
+            items = [
+                fixture.function_call(key, fixture.tool_target(body["tools"], "execute_action"), json.dumps({
+                    **target, "call_id": key, "params": {"keyword": key},
+                    "schema_digest": get_tool_action_spec("products", "query").schema_digest,
+                })) for key in ("first", "second")
+            ]
+            return fixture.model_stream(2, items, body["model"])
+        assert len(reads) == 3
+        return _goal_stream(3, "已查询两个产品。", body)
+
+    with _pinned_runtime(upstream, tmp_path, monkeypatch, native=True) as settings:
+        result = gateway.run_runtime_task(
+            task="查询两个产品 first 和 second", system_prompt="按授权查询两项，核验实际回执。",
+            runtime_context={**actor.context, "turn_id": f"native-reads-{capacity}", "ai_cost_budget_units": budget},
+            allowed_actions=["products.query"], completion_mode="auto", settings=settings,
+        )
+    parent = repository.get(result["run_id"])
+    metadata = parent.metadata["xiaox_runtime"]
+    assert result.get("business_completed"), (observed, len(reads), result.get("error_code"),
+                                               result.get("error"), list(metadata.get("calls", {})))
+    assert [row["call_id"] for row in _tool_outputs(reads[-1])][-2:] == ["call-first", "call-second"]
+    if capacity == 2:
+        assert set(observed[:2]) == {("start", "first"), ("start", "second")}
+        assert observed[2:] == [("end", "second"), ("end", "first")]
+    else:
+        assert observed == [(stage, key) for key in ("first", "second") for stage in ("start", "end")]
+    assert set(metadata["calls"]) == {"first", "second"}
+    for key, call in metadata["calls"].items():
+        assert call["parallel_read"] and call["receipt"]["verified"]
+        child = repository.get(call["receipt"]["run_id"])
+        assert len(child.tool_calls) == 1 and child.tool_calls[0].params["keyword"] == key
+    assert parent.metadata["reserved_cost_units"] == 0
+    assert ledger.get_model_wallet(str(actor.user_id))["balance_units"] == initial_balance - parent.metadata["ai_cost_units_total"]

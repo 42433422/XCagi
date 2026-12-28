@@ -21,6 +21,28 @@ from app.infrastructure.xiaox.launcher import launch_arguments, runtime_environm
 from tests.fixtures.xiaox_posix_runtime import fake_runtime as fake_runtime
 
 
+@pytest.mark.parametrize("closed", [True, False])
+def test_reader_only_routes_frames_from_live_processes(tmp_path, caplog, closed):
+    from app.infrastructure.xiaox import transport
+
+    # A real peer sends a malformed line after reading the host notification.
+    client = SimpleNamespace()
+    client._router, client._proc = transport.RuntimeRouter.start(
+        [sys.executable, "-c", "import sys; sys.stdin.readline(); print('malformed')"], tmp_path
+    )
+    _, waiter = client._router.reserve("turn/start")
+    try:
+        if closed:
+            client._router.close()
+        else:
+            client._router.initialized()
+        with pytest.raises(ConnectionError):
+            waiter.receive()
+    finally:
+        transport._close_runtime_client(client)
+    assert ("Runtime reader stopped" in caplog.text) is (not closed)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> XiaoxTransportConfig:
     return XiaoxTransportConfig(
@@ -51,6 +73,10 @@ async def _started(config, peer, **options):
     async with XiaoxTransport(replace(config, codex_bin=str(binary), **options)) as runtime:
         await runtime.start_thread()
         yield runtime, log
+
+
+async def _collect_turn(runtime, text, **options):
+    return [event async for event in runtime.stream_turn(text, **options)]
 
 
 @contextmanager
@@ -92,6 +118,25 @@ def _turn_deadlines(monkeypatch, config):
     return deadlines
 
 
+def test_native_policy_quotes_model_and_limits_the_probe_surface(config):
+    import tomllib
+
+    assert config.mcp_tools == (
+        "assess_task", "capability_search", "capability_describe", "execute_action", "execute_read",
+        "task_evidence", "task_plan_read", "task_plan_revise", "task_recovery_context",
+        "evaluate_task_plans", "propose_task_strategies", "revise_task_plan", "request_input",
+    )
+    tools = ("execute_action", "task_evidence")
+    model = '模型🧭"\n[features]\nshell_tool=true\n#\x7f'
+    runtime = XiaoxTransport(replace(config, model=model, mcp_tools=tools, auto_compact_token_limit=None))
+    runtime._prepare()
+    policy = tomllib.loads((runtime.runtime_dir / "config.toml").read_text())
+    assert policy["model"] == model and "model_auto_compact_token_limit" not in policy
+    assert not policy["features"]["shell_tool"]
+    bridge = policy["mcp_servers"]["xcmax"]
+    assert tuple(bridge["enabled_tools"]) == tuple(bridge["tools"]) == tools
+
+
 def test_environment_and_configuration_do_not_inherit_host_authority(config, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "host-secret")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
@@ -117,6 +162,7 @@ def test_environment_and_configuration_do_not_inherit_host_authority(config, mon
         assert settings["features"][feature] is False
     assert settings["features"]["skip_host_skill_discovery"] is True
     assert settings["agents"]["enabled"] is False
+    assert "multi_agent" not in settings["features"]
     assert settings["tools"]["experimental_request_user_input"]["enabled"] is False
     assert settings["tools"]["update_plan"]["enabled"] is True
     assert settings["web_search"] == "disabled"
@@ -157,7 +203,11 @@ def test_environment_and_configuration_do_not_inherit_host_authority(config, mon
         {"mcp_url": "http://untrusted.example/mcp"},
         {"mcp_url": "https://user:secret@example.com/mcp"},
         {"mcp_tools": ("api_call",)},
+        {"mcp_tools": ("execute_action", "execute_action")},
         {"context_window": 0},
+        {"context_window": True},
+        {"auto_compact_token_limit": 32768},
+        {"auto_compact_token_limit": 0},
         {"scope_id": ""},
     ],
 )
@@ -187,6 +237,31 @@ def test_frozen_launcher_reenters_backend_without_starting_the_server(monkeypatc
     assert launched == [str(plan)]
 
 
+async def test_native_resume_checks_binding_and_returned_identity(config, fake_runtime, monkeypatch):
+    from app.infrastructure.xiaox import transport
+
+    monkeypatch.setattr(transport, "launch_arguments", lambda _: pytest.fail("Python launcher invoked"))
+    binary, log = fake_runtime
+    settings = replace(config, codex_bin=str(binary))
+    async with XiaoxTransport(settings) as runtime:
+        original = await runtime.start_thread()
+        path = runtime.runtime_dir / "binding.json"
+        binding = path.read_bytes()
+    binary.write_text(binary.read_text().replace('"id":"thread-1"', '"id":"foreign"'))
+    async with XiaoxTransport(settings) as runtime:
+        with pytest.raises(XiaoxTransportError, match="must be resumed"):
+            await runtime.start_thread()
+        path.write_text(json.dumps({**json.loads(binding), "scope": "different"}))
+        with pytest.raises(XiaoxTransportError, match="not bound"):
+            await runtime.resume_thread(original)
+        path.write_bytes(binding)
+        with pytest.raises(XiaoxTransportError, match="different thread"):
+            await runtime.resume_thread(original)
+        assert not runtime.thread_id and path.read_bytes() == binding
+    assert _methods(log).count("thread/resume") == 1
+    assert "turn/start" not in _methods(log)
+
+
 async def test_pinned_cli_stream_resume_and_denied_approval(config, fake_runtime, monkeypatch):
     binary, log = fake_runtime
     monkeypatch.setenv("XCMAX_TEST_HOST_SECRET", "do-not-inherit")
@@ -200,12 +275,12 @@ async def test_pinned_cli_stream_resume_and_denied_approval(config, fake_runtime
                 {"role": "tool", "content": "prior tool authority is not carried"},
             ],
         )
-        events = [event async for event in runtime.stream_turn("approval")]
+        events = await _collect_turn(runtime, "approval")
         assert events[-1]["payload"]["turn"]["status"] == "completed"
         assert not (runtime.runtime_dir / "launch.json").exists()
     async with XiaoxTransport(config) as runtime:
         assert await runtime.resume_thread(thread_id) == thread_id
-        events = [event async for event in runtime.stream_turn("failure")]
+        events = await _collect_turn(runtime, "failure")
         assert events[-1]["payload"]["turn"]["status"] == "failed"
         assert (
             next(e for e in events if e["method"] == "item/completed")["item_id"] == "message-1"
@@ -249,6 +324,7 @@ async def test_pinned_cli_stream_resume_and_denied_approval(config, fake_runtime
     }
     assert all(
         m["params"]["capabilities"]["experimentalApi"] is False
+        and m["params"]["capabilities"]["optOutNotificationMethods"] == ["thread/tokenUsage/updated"]
         for m in messages
         if m.get("method") == "initialize"
     )
@@ -262,8 +338,8 @@ async def test_goal_feedback_is_tool_output_not_user_input(config, fake_runtime,
     } if structured else None
     task, feedback = ("Plan the inventory", "Submit one action") if structured else ("Revise the email", "Keep English")
     async with _started(config, fake_runtime) as (runtime, log):
-        _ = [e async for e in runtime.stream_turn(task, output_schema=schema)]
-        _ = [e async for e in runtime.stream_turn(None, goal_feedback=feedback, output_schema=schema)]
+        await _collect_turn(runtime, task, output_schema=schema)
+        await _collect_turn(runtime, None, goal_feedback=feedback, output_schema=schema)
     first, retry = [m["params"] for m in _messages(log) if m.get("method") == "turn/start"]
     assert first["threadId"] == retry["threadId"]
     assert first["input"][0]["text"] == task and "toolOutput" not in first
@@ -285,7 +361,7 @@ async def test_interruption_is_a_terminal_event_not_business_success(config, fak
 async def test_disconnect_never_replays_turn(config, fake_runtime):
     async with _started(config, fake_runtime) as (runtime, log):
         with _unknown("xiaox_connection_lost"):
-            _ = [event async for event in runtime.stream_turn("disconnect")]
+            await _collect_turn(runtime, "disconnect")
     assert _methods(log).count("turn/start") == 1
 
 
@@ -305,16 +381,14 @@ async def test_notification_eof_exits_without_replaying_turn(
         if not readback:
             monkeypatch.setattr(runtime, "_read_terminal_turn", AsyncMock(return_value=None))
 
-        async def collect():
-            return [event async for event in runtime.stream_turn("wait")]
-
+        pending = _collect_turn(runtime, "wait")
         if readback:
-            events = await asyncio.wait_for(collect(), timeout=5)
+            events = await asyncio.wait_for(pending, timeout=5)
             assert [event["method"] for event in events] == ["turn/started", "turn/completed"]
             assert events[-1]["observation_source"] == "native_snapshot"
         else:
             with _unknown("xiaox_connection_lost"):
-                await asyncio.wait_for(collect(), timeout=5)
+                await asyncio.wait_for(pending, timeout=5)
             assert runtime._client is None
         assert not runtime._streaming and runtime.turn_id == ""
     assert _methods(log).count("turn/start") == 1
@@ -392,6 +466,31 @@ async def test_native_notification_identity_fault_closes_original_operation(
     requests = _methods(log)
     assert requests.count("turn/start") == int(operation == "turn")
     assert requests.count("thread/compact/start") == int(operation == "compact")
+
+
+@pytest.mark.parametrize("failure,code", [(OSError, "xiaox_compaction_failed"), (TimeoutError, "xiaox_timeout")])
+async def test_native_compaction_failure_closes_uncommitted_session(config, monkeypatch, failure, code):
+    from app.infrastructure.xiaox import sampling_io
+
+    async def stream(*args):
+        if failure is TimeoutError:
+            raise TimeoutError
+        yield "data"
+
+    monkeypatch.setattr(sampling_io, "model_lines", stream)
+    async with XiaoxTransport(replace(config, sampling_limits=(4096, 2))) as runtime:
+        path = runtime.runtime_dir / "binding.json"
+        path.write_text("original")
+        runtime.thread_id = "xcagi-test"
+        runtime._sampler = Mock()
+        runtime._sampler.compact_result.return_value = "uncommitted"
+        monkeypatch.setattr(runtime, "_checkpoint", Mock(side_effect=OSError))
+        with _unknown(code):
+            await runtime.compact_thread()
+        assert path.read_text() == "original" and runtime._sampler is None
+        assert not runtime._sampling_open and not runtime._streaming and not runtime.turn_id
+        with pytest.raises(XiaoxTransportError, match="No idle scoped thread"):
+            await runtime.compact_thread()
 
 
 @pytest.mark.parametrize("omit_item", [False, True])
@@ -677,3 +776,258 @@ async def test_native_terminal_survives_optional_readback_deadline(
             assert runtime._streaming is False
             assert runtime.turn_id == ""
     assert _methods(log).count("turn/start") == 1
+
+
+def test_native_workspace_pins_permissions_and_rejects_expanded_sandbox(config):
+    import tomllib
+
+    from xcagi_core import thread_binding, wire_thread, wire_thread_id
+
+    runtime = XiaoxTransport(replace(config, native_workspace=True))
+    runtime._prepare()
+    settings = tomllib.loads((runtime.runtime_dir / "config.toml").read_text())
+    assert settings["features"]["shell_tool"] and settings["features"]["unified_exec"]
+    assert settings["shell_environment_policy"]["inherit"] == "core"
+    profile = settings["default_permissions"]
+    filesystem = {":minimal": "read", ":workspace_roots": "write"}
+    if sys.platform == "darwin":
+        filesystem.update({"/private/tmp": "none", "/private/var/tmp": "none"})
+    assert settings["permissions"][profile] == {
+        "filesystem": filesystem, "network": {"enabled": False}
+    }
+    assert thread_binding("a", "t", "m", True) != thread_binding("a", "t", "m", False)
+    for resume in (None, "t"):
+        _, params = wire_thread("/task", "m", "", resume, True)
+        assert params["permissions"] == profile and "sandbox" not in params
+    sandbox = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                   "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+    reply = dict(params, thread={"id": "t"}, sandbox=sandbox, activePermissionProfile={"id": profile})
+    assert wire_thread_id("/task", "m", reply, True) == "t"
+    assert wire_thread_id("/task", "m", reply, False) is None
+    assert wire_thread_id("/task", "m", dict(reply, activePermissionProfile=None), True) is None
+    for patch in ({"networkAccess": True}, {"writableRoots": ["/"]}, {"excludeSlashTmp": False}):
+        assert wire_thread_id("/task", "m", dict(reply, sandbox={**sandbox, **patch}), True) is None
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_snapshot_can_expire_without_stealing_the_next_reply(config, fake_runtime, cancel):
+    async with _started(config, fake_runtime) as (runtime, log):
+        owner = runtime._client
+        async with aclosing(runtime.stream_turn("delayed-snapshot")) as stream:
+            assert (await anext(stream))["method"] == "turn/started"
+            assert (await anext(stream))["method"] == "item/started"
+            assert (await anext(stream))["terminal_readback_pending"]
+            if not cancel:
+                runtime.config = replace(runtime.config, timeout_seconds=0.25)
+            pending = asyncio.create_task(anext(stream))
+            async with asyncio.timeout(2):
+                while '"thread/read"' not in log.read_text():
+                    await asyncio.sleep(0.01)
+                if cancel:
+                    pending.cancel()
+                with pytest.raises(asyncio.CancelledError if cancel else StopAsyncIteration):
+                    await pending
+        assert runtime._client is owner and not runtime._streaming
+        runtime.config = config
+        # The peer sends the old snapshot immediately before this acknowledgement.
+        assert (await runtime.compact_thread())["item_id"] == "compact-1"
+        assert _methods(log).count("thread/read") == _methods(log).count("turn/start") == 1
+
+
+async def test_linux_workspace_reexec_reads_only_the_resolved_binary(config, fake_runtime, monkeypatch):
+    import tomllib
+
+    from app.infrastructure.xiaox import transport
+
+    monkeypatch.setattr(transport, "sys", SimpleNamespace(platform="linux"))
+    binary, _ = fake_runtime
+    real = binary.rename(binary.with_name('pinned "runtime"')).resolve()
+    binary.symlink_to(real)
+    options = replace(config, codex_bin=str(binary), native_workspace=True)
+    async with XiaoxTransport(options) as runtime:
+        policy = tomllib.loads((runtime.runtime_dir / "config.toml").read_text())
+        assert policy["permissions"][policy["default_permissions"]] == {
+            "filesystem": {":minimal": "read", ":workspace_roots": "write", str(real): "read"},
+            "network": {"enabled": False},
+        }
+    wildcard = real.rename(real.with_name("runtime*"))
+    with pytest.raises(ValueError, match="exact runtime executable"):
+        runtime._prepare(wildcard)
+    with pytest.raises(ValueError, match="exact runtime executable"):
+        runtime._prepare(wildcard.parent)
+
+
+@pytest.mark.parametrize("stop", ["abandon", "deadline", "idle", "interrupt", "persist"])
+async def test_native_stream_only_commits_a_delivered_turn(config, monkeypatch, stop):
+    from app.infrastructure.xiaox import sampling_io
+
+    async def catalog(_):
+        return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
+
+    attempted = []
+    async def response(_, body):
+        attempted.append(body)
+        if stop == "deadline":
+            await asyncio.sleep(0.25)
+        if stop == "interrupt":
+            await runtime.interrupt()
+        message = {"type": "message", "role": "assistant", "id": "reply",
+                   "content": [{"type": "output_text", "text": "ready"}]}
+        yield "data: " + json.dumps({"type": "response.completed", "response": {
+            "model": config.model, "status": "completed", "output": [message],
+            "usage": {"input_tokens": 3, "output_tokens": 1}}})
+        yield ""
+
+    monkeypatch.setattr(sampling_io, "list_tools", catalog)
+    monkeypatch.setattr(sampling_io, "model_lines", response)
+    options = replace(config, sampling_limits=(65536, 2), turn_timeout_seconds=0.05 if stop in ("deadline", "idle") else 5)
+    async with XiaoxTransport(options) as runtime:
+        thread = await runtime.start_thread()
+        path = runtime.runtime_dir / "binding.json"
+        saved = path.read_bytes()
+        if stop == "persist":
+            monkeypatch.setattr(runtime, "_checkpoint", Mock(side_effect=OSError))
+        async with aclosing(runtime.stream_turn("one")) as stream:
+            assert (await anext(stream))["method"] == "turn/started"
+            if stop != "abandon":
+                if stop == "idle":
+                    await asyncio.sleep(0.08)
+                code = {"idle": "xiaox_timeout", "deadline": "xiaox_timeout", "interrupt": "xiaox_interrupted",
+                        "persist": "xiaox_request_failed"}[stop]
+                with _unknown(code):
+                    async for event in stream:
+                        assert event["method"] != "turn/completed"
+        assert len(attempted) == int(stop not in ("abandon", "idle"))
+        assert runtime._sampler is None and not runtime._sampling_open and not runtime.turn_id
+        assert path.read_bytes() == saved
+        assert not (runtime.runtime_dir / "config.toml").exists()
+    async with XiaoxTransport(options) as resumed:
+        assert await resumed.resume_thread(thread) == thread
+
+
+async def test_native_model_read_timeout_uses_turn_deadline(config, monkeypatch):
+    import httpx
+
+    from app.infrastructure.xiaox import sampling_io
+
+    captured = []
+    original = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        captured.append(kwargs["timeout"])
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content="data: test\n\n"
+            )
+        )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sampling_io.httpx, "AsyncClient", client)
+    assert [line async for line in sampling_io.model_lines(config, "{}")] == ["data: test", ""]
+    assert captured[0].connect == config.timeout_seconds
+    assert captured[0].read == config.turn_timeout_seconds
+
+
+async def test_native_mcp_read_timeout_uses_turn_deadline(config, monkeypatch):
+    import httpx2
+    import mcp
+    from mcp.client import streamable_http
+
+    from app.infrastructure.xiaox import sampling_io
+
+    captured = []
+    session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock())
+    session.call_tool.return_value.model_dump_json = lambda **kwargs: "{}"
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        captured.append(kwargs["timeout"])
+        yield object()
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        yield ()
+
+    @asynccontextmanager
+    async def new_session(*args, **kwargs):
+        captured.append(kwargs["read_timeout_seconds"])
+        yield session
+
+    monkeypatch.setattr(httpx2, "AsyncClient", client)
+    monkeypatch.setattr(streamable_http, "streamable_http_client", stream)
+    monkeypatch.setattr(mcp, "ClientSession", new_session)
+    sampler = Mock()
+    name = next(iter(config.mcp_tools))
+    await sampling_io.call_tools(config, [{"name": name, "arguments": {}, "meta": {"callId": "c"}}], sampler)
+    assert captured[0].connect == config.timeout_seconds
+    assert captured[0].read == captured[1] == config.turn_timeout_seconds
+    sampler.settle.assert_called_once()
+    async with sampling_io._session(config):
+        pass
+    assert captured[2].connect == captured[2].read == captured[3] == config.timeout_seconds
+
+
+def test_native_ledger_terminal_states_are_not_provider_states():
+    from xcagi_core import MODEL_TERMINAL_STATES, RESPONSES_TERMINAL_STATES
+
+    assert {"completed", "failed", "cancelled"} == MODEL_TERMINAL_STATES
+    assert {"completed", "failed", "incomplete"} == RESPONSES_TERMINAL_STATES
+
+
+@pytest.mark.parametrize("prior_turn", [True, False])
+async def test_native_context_budget_compacts_only_complete_prior_turns(config, monkeypatch, prior_turn):
+    import pickle
+
+    from app.infrastructure.xiaox import sampling_io
+    from app.infrastructure.xiaox.model_gateway import native_context_budget
+    from app.infrastructure.xiaox.policy import ModelRoute
+
+    route = ModelRoute(
+        base_url="http://127.0.0.1:19101/v1", model=config.model,
+        provider_id="local", upstream_vendor="local", context_window=4096,
+        max_output_tokens=256, credential="private-route-secret",
+    )
+    check = native_context_budget(route)
+    packed = pickle.dumps(check)
+    assert b"private-route-secret" not in packed
+    check = pickle.loads(packed)
+    attempted = []
+
+    async def catalog(_):
+        return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
+
+    async def response(_, raw):
+        assert check(raw)
+        attempted.append(json.loads(raw))
+        message = {"type": "message", "role": "assistant", "id": "reply",
+                   "content": [{"type": "output_text", "text": "ready"}]}
+        yield "data: " + json.dumps({"type": "response.completed", "response": {
+            "model": config.model, "status": "completed", "output": [message],
+            "usage": {"input_tokens": 3, "output_tokens": 1}}})
+        yield ""
+
+    monkeypatch.setattr(sampling_io, "list_tools", catalog)
+    monkeypatch.setattr(sampling_io, "model_lines", response)
+    options = replace(config, context_window=4096, auto_compact_token_limit=3840, sampling_limits=(65536, 1),
+                      request_fits_context=check, turn_timeout_seconds=5)
+    long_text = "业务原文。" * 2000
+    history = [{"role": "user", "content": long_text},
+               {"role": "assistant", "content": "settled"}] if prior_turn else None
+    async with XiaoxTransport(options) as runtime:
+        await runtime.start_thread(history=history)
+        path = runtime.runtime_dir / "binding.json"
+        before = path.read_bytes()
+        if prior_turn:
+            events = await _collect_turn(runtime, "new task")
+            assert events[-1]["method"] == "turn/completed"
+            assert len(attempted) == 1
+            assert len(attempted[0]["input"]) == 1
+            assert attempted[0]["input"][0]["content"][0]["text"] == "new task"
+            saved = json.loads(path.read_bytes())
+            assert saved["start"] == 2
+            assert saved["items"][0]["content"][0]["text"] == long_text
+        else:
+            with _unknown("xiaox_context_limit"):
+                await _collect_turn(runtime, long_text)
+            assert not attempted
+            assert path.read_bytes() == before

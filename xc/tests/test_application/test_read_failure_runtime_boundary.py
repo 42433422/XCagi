@@ -39,6 +39,22 @@ def test_unsettled_read_preserves_parent_exit(parent, code):
     assert result["business_receipts"] == rows
 
 
+def _bound_read(state, **receipt):
+    return {
+        "read_only": True,
+        "state": state,
+        "child_run_id": "child",
+        "child_task_id": "task",
+        "receipt": {
+            "run_id": "child",
+            "task_id": "task",
+            "status": state,
+            "success": False,
+            **receipt,
+        },
+    }
+
+
 @pytest.mark.parametrize(
     "conflict",
     [
@@ -55,19 +71,7 @@ def test_unsettled_read_preserves_parent_exit(parent, code):
 )
 def test_conflicting_read_does_not_offer_requery(conflict):
     result = base_runtime_result("run")
-    row = {
-        "read_only": True,
-        "state": "unknown",
-        "child_run_id": "child",
-        "child_task_id": "task",
-        "receipt": {
-            "run_id": "child",
-            "task_id": "task",
-            "status": "unknown",
-            "success": False,
-            **conflict,
-        },
-    }
+    row = _bound_read("unknown", **conflict)
     assert classify_runtime_result(result, [row], {}, "auto", "failed") == "blocked"
     assert result["reconciliation_required"] is True
     assert "重新查询" not in result["output"]
@@ -75,19 +79,7 @@ def test_conflicting_read_does_not_offer_requery(conflict):
 
 def test_matching_failed_read_can_still_offer_requery():
     result = base_runtime_result("run")
-    row = {
-        "read_only": True,
-        "state": "timed_out",
-        "child_run_id": "child",
-        "child_task_id": "task",
-        "receipt": {
-            "run_id": "child",
-            "task_id": "task",
-            "status": "timed_out",
-            "success": False,
-            "execution": {"outcome": "not_executed", "committed": False},
-        },
-    }
+    row = _bound_read("timed_out", execution={"outcome": "not_executed", "committed": False})
     assert classify_runtime_result(result, [row], {}, "auto", "completed") == "failed"
     assert result["error_code"] == "business_read_failed"
     assert "重新查询" in result["output"]

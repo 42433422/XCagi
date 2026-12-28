@@ -7,6 +7,7 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Barrier
 
 import httpx
@@ -127,6 +128,18 @@ async def test_gateway_reconnect_only_before_sending_model_post(monkeypatch, fai
     assert sum(call.args[0].startswith(b"POST ") for call in stream.write.await_args_list) == 1
 
 
+def _resume_after_step_one(probe, first):
+    assert probe.invoke("execute_action", first)["success"]
+    assert probe.invoke("task_evidence", first)["verified"]
+    probe.phase = "resumed"
+
+
+def _verify_continuation(probe, first, second):
+    assert probe.invoke("task_evidence", first)["verified"]
+    assert probe.invoke("execute_action", second)["success"]
+    assert probe.invoke("task_evidence", second)["verified"]
+
+
 def test_probe_audits_rejected_replay_and_has_no_production_tool_surface(tmp_path):
     probe = probe_at(tmp_path)
     first = {"nonce": probe.nonce, "step": 1}
@@ -136,9 +149,7 @@ def test_probe_audits_rejected_replay_and_has_no_production_tool_surface(tmp_pat
     assert committed["success"] and committed["committed"] and "verified" not in committed
     assert not probe.invoke("execute_action", first)["success"]
     probe.phase = "resumed"
-    assert probe.invoke("task_evidence", first)["verified"]
-    assert probe.invoke("execute_action", second)["success"]
-    assert probe.invoke("task_evidence", second)["verified"]
+    _verify_continuation(probe, first, second)
     assert not probe.invoke("production_action", first)["success"]
     snapshot = probe.snapshot()
     assert snapshot["row_verified"]
@@ -164,12 +175,8 @@ def test_probe_call_ledger_limit_cannot_hide_later_replay(tmp_path, overflow):
     probe = probe_at(tmp_path)
     first = {"nonce": probe.nonce, "step": 1}
     second = {"nonce": probe.nonce, "step": 2}
-    probe.invoke("execute_action", first)
-    probe.invoke("task_evidence", first)
-    probe.phase = "resumed"
-    probe.invoke("task_evidence", first)
-    probe.invoke("execute_action", second)
-    probe.invoke("task_evidence", second)
+    _resume_after_step_one(probe, first)
+    _verify_continuation(probe, first, second)
     for _ in range(qualification._MAX_PROBE_CALLS - 5 + int(overflow)):
         assert probe.invoke("task_evidence", second)["verified"]
     if overflow:
@@ -193,9 +200,7 @@ def test_probe_call_ledger_limit_cannot_hide_later_replay(tmp_path, overflow):
 def test_single_step_readback_after_restart_cannot_prove_multistep_continuation(tmp_path):
     probe = probe_at(tmp_path)
     first = {"nonce": probe.nonce, "step": 1}
-    assert probe.invoke("execute_action", first)["success"]
-    assert probe.invoke("task_evidence", first)["verified"]
-    probe.phase = "resumed"
+    _resume_after_step_one(probe, first)
     assert probe.invoke("task_evidence", first)["verified"]
     probe.recovery = _recovery("same-thread", "compact")
     checks = qualification._checks(probe, route())
@@ -210,14 +215,10 @@ def test_second_step_requires_original_committed_step_and_resumed_readback(tmp_p
     second = {"nonce": probe.nonce, "step": 2}
     assert not probe.invoke("execute_action", second)["success"]
     assert not probe.invoke("execute_action", {**first, "step": True})["success"]
-    assert probe.invoke("execute_action", first)["success"]
-    assert probe.invoke("task_evidence", first)["verified"]
-    probe.phase = "resumed"
+    _resume_after_step_one(probe, first)
     assert not probe.invoke("execute_action", second)["success"]
     assert probe.snapshot()["first_step_verified"]
-    assert probe.invoke("task_evidence", first)["verified"]
-    assert probe.invoke("execute_action", second)["success"]
-    assert probe.invoke("task_evidence", second)["verified"]
+    _verify_continuation(probe, first, second)
     assert probe.snapshot()["row_verified"]
     assert qualification._checks(probe, route())["multi_step_restart_continuation"] == "FAIL"
 
@@ -350,6 +351,20 @@ def test_market_receipt_binds_actual_identity_usage_and_settlement(key_source):
             qualification._market_receipt(changed, bound, "client-1")
 
 
+def _settings(tmp_path, **kwargs):
+    return RuntimeSettings(
+        route=route(**kwargs), runtime_root=tmp_path, qualification_file=tmp_path / "qualification.json"
+    )
+
+
+def _mock_passing_probe(monkeypatch, run_probe):
+    monkeypatch.setattr(qualification, "verify_installation", lambda: None)
+    monkeypatch.setattr(qualification, "_run_probe", run_probe)
+    monkeypatch.setattr(
+        qualification, "_checks", lambda *_args: dict.fromkeys(QUALIFICATION_CHECKS, "PASS")
+    )
+
+
 def test_failed_qualification_keeps_evidence_without_publishing_pass(tmp_path, monkeypatch):
     destination = tmp_path / "qualifications" / "qualification.json"
     settings = RuntimeSettings(route=route(), runtime_root=tmp_path, qualification_file=destination)
@@ -368,7 +383,7 @@ def test_failed_qualification_keeps_evidence_without_publishing_pass(tmp_path, m
             "model_kind": "real",
         },
     )
-    assert not result["ok"] and not destination.exists()
+    assert not result["ok"] and not settings.qualification_file.exists()
     assert result["model_attempted"] is True
     assert len(result["evidence_refs"]) == 1
     serialized = (
@@ -379,9 +394,24 @@ def test_failed_qualification_keeps_evidence_without_publishing_pass(tmp_path, m
     assert result["checks"]["responses_stream"] == "FAIL"
 
 
+def test_missing_ledger_cannot_recreate_a_successful_probe(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(qualification, "verify_installation", lambda: None)
+
+    async def lost(_settings, _owner, probe):
+        probe.database.unlink()
+
+    monkeypatch.setattr(qualification, "_run_probe", lost)
+    result = qualification.qualify_runtime(settings, owner_scope="fixture")
+    assert result["model_attempted"] and not result["ok"]
+    assert result["error_code"] == "runtime_probe_receipt_missing"
+    assert not settings.qualification_file.exists() and not list(tmp_path.rglob("probe.sqlite3"))
+    evidence = json.loads(Path(result["evidence_refs"][0]).read_text())
+    assert evidence["probe"]["read_error"] and set(evidence["checks"].values()) == {"FAIL"}
+
+
 def test_failed_installation_preflight_proves_no_model_attempt(tmp_path, monkeypatch):
-    destination = tmp_path / "qualification.json"
-    settings = RuntimeSettings(route=route(), runtime_root=tmp_path, qualification_file=destination)
+    settings = _settings(tmp_path)
 
     def unavailable():
         raise RuntimeError("private-component-path")
@@ -394,13 +424,12 @@ def test_failed_installation_preflight_proves_no_model_attempt(tmp_path, monkeyp
     result = qualification.qualify_runtime(settings, owner_scope="fixture")
     assert result["ok"] is False and result["model_attempted"] is False
     assert result["error_code"] == "runtime_qualification_unavailable"
-    assert result["evidence_refs"] == [] and not destination.exists()
+    assert result["evidence_refs"] == [] and not settings.qualification_file.exists()
     assert "private-component-path" not in json.dumps(result)
 
 
 def test_host_change_during_probe_preserves_failure_without_publishing_pass(tmp_path, monkeypatch):
-    destination = tmp_path / "qualification.json"
-    settings = RuntimeSettings(route=route(), runtime_root=tmp_path, qualification_file=destination)
+    settings = _settings(tmp_path)
     monkeypatch.setattr("app.build_identity.verified_source_sha", lambda: "a" * 40)
     monkeypatch.setattr(qualification, "verify_installation", lambda: None)
 
@@ -411,7 +440,7 @@ def test_host_change_during_probe_preserves_failure_without_publishing_pass(tmp_
     result = qualification.qualify_runtime(settings, owner_scope="fixture")
     assert result["ok"] is False and result["model_attempted"] is True
     assert result["error_code"] == "runtime_host_changed"
-    assert len(result["evidence_refs"]) == 1 and not destination.exists()
+    assert len(result["evidence_refs"]) == 1 and not settings.qualification_file.exists()
 
 
 def test_private_evidence_writer_preserves_digest_on_windows_newline_translation(
@@ -428,19 +457,13 @@ def test_private_evidence_writer_preserves_digest_on_windows_newline_translation
         return fdopen(fd, *args, **kwargs)
 
     monkeypatch.setattr(transport.os, "fdopen", windows_text_stream)
-    monkeypatch.setattr(qualification, "verify_installation", lambda: None)
 
     async def synthetic_probe(*_args):
         return None
 
     # Exercise publication and readback, not real-provider qualification.
-    monkeypatch.setattr(qualification, "_run_probe", synthetic_probe)
-    monkeypatch.setattr(
-        qualification, "_checks", lambda *_args: dict.fromkeys(QUALIFICATION_CHECKS, "PASS")
-    )
-    settings = RuntimeSettings(
-        route=route(), runtime_root=tmp_path, qualification_file=tmp_path / "qualification.json"
-    )
+    _mock_passing_probe(monkeypatch, synthetic_probe)
+    settings = _settings(tmp_path)
     result = qualification.qualify_runtime(settings, owner_scope="synthetic-test-only")
     assert result["ok"] is True
     assert settings.require_qualified() == settings.route
@@ -493,26 +516,28 @@ def test_market_direct_counter_proof_does_not_fabricate_litellm_headers(
     "maximum, budget, extra_reads, schema_expected",
     [(1024, 8, 0, False), (4000, 24, 0, True), (4000, 6, 0, False), (4000, 24, 4, False)],
 )
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
 def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
-    tmp_path, maximum, budget, extra_reads, schema_expected
+    tmp_path, maximum, budget, extra_reads, schema_expected, native
 ):
-    """Real 0.171 CLI/MCP/SQLite, synthetic model; no qualification is published."""
+    """Native and explicit CLI, real MCP/SQLite, synthetic model, no certificate."""
     qualification.verify_installation()
     probe = probe_at(tmp_path)
     upstream, calls = FastAPI(), []
+
+    def response_schema(body):
+        return ((body.get("text") or {}).get("format") or {}).get("schema")
 
     @upstream.post("/v1/responses")
     async def respond(request: Request):
         body = await request.json()
         calls.append(body)
         index = len(calls)
-        schema = ((body.get("text") or {}).get("format") or {}).get("schema")
-        if budget >= 9 and index in {5, 6, 7} and isinstance(schema, dict):
-            # Observed on MiniMax, MiMo and Kimi: a schema on the continuation
-            # turn can make the model emit its final JSON before pending tools.
-            item = fixture.message(index)
-            item["content"][0]["text"] = json.dumps({"nonce": probe.nonce, "completed": True})
-        elif index in {1, 2, 5, 6, 7} or 8 <= index < 8 + extra_reads:
+        schema = response_schema(body)
+        # MiniMax, MiMo and Kimi can emit final JSON before pending tools on continuation.
+        premature_json = budget >= 9 and index in {5, 6, 7} and isinstance(schema, dict)
+        tool_turn = index in {1, 2, 5, 6, 7} or 8 <= index < 8 + extra_reads
+        if tool_turn and not premature_json:
             name = "execute_action" if index in (1, 6) else "task_evidence"
             item = fixture.function_call(
                 index, fixture.tool_target(body["tools"], name, exact=True),
@@ -534,6 +559,7 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         settings = RuntimeSettings(
             route=bound,
             runtime_root=tmp_path,
+            codex_bin=None if native else fixture.pinned_cli(),
             turn_timeout_seconds=30,
             qualification_file=tmp_path / "must-not-exist.json",
         )
@@ -562,17 +588,13 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
     )
     tool_phase_calls = 8 + extra_reads
     assert len(calls) == tool_phase_calls + int(schema_expected)
-    assert all(
-        not (((body.get("text") or {}).get("format") or {}).get("schema")) for body in calls[4:7]
-    )
+    assert not any(map(response_schema, calls[4:7]))
     if not schema_expected:
-        assert not any(
-            ((body.get("text") or {}).get("format") or {}).get("schema") for body in calls
-        )
+        assert not any(map(response_schema, calls))
     else:
         schema_body = calls[tool_phase_calls]
         assert schema_body["tools"] == []
-        assert ((schema_body.get("text") or {}).get("format") or {}).get("schema") == {
+        assert response_schema(schema_body) == {
             "type": "object",
             "properties": {
                 "nonce": {"type": "string", "enum": [probe.nonce]},
@@ -583,6 +605,13 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         }
     assert all(body["max_output_tokens"] == min(maximum, 2048) for body in calls)
     assert probe.recovery["first_process_id"] != probe.recovery["second_process_id"]
+    if native:
+        assert probe.recovery["thread_id"].startswith("xcagi-")
+        assert calls[3]["tools"] == []
+        assert calls[4]["input"][1]["content"][0]["text"] == "Fixture receipt verified."
+        assert all(row["type"] == "message" for row in calls[4]["input"])
+    else:
+        assert not probe.recovery["thread_id"].startswith("xcagi-")
     assert not settings.qualification_file.exists()
 
 
@@ -590,11 +619,7 @@ def test_failed_cold_vision_keeps_same_route_available_for_text(tmp_path, monkey
     from app.application.agent_runtime.configuration import RuntimeSetupError, _qualified_settings
     from tests.fixtures.xiaox_http_runtime import _observe_capability_probe
 
-    settings = RuntimeSettings(
-        route=route(base_url="http://127.0.0.1:19112/v1"),
-        runtime_root=tmp_path,
-        qualification_file=tmp_path / "qualification.json",
-    )
+    settings = _settings(tmp_path, base_url="http://127.0.0.1:19112/v1")
     original_probe = qualification._probe_vision
     probes = []
 
@@ -605,21 +630,18 @@ def test_failed_cold_vision_keeps_same_route_available_for_text(tmp_path, monkey
         probes.append("vision")
         raise qualification._QualificationError("runtime_vision_evidence_missing")
 
-    monkeypatch.setattr(qualification, "verify_installation", lambda: None)
-    monkeypatch.setattr(qualification, "_run_probe", base)
+    _mock_passing_probe(monkeypatch, base)
     monkeypatch.setattr(qualification, "_probe_vision", failed_vision)
-    monkeypatch.setattr(
-        qualification, "_checks", lambda *_args: dict.fromkeys(QUALIFICATION_CHECKS, "PASS")
-    )
 
-    with pytest.raises(RuntimeSetupError) as failure:
-        _qualified_settings(settings, owner_scope="fixture", evidence={"vision": True})
-    assert failure.value.code == "runtime_vision_evidence_missing"
+    def assert_vision_unavailable():
+        with pytest.raises(RuntimeSetupError) as failure:
+            _qualified_settings(settings, owner_scope="fixture", evidence={"vision": True})
+        assert failure.value.code == "runtime_vision_evidence_missing"
+
+    assert_vision_unavailable()
     qualified, fresh = _qualified_settings(settings, owner_scope="fixture", evidence={})
     assert qualified.require_qualified() == settings.route and not fresh
-    with pytest.raises(RuntimeSetupError) as failure:
-        _qualified_settings(settings, owner_scope="fixture", evidence={"vision": True})
-    assert failure.value.code == "runtime_vision_evidence_missing"
+    assert_vision_unavailable()
     assert qualified.qualification_capabilities()["vision"] == "UNKNOWN"
     assert probes == ["base", "vision"]
 

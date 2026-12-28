@@ -17,7 +17,13 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from xcagi_core import event_delta, merge_actions, merge_run_events
+from xcagi_core import (
+    event_delta,
+    merge_actions,
+    merge_run_events,
+    preserve_llm_receipts,
+    queue_enqueue,
+)
 
 from app.application.agent_orchestrator import run_terminal_metrics
 from app.application.agent_orchestrator.run_events import (
@@ -28,7 +34,6 @@ from app.application.agent_orchestrator.run_events import (
 )
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
-    LLMCall,
     RunContextScope,
     RunEvent,
     utc_now_iso,
@@ -294,51 +299,11 @@ def _valid_planning_replacement(run: AgentRun, previous: AgentRun) -> bool:
 
 
 def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
-    from app.application.agent_orchestrator.run_model_support import (
-        merge_llm_call,
-        refresh_llm_totals,
-    )
-    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
+    from app.application.agent_orchestrator.run_model_support import project_llm_totals
 
-    snapshots = [run, *([previous] if previous else [])]
-    total_floor = max(
-        int(snapshot.metadata.get("ai_cost_units_total") or 0) for snapshot in snapshots
-    )
-    non_model_cost = max(
-        int(snapshot.metadata.get("ai_cost_units_total") or 0)
-        - sum(
-            int(call.cost_units or 0)
-            for call in {call.call_id: call for call in snapshot.llm_calls}.values()
-        )
-        for snapshot in snapshots
-    )
-    calls: dict[str, LLMCall] = {}
-    for call in [*(previous.llm_calls if previous else []), *run.llm_calls]:
-        prior = calls.get(call.call_id)
-        calls[call.call_id] = merge_llm_call(prior, call) if prior else copy.deepcopy(call)
-    run.llm_calls = list(calls.values())
+    preserve_llm_receipts(run, previous)
     if run.llm_calls:
-        # Child accounting can precede display projections of its tool calls.
-        # Retain that original amount while adding newly observed model costs.
-        run.metadata["cost_units_total"] = max(
-            sum(int(call.cost_units or 0) for call in run.tool_calls),
-            *(int(snapshot.metadata.get("cost_units_total") or 0) for snapshot in snapshots),
-        )
-        refresh_llm_totals(run)
-        run.metadata["ai_cost_units_total"] = max(
-            total_floor,
-            run.metadata["ai_cost_units_total"],
-            non_model_cost + run.metadata["llm_cost_units_total"],
-        )
-        refresh_ai_budget_metadata(run)
-        # Refresh projections after terminal-output preservation. They are
-        # derived from the retained receipts, never independent state writers.
-        previous_output = previous.final_output if previous is not None else {}
-        if "llm_calls" in run.final_output or "llm_calls" in previous_output:
-            run.final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
-        for key in ("llm_token_total", "llm_cost_units_total", "ai_cost_units_total"):
-            if key in run.final_output or key in previous_output:
-                run.final_output[key] = run.metadata[key]
+        project_llm_totals(run, run.final_output, retained=previous.final_output if previous else {})
 
 
 def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, cas: bool) -> None:
@@ -583,6 +548,19 @@ def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -
         raise ValueError("task complexity event has no new feedback")
     if len(added) != len(assessments) + len(feedback_events):
         raise ValueError("unknown task complexity observation")
+
+
+def validate_preserved_result(run, previous, requested_status, require_requested_status):
+    """Both repositories apply the same final checks under the original write lock."""
+    from app.application.agent_orchestrator.business_harness import ensure_terminal_business_result
+
+    preserved_status = run.status
+    ensure_terminal_business_result(run)
+    assert_no_active_success(run)
+    if previous is not None and run.status != preserved_status:
+        assert_legacy_transition("agent", previous.status, run.status)
+    if require_requested_status and run.status != requested_status:
+        raise LegacyTransitionError("权威回执未接受请求的任务状态")
 
 
 def preserve_run_evidence(
@@ -1115,14 +1093,8 @@ class SQLAlchemyAgentRunRepository:
                         actor=run.user_id,
                     )
                     book.put("agent", tenant_id_of_run(run), run.run_id, body)
-                    record.state = "queued"
-                    record.lease_owner = None
-                    record.lease_expires_at = None
-                    record.heartbeat_at = None
-                    record.finished_at = None
-                    record.last_error_code = None
-                    record.available_at = now
-                    record.updated_at = now
+                    for field, value in queue_enqueue(now).items():
+                        setattr(record, field, value)
         except (RevisionConflict, IntegrityError):
             return False
         return True
@@ -1366,13 +1338,7 @@ class SQLAlchemyAgentRunRepository:
             # the generic terminal-state guard still retains its original receipt.
             run.status = "cancelled"
         original_output = copy.deepcopy(run.final_output)
-        preserved_status = run.status
-        ensure_terminal_business_result(run)
-        assert_no_active_success(run)
-        if previous is not None and run.status != preserved_status:
-            assert_legacy_transition("agent", previous.status, run.status)
-        if require_requested_status and run.status != requested_status:
-            raise LegacyTransitionError("权威回执未接受请求的任务状态")
+        validate_preserved_result(run, previous, requested_status, require_requested_status)
         run_terminal_metrics.record_state_transition(
             run,
             previous,

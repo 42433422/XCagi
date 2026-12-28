@@ -16,10 +16,13 @@ import pytest
 
 from modstore_server import production_line_orchestrator as pipeline
 
+_NATIVE_CORE = ("xcagi_core/__init__.py", "xcagi_core/xcagi_core.abi3.so")
+
 
 @pytest.fixture
 def native_build(tmp_path, monkeypatch):
     import httpx
+    import xcagi_core
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
@@ -83,7 +86,9 @@ def native_build(tmp_path, monkeypatch):
         "manifest": manifest,
         "runtime_members": set(verifier.REQUIRED_RUNTIME_MEMBERS),
     }
+    # fhd-pack-release.sh stages the installed wheel beside the host package.
     staged_sources = {
+        **{name: Path(xcagi_core.__file__).parents[1] / name for name in _NATIVE_CORE},
         "requirements-langgraph-runtime.txt": fhd / "ops/deploy/requirements-langgraph-runtime.txt",
         "scripts/deploy/xcmax-release-sync.sh": fhd.parent / "ops/dr/xcmax_release_sync.sh",
         "scripts/deploy/xcmax_release_sync_prune.py": fhd.parent
@@ -92,7 +97,7 @@ def native_build(tmp_path, monkeypatch):
 
     def package(content_hash: str | None = None):
         stream = io.BytesIO()
-        with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        with tarfile.open(fileobj=stream, mode="w:gz", compresslevel=1) as archive:
             for name in sorted(state["runtime_members"]):
                 if name == ".build-identity.json":
                     data = json.dumps(identity).encode()
@@ -491,7 +496,8 @@ def test_original_artifact_transport_validates_all_paths_before_writing(native_b
 
 @pytest.mark.parametrize("step", ["P4", "P9"])
 @pytest.mark.parametrize(
-    "corruption", ["identity_only", "missing_runtime", "verifier_hash", "verifier_source"]
+    "corruption",
+    ["identity_only", "missing_runtime", *_NATIVE_CORE, "verifier_hash", "verifier_source"],
 )
 def test_build_requires_original_complete_runtime_and_same_verifier(native_build, step, corruption):
     state = native_build
@@ -499,6 +505,8 @@ def test_build_requires_original_complete_runtime_and_same_verifier(native_build
         state["runtime_members"] = {".build-identity.json"}
     elif corruption == "missing_runtime":
         state["runtime_members"].remove("packages/xcagi_langgraph_core/langgraph/graph/state.py")
+    elif corruption in _NATIVE_CORE:
+        state["runtime_members"].remove(corruption)
     elif corruption == "verifier_hash":
         state["manifest"]["archive_verifier_sha256"] = "0" * 64
     else:

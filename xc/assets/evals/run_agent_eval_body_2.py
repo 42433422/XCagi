@@ -218,15 +218,7 @@ def _run_system_maintenance_route_agent_task(task: dict[str, Any]) -> dict[str, 
             database_service.mock_calls == [] and optimizer.mock_calls == [],
             True,
         )
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_dataset_rag_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -324,6 +316,10 @@ def _run_dataset_rag_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
         }
         with ExitStack() as stack:
             stack.enter_context(_route_auth_fixture(client, repo, wallet=_route_wallet(tmp_dir)))
+            # Independent readback must use the evaluation store even with a live host singleton.
+            stack.enter_context(
+                patch("app.application.dataset_rag_app_service._dataset_rag_app_service", None)
+            )
             stack.enter_context(
                 patch(
                     "app.application.dataset_rag_app_service.get_dataset_rag_app_service",
@@ -336,15 +332,7 @@ def _run_dataset_rag_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
                 response = client.post(path, json=body, headers=headers)
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_memory_v2_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -488,15 +476,7 @@ def _run_memory_v2_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
         _check_tool_calls(checks, run.tool_calls, list(expected.get("tool_calls") or []))
         _check_event_types(checks, run.events, list(expected.get("event_types") or []))
         _check_equal(checks, "tool_attempts", [step.attempt_count for step in run.steps], [1])
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_materials_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -507,11 +487,6 @@ def _run_materials_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
     body = dict(task.get("body") or {})
     repo = _fixture_run_repository()
     service = Mock()
-    service.create_material.return_value = {"success": True, "data": {"id": 1, "name": "树脂"}}
-    service.update_material.return_value = {"success": True, "data": {"id": 1}}
-    service.delete_material.return_value = None
-    service.batch_delete_materials.return_value = None
-
     client = _route_contract_client(task, repo, materials_routes.router)
     method = "POST"
     path = "/api/materials"
@@ -531,46 +506,27 @@ def _run_materials_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
     else:
         return _failed(task, f"unsupported materials route action: {action}")
 
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp_dir:
-        with ExitStack() as stack:
-            stack.enter_context(_route_auth_fixture(client, repo, wallet=_route_wallet(tmp_dir)))
-            stack.enter_context(
-                patch.object(
-                    materials_routes,
-                    "get_material_application_service",
-                    lambda: service,
-                )
-            )
-            headers = {}
-            if method == "DELETE":
-                response = client.delete(path, headers=headers)
-            elif method == "PUT":
-                response = client.put(path, json=body, headers=headers)
-            else:
-                response = client.post(path, json=body, headers=headers)
+    with (
+        tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp_dir,
+        _route_auth_fixture(
+            client, repo, tenant_id=task.get("tenant_id", 7), wallet=_route_wallet(tmp_dir)
+        ),
+        patch.object(materials_routes, "get_material_application_service", return_value=service),
+    ):
+        response = client.request(method, path, **({} if method == "DELETE" else {"json": body}))
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    _check_equal(
-        checks,
-        "payload.deleted_count",
-        payload.get("deleted_count"),
-        expected.get("deleted_count"),
-        skip_when_expected_missing=True,
-    )
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "create": service.create_material.call_count,
-                "update": service.update_material.call_count,
-                "delete": service.delete_material.call_count,
-                "batch_delete": service.batch_delete_materials.call_count,
-            },
+    _check_equal(checks, "dispatch_count", len(service.mock_calls), expected.get("dispatch_count", 0))
+    if "deleted_count" in expected:
+        _check_equal(checks, "payload.deleted_count", payload.get("deleted_count"), expected["deleted_count"])
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "create": service.create_material.call_count,
+            "update": service.update_material.call_count,
+            "delete": service.delete_material.call_count,
+            "batch_delete": service.batch_delete_materials.call_count,
         },
-        route_contract=client,
     )
 
 
@@ -664,24 +620,18 @@ def _run_inventory_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
                 response = client.post(path, json=body, headers=headers)
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "create_storage_location": service.create_storage_location.call_count,
-                "update_storage_location": service.update_storage_location.call_count,
-                "create_warehouse": service.create_warehouse.call_count,
-                "update_warehouse": service.update_warehouse.call_count,
-                "delete_warehouse": service.delete_warehouse.call_count,
-                "inventory_in": service.inventory_in.call_count,
-                "inventory_out": service.inventory_out.call_count,
-                "inventory_transfer": service.inventory_transfer.call_count,
-            },
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "create_storage_location": service.create_storage_location.call_count,
+            "update_storage_location": service.update_storage_location.call_count,
+            "create_warehouse": service.create_warehouse.call_count,
+            "update_warehouse": service.update_warehouse.call_count,
+            "delete_warehouse": service.delete_warehouse.call_count,
+            "inventory_in": service.inventory_in.call_count,
+            "inventory_out": service.inventory_out.call_count,
+            "inventory_transfer": service.inventory_transfer.call_count,
         },
-        route_contract=client,
     )
 
 
@@ -824,24 +774,18 @@ def _run_purchase_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
                     response = client.post(path, json=body, headers=headers)
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "create_supplier": service.create_supplier.call_count,
-                "update_supplier": service.update_supplier.call_count,
-                "delete_supplier": service.delete_supplier.call_count,
-                "create_purchase_order": service.create_purchase_order.call_count,
-                "update_purchase_order": service.update_purchase_order.call_count,
-                "approve_purchase_order": service.approve_purchase_order.call_count,
-                "cancel_purchase_order": service.cancel_purchase_order.call_count,
-                "create_purchase_inbound": service.create_purchase_inbound.call_count,
-            },
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "create_supplier": service.create_supplier.call_count,
+            "update_supplier": service.update_supplier.call_count,
+            "delete_supplier": service.delete_supplier.call_count,
+            "create_purchase_order": service.create_purchase_order.call_count,
+            "update_purchase_order": service.update_purchase_order.call_count,
+            "approve_purchase_order": service.approve_purchase_order.call_count,
+            "cancel_purchase_order": service.cancel_purchase_order.call_count,
+            "create_purchase_inbound": service.create_purchase_inbound.call_count,
         },
-        route_contract=client,
     )
 
 
@@ -904,15 +848,9 @@ def _run_finance_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
         service_calls,
         {name: int(name == action) for name in service_calls},
     )
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": service_calls,
-        },
-        route_contract=client,
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls=service_calls,
     )
 
 
@@ -958,19 +896,13 @@ def _run_products_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
                 response = client.post(path, json=body, headers=headers)
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "batch_add_products": service.batch_add_products.call_count,
-                "update_product": service.update_product.call_count,
-                "delete_product": service.delete_product.call_count,
-            },
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "batch_add_products": service.batch_add_products.call_count,
+            "update_product": service.update_product.call_count,
+            "delete_product": service.delete_product.call_count,
         },
-        route_contract=client,
     )
 
 
@@ -1016,15 +948,9 @@ def _run_products_compat_route_agent_task(task: dict[str, Any]) -> dict[str, Any
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
     _check_equal(checks, "dispatch_count", execute.call_count, expected.get("dispatch_count", 0))
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "dispatch_count": execute.call_count,
-        },
-        route_contract=client,
+    return _route_result(
+        task, client, checks, payload, run,
+        dispatch_count=execute.call_count,
     )
 
 
@@ -1106,21 +1032,20 @@ def _run_customers_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
         _check_equal(
             checks, "deleted_customer_ids", deleted_ids, expected.get("deleted_customer_ids", [])
         )
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "create": service.create.call_count,
-                "update": service.update.call_count,
-                "batch_delete": service.batch_delete.call_count,
-                "deleted_customer_rows": len(deleted_ids),
-            },
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "create": service.create.call_count,
+            "update": service.update.call_count,
+            "batch_delete": service.batch_delete.call_count,
+            "deleted_customer_rows": len(deleted_ids),
         },
-        route_contract=client,
     )
+
+
+def _route_result(task, client, checks, payload, run, **evidence):
+    details = {"response": payload, "run": run.to_dict() if run is not None else None, **evidence}
+    return _result(task, checks, details, route_contract=client)
 
 
 def _route_agent_checks(response, expected, repo, *, check_agent_status=True, check_events=True):
@@ -1335,23 +1260,17 @@ def _run_shipment_orders_route_agent_task(task: dict[str, Any]) -> dict[str, Any
             response = client.request(method, path, json=body, headers=headers)
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "generate_shipment_document": service.generate_shipment_document.call_count,
-                "mark_as_printed": service.mark_as_printed.call_count,
-                "clear_shipment_by_unit": service.clear_shipment_by_unit.call_count,
-                "set_order_sequence": service.set_order_sequence.call_count,
-                "reset_order_sequence": service.reset_order_sequence.call_count,
-                "clear_all_orders": service.clear_all_orders.call_count,
-                "delete_shipment": service.delete_shipment.call_count,
-            },
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "generate_shipment_document": service.generate_shipment_document.call_count,
+            "mark_as_printed": service.mark_as_printed.call_count,
+            "clear_shipment_by_unit": service.clear_shipment_by_unit.call_count,
+            "set_order_sequence": service.set_order_sequence.call_count,
+            "reset_order_sequence": service.reset_order_sequence.call_count,
+            "clear_all_orders": service.clear_all_orders.call_count,
+            "delete_shipment": service.delete_shipment.call_count,
         },
-        route_contract=client,
     )
 
 
@@ -1446,23 +1365,17 @@ def _run_print_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
             response = client.request(method, path, json=body, headers=headers)
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "service_calls": {
-                "get_printers": service.get_printers.call_count,
-                "save_printer_selection": service.save_printer_selection.call_count,
-                "print_document": service.print_document.call_count,
-                "print_label": service.print_label.call_count,
-                "test_printer": service.test_printer.call_count,
-                "print_single_label": print_app.print_single_label.call_count,
-                "product_search": product_service.search_products.call_count,
-            },
+    return _route_result(
+        task, client, checks, payload, run,
+        service_calls={
+            "get_printers": service.get_printers.call_count,
+            "save_printer_selection": service.save_printer_selection.call_count,
+            "print_document": service.print_document.call_count,
+            "print_label": service.print_label.call_count,
+            "test_printer": service.test_printer.call_count,
+            "print_single_label": print_app.print_single_label.call_count,
+            "product_search": product_service.search_products.call_count,
         },
-        route_contract=client,
     )
 
 
@@ -1501,15 +1414,9 @@ def _run_tools_execute_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
             )
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-            "publish_call_count": ocr_domain.emit_ocr_requested.call_count,
-        },
-        route_contract=client,
+    return _route_result(
+        task, client, checks, payload, run,
+        publish_call_count=ocr_domain.emit_ocr_requested.call_count,
     )
 
 
@@ -1587,15 +1494,7 @@ def _run_templates_analyze_route_agent_task(task: dict[str, Any]) -> dict[str, A
             expected.get("artifact_count"),
             skip_when_expected_missing=True,
         )
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_excel_skill_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -1632,15 +1531,7 @@ def _run_excel_skill_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
             )
 
     payload, run, checks = _route_agent_checks(response, expected, repo, check_events=False)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_label_template_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -1693,15 +1584,7 @@ def _run_label_template_route_agent_task(task: dict[str, Any]) -> dict[str, Any]
             )
 
     payload, run, checks = _route_agent_checks(response, expected, repo, check_events=False)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _run_document_template_route_agent_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -1768,15 +1651,7 @@ def _run_document_template_route_agent_task(task: dict[str, Any]) -> dict[str, A
             )
 
     payload, run, checks = _route_agent_checks(response, expected, repo)
-    return _result(
-        task,
-        checks,
-        {
-            "response": payload,
-            "run": run.to_dict() if run is not None else None,
-        },
-        route_contract=client,
-    )
+    return _route_result(task, client, checks, payload, run)
 
 
 def _inject_file_analysis_path(payload: dict[str, Any], file_path: Path, source: str) -> None:

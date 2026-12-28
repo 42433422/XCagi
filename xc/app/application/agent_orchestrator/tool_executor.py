@@ -10,14 +10,16 @@ from xcagi_core import QUERY_IDENTITY_FIELDS as _QUERY_IDENTITY_FIELDS
 from xcagi_core import (
     bind_tool_arguments,
     employee_scope_matches,
+    executor_deadline,
     executor_receipt,
+    executor_settlement,
+    executor_unknown,
     requires_sql_tenant,
     reviewed_query_policy,
     tool_claim_route,
     tool_dispatch_route,
     tool_failure_policy,
     tool_query_route,
-    tool_settlement,
     tool_write_policy,
 )
 
@@ -46,8 +48,7 @@ from app.application.tool_execution_deadline import (
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.domain.task_lifecycle.results import (
     StepOutputs,
-    execution_result_facts,
-    execution_result_outcome_unknown,
+    execution_result_envelopes,
     execution_result_proven_not_executed,
     execution_result_requires_reconciliation,
 )
@@ -82,11 +83,26 @@ def _not_started(code: str, message: str, **extra: Any) -> dict[str, Any]:
     return {**_NOT_STARTED, "error_code": code, "message": message, **extra}
 
 
-def _unknown_receipt(result: dict[str, Any]) -> bool:
-    return (
-        execution_result_outcome_unknown(result, include_execution=True)
-        or "unknown" in str(result.get("error_code") or "").lower()
+def _guard_refusal(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    return _pre_dispatch_refusal(_not_started(code, message, **extra))
+
+
+def _execution_failure(exc: Exception, failure: dict[str, Any]) -> dict[str, Any]:
+    return _tool_failure("tool_exception", error_type=type(exc).__name__, message="工具执行失败", **failure)
+
+
+def _validation_failure(validation: Any, **extra: Any) -> dict[str, Any]:
+    return _tool_failure(
+        validation.error_code,
+        message=validation.message,
+        tool_id=validation.tool_id,
+        action=validation.action,
+        **extra,
     )
+
+
+def _unknown_receipt(result: dict[str, Any]) -> bool:
+    return executor_unknown(result, StepOutputs)
 
 
 def _query_failure(code: str) -> dict[str, Any]:
@@ -346,6 +362,27 @@ def _pre_dispatch_refusal(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _confirmed_no_effect(step: AgentStep, output: dict, context: dict) -> dict | None:
+    """Only host-authenticated receipts can confirm no effect on a failed write."""
+    if step.tool_id == "desktop_automation":
+        from app.application.agent_orchestrator.verification_surface import (
+            attested_stale_desktop_result,
+        )
+
+        return attested_stale_desktop_result(step, output, dict(context or {}))
+    from app.application.employee_runtime.agent import PackLookupFailure
+
+    source = output.get("data")
+    if (
+        isinstance(source, PackLookupFailure)
+        and source.get("employee_id") == output.get("employee_id")
+        and source.get("execution") is output.get("execution")
+        and execution_result_proven_not_executed(output)
+    ):
+        return output
+    return None
+
+
 class AgentToolExecutor:
     def execute_with_deadline(self, step, *, runtime_context, deadline_monotonic):
         from app.application.agent_orchestrator.tool_process import execute_isolated
@@ -403,21 +440,15 @@ class AgentToolExecutor:
             ensure_rate_limit_backend()
             admission = check_rate_limit(str(tenant), endpoint, max_requests=120, window_seconds=60)
         except RateLimitBackendError:
-            return _pre_dispatch_refusal(
-                _not_started(
-                    "tool_rate_limit_backend_unavailable",
-                    "工具限流服务暂不可用，本次操作未执行。",
-                    retryable=True,
-                )
+            return _guard_refusal(
+                "tool_rate_limit_backend_unavailable", "工具限流服务暂不可用，本次操作未执行。", retryable=True
             )
         if not admission.get("allowed", True):
-            return _pre_dispatch_refusal(
-                _not_started(
-                    "tool_rate_limited",
-                    "该工具调用过于频繁，请稍后再试。",
-                    retryable=True,
-                    retry_after=max(1, int(admission.get("retry_after") or 60)),
-                )
+            return _guard_refusal(
+                "tool_rate_limited",
+                "该工具调用过于频繁，请稍后再试。",
+                retryable=True,
+                retry_after=max(1, int(admission.get("retry_after") or 60)),
             )
         from app.application.facades.tools_facade import execute_registered_workflow_tool
 
@@ -455,14 +486,7 @@ class AgentToolExecutor:
             )
         validation = validate_tool_call(step.tool_id, step.action, params)
         if not validation.ok:
-            return _pre_dispatch_refusal(
-                _tool_failure(
-                    validation.error_code,
-                    message=validation.message,
-                    tool_id=validation.tool_id,
-                    action=validation.action,
-                )
-            )
+            return _pre_dispatch_refusal(_validation_failure(validation))
         if validation.normalized_params is not None:
             params = validation.normalized_params
         tool, spec = validation.tool_id, validation.spec
@@ -482,20 +506,14 @@ class AgentToolExecutor:
                 else spec
             )
             if authorized_spec is None or expected_schema != authorized_spec.schema_digest:
-                return _pre_dispatch_refusal(
-                    _not_started(
-                        "schema_changed", "原调用发现的工具契约已变化，本次未执行，请重新读取契约。"
-                    )
+                return _guard_refusal(
+                    "schema_changed", "原调用发现的工具契约已变化，本次未执行，请重新读取契约。"
                 )
             if spec is None or authorized_spec.input_schema != spec.input_schema:
                 valid, message = validate_schema_object(authorized_spec.input_schema, params)
                 if not valid:
                     return _pre_dispatch_refusal(
-                        _tool_failure(
-                            "schema_validation_failed",
-                            execution_status="not_started",
-                            message=message,
-                        )
+                        _tool_failure("schema_validation_failed", execution_status="not_started", message=message)
                     )
         if spec is not None and spec.availability == "aiopen":
             from app.application.aiopen.agent_bridge import supports_aiopen_step
@@ -633,10 +651,8 @@ class AgentToolExecutor:
                     bool(spec.idempotent) if spec is not None else None,
                 )
                 if claim == "reject":
-                    return _pre_dispatch_refusal(
-                        _not_started(
-                            "task_identity_required", "写操作缺少稳定的业务调用标识，本次未执行。"
-                        )
+                    return _guard_refusal(
+                        "task_identity_required", "写操作缺少稳定的业务调用标识，本次未执行。"
                     )
                 if claim != "skip":
                     idem_key, replay = begin_idempotent_replay(
@@ -669,13 +685,7 @@ class AgentToolExecutor:
                         receipt_scope,
                         model_rate_limit_scope(params["_runtime_context"]),
                         surface_invocation_scope(
-                            tool,
-                            action,
-                            {
-                                key: value
-                                for key, value in params.items()
-                                if key != "_runtime_context"
-                            },
+                            tool, action, {k: v for k, v in params.items() if k != "_runtime_context"},
                             params["_runtime_context"],
                         ),
                     ):
@@ -727,13 +737,7 @@ class AgentToolExecutor:
                     )
                     if not isinstance(exc, RECOVERABLE_ERRORS):
                         # Persist the same read/write failure before the task logs the error.
-                        result = {
-                            "success": False,
-                            "error_code": "tool_exception",
-                            "error_type": type(exc).__name__,
-                            "message": "工具执行失败",
-                            **failure,
-                        }
+                        result = _execution_failure(exc, failure)
                         if idem_key:
                             finish_idempotent_replay(idem_key, result)
                         raise
@@ -770,12 +774,7 @@ class AgentToolExecutor:
                             {**_UNKNOWN, "error_code": "tool_execution_interrupted"},
                         )
         except AgentModAuthorizationError as exc:
-            return _tool_failure(
-                "mod_authorization_invalid",
-                message=str(exc),
-                tool_id=tool,
-                action=action,
-            )
+            return _tool_failure("mod_authorization_invalid", message=str(exc), tool_id=tool, action=action)
         if not isinstance(result, dict):
             return {
                 **_UNKNOWN,
@@ -811,11 +810,8 @@ class AgentToolExecutor:
                 or _unknown_receipt(result)
                 or execution_result_requires_reconciliation(result)
             )
-            result = _tool_failure(
-                output_validation.error_code,
-                message=output_validation.message,
-                tool_id=output_validation.tool_id,
-                action=output_validation.action,
+            result = _validation_failure(
+                output_validation,
                 raw_success=result.get("success"),
                 raw_message=result.get("message") or result.get("error"),
                 raw_error_code=result.get("error_code"),
@@ -824,51 +820,17 @@ class AgentToolExecutor:
             if requires_reconciliation:
                 result.update(_UNKNOWN)
 
-        # Settle the durable claim before replay; normalization has already checked
-        # a successful plan against the original host admission.
-        from app.application.agent_orchestrator.result_verification import pending_execution_receipt
-
+        # Verify host admissions before settling the original durable claim.
         result = normalize_tool_execution_result(step, result, dict(runtime_context or {}))
-        result_unknown = _unknown_receipt(result)
-        facts = None
-        if not result_unknown and not pending_execution_receipt(result, include_blocked=True):
-            facts = execution_result_facts(result)
-        no_input = None
-        if (
-            (step.tool_id, step.action) == ("desktop_automation", "computer_execute")
-            and result.get("error_code") == "stale_observation"
-            and not result_unknown
-            and not invocation_requires_reconciliation()
-        ):
-            from app.application.agent_orchestrator.verification_surface import (
-                attested_stale_desktop_result,
-            )
-
-            no_input = attested_stale_desktop_result(step, result, dict(runtime_context or {}))
-        if no_input is not None:
-            result = no_input
-        success = result.get("success") is True
-        pack_refusal = False
-        if not success and (step.tool_id, action) in {("employee", "execute"), ("employee", "context")}:
-            from app.application.employee_runtime.agent import PackLookupFailure
-
-            source = result.get("data")
-            pack_refusal = (
-                isinstance(source, PackLookupFailure)
-                and source.get("employee_id") == result.get("employee_id")
-                and source.get("execution") is result.get("execution")
-                and execution_result_proven_not_executed(result)
-            )
-        decision = tool_settlement(
-            invocation_requires_reconciliation() or result_unknown,
-            no_input is not None or pack_refusal
-            or (success and (step.tool_id, step.action) == ("enterprise_cognition", "plan")),
+        result = executor_settlement(
+            step,
+            action,
+            result,
             call_read_only,
-            success,
-            facts,
+            StepOutputs,
+            _UNKNOWN,
+            (execution_result_envelopes, invocation_requires_reconciliation, _confirmed_no_effect, runtime_context),
         )
-        if decision != "preserve":
-            result = {**result, **_UNKNOWN}
         if "recovery_action" in result:
             result.update(recovery_decision(result))
         if idem_key:
@@ -890,19 +852,12 @@ def execute_with_tool_deadline(
     from app.application.tool_execution_deadline import remaining_invocation_seconds
 
     started = time.monotonic()
-    ceiling = started + remaining_invocation_seconds(math.inf)
-    for repair in step.repair_history:
-        if repair.get("source") != "tool_spec.automatic_retry":
-            continue
-        value = repair.get("deadline_at")
-        if (
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or not math.isfinite(value)
-        ):
-            return _tool_failure("invalid_tool_retry_deadline", retryable=False)
-        ceiling = min(ceiling, started + value - time.time())
-    deadline = min(started + timeout, ceiling)
+    bounds = executor_deadline(
+        started, timeout, remaining_invocation_seconds(math.inf), step.repair_history, lambda: time.time()
+    )
+    if bounds is None:
+        return _tool_failure("invalid_tool_retry_deadline", retryable=False)
+    deadline, ceiling = bounds
     if deadline <= started:
         return _expired_deadline()
     timeout = deadline - started
@@ -911,6 +866,7 @@ def execute_with_tool_deadline(
     file_deadlines = isinstance(executor, AgentToolExecutor) and uses_elt_file_deadlines(
         step.tool_id, step.action, step.params or {}
     )
+    invocation_limit = ceiling if file_deadlines else deadline
     context = dict(
         runtime_context,
         timeout_seconds=timeout,
@@ -962,7 +918,7 @@ def execute_with_tool_deadline(
         with tool_execution_slot(
             f"{step.tool_id}.{step.action}", tenant_id=str(tenant_id)
         ) as record_result:
-            with invocation_deadline(ceiling if file_deadlines else deadline) as invocation:
+            with invocation_deadline(invocation_limit) as invocation:
                 if time.monotonic() >= deadline:
                     return _expired_deadline()
                 spec = get_tool_action_spec(step.tool_id, step.action)
@@ -979,7 +935,7 @@ def execute_with_tool_deadline(
                     if callable(bounded)
                     else executor.execute(step, runtime_context=context)
                 )
-                completed_in_time = time.monotonic() <= (ceiling if file_deadlines else deadline)
+                completed_in_time = time.monotonic() <= invocation_limit
             # Keep the original receipt for timeout and uncertain-I/O evidence.
             normalized = (
                 normalize_tool_execution_result(step, result, context)
@@ -989,11 +945,9 @@ def execute_with_tool_deadline(
             record_result(normalized)
     except TimeoutError as exc:
         if not dispatched:
-            return {
-                "success": False,
-                "error_code": "tool_admission_timeout",
-                **failure_details(exc, read_only=False, dispatched=False),
-            }
+            return _tool_failure(
+                "tool_admission_timeout", **failure_details(exc, read_only=False, dispatched=False)
+            )
     except ToolConcurrencyLimitError:
         return _not_started(
             "tool_concurrency_limited",
@@ -1011,13 +965,7 @@ def execute_with_tool_deadline(
         raise
     except BOUNDARY_ERRORS as exc:
         if not dispatched:
-            return {
-                "success": False,
-                "error_code": "tool_exception",
-                "error_type": type(exc).__name__,
-                "message": "工具执行失败",
-                **failure_details(exc, read_only=False, dispatched=False),
-            }
+            return _execution_failure(exc, failure_details(exc, read_only=False, dispatched=False))
         if invocation is None or not invocation.uncertain:
             raise
         completed_in_time = file_deadlines or time.monotonic() <= deadline

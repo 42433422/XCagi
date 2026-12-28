@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -229,6 +230,22 @@ def development_runtime(trusted_actor, monkeypatch, tmp_path, request, isolated_
         set_agent_run_repository_for_tests(None)
 
 
+def _source_fact(content):
+    data = content.encode()
+    return {
+        "path": _SOURCE,
+        "exists": True,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+
+
+def _approved_request(state, label, tool="run_pytest"):
+    receipt = state.invoke(label, state.operation(tool))
+    child = state.repository.get(receipt["run_id"])
+    return receipt, issue_approval_grant(child, principal_id=str(state.actor.user_id))["grant"]
+
+
 def _assert_uneffected(state):
     assert (state.root / _SOURCE).read_text() == _ORIGINAL
     assert _git(state.root, "diff", "HEAD", "--", _SOURCE) == ""
@@ -331,14 +348,7 @@ def _prepared_development_revision(state, monkeypatch):
     latest_write = next(call for call in child.tool_calls if call.node_id == "write")
     assert latest_write.metadata["verification"]["accepted"] is True
     frozen = development_approval_scope(child, active[-1])
-    assert frozen["source_files"] == [
-        {
-            "path": _SOURCE,
-            "exists": True,
-            "sha256": hashlib.sha256(_FIXED.encode()).hexdigest(),
-            "size_bytes": len(_FIXED.encode()),
-        }
-    ]
+    assert frozen["source_files"] == [_source_fact(_FIXED)]
     assert [item["call_id"] for item in frozen["source_receipts"]] == [latest_write.call_id]
     assert first_write["call_id"] != latest_write.call_id
     return SimpleNamespace(
@@ -508,10 +518,7 @@ def test_development_original_approval_rejects_a_changed_host_workspace(
     development_runtime, monkeypatch, tmp_path
 ):
     state = development_runtime
-    receipt = state.invoke("workspace-change", state.operation("write_file"))
-    token = issue_approval_grant(
-        state.repository.get(receipt["run_id"]), principal_id=str(state.actor.user_id)
-    )["grant"]
+    receipt, token = _approved_request(state, "workspace-change", "write_file")
     other = tmp_path / "other-project"
     subprocess.run(["git", "clone", "-q", "--local", str(state.root), str(other)], check=True)
     monkeypatch.setenv("WORKSPACE_ROOT", str(other))
@@ -526,10 +533,7 @@ def test_development_original_approval_rejects_a_changed_host_workspace(
 )
 def test_development_approval_rejects_changed_test_collection(development_runtime, configuration):
     state = development_runtime
-    receipt = state.invoke("collection-change", state.operation("run_pytest"))
-    token = issue_approval_grant(
-        state.repository.get(receipt["run_id"]), principal_id=str(state.actor.user_id)
-    )["grant"]
+    receipt, token = _approved_request(state, "collection-change")
     assert not (state.root / "imported-before-approval").exists()
     if configuration.endswith(".toml"):
         (state.root / configuration).write_text(
@@ -599,24 +603,9 @@ def test_development_pytest_rejects_partial_native_collection(development_runtim
     assert (state.root / _SOURCE).read_text() == _ORIGINAL
 
 
-@pytest.mark.parametrize(
-    ("counts", "valid"),
-    [
-        ({}, True),
-        ({"tests": "2"}, False),
-        ({"failures": "1"}, False),
-        ({"errors": "1"}, False),
-        ({"skipped": "1"}, False),
-        ({"tests": "invalid"}, False),
-    ],
-)
-def test_native_junit_requires_consistent_suite_totals(monkeypatch, tmp_path, counts, valid):
+def _junit_xml(node, counts):
     from xml.etree.ElementTree import Element, SubElement, tostring
 
-    from app.application.agent_orchestrator import verification_development as verification
-
-    name = "xc/tests/test_example.py"
-    node = name + "::test_ok"
     document = Element("testsuites")
     suite = SubElement(
         document,
@@ -636,7 +625,26 @@ def test_native_junit_requires_consistent_suite_totals(monkeypatch, tmp_path, co
         name="xcagi_development_nodeid",
         value=node,
     )
-    monkeypatch.setattr(verification, "read_development_file", lambda *_: tostring(document))
+    return tostring(document)
+
+
+@pytest.mark.parametrize(
+    ("counts", "valid"),
+    [
+        ({}, True),
+        ({"tests": "2"}, False),
+        ({"failures": "1"}, False),
+        ({"errors": "1"}, False),
+        ({"skipped": "1"}, False),
+        ({"tests": "invalid"}, False),
+    ],
+)
+def test_native_junit_requires_consistent_suite_totals(monkeypatch, tmp_path, counts, valid):
+    from app.application.agent_orchestrator import verification_development as verification
+
+    name = "xc/tests/test_example.py"
+    node = name + "::test_ok"
+    monkeypatch.setattr(verification, "read_development_file", lambda *_: _junit_xml(node, counts))
     if valid:
         assert verification._junit(tmp_path, "report.xml", [name])["cases"] == [node]
     else:
@@ -650,7 +658,6 @@ def test_replaced_host_interpreter_requires_new_approval_on_same_sql_run(
     import os
     import site
     import venv
-    from pathlib import Path
 
     from app.mod_sdk import employee_specialized_tools
 
@@ -693,10 +700,7 @@ def test_replaced_host_interpreter_requires_new_approval_on_same_sql_run(
 
 def test_development_approval_rejects_new_ancestor_configuration(development_runtime):
     state = development_runtime
-    receipt = state.invoke("ancestor-configuration", state.operation("run_pytest"))
-    token = issue_approval_grant(
-        state.repository.get(receipt["run_id"]), principal_id=str(state.actor.user_id)
-    )["grant"]
+    receipt, token = _approved_request(state, "ancestor-configuration")
     (state.root.parent / "pytest.ini").write_text(
         "[pytest]\npython_functions = test_total_identity\n"
     )
@@ -751,14 +755,7 @@ def test_development_contract_cannot_enable_an_unsupported_employee_tool(develop
         "_development_contract": {
             "tool": "write_file",
             "workspace_root": str(state.root),
-            "files": [
-                {
-                    "path": _SOURCE,
-                    "exists": True,
-                    "sha256": hashlib.sha256(_ORIGINAL.encode()).hexdigest(),
-                    "size_bytes": len(_ORIGINAL.encode()),
-                }
-            ],
+            "files": [_source_fact(_ORIGINAL)],
             "expected_sha256": hashlib.sha256(_FIXED.encode()).hexdigest(),
         },
     }
@@ -805,13 +802,7 @@ def test_development_test_target_can_also_be_a_verified_write(development_runtim
     # manifest. The existing integration test runs actual pytest and readback.
     report_path = "report.xml"
     node = f"{_TEST}::test_total_identity"
-    (root / report_path).write_text(
-        "<testsuites><testsuite tests='1' failures='0' errors='0' skipped='0'><properties>"
-        f"<property name='xcagi_development_cases' value='[\"{node}\"]'/>"
-        "</properties><testcase><properties>"
-        f"<property name='xcagi_development_nodeid' value='{node}'/>"
-        "</properties></testcase></testsuite></testsuites>"
-    )
+    (root / report_path).write_bytes(_junit_xml(node, {}))
     observed = development_observation(context, report_path=report_path)
     assert observed["files"] == list(_development_file_commitments(frozen).values())
     assert observed["files"] == [target, source]
@@ -853,8 +844,6 @@ def test_management_read_only_skill_requires_its_current_xiaox_call(development_
 
 
 def test_xiaox_reads_each_reciprocal_role_before_running_management_skill(development_runtime):
-    import json
-    from pathlib import Path
 
     from app.application.employee_runtime.loader import load_employee_pack_from_disk
     from app.mod_sdk.duty_roster import load_duty_roster_document

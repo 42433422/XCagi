@@ -7,10 +7,10 @@ name = "xcagi-core"
 version = "0.1.0"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "LICENSE.OpenHands", "openhands.json"]
 
 [tool.uv]
-cache-keys = [{file = "pyproject.toml"}, {file = "Cargo.toml"}, {file = "Cargo.lock"}, {file = "src/**/*.rs"}, {file = "src/**/*.json"}]
+cache-keys = [{file = "pyproject.toml"}, {file = "Cargo.toml"}, {file = "Cargo.lock"}, {file = "src/**/*.rs"}, {file = "src/**/*.json"}, {file = "openhands.json"}, {file = "NOTICE"}, {file = "LICENSE*"}]
 
 [tool.maturin]
 features = ["python"]

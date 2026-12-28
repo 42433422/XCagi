@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from xcagi_core import TurnMessages
+from xcagi_core import AgentTurn, reserve_turn_retry, settle_runtime_exit
 
 from app.application.agent_orchestrator import run_events, run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
@@ -43,8 +43,16 @@ from app.application.agent_runtime.instructions import (
 from app.application.agent_runtime.instructions import _input_text, _split_conversation_history
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
+    fold_runtime_time,
     initialize_verification_budget,
     observe_read_completion,
+    record_runtime_time,
+    runtime_time_remaining,
+)
+from app.application.agent_runtime.xiaox_runtime_hierarchy import (
+    _compensation_feedback,
+    _hierarchy_feedback,
+    _recall_decomposition_context,
 )
 from app.application.tool_execution_deadline import remaining_invocation_seconds
 from app.domain.conversation.services.chat_tool_intent import requested_office_suffix
@@ -66,16 +74,16 @@ from app.domain.task_lifecycle.react_progress import (
     admit_turn,
     bind_repair,
     ensure_control,
-    input_revision,
     note_no_progress,
-    output_channel,
-    receipt_facts,
+    recovery_channel,
     requires_actions,
     review_signature,
 )
+from app.domain.task_lifecycle.results import StepOutputs
 from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
+from app.infrastructure.xiaox import lifecycle
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
-from app.infrastructure.xiaox.lifecycle import METHODS
+from app.infrastructure.xiaox.policy import NATIVE_TRANSPORT
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
 from app.infrastructure.xiaox.transport import XiaoxTransportError
@@ -85,19 +93,7 @@ if TYPE_CHECKING:
     from app.infrastructure.xiaox import XiaoxTransportConfig
 
 _CONTROL_POLL_SECONDS = 2.0  # Cross-process changes and expiring credentials.
-_MAX_TOOL_EVIDENCE_RETRIES = 2
 logger = logging.getLogger(__name__)
-
-
-from app.application.agent_runtime.xiaox_runtime_hierarchy import (
-    _compensation_feedback as _compensation_feedback,
-)
-from app.application.agent_runtime.xiaox_runtime_hierarchy import (
-    _hierarchy_feedback as _hierarchy_feedback,
-)
-from app.application.agent_runtime.xiaox_runtime_hierarchy import (
-    _recall_decomposition_context as _recall_decomposition_context,
-)
 
 
 def _event_data(committed):
@@ -207,8 +203,8 @@ async def run_xiaox_agent(
     pinned.update(
         runtime="xiaox",
         model=config.model,
-        runtime_version=CODEX_RUNTIME_VERSION,
-        sdk_version=CODEX_SDK_VERSION,
+        runtime_version=NATIVE_TRANSPORT if config.sampling_limits else CODEX_RUNTIME_VERSION,
+        sdk_version=None if config.sampling_limits else CODEX_SDK_VERSION,
         completion_mode=completion_mode,
         max_active_seconds=float(config.turn_timeout_seconds),
     )
@@ -237,28 +233,19 @@ async def run_xiaox_agent(
 
         return store.update(run_id, guarded, guard=guard)
 
-    def reserve_retry(*, evidence: bool = False) -> bool:
+    def reserve_retry(evidence: bool = False) -> bool:
         consumed = False
 
         def reserve(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal consumed
             store._validate_current(run, metadata, generation)
-            if not evidence:
-                consumed = metadata.get("goal_format_retry_used", False) is False
-                if consumed:
-                    metadata["goal_format_retry_used"] = True
-                return
-            # Older runs recorded only whether the first retry was used.
-            count = metadata.get("tool_evidence_retry_count")
-            if count is None:
-                count = int(bool(metadata.get("tool_evidence_retry_used")))
-            consumed = type(count) is int and 0 <= count < _MAX_TOOL_EVIDENCE_RETRIES
-            if consumed:
-                metadata["tool_evidence_retry_count"] = count + 1
-                metadata["tool_evidence_retry_used"] = True
+            consumed = reserve_turn_retry(metadata, evidence)
 
         mutate(reserve)
         return consumed
+
+    def structured_delivery(binding):
+        return binding.run.metadata["runtime_goal_contract"]["scope"].get("plan_delivery_version") == 1
 
     async def review_candidate(output, rows, *, plan_delivery=None):
         from app.application.agent_runtime.goal_verifier import verify_runtime_goal
@@ -379,13 +366,12 @@ async def run_xiaox_agent(
         # Review new receipts before repeating gap instructions or any potentially satisfied write.
         new_facts = decision == "progress"
         feedback = None if new_facts or hierarchy else _compensation_feedback(current, rows)
-        payload = hierarchy or (json.loads(feedback) if feedback else {})
         state = current.metadata[CONTROL_KEY]
         from app.application.agent_orchestrator.decomposition_quality import decomposition_feedback
 
         return json.dumps(
             {
-                **payload,
+                **(hierarchy or feedback or {}),
                 "repair_task": (None if new_facts else state.get("repair"))
                 or {
                     "protocol": "xcagi.react-repair.v1",
@@ -400,7 +386,8 @@ async def run_xiaox_agent(
                 else "reply",
                 "new_receipts_require_review": new_facts,
                 "rejected_output_channel": channel,
-                "decomposition_quality": decomposition_feedback(current.run),
+                "decomposition_quality": feedback["decomposition_quality"]
+                if feedback else decomposition_feedback(current.run),
                 "preserve_original_authority": True,
             },
             ensure_ascii=False,
@@ -490,7 +477,7 @@ async def run_xiaox_agent(
             native_end_missing = bool(native.get("runtime_attempt")) and not native_terminal_observed(native)
             budget_stop = runtime_budget_stop_reason(native)
             discovery_stopped = (
-                budget_stop == "tool_loop_detected" and not outcomes.has_blocking_receipt(rows)
+                budget_stop == "tool_loop_detected"
                 and all(row.get("read_only") is True and outcomes.receipt_verified(row) for row in rows)
                 and all(call.get("read_only") is True and call.get("state") == "completed"
                         for call in (native.get("calls") or {}).values())
@@ -498,209 +485,37 @@ async def run_xiaox_agent(
                 and not transport_outcome_unknown
                 and not native.get("model_reconciliation_required")
             )
-            if native_items_missing:
-                withhold_runtime_output(
-                    result,
-                    status="blocked",
-                    error="原生条目完成回执缺失，已保留原任务及业务回执；不得重复执行未知效果。",
-                )
-                result.update(
-                    native_item_completion_missing=True,
-                    error_code="runtime_event_reconciliation_required",
-                )
-            if native_end_missing and (
-                transport_outcome_unknown or runtime_status not in {"cancelled", "paused"}
-            ):
-                original_error = result.get("error_code") or "xiaox_native_stream_incomplete"
-                withhold_runtime_output(
-                    result,
-                    status="blocked",
-                    error="原生轮次终态缺失，原任务与回执已保留；不得重复执行未知效果。",
-                    preserve_artifacts=bool(budget_stop),
-                )
-                result.update(
-                    native_failure_code=original_error,
-                    error_code="runtime_event_reconciliation_required",
-                )
-            if result.get("error_code") == "runtime_event_reconciliation_required":
-                # HTTP settlement leaves native termination unknown. Preserve dispatch and receipts.
-                status = "blocked"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    runtime_completed=False,
-                    execution_state="unknown",
-                    exit_status="unknown",
-                    reconciliation_required=True,
-                    retryable=False,
-                )
-            if (
-                verification_interrupted
-                and result.get("exit_status") == "goal_verification_required"
-            ):
-                result.update(
-                    retryable=True,
-                    verification_state="pending",
-                    error_code="goal_verification_interrupted",
-                    error="独立核验中断，原执行结果与核验检查点已保留",
-                )
-            if (
-                cancelled is None
-                and fatal_error is None
-                and runtime_status in {"failed", "interrupted"}
-                and not result.get("reconciliation_required")
-            ):
-                from app.application.agent_runtime.goal_admission import (
-                    INVENTORY_KEY,
-                    inventory_recovery_ready,
-                )
-
-                inventory_ready = inventory_recovery_ready(binding.run)
-                if inventory_ready or str(result.get("error_code") or "").startswith(
-                    "goal_inventory_"
-                ):
-                    status = "blocked"
-                    result.update(
-                        ok=False,
-                        business_completed=False,
-                        reply_completed=False,
-                        runtime_completed=False,
-                        execution_state="blocked",
-                        exit_status="goal_inventory_required",
-                        retryable=inventory_ready,
-                        resume_required=inventory_ready,
-                        inventory_state=(binding.run.metadata.get(INVENTORY_KEY) or {}).get(
-                            "state", "blocked"
-                        ),
-                    )
-                    if inventory_ready:
-                        result.update(
-                            error_code="goal_inventory_interrupted",
-                            error="执行前目标核验中断，原任务和已结算响应已保留",
-                        )
-            # Only an isolated model request can await its exact platform response.
+            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+            from app.application.agent_runtime.goal_admission import (
+                INVENTORY_KEY,
+                inventory_recovery_ready,
+            )
             from app.infrastructure.xiaox.model_checkpoint import (
                 checkpoint_recovery_exhausted,
                 pending_model_checkpoint,
             )
 
-            pending_model = ""
-            if (
-                result.get("reconciliation_required")
-                and not native_items_missing
-                and not native_end_missing
-                and cancelled is None
-                and fatal_error is None
-                and runtime_status in {"interrupted", "failed", "completed"}
-                and result.get("error_code") != "runtime_event_reconciliation_required"
-            ):
-                pending_model = pending_model_checkpoint(binding.run, rows)
-            if pending_model and checkpoint_recovery_exhausted(binding.run, pending_model):
-                pending_model = ""
-                result.update(
-                    error_code="model_checkpoint_retries_exhausted",
-                    error="原任务已达到核验恢复次数上限，原模型计量仍需核对。",
-                    output="原任务已达到核验恢复次数上限，原模型计量仍需核对。",
-                )
-            if pending_model:
-                status = "blocked"
-                result.update(
-                    execution_state="blocked",
-                    exit_status="model_receipt_pending",
-                    error_code="model_receipt_pending",
-                    pending_model_checkpoint=pending_model,
-                    reconciliation_required=False,
-                    needs_verification=False,
-                    retryable=False,
-                    resume_required=False,
-                    runtime_completed=False,
-                    error="等待原模型请求的终态与计量回执。",
-                    output="等待原模型请求的终态与计量回执。",
-                )
-            if discovery_stopped and not pending_model and result.get("reconciliation_required"):
-                # Preserve the missing native receipt and the independent stop reason.
-                result["error"] = result["output"] = (
-                    "工具调用未取得进展，已停止。本轮未发起业务写入，模型结束回执尚未收到。"
-                )
-            if budget_stop:
-                result["planning_stop_reason"] = budget_stop
-            if (
-                budget_stop
-                and not pending_model
-                and not result.get("reconciliation_required")
-                and status not in {"running", "waiting_user"}
-            ):
-                # Planning stops preserve unknown effects and active or waiting children.
-                message = {
-                    "model_call_budget_exhausted": "本轮模型调用次数已达上限，任务未完成。",
-                    "tool_call_budget_exhausted": "本轮工具调用次数已达上限，任务未完成。",
-                    "tool_loop_detected": "工具调用重复且结果无进展，任务已停止。",
-                }[budget_stop]
-                status = "failed"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    runtime_completed=False,
-                    exit_status=budget_stop,
-                    execution_state="failed",
-                    error=message + "已确认的业务回执与产物保留待核对。",
-                    output=message,
-                    error_code=budget_stop,
-                )
-            if runtime_status in {"cancelled", "paused"}:
-                status = "cancelled" if runtime_status == "cancelled" else "paused"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    exit_status=status,
-                    execution_state=status,
-                    runtime_completed=False,
-                )
-            elif (
-                str(result.get("error_code") or "").startswith("react_")
-                and not result.get("reconciliation_required")
-                and status not in {"running", "waiting_user"}
-            ):
-                status = "blocked"
-                message = str(result.get("error") or "原任务恢复未完成，执行回执已保留")
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    runtime_completed=False,
-                    exit_status=result["error_code"],
-                    execution_state="blocked",
-                    output=message,
-                    retryable=False,
-                )
-            elif result.get("error_code") == "goal_verification_invalid_gap":
-                status = "blocked"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    exit_status="goal_verification_invalid_gap",
-                    execution_state="blocked",
-                    retryable=False,
-                )
+            def inventory():
+                return inventory_recovery_ready(binding.run), binding.run.metadata.get(INVENTORY_KEY) or {}
+
+            def checkpoint():
+                request = pending_model_checkpoint(binding.run, rows)
+                return request, bool(request and checkpoint_recovery_exhausted(binding.run, request))
+
+            status, pending_model = settle_runtime_exit(
+                result, status, runtime_status, budget_stop,
+                missing_items=native_items_missing, missing_end=native_end_missing,
+                unknown=transport_outcome_unknown, review_interrupted=verification_interrupted,
+                recoverable=cancelled is None and fatal_error is None, discovery_stopped=discovery_stopped,
+                evidence=(withhold_runtime_output, inventory, checkpoint),
+            )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
                 nonlocal status
-                from app.application.agent_runtime.verification_budget import (
-                    fold_runtime_time,
-                    record_runtime_time,
-                )
-
                 fold_runtime_time(store.repository, run, metadata)
                 if started_at := metadata.pop("active_started_at", None):
                     record_runtime_time(metadata, float(started_at), time.time())
                 if result.get("error_code") == "goal_inventory_interrupted":
-                    from app.application.agent_runtime.goal_admission import (
-                        inventory_recovery_ready,
-                    )
-
                     result["retryable"] = result["resume_required"] = float(
                         metadata.get("active_seconds") or 0
                     ) < float(config.turn_timeout_seconds) and inventory_recovery_ready(run)
@@ -856,9 +671,6 @@ async def run_xiaox_agent(
 
                 finish_reply_recognition(run, metadata)
                 metadata["runtime_status"] = runtime_status
-                from app.application.agent_orchestrator.run_state_dimensions import (
-                    run_state_dimensions,
-                )
 
                 # Derive state from the receipt of this turn.
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
@@ -968,8 +780,6 @@ async def run_xiaox_agent(
             # Repository-level Business Harness may further reject a purported success.
             if result["ok"] and saved.run.status != "completed":
                 withhold_runtime_output(result, status=saved.run.status, error="业务结果未通过核验")
-            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
-
             result["state_dimensions"] = run_state_dimensions(saved.run)
         except asyncio.CancelledError as exc:
             # A disconnect can arrive during browser disposal after the business
@@ -1049,11 +859,6 @@ async def run_xiaox_agent(
         limit = float(config.turn_timeout_seconds)
         if not math.isfinite(limit) or not 0 < limit <= 3570:
             raise XiaoxBindingError("invalid_timeout", "运行时限必须大于零且不超过 3570 秒")
-        from app.application.agent_runtime.verification_budget import (
-            fold_runtime_time,
-            runtime_time_remaining,
-        )
-
         if previous is not None:
             previous = store.reconcile_active_time(run_id)
         timing = previous.run.metadata["xiaox_runtime"] if previous else {}
@@ -1100,7 +905,7 @@ async def run_xiaox_agent(
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal timeout
-            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+            from app.infrastructure.llm.model_admission import model_call_ceiling
 
             # A control command can arrive after the answer was committed but
             # before this continuation is admitted. Recheck the original grant.
@@ -1204,10 +1009,8 @@ async def run_xiaox_agent(
 
             binding = mutate(bind_goal)
         if not verification_only and not binding.run.metadata["xiaox_runtime"].get("waiting_input"):
-            from app.infrastructure.xiaox.lifecycle import require_settled_runtime_attempt
-
             # Preserve native-turn reconciliation; semantic inventory is not an execution prerequisite.
-            require_settled_runtime_attempt(binding.run.metadata["xiaox_runtime"])
+            lifecycle.require_settled_runtime_attempt(binding.run.metadata["xiaox_runtime"])
             if checkpoint_source == "independent_goal_inventory":
                 from app.infrastructure.xiaox.model_checkpoint import resume_stored_inventory
 
@@ -1300,10 +1103,7 @@ async def run_xiaox_agent(
             mutate(resume_review)
             output = job["raw_output"]
             plan_delivery = None
-            if (
-                binding.run.metadata["runtime_goal_contract"]["scope"].get("plan_delivery_version")
-                == 1
-            ):
+            if structured_delivery(binding):
                 from app.application.agent_runtime.plan_delivery import render_action_plan
 
                 plan_delivery = await asyncio.to_thread(render_action_plan, binding, output)
@@ -1333,12 +1133,8 @@ async def run_xiaox_agent(
             result["thread_id"] = binding.thread_id
             runtime_status = "completed"
         else:
-            hierarchy_feedback = _hierarchy_feedback(binding, rows)
-            goal_feedback = (
-                json.dumps(hierarchy_feedback, ensure_ascii=False)
-                if hierarchy_feedback
-                else _compensation_feedback(binding, rows)
-            )
+            feedback = _hierarchy_feedback(binding, rows) or _compensation_feedback(binding, rows)
+            goal_feedback = json.dumps(feedback, ensure_ascii=False) if feedback is not None else None
             remaining = float(binding.run.metadata["xiaox_runtime"]["deadline_at"]) - time.time()
             if remaining <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
@@ -1378,9 +1174,6 @@ async def run_xiaox_agent(
                     def started(run: AgentRun, metadata: dict[str, Any]) -> None:
                         from app.application.agent_orchestrator.decomposition_quality import (
                             freeze_decomposition_rules,
-                        )
-                        from app.application.agent_orchestrator.run_terminal_metrics import (
-                            observed_source_sha,
                         )
                         from app.application.agent_orchestrator.trace_observation import (
                             freeze_trace_rules,
@@ -1424,7 +1217,7 @@ async def run_xiaox_agent(
                         decomposition_experiences=recalled_patterns,
                     )
                     result["session_messages"] = [{"role": "user", "content": task}]
-                    delivery_schema = None
+                    action_schema = None
                     if frozen := binding.run.metadata.get("subtask_contract"):
                         from app.domain.task_lifecycle.subtask_contract import validate_contract
 
@@ -1434,16 +1227,10 @@ async def run_xiaox_agent(
                                 "subtask_delivery_kind_invalid", "原生执行不能冒充节点图交付"
                             )
                         if contract.delivery_kind == "json_text":
-                            delivery_schema = copy.deepcopy(contract.delivery_schema)
-                    action_schema = delivery_schema
-                    structured_plan = (
-                        binding.run.metadata["runtime_goal_contract"]["scope"].get(
-                            "plan_delivery_version"
-                        )
-                        == 1
-                    )
+                            action_schema = copy.deepcopy(contract.delivery_schema)
+                    structured_plan = structured_delivery(binding)
                     if structured_plan:
-                        if delivery_schema is not None:
+                        if action_schema is not None:
                             raise XiaoxBindingError(
                                 "subtask_delivery_schema_conflict",
                                 "方案渲染协议与原子任务 JSON 交付协议冲突",
@@ -1454,28 +1241,28 @@ async def run_xiaox_agent(
                         )
 
                         action_schema = await asyncio.to_thread(plan_delivery_schema, binding)
-                    limits = binding.run.metadata["xiaox_runtime"][CONTROL_KEY]["limits"]
-                    max_turns = limits["execution"] + limits["repair"]
-                    for attempt in range(max_turns):
+                    turn = AgentTurn(thread_id, binding.run.metadata["xiaox_runtime"][CONTROL_KEY]["limits"])
 
-                        def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
-                            try:
-                                admit_turn(metadata)
-                            except ValueError as exc:
-                                raise XiaoxBindingError(
-                                    str(exc), "原任务反馈轮次预算已耗尽"
-                                ) from exc
+                    def refresh_lease() -> dict[str, Any]:
+                        with observe_read_completion(run_id):
+                            return store.observe_model_turn(grant.model_token)
 
+                    def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
+                        try:
+                            admit_turn(metadata)
+                        except ValueError as exc:
+                            raise XiaoxBindingError(str(exc), "原任务反馈轮次预算已耗尽") from exc
+
+                    while (attempt := turn.begin(XiaoxBindingError)) is not None:
                         # Admission persists before transport I/O; restart never
                         # replenishes these counters or the original physical model budget.
                         store.begin_runtime_attempt(
                             run_id,
                             generation=generation,
-                            host_attempt=attempt + 1,
+                            host_attempt=attempt,
                             admit=admit,
                         )
                         public_text = ""
-                        messages = TurnMessages()
                         result.pop("goal_response", None)
                         runtime_status = "running"
                         if goal_feedback is not None:
@@ -1486,8 +1273,6 @@ async def run_xiaox_agent(
                             stream = active.stream_turn(text)
                         iterator = stream.__aiter__()
                         pending = asyncio.ensure_future(anext(iterator))
-                        turn_id = ""
-                        terminal_readback_pending = False
                         wake = run_events.watch_control(run_id)
                         deadline_check = time.monotonic() + _CONTROL_POLL_SECONDS
                         try:
@@ -1499,15 +1284,14 @@ async def run_xiaox_agent(
                                 if wake in done or time.monotonic() >= deadline_check:
                                     run_events.unwatch_control(wake)
                                     wake = run_events.watch_control(run_id)
-                                    with observe_read_completion(run_id):
-                                        store.observe_model_turn(grant.model_token)
+                                    refresh_lease()
                                     deadline_check = time.monotonic() + _CONTROL_POLL_SECONDS
                                 if pending not in done:
                                     continue
                                 try:
                                     event = pending.result()
                                 except StopAsyncIteration:
-                                    if terminal_readback_pending:
+                                    if turn.readback:
                                         break
                                     raise XiaoxTransportError(
                                         "xiaox_native_stream_incomplete",
@@ -1524,50 +1308,8 @@ async def run_xiaox_agent(
                                         "原生事件传输中断，原业务效果待核对",
                                         outcome_unknown=True,
                                     ) from None
-                                if event.get("method") not in (
-                                    "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
-                                ):
-                                    with observe_read_completion(run_id):
-                                        store.observe_model_turn(grant.model_token)
-                                if event.get("thread_id") != thread_id:
-                                    raise XiaoxBindingError(
-                                        "binding_conflict", "运行事件不属于当前会话"
-                                    )
-                                event_turn = str(event.get("turn_id") or "")
-                                if turn_id and event_turn and event_turn != turn_id:
-                                    raise XiaoxBindingError(
-                                        "binding_conflict", "运行事件不属于当前轮次"
-                                    )
-                                turn_id = turn_id or event_turn
-                                method, payload = event.get("method"), event.get("payload") or {}
-                                item = payload.get("item") or {}
-                                if terminal_readback_pending:
-                                    from app.infrastructure.xiaox.lifecycle import (
-                                        native_snapshot_item_terminal,
-                                    )
-
-                                    identity = item.get("id") or event.get("item_id")
-                                    ledger = store.get(run_id).metadata.get("lifecycle") or {}
-                                    prior_item = (
-                                        (ledger.get("turns") or {}).get(turn_id, {}).get("items")
-                                        or {}
-                                    ).get(identity, {})
-                                    observed = prior_item.get("type") == item.get("type") or (
-                                        item.get("type") == "agentMessage"
-                                        and messages.pending(identity)
-                                    )
-                                    if (
-                                        method != "item/completed"
-                                        or event.get("observation_source") != "native_snapshot"
-                                        or not identity
-                                        or not observed
-                                        or not native_snapshot_item_terminal(item)
-                                    ):
-                                        raise XiaoxBindingError(
-                                            "runtime_event_conflict",
-                                            "终态后仅允许原生已观察条目回读",
-                                        )
-                                if method in METHODS:
+                                method = turn.observe(event, refresh_lease, XiaoxBindingError)
+                                if method in lifecycle.METHODS:
                                     # Commit native identity and monotonic lifecycle facts
                                     # before projecting text or progress to any consumer.
                                     # Host feedback attempts are not SDK turn identities.
@@ -1576,31 +1318,23 @@ async def run_xiaox_agent(
                                             run_id,
                                             event,
                                             generation=generation,
-                                            host_attempt=attempt + 1,
+                                            host_attempt=attempt,
                                         )
                                     if committed is None:
                                         pending = asyncio.ensure_future(anext(iterator))
                                         continue
                                     data = _event_data(committed)
                                     result["trajectory"].append(
-                                        {"round": attempt + 1, "host_attempt": attempt + 1, "event": method, **data}
+                                        {"round": attempt, "host_attempt": attempt, "event": method, **data}
                                     )
-                                if method == "turn/started":
-                                    result.update(turn_id=turn_id, rounds=attempt + 1)
-                                if method == "item/agentMessage/delta":
-                                    messages.delta(event.get("item_id") or payload.get("itemId") or "message")
-                                elif method == "item/completed" and item.get("type") == "agentMessage":
-                                    messages.complete(
-                                        item.get("id") or event.get("item_id") or "message",
-                                        str(item.get("text") or ""),
-                                        item.get("phase"),
-                                        data["status"] == "completed",
-                                    )
+                                    turn.commit(event, data)
+                                    if method == "turn/started":
+                                        result.update(turn_id=turn.turn_id, rounds=attempt)
+                                    if on_event is not None:
+                                        emitted = on_event(_public_event(method, data))
+                                        if inspect.isawaitable(emitted):
+                                            await emitted
                                 if method == "turn/plan/updated":
-                                    from app.infrastructure.xiaox.lifecycle import (
-                                        RuntimeEventUnchanged,
-                                    )
-
                                     plan_observation = None
 
                                     def record_plan(
@@ -1608,38 +1342,25 @@ async def run_xiaox_agent(
                                     ) -> None:
                                         nonlocal plan_observation
                                         plan_observation = record_sdk_event(
-                                            run, metadata, event, round_number=attempt + 1
+                                            run, metadata, event, round_number=attempt
                                         )
                                         if plan_observation is None:
-                                            raise RuntimeEventUnchanged
+                                            raise lifecycle.RuntimeEventUnchanged
 
                                     try:
                                         store.update(run_id, record_plan, generation=generation)
-                                    except RuntimeEventUnchanged:
+                                    except lifecycle.RuntimeEventUnchanged:
                                         pass
                                     if plan_observation is not None:
                                         result["trajectory"].append(
                                             {"event": method, **plan_observation}
                                         )
-                                if on_event is not None and method in METHODS:
-                                    emitted = on_event(_public_event(method, data))
-                                    if inspect.isawaitable(emitted):
-                                        await emitted
                                 if method == "turn/completed":
                                     runtime_status = data["status"]
-                                    from app.infrastructure.xiaox.lifecycle import (
-                                        native_item_completion_missing,
-                                        require_settled_runtime_attempt,
-                                    )
-
                                     terminal_metadata = store.get(run_id).run.metadata["xiaox_runtime"]
-                                    if not native_item_completion_missing(terminal_metadata):
-                                        require_settled_runtime_attempt(terminal_metadata)
-                                    terminal_readback_pending = (
-                                        runtime_status == "completed"
-                                        and event.get("terminal_readback_pending") is True
-                                    )
-                                    if not terminal_readback_pending:
+                                    if not lifecycle.native_item_completion_missing(terminal_metadata):
+                                        lifecycle.require_settled_runtime_attempt(terminal_metadata)
+                                    if not turn.readback:
                                         break
                                 pending = asyncio.ensure_future(anext(iterator))
                         finally:
@@ -1651,41 +1372,30 @@ async def run_xiaox_agent(
                                 await close_iterator()
                         if runtime_status != "completed":
                             break
-                        from app.infrastructure.xiaox.lifecycle import (
-                            native_item_completion_missing,
-                        )
-
-                        # A completed turn alone cannot authorize delta-only or unfinished items.
+                        # No delta-only message or unfinished tool can authorize an answer.
                         completed = store.get(run_id).run.metadata["xiaox_runtime"]
-                        if native_item_completion_missing(completed) or messages.unsettled():
+                        if (output := turn.response(completed)) is None:
                             result["native_item_completion_missing"] = True
-                            public_text = ""
                             break
-                        public_text = output = messages.response()
+                        public_text = output
                         rows = store.receipt_snapshot(run_id)
                         with observe_read_completion(run_id):
                             binding = store.update(
                                 run_id,
                                 lambda run, _metadata: record_runtime_progress(
-                                    run, rows, turn_id=turn_id
+                                    run, rows, turn_id=turn.turn_id
                                 ),
                                 generation=generation,
                             )
                         progress = binding.run.metadata["xiaox_runtime"]
-                        received_feedback = (progress.get("user_feedback_window") or {}).get("received")
-                        if received_feedback:
-                            public_text = ""  # Never publish the superseded answer.
-                        if (
-                            outcomes.model_unsettled(progress)
-                            or runtime_budget_stop_reason(progress)
-                            or progress.get("waiting_input")
-                            or any(
-                                outcomes.receipt_state(row) in (outcomes.WAITING_STATES | outcomes.ACTIVE_STATES | {"unknown"})
-                                for row in rows
-                            )
-                        ):
+                        action, superseded, hierarchy_feedback = turn.follow_up(
+                            progress, rows, StepOutputs, lambda: _hierarchy_feedback(binding, rows)
+                        )
+                        if superseded:
+                            public_text = ""
+                        if action == "hold":
                             break
-                        if received_feedback:
+                        if action == "resume":
                             # Refresh this thread from durable answers after the native turn closes.
                             goal_feedback = None
                             text = _input_text(
@@ -1696,14 +1406,8 @@ async def run_xiaox_agent(
                                 answers=goal_answers(binding.run),
                             )
                             continue
-                        if hierarchy_feedback := _hierarchy_feedback(binding, rows):
-                            public_text = ""
-                            goal_feedback = await recover_without_review(
-                                output,
-                                rows,
-                                "hierarchy_incomplete",
-                                hierarchy=hierarchy_feedback,
-                            )
+                        if hierarchy_feedback:
+                            goal_feedback = await recover_without_review(output, rows, action, hierarchy=hierarchy_feedback)
                             continue
                         if direct and recovered_read_candidate(rows):
                             public_text = bind_office_links(output, office_files(rows, output))
@@ -1716,31 +1420,34 @@ async def run_xiaox_agent(
                                 requires_host_tool_evidence,
                             )
 
-                            if not rows and binding.context.get("employee_id") and (
-                                conflicts := employee_numeric_conflicts(output)
-                            ):
+                            conflicts = not rows and binding.context.get("employee_id") and employee_numeric_conflicts(output)
+                            missing_file = bool(office_suffix) and all(
+                                row.get("read_only") is True and receipt_read_complete(row) for row in rows
+                            )
+                            needs_evidence = not conflicts and not rows and requires_host_tool_evidence(task)
+                            decision = turn.direct_reply(
+                                bool(conflicts), missing_file, needs_evidence,
+                                needs_evidence and looks_like_raw_sql(task), reserve_retry,
+                            )
+                            if decision in {"correct", "numeric_conflict"}:
                                 public_text = ""
-                                if not reserve_retry():
+                                if decision == "numeric_conflict":
                                     runtime_status = "failed"
-                                    result.update(error_code="numeric_conflict", error="员工答复数值仍不一致，未通过复核。")
+                                    result.update(error_code=decision, error="员工答复数值仍不一致，未通过复核。")
                                     break
                                 goal_feedback = json.dumps({
                                     "status": "needs_work", "error_code": "numeric_conflict",
                                     "feedback": "仅更正答复并完整重发，不要调用工具。" + "".join(conflicts),
                                 }, ensure_ascii=False)
                                 continue
-                            missing_file = office_suffix and all(
-                                row.get("read_only") is True and receipt_read_complete(row) for row in rows
-                            )
-                            needs_evidence = not rows and requires_host_tool_evidence(task)
-                            if needs_evidence and looks_like_raw_sql(task):
+                            if decision == "raw_sql_refused":
                                 result.update(
                                     error_code="raw_sql_refused",
                                     error="当前不开放原始 SQL 执行，已拒绝。",
                                     output="当前不开放原始 SQL 执行或删除数据表；请改用受控业务能力。",
                                 )
                                 break
-                            if (needs_evidence or missing_file) and reserve_retry(evidence=True):
+                            if decision == "request_evidence":
                                 from app.infrastructure.xiaox.tool_schemas import (
                                     EXCEL_EXPORT_HINT,
                                     WORD_DRAFT_HINT,
@@ -1765,7 +1472,7 @@ async def run_xiaox_agent(
                                     ensure_ascii=False,
                                 )
                                 continue
-                            if needs_evidence:
+                            if decision == "tool_evidence_missing":
                                 if is_honest_unavailable_reply(output):
                                     # An admission does not attest to any other model claims.
                                     unavailable = ("capability_not_found", "permission_denied", "未注册")
@@ -1785,56 +1492,20 @@ async def run_xiaox_agent(
                             public_text = plan_delivery.output or ""
                             if plan_delivery.unavailable:
                                 result["plan_unavailable"] = plan_delivery.output
-                        control = binding.metadata[CONTROL_KEY]
-                        channel = (
-                            output_channel(output)
-                            if not structured_plan
-                            and (completion_mode == "business" or requires_actions(control))
-                            else "reply"
-                        )
-                        signature = review_signature(
-                            binding.run,
-                            rows,
-                            plan_delivery.output if plan_delivery is not None else output,
-                        )
-                        unchanged = control.get("last_review_signature") == signature
-                        unchanged_business = (
-                            requires_actions(control)
-                            and control.get("input_revision") == input_revision(binding.run)
-                            and (control.get("repair") or {}).get("preserved_receipts")
-                            == receipt_facts(rows)
-                        )
-                        if channel != "reply" or unchanged or unchanged_business:
-                            # Reply goals include the candidate text in their revision;
-                            # new prose may be valid progress without invoking any tool.
-                            # An independently identified business gap still needs
-                            # a new host receipt, not another wording of the same claim.
+                        if channel := recovery_channel(
+                            turn, binding.run, rows, plan_delivery.output if plan_delivery is not None else output,
+                            business=completion_mode == "business", structured=structured_plan,
+                        ):
                             public_text = ""
                             goal_feedback = await recover_without_review(output, rows, channel)
                             continue
                         review = await review_candidate(output, rows, plan_delivery=plan_delivery)
                         binding = store.get(run_id)
-                        if (
-                            review.get("status") != "needs_work"
-                            or binding.run.metadata[JOB_KEY].get("state") != "needs_work"
-                        ):
+                        feedback = turn.compensation(review, lambda: _compensation_feedback(binding, rows))
+                        if feedback is None:
                             break
-                        goal_feedback = _compensation_feedback(binding, rows)
-                        if goal_feedback is None:
-                            break
-                        goal_feedback = json.dumps(
-                            {
-                                **json.loads(goal_feedback),
-                                "repair_task": binding.metadata[CONTROL_KEY]["repair"],
-                            },
-                            ensure_ascii=False,
-                        )
-                        if not structured_plan:
-                            action_schema = delivery_schema
-                    else:
-                        raise XiaoxBindingError(
-                            "react_repair_budget_exhausted", "原任务修复轮次预算已耗尽，未确认完成"
-                        )
+                        feedback["repair_task"] = binding.metadata[CONTROL_KEY]["repair"]
+                        goal_feedback = json.dumps(feedback, ensure_ascii=False)
                     if runtime_status != "completed":
                         await stop(runtime_status)
 

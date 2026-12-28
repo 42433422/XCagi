@@ -8,7 +8,12 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import ToolCall
 from app.infrastructure.xiaox.binding import XiaoxBindingError
-from tests.test_application.test_xiaox_tools import _invoke, official_customers_output
+from tests.test_application.test_xiaox_tools import (
+    _action_args,
+    _customer_query,
+    _execute,
+    official_customers_output,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 from tests.test_application.test_xiaox_tools import trusted_actor as trusted_actor
 
@@ -18,24 +23,22 @@ def _waiting_write(state):
         state.run.run_id,
         lambda run, _metadata: run.metadata.update(ai_cost_budget_units=10),
     )
-    return _invoke(
-        state.bridge,
-        state.grant.mcp_token,
-        "execute_action",
-        {
-            "call_id": "original-write",
-            "tool_id": "customers",
-            "action": "create",
-            "params": {"unit_name": "handoff-fixture"},
-        },
-    )
+    args = _action_args("customers", "create", {"unit_name": "handoff-fixture"})
+    receipt = _execute(state, args, call_id="original-write")
+    return state.store.repository.get(receipt["run_id"])
+
+
+def _revoked_snapshot(state):
+    state.store.close(state.run.run_id, "interrupted")
+    before = state.store.get(state.run.run_id)
+    snapshot = state.store.receipt_snapshot(state.run.run_id)[0]
+    return before, snapshot, state.store.get(state.run.run_id)
 
 
 @pytest.mark.parametrize("change", ["params", "node_id", "depends_on", "extra_node"])
 def test_unknown_receipt_still_requires_original_operation_binding(bridge_setup, change):
     state = bridge_setup
-    receipt = _waiting_write(state)
-    child = state.store.repository.get(receipt["run_id"])
+    child = _waiting_write(state)
     node = child.metadata["plan"]["nodes"][0]
     if change == "params":
         node["params"] = child.steps[0].params = {"unit_name": "different-operation"}
@@ -62,8 +65,7 @@ def test_cancelled_write_with_missing_effect_ack_keeps_original_reservation(
     bridge_setup, record_status
 ):
     state = bridge_setup
-    receipt = _waiting_write(state)
-    child = state.store.repository.get(receipt["run_id"])
+    child = _waiting_write(state)
     # A persisted dispatched attempt plus a cancellation is not a no-effect
     # receipt, even when an older snapshot lacks explicit reconciliation flags.
     step = child.steps[0]
@@ -82,14 +84,11 @@ def test_cancelled_write_with_missing_effect_ack_keeps_original_reservation(
     )
     child.status = "cancelled"
     state.store.repository.save(child)
-    state.store.close(state.run.run_id, "interrupted")
-    before = state.store.get(state.run.run_id)
-    snapshot = state.store.receipt_snapshot(state.run.run_id)[0]
+    before, snapshot, current = _revoked_snapshot(state)
 
     assert snapshot["receipt"]["status"] == "unknown"
     assert snapshot["receipt"]["reconciliation_required"] is True
     assert snapshot["receipt"]["retryable"] is False
-    current = state.store.get(state.run.run_id)
     assert current.run.metadata["reserved_cost_units"] == before.run.metadata["reserved_cost_units"]
     assert snapshot["reservation_state"] == "held"
     assert current.run.metadata["non_retryable"] is True
@@ -103,8 +102,7 @@ def test_cancelled_write_with_missing_effect_ack_keeps_original_reservation(
 
 def test_cancellation_before_dispatch_can_settle_without_claiming_an_effect(bridge_setup):
     state = bridge_setup
-    receipt = _waiting_write(state)
-    child = state.store.repository.get(receipt["run_id"])
+    child = _waiting_write(state)
     state.bridge.orchestrator._mark_controlled(child, "cancel", requested_by=child.user_id)
     state.store.repository.save(child)
 
@@ -130,17 +128,7 @@ def test_revoked_coordinator_can_record_original_late_fact_without_regaining_aut
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", read
     )
-    receipt = _invoke(
-        state.bridge,
-        state.grant.mcp_token,
-        "execute_action",
-        {
-            "call_id": "original-read",
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "lookup"},
-        },
-    )
+    receipt = _customer_query(state.bridge, state.grant, "lookup", call_id="original-read")
     assert receipt["verified"] is True
     # The tool response adds the call ID and current SDK feedback; late-fact recovery preserves
     # the original SQL operation receipt, not that ephemeral presentation.
@@ -158,10 +146,7 @@ def test_revoked_coordinator_can_record_original_late_fact_without_regaining_aut
         run.metadata["reserved_cost_units"] = 10
 
     state.store.update(state.run.run_id, lost_ack)
-    state.store.close(state.run.run_id, "interrupted")
-    before = state.store.get(state.run.run_id)
-    snapshot = state.store.receipt_snapshot(state.run.run_id)[0]
-    current = state.store.get(state.run.run_id)
+    before, snapshot, current = _revoked_snapshot(state)
 
     assert snapshot["receipt"] == receipt
     assert snapshot["reservation_state"] == "settled"

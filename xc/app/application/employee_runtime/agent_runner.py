@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from collections.abc import Callable
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
+
+from xcagi_core import clone_contract, employee_action_bindings, employee_thread_context
 
 from app.application.tool_execution_deadline import (
     invocation_deadline,
     remaining_invocation_seconds,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.path_io.json_records import canonical_digest
 
 logger = logging.getLogger(__name__)
 
@@ -79,13 +80,7 @@ def _xiaox_employee_tool_scope(
 
     from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
 
-    canonical = build_tool_specs_v2()
-    aliases = {
-        "business_db_read": ("business_db", "read"),
-        "business_db_write": ("business_db", "write"),
-        "excel_schema_understand": ("excel_analysis", "structure"),
-    }
-    bindings: dict[tuple[str, str], tuple[str, Any, bool]] = {}
+    contracts = []
     for tool in tools:
         function = tool.get("function") if isinstance(tool, dict) else None
         if not isinstance(function, dict):
@@ -94,7 +89,7 @@ def _xiaox_employee_tool_scope(
         schema = function.get("parameters")
         if not isinstance(name, str) or not name or not isinstance(schema, dict):
             raise ValueError("员工工具缺少明确的名称或参数契约")
-        schema = deepcopy(schema)
+        schema = clone_contract(schema)
         properties = schema.get("properties", {})
         if schema.get("type", "object") != "object" or not isinstance(properties, dict):
             raise ValueError(f"员工工具 {name} 的参数契约无法映射")
@@ -103,69 +98,22 @@ def _xiaox_employee_tool_scope(
         except SchemaError as exc:
             raise ValueError(f"员工工具 {name} 的参数契约无效") from exc
         validator = Draft202012Validator(schema, registry=Registry())
-        has_action = "action" in properties
-        if name == "execute_erp_capability":
-            branches = schema.get("anyOf")
-            if not isinstance(branches, list) or not branches:
-                raise ValueError("员工能力投影缺少具体动作")
-            keys = []
-            for branch in branches:
-                fields = branch.get("properties") if isinstance(branch, dict) else None
-                if not isinstance(fields, dict):
-                    raise ValueError("员工能力投影缺少明确身份")
-                identity = []
-                for field in ("tool_id", "action"):
-                    descriptor = fields.get(field)
-                    values = descriptor.get("enum") if isinstance(descriptor, dict) else None
-                    if (
-                        not isinstance(values, list)
-                        or len(values) != 1
-                        or not isinstance(values[0], str)
-                    ):
-                        raise ValueError("员工能力投影身份必须唯一")
-                    identity.append(values[0])
-                keys.append(tuple(identity))
-        elif name in aliases:
-            if has_action:
-                raise ValueError(f"员工工具 {name} 的固定动作不能被参数覆盖")
-            keys = [aliases[name]]
-        else:
-            candidates = {
-                (spec.tool_id, spec.action) for spec in canonical.values() if spec.tool_id == name
-            }
-            if has_action:
-                action_schema = properties["action"]
-                if not isinstance(action_schema, dict):
-                    raise ValueError(f"员工工具 {name} 的动作契约无效")
-                actions = (
-                    [action_schema["const"]]
-                    if "const" in action_schema
-                    else action_schema.get("enum")
-                )
-                if (
-                    not isinstance(actions, list)
-                    or not actions
-                    or any(not isinstance(action, str) or not action for action in actions)
-                ):
-                    raise ValueError(f"员工工具 {name} 必须声明有限且明确的动作")
-                keys = [(name, action) for action in actions]
-                if not set(keys).issubset(candidates):
-                    raise ValueError(f"员工工具 {name} 含未登记的动作")
-            elif len(candidates) == 1:
-                keys = list(candidates)
-            else:
-                raise ValueError(f"员工工具 {name} 无法映射到唯一的登记动作")
-        for key in keys:
-            if key not in canonical or key in bindings:
-                raise ValueError(f"员工工具 {name} 的动作映射缺失或不唯一")
-            bindings[key] = (name, validator, has_action)
+        contracts.append((name, validator, "action" in properties))
+
+    bindings = {
+        key: contracts[index]
+        for key, index in employee_action_bindings(
+            list(build_tool_specs_v2()),
+            [(name, validator.schema) for name, validator, _ in contracts],
+        )
+    }
 
     def check(tool_id: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
         binding = bindings.get((tool_id, action))
         if binding is None or not isinstance(params, dict):
             return {"ok": False, "reason": "工具动作不在员工授权范围内"}
         name, validator, has_action = binding
-        arguments = deepcopy(params)
+        arguments = clone_contract(params)
         if name == "execute_erp_capability":
             arguments = {"tool_id": tool_id, "action": action, "params": arguments}
         else:
@@ -187,33 +135,9 @@ def _xiaox_employee_tool_scope(
 
 
 def _employee_runtime_context(
-    employee_id: str,
-    runtime_context: dict[str, Any] | None,
-    workspace_root: str | None,
+    employee_id: str, runtime_context: dict[str, Any] | None, workspace_root: str | None
 ) -> dict[str, Any]:
-    """Use only host context for identity and stable request correlation."""
-    import hashlib
-
-    context = dict(runtime_context or {})
-    context.update(employee_id=employee_id, source="employee_runtime")
-    if workspace_root is not None:
-        context["workspace_root"] = workspace_root
-    node = context.get("step_id") or context.get("node_id")
-    if node and context.get("run_id"):
-        # StepExecution supplies its current durable run, which is this nested
-        # employee runtime's immediate parent. The gateway verifies ownership.
-        context["parent_run_id"] = context["run_id"]
-    if context.get("parent_run_id") and node:
-        identity = [context["parent_run_id"], employee_id, node]
-        context["turn_id"] = (
-            "employee_"
-            + hashlib.sha256(
-                json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-    elif not context.get("turn_id") and context.get("client_request_id"):
-        context["turn_id"] = context["client_request_id"]
-    return context
+    return employee_thread_context(runtime_context or {}, employee_id, canonical_digest, workspace_root)
 
 
 def default_employee_tools() -> list[dict[str, Any]]:
@@ -222,16 +146,14 @@ def default_employee_tools() -> list[dict[str, Any]]:
         from app.application.tools.workflow import get_workflow_tool_registry
         from app.mod_sdk.employee_tool_registry import is_employee_tool
 
-        reg = get_workflow_tool_registry() or []
-        out: list[dict[str, Any]] = []
-        for spec in reg:
-            name = ""
-            if isinstance(spec, dict):
-                name = str((spec.get("function") or {}).get("name") or "")
-            if name and is_employee_tool(name):
-                continue
-            out.append(spec)
-        return out
+        # Filter ERP before projection. Legacy packs can also expose standalone aliases.
+        registry = get_workflow_tool_registry(exclude_tools={"employee"}) or []
+        return [
+            spec for spec in registry
+            if not isinstance(spec, dict)
+            or not (name := str((spec.get("function") or {}).get("name") or ""))
+            or not is_employee_tool(name)
+        ]
     except RECOVERABLE_ERRORS:
         logger.debug("default_employee_tools fallback to empty", exc_info=True)
         return []

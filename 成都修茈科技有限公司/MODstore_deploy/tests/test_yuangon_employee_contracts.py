@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import zipfile
 from pathlib import Path
 
@@ -98,8 +99,19 @@ def test_all_yuangon_employees_are_explicit_and_complete():
             }
 
 
-def test_yuangon_dependency_graph_is_acyclic(monkeypatch):
+@pytest.fixture
+def host_employee_runtime(monkeypatch):
+    # MODstore's autonomy delegate may leave lightweight namespaces in this worker.
+    # Exercise the real host initializers and restore the delegate after the test.
     monkeypatch.syspath_prepend(str(HOST_ROOT))
+    for name in ("app", "app.application", "app.application.employee_runtime"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    import app.application
+
+    assert Path(app.application.__file__).resolve() == HOST_ROOT / "app/application/__init__.py"
+
+
+def test_yuangon_dependency_graph_is_acyclic(monkeypatch, host_employee_runtime):
     from app.application.employee_runtime import orchestrator
     from app.domain.employee.collaboration_graph import CollaborationGraph
 
@@ -154,8 +166,7 @@ def test_yuangon_dependency_graph_is_acyclic(monkeypatch):
     assert rejected.value.code == "employee_dependency_cycle"
 
 
-def test_duty_context_rejects_an_untrusted_owner(monkeypatch):
-    monkeypatch.syspath_prepend(str(HOST_ROOT))
+def test_duty_context_rejects_an_untrusted_owner(monkeypatch, host_employee_runtime):
     from app.application.employee_runtime import management_skills
 
     source = _employees()["top-architect"]

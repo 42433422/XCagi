@@ -69,9 +69,7 @@ _INSTRUCTIONS = (
     "不能用一轮模型结束或文件名字符串宣称业务完成。"
     "回答查询结果时先对齐用户原问题并直接算出最终结论（如哪个多、差值、占比），不把加减法或换算留给用户；"
     "若能力目录确无对应数据源，直接说明未接入该数据源、无法查询，不反复重试检索。"
-    "用户点名要求某个员工、专家或岗位（如 XC智能会计）回答或干活时，必须先用 capability_search 查找该员工或 employee.execute 契约，"
-    '并用 execute_action 实际委派（tool_id="employee", action="execute", params={"employee_id": 员工包ID, "task": 用户的具体问题}），拿到真实执行回执后再转述结果；'
-    "禁止不经委派就以该员工名义回答、冒称员工口吻代答，也禁止未检索就声称目录里没有该员工。"
+    "点名员工时必须用真实 employee_id 委派，禁止代答或未检索就声称目录里没有该员工。"
 )
 
 
@@ -524,10 +522,16 @@ def _run_runtime_chat(
 
 
 EMPLOYEE_DELEGATION_RULE = (
-    '点名员工、专家或岗位时先单独调用 capability_describe(tool_id="employee", action="execute")，成功后再调用 '
-    'execute_action(tool_id="employee", action="execute", params={"employee_id": 员工包ID或确切名称（如 XC智能会计）, "task": 具体业务问题、完整数据、约束与交付要求})。'
-    "不要转发要求调用员工本人的调度指令。contract_not_published 表示须先补调 describe 再重试，不代表未安装。"
-    "禁止仅输出目标声明或冒充该员工代答。按真实回执转述，只有明确提示未安装才修正ID重试或说明。"
+    "点名员工或岗位（如 XC智能会计）必须实际委派；未点名时自主判断是否需要专长或多个独立成果。"
+    "选人用 capability_search(employees_only=true)，按 employees 的岗位、职责和可用动作选人，"
+    "只用返回的 employee_id；只有执行权时按用户点名的确切名称委派。已绑定原派工时不重选。"
+    "复用 employee_execution_contract，缺少契约或 contract_not_published 时先 capability_describe。"
+    '通过 execute_action(tool_id="employee",action="execute",params={"employee_id":员工ID,"task":具体任务})'
+    "提供所需数据、约束和验收条件，不转发调度指令。禁止仅输出目标声明或冒充该员工代答。"
+    "协作时在同一调用的 params.input.assignments 列出全部任务。每项给唯一的 task_id、受派员工 employee_id、"
+    "objective 和直接依赖 depends_on。独立读取不设依赖，由宿主在权限、预算和并发限制内并行。"
+    "已有层级计划需追加时用 task_plan_revise(append_employees=true)，只增新员工叶节点，按 goal_node_id 执行。"
+    "用 task_evidence(call_ids=原调用列表)汇总多个员工回执，按原依赖等待、核验再答复；待审批或未知结果不重复派工。"
 )
 
 

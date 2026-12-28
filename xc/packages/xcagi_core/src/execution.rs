@@ -160,3 +160,96 @@ pub fn catalog_receipt_matches(row: &crate::verification::Row<'_>) -> pyo3::PyRe
         && !dict_field!(row, "error").is_truthy()?
         && !dict_field!(row, "error_code").is_truthy()?)
 }
+
+// Codex RetryOn caps transient attempts. XCAGI also distinguishes a deferred
+// admission (safe to request later) from an uncertain effect (never replay).
+pub const DEFERRED: [&str; 4] = [
+    "tool_rate_limited",
+    "tool_rate_limit_backend_unavailable",
+    "tool_concurrency_limited",
+    "tool_circuit_open",
+];
+
+#[cfg(feature = "python")]
+pub(crate) use workflow::register;
+
+#[cfg(feature = "python")]
+mod workflow {
+    use super::DEFERRED;
+    use crate::{
+        outcomes::{execution_outcome, message},
+        queue,
+    };
+    use pyo3::{
+        exceptions::{PyBaseException, PyConnectionError, PyTimeoutError},
+        prelude::*,
+        types::{PyBool, PyDict, PyFrozenSet},
+    };
+
+    type Receipt<'py> = (Bound<'py, PyDict>, Vec<String>, bool, bool, bool);
+
+    /// Run within the existing workflow gate. The host owns Python tool I/O,
+    /// normalization and exception boundaries, never a second retry loop.
+    #[pyfunction]
+    fn workflow_attempts<'py>(
+        idempotent: bool,
+        retries: i64,
+        dispatch: &Bound<'py, PyAny>,
+        envelopes: &Bound<'py, PyAny>,
+    ) -> PyResult<Receipt<'py>> {
+        let py = dispatch.py();
+        let mut errors = vec![];
+        let mut output = PyDict::new(py);
+        let mut retryable = idempotent;
+        let mut deferred = false;
+        let mut unknown = false;
+        let mut remaining = if idempotent { retries } else { 0 };
+        while remaining >= 0 {
+            let reply = dispatch.call0()?;
+            if reply.is_instance_of::<PyBaseException>() {
+                errors.push(reply.str()?.extract()?);
+                retryable &= reply.is_instance_of::<PyConnectionError>()
+                    || reply.is_instance_of::<PyTimeoutError>();
+            } else {
+                output = reply.cast_into::<PyDict>()?;
+                let (_, pending, _, reconcile) =
+                    execution_outcome(&envelopes.call1((&output,))?, true, false)?;
+                unknown = reconcile;
+                let requested = dict_field!(&output, "retryable");
+                retryable &= !unknown && !requested.is(PyBool::new(py, false));
+                if dict_field!(&output, "success").is(PyBool::new(py, true)) {
+                    break;
+                }
+                errors.push(message(&output, &["message", "error"], "未知错误")?);
+                let code = message(&output, &["error_code"], "")?;
+                if unknown || !pending.is_empty() {
+                    retryable = false;
+                } else if DEFERRED.contains(&code.as_str()) {
+                    deferred = true;
+                    retryable = requested.is(PyBool::new(py, true));
+                    break;
+                } else {
+                    retryable &= queue::RETRYABLE.contains(&code.as_str());
+                }
+            }
+            if !retryable {
+                break;
+            }
+            remaining -= 1;
+        }
+        Ok((output, errors, retryable, deferred, unknown))
+    }
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        let local = queue::RETRYABLE.into_iter().chain(DEFERRED).chain([
+            "invalid_params",
+            "business_rule",
+            "dependency_failed",
+            "tool_bad_request",
+            "tool_not_found",
+            "tool_unavailable",
+        ]);
+        m.add("WORKFLOW_LOCAL_FAILURES", PyFrozenSet::new(m.py(), local)?)?;
+        m.add_function(wrap_pyfunction!(workflow_attempts, m)?)
+    }
+}

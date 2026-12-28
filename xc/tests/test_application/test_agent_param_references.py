@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator.param_references import (
     UNRESOLVED_CODE,
+    host_reference_params,
     resolve_references,
     unresolved_placeholders,
     validate_plan_references,
@@ -27,10 +28,6 @@ PRODUCT_ROW = {"id": 7, "name": "交付闭环升级标记产品-UP-20260930-OLD-
     "fault", ["forward", "unknown", "malformed", "duplicate", "outer", "other_action"]
 )
 def test_employee_chain_deferral_never_hides_invalid_or_host_references(fault):
-    from app.application.agent_orchestrator.param_references import (
-        host_reference_params,
-        unresolved_placeholders,
-    )
     from tests.fixtures.employee_business_chain import business_plan
 
     params = {
@@ -88,7 +85,6 @@ def test_ambiguous_reference_carries_rows_for_clarification():
 
 def test_runtime_ambiguity_inserts_clarify_before_write():
     from app.application.agent_orchestrator.clarification import pause_for_ambiguous_target
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
     run = AgentRun(user_id="u", message="改价", status="running")
     step = AgentStep(
@@ -99,23 +95,7 @@ def test_runtime_ambiguity_inserts_clarify_before_write():
         risk="high",
     )
     run.steps = [step]
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id="p",
-            intent="改价",
-            todo_steps=[],
-            nodes=[
-                WorkflowNode(
-                    node_id="write1",
-                    tool_id="business_db",
-                    action="write",
-                    params=step.params,
-                    risk="high",
-                )
-            ],
-            risk_level="high",
-        )
-    )
+    run.metadata["plan"] = _snapshot_plan(run.steps, plan_id="p", intent="改价", risk_level="high")
 
     paused = pause_for_ambiguous_target(
         run,
@@ -157,9 +137,26 @@ def _orchestrator():
     return AgentOrchestrator(repository=repo, tool_executor=executor), executor
 
 
-def _run(product_rows: list[dict]) -> AgentRun:
+def _snapshot_plan(steps, *, plan_id, intent, risk_level="low"):
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
+    nodes = [
+        WorkflowNode(
+            node_id=step.node_id,
+            tool_id=step.tool_id,
+            action=step.action,
+            params=dict(step.params),
+            risk=step.risk,
+            idempotent=step.idempotent,
+            description=step.description,
+            depends_on=list(step.depends_on),
+        )
+        for step in steps
+    ]
+    return plan_to_dict(PlanGraph(plan_id=plan_id, intent=intent, nodes=nodes, risk_level=risk_level))
+
+
+def _run(product_rows: list[dict]) -> AgentRun:
     run = AgentRun(user_id="u1", message="卖给验收单位 1个，从库存出库发货")
     run.metadata.update(cost_units_total=0, ai_cost_units_total=0)
     query = AgentStep(
@@ -185,26 +182,9 @@ def _run(product_rows: list[dict]) -> AgentRun:
         },
     )
     run.steps = [query, stock_out]
-    plan = PlanGraph(
-        plan_id="reference-test",
-        intent="inventory_out",
-        nodes=[
-            WorkflowNode(
-                node_id=step.node_id,
-                tool_id=step.tool_id,
-                action=step.action,
-                params=dict(step.params),
-                risk=step.risk,
-                idempotent=step.idempotent,
-                description=step.description,
-                depends_on=list(step.depends_on),
-            )
-            for step in run.steps
-        ],
-    )
-    run.plan_id = plan.plan_id
-    run.intent = plan.intent
-    run.metadata["plan"] = plan_to_dict(plan)
+    run.plan_id = "reference-test"
+    run.intent = "inventory_out"
+    run.metadata["plan"] = _snapshot_plan(run.steps, plan_id=run.plan_id, intent=run.intent)
     return run
 
 
@@ -380,26 +360,7 @@ def test_downstream_reference_refusal_blocks_replay_of_completed_stock_out(
             depends_on=["stock_out"],
         )
     )
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
-
-    plan = PlanGraph(
-        plan_id=run.plan_id,
-        intent=run.intent,
-        nodes=[
-            WorkflowNode(
-                node_id=step.node_id,
-                tool_id=step.tool_id,
-                action=step.action,
-                params=dict(step.params),
-                risk=step.risk,
-                idempotent=step.idempotent,
-                description=step.description,
-                depends_on=list(step.depends_on),
-            )
-            for step in run.steps
-        ],
-    )
-    run.metadata["plan"] = plan_to_dict(plan)
+    run.metadata["plan"] = _snapshot_plan(run.steps, plan_id=run.plan_id, intent=run.intent)
     orchestrator._execute_ready_steps(run, runtime_context={})
     assert run.status == (
         "blocked" if stored_idempotent or invalid_index else "failed"
@@ -477,8 +438,6 @@ def test_typed_employee_rows_receive_complete_result_without_scalar_narrowing():
     ids=["one", "padded", "large", "unicode", "oversize", "oversize-zero"],
 )
 def test_unusable_index_is_refused_before_dispatch_and_during_replay(index):
-    from app.application.agent_orchestrator.param_references import validate_plan_references
-
     template = "{{lookup.data[" + index + "].id}}"
     params = {"rows": [{"id": template, "label": "客户 " + template}]}
     assert validate_plan_references(params, {"lookup"}) == "参数引用路径无效"
@@ -489,8 +448,6 @@ def test_unusable_index_is_refused_before_dispatch_and_during_replay(index):
 
 
 def test_zero_index_still_requires_a_unique_row():
-    from app.application.agent_orchestrator.param_references import validate_plan_references
-
     params = {"id": "{{lookup.rows[0].id}}"}
     assert validate_plan_references(params, {"lookup"}) is None
     problems, ambiguous = [], []

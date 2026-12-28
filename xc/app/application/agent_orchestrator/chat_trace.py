@@ -6,6 +6,8 @@ import copy
 import logging
 from typing import Any
 
+from xcagi_core import has_user_memory_marker
+
 from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -30,22 +32,10 @@ from .trace_artifacts import _iter_explicit_artifact_payloads as _iter_explicit_
 from .trace_artifacts import _iter_inferred_artifacts as _iter_inferred_artifacts
 from .trace_artifacts import _mime_from_document_name as _mime_from_document_name
 from .trace_artifacts import _refresh_artifact_metadata as _refresh_artifact_metadata
-from .trace_memory import (
-    _append_memory_references_to_final_output as _append_memory_references_to_final_output,
-)
-from .trace_memory import _append_memory_references_to_run as _append_memory_references_to_run
-from .trace_memory import _extract_memory_references as _extract_memory_references
-from .trace_memory import _first_list_value as _first_list_value
-from .trace_memory import _has_user_memory_marker as _has_user_memory_marker
-from .trace_memory import _iter_memory_payloads as _iter_memory_payloads
-from .trace_memory import _memory_reference_from_payload as _memory_reference_from_payload
-from .trace_memory import _memory_reference_signature as _memory_reference_signature
-from .trace_memory import _refresh_memory_metadata as _refresh_memory_metadata
 from .trace_model_usage import ModelUsageRecorder
 from .trace_model_usage import _extract_llm_calls as _extract_llm_calls
 from .trace_model_usage import _iter_llm_trace_payloads as _iter_llm_trace_payloads
 from .trace_model_usage import _llm_call_from_trace as _llm_call_from_trace
-from .trace_model_usage import _llm_call_signature as _llm_call_signature
 from .trace_model_usage import _record_llm_usage_entry as _record_llm_usage_entry
 from .trace_payloads import _MAX_TRACE_DICT_ITEMS as _MAX_TRACE_DICT_ITEMS
 from .trace_payloads import _MAX_TRACE_LIST_ITEMS as _MAX_TRACE_LIST_ITEMS
@@ -60,18 +50,32 @@ from .trace_payloads import _payload_status as _payload_status
 from .trace_payloads import _resolved_user_id as _resolved_user_id
 from .trace_payloads import _trace_safe_value as _trace_safe_value
 from .trace_recording import TraceRecorder
-from .trace_retrieval import (
+from .trace_recording import (
+    _append_memory_references_to_final_output as _append_memory_references_to_final_output,
+)
+from .trace_recording import _append_memory_references_to_run as _append_memory_references_to_run
+from .trace_recording import (
     _append_retrieval_calls_to_final_output as _append_retrieval_calls_to_final_output,
 )
-from .trace_retrieval import _append_retrieval_calls_to_run as _append_retrieval_calls_to_run
-from .trace_retrieval import _extract_retrieval_calls as _extract_retrieval_calls
-from .trace_retrieval import _iter_retrieval_payloads as _iter_retrieval_payloads
-from .trace_retrieval import _refresh_retrieval_metadata as _refresh_retrieval_metadata
-from .trace_retrieval import _retrieval_call_from_payload as _retrieval_call_from_payload
-from .trace_retrieval import _retrieval_signature as _retrieval_signature
+from .trace_recording import _append_retrieval_calls_to_run as _append_retrieval_calls_to_run
+from .trace_recording import _extract_memory_references as _extract_memory_references
+from .trace_recording import _extract_retrieval_calls as _extract_retrieval_calls
+from .trace_recording import _first_list_value as _first_list_value
+from .trace_recording import _iter_memory_payloads as _iter_memory_payloads
+from .trace_recording import _iter_retrieval_payloads as _iter_retrieval_payloads
+from .trace_recording import _memory_reference_from_payload as _memory_reference_from_payload
+from .trace_recording import _memory_reference_signature as _memory_reference_signature
+from .trace_recording import _refresh_memory_metadata as _refresh_memory_metadata
+from .trace_recording import _refresh_retrieval_metadata as _refresh_retrieval_metadata
+from .trace_recording import _retrieval_call_from_payload as _retrieval_call_from_payload
+from .trace_recording import _retrieval_signature as _retrieval_signature
 from .trace_runs import TraceRunService
 
 logger = logging.getLogger(__name__)
+
+
+def _has_user_memory_marker(item: dict[str, Any]) -> bool:
+    return has_user_memory_marker(item)
 
 
 def _model_usage() -> ModelUsageRecorder:

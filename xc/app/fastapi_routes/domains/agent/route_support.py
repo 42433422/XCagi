@@ -12,6 +12,7 @@ from typing import Any, TypeVar, cast
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from xcagi_core import model_unsettled
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import issue_approval_grant
@@ -637,14 +638,7 @@ def control_xiaox_run(
             # records input and validates its original queue/phase under the SQL lock.
             if run.status in {"completed", "cancelled", "rejected"}:
                 raise XiaoxBindingError("run_inactive", "终态任务不能恢复；重新执行业务请提交新任务")
-            if (
-                requires_retry_reconciliation(run)
-                or binding.metadata.get("model_reconciliation_required")
-                or any(
-                    call.get("state") in {"reserved", "unknown"}
-                    for call in (binding.metadata.get("model_requests") or {}).values()
-                )
-            ):
+            if requires_retry_reconciliation(run) or model_unsettled(binding.metadata):
                 raise XiaoxBindingError("reconciliation_required", "原任务结果尚需核对，不能续跑")
             rows = store.receipt_snapshot(run.run_id)
             if any(row.get("state") in {"unknown", "claimed"} for row in rows):

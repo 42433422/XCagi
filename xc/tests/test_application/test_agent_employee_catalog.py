@@ -84,3 +84,43 @@ def test_rank_available_employees_matches_accountant_name(agent_and_direct_packs
     rows = [{"employee_id": "xc-smart-accountant", "label": "XC智能会计", "description": "会计与税务问答"}]
     assert capability_catalog.rank_available_employees("XC智能会计", rows)[0]["employee_id"] == "xc-smart-accountant"
     assert capability_catalog.rank_available_employees("会计", rows)[0]["employee_id"] == "xc-smart-accountant"
+    rows[0]["department"] = "财务部"
+    assert capability_catalog.rank_available_employees("财务部", rows) == rows
+
+
+def test_model_employee_search_and_assignment_recheck_live_roster(
+    agent_and_direct_packs, trusted_actor, monkeypatch, tmp_path
+):
+    from tests.test_application.test_xiaox_tools import _make_bridge, binding_error
+
+    setup = _make_bridge(
+        trusted_actor, monkeypatch, tmp_path, kind="write", customer_names=(), extra_permissions=PERMS
+    )
+    call, token = setup.bridge.invoke, setup.grant.mcp_token
+    query = {"employees_only": True, "limit": 1}
+    first = call(token, "capability_search", query)
+    assert first["capabilities"] == first["desktop_navigation"] == []
+    assert first["employee_total"] == 2 and first["employee_next_offset"] == 1
+    second = call(token, "capability_search", {**query, "offset": first["employee_next_offset"]})
+    assert second["employee_next_offset"] is None
+    reader, lead = (page["employees"][0]["employee_id"] for page in (first, second))
+    assert (reader, lead) == ("csv-full-read-employee", "xc-smart-accountant")
+    spec = first["employee_execution_contract"]
+    assert spec["schema_digest"] == second["employee_execution_contract"]["schema_digest"]
+    rows = [
+        {"task_id": "tax", "employee_id": lead, "objective": "查核税率"},
+        {"task_id": "read", "employee_id": reader, "objective": "核对数据"},
+    ]
+    params = {"employee_id": lead, "task": "汇总", "input": {"assignments": rows}}
+    source = agent_and_direct_packs.pop(reader)
+    with binding_error("permission_denied"):
+        call(token, "execute_action", {"tool_id": "employee", "action": "execute", "params": params})
+    assert not setup.store.get(setup.run.run_id).metadata.get("calls")
+    agent_and_direct_packs[reader] = source
+    dispatched = []
+    monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", dispatched.append)
+    call(token, "execute_action", {"tool_id": "employee", "action": "execute", "params": params})
+    (saved,) = setup.store.get(setup.run.run_id).metadata["calls"].values()
+    child = setup.store.repository.get(saved["child_run_id"])
+    assert child.metadata["plan"]["nodes"][0]["params"] == params
+    assert child.metadata["runtime_context"]["parent_run_id"] == setup.run.run_id

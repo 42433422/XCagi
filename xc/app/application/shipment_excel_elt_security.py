@@ -312,7 +312,7 @@ def _windows_open_relative(
         if status & 0xFFFFFFFF == 0xC000050B:
             raise ShipmentEltPathError("output path contains a reparse point")
         win_error = int(ntdll.RtlNtStatusToDosError(status))
-        raise OSError(win_error, ctypes.FormatError(win_error), name)
+        raise OSError(0, ctypes.FormatError(win_error), name, win_error)
     raw_handle = int(result.value)
     return _windows_wrap_handle(raw_handle, fd_flags)
 

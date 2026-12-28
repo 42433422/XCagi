@@ -114,17 +114,19 @@ def test_single_table_owner_and_legacy_column_round_trip(monkeypatch, tmp_path, 
     def upgrade():
         if upgrade_path == "alembic":
             command.stamp(config, "20261207_enterprise_solutions")
-            command.upgrade(config, "20261216_unified_models")
+            command.upgrade(config, "20261227_catalog_category")
         else:
             base.init_db()
 
     with factory.begin() as session:
+        session.add(catalog.CatalogItem(id=1, pkg_id="test", version="1", name="demo"))
         session.add(models.User(id=1, username="fixture", password_hash="unused"))
         session.add(
             models.KnowledgeCollection(id=1, name="fixture", owner_kind="user", owner_id="1")
         )
     with engine.begin() as conn:
         for table, columns in (
+            ("catalog_items", ("mod_category",)),
             ("users", ("avatar_path", "avatar_version")),
             (
                 "knowledge_collections",
@@ -136,6 +138,9 @@ def test_single_table_owner_and_legacy_column_round_trip(monkeypatch, tmp_path, 
     upgrade()
     with factory.begin() as session:
         user = session.get(models.User, 1)
+        item = session.get(catalog.CatalogItem, 1)
+        assert item.mod_category == ""
+        item.mod_category = "system"
         assert (user.avatar_path, user.avatar_version) == ("", 0)
         user.avatar_path, user.avatar_version = "demo.png", 2
         collection = session.get(models.KnowledgeCollection, 1)
@@ -145,6 +150,7 @@ def test_single_table_owner_and_legacy_column_round_trip(monkeypatch, tmp_path, 
     upgrade()
     with factory() as session:
         user = session.get(models.User, 1)
+        assert session.get(catalog.CatalogItem, 1).mod_category == "system"
         assert (user.avatar_path, user.avatar_version) == ("demo.png", 2)
         collection = session.get(models.KnowledgeCollection, 1)
         assert (collection.embedding_provider, collection.embedding_source) == (

@@ -89,9 +89,20 @@ def _ledger(setup, child):
     return copy.deepcopy(setup.store.repository.get(child.run_id).metadata["strategy_candidates"])
 
 
-def test_candidate_tool_is_discovered_on_original_bridge(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, _, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+@pytest.fixture
+def failed_query(bridge_setup, monkeypatch):
+    return bridge_setup, *_failed_native_child(bridge_setup, monkeypatch)
+
+
+@pytest.fixture
+def reviewed_query(failed_query):
+    setup, _, args, *_ = failed_query
+    _propose(setup, _batch(setup, [_candidate(args)]))
+    return failed_query
+
+
+def test_candidate_tool_is_discovered_on_original_bridge(failed_query):
+    setup, child, _, dispatched, notifications = failed_query
     before = setup.store.repository.get(child.run_id).to_dict()
     tools = {tool.name: tool for tool in setup.bridge.list_tool_definitions(setup.grant.mcp_token)}
     assert "propose_task_strategies" in tools
@@ -103,11 +114,8 @@ def test_candidate_tool_is_discovered_on_original_bridge(bridge_setup, monkeypat
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_two_candidates_select_one_then_reopen_original_sql_and_execute_once(
-    bridge_setup, monkeypatch
-):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_two_candidates_select_one_then_reopen_original_sql_and_execute_once(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     old_receipt = child.tool_calls[0].to_dict()
     proposal = _batch(setup, [_candidate(args), _candidate(args, "path-b", keyword="directory")])
     result = _propose(setup, proposal)
@@ -161,9 +169,8 @@ def test_two_candidates_select_one_then_reopen_original_sql_and_execute_once(
     assert len(fresh.get(child.run_id).metadata["plan_revision"]["history"]) == 1
 
 
-def test_renaming_nodes_does_not_create_a_second_strategy(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_renaming_nodes_does_not_create_a_second_strategy(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     result = _propose(
         setup, _batch(setup, [_candidate(args), _candidate(args, "copy", rename=True)])
     )
@@ -185,11 +192,8 @@ def test_renaming_nodes_does_not_create_a_second_strategy(bridge_setup, monkeypa
         ("risk", "revision_policy_mismatch"),
     ],
 )
-def test_bad_candidate_is_archived_without_changing_original_task(
-    bridge_setup, monkeypatch, defect, code
-):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_bad_candidate_is_archived_without_changing_original_task(failed_query, defect, code):
+    setup, child, args, dispatched, notifications = failed_query
     bad = _candidate(args, "invalid")
     if defect == "goal":
         bad["revision"]["goal_digest"] = "0" * 64
@@ -212,9 +216,8 @@ def test_bad_candidate_is_archived_without_changing_original_task(
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_batch_ack_replay_after_repository_reopen_retains_exact_evidence(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_batch_ack_replay_after_repository_reopen_retains_exact_evidence(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     arguments = _batch(setup, [_candidate(args)])
     first = _propose(setup, arguments)
     frozen = _ledger(setup, child)
@@ -227,11 +230,8 @@ def test_batch_ack_replay_after_repository_reopen_retains_exact_evidence(bridge_
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_reusing_batch_identity_with_other_payload_cannot_rewrite_evidence(
-    bridge_setup, monkeypatch
-):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_reusing_batch_identity_with_other_payload_cannot_rewrite_evidence(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     arguments = _batch(setup, [_candidate(args)])
     _propose(setup, arguments)
     frozen = _ledger(setup, child)
@@ -242,64 +242,42 @@ def test_reusing_batch_identity_with_other_payload_cannot_rewrite_evidence(
     assert dispatched == ["unavailable"] and notifications == []
 
 
-@pytest.mark.parametrize("reason", ["", "  "])
-def test_candidate_selection_requires_actual_comparison_reason(bridge_setup, monkeypatch, reason):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
-    with pytest.raises(XiaoxBindingError) as failure:
-        _select(setup, args, selection_reason=reason)
-    assert failure.value.code == "strategy_selection_required"
-    assert setup.store.repository.get(child.run_id).metadata["plan"] == child.metadata["plan"]
-    assert dispatched == ["unavailable"] and notifications == []
-
-
-def test_existing_candidate_catalog_cannot_be_bypassed_by_legacy_submission(
-    bridge_setup, monkeypatch
-):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
-    with pytest.raises(XiaoxBindingError) as failure:
-        setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
-    assert failure.value.code == "strategy_selection_required"
-    assert setup.store.repository.get(child.run_id).metadata["plan"] == child.metadata["plan"]
-    assert dispatched == ["unavailable"] and notifications == []
-
-
-@pytest.mark.parametrize("field", ["revision", "schema_digests"])
-def test_selection_cannot_substitute_an_unreviewed_candidate(bridge_setup, monkeypatch, field):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
-    changed = copy.deepcopy(args)
-    if field == "revision":
-        changed[field]["nodes"][0]["params"]["keyword"] = "unreviewed"
-    else:
-        changed[field]["lookup"] = "0" * 64
-    with pytest.raises(XiaoxBindingError) as failure:
-        _select(setup, changed)
-    assert failure.value.code == "strategy_selection_mismatch"
-    assert setup.store.repository.get(child.run_id).metadata["plan"] == child.metadata["plan"]
-    assert dispatched == ["unavailable"] and notifications == []
-
-
-def test_rejected_candidate_cannot_be_selected(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+@pytest.mark.parametrize(
+    "variant,code",
+    [
+        ("empty", "strategy_selection_required"),
+        ("blank", "strategy_selection_required"),
+        ("legacy", "strategy_selection_required"),
+        ("revision", "strategy_selection_mismatch"),
+        ("schema", "strategy_selection_mismatch"),
+        ("rejected", "strategy_candidate_rejected"),
+    ],
+)
+def test_selection_requires_the_reviewed_candidate_and_reason(failed_query, variant, code):
+    setup, child, args, dispatched, notifications = failed_query
     candidate = _candidate(args)
-    candidate["schema_digests"]["lookup"] = "0" * 64
+    if variant == "rejected":
+        candidate["schema_digests"]["lookup"] = "0" * 64
     _propose(setup, _batch(setup, [candidate]))
-    with pytest.raises(XiaoxBindingError) as failure:
-        _select(setup, args)
-    assert failure.value.code == "strategy_candidate_rejected"
+    changed = copy.deepcopy(args)
+    if variant == "revision":
+        changed["revision"]["nodes"][0]["params"]["keyword"] = "unreviewed"
+    if variant == "schema":
+        changed["schema_digests"]["lookup"] = "0" * 64
+    with pytest.raises(XiaoxBindingError) as error:
+        if variant == "legacy":
+            setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
+        elif variant in ("empty", "blank"):
+            _select(setup, args, selection_reason="" if variant == "empty" else "  ")
+        else:
+            _select(setup, changed)
+    assert error.value.code == code
     assert setup.store.repository.get(child.run_id).metadata["plan"] == child.metadata["plan"]
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_context_from_superseded_original_plan_cannot_reserve_a_batch(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_context_from_superseded_original_plan_cannot_reserve_a_batch(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     arguments = _batch(setup, [_candidate(args)])
     committed = setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
     assert committed["revision_committed"] is True
@@ -314,10 +292,8 @@ def test_context_from_superseded_original_plan_cannot_reserve_a_batch(bridge_set
     assert dispatched == ["unavailable"] and notifications == [True]
 
 
-def test_new_original_failure_observation_invalidates_reviewed_candidate(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
+def test_new_original_failure_observation_invalidates_reviewed_candidate(reviewed_query):
+    setup, child, args, dispatched, notifications = reviewed_query
     previous = setup.store.repository.get(child.run_id)
     observed = copy.deepcopy(previous)
     observed.steps[0].observations.append(
@@ -334,10 +310,8 @@ def test_new_original_failure_observation_invalidates_reviewed_candidate(bridge_
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_revocation_after_review_never_activates_a_candidate(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
+def test_revocation_after_review_never_activates_a_candidate(reviewed_query):
+    setup, child, args, dispatched, notifications = reviewed_query
     frozen = _ledger(setup, child)
     setup.store.close(setup.run.run_id, reason="cancelled")
     with pytest.raises(XiaoxBindingError):
@@ -348,10 +322,8 @@ def test_revocation_after_review_never_activates_a_candidate(bridge_setup, monke
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_changed_capability_scope_invalidates_reviewed_candidate(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
+def test_changed_capability_scope_invalidates_reviewed_candidate(reviewed_query):
+    setup, child, args, dispatched, notifications = reviewed_query
     setup.store.update(
         setup.run.run_id,
         lambda _run, metadata: metadata.update(allowed_actions=["customers.query"]),
@@ -363,10 +335,8 @@ def test_changed_capability_scope_invalidates_reviewed_candidate(bridge_setup, m
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_current_employee_gate_can_reject_a_previously_viable_candidate(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
+def test_current_employee_gate_can_reject_a_previously_viable_candidate(reviewed_query):
+    setup, child, args, dispatched, notifications = reviewed_query
     checked = []
 
     def revoked(tool, action, params):
@@ -382,9 +352,8 @@ def test_current_employee_gate_can_reject_a_previously_viable_candidate(bridge_s
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_stale_worker_save_preserves_candidates_in_original_sql(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_stale_worker_save_preserves_candidates_in_original_sql(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     stale = setup.store.repository.get(child.run_id)
     _propose(setup, _batch(setup, [_candidate(args)]))
     frozen = _ledger(setup, child)
@@ -394,10 +363,8 @@ def test_stale_worker_save_preserves_candidates_in_original_sql(bridge_setup, mo
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_candidate_result_rewrite_is_rejected_at_original_sql_cas(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
+def test_candidate_result_rewrite_is_rejected_at_original_sql_cas(reviewed_query):
+    setup, child, args, dispatched, notifications = reviewed_query
     original = setup.store.repository.get(child.run_id)
     altered = copy.deepcopy(original)
     altered.metadata["strategy_candidates"]["batches"][0]["results"][0]["status"] = "rejected"
@@ -407,9 +374,8 @@ def test_candidate_result_rewrite_is_rejected_at_original_sql_cas(bridge_setup, 
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_unbound_probe_claim_is_not_independent_preview_evidence(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def test_unbound_probe_claim_is_not_independent_preview_evidence(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
     candidate = _candidate(args)
     candidate["evidence_call_ids"] = ["invented-probe-from-another-task"]
     result = _propose(setup, _batch(setup, [candidate]))
@@ -489,24 +455,23 @@ def test_unknown_original_effect_remains_unreplaceable(bridge_setup, monkeypatch
     assert not saved.metadata.get("strategy_candidates")
 
 
-def test_parent_spend_within_budget_does_not_expire_review_or_selection(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+def _parent_budget(setup, spent):
     setup.store.update(
         setup.run.run_id,
-        lambda parent, _metadata: parent.metadata.update(
-            ai_cost_budget_units=100, ai_cost_units_total=1
+        lambda parent, _: parent.metadata.update(
+            ai_cost_units_total=spent, **({"ai_cost_budget_units": 100} if spent == 1 else {})
         ),
     )
+
+
+def test_parent_spend_within_budget_does_not_expire_review_or_selection(failed_query):
+    setup, child, args, dispatched, notifications = failed_query
+    _parent_budget(setup, 1)
     arguments = _batch(setup, [_candidate(args)])
-    setup.store.update(
-        setup.run.run_id, lambda parent, _metadata: parent.metadata.update(ai_cost_units_total=2)
-    )
+    _parent_budget(setup, 2)
     result = _propose(setup, arguments)
     assert result["candidates"][0]["status"] == "viable"
-    setup.store.update(
-        setup.run.run_id, lambda parent, _metadata: parent.metadata.update(ai_cost_units_total=3)
-    )
+    _parent_budget(setup, 3)
     selected = _select(setup, args)
     assert selected["revision_committed"] is True
     assert setup.store.repository.get(setup.run.run_id).metadata["ai_cost_units_total"] == 3
@@ -515,21 +480,13 @@ def test_parent_spend_within_budget_does_not_expire_review_or_selection(bridge_s
 
 
 @pytest.mark.parametrize("stage", ["proposal", "selection"])
-def test_exhausted_current_parent_budget_still_rejects_candidate(bridge_setup, monkeypatch, stage):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    setup.store.update(
-        setup.run.run_id,
-        lambda parent, _metadata: parent.metadata.update(
-            ai_cost_budget_units=100, ai_cost_units_total=1
-        ),
-    )
+def test_exhausted_current_parent_budget_still_rejects_candidate(failed_query, stage):
+    setup, child, args, dispatched, notifications = failed_query
+    _parent_budget(setup, 1)
     arguments = _batch(setup, [_candidate(args)])
     if stage == "selection":
         assert _propose(setup, arguments)["candidates"][0]["status"] == "viable"
-    setup.store.update(
-        setup.run.run_id, lambda parent, _metadata: parent.metadata.update(ai_cost_units_total=100)
-    )
+    _parent_budget(setup, 100)
     if stage == "proposal":
         [result] = _propose(setup, arguments)["candidates"]
         assert result["status"] == "rejected" and result["error_code"] == "budget_exceeded"
@@ -612,10 +569,8 @@ def test_interrupted_stale_preview_is_closed_before_fresh_batch_without_refund(
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def test_selected_lost_ack_replay_requires_original_schema_and_attempt(bridge_setup, monkeypatch):
-    setup = bridge_setup
-    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    _propose(setup, _batch(setup, [_candidate(args)]))
+def test_selected_lost_ack_replay_requires_original_schema_and_attempt(reviewed_query):
+    setup, child, args, dispatched, notifications = reviewed_query
     previous = setup.store.repository.get(child.run_id)
     reserved = copy.deepcopy(previous)
     reserve_redecomposition_attempt(

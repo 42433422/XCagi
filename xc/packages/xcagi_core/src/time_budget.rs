@@ -10,6 +10,67 @@ type Intervals = Vec<[f64; 2]>;
 
 const INVALID: &str = "original active time budget is invalid";
 
+pub const REVIEW_MAX_SECONDS: f64 = 90.0;
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn verification_time_seconds(total_seconds: f64) -> f64 {
+    (total_seconds / 4.).min(REVIEW_MAX_SECONDS)
+}
+
+/// Share the original work gate (Codex session/rollout_budget.rs). Keep
+/// one executable call and at most one extra attempt for multi-batch review.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn review_envelope(
+    limit: usize,
+    remaining: usize,
+    batches: usize,
+    seconds: f64,
+) -> Option<(usize, usize, f64)> {
+    if remaining > limit || remaining <= batches.max(1) || !seconds.is_finite() || seconds <= 0. {
+        return None;
+    }
+    let ceiling = remaining - 1;
+    if batches > 1 {
+        let window = (seconds * 0.75).min(REVIEW_MAX_SECONDS.max(batches as f64 * 15.));
+        Some((batches, ceiling.min(batches + 1), window))
+    } else {
+        let cap = ceiling.min(3);
+        let reserved = (limit / 4).clamp(1, cap);
+        Some((reserved, cap, verification_time_seconds(seconds)))
+    }
+}
+
+/// A settled replay can be inspected even when the same prompt would
+/// no longer fit. It must never authorize another model request.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn review_output_tokens(
+    capacity: usize,
+    remaining: i64,
+    attempt: usize,
+    estimate: (bool, usize, usize, usize),
+    replay: bool,
+    segment: Option<usize>,
+) -> Option<usize> {
+    let available = remaining.saturating_sub(256);
+    if capacity < 512 || (available < 512 && !replay) {
+        return None;
+    }
+    let (reasoning, chars, rows, bytes) = estimate;
+    let projected = if let Some(count) = segment {
+        512usize.saturating_add(384usize.saturating_mul(count))
+    } else {
+        let floor: usize = if reasoning { 8192 } else { 2048 };
+        let evidence = chars
+            .saturating_add(rows.saturating_mul(384))
+            .saturating_add(1024);
+        floor
+            .max(evidence)
+            .max(bytes.div_ceil(8).min(32768))
+            .saturating_mul(attempt)
+    };
+    Some(projected.min(capacity).min(available.max(512) as usize))
+}
+
 /// Keep stable ties including signed zero.
 pub fn merge(intervals: &mut Intervals) -> Result<(), &'static str> {
     if intervals
@@ -66,6 +127,23 @@ fn time_seconds(value: &Bound<'_, PyAny>) -> PyResult<f64> {
     } else {
         valid(None)
     }
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn verification_window<'py>(
+    job: &Bound<'py, PyAny>,
+    runtime: &Bound<'py, PyAny>,
+) -> PyResult<(Option<Bound<'py, PyAny>>, f64)> {
+    use crate::context::View;
+    let grant = crate::goal_receipts::review_grant(job, runtime)?;
+    let deadline = if grant.is_some() {
+        None
+    } else {
+        runtime.get("execution_deadline_at")?
+    };
+    let deadline = deadline.unwrap_or(runtime.field("deadline_at")?);
+    Ok((grant, time_seconds(&deadline).unwrap_or(0.0)))
 }
 
 #[cfg(feature = "python")]
@@ -140,8 +218,59 @@ fn active_time_totals(
     Ok((measured, total, valid(Some(reserved + legacy))?))
 }
 
+/// Measured activity excludes the unobserved tail. Never lend a review
+/// reserve or unresolved legacy time to a new execution attempt.
+pub fn remaining(
+    limit: f64,
+    elapsed: f64,
+    pending: f64,
+    execution: Option<(f64, f64, bool)>,
+) -> f64 {
+    let available = limit - elapsed - pending;
+    let Some((frozen, promised, unresolved)) = execution else {
+        return available;
+    };
+    let headroom = available - frozen.max(promised);
+    if unresolved {
+        headroom.min(0.0)
+    } else {
+        headroom
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn active_time_remaining(
+    state: &Bound<'_, PyAny>,
+    extra: &Bound<'_, PyAny>,
+    limit: &Bound<'_, PyAny>,
+    promised: &Bound<'_, PyAny>,
+    verification: bool,
+) -> PyResult<f64> {
+    use crate::context::View;
+    // Keep the merged intervals in Rust on read-only budget checks.
+    let (_, elapsed, pending) = active_time_totals(state, extra)?;
+    let limit = time_seconds(limit)?;
+    let execution = if verification {
+        None
+    } else {
+        Some((
+            time_seconds(&state.get_item("verification_seconds")?)?,
+            time_seconds(promised)?,
+            state.field("legacy_unresolved")?.truthy()?,
+        ))
+    };
+    Ok(remaining(limit, elapsed, pending, execution))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("REVIEW_MAX_SECONDS", REVIEW_MAX_SECONDS)?;
+    m.add_function(wrap_pyfunction!(verification_time_seconds, m)?)?;
+    m.add_function(wrap_pyfunction!(review_envelope, m)?)?;
+    m.add_function(wrap_pyfunction!(review_output_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(verification_window, m)?)?;
+    m.add_function(wrap_pyfunction!(active_time_remaining, m)?)?;
     m.add_function(wrap_pyfunction!(time_seconds, m)?)?;
     m.add_function(wrap_pyfunction!(interval_union, m)?)?;
     m.add_function(wrap_pyfunction!(active_time_totals, m)?)
@@ -154,4 +283,8 @@ fn overlapped_work_is_charged_once() {
     assert_eq!(work, [[1., 6.]]);
     assert_eq!(duration(&work, true), 5.);
     assert_eq!(merge(&mut vec![[f64::NAN, 2.]]), Err(INVALID));
+    assert_eq!(remaining(20., 5., 3., None), 12.);
+    assert_eq!(remaining(20., 5., 3., Some((10., 8., false))), 2.);
+    assert_eq!(remaining(20., 5., 3., Some((8., 10., true))), 0.);
+    assert_eq!(remaining(20., 5., 3., Some((8., 13., true))), -1.);
 }

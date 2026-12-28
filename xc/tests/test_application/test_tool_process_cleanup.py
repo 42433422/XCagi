@@ -149,6 +149,20 @@ def _exit_tool_owner(root, browser, phase, report):
     os._exit(0)
 
 
+def _live_pids(observed, *, timeout):
+    _, alive = psutil.wait_procs(observed, timeout=timeout)
+    return [p.pid for p in alive if p.is_running() and p.status() != psutil.STATUS_ZOMBIE]
+
+
+def _stop_observed(observed):
+    for process in reversed(observed):
+        try:
+            process.kill()  # The captured Process object fences PID reuse.
+        except psutil.NoSuchProcess:
+            pass
+    psutil.wait_procs(observed, timeout=2)
+
+
 def assert_owner_exit_reaps_workers(tmp_path, *, browser, phase):
     """The observer survives the owner and cleans only this fixture's identities."""
     assert tool_process._process_namespace_matches(), "fixture observer has unverified process IDs"
@@ -180,14 +194,9 @@ def assert_owner_exit_reaps_workers(tmp_path, *, browser, phase):
         owner.join(timeout=5)
         assert owner.exitcode == 0
         (tmp_path / "owner-exited").touch()
-        _, alive = psutil.wait_procs(observed, timeout=5)
-        alive = [
-            process
-            for process in alive
-            if process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        ]
+        alive = _live_pids(observed, timeout=5)
         assert not alive, {
-            "alive": [process.pid for process in alive],
+            "alive": alive,
             "late_effects": [path.name for path in tmp_path.glob("late-*-effect")],
         }
         assert not list(tmp_path.glob("late-*-effect"))
@@ -197,22 +206,13 @@ def assert_owner_exit_reaps_workers(tmp_path, *, browser, phase):
         if namespace_matches:
             if owner.pid is not None and owner.is_alive():
                 observed.extend(psutil.Process(owner.pid).children(recursive=True))
-            for process in reversed(observed):
-                try:
-                    process.kill()  # psutil fences recycled PIDs using create_time.
-                except psutil.NoSuchProcess:
-                    pass
-            psutil.wait_procs(observed, timeout=2)
-        if owner.pid is not None:
-            if owner.is_alive():
-                owner.kill()
-            owner.join(timeout=2)
-            owner.close()
-        if unrelated.pid is not None:
-            if unrelated.is_alive():
-                unrelated.kill()
-            unrelated.join(timeout=2)
-            unrelated.close()
+            _stop_observed(observed)
+        for child in (owner, unrelated):
+            if child.pid is not None:
+                if child.is_alive():
+                    child.kill()
+                child.join(timeout=2)
+                child.close()
         receiver.close()
         sender.close()
         if folder:
@@ -348,12 +348,7 @@ def test_worker_exit_cannot_certify_cleanup_while_detached_stdio_tree_survives(
         assert owned.worker_exitcode == 23
         # Reuse the fixture's delayed-effect gate; this test's owner stays alive.
         (tmp_path / "owner-exited").touch()
-        _, alive = psutil.wait_procs(observed, timeout=3)
-        alive = [
-            process.pid
-            for process in alive
-            if process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        ]
+        alive = _live_pids(observed, timeout=3)
         evidence = {
             "clean": clean,
             "worker_exitcode": owned.worker_exitcode,
@@ -377,12 +372,7 @@ def test_worker_exit_cannot_certify_cleanup_while_detached_stdio_tree_survives(
         owned.close()
         namespace_matches = tool_process._process_namespace_matches()
         if namespace_matches:
-            for process in reversed(observed):
-                try:
-                    process.kill()  # The captured Process object fences PID reuse.
-                except psutil.NoSuchProcess:
-                    pass
-            psutil.wait_procs(observed, timeout=2)
+            _stop_observed(observed)
         receiver.close()
         sender.close()
         assert namespace_matches, "fixture cleanup cannot inspect an unverified process namespace"
@@ -557,6 +547,11 @@ def test_namespace_loss_after_real_effect_stays_unknown_and_blocks_reuse(
     assert {child.pid for child in multiprocessing.active_children()} <= before
 
 
+def _pipe_end(end, fault, kind, **methods):
+    effect = fault(f"injected {kind} close failure") if fault is not None else end.close
+    return SimpleNamespace(close=Mock(side_effect=effect), **methods)
+
+
 @pytest.mark.parametrize("failed_ends", [(), (0,), (1,), (0, 1)])
 @pytest.mark.parametrize("child_proof", [None, False, True])
 def test_owned_lifecycle_close_preserves_cleanup_result(failed_ends, child_proof):
@@ -570,14 +565,7 @@ def test_owned_lifecycle_close_preserves_cleanup_result(failed_ends, child_proof
     ends = multiprocessing.Pipe()
     try:
         wrappers = [
-            SimpleNamespace(
-                close=Mock(
-                    side_effect=OSError("injected lifecycle close failure")
-                    if index in failed_ends
-                    else end.close
-                ),
-                send_bytes=end.send_bytes,
-            )
+            _pipe_end(end, OSError if index in failed_ends else None, "lifecycle", send_bytes=end.send_bytes)
             for index, end in enumerate(ends)
         ]
         owner._lifecycle, owner._child_lifecycle = wrappers
@@ -616,13 +604,7 @@ def test_supervisor_continues_cleanup_after_connection_close_failure(
     adopted = Mock(return_value=True)
     namespace_matches = lambda: started
     wrappers = [
-        SimpleNamespace(
-            close=Mock(
-                side_effect=fault("injected connection close failure")
-                if fault is not None and i == index
-                else pair[0].close
-            )
-        )
+        _pipe_end(pair[0], fault if i == index else None, "connection")
         for i, pair in enumerate(ends)
     ]
     monkeypatch.setattr(

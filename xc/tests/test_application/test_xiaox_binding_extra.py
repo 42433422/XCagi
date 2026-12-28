@@ -133,6 +133,9 @@ def test_contract_checked_read_stays_continuation_ready_after_peer_failure(peer_
     run = AgentRun(user_id="u", message="看看现在本机前台是什么窗口", status="running", intent="xiaox.runtime")
     run.final_output["xiaox_result"] = {"exit_status": "running", "business_receipts": prior}
     assert _continuation_ready(run, [read_row, failed_row]) is True
+    assert not _continuation_ready(run, [read_row, {**failed_row, "read_only": False}])
+    uncertain = {**read_row["receipt"], "execution": {"outcome": "unknown"}}
+    assert not _continuation_ready(run, [{**read_row, "receipt": uncertain}, failed_row])
     if peer_state == "cancelled":
         assert read_failure_message([read_row, failed_row]) == "操作已取消，未执行。"
 

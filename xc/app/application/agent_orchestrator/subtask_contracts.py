@@ -11,27 +11,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from xcagi_core import employee_authority_matches, employee_call_matches
+import xcagi_core
 
-from app.application.agent_orchestrator.task_context import (
-    apply_task_context,
-    build_task_context,
-    task_context_of,
-)
-from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
-from app.domain.task_lifecycle.agent_runtime_contract import (
-    build_goal_contract,
-    canonical_digest,
-    goal_answers,
-    goal_scope,
-    validate_goal_contract,
-    validate_runtime_goal,
-)
-from app.domain.task_lifecycle.budget import (
-    apply_ai_budget_metadata,
-    extract_ai_cost_budget_units,
-    parse_cost_units,
-)
+from app.application.agent_orchestrator import task_context, task_models
+from app.domain.task_lifecycle import agent_runtime_contract as goals
+from app.domain.task_lifecycle import budget as costs
 from app.domain.task_lifecycle.subtask_contract import (
     SubtaskContract,
     SubtaskContractError,
@@ -46,7 +30,7 @@ _NATIVE_PENDING = frozenset({"queued", "running", "waiting_approval", "waiting_i
 
 def _workspace(run: Any) -> dict[str, str]:
     context = run.metadata.get("runtime_context") or {}
-    normalized = build_task_context(run, context)
+    normalized = task_context.build_task_context(run, context)
     return {
         "workspace_id": str(normalized.get("workspace_id") or normalized["task_id"]),
         "path": str(normalized.get("workspace_path") or context.get("workspace_root") or ""),
@@ -56,16 +40,13 @@ def _workspace(run: Any) -> dict[str, str]:
 
 def parent_goal_digest(parent: Any) -> str:
     original = parent.metadata.get("runtime_goal_contract")
-    goal = validate_goal_contract(original) if original else build_goal_contract(parent)
+    goal = goals.validate_goal_contract(original) if original else goals.build_goal_contract(parent)
     # A frozen goal is not a seal over an arbitrary replacement run message.
     if goal["request"]["text"] != parent.message:
         raise SubtaskContractError("parent_goal_changed", "父任务原始目标已改变")
-    answers = goal_answers(parent)
-    return (
-        canonical_digest({"goal": goal["digest"], "answers": answers})
-        if answers
-        else goal["digest"]
-    )
+    answers = goals.goal_answers(parent)
+    digest = goal["digest"]
+    return goals.canonical_digest({"goal": digest, "answers": answers}) if answers else digest
 
 
 def contract_allowed_actions(run: Any, proposed: list[str] | None) -> list[str] | None:
@@ -74,16 +55,16 @@ def contract_allowed_actions(run: Any, proposed: list[str] | None) -> list[str] 
     if saved is None:
         return proposed
     contract = validate_contract(saved)
-    allowed = set(contract.allowed_actions)
-    if proposed is not None and not allowed <= set(proposed):
+    if proposed is not None and not set(contract.allowed_actions).issubset(proposed):
         raise SubtaskContractError("subtask_capability_missing", "原子任务所需能力已不可用")
-    if not set(contract.required_capabilities) <= allowed:
+    scope = xcagi_core.subtask_actions([], contract.required_capabilities, [], contract.allowed_actions)
+    if scope is None:
         raise SubtaskContractError("subtask_capability_missing", "原合同所需能力不在冻结权限内")
-    return sorted(allowed)
+    return scope[0]
 
 
 def _scope(run: Any) -> tuple[str, str, str]:
-    return str(run.user_id), tenant_id_of_run(run), mod_id_of_run(run)
+    return str(run.user_id), task_models.tenant_id_of_run(run), task_models.mod_id_of_run(run)
 
 
 def platform_management_child(run: Any, parent: Any) -> bool:
@@ -101,7 +82,7 @@ def _parent(run: Any, read_run: Callable[[str], Any]) -> Any:
         or parent.run_id == run.run_id
         or _scope(parent) != _scope(run)
         or not run.user_id
-        or (not tenant_id_of_run(run) and not platform_management_child(run, parent))
+        or (not task_models.tenant_id_of_run(run) and not platform_management_child(run, parent))
     ):
         raise SubtaskContractError("subtask_parent_unavailable", "子任务缺少同一授权范围的原父任务")
     return parent
@@ -113,8 +94,7 @@ def _plan_input(run: Any) -> dict[str, Any]:
             "objective": run.message,
             "input": copy.deepcopy(run.metadata.get("_xiaox_input_data")),
         }
-    revision = run.metadata.get("plan_revision") or {}
-    history = revision.get("history") or []
+    history = (run.metadata.get("plan_revision") or {}).get("history") or []
     plan = (history[0].get("plan") if history else None) or run.metadata.get("plan") or {}
     return {
         "plan_id": plan.get("plan_id"),
@@ -125,34 +105,26 @@ def _plan_input(run: Any) -> dict[str, Any]:
     }
 
 
-def _without_execution_annotations(payload: Any) -> Any:
-    """Drop execution-time annotations the runtime adds after the contract froze."""
-    if not isinstance(payload, dict) or not isinstance(payload.get("nodes"), list):
-        return payload
-    cleaned = copy.deepcopy(payload)
-    for node in cleaned["nodes"]:
-        if isinstance(node, dict):
-            # 风险与幂等由服务端工具策略在审计后复核，不属于冻结输入。
-            node.pop("idempotent", None)
-            node.pop("risk", None)
-    return cleaned
-
-
 def _input_matches(run: Any, contract: SubtaskContract) -> bool:
-    current = _without_execution_annotations(_plan_input(run))
-    contract_input = _without_execution_annotations(contract.input_data)
-    if current == contract_input:
+    # _plan_input already detaches the live graph. Strip only execution-time
+    # annotations from the two private copies before resolving deferred inputs.
+    current = _plan_input(run)
+    original = copy.deepcopy(contract.input_data)
+    for payload in (current, original):
+        nodes = payload.get("nodes") if isinstance(payload, dict) else None
+        if isinstance(nodes, list):
+            for node in nodes:
+                if isinstance(node, dict):
+                    node.pop("idempotent", None)
+                    node.pop("risk", None)
+    if current == original:
         return True
-    if run.metadata.get("runtime_type") == "xiaox" or not isinstance(contract_input, dict):
+    if run.metadata.get("runtime_type") == "xiaox" or not isinstance(original, dict):
         return False
-    from app.application.agent_orchestrator.param_references import (
-        host_reference_params,
-        resolve_references,
-    )
+    from app.application.agent_orchestrator import param_references as refs
     from app.application.agent_orchestrator.result_verification import verified_step_output
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
-    original = copy.deepcopy(contract_input)
     outputs = {
         step.node_id: verified_step_output(run, step)
         for step in run.steps
@@ -164,20 +136,14 @@ def _input_matches(run: Any, contract: SubtaskContract) -> bool:
     for expected, actual in zip(original["nodes"], nodes, strict=True):
         if expected.get("params") == actual.get("params"):
             continue
-        spec = get_tool_action_spec(expected["tool_id"], expected["action"])
-        raw, deferred = host_reference_params(
-            expected["tool_id"], expected["action"], expected["params"]
-        )
+        tool, action = expected["tool_id"], expected["action"]
+        spec = get_tool_action_spec(tool, action)
+        raw, deferred = refs.host_reference_params(tool, action, expected["params"])
         errors: list[str] = []
-        resolved = resolve_references(raw, outputs, errors, spec.input_schema if spec else None)
+        resolved = refs.resolve_references(raw, outputs, errors, spec.input_schema if spec else None)
         if errors:
             return False
-        for path, value in deferred:
-            target = resolved
-            for key in path[:-1]:
-                target = target[key]
-            target[path[-1]] = value
-        expected["params"] = resolved
+        expected["params"] = refs.apply_reference_values(resolved, deferred)
     return bool(original == current)
 
 
@@ -185,19 +151,12 @@ def _required_object(**fields: Any) -> dict[str, Any]:
     return {"type": "object", "required": list(fields), "properties": fields}
 
 
-def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
-    from app.application.agent_orchestrator.tool_spec import (
-        build_tool_specs_v2,
-        get_tool_action_spec,
-    )
+def _actions_and_output(run: Any) -> tuple[list[str] | None, dict[str, Any]]:
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
     if run.metadata.get("runtime_type") == "xiaox":
-        actions = run.metadata.get("runtime_allowed_actions")
-        if actions is None:
-            # Catalogue discovery never replaces the current actor/pack/Mod gate.
-            actions = [f"{tool}.{action}" for tool, action in build_tool_specs_v2()]
         result = _required_object(ok={"const": True}, output={"type": "string"})
-        return sorted(set(actions)), _required_object(xiaox_result=result)
+        return run.metadata.get("runtime_allowed_actions"), _required_object(xiaox_result=result)
     from app.application.agent_orchestrator.run_models import active_plan_steps
 
     actions = []
@@ -207,9 +166,7 @@ def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
         if step.status == "skipped":
             continue
         if (step.tool_id, step.action) == ("clarify", "ask"):
-            # Existing host control nodes never enter AgentToolExecutor.
-            # Their original owner answer is independently checked by the
-            # clarification control receipt, rather than a fictitious ToolSpec.
+            # The host checks the owner's clarification receipt outside AgentToolExecutor.
             properties[step.node_id] = _required_object(answer_confirmed={"const": True})
             continue
         spec = get_tool_action_spec(step.tool_id, step.action)
@@ -217,13 +174,9 @@ def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
             raise SubtaskContractError("subtask_capability_missing", "子任务工具能力未登记")
         actions.append(f"{step.tool_id}.{step.action}")
         properties[step.node_id] = copy.deepcopy(spec.output_schema)
-    outputs = {
-        "type": "object",
-        "required": list(properties),
-        "properties": properties,
-        "additionalProperties": False,
-    }
-    return sorted(set(actions)), _required_object(node_outputs=outputs)
+    outputs = _required_object(**properties)
+    outputs["additionalProperties"] = False
+    return actions, _required_object(node_outputs=outputs)
 
 
 def _delegated_recovery_reads(parent: Any, run: Any, task_id: str) -> set[str]:
@@ -267,7 +220,7 @@ def _parent_deadline(parent: Any) -> str | None:
 
 
 def recorded_budget_units(record: dict[str, Any], key: str) -> int:
-    units = parse_cost_units(record.get(key, 0))
+    units = costs.parse_cost_units(record.get(key, 0))
     if units is None:
         raise SubtaskContractError("subtask_budget_unknown", f"原任务费用字段 {key} 尚待核对")
     return units
@@ -287,37 +240,44 @@ def unaccounted_child_budget(parent: Any, read_run: Callable[[str], Any]) -> int
     for row in calls.values():
         if isinstance(key := row.get("child_task_id"), str):
             aliases.setdefault(key, []).append(row)
+
+    def bounded() -> bool:
+        context = parent.metadata.get("runtime_context") or {}
+        return costs.extract_ai_cost_budget_units(parent.metadata, context) is not None
+
     total = 0
     for child_id in parent.metadata.get("child_results") or {}:
         child = read_run(child_id)
         if child is None or not child.metadata.get(CONTRACT_KEY):
             raise SubtaskContractError("subtask_budget_unknown", "原子任务预算缺少可核对回执")
         contract = validate_contract(child.metadata[CONTRACT_KEY])
-        spent = recorded_budget_units(child.metadata, "ai_cost_units_total")
-        matching = aliases.get(contract.task_id, [])
-        settled = any(
-            row.get("state") == "completed" and (row.get("receipt") or {}).get("success") is True
-            for row in matching
+        commitment = xcagi_core.child_commitment(
+            child,
+            recorded_budget_units(child.metadata, "ai_cost_units_total"),
+            contract.budget.cost_units,
+            aliases.get(contract.task_id, []),
+            requires_retry_reconciliation,
+            bounded,
+            recorded_budget_units,
         )
-        if settled or (
-            child.status in {"completed", "cancelled", "rejected", "failed"}
-            and not requires_retry_reconciliation(child)
-        ):
-            obligation = spent
-        elif contract.budget.cost_units is None:
-            if extract_ai_cost_budget_units(parent.metadata, parent.metadata.get("runtime_context") or {}) is not None:
-                raise SubtaskContractError("subtask_budget_unknown", "在途子任务没有明确预算上限")
-            obligation = spent
-        else:
-            obligation = max(spent, contract.budget.cost_units)
-        accounted = max(
-            (recorded_budget_units(row, "accounted_cost_units") for row in matching), default=0
-        )
-        reserved = max(
-            (recorded_budget_units(row, "reservation_units") for row in matching), default=0
-        )
-        total += max(0, obligation - accounted - reserved)
+        if commitment is None:
+            raise SubtaskContractError("subtask_budget_unknown", "在途子任务没有明确预算上限")
+        total += commitment
     return total
+
+
+def reservation_aliases(parent: Any, task_id: str) -> list[dict[str, Any]]:
+    calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+    return [row for row in calls.values() if row.get("child_task_id") == task_id]
+
+
+def allocated_child_budget(parent: Any, reader: Callable[[], Callable[[str], Any]]) -> int:
+    """Read a fresh child snapshot only after validating both parent counters."""
+    return (
+        recorded_budget_units(parent.metadata, "ai_cost_units_total")
+        + recorded_budget_units(parent.metadata, "reserved_cost_units")
+        + unaccounted_child_budget(parent, reader())
+    )
 
 
 def validate_run_contract_output(run: Any, output: Any | None = None) -> None:
@@ -327,14 +287,9 @@ def validate_run_contract_output(run: Any, output: Any | None = None) -> None:
     contract = run.metadata.get(CONTRACT_KEY)
     if not contract:
         raise SubtaskContractError("contract_missing", "原子任务缺少冻结合同")
-    output_schema = None
-    if (run.metadata.get("plan_revision") or {}).get("version"):
-        _, output_schema = _actions_and_output(run)
-    validate_contract_output(
-        contract,
-        run.final_output if output is None else output,
-        output_schema=output_schema,
-    )
+    revised = (run.metadata.get("plan_revision") or {}).get("version")
+    schema = _actions_and_output(run)[1] if revised else None
+    validate_contract_output(contract, run.final_output if output is None else output, output_schema=schema)
 
 
 def _bind_first_child_goal_scope(run: Any, context: dict[str, Any]) -> None:
@@ -348,18 +303,13 @@ def _bind_first_child_goal_scope(run: Any, context: dict[str, Any]) -> None:
     }
     if not missing:
         return
-    digest = validate_runtime_goal(run)
+    digest = goals.validate_runtime_goal(run)
     if run.metadata.get("runtime_goal_digest") != digest:
         raise SubtaskContractError("subtask_goal_scope_changed", "原目标合同摘要不一致")
+    calls = (run.tool_calls, run.llm_calls, run.retrieval_calls)
     if (
-        run.events
-        or run.tool_calls
-        or run.llm_calls
-        or run.retrieval_calls
-        or run.artifacts
-        or run.final_output
-        or run.metadata.get("xiaox_runtime")
-        or "obligations" in goal
+        run.events or any(calls) or run.artifacts or run.final_output
+        or run.metadata.get("xiaox_runtime") or "obligations" in goal
     ):
         raise SubtaskContractError(
             "subtask_goal_scope_changed", "已有原目标证据，不能补写子任务身份"
@@ -369,9 +319,9 @@ def _bind_first_child_goal_scope(run: Any, context: dict[str, Any]) -> None:
     # The new scope may contain only the missing host identities.
     admitted = copy.copy(run)
     admitted.metadata = {**run.metadata, "runtime_context": context}
-    if updated["scope"] != goal_scope(admitted):
+    if updated["scope"] != goals.goal_scope(admitted):
         raise SubtaskContractError("subtask_goal_scope_changed", "子任务原有授权范围不能改变")
-    digest = canonical_digest(updated)
+    digest = goals.canonical_digest(updated)
     run.metadata.update(
         runtime_goal_contract={**updated, "digest": digest}, runtime_goal_digest=digest
     )
@@ -388,6 +338,12 @@ def _delivery_kind(run, schema):
     return "json_text" if run.metadata.get("runtime_type") == "xiaox" else "node_outputs"
 
 
+def _next_attempt(task, prior, parent, current):
+    return task["attempt"] == prior["attempt"] + 1 and (
+        not current or parent.status in {"completed", "failed", "blocked"}
+    )
+
+
 def prepare_subtask_contract(
     run: Any, read_run: Callable[[str], Any], *, initial_admission: bool = False
 ) -> dict[str, Any] | None:
@@ -401,119 +357,90 @@ def prepare_subtask_contract(
     if run.metadata.get(CONTRACT_KEY):
         validate_subtask_binding(run, parent)
         return cast("dict[str, Any]", run.metadata[CONTRACT_KEY])
-    parent_task = task_context_of(parent)
-    declared = context.get("parent_task_id")
-    if declared and str(declared) != parent_task["task_id"]:
+    parent_task = task_context.task_context_of(parent)
+    parent_id = parent_task["task_id"]
+    if (declared := context.get("parent_task_id")) and str(declared) != parent_id:
         raise SubtaskContractError("subtask_parent_changed", "子任务声明的父任务身份不一致")
     root = str(parent_task.get("root_run_id") or parent.run_id)
     if context.get("root_run_id") and str(context["root_run_id"]) != root:
         raise SubtaskContractError("subtask_root_changed", "子任务根身份与原父任务不一致")
     plan_meta = (run.metadata.get("plan") or {}).get("metadata") or {}
-    handoff = (
-        bool(plan_meta.get("handoff_request"))
-        and run.plan_id == f"handoff-{parent_task['task_id']}"
-    )
-    task_id = str(context.get("task_id") or task_context_of(run).get("task_id") or run.run_id)
+    handoff = bool(plan_meta.get("handoff_request")) and run.plan_id == f"handoff-{parent_id}"
+    task = task_context.task_context_of(run)
+    task_id = str(context.get("task_id") or task.get("task_id") or run.run_id)
     assignment = _assignment(parent, context)
-    continuation = (
-        not handoff
-        and not assignment
-        and task_id == parent_task["task_id"]
-        and task_context_of(run)["attempt"] > parent_task["attempt"]
-    )
-    if continuation and (
-        task_context_of(run)["attempt"] != parent_task["attempt"] + 1
-        or parent.status not in {"completed", "failed", "blocked"}
-    ):
-        raise SubtaskContractError(
-            "subtask_continuation_invalid", "续办必须接续原任务已停止的准确下一次尝试"
-        )
+    relation = "handoff" if handoff else "subtask"
     if assignment:
-        if (
-            assignment.get("employee_id") != context.get("employee_id")
-            or assignment.get("objective") != run.message
-        ):
+        identity = assignment.get("employee_id"), assignment.get("objective")
+        if identity != (context.get("employee_id"), run.message):
             raise SubtaskContractError("subtask_assignment_changed", "员工执行与冻结派工提案不一致")
         task_id = assignment["task_id"]
-    if task_id == parent_task["task_id"] and not (handoff or continuation):
-        task_id = "task_" + canonical_digest([parent.run_id, run.run_id])[:40]
+    if not handoff and task_id == parent_id:
+        if not assignment and task["attempt"] > parent_task["attempt"]:
+            relation = "continuation"
+            if not _next_attempt(task, parent_task, parent, True):
+                raise SubtaskContractError(
+                    "subtask_continuation_invalid", "续办必须接续原任务已停止的准确下一次尝试"
+                )
+        else:
+            task_id = "task_" + goals.canonical_digest([parent.run_id, run.run_id])[:40]
     context = copy.deepcopy(context)
-    context.update(task_id=task_id, parent_task_id=parent_task["task_id"], root_run_id=root)
+    context.update(task_id=task_id, parent_task_id=parent_id, root_run_id=root)
     if initial_admission:
         _bind_first_child_goal_scope(run, context)
     run.metadata["runtime_context"] = context
-    apply_task_context(run, context)
-    actions, output_schema = _actions_and_output(run)
-    # A native task can defer tool selection until it runs. Discovered tools
-    # bound the catalogue it may consult; none has been requested yet.
-    discovers_actions = (
-        run.metadata.get("runtime_type") == "xiaox"
-        and run.metadata.get("runtime_allowed_actions") is None
-    )
-    declared_actions = [] if discovers_actions else actions
-    if not assignment:
-        actions = sorted(set(actions) | _delegated_recovery_reads(parent, run, task_id))
-    required = assignment.get("required_capabilities") or []
-    if (
-        assignment
-        and run.metadata.get("runtime_type") == "xiaox"
-        and (
-            not isinstance(run.metadata.get("runtime_allowed_actions"), list)
-            or run.metadata.get("runtime_employee_catalogue_bound") is False
-        )
+    task_context.apply_task_context(run, context)
+    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
+
+    granted, output_schema = _actions_and_output(run)
+    if assignment and run.metadata.get("runtime_type") == "xiaox" and (
+        not isinstance(granted, list) or run.metadata.get("runtime_employee_catalogue_bound") is False
     ):
         raise SubtaskContractError(
             "subtask_capabilities_unbound", "派工必须具有所选员工当前已核定的工具范围"
         )
-    if not isinstance(required, list) or any(
-        not isinstance(capability, str) or capability not in actions for capability in required
-    ):
+    required = assignment.get("required_capabilities") or []
+    scope = None
+    if isinstance(required, list) and all(isinstance(item, str) for item in required):
+        scope = xcagi_core.subtask_actions(
+            [f"{tool}.{action}" for tool, action in build_tool_specs_v2()],
+            required,
+            [] if assignment else list(_delegated_recovery_reads(parent, run, task_id)),
+            None if granted is None else list(granted),
+        )
+    if scope is None:
         raise SubtaskContractError(
             "subtask_capability_missing", "所选员工当前工具范围不满足任务所需能力"
         )
-    # required_capabilities are validated as a subset of the host-authorized
-    # employee gate above and recorded in the contract, never used to strip
-    # other authorized employee tools (such as document generation).
-    required = sorted(set(required))
-    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
-
-    forbidden = sorted(
-        {f"{tool}.{action}" for tool, action in build_tool_specs_v2()} - set(actions)
-    )
+    actions, required, forbidden = scope
     payload = _plan_input(run)
-    budget = extract_ai_cost_budget_units(run.metadata, context)
-    parent_budget = extract_ai_cost_budget_units(
+    budget = costs.extract_ai_cost_budget_units(run.metadata, context)
+    parent_budget = costs.extract_ai_cost_budget_units(
         parent.metadata, parent.metadata.get("runtime_context")
     )
     if parent_budget is not None:
-        if budget is not None and budget > parent_budget:
+        def allocated() -> int | None:
+            if reservation_aliases(parent, task_id):
+                return None
+            return allocated_child_budget(parent, lambda: read_run)
+
+        budget = xcagi_core.subtask_limit(parent_budget, allocated, budget)
+        if budget is None:
             raise SubtaskContractError("subtask_budget_exceeded", "子任务预算不能超过父任务")
-        budget = parent_budget if budget is None else budget
-        # Native claims already reserve their envelope. Other admissions may
-        # tighten the inherited cap to the currently unallocated parent credit.
-        calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-        matching = [row for row in calls.values() if row.get("child_task_id") == task_id]
-        if not matching:
-            allocated = (
-                recorded_budget_units(parent.metadata, "ai_cost_units_total")
-                + recorded_budget_units(parent.metadata, "reserved_cost_units")
-                + unaccounted_child_budget(parent, read_run)
-            )
-            budget = min(budget, max(0, parent_budget - allocated))
-        apply_ai_budget_metadata(run, {"ai_cost_budget_units": budget})
+        costs.apply_ai_budget_metadata(run, {"ai_cost_budget_units": budget})
         context["ai_cost_budget_units"] = budget
     goal_digest = parent_goal_digest(parent)
     frozen = freeze_contract(
         {
-            "relation": "handoff" if handoff else "continuation" if continuation else "subtask",
+            "relation": relation,
             "task_id": task_id,
             "run_id": run.run_id,
-            "parent_task_id": parent_task["task_id"],
+            "parent_task_id": parent_id,
             "parent_run_id": parent.run_id,
             "root_run_id": root,
             "owner_id": run.user_id,
-            "tenant_id": tenant_id_of_run(run),
-            "mod_id": mod_id_of_run(run),
+            "tenant_id": task_models.tenant_id_of_run(run),
+            "mod_id": task_models.mod_id_of_run(run),
             "employee_id": str(context.get("employee_id") or ""),
             "objective": run.message,
             "parent_goal_digest": goal_digest,
@@ -527,13 +454,13 @@ def prepare_subtask_contract(
             "input_schema": {"type": "object"},
             "input_sources": [
                 {"kind": "parent_goal", "ref": parent.run_id, "digest": goal_digest},
-                {"kind": "host_context", "ref": run.run_id, "digest": canonical_digest(payload)},
+                {"kind": "host_context", "ref": run.run_id, "digest": goals.canonical_digest(payload)},
             ],
             "output_schema": output_schema,
             "delivery_schema": copy.deepcopy(assignment.get("output_schema") or {}),
             "delivery_kind": _delivery_kind(run, assignment.get("output_schema")),
             "dependency_task_ids": assignment.get("dependency_task_ids") or [],
-            "required_capabilities": required or declared_actions,
+            "required_capabilities": required,
             "allowed_actions": actions,
             "forbidden_actions": forbidden,
             "workspace": _workspace(run),
@@ -560,12 +487,13 @@ def validate_subtask_binding(
 ) -> SubtaskContract:
     contract = validate_contract(run.metadata.get(CONTRACT_KEY))
     context = run.metadata.get("runtime_context") or {}
-    task, parent_task = task_context_of(run), task_context_of(parent)
+    task, parent_task = map(task_context.task_context_of, (run, parent))
+    scope = _scope(run)
     if (
         (contract.run_id, contract.task_id, contract.parent_run_id, contract.parent_task_id)
         != (run.run_id, task["task_id"], parent.run_id, parent_task["task_id"])
-        or (contract.owner_id, contract.tenant_id, contract.mod_id) != _scope(run)
-        or _scope(run) != _scope(parent)
+        or (contract.owner_id, contract.tenant_id, contract.mod_id) != scope
+        or scope != _scope(parent)
         or contract.root_run_id != str(parent_task.get("root_run_id") or parent.run_id)
         or context.get("parent_run_id") != parent.run_id
         or context.get("parent_task_id") != contract.parent_task_id
@@ -581,9 +509,8 @@ def validate_subtask_binding(
         )
     if not _input_matches(run, contract) or contract.objective != run.message:
         raise SubtaskContractError("subtask_input_changed", "子任务冻结目标或输入已改变")
-    if contract.relation == "continuation" and (
-        task["attempt"] != parent_task["attempt"] + 1
-        or (current_goal and parent.status not in {"completed", "failed", "blocked"})
+    if contract.relation == "continuation" and not _next_attempt(
+        task, parent_task, parent, current_goal
     ):
         raise SubtaskContractError(
             "subtask_continuation_invalid", "原任务续办身份或前次执行状态已变化"
@@ -593,17 +520,12 @@ def validate_subtask_binding(
     delivery_kind = _delivery_kind(run, delivery_schema)
     if contract.delivery_schema != delivery_schema or contract.delivery_kind != delivery_kind:
         raise SubtaskContractError("subtask_delivery_changed", "子任务交付协议与原父派工不一致")
+    required = assignment.get("required_capabilities")
+    assigned = ("task_id", "employee_id", "objective")
     if contract.dependency_task_ids != (assignment.get("dependency_task_ids") or []) or (
-        assignment
-        and (
-            assignment.get("task_id") != contract.task_id
-            or assignment.get("employee_id") != contract.employee_id
-            or assignment.get("objective") != contract.objective
-            or (
-                assignment.get("required_capabilities")
-                and sorted(set(assignment["required_capabilities"]))
-                != contract.required_capabilities
-            )
+        assignment and (
+            any(assignment.get(key) != getattr(contract, key) for key in assigned)
+            or (required and sorted(set(required)) != contract.required_capabilities)
         )
     ):
         raise SubtaskContractError(
@@ -644,19 +566,9 @@ def check_subtask_execution(
         visited.add(current.run_id)
         control = current.metadata.get("control") or {}
         command = read_control(current.run_id) if read_control is not None else None
-        if (
-            (
-                current.status in {"cancelled", "rejected", "paused"}
-                and not (admitting and current is run and current.status == "paused")
-            )
-            or control.get("state")
-            in {"cancelled", "cancel_requested", "paused", "pause_requested"}
-            or (
-                command is not None
-                and command.status in {"requested", "applied"}
-                and command.action in {"cancel", "pause"}
-            )
-        ):
+        if xcagi_core.subtask_stopped(
+            current.status, admitting and current is run, control.get("state")
+        ) or task_models.control_stops_execution(command):
             raise SubtaskContractError("subtask_parent_stopped", "原任务或父任务已停止或暂停")
         if not contracted:
             return  # Only the original run is authoritative for an uncontracted write.
@@ -675,7 +587,7 @@ def check_subtask_execution(
             raise SubtaskContractError(
                 "subtask_deadline_exceeded", "原任务截止时间已到，未开始新操作"
             )
-        current_budget = extract_ai_cost_budget_units(
+        current_budget = costs.extract_ai_cost_budget_units(
             current.metadata, current.metadata.get("runtime_context")
         )
         if contract.budget.cost_units is not None and (
@@ -692,50 +604,36 @@ def native_child_result_verified(child: Any, read_run: Callable[[str], Any]) -> 
     from types import SimpleNamespace
 
     from app.application.agent_runtime.goal_verification_task import verify_artifact_bytes
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        goal_evidence_snapshot,
-        goal_report_coverage,
-        validate_runtime_goal,
-    )
-    from app.domain.task_lifecycle.agent_runtime_results import (
-        hierarchy_report_verified,
-        model_unsettled,
-    )
+    from app.domain.task_lifecycle import agent_runtime_results as results
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
-    validate_runtime_goal(child)
+    goals.validate_runtime_goal(child)
     binding = XiaoxBinding(child)
-    if model_unsettled(binding.metadata):
+    if results.model_unsettled(binding.metadata):
         return False
     reader = SimpleNamespace(
         repository=SimpleNamespace(get=read_run), _validate_goal=XiaoxBindingStore._validate_goal
     )
     rows = []
     for call_id, call in (binding.metadata.get("calls") or {}).items():
-        original = read_run(str(call.get("child_run_id") or ""))
-        if original is None:
+        if read_run(str(call.get("child_run_id") or "")) is None:
             return False
         receipt = read_call_receipt(cast("XiaoxBindingStore", reader), binding, call)
-        rows.append(
-            {
-                **copy.deepcopy(call),
-                "call_id": call_id,
-                "receipt": receipt,
-                "state": receipt.get("status"),
-            }
-        )
+        row = copy.deepcopy(call)
+        row.update(call_id=call_id, receipt=receipt, state=receipt.get("status"))
+        rows.append(row)
     result = child.final_output.get("xiaox_result") or {}
     output = str(result.get("goal_response", result.get("output")) or "")
     goal = child.metadata["runtime_goal_contract"]
-    answers = goal_answers(child)
-    snapshot = goal_evidence_snapshot(goal, rows, output, answers)
+    answers = goals.goal_answers(child)
+    snapshot = goals.goal_evidence_snapshot(goal, rows, output, answers)
     report = child.metadata.get("runtime_goal_verification") or {}
     verify_artifact_bytes(rows)
     return (
         not snapshot["conflicts"]
-        and hierarchy_report_verified(child.metadata, rows, report)
-        and goal_report_coverage(goal, rows, output, answers, report).get("completed") is True
+        and results.hierarchy_report_verified(child.metadata, rows, report)
+        and goals.goal_report_coverage(goal, rows, output, answers, report).get("completed") is True
     )
 
 
@@ -757,10 +655,7 @@ def verify_native_employee_completion(
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.verification_readback import _report, _scope_matches
     from app.application.agent_runtime.gateway import public_runtime_result
-    from app.domain.task_lifecycle.results import (
-        execution_result_envelopes,
-        execution_result_pending_state,
-    )
+    from app.domain.task_lifecycle import results
 
     if (step.tool_id, step.action) != ("employee", "execute"):
         return None
@@ -772,48 +667,33 @@ def verify_native_employee_completion(
     if parent is None or not _scope_matches(parent, step, call, context):
         return _report("failed", "employee_native_scope_changed", source)
     original, saved_call = saved_employee_call(parent, step.step_id)
-    if saved_call is None or not employee_call_matches(
-        original, saved_call, step, call, output, canonical_digest
+    if saved_call is None or not xcagi_core.employee_call_matches(
+        original, saved_call, step, call, output, goals.canonical_digest
     ):
         return _report("failed", "employee_native_call_changed", source)
     employee = str(step.params.get("employee_id") or step.params.get("pack_id") or "")
-    children = []
-    for identity in parent.metadata.get("child_results") or {}:
-        child = repository.get(identity)
-        if child is None or child.metadata.get("runtime_type") != "xiaox":
-            continue
-        saved = child.metadata.get("runtime_context") or {}
-        if saved.get("step_id") == step.step_id and saved.get("node_id") == step.node_id:
-            children.append(child)
-    if not children:
-        return None
-    if len(children) != 1:
-        return _report("failed", "employee_native_child_ambiguous", source)
-    child = children[0]
-    saved = child.metadata.get("runtime_context") or {}
-    contract = validate_subtask_binding(child, parent)
-    if (
-        contract.employee_id != employee
-        or saved.get("run_id") != parent.run_id
-        or child.message != step.params.get("task")
-        or not employee_authority_matches(saved, context, False)
-    ):
-        return _report("failed", "employee_native_scope_changed", source)
+    children = (repository.get(key) for key in parent.metadata.get("child_results") or {})
+    binding, error = xcagi_core.native_employee_child(
+        children, parent, step, context, employee, validate_subtask_binding
+    )
+    if binding is None:
+        return _report("failed", error, source) if error else None
+    child, contract = binding
     originals = project_child_results(parent, repository.get, require_verified_completion=True)
     proof = originals.get(child.run_id)
     if proof is None:
         return _report("inconclusive", "employee_native_unverified", source)
     rows = [
         row
-        for row in execution_result_envelopes(output)
+        for row in results.execution_result_envelopes(output)
         if row.get("runtime") == "xiaox" and row.get("handler") == "agent"
     ]
     expected = public_runtime_result(child.final_output.get("xiaox_result") or {})
     if len(rows) != 1 or rows[0].get("run_id") != child.run_id or not expected:
         return _report("failed", "employee_native_receipt_changed", source)
     actual = {key: value for key, value in rows[0].items() if key != "deduplicated"}
-    if actual.get("run_events") != expected.get("run_events"):
-        events = actual.get("run_events")
+    events = actual.get("run_events")
+    if events != expected.get("run_events"):
         original_events = public_runtime_result(
             [event.to_dict() for event in child.events if event.event_type.startswith("runtime.")]
         )
@@ -824,7 +704,7 @@ def verify_native_employee_completion(
         actual["run_events"] = expected.get("run_events")
     retained_admission = (
         rows[0].get("business_completed") is False
-        and execution_result_pending_state(rows[0]) in _NATIVE_PENDING
+        and results.execution_result_pending_state(rows[0]) in _NATIVE_PENDING
     )
     if actual != expected and not retained_admission:
         return _report("failed", "employee_native_receipt_changed", source)

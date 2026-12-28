@@ -175,16 +175,7 @@ def _original_handoff(task, body, receipt, context, workspace, *, source="") -> 
         },
     }
     permissions, denial = handoff._authorized_scope(
-        body.get("permissions") or [],
-        handoff._task_grant(task, source),
-        tool_id=tool,
-        action=action,
-        params=params,
-        tenant_id=task["tenant_id"],
-        user_id=task["user_id"],
-        task_id=task["task_id"],
-        employee_id=target,
-        bindings=current_bindings,
+        body.get("permissions") or [], task, identity, target, delegated, current_bindings
     )
     if denial:
         raise Unavailable("result_read_permission_unavailable")

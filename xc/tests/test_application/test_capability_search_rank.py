@@ -1,11 +1,11 @@
-from types import SimpleNamespace
-
 from jsonschema import Draft202012Validator
 
 from app.application import capability_catalog
 from app.application.agent_orchestrator import tool_spec
+from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.capability_catalog import capability_search_score
+from app.infrastructure.xiaox.binding import XiaoxBinding
 from app.infrastructure.xiaox.tool_schemas import (
     mcp_tool_definitions,
     project_task_tool_definitions,
@@ -54,6 +54,30 @@ def test_task_projection_exposes_only_exact_authorized_pairs_and_keeps_search_fa
     assert not next(tool for tool in definitions if tool.name == "execute_read").input_schema.get("oneOf")
 
 
+def test_projected_actions_and_publication_share_one_bounded_snapshot():
+    from dataclasses import replace
+
+    spec = get_tool_action_spec("market", "overview")
+    huge = {"properties": {"id": {"const": 10**90}}}
+    visible = [replace(spec, tool_id=f"tool_{i}", input_schema=huge) for i in range(9)]
+    deferred = [replace(spec, input_schema=s) for s in ({"$ref": "#"}, {"title": "界" * 3000})]
+    published = []
+    templates = mcp_tool_definitions()
+    tools = project_task_tool_definitions(templates, deferred + visible, publish=published.extend)
+    assert published == [(row, row.schema_digest) for row in visible[:8]]
+    assert tools[0].name == "execute_read"
+    reads = tools[0].input_schema["oneOf"]
+    actions = next(t.input_schema["allOf"] for t in tools if t.name == "execute_action")
+    for read, action, (row, digest) in zip(reads, actions, published, strict=True):
+        assert read["properties"]["tool_id"] == {"const": row.tool_id}
+        assert action["if"]["properties"]["tool_id"] == {"const": row.tool_id}
+        assert action["then"]["properties"]["schema_digest"]["description"].endswith(digest)
+        read["properties"]["params"].clear()
+        assert action["then"]["properties"]["params"] == huge
+    assert huge["properties"]["id"]["const"] == 10**90
+    assert templates == mcp_tool_definitions()
+
+
 def test_natural_market_question_ignores_conversational_wrappers():
     for question in ("请问市场有多少商品", "麻烦帮我查一下市场有几个商品"):
         market = capability_search_score(question, "market.overview", "市场总览、商品总数、在架")
@@ -99,6 +123,10 @@ def test_business_write_and_finance_queries_rank_entity_action_first():
     )
 
 
+def _binding(message="", **metadata):
+    return XiaoxBinding(AgentRun("fixture", message, metadata={"xiaox_runtime": {}, **metadata}))
+
+
 def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
     specs = {
         (f"fixture_{i:02d}", "query"): tool_spec.ToolActionSpecV2(
@@ -116,7 +144,7 @@ def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
         },
     )
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
     found = list(XiaoxToolBridge.visible_actions(
         binding, ["库存查询"], candidate_limit=8, inline_only=True,
     ))
@@ -208,7 +236,7 @@ def test_dense_recall_does_not_bypass_live_scope(monkeypatch):
         capability_catalog, "_semantic_scores", lambda *_: {"fixture_alpha.query": 0.95}
     )
     monkeypatch.setattr(capability_catalog, "authorized_tool_specs", lambda *a, **kw: {})
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
     assert list(XiaoxToolBridge.visible_actions(binding, ["解决积压"])) == []
 
 
@@ -231,16 +259,13 @@ def test_business_history_breaks_only_relevance_ties(monkeypatch):
         lambda context, identities: {"fixture_a.query": 0.2, "fixture_b.query": 0.9},
     )
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
     found = list(XiaoxToolBridge.visible_actions(binding, ["库存"]))
     assert [spec.tool_id for spec in found] == ["fixture_b", "fixture_c", "fixture_a"]
 
 
 def test_ready_hierarchy_projection_prioritizes_authorized_contracts(monkeypatch):
-    from app.application import capability_catalog
-    from app.application.agent_orchestrator import tool_spec
     from app.domain.task_lifecycle import hierarchy
-    from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
     specs = {
         (name, "query"): tool_spec.ToolActionSpecV2(
@@ -269,10 +294,7 @@ def test_ready_hierarchy_projection_prioritizes_authorized_contracts(monkeypatch
             "denied": {"capability": {"tool_id": "fixture_denied", "action": "query"}},
         },
     })
-    binding = SimpleNamespace(
-        metadata={}, context={},
-        run=SimpleNamespace(message="库存", metadata={"runtime_hierarchy": {"version": 1}}),
-    )
+    binding = _binding("库存", runtime_hierarchy={"version": 1})
     assert [spec.tool_id for spec in XiaoxToolBridge._task_specs(binding)] == [
         "fixture_delivery", "fixture_inventory",
     ]
@@ -298,7 +320,7 @@ def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkey
         },
     )
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
 
     def pairs(words, **kwargs):
         return [
@@ -310,5 +332,26 @@ def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkey
     assert pairs(["研发任务"], exact_lookup=True) == [other]
     permitted.add(target)
     assert pairs(["super_employee.develop"], exact_lookup=True) == [target]
-    binding.metadata["allowed_actions"] = ["employee.context"]
+    binding.run.metadata["xiaox_runtime"]["allowed_actions"] = ["employee.context"]
     assert pairs(["super_employee.develop"], exact_lookup=True) == []
+
+
+def test_dense_index_reuses_only_compatible_descriptors_and_requeries_each_turn(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    batches = []
+
+    def embed(texts):
+        batches.append(texts)
+        return [[1.0, 0.0] for _ in texts]
+
+    service = SimpleNamespace(mode="local", embedding_fingerprint=uuid4().hex, embed_cached_local=embed)
+    monkeypatch.setattr("app.infrastructure.llm.embedding_service.get_default_embedding_service", lambda: service)
+    entries = {f"id-{n}": str(n) for n in range(65)}
+    for term in ("first", "second"):
+        assert capability_catalog._semantic_scores(term, entries) == dict.fromkeys(entries, 1.0)
+    assert batches == [["first"], list(entries.values())[:64], ["64"], ["second"]]
+    service.embedding_fingerprint = uuid4().hex
+    assert capability_catalog._semantic_scores("third", {"only": "64"}) == {"only": 1.0}
+    assert batches[-2:] == [["third"], ["64"]]

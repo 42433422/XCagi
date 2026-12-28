@@ -600,62 +600,7 @@ def test_unknown_original_business_effect_prevents_candidate_admission(
     bridge_setup, monkeypatch, review_transport
 ):
     setup = bridge_setup
-    dispatched, notifications = [], []
-    spec = _rpc(setup, "capability_describe", {"tool_id": "customers", "action": "query"})[
-        "capability"
-    ]
-
-    def uncertain(tool, action, params):
-        dispatched.append(params["keyword"])
-        return {"success": False, "error_code": "external_ack_lost", "outcome_unknown": True}
-
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", uncertain
-    )
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.task_dispatcher.get_agent_task_dispatcher",
-        lambda: SimpleNamespace(notify=lambda: notifications.append(True)),
-    )
-    receipt = _rpc(
-        setup,
-        "execute_action",
-        {
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "unavailable"},
-            "call_id": "original",
-        },
-    )
-    assert receipt["status"] == "unknown"
-    child = setup.store.repository.get(receipt["run_id"])
-    with pytest.raises(XiaoxBindingError) as recovery_error:
-        _rpc(setup, "task_recovery_context", {"call_id": "original"})
-    assert recovery_error.value.code == "reconciliation_required"
-    contract = child.metadata["plan"]["metadata"]["node_contracts"]["action"]
-    args = {
-        "call_id": "original",
-        "schema_digests": dict.fromkeys(("lookup", "refine"), spec["schema_digest"]),
-        "revision": {
-            "base_version": 0,
-            "goal_digest": goal_digest(child),
-            "reason": "Alternative must not replay an unknown effect",
-            "replacements": {"action": ["lookup", "refine"]},
-            "output_sources": {"action": "refine"},
-            "nodes": [
-                {
-                    "node_id": name,
-                    "tool_id": "customers",
-                    "action": "query",
-                    "params": {"keyword": name},
-                    "risk": spec["risk"],
-                    "idempotent": spec["idempotent"],
-                    "depends_on": ["lookup"] if name == "refine" else [],
-                }
-                for name in ("lookup", "refine")
-            ],
-            "contracts": {name: copy.deepcopy(contract) for name in ("lookup", "refine")},
-        },
-    }
+    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch, lost_ack=True)
     # No new selection context can be issued while the original effect is
     # unknown. The binding must reject before looking at any caller context.
     with pytest.raises(XiaoxBindingError) as selection_error:
@@ -887,3 +832,28 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
         assert repository.get(parent.run_id).status == "running"
     finally:
         set_agent_run_repository_for_tests(None)
+
+
+def test_candidate_schedule_uses_validated_routes_and_original_serial_capacity():
+    from app.application.workflow.workflow_types import Branch, PlanGraph, WorkflowNode
+    from app.infrastructure.xiaox.plan_selection import _schedule
+
+    graph = PlanGraph("p", "compare", nodes=[
+        WorkflowNode("finish", "c", "query", depends_on=["done", "b"]),
+        WorkflowNode("route", "b", "query", next="finish", branches=[Branch("finish")]),
+        WorkflowNode("b", "a", "query", depends_on=["done"]),
+        WorkflowNode("done", "old", "query"),
+    ])
+    child = SimpleNamespace(steps=[SimpleNamespace(node_id="done", status="completed")])
+    revision = SimpleNamespace(contracts={"b": SimpleNamespace(exclusive_resources=["stock"])}, estimated_duration_ms=0)
+    spec = SimpleNamespace(timeout_seconds=0.0015)
+    bridge = SimpleNamespace(action_parameters=XiaoxToolBridge.action_parameters, authorized_action_spec=lambda *_: spec)
+    rows, bound, specs = _schedule(bridge, None, child, graph, revision)
+    assert [r.node_id for r in rows] == ["route", "b", "finish"]
+    assert rows[1].resources == {"original_worker": 1, "exclusive:stock": 1}
+    assert rows[-1].depends_on == ["b", "route"]
+    assert bound == 6 and specs == [spec] * 3
+    spec.timeout_seconds = float("nan")
+    with pytest.raises(XiaoxBindingError) as exc:
+        _schedule(bridge, None, child, graph, revision)
+    assert exc.value.code == "selection_duration_unknown"

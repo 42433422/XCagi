@@ -47,6 +47,7 @@ DIRECT_WORKER_VERSIONS = {employee_id: "1.1.0" for employee_id in ADDITIONAL_DIR
 DIRECT_WORKER_VERSIONS["log-monitor-incident"] = "1.3.0"
 DIRECT_WORKER_VERSIONS["llm-ops-engineer"] = "1.6.0"
 DIRECT_WORKER_VERSIONS["test-qa-runner"] = "2.0.3"
+DIRECT_WORKER_VERSIONS["user-customer-service-officer"] = "1.2.1"
 
 
 def _load_worker(employee_id: str, module_name: str):
@@ -466,9 +467,11 @@ def test_manifests_declare_complete_deterministic_direct_contracts() -> None:
         *ADDITIONAL_DIRECT_WORKERS,
     ):
         manifest = _manifest(employee_id)
-        actions = manifest["employee_config_v2"]["actions"]
+        config = manifest["employee_config_v2"]
+        actions = config["actions"]
         direct = actions["direct_python"]
-        assert manifest["version"] == DIRECT_WORKER_VERSIONS.get(employee_id, "1.1.0")
+        expected = DIRECT_WORKER_VERSIONS.get(employee_id, "1.1.0")
+        assert manifest["version"] == config["identity"]["version"] == expected, employee_id
         if employee_id == "llm-ops-engineer":
             assert actions["handlers"] == ["agent", "specialized", "llm_md", "echo"]
             assert actions["burn_in_handlers"] == ["direct_python"]

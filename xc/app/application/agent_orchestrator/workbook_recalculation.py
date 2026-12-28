@@ -36,7 +36,7 @@ from app.application.employee_runtime.continuity_tool_wait import (
     ProcessLimits,
     ProcessLimitsUnavailable,
 )
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from app.utils.path_io.json_records import canonical_digest
 from app.utils.path_io.path_utils import get_app_data_dir
 from app.utils.process_lock import exclusive_file_lock
 

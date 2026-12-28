@@ -495,6 +495,22 @@ def test_agent_payload_cannot_select_a_native_specialized_dispatch(
     forbidden.assert_not_called()
 
 
+def test_resume_uses_only_the_frozen_chat_actions(employee, runtime_boundary, monkeypatch):
+    from app.application.employee_runtime.agent import EmployeeAgent, restore_xiaox_employee_gate
+
+    actor, _ = employee
+    monkeypatch.setattr(EmployeeAgent, "_build_chat_tools", lambda *args: [_read_contract()])
+    actor.run("read", runtime_context={"turn_id": "chat-1", "invoke_mode": "interactive_chat", "source": "mobile_im"})
+    original = runtime_boundary[0]
+    assert original["allowed_actions"] == ["business_db.read"]
+    actions, check = restore_xiaox_employee_gate("clerk", original["runtime_context"])
+    assert actions == original["allowed_actions"]
+    assert not check("business_db", "write", {})["ok"]
+    monkeypatch.setattr(EmployeeAgent, "_build_chat_tools", lambda *args: [])
+    with pytest.raises(ValueError, match="契约已变化"):
+        restore_xiaox_employee_gate("clerk", original["runtime_context"])
+
+
 def test_http_resume_can_restore_the_original_employee_gate(employee, runtime_boundary, tmp_path):
     from app.application.employee_runtime.agent import restore_xiaox_employee_gate
 

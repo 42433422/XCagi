@@ -411,7 +411,7 @@ def test_mcp_customer_list_resolves_literal_names_in_one_receipt(bridge_setup):
 
 
 def test_official_sdk_mcp_endpoint_rejects_wrong_audience_and_lists_tools(bridge_setup):
-    from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
+    from xcagi_core import XIAOX_TOOL_NAMES
 
     setup = bridge_setup
     app, headers = _mcp_app(setup)

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.application.agent_orchestrator import resume_transaction
 from app.application.agent_orchestrator.result_verification import (
     bind_execution_receipt,
     freeze_verification_contract,
@@ -25,15 +26,23 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 from app.application.agent_orchestrator.verification_recovery import (
     VERIFICATION_RECOVERY_KEY,
+    VerificationRecoveryError,
     reconcile_pending_verifications,
     recover_stopped_verification,
+    reverify_run,
+    verification_can_finalize,
 )
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from app.domain.task_lifecycle.control import SessionBook
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.kellai_credentials import kellai_keyring as kellai_keyring
 from tests.test_application.test_kellai_verification_readback import delivery as delivery
-from tests.test_application.test_verification_recovery import _run, _verified
+from tests.test_application.test_verification_recovery import (
+    _freeze_read,
+    _pending_read,
+    _run,
+    _verified,
+)
 from tests.test_application.verification_observer_fixtures import (
     MALFORMED_STATES,
     _another,
@@ -72,20 +81,7 @@ def test_slow_sql_original_receipt_does_not_block_a_second_verification(
     second.run_id = "run_" + uuid.uuid4().hex
     second.metadata["runtime_context"] = copy.deepcopy(runtime.actor.context)
     step, call = second.steps[0], second.tool_calls[0]
-    freeze_verification_contract(
-        second,
-        step,
-        call,
-        ToolActionSpecV2(
-            tool_id=step.tool_id,
-            action=step.action,
-            read_only=True,
-            idempotent=True,
-            output_schema=call.metadata["verification_contract"]["output_schema"],
-        ),
-        runtime.actor.context,
-    )
-    bind_execution_receipt(call)
+    _freeze_read(second, step, call, call.metadata["verification_contract"]["output_schema"], runtime.actor.context)
     project_verification(second)
     runtime.repo.save(second)
     runtime.queue.enqueue(second)
@@ -167,11 +163,6 @@ def unknown_original(pending_receipt):
 
 @pytest.mark.parametrize("automatic", [False, True])
 def test_unknown_original_run_only_observes_without_requeue(unknown_original, automatic):
-    from app.application.agent_orchestrator.verification_recovery import (
-        reverify_run,
-        verification_can_finalize,
-    )
-
     runtime, run = unknown_original
     original = runtime.repo.get(run.run_id)
     queue = runtime.queue.get(run.run_id).to_dict()
@@ -201,11 +192,6 @@ def test_unknown_original_run_only_observes_without_requeue(unknown_original, au
 @pytest.mark.parametrize("changed", ["live_lease", "wrong_tenant", "missing_queue"])
 def test_unknown_original_read_requires_stopped_paired_queue(unknown_original, changed):
     from app.application.agent_orchestrator.run_models import utc_now_iso
-    from app.application.agent_orchestrator.verification_recovery import (
-        VerificationRecoveryError,
-        reverify_run,
-    )
-
     runtime, run = unknown_original
     with runtime.actor.factory.begin() as db:
         row = db.get(AgentTaskExecutionRecord, run.run_id)
@@ -252,7 +238,6 @@ def test_desktop_restart_unknown_retains_readonly_verification(pending_receipt, 
     from app.application.agent_orchestrator.stale_run_reconciler import (
         reconcile_stale_running_runs,
     )
-    from app.application.agent_orchestrator.verification_recovery import reverify_run
 
     runtime = pending_receipt
     run = _another(runtime)
@@ -290,6 +275,18 @@ def test_desktop_restart_unknown_retains_readonly_verification(pending_receipt, 
     assert runtime.queue.get(run.run_id).to_dict() == parked.to_dict()
 
 
+def _finalize(queue, repo, run_id, owner):
+    dispatcher = AgentTaskDispatcher(run_repository=repo, execution_repository=queue)
+    claim = queue.claim(owner, lease_seconds=60, run_id=run_id)
+    assert claim is not None
+    dispatcher._execute_claim(claim, owner)
+    finished = repo.get(run_id)
+    assert finished.status == "completed", finished.to_dict()
+    assert queue.get(run_id).state == "succeeded"
+    assert len(finished.tool_calls) == 1 and finished.steps[0].attempt_count == 1
+    return finished
+
+
 def test_pending_source_backoff_then_original_graph_finalizes_without_new_call(pending_receipt):
     runtime = pending_receipt
     original = runtime.repo.get(runtime.run.run_id)
@@ -309,19 +306,12 @@ def test_pending_source_backoff_then_original_graph_finalizes_without_new_call(p
     assert queued.steps == original.steps
     assert queued.tool_calls[0].output == original.tool_calls[0].output
     assert queued.tool_calls[0].cost_units == original.tool_calls[0].cost_units
-    dispatcher = AgentTaskDispatcher(run_repository=restarted, execution_repository=runtime.queue)
-    claim = runtime.queue.claim("finalization-only", lease_seconds=60, run_id=queued.run_id)
-    dispatcher._execute_claim(claim, "finalization-only")
-    finished = restarted.get(queued.run_id)
-    assert finished.status == "completed", finished.to_dict()
-    assert runtime.queue.get(queued.run_id).state == "succeeded"
-    assert len(finished.tool_calls) == 1 and finished.steps[0].attempt_count == 1
+    _finalize(runtime.queue, restarted, queued.run_id, "finalization-only")
     assert len(runtime.observed) == 2
 
 
 def test_expired_observer_rechecks_original_receipt_after_backoff(pending_receipt, monkeypatch):
     from app.application.agent_orchestrator import (
-        resume_transaction,
         verification_readback,
         verification_recovery,
     )
@@ -498,7 +488,6 @@ def test_queue_changed_during_read_cannot_save_or_finalize(pending_receipt, monk
 
 
 def test_finalization_transaction_rechecks_cancellation_after_read(pending_receipt, monkeypatch):
-    from app.application.agent_orchestrator import resume_transaction
 
     runtime = pending_receipt
     retry = resume_transaction.retry_and_enqueue
@@ -517,8 +506,6 @@ def test_finalization_transaction_rechecks_cancellation_after_read(pending_recei
 
 
 def test_finalization_transaction_rechecks_latest_independent_verdict(pending_receipt, monkeypatch):
-    from app.application.agent_orchestrator import resume_transaction
-    from app.application.agent_orchestrator.verification_recovery import reverify_run
 
     runtime = pending_receipt
     retry = resume_transaction.retry_and_enqueue
@@ -541,33 +528,12 @@ def test_finalization_transaction_rechecks_latest_independent_verdict(pending_re
 def settling_receipt(pending_receipt, request):
     runtime = pending_receipt
     run = _another(runtime)
-    step, call = run.steps[0], run.tool_calls[0]
-    step.output = {"success": False, "execution_state": "pending", "request_id": "original"}
-    call.output = copy.deepcopy(step.output)
-    freeze_verification_contract(
-        run,
-        step,
-        call,
-        ToolActionSpecV2(
-            tool_id=step.tool_id,
-            action=step.action,
-            read_only=True,
-            idempotent=True,
-            output_schema={
-                "type": "object",
-                "required": ["success"],
-                "properties": {"success": {"type": "boolean"}},
-            },
-        ),
-        run.metadata["runtime_context"],
-    )
-    bind_execution_receipt(call)
-    run.metadata.update(non_retryable=True, recovery={"state": "result_pending"})
+    _pending_read(run)
     _persist(
         runtime,
         run,
         state=request.param,
-        effects=[step.step_id] if request.param == "unknown" else (),
+        effects=[run.steps[0].step_id] if request.param == "unknown" else (),
     )
     return runtime, run
 
@@ -583,16 +549,7 @@ def test_observer_settles_and_finalizes_original_pending_receipt_once(settling_r
     assert queued.metadata["runtime_context"] == original.metadata["runtime_context"]
     assert runtime.queue.get(run.run_id).execution_count == before.execution_count
     assert runtime.queue.lifecycle(run.run_id)["effects"] == []
-    dispatcher = AgentTaskDispatcher(
-        run_repository=runtime.repo, execution_repository=runtime.queue
-    )
-    claim = runtime.queue.claim("finalize-original", lease_seconds=60, run_id=run.run_id)
-    assert claim is not None
-    dispatcher._execute_claim(claim, "finalize-original")
-    finished = runtime.repo.get(run.run_id)
-    assert finished.status == "completed"
-    assert runtime.queue.get(run.run_id).state == "succeeded"
-    assert len(finished.tool_calls) == 1 and finished.steps[0].attempt_count == 1
+    finished = _finalize(runtime.queue, runtime.repo, run.run_id, "finalize-original")
     assert finished.tool_calls[0].call_id == original.tool_calls[0].call_id
     assert finished.tool_calls[0].output == original.tool_calls[0].output
     assert finished.tool_calls[0].cost_units == original.tool_calls[0].cost_units
@@ -605,7 +562,6 @@ def test_observer_settles_and_finalizes_original_pending_receipt_once(settling_r
 def test_settled_observation_cannot_finalize_over_competing_sql_change(
     settling_receipt, monkeypatch, changed
 ):
-    from app.application.agent_orchestrator import resume_transaction
 
     runtime, run = settling_receipt
     original = runtime.repo.get(run.run_id)

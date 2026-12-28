@@ -1,6 +1,94 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI adapted core/src/{tools/handlers/unified_exec,unified_exec} and utils/pty/src/{pty,process_group}.rs
+for scoped sessions and app-server-protocol/src/protocol/item_builders.rs for receipts.
+cli/src/debug_sandbox.rs and apply-patch remain in the pinned binary.
+Compared core/src/{agent/control/spawn,tools/parallel,session/turn}.rs and codex-client/src/retry.rs
+and tools/src/mcp_tool.rs for employee scope, workspace execution, retries and live MCP projection.
+Employee action binding, approval and search scope compare core/src/tools/{registry,approvals,handlers/tool_search}.rs.
+Child wait signals use core/src/tools/handlers/multi_agents/wait.rs as reference.
+Employee contracts compare core/src/agent/{child_config,control/spawn}.rs,
+core/src/tools/handlers/multi_agents_v2/wait.rs and core/src/tools/parallel.rs.
+XCAGI retains its employee identity, approval and budget ledger.
+XCAGI adapted catalog ordering and compared usage limits and call pairing in
+core/src/session/{model_catalog_settings,turn}.rs and core/src/context_manager/normalize.rs.
+Workflow admission adapts core/src/tools/parallel.rs using Tokio 1.52.3 (MIT, sync only).
+Cancellation and recovery compare core/src/agent/control/{runtime_context,resume}.rs
+and state/src/runtime/reclamation.rs.
+Recovery compares codex-client/src/retry.rs, core/src/session/mod.rs,
+core/src/session/rollout_reconstruction.rs and ext/goal/src/runtime.rs.
+XCAGI compared protocol/src/plan_tool.rs, core/src/session/rollout_reconstruction.rs
+and core/src/tools/context.rs. Host records preserve XCAGI revisions, original
+employee scope, independent delivery evidence and the frozen pytest collection.
+JUnit parsing uses roxmltree 0.21.3 (MIT OR Apache-2.0, https://github.com/RazrFalcon/roxmltree).
+XCAGI compared app-server-protocol/src/protocol/thread_history.rs, core/src/rollout_budget.rs,
+core/src/tools/handlers/mcp.rs, secrets/src/sanitizer.rs, core/src/agent/status.rs,
+app-server/src/bespoke_event_handling.rs, app-server-client/src/remote.rs,
+app-server-protocol/src/protocol/v2/item.rs, protocol/src/plan_tool.rs and feedback/src/guardian.rs.
+Readback, compaction and recovery evidence remain scoped to the original host task.
+XCAGI compared core/src/{session/turn,context_manager/normalize,tools/handlers/mod}.rs
+and app-server/src/request_processors/token_usage_replay.rs. The gateway pairs the
+original proposals before admitting another sample and owns usage accounting.
+XCAGI compared core/src/mcp_tool_call.rs, core/src/tools/handlers/tool_search.rs
+and model-provider-info/src/lib.rs. XCAGI binds MCP calls to a single proposal in
+the run ledger and retains its employee, Mod and account authority.
+XCAGI compared protocol/src/models.rs, core/src/client.rs and core/src/agent/types.rs
+for portable history, resumption and worker release. Host approvals, independent
+review slots and evidence checks remain scoped to the original task.
+XCAGI uses the scoped permission profiles and native exec and patch handlers in
+core/src/config/permissions.rs and core/src/tools/handlers/{unified_exec,apply_patch}.rs.
+XCAGI adapted employee dispatch, thread ownership and waiting semantics from
+core/src/thread_spawn.rs, core/src/agent/control/spawn.rs and
+core/src/tools/handlers/multi_agents_v2/wait.rs with host SQL and receipt checks.
+XCAGI compared terminal errors in protocol/src/protocol.rs and core/src/session/mod.rs,
+event history in app-server-protocol/src/protocol/thread_history.rs, and promotion
+in memories/write/src/phase2.rs. XCAGI separately verifies business results,
+employee receipts, request identities and evidence for recovery strategy changes.
+XCAGI adapted authorization before dispatch and accounting before admission
+from core/src/tools/{orchestrator,parallel}.rs and core/src/rollout_budget.rs.
+XCAGI retains employee waits, business evidence and per-call wallet refunds.
+XCAGI compared core/src/agent/control/{execution,completion}.rs and
+core/src/session/rollout_reconstruction.rs. Worker capacity is released
+independently of task completion. XCAGI reconciles recovery against durable
+lease generations, approvals, compensation and original billing receipts.
+XCAGI adapted user turn boundaries from core/src/context_manager/history.rs,
+compared normalize.rs and core/src/compact.rs, and combined them with OpenHands
+Condenser (MIT, see LICENSE.OpenHands and openhands.json). XCAGI retains
+its summary cache, receipt order and account-scoped memory policies.
+XCAGI adapts the descendant walk in core/src/agent/control/runtime_context.rs.
+We also compared core/src/agent/control/completion.rs, core/src/tools/handlers/plan.rs and
+protocol/src/openai_models.rs. Business complexity, per-leaf evidence, plan
+ranking and validation of solver output remain XCAGI policies.
+XCAGI compared usage and recovery in core/src/{rollout_budget,agent/control/budget,
+session/rollout_reconstruction}.rs and ext/goal/src/runtime.rs. XCAGI keeps exact
+integer charges, per-child settlement and independent delivery evidence.
+XCAGI compared retry and approval policy in protocol/src/error.rs and
+core/src/tools/orchestrator.rs with core/src/tools/{context,handlers/mcp}.rs.
+Recovery also checks original effects, child scope and independent readback.
+XCAGI adapted provider checks, retry limits and recovery boundaries from
+config/src/config_toml.rs, model-provider-info/src/lib.rs, codex-client/src/retry.rs,
+core/src/tools/parallel.rs and core/src/session/rollout_reconstruction.rs.
+Provider waits, terminal status, task release and handoff grants also reference
+codex-api/src/sse/responses.rs, core/src/tools/native_tool_review.rs,
+core/src/agent/control/spawn.rs and state/src/runtime/memories.rs. Tenant quotas,
+role and Mod permissions, billing and original child effects remain XCAGI rules.
+For trace and plan decisions XCAGI compared history/src/reconciled_retained_context.rs,
+memories/read/src/citations.rs, core/src/tools/handlers/mod.rs, core/src/session/turn_input.rs,
+core/src/tools/handlers/plan.rs and core/src/agent/status.rs. Employee receipts, Chinese
+execution consent and reference resolution retain the product contracts.
+XCAGI compared core/src/session/mod.rs, ext/goal/src/runtime.rs, core/src/agent/status.rs
+and core/src/session/rollout_reconstruction.rs for pending inputs, budget and terminal events.
+Business fields, per-revision evidence and reservation settlement are XCAGI-specific.
+XCAGI adapted scoped provider and tool configuration from model-provider-info/src/lib.rs
+and config/src/mcp_types.rs, request checks from codex-api/src/common.rs and lifecycle
+projection from app-server-protocol/src/protocol/thread_history.rs. Host authentication,
+billing, SQL transactions and evidence ownership remain XCAGI-specific.
+XCAGI adapted ItemStarted, ItemCompleted and TurnCompleted processing from
+exec/src/event_processor_with_jsonl_output.rs, retaining scoped receipt checks and late readback.
+XCAGI adapted Unix session creation from app-server-daemon/src/backend/pid_start.rs,
+scoped thread start, resume, injection and turn input from app-server-protocol/src/protocol/v2/{thread,turn}.rs.
+The host retains the environment allowlist, Windows Job and durable binding publication.
 XCAGI adapted request correlation from app-server-client/src/remote.rs and stdio approval
 responses from sdk/python/src/openai_codex/client.py. XCAGI adapted codex-rs/core/src/stream_events_utils.rs, sdk/python/src/openai_codex/_run.py,
 the app-server-protocol v2 ThreadItemPayload and TurnStatus definitions,
@@ -83,3 +171,46 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+XCAGI adapted core/src/session/turn.rs, core/src/mcp_tool_call.rs,
+core/src/tools/handlers/plan.rs and codex-api/src/sse/responses.rs for
+scoped sampling, validated event history and settlement before dispatch.
+Read batches adapt core/src/tools/parallel.rs and session/turn.rs (FuturesOrdered).
+XCAGI binds the published read contracts to the original grant generation and
+checks billing, employee scope and SQL receipts before advancing the turn.
+XCAGI adapted core/src/agent/control/runtime_context.rs for shared employee dependencies
+and compared core/src/tasks/mod.rs, app-server/src/thread_status.rs, codex-client/src/retry.rs
+and core/src/{session/rollout_budget,rollout_budget}.rs. Revision conflicts, role checks,
+original receipt fences and integer commitments remain specific to XCAGI.
+Linux workspace policy follows linux-sandbox/src/{linux_run_main,bwrap}.rs for the inner executable.
+XCAGI adapted the summary flow in core/src/compact.rs and compared queue admission
+with core/src/session/inject.rs and core/src/agent/control/execution.rs, and due scans
+with state/src/runtime/reclamation.rs. XCAGI retains the transcript and original receipts.
+XCAGI followed state/src/sqlite.rs and state/src/sqlite/busy_retry.rs for isolated
+readback and write acquisition, and core/src/codex_thread.rs for matching the original
+turn. XCAGI additionally checks ordered receipts, source revisions and the restart PID.
+
+SQLite 3.55.0 (public domain). MIT dependencies of this integration:
+rusqlite 0.44.0 and libsqlite3-sys 0.41.0
+fallible-iterator-0.3.0 — Copyright (c) 2015 The rust-openssl-verify Developers
+fallible-streaming-iterator-0.1.9 — Copyright (c) 2016 The fallible-streaming-iterator Developers
+smallvec-1.16.7 — Copyright (c) 2018 The Servo Project Developers
+bitflags-2.13.2 — Copyright (c) 2014 The Rust Project Developers
+Copyright (c) 2014 The rusqlite developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

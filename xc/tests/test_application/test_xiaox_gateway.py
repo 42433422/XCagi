@@ -28,6 +28,17 @@ from tests.fixtures.xiaox_qualification import synthetic_qualification
 from tests.fixtures.xiaox_runtime import setup_gateway as setup_gateway
 
 
+def _execution_queue(state, monkeypatch=None):
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=state.actor.factory)
+    if monkeypatch is not None:
+        monkeypatch.setattr("app.infrastructure.xiaox.queued_runtime.get_task_execution_repository", lambda: queue)
+    return queue
+
+
 @pytest.mark.parametrize("status", ["queued", "paused"])
 def test_parent_insert_audits_initial_state_once_and_keeps_duplicate_identity(
     setup_gateway, status
@@ -50,12 +61,8 @@ def test_parent_insert_audits_initial_state_once_and_keeps_duplicate_identity(
 def test_parent_queue_rollback_removes_audit_and_allows_same_object_retry(
     setup_gateway, monkeypatch
 ):
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-
     repository = setup_gateway.repository
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=setup_gateway.actor.factory)
+    queue = _execution_queue(setup_gateway)
     run = AgentRun(user_id=str(setup_gateway.actor.user_id), message="queued parent")
     assert queue.get(run.run_id) is None  # Initialize the real queue schema before admission.
     enqueue = queue.enqueue_in_session
@@ -86,14 +93,10 @@ def test_parent_queue_rollback_removes_audit_and_allows_same_object_retry(
 
 
 def test_gateway_admission_preserves_orphaned_original_execution(setup_gateway, monkeypatch):
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.infrastructure.xiaox import queued_runtime
 
     state = setup_gateway
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=state.actor.factory)
-    monkeypatch.setattr(queued_runtime, "get_task_execution_repository", lambda: queue)
+    queue = _execution_queue(state, monkeypatch)
     stage = queued_runtime.stage_queued_request
     retained = {}
 
@@ -143,6 +146,13 @@ def test_creates_independent_parent_with_private_resume_contract(setup_gateway):
     assert state.servers[0].state.xiaox_run_id == parent.run_id
 
 
+def _forbid_configuration(monkeypatch, reason):
+    unavailable = Mock(side_effect=AssertionError(reason))
+    monkeypatch.setattr(gateway, "runtime_settings", unavailable)
+    monkeypatch.setattr(gateway, "get_account_runtime_settings", unavailable)
+    return unavailable
+
+
 def _account_configuration(state, monkeypatch, *, error=None):
     monkeypatch.delenv("XCAGI_AGENT_RUNTIME_CONFIG", raising=False)
     monkeypatch.setattr(gateway, "runtime_settings", RuntimeSettings)
@@ -160,6 +170,19 @@ def _assert_account_route(assert_call, state, *, previous):
         routing_request=RoutingRequest(message="请解释库存含义"),
         routing_scope=RoutingScope(state.repository, str(state.context.get("tenant_id") or ""), ""),
     )
+
+
+def _apply_resume(state, store, run_id, owner):
+    from app.infrastructure.xiaox.binding import prepare_xiaox_resume
+
+    command = state.repository.request_task_control(run_id, "resume", requested_by=owner)
+    store.update(
+        run_id,
+        lambda run, _meta: prepare_xiaox_resume(
+            run, requested_by=run.user_id, command_id=command.command_id
+        ),
+    )
+    state.repository.mark_task_control(command.command_id, "applied")
 
 
 def _resume_turn(state, run_id, turn_id, **options):
@@ -329,15 +352,10 @@ def test_detailed_setup_failure_retains_original_chat_task(setup_gateway, monkey
 def test_deferred_admission_freezes_task_and_trace_before_first_event(
     setup_gateway, monkeypatch, deferred
 ):
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-    from app.infrastructure.xiaox import queued_runtime
     from app.neuro_bus.tracer import TraceContext
 
     state = setup_gateway
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=state.actor.factory)
-    monkeypatch.setattr(queued_runtime, "get_task_execution_repository", lambda: queue)
+    _execution_queue(state, monkeypatch)
     with TraceContext("a" * 32, "b" * 16, request_id="initial-request"):
         result = asyncio.run(state.invoke(**{"start_" + deferred: True}))
     assert result["execution_state"] == deferred
@@ -355,18 +373,20 @@ def test_deferred_admission_freezes_task_and_trace_before_first_event(
     assert state.calls == [] and state.servers == []
 
 
+_PAUSED_OPTIONS = {"start_paused": True, "completion_mode": "auto"}
+
+
 def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_gateway):
     from app.application.agent_task_context import observed_chat_run
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
     state = setup_gateway
-    options = {"start_paused": True, "completion_mode": "auto"}
     receipt = {"turn_id": state.context["turn_id"]}
     token = observed_chat_run.set(receipt)
     try:
-        staged = asyncio.run(state.invoke(**options))
+        staged = asyncio.run(state.invoke(**_PAUSED_OPTIONS))
         assert receipt.pop("run_id") == staged["run_id"]
-        duplicate = asyncio.run(state.invoke(**options))
+        duplicate = asyncio.run(state.invoke(**_PAUSED_OPTIONS))
         assert receipt["run_id"] == staged["run_id"]
     finally:
         observed_chat_run.reset(token)
@@ -383,16 +403,7 @@ def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_
 
     # The authenticated control route performs this state transition before
     # resuming the original parent; only that later invocation obtains a grant.
-    command = state.repository.request_task_control(
-        binding.run_id, "resume", requested_by=binding.run.user_id
-    )
-    store.update(
-        binding.run_id,
-        lambda parent, _meta: prepare_xiaox_resume(
-            parent, requested_by=parent.user_id, command_id=command.command_id
-        ),
-    )
-    state.repository.mark_task_control(command.command_id, "applied")
+    _apply_resume(state, store, binding.run_id, binding.run.user_id)
     assert store.get(binding.run_id).run.status == "queued"
     result = _resume_turn(state, binding.run_id, "staged-resume", completion_mode="auto")
     assert result["run_id"] == staged["run_id"] and len(state.calls) == 1
@@ -416,9 +427,7 @@ def test_replay_and_conflict_do_not_load_configuration_when_qualification_is_mis
     state = setup_gateway
     first = asyncio.run(state.invoke())
     state.settings.qualification_file.unlink()
-    unavailable = Mock(side_effect=AssertionError("read-only replay must not resolve or qualify"))
-    monkeypatch.setattr(gateway, "runtime_settings", unavailable)
-    monkeypatch.setattr(gateway, "get_account_runtime_settings", unavailable)
+    unavailable = _forbid_configuration(monkeypatch, "read-only replay must not resolve or qualify")
     options = {"settings": None, "run_id": first["run_id"] if resume else None}
     replay = asyncio.run(state.invoke(**options))
     assert replay == {**first, "deduplicated": True}
@@ -431,7 +440,7 @@ def test_replay_and_conflict_do_not_load_configuration_when_qualification_is_mis
 def test_paused_account_task_resumes_without_qualification(
     setup_gateway, monkeypatch
 ):
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
     state = setup_gateway
     state.settings.qualification_file.unlink()
@@ -443,16 +452,7 @@ def test_paused_account_task_resumes_without_qualification(
     original = state.settings.route.runtime_identity()
     assert parent.metadata["runtime_route"] == original
     assert state.calls == state.servers == []
-    command = state.repository.request_task_control(
-        parent.run_id, "resume", requested_by=parent.user_id
-    )
-    XiaoxBindingStore(state.repository).update(
-        parent.run_id,
-        lambda run, _meta: prepare_xiaox_resume(
-            run, requested_by=run.user_id, command_id=command.command_id
-        ),
-    )
-    state.repository.mark_task_control(command.command_id, "applied")
+    _apply_resume(state, XiaoxBindingStore(state.repository), parent.run_id, parent.user_id)
     assert state.repository.get(parent.run_id).status == "queued"
     resumed = _resume_turn(state, parent.run_id, "start-paused-task", settings=None)
     _assert_account_route(configure.assert_called_with, state, previous=original)
@@ -477,18 +477,20 @@ def test_concurrent_duplicate_cannot_start_another_turn(setup_gateway):
     assert len(state.calls) == 1
 
 
+def _replay_answer(state, first, turn_id, task, **options):
+    options.update(
+        run_id=first["run_id"],
+        runtime_context={**state.context, "turn_id": turn_id},
+        task=task,
+        answer_to_waiting_input=True,
+    )
+    return asyncio.run(state.invoke(**options)), asyncio.run(state.invoke(**options))
+
+
 def test_resume_retains_parent_and_deduplicates_new_answer(setup_gateway):
     state = setup_gateway
     first = asyncio.run(state.invoke(allowed_actions=["stock.query"]))
-    context = {**state.context, "turn_id": "answer-two"}
-    options = {
-        "run_id": first["run_id"],
-        "runtime_context": context,
-        "answer_to_waiting_input": True,
-        "task": "上个月",
-    }
-    resumed = asyncio.run(state.invoke(**options))
-    duplicate = asyncio.run(state.invoke(**options))
+    resumed, duplicate = _replay_answer(state, first, "answer-two", "上个月")
     assert resumed["run_id"] == first["run_id"] == duplicate["run_id"]
     assert duplicate["deduplicated"] and len(state.calls) == 2
     assert state.calls[-1]["allowed_actions"] == ["stock.query"]
@@ -519,15 +521,9 @@ def test_duplicate_answer_preserves_goal_and_deduplicates_same_parent(setup_gate
     state.waiting_question = "查询哪种产品？"
     first = asyncio.run(state.invoke(completion_mode="auto"))
     contract = state.repository.get(first["run_id"]).metadata["runtime_goal_contract"]
-    options = {
-        "run_id": first["run_id"],
-        "runtime_context": {**state.context, "turn_id": "new-user-answer"},
-        "task": "fixture 产品",
-        "completion_mode": "auto",
-        "answer_to_waiting_input": True,
-    }
-    resumed = asyncio.run(state.invoke(**options))
-    duplicate = asyncio.run(state.invoke(**options))
+    resumed, duplicate = _replay_answer(
+        state, first, "new-user-answer", "fixture 产品", completion_mode="auto"
+    )
     assert resumed["run_id"] == duplicate["run_id"] == first["run_id"]
     assert duplicate["deduplicated"] is True and len(state.calls) == 2
     assert state.repository.get(first["run_id"]).metadata["runtime_goal_contract"] == contract
@@ -591,6 +587,13 @@ def test_new_employee_parent_links_original_task_without_sharing_business_plan(s
     assert parent.steps == [] and "plan" not in parent.metadata
     assert parent.metadata["task_context"]["parent_run_id"] == ancestor.run_id
     assert parent.metadata["task_context"]["root_run_id"] == ancestor.run_id
+    for key in ("step_id", "node_id", "employee_id"):
+        wrong = dict(state.context, turn_id="followup", **{key: "unrelated"})
+        denied = asyncio.run(state.invoke(
+            run_id=parent.run_id, runtime_context=wrong, gate=lambda *_: {"ok": True}
+        ))
+        assert denied["error_code"] == "owner_changed", key
+    assert len(state.calls) == 1
 
 
 def test_cleared_conversation_cannot_turn_repeated_request_into_new_run(setup_gateway):
@@ -755,8 +758,7 @@ def test_sync_entry_preserves_request_inside_running_event_loop(setup_gateway):
 
 def test_legacy_request_identity_blocks_replay_before_qualification(setup_gateway, monkeypatch):
     state = setup_gateway
-    options = {"start_paused": True, "completion_mode": "auto"}
-    staged = asyncio.run(state.invoke(**options))
+    staged = asyncio.run(state.invoke(**_PAUSED_OPTIONS))
     assert staged["run_id"].startswith("run_codex_")
     previous = state.repository.get(staged["run_id"])
     old = copy.deepcopy(previous)
@@ -770,10 +772,8 @@ def test_legacy_request_identity_blocks_replay_before_qualification(setup_gatewa
     assert "xiaox_result" not in snapshot["final_output"]
     assert snapshot["metadata"]["codex_runtime"] == previous.metadata["xiaox_runtime"]
     assert snapshot["final_output"]["codex_result"] == previous.final_output["xiaox_result"]
-    unavailable = Mock(side_effect=AssertionError("legacy replay must not qualify"))
-    monkeypatch.setattr(gateway, "runtime_settings", unavailable)
-    monkeypatch.setattr(gateway, "get_account_runtime_settings", unavailable)
-    result = asyncio.run(state.invoke(settings=None, **options))
+    unavailable = _forbid_configuration(monkeypatch, "legacy replay must not qualify")
+    result = asyncio.run(state.invoke(settings=None, **_PAUSED_OPTIONS))
     assert result["run_id"] == old.run_id
     assert result["error_code"] == "runtime_migration_required"
     assert result["retryable"] is False
@@ -785,8 +785,7 @@ def test_legacy_request_identity_blocks_replay_before_qualification(setup_gatewa
 
 def test_dual_request_namespaces_are_not_merged_or_executed(setup_gateway, monkeypatch):
     state = setup_gateway
-    options = {"start_paused": True, "completion_mode": "auto"}
-    staged = asyncio.run(state.invoke(**options))
+    staged = asyncio.run(state.invoke(**_PAUSED_OPTIONS))
     old_id = staged["run_id"]
     renamed_id = old_id.replace("run_codex_", "run_xiaox_", 1)
     assert renamed_id != old_id
@@ -796,13 +795,11 @@ def test_dual_request_namespaces_are_not_merged_or_executed(setup_gateway, monke
     )
     state.repository.save(other)
     snapshots = {rid: state.repository.get(rid).to_dict() for rid in (old_id, renamed_id)}
-    unavailable = Mock(side_effect=AssertionError("split request must not qualify"))
-    monkeypatch.setattr(gateway, "runtime_settings", unavailable)
-    monkeypatch.setattr(gateway, "get_account_runtime_settings", unavailable)
+    unavailable = _forbid_configuration(monkeypatch, "split request must not qualify")
     for run_id in (None, old_id):
         result = asyncio.run(
             state.invoke(
-                settings=None, run_id=run_id, **{**options, "start_paused": run_id is None}
+                settings=None, run_id=run_id, **{**_PAUSED_OPTIONS, "start_paused": run_id is None}
             )
         )
         assert result["error_code"] == "runtime_identity_conflict"
@@ -810,3 +807,32 @@ def test_dual_request_namespaces_are_not_merged_or_executed(setup_gateway, monke
     assert all(state.repository.get(rid).to_dict() == saved for rid, saved in snapshots.items())
     unavailable.assert_not_called()
     assert state.calls == [] and state.servers == []
+
+
+def test_interactive_workspace_bound_at_admission_and_resume(setup_gateway, trusted_actor):
+    state = setup_gateway
+    admin = trusted_actor(tenant_id=None, tier="admin", role="admin")
+    context = dict(admin.context, turn_id="workspace")
+    first = asyncio.run(state.invoke(
+        _interactive_chat=True, runtime_context=context, completion_mode="auto"
+    ))
+    assert first["exit_status"] == "waiting_user", first
+    if gateway.sys.platform not in {"darwin", "linux"}:
+        assert not state.calls[-1]["config"].native_workspace
+        return
+    assert state.calls[-1]["config"].native_workspace
+    assert state.calls[-1]["runtime_config"]["native_workspace"] is True
+    resumed = asyncio.run(state.invoke(
+        run_id=first["run_id"], runtime_context=dict(context, turn_id="again"), completion_mode="auto"
+    ))
+    assert resumed["exit_status"] == "waiting_user", resumed
+    assert state.calls[-1]["config"].native_workspace
+    for key in ("employee_id", "parent_run_id", "mod_id", "active_mod_id", "_credential_authorization"):
+        assert not gateway._workspace_authorized({**context, key: "other"})
+    for ctx in (dict(context, turn_id="plan", _runtime_execution_mode="plan"),
+                dict(state.context, native_workspace=True, runtime_native_workspace=True)):
+        result = asyncio.run(state.invoke(
+            _interactive_chat=True, runtime_context=ctx, completion_mode="auto"
+        ))
+        assert result["exit_status"] == "waiting_user", result
+        assert not state.calls[-1]["config"].native_workspace
