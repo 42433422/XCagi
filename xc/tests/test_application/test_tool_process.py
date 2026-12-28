@@ -86,6 +86,21 @@ def _invoke(executor, step, *, timeout=5, **context):
     )
 
 
+def test_worker_discovery_defers_format_checkers_until_contract_validation():
+    subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.domain.task_lifecycle.subtask_contract import _schema
+assert "jsonschema" not in sys.modules
+validator = _schema({"type": "string", "format": "date"})
+assert validator.is_valid("2024-02-29") and not validator.is_valid("2025-02-29")
+"""],
+        check=True,
+        timeout=20,
+    )
+
+
 def test_non_catalog_worker_handoff_does_not_import_business_runtime():
     # A fresh interpreter catches cold imports hidden by the rest of this suite.
     subprocess.run(
