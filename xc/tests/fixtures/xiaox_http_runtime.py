@@ -56,7 +56,7 @@ from tests.fixtures.xiaox_qualification import qualified_local_route, synthetic_
 from tests.fixtures.xiaox_runtime import bind_local_server, completed
 
 
-def cli_settings(tmp_path, url, **provider):
+def cli_settings(tmp_path, url, *, native=False, **provider):
     route = ModelRoute(
         base_url=url + "/v1", upstream_vendor="test-fixture", context_window=32000,
         max_output_tokens=4000, **provider,
@@ -67,7 +67,7 @@ def cli_settings(tmp_path, url, **provider):
     )
     return RuntimeSettings(
         engine="xiaox", route=route, runtime_root=tmp_path / "runtime",
-        codex_bin=pinned_cli(), qualification_file=qualification, turn_timeout_seconds=45,
+        codex_bin=None if native else pinned_cli(), qualification_file=qualification, turn_timeout_seconds=45,
     )
 
 

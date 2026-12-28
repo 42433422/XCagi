@@ -2,6 +2,8 @@
 //! output events from the terminal snapshot. XCAGI also requires the original
 //! provider identity, settlement and fresh authorization before tool release.
 use crate::stream::delta_channel;
+mod responses;
+pub use responses::Responses;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamError {

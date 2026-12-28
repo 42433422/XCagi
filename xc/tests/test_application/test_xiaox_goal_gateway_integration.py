@@ -1,4 +1,4 @@
-"""Real CLI -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
+"""Rust and CLI -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
 
 Only the upstream model and business data are synthetic. The pinned CLI,
 authorization, LangGraph action execution, SQL, original thread and billing run
@@ -44,10 +44,10 @@ def _execute_claim(repository, queue, execution, worker):
 
 
 @contextmanager
-def _pinned_runtime(upstream, tmp_path, monkeypatch):
+def _pinned_runtime(upstream, tmp_path, monkeypatch, native=False):
     with LocalRuntimeServer(upstream) as server:
         settings = fixture.cli_settings(
-            tmp_path, server.url, model="goal-integration-fixture-model",
+            tmp_path, server.url, native=native, model="goal-integration-fixture-model",
             provider_id="goal-integration-fixture", api_key_env="XIAOX_GOAL_FIXTURE_KEY",
         )
         monkeypatch.setattr(gateway, "runtime_settings", lambda: settings)
@@ -71,9 +71,10 @@ def _queued_host(actor, tmp_path, monkeypatch):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
 @pytest.mark.parametrize("queued", [False, True])
 def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
-    trusted_actor, tmp_path, monkeypatch, local_tools, queued
+    trusted_actor, tmp_path, monkeypatch, local_tools, queued, native
 ):
     from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
     from app.application.facades import tools_facade
@@ -197,7 +198,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
         )
         return fixture.model_stream(index, item, body["model"])
 
-    with _pinned_runtime(upstream, tmp_path, monkeypatch) as settings:
+    with _pinned_runtime(upstream, tmp_path, monkeypatch, native) as settings:
         route = settings.route
         result = gateway.run_runtime_task(
             task=task,
@@ -234,6 +235,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     assert observed_parents == [result["run_id"]]
     parent = repository.get(result["run_id"])
     metadata = parent.metadata["xiaox_runtime"]
+    assert metadata["thread_id"].startswith("xcagi-") is native
     assert len([event for event in parent.events if event.event_type == "runtime.goal.bound"]) == 1
     assert set(metadata["calls"]) == {"first-product", "second-product"}
     children = []

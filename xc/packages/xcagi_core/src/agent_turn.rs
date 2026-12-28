@@ -4,6 +4,7 @@ use crate::TurnMessages;
 
 #[cfg(feature = "python")]
 mod host;
+pub mod sampling;
 #[cfg(feature = "python")]
 pub(crate) use host::{native_terminal_observed, read_field, register};
 

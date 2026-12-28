@@ -1,5 +1,8 @@
 //! Codex core/src/tools/router.rs::exposes_tool, restricted to XCAGI's
 //! bound MCP functions and native progress. Never normalize a provider's call id.
+mod calls;
+pub use calls::{plan_tool, ModelCall, ToolKind};
+
 #[cfg(feature = "python")]
 use pyo3::{
     exceptions::PyValueError,
@@ -238,7 +241,7 @@ impl ModelToolContract {
     fn response<N: Node>(
         row: &N,
         check: impl Fn(&N) -> Result<bool>,
-        args: impl Fn(&N) -> Result<()>,
+        mut args: impl FnMut(&N, &N) -> Result<()>,
     ) -> Result<()> {
         if !row.is_object() {
             return Err(Response);
@@ -256,7 +259,7 @@ impl ModelToolContract {
             if !check(&call)? || !complete {
                 continue;
             }
-            args(&call.value("arguments")?)?;
+            args(&call, &call.value("arguments")?)?;
             for (id, seen, optional) in [
                 (call.value("call_id")?, &mut calls, false),
                 (call.value("id")?, &mut items, true),
@@ -275,7 +278,7 @@ impl ModelToolContract {
         Self::response(
             &response,
             |item| self.check(item),
-            |v| arguments(&[*v]).map(drop),
+            |_, v| arguments(&[*v]).map(drop),
         )
     }
 }
@@ -562,7 +565,7 @@ impl ModelToolContract {
         Self::response(
             response,
             |item| Ok(self.checked(item, reject)?),
-            |arg| {
+            |_, arg| {
                 arguments.call1((arg,))?;
                 Ok(())
             },
@@ -625,7 +628,7 @@ enum Arg {
     Float(u64),
     Text(String),
     Array(Vec<Arg>),
-    Object(std::collections::BTreeMap<String, Arg>),
+    Object(indexmap::IndexMap<String, Arg>),
 }
 
 impl Arg {
@@ -644,7 +647,7 @@ impl Arg {
                 self,
                 mut map: M,
             ) -> std::result::Result<Arg, M::Error> {
-                let mut fields = std::collections::BTreeMap::new();
+                let mut fields = indexmap::IndexMap::new();
                 while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
                     let child = Arg::parse(value, self.0).map_err(M::Error::custom)?;
                     if fields.insert(key, child).is_some() {

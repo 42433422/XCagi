@@ -1,4 +1,4 @@
-"""Real pinned CLI, private HTTP and MCP; only Responses output is a fixture.
+"""Rust sampling and pinned CLI, private HTTP and MCP; only Responses output is a fixture.
 
 The temporary qualification document admits test-owned loopback infrastructure.
 This is protocol acceptance, never a real-model deployment qualification receipt.
@@ -31,8 +31,9 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 
 
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
 def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
-    trusted_actor, tmp_path, monkeypatch, pre_receipt
+    trusted_actor, tmp_path, monkeypatch, pre_receipt, native
 ):
     from app.infrastructure.billing import model_usage as ledger
 
@@ -85,8 +86,12 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
 
     with LocalRuntimeServer(upstream) as server:
         settings = fixture.cli_settings(
-            tmp_path, server.url, model="fixture-model", provider_id="integration-fixture"
+            tmp_path, server.url, native=native, model="fixture-model", provider_id="integration-fixture"
         )
+        if native:
+            from app.infrastructure.xiaox import transport
+
+            monkeypatch.setattr(transport, "_RuntimeClient", lambda *_: pytest.fail("CLI spawned"))
         route = settings.route
         # Keep one complete review request reserved inside the original budget
         # while execution settles its smaller actual usage.
@@ -122,6 +127,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         )
         parent = repository.get(first["run_id"])
         thread_id = parent.metadata["xiaox_runtime"]["thread_id"]
+        assert thread_id.startswith("xcagi-") is native
         [claims] = parent.metadata["xiaox_runtime"]["model_tool_claims"].values()
         assert claims == {canonical_digest(["call-fixture-1"]): True}
         assert (

@@ -13,7 +13,9 @@ import os
 import secrets
 import sys
 import tempfile
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from functools import partial, wraps
 from pathlib import Path
@@ -24,6 +26,7 @@ from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
     Compaction,
     RuntimeRouter,
+    Sampling,
     TurnItems,
     TurnMessages,
     notice_scope,
@@ -96,6 +99,7 @@ class XiaoxTransportConfig:
     timeout_seconds: float = 60.0
     turn_timeout_seconds: float = 180.0
     native_workspace: bool = False
+    sampling_limits: tuple[int, int] | None = None
     _policy: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -106,6 +110,12 @@ class XiaoxTransportConfig:
             for v in (self.scope_id, self.model, self.provider_token, self.mcp_token)
         ):
             raise ValueError("Xiaox requires an explicit scope, model and scoped credentials")
+        if self.sampling_limits is not None:
+            if self.native_workspace or len(self.sampling_limits) != 2 or any(
+                type(v) is not int or v <= 0 for v in self.sampling_limits
+            ):
+                raise ValueError("Invalid scoped sampling policy")
+            _endpoint(self.mcp_url, loopback_only=True)
         # Freeze exactly the tool list checked by the native launcher.
         object.__setattr__(self, "mcp_tools", tuple(self.mcp_tools or ()))
         sizes = (self.context_window, self.auto_compact_token_limit)
@@ -207,6 +217,8 @@ class XiaoxTransport:
         self._job: WindowsRuntimeJob | None = None
         self._streaming = False
         self._scope_hash = scope_hash
+        self._sampling_open = False
+        self._sampler: Sampling | None = None
 
     def _prepare(self) -> Path:
         for directory in (self.runtime_dir, self.workspace, self.runtime_dir / "tmp"):
@@ -222,6 +234,10 @@ class XiaoxTransport:
         try:
             if CODEX_PROTOCOL_VERSION != CODEX_RUNTIME_VERSION:
                 raise XiaoxTransportError("xiaox_sdk_version_mismatch", "Runtime protocol mismatch")
+            if self.config.sampling_limits:
+                self._prepare()
+                self._sampling_open = True
+                return self
             binary = self.config.codex_bin
             if binary is None:
                 bundled = importlib.import_module("codex_cli_bin")
@@ -333,6 +349,10 @@ class XiaoxTransport:
         )
         if notice is None:
             raise XiaoxTransportError("xiaox_connection_lost", "Notification EOF", outcome_unknown=True)
+        return self._project(project, notice)
+
+    @staticmethod
+    def _project(project, notice):
         try:
             return project(notice["method"], notice["params"])
         except (TypeError, ValueError) as exc:
@@ -352,6 +372,8 @@ class XiaoxTransport:
         return await self._open_thread(thread_id, developer_instructions)
 
     async def _open_thread(self, resume, instructions, history=None) -> str:
+        if self._sampling_open and not self.thread_id:
+            return await self._open_sampling(resume, instructions, history)
         if self._client is None or self.thread_id:
             raise XiaoxTransportError("xiaox_session_invalid", "Open one thread per runtime session")
         path = self.runtime_dir / "binding.json"
@@ -366,6 +388,79 @@ class XiaoxTransport:
             _write_private(path, json.dumps(thread_binding(self._scope_hash, thread_id, model, native)))
         self.thread_id = thread_id
         return thread_id
+
+    def _checkpoint(self, snapshot: str) -> None:
+        if any(token in snapshot for token in (self.config.provider_token, self.config.mcp_token)):
+            raise XiaoxTransportError("xiaox_history_invalid", "Credential in thread history")
+        _write_private(self.runtime_dir / "binding.json", snapshot)
+
+    async def _open_sampling(self, resume, instructions, history):
+        from .sampling_io import list_tools
+
+        path = self.runtime_dir / "binding.json"
+        thread = resume or "xcagi-" + secrets.token_hex(16)
+        if path.is_symlink() or not thread.startswith("xcagi-") or bool(resume) != path.is_file():
+            raise XiaoxTransportError("xiaox_scope_mismatch", "Missing or conflicting thread binding")
+        options = {"items": wire_history(thread, history)["items"] if history else []}
+        try:
+            if resume:
+                options["snapshot"] = json.loads(path.read_text(encoding="utf-8"))
+            options["tools"] = await list_tools(self.config)
+            sampler = Sampling(self._scope_hash, thread, self.config.model, instructions or "", json.dumps(options))
+            if not resume:
+                self._checkpoint(sampler.snapshot())
+        except (ValueError, OSError) as exc:
+            raise XiaoxTransportError("xiaox_history_invalid", "Invalid scoped history") from exc
+        self._sampler, self.thread_id = sampler, thread
+        return thread
+
+    async def _sample(self, text, feedback, schema):
+        from .sampling_io import call_tool, model_lines
+
+        sampler = self._sampler
+        if sampler is None or self._streaming or not self._sampling_open:
+            raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
+        self._streaming = True
+        self.turn_id = secrets.token_hex(16)
+        project = partial(project_notice, self.thread_id, self.turn_id, TurnItems())
+        payload = {"threadId": self.thread_id, "turn": {"id": self.turn_id, "status": "inProgress"}}
+        try:
+            inputs = json.dumps({"text": text, "feedback": feedback, "schema": schema})
+            sampler.start(self.turn_id, *self.config.sampling_limits, inputs)
+            yield self._event("turn/started", payload)
+            while self._sampling_open:
+                kind, data = sampler.poll()
+                if kind == "sample":
+                    async with aclosing(model_lines(self.config, data)) as lines:
+                        async for line in lines:
+                            for notice in sampler.push(line):
+                                if event := self._project(project, json.loads(notice)):
+                                    yield event
+                    sampler.eof()
+                elif kind == "notify":
+                    if event := self._project(project, json.loads(data)):
+                        yield event
+                elif kind == "mcp":
+                    command = json.loads(data)
+                    start = time.monotonic()
+                    reply = await call_tool(self.config, command)
+                    sampler.settle(command["meta"]["callId"], json.dumps(reply), int((time.monotonic() - start) * 1000))
+                elif kind == "checkpoint":
+                    self._checkpoint(data)
+                    terminal = {"id": self.turn_id, "status": "completed", "items": []}
+                    yield project("turn/completed", {"threadId": self.thread_id, "turn": terminal})
+                    return
+                else:
+                    raise XiaoxTransportError("xiaox_session_invalid", "Unexpected sampling operation")
+            raise XiaoxTransportError("xiaox_interrupted", "Sampling was interrupted", outcome_unknown=True)
+        except (ValueError, OSError) as exc:
+            code = str(exc)
+            if not code.isascii() or not code.isidentifier() or len(code) > 96:
+                code = "xiaox_request_failed"
+            raise XiaoxTransportError(code, "Native sampling failed", outcome_unknown=True) from exc
+        finally:
+            self.turn_id = ""
+            self._streaming = False
 
     async def _read_terminal_turn(self, turn_id: str) -> dict[str, Any] | None:
         """Read the original scoped turn, never start a second execution."""
@@ -415,6 +510,11 @@ class XiaoxTransport:
         output_schema: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         params = wire_turn(self.thread_id, text, goal_feedback, output_schema)
+        if self.config.sampling_limits:
+            async with aclosing(self._sample(text, goal_feedback, output_schema)) as stream:
+                async for event in stream:
+                    yield event
+            return
         client, subscription = self._subscribe()
         completed = False
         observations = TurnItems()
@@ -492,6 +592,8 @@ class XiaoxTransport:
             self.turn_id = ""
 
     async def interrupt(self) -> None:
+        if self.turn_id:
+            self._sampling_open = False
         if self._client is not None and self.turn_id:
             await self._call(
                 self._client.request, "turn/interrupt",
@@ -528,6 +630,8 @@ class XiaoxTransport:
             client.unsubscribe()
 
     async def close(self) -> None:
+        self._sampling_open = False
+        self._sampler = None
         client, self._client = self._client, None
         job, self._job = self._job, None
         if client is not None:

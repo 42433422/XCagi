@@ -199,8 +199,8 @@ async def run_xiaox_agent(
     pinned.update(
         runtime="xiaox",
         model=config.model,
-        runtime_version=CODEX_RUNTIME_VERSION,
-        sdk_version=CODEX_SDK_VERSION,
+        runtime_version="xcagi-responses-v1" if config.sampling_limits else CODEX_RUNTIME_VERSION,
+        sdk_version=None if config.sampling_limits else CODEX_SDK_VERSION,
         completion_mode=completion_mode,
         max_active_seconds=float(config.turn_timeout_seconds),
     )

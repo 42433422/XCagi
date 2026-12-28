@@ -257,6 +257,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(observation_status, m)?)?;
     lifecycle::register(m)?;
     agent_turn::register(m)?;
+    m.add_class::<agent_turn::sampling::Sampling>()?;
     goal_receipts::register(m)?;
     reverify::register(m)?;
     development::register(m)?;

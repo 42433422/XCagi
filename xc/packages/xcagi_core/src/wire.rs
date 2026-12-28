@@ -4,6 +4,9 @@
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use serde_json::{json, Value};
 
+mod history;
+pub use history::History;
+
 pub(crate) fn denial(method: &str) -> Value {
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {

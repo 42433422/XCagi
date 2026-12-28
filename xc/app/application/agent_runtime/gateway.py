@@ -493,6 +493,8 @@ async def run_runtime_task_async(
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
+            if not native_workspace and settings.codex_bin is None:
+                parent.metadata["runtime_transport"] = "xcagi-responses-v1"
             if native_workspace:
                 parent.metadata["runtime_native_workspace"] = True
                 developer_instructions += (
@@ -715,6 +717,11 @@ async def run_runtime_task_async(
                 codex_bin=settings.codex_bin,
                 turn_timeout_seconds=turn_seconds,
                 native_workspace=native_workspace,
+                sampling_limits=(
+                    (route.max_request_bytes, model_config.get("max_model_calls", route.max_model_calls))
+                    if parent.metadata.get("runtime_transport") == "xcagi-responses-v1"
+                    else None
+                ),
             )
             failure_stage = "runtime_execution"
             runtime_invoked = True
