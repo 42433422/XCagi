@@ -6,12 +6,13 @@ import random
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, bindparam, or_, select
 from sqlalchemy.orm import Session
-from xcagi_core import queue_release
+from xcagi_core import QUEUE_RECORD_FIELDS, queue_release
 
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
@@ -38,6 +39,7 @@ from app.application.agent_orchestrator.task_execution_models import (
     execution_update,
     lease_fields,
     owns_lease,
+    projected_execution_records,
     queue_transition,
     record_open_effect,
     record_to_execution,
@@ -69,6 +71,15 @@ if TYPE_CHECKING:
 
 _CLAIM_WINDOW = 8
 _BUSY_SCAN_SECONDS = 0.25
+
+
+@lru_cache(maxsize=1)
+def _queue_record_projection():
+    """Cache only the SQL shape; every read supplies fresh IDs and a new scoped session."""
+    from app.db.models.agent import AgentTaskExecutionRecord as Row
+
+    columns = [getattr(Row, key) for key in QUEUE_RECORD_FIELDS]
+    return select(*columns).where(Row.run_id.in_(bindparam("ids", expanding=True)))
 
 
 def _queue_snapshot(db: Session, row: AgentTaskExecutionRecord, run_id: str, state: str) -> Any:
@@ -520,14 +531,10 @@ class SQLAlchemyTaskExecutionRepository:
         if not wanted:
             return {}
         with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentTaskExecutionRecord
-
-            records = (
-                db.query(AgentTaskExecutionRecord)
-                .filter(AgentTaskExecutionRecord.run_id.in_(wanted))
-                .all()
-            )
-            return {str(record.run_id): self._to_model(record) for record in records}
+            # Keep the original session and run ID filter. Only the query shape
+            # is cached, never identity-map entities, authorization or data.
+            records = db.execute(_queue_record_projection(), {"ids": wanted}).all()
+            return projected_execution_records(records)
 
     def cron_run_ids(
         self, *, task_id: str, user_id: str, tenant_id: str, before: str = ""

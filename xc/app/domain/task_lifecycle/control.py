@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import random
+import sys
 from typing import Any
 
+from pydantic_core import from_json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from xcagi_core import RETRYABLE_CODES as RETRYABLE_CODES
-from xcagi_core import queue_claim, queue_settle, unique_json_object
+from xcagi_core import queue_claim, queue_settle, strict_receipt_json_safe, unique_json_object
+from xcagi_core import queue_remember as remember
 
 from app.domain.task_lifecycle.machine import (
     DEFAULT_MAX_ATTEMPTS,
@@ -55,14 +58,6 @@ def empty_body() -> dict[str, Any]:
         "history": [],
         "available_at": "",
     }
-
-
-def remember(
-    body: dict[str, Any], *, at: str, source: str, target: str, code: str, actor: str
-) -> None:
-    body.setdefault("history", []).append(
-        {"at": at, "from": source, "to": target, "code": code, "actor": actor}
-    )
 
 
 def record_queue_event(
@@ -141,10 +136,19 @@ class SessionBook:
             return empty_body()
         try:
             if strict:
-                # An ambiguous effects list must never authorize a replay. Check
-                # that the entire receipt can also survive the next UTF-8 write.
-                loaded = json.loads(payload, object_pairs_hook=_unique_receipt_fields)
-                json.dumps(loaded, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                # Keep one strict receipt contract. Only a proven, bounded,
+                # original JSON document can use the existing native decoder.
+                # The historical path remains authoritative for unsupported
+                # numbers, deep/legacy JSON, invalid Unicode and diagnostics.
+                loaded = None
+                if sys.getrecursionlimit() >= 1000 and strict_receipt_json_safe(payload):
+                    try:
+                        loaded = from_json(payload, allow_inf_nan=False, cache_strings=False)
+                    except (ValueError, RecursionError):
+                        pass
+                if loaded is None:
+                    loaded = json.loads(payload, object_pairs_hook=_unique_receipt_fields)
+                    json.dumps(loaded, ensure_ascii=False, allow_nan=False).encode("utf-8")
             else:
                 loaded = json.loads(payload)
         except (ValueError, RecursionError) as exc:
