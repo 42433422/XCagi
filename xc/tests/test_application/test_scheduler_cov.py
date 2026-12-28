@@ -29,218 +29,72 @@ def test_next_daily_run_future_candidate_no_add():
     assert result.hour == 8
 
 
-def test_to_dict_state_not_running_not_disabled_scheduled():
-    job = _timed_job("j1", next_run_at=datetime(2099, 1, 1, tzinfo=ZoneInfo("UTC")))
-    d = job.to_dict()
-    assert d["state"] == "scheduled"
+@pytest.mark.parametrize(
+    "field,state", [("next_run_at", "scheduled"), (None, "stopped"), ("next_retry_at", "retrying")]
+)
+def test_to_dict_state(field, state):
+    times = {field: datetime(2099, 1, 1, tzinfo=ZoneInfo("UTC"))} if field else {}
+    assert _timed_job(**times).to_dict()["state"] == state
 
 
-def test_to_dict_state_not_running_not_disabled_stopped():
-    job = _timed_job("j2", next_run_at=None)
-    d = job.to_dict()
-    assert d["state"] == "stopped"
+@pytest.mark.parametrize(
+    "case",
+    ["explicit", "file", "missing", "unset", "installed", "unavailable", "io_error", "skip_empty"],
+)
+def test_employees_root_selection(tmp_path, monkeypatch, case):
+    manager = MagicMock(mods_root=None)
+    manager.all_mods_roots.return_value = []
+    root, expected = "", None
+    if case == "explicit":
+        root, expected = str(tmp_path), tmp_path
+    elif case == "file":
+        path = tmp_path / "not_a_dir.txt"
+        path.write_text("x")
+        root = str(path)
+    elif case == "missing":
+        manager.mods_root = str(tmp_path)
+    elif case == "io_error":
+        manager.all_mods_roots.side_effect = OSError("boom")
+    elif case in {"installed", "skip_empty"}:
+        expected = tmp_path / "_employees"
+        expected.mkdir()
+        roots = [str(tmp_path)]
+        manager.all_mods_roots.return_value = ["", *roots] if case == "skip_empty" else roots
+    monkeypatch.setenv("MODSTORE_EMPLOYEES_ROOT", root)
+    with patch("app.infrastructure.mods.mod_manager.get_mod_manager", return_value=manager) as get:
+        if case == "unavailable":
+            get.side_effect = ImportError("no mod_manager")
+        assert mod._employees_root() == expected
+        if case == "explicit":
+            get.assert_not_called()
 
 
-def test_to_dict_state_retrying():
-    job = _timed_job("j3", next_retry_at=datetime(2099, 1, 1, tzinfo=ZoneInfo("UTC")))
-    d = job.to_dict()
-    assert d["state"] == "retrying"
+def _manifest(schedule):
+    return {"id": "emp1", "employee_config_v2": {"metadata": {"schedule": schedule}}}
 
 
-def test_employees_root_env_var_valid_dir(tmp_path: Path):
-    with patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": str(tmp_path)}):
-        result = mod._employees_root()
-    assert result == tmp_path
-
-
-def test_employees_root_env_var_not_a_dir(tmp_path: Path):
-    non_dir = tmp_path / "not_a_dir.txt"
-    non_dir.write_text("x")
-
-    mock_mgr = MagicMock()
-    mock_mgr.all_mods_roots.return_value = []
-    mock_mgr.mods_root = None
-
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": str(non_dir)}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            return_value=mock_mgr,
-        ),
-    ):
-        result = mod._employees_root()
-    assert result is None
-
-
-def test_employees_root_no_env_mod_manager_all_mods_roots_empty(tmp_path: Path):
-    mock_mgr = MagicMock()
-    mock_mgr.all_mods_roots.return_value = []
-    # mods_root is a real dir that contains no _employees subdir
-    mock_mgr.mods_root = str(tmp_path)
-
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": ""}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            return_value=mock_mgr,
-        ),
-    ):
-        result = mod._employees_root()
-    # _employees dir doesn't exist under tmp_path, so returns None
-    assert result is None
-
-
-def test_employees_root_no_env_mod_manager_mods_root_none():
-    mock_mgr = MagicMock()
-    mock_mgr.all_mods_roots.return_value = []
-    mock_mgr.mods_root = None
-
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": ""}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            return_value=mock_mgr,
-        ),
-    ):
-        result = mod._employees_root()
-    assert result is None
-
-
-def test_employees_root_employees_dir_exists(tmp_path: Path):
-    employees_dir = tmp_path / "_employees"
-    employees_dir.mkdir()
-
-    mock_mgr = MagicMock()
-    mock_mgr.all_mods_roots.return_value = [str(tmp_path)]
-
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": ""}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            return_value=mock_mgr,
-        ),
-    ):
-        result = mod._employees_root()
-    assert result == employees_dir
-
-
-def test_employees_root_mod_manager_import_error():
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": ""}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            side_effect=ImportError("no mod_manager"),
-        ),
-    ):
-        result = mod._employees_root()
-    assert result is None
-
-
-def test_employees_root_all_mods_roots_raises():
-    mock_mgr = MagicMock()
-    mock_mgr.all_mods_roots.side_effect = OSError("boom")
-    mock_mgr.mods_root = None
-
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": ""}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            return_value=mock_mgr,
-        ),
-    ):
-        result = mod._employees_root()
-    assert result is None
-
-
-def test_employees_root_loop_mods_root_empty_string(tmp_path: Path):
-    employees_dir = tmp_path / "_employees"
-    employees_dir.mkdir()
-
-    mock_mgr = MagicMock()
-    # First entry is empty, second is valid
-    mock_mgr.all_mods_roots.return_value = ["", str(tmp_path)]
-
-    with (
-        patch.dict("os.environ", {"MODSTORE_EMPLOYEES_ROOT": ""}),
-        patch(
-            "app.infrastructure.mods.mod_manager.get_mod_manager",
-            return_value=mock_mgr,
-        ),
-    ):
-        result = mod._employees_root()
-    assert result == employees_dir
-
-
-def test_parse_manifest_schedule_non_dict_manifest():
-    assert mod._parse_manifest_schedule("not a dict") is None
-    assert mod._parse_manifest_schedule(None) is None
-    assert mod._parse_manifest_schedule([]) is None
-
-
-def test_parse_manifest_schedule_no_schedule_key():
-    manifest = {
-        "employee_config_v2": {
-            "metadata": {
-                # no 'schedule' key
-            }
-        }
-    }
-    assert mod._parse_manifest_schedule(manifest) is None
-
-    manifest2 = {
-        "employee_config_v2": {
-            "metadata": {
-                "schedule": "not_a_dict",  # non-dict schedule
-            }
-        }
-    }
-    assert mod._parse_manifest_schedule(manifest2) is None
-
-
-def test_parse_manifest_schedule_enabled_false():
-    manifest = {
-        "employee_config_v2": {
-            "metadata": {
-                "schedule": {"enabled": False, "hour": 9, "minute": 0},
-            }
-        }
-    }
+@pytest.mark.parametrize(
+    "manifest",
+    ["not a dict", None, [], {"employee_config_v2": {"metadata": {}}},
+     _manifest("not_a_dict"), _manifest({"enabled": False, "hour": 9, "minute": 0})],
+)
+def test_invalid_or_disabled_schedule_is_not_admitted(manifest):
     assert mod._parse_manifest_schedule(manifest) is None
 
 
 def test_parse_manifest_schedule_enabled_true():
-    manifest = {
-        "employee_config_v2": {
-            "metadata": {
-                "schedule": {"enabled": True, "hour": 9, "minute": 0, "task": "do it"},
-            }
-        }
-    }
-    result = mod._parse_manifest_schedule(manifest)
-    assert result is not None
-    assert result["hour"] == 9
+    schedule = {"enabled": True, "hour": 9, "minute": 0, "task": "do it"}
+    assert mod._parse_manifest_schedule(_manifest(schedule)) == schedule
 
 
 def test_job_from_manifest_no_schedule():
-    manifest = {"id": "emp1"}  # no schedule block
-    tz = ZoneInfo("UTC")
-    result = mod._job_from_manifest("emp1", manifest, tz)
-    assert result is None
+    assert mod._job_from_manifest("emp1", {"id": "emp1"}, ZoneInfo("UTC")) is None
 
 
 def test_job_from_manifest_with_schedule():
-    manifest = {
-        "id": "emp1",
-        "employee_config_v2": {
-            "metadata": {
-                "schedule": {"enabled": True, "hour": 9, "minute": 30, "task": "run"},
-            }
-        },
-    }
-    tz = ZoneInfo("UTC")
-    result = mod._job_from_manifest("emp1", manifest, tz)
-    assert result is not None
-    assert result.employee_id == "emp1"
+    manifest = _manifest({"enabled": True, "hour": 9, "minute": 30, "task": "run"})
+    job = mod._job_from_manifest("emp1", manifest, ZoneInfo("UTC"))
+    assert (job.employee_id, job.hour, job.minute) == ("emp1", 9, 30)
 
 
 def test_discover_manifest_jobs_root_none():
@@ -258,24 +112,13 @@ def test_discover_manifest_jobs_non_dir_child(tmp_path: Path):
     assert result == {}
 
 
-def test_discover_manifest_jobs_json_error(tmp_path: Path):
-    emp_dir = tmp_path / "emp1"
-    emp_dir.mkdir()
-    (emp_dir / "manifest.json").write_text("{ invalid json }")
-
+@pytest.mark.parametrize("content", ["{ invalid json }", "[1, 2, 3]", '{"id":"emp1"}'])
+def test_discovery_skips_invalid_or_unscheduled_pack(tmp_path, content):
+    employee = tmp_path / "emp1"
+    employee.mkdir()
+    (employee / "manifest.json").write_text(content)
     with patch.object(mod, "_employees_root", return_value=tmp_path):
-        result = mod._discover_manifest_jobs()
-    assert result == {}
-
-
-def test_discover_manifest_jobs_non_dict_data(tmp_path: Path):
-    emp_dir = tmp_path / "emp1"
-    emp_dir.mkdir()
-    (emp_dir / "manifest.json").write_text(json.dumps([1, 2, 3]))
-
-    with patch.object(mod, "_employees_root", return_value=tmp_path):
-        result = mod._discover_manifest_jobs()
-    assert result == {}
+        assert mod._discover_manifest_jobs() == {}
 
 
 def test_discover_manifest_jobs_per_emp_env_flag_disabled(tmp_path: Path):
@@ -298,18 +141,6 @@ def test_discover_manifest_jobs_per_emp_env_flag_disabled(tmp_path: Path):
     ):
         result = mod._discover_manifest_jobs()
     assert "myworker" not in result
-
-
-def test_discover_manifest_jobs_job_from_manifest_returns_none(tmp_path: Path):
-    emp_dir = tmp_path / "emp_no_sched"
-    emp_dir.mkdir()
-    # manifest with no schedule block
-    manifest = {"id": "emp_no_sched"}
-    (emp_dir / "manifest.json").write_text(json.dumps(manifest))
-
-    with patch.object(mod, "_employees_root", return_value=tmp_path):
-        result = mod._discover_manifest_jobs()
-    assert "emp_no_sched" not in result
 
 
 def _timed_job(key="j", *, timezone="UTC", enabled=True, **kwargs):

@@ -2,6 +2,8 @@
 use crate::schema::object;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 fn tool(description: &str, required: Option<&[&str]>, fields: Value) -> Value {
@@ -93,6 +95,142 @@ enum Access {
     General,
     Read,
     Write,
+}
+
+// Codex tools/src/mcp_tool.rs bounds the schema before exposing a function.
+// Local references belong to their original root. Keep those searchable only.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn inline_schema(encoded: &str) -> bool {
+    encoded.len() <= 8000
+        && ![
+            r#""$ref""#,
+            r#""$dynamicRef""#,
+            r#""$id""#,
+            r#""$anchor""#,
+            r#""$dynamicAnchor""#,
+        ]
+        .iter()
+        .any(|token| encoded.contains(token))
+}
+
+pub const WORD_DRAFT_HINT: &str = r#"生成 Word 报告用 generate_office_document.execute。经营分析先用 execute_read 查授权的市场和交付总览，区分快照与当日增量。直接把写好的正文按此结构传入 params，首次用 {"output_format":"docx","draft_publication":{"title":"报告标题","paragraphs":["完整正文第一段","第二段"],"previous_version":null}}。不传 prompt、request、文件名或路径，不另调 assess_task。等待原审批及制品回执。"#;
+pub const EXCEL_EXPORT_HINT: &str = r#"用 execute_action 提交 {"tool_id":"excel_analysis","action":"export","params":{"file_path":"示例.xlsx","rows":[{"品名":"示例","数量":1}]}}。按原请求填写文件名和数据。单次直接导出无需 assess_task，等真实回执，禁止编造下载链接或审批。"#;
+pub const EMPLOYEE_DISPATCH_HINT: &str = r#"原单已指定员工和技能，无需重选。完成评估和必要计划后按原权限审批，执行时只用 {"tool_id":"employee","action":"execute","params":{"employee_call":"original"}}，已登记计划须带 goal_node_id。"#;
+const DESKTOP_HINT: &str = r#"仅当任务确实需要查看桌面应用或网页界面（如当前窗口、界面操作）时才观察界面，不要用于文件读写、数据查询、账号密码或系统隐私权限设置；没有对应能力时如实说明。tool_id="desktop_automation",action="computer_observe",params={"include_controls":true}。操作仅在授权内按当前界面进行，操作后重新观察。"#;
+
+// Serialize each authorized schema verbatim. Re-parsing as Value would round
+// large integer constants and change what the published digest authorizes.
+#[derive(Serialize)]
+struct Action<'a> {
+    r#if: Value,
+    then: Then<'a>,
+}
+#[derive(Serialize)]
+struct Then<'a> {
+    properties: Parameters<'a>,
+}
+#[derive(Serialize)]
+struct Parameters<'a> {
+    params: &'a RawValue,
+    schema_digest: Value,
+}
+#[derive(Serialize)]
+struct Read<'a> {
+    description: &'a str,
+    required: [&'static str; 3],
+    properties: ReadFields<'a>,
+}
+#[derive(Serialize)]
+struct ReadFields<'a> {
+    tool_id: Value,
+    action: Value,
+    params: ReadInput<'a>,
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReadInput<'a> {
+    Direct(&'a RawValue),
+    #[serde(rename_all = "camelCase")]
+    Paged {
+        one_of: (DirectPage<'a>, Value),
+    },
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectPage<'a> {
+    all_of: (&'a RawValue, Value),
+}
+
+pub const INLINE_LIMIT: usize = 8;
+// Tool, action, description, digest, source schema, host read permission and batch count.
+type Offer = (String, String, String, String, String, bool, usize);
+pub fn task_projection(offers: Vec<Offer>, office: (String, String)) -> Result<String, String> {
+    if offers.len() > INLINE_LIMIT || offers.iter().any(|row| !inline_schema(&row.4)) {
+        return Err("invalid inline MCP projection".into());
+    }
+    let mut actions = Vec::new();
+    let mut reads = Vec::new();
+    let mut labels = Vec::new();
+    let mut hints = [false; 3];
+    for (tool, action, description, digest, encoded, read, pages) in &offers {
+        let schema: &RawValue = serde_json::from_str(encoded).map_err(|err| err.to_string())?;
+        let short = |limit| {
+            &description[..description
+                .char_indices()
+                .nth(limit)
+                .map_or(description.len(), |(index, _)| index)]
+        };
+        let id = json!({"const":tool});
+        let op = json!({"const":action});
+        actions.push(Action{
+            r#if:json!({"required":["tool_id","action"],"properties":{"tool_id":id,"action":op}}),
+            then:Then{properties:Parameters{params:schema,schema_digest:json!({
+                "type":"string","description":format!("{} 当前契约摘要：{digest}",short(300))
+            })}}
+        });
+        hints[0] |= tool == &office.0 && action == &office.1;
+        hints[1] |= tool == "excel_analysis" && action == "export";
+        hints[2] |= tool == "desktop_automation" && action == "computer_observe";
+        if !read {
+            continue;
+        }
+        let params = if *pages == 0 {
+            ReadInput::Direct(schema)
+        } else {
+            ReadInput::Paged {
+                one_of: (
+                    DirectPage {
+                        all_of: (schema, json!({"not":{"required":["original_batch"]}})),
+                    },
+                    json!({"type":"object","required":["original_batch"],"additionalProperties":false,
+                       "properties":{"original_batch":{"type":"integer","minimum":1,"maximum":pages,
+                       "description":"原名单每 100 项一批，按原顺序从 1 开始"}}}),
+                ),
+            }
+        };
+        reads.push(Read {
+            description: short(300),
+            required: ["tool_id", "action", "params"],
+            properties: ReadFields {
+                tool_id: id,
+                action: op,
+                params,
+            },
+        });
+        labels.push(format!("tool_id={tool}, action={action}（{}）", short(100)));
+    }
+    let mut suffix = String::new();
+    for (show, hint) in hints
+        .into_iter()
+        .zip([WORD_DRAFT_HINT, EXCEL_EXPORT_HINT, DESKTOP_HINT])
+    {
+        if show {
+            suffix.push(' ');
+            suffix.push_str(hint);
+        }
+    }
+    let read_suffix = format!(" 当前可直接读取：{}", labels.join("、"));
+    serde_json::to_string(&(actions, suffix, reads, read_suffix)).map_err(|err| err.to_string())
 }
 
 pub struct ScreenCatalog {
@@ -259,6 +397,16 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             std::sync::LazyLock::new(|| BRIDGE.to_string());
         &SCHEMAS
     }
+    #[pyfunction(name = "task_projection")]
+    fn project(offers: Vec<Offer>, office: (String, String)) -> PyResult<String> {
+        task_projection(offers, office).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+    m.add("XIAOX_INLINE_LIMIT", INLINE_LIMIT)?;
+    m.add("WORD_DRAFT_HINT", WORD_DRAFT_HINT)?;
+    m.add("EXCEL_EXPORT_HINT", EXCEL_EXPORT_HINT)?;
+    m.add("EMPLOYEE_DISPATCH_HINT", EMPLOYEE_DISPATCH_HINT)?;
+    m.add_function(wrap_pyfunction!(project, m)?)?;
+    m.add_function(wrap_pyfunction!(inline_schema, m)?)?;
     use pyo3::types::{PyFrozenSet, PyTuple};
     m.add(
         "XIAOX_TOOL_NAMES",

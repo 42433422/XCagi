@@ -14,7 +14,14 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field
-from xcagi_core import revision_coverage, revision_dependencies, revision_recovery, revision_roots
+from xcagi_core import (
+    revision_calls,
+    revision_coverage,
+    revision_dependencies,
+    revision_effects_safe,
+    revision_recovery,
+    revision_roots,
+)
 
 from app.application.agent_orchestrator.param_references import validate_plan_references
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, active_plan_steps
@@ -206,18 +213,15 @@ def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> Failure
 
 
 def frozen_verified_results(run: AgentRun) -> list[dict[str, Any]]:
-    from app.application.agent_orchestrator.result_verification import (
-        latest_step_call,
-        verified_effect_receipt,
-    )
+    from app.application.agent_orchestrator.result_verification import _verified_effect_for_call
 
     result = []
     compensated = set(run.metadata.get("compensated_node_ids") or [])
+    latest = {call.step_id: call for call in run.tool_calls}
     for step in run.steps:
-        if step.node_id in compensated or not verified_effect_receipt(run, step):
+        call = latest.get(step.step_id)
+        if step.node_id in compensated or call is None or not _verified_effect_for_call(run, step, call):
             continue
-        call = latest_step_call(run, step)
-        assert call is not None  # verified_effect_receipt requires this bound call.
         result.append(
             {
                 "node_id": step.node_id,
@@ -237,84 +241,78 @@ def frozen_verified_results(run: AgentRun) -> list[dict[str, Any]]:
     return result
 
 
-def replacement_effects_safe(run: AgentRun, step: AgentStep) -> bool:
-    """Idempotence is not evidence of absence when a different action will run."""
+def _unknown(output):
+    return execution_result_outcome_unknown(output, include_execution=True)
+
+
+def _effects_safe(run, step, attempts):
     from app.application.agent_orchestrator.result_verification import _binding_valid
 
-    calls = [call for call in run.tool_calls if call.step_id == step.step_id]
-    if not calls:
-        return not step.attempt_count and not step.started_at
-    for call in calls:
-        if call.status == "running" or execution_result_outcome_unknown(
-            call.output, include_execution=True
-        ):
-            return False
-        contract = call.metadata.get("verification_contract")
-        if not isinstance(contract, dict):
-            return False
-        original = replace(
-            step, params=copy.deepcopy(call.params), output=copy.deepcopy(call.output)
-        )
+    def bound(call, contract):
+        original = replace(step, params=copy.deepcopy(call.params), output=copy.deepcopy(call.output))
         try:
-            valid = _binding_valid(
-                run, original, call, run.metadata.get("runtime_context") or {}, contract
-            )
+            return _binding_valid(run, original, call, run.metadata.get("runtime_context") or {}, contract)
         except (KeyError, TypeError, ValueError, OverflowError):
             return False
-        if not valid or (
-            contract.get("read_only") is not True
-            and not (call.status == "failed" and execution_result_proven_not_executed(call.output))
-        ):
-            return False
-    return True
+
+    return revision_effects_safe(step, attempts, _unknown, bound, execution_result_proven_not_executed)
+
+
+def replacement_effects_safe(run: AgentRun, step: AgentStep) -> bool:
+    """Idempotence cannot prove absence when a different action will run."""
+    return _effects_safe(run, step, [call for call in run.tool_calls if call.step_id == step.step_id])
 
 
 def effect_safe_completion_steps(run: AgentRun) -> list[AgentStep]:
     """Select the active graph only when every removed step has settled effects."""
     planned = active_plan_steps(run, include_compensations=True)
     active_ids = {step.step_id for step in planned}
-    if any(
-        not replacement_effects_safe(run, step)
-        for step in run.steps
-        if step.step_id not in active_ids
-    ):
-        return []
+    removed = [step for step in run.steps if step.step_id not in active_ids]
+    if removed:
+        index = revision_calls(run.tool_calls)
+        if any(not _effects_safe(run, step, index.get(step.step_id, [])) for step in removed):
+            return []
     return planned
 
 
 def classify_local_failure(run: AgentRun, step: AgentStep) -> FailureResult:
-    if step.status not in {"failed", "running", "retrying", "waiting_user"}:
-        raise PlanRevisionError(
-            "not_failed", "Only a failed or unresolved execution can be classified"
-        )
-    rows = execution_result_envelopes(step.output, include_execution=True)
-    codes = [str(row.get("error_code") or "").lower() for row in rows]
-    calls = [call for call in run.tool_calls if call.step_id == step.step_id]
-    uncertain = execution_result_outcome_unknown(step.output, include_execution=True) or any(
-        call.status == "running"
-        or execution_result_outcome_unknown(call.output, include_execution=True)
-        for call in calls
-    )
-    if not replacement_effects_safe(run, step):
-        uncertain = True
-    kind, strategy, code = revision_recovery(codes, uncertain)
-    completed = [row["node_id"] for row in frozen_verified_results(run)]
-    # Superseded failures remain in the immutable ledger, not in the current graph.
+    return classify_failures(run, [step])[0][0]
+
+
+def classify_failures(
+    run: AgentRun, failures: list[AgentStep]
+) -> tuple[list[FailureResult], list[dict[str, Any]]]:
+    """Capture shared evidence once. Never retain an index across run snapshots."""
+    if any(step.status not in {"failed", "running", "retrying", "waiting_user"} for step in failures):
+        raise PlanRevisionError("not_failed", "Only a failed or unresolved execution can be classified")
+    preserved = frozen_verified_results(run)
+    completed = [row["node_id"] for row in preserved]
     active_steps = active_plan_steps(run)
     roots = revision_roots(
         [(item.node_id, item.depends_on, item.status == "failed") for item in active_steps]
     )
-    return FailureResult(
-        node_id=step.node_id,
-        step_id=step.step_id,
-        kind=kind,
-        strategy=strategy,
-        outcome="unknown" if uncertain else "partial" if completed else "failed",
-        root_node_ids=(roots or [step.node_id]) if step in active_steps else [step.node_id],
-        completed_node_ids=completed,
-        evidence_call_ids=[call.call_id for call in calls],
-        error_code=code,
-    )
+    active_objects = {id(item) for item in active_steps}
+    index = revision_calls(run.tool_calls)
+    results = []
+    for step in failures:
+        calls = index.get(step.step_id, [])
+        rows = execution_result_envelopes(step.output, include_execution=True)
+        codes = [str(row.get("error_code") or "").lower() for row in rows]
+        uncertain = _unknown(step.output) or not _effects_safe(run, step, calls)
+        kind, strategy, code = revision_recovery(codes, uncertain)
+        active = id(step) in active_objects or step in active_steps
+        results.append(FailureResult(
+            node_id=step.node_id,
+            step_id=step.step_id,
+            kind=kind,
+            strategy=strategy,
+            outcome="unknown" if uncertain else "partial" if completed else "failed",
+            root_node_ids=(roots or [step.node_id]) if active else [step.node_id],
+            completed_node_ids=completed,
+            evidence_call_ids=[call.call_id for call in calls],
+            error_code=code,
+        ))
+    return results, preserved
 
 
 def plan_fingerprint(plan: PlanGraph) -> str:
@@ -429,15 +427,14 @@ def validate_and_apply_revision(
         )
     steps = {step.node_id: step for step in run.steps}
     impact = failure_impact(plan, replaced)
+    index = revision_calls(run.tool_calls)
     for identity in replaced:
         step = steps.get(identity)
         if step is None or step.status not in {"failed", "pending", "skipped"}:
             raise PlanRevisionError(
                 "active_or_completed_step", "Running or completed work cannot be replaced"
             )
-        if execution_result_outcome_unknown(
-            step.output, include_execution=True
-        ) or not replacement_effects_safe(run, step):
+        if _unknown(step.output) or not _effects_safe(run, step, index.get(step.step_id, [])):
             raise PlanRevisionError(
                 "reconciliation_required", "Original effects must be reconciled before replacement"
             )
@@ -523,7 +520,7 @@ def validate_and_apply_revision(
                 "Output source must depend on every replacement task",
             )
     candidate = copy.deepcopy(plan)
-    candidate.nodes = [copy.deepcopy(node) for node in plan.nodes if node.node_id not in replaced]
+    candidate.nodes = [node for node in candidate.nodes if node.node_id not in replaced]
     candidate.nodes.extend(new_nodes.values())
     for node in candidate.nodes:
         node.depends_on = list(

@@ -341,6 +341,70 @@ pub(crate) fn plan_bindings<'py>(
     Ok((index.len() == keys.len()).then_some(index))
 }
 
+/// Rebuild per snapshot, as in Codex rollout reconstruction. Keep every
+/// attempt in ledger order: a later rejection cannot discharge a prior write.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn revision_calls<'py>(
+    calls: &Bound<'py, PyAny>,
+) -> PyResult<std::collections::HashMap<String, Vec<Bound<'py, PyAny>>>> {
+    let mut by_step = std::collections::HashMap::<_, Vec<_>>::new();
+    for call in calls.try_iter()? {
+        let call = call?;
+        let id: String = call.getattr(intern!(calls.py(), "step_id"))?.extract()?;
+        by_step.entry(id).or_default().push(call);
+    }
+    Ok(by_step)
+}
+
+pub fn replacement_safe<R: Record>(
+    step: &R,
+    attempts: &[R],
+    unknown: impl Fn(&R) -> Result<bool, R::Error>,
+    bound: impl Fn(&R, &R) -> Result<bool, R::Error>,
+    rejected: impl Fn(&R) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    if attempts.is_empty() {
+        return Ok(!required!(step, "attempt_count").truthy()?
+            && !required!(step, "started_at").truthy()?);
+    }
+    let id = required!(step, "step_id");
+    for call in attempts {
+        let state = required!(call, "status");
+        let output = required!(call, "output");
+        let contract = required!(call, "metadata").field("verification_contract")?;
+        if !id.same(&required!(call, "step_id"))?
+            || state.equals("running")?
+            || unknown(&output)?
+            || !contract.is_object()
+            || !bound(call, &contract)?
+            || !(contract.field("read_only")?.is_true()
+                || state.equals("failed")? && rejected(&output)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn revision_effects_safe<'py>(
+    step: &Bound<'py, PyAny>,
+    calls: Vec<Bound<'py, PyAny>>,
+    unknown: &Bound<'py, PyAny>,
+    bound: &Bound<'py, PyAny>,
+    rejected: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    replacement_safe(
+        step,
+        &calls,
+        |output| unknown.call1((output,))?.is_truthy(),
+        |call, contract| bound.call1((call, contract))?.is_truthy(),
+        |output| rejected.call1((output,))?.is_truthy(),
+    )
+}
+
 /// Resolve the audited node first. A legacy invocation without a matching
 /// ID may select only one unfinished call, never the first of several.
 #[cfg(feature = "python")]
@@ -710,6 +774,8 @@ fn clarification_fields(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
     m.add_function(wrap_pyfunction!(plan_bindings, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_calls, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_effects_safe, m)?)?;
     m.add_function(wrap_pyfunction!(plan_dispatch_step, m)?)?;
     m.add_function(wrap_pyfunction!(plan_approvals, m)?)?;
     m.add_function(wrap_pyfunction!(can_replay_interrupted_read, m)?)?;

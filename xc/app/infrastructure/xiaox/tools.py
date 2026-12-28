@@ -16,7 +16,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import EMPLOYEE_DISPATCH_HINT as _EMPLOYEE_DISPATCH_HINT
 from xcagi_core import (
+    XIAOX_INLINE_LIMIT,
     XIAOX_TOOL_NAMES,
     discovery_order,
     parallel_read_eligible,
@@ -70,10 +72,6 @@ from app.utils.operational_errors import (
 if TYPE_CHECKING:
     from mcp.types import Tool
 
-_EMPLOYEE_DISPATCH_HINT = (
-    '原单已指定员工和技能，无需重选。完成评估和必要计划后按原权限审批，执行时只用 '
-    '{"tool_id":"employee","action":"execute","params":{"employee_call":"original"}}，已登记计划须带 goal_node_id。'
-)
 _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
 logger = logging.getLogger(__name__)
 _STATIC_TOOL_DEFINITIONS: list[Tool] | None = None
@@ -238,14 +236,14 @@ class XiaoxToolBridge:
         return canonical_digest([spec.tool_id, spec.action])
 
     def _remember_contracts(
-        self, binding: XiaoxBinding, specs: list[ToolActionSpecV2], *, task_projection: bool = False,
+        self, binding: XiaoxBinding, specs: list[tuple[ToolActionSpecV2, str]], *, task_projection: bool = False,
     ) -> None:
         if not specs and not task_projection:
             return
         contracts = [
-            (self._contract_key(spec), spec.schema_digest, task_projection and host_read_eligible(spec),
+            (self._contract_key(spec), digest, task_projection and host_read_eligible(spec),
              parallel_read_eligible(spec, binding.run.metadata))
-            for spec in specs
+            for spec, digest in specs
         ]
 
         def remember(_run: Any, metadata: dict[str, Any]) -> None:
@@ -538,7 +536,7 @@ class XiaoxToolBridge:
                 # A malformed plan cannot grant visibility or prevent discovery.
                 pass
         return list(cls.visible_actions(
-            binding, words, candidate_limit=8, inline_only=True, preferred_actions=preferred,
+            binding, words, candidate_limit=XIAOX_INLINE_LIMIT, inline_only=True, preferred_actions=preferred,
         ))
 
     def _discover_employees(
@@ -596,19 +594,20 @@ class XiaoxToolBridge:
                     if exc.code not in DISCOVERY_ERRORS:
                         raise
                 else:
-                    self._remember_contracts(binding, [spec], task_projection=True)
+                    digest = spec.schema_digest
                     tools = project_task_tool_definitions(definitions, [])
                     action = next(tool for tool in tools if tool.name == "execute_action")
                     action.description = (
                         _EMPLOYEE_DISPATCH_HINT + "如评估为 plan_graph，先 task_plan_read，再 task_plan_revise。"
                         '原单派工节点用 kind="atomic"，capability 只填 '
-                        f'{{"tool_id":"employee","action":"execute","schema_digest":"{spec.schema_digest}"}}。'
+                        f'{{"tool_id":"employee","action":"execute","schema_digest":"{digest}"}}。'
                     )
                     action.input_schema["properties"].update({
                         "tool_id": {"type": "string", "const": "employee"},
                         "action": {"type": "string", "const": "execute"},
                         "params": {"type": "object", "const": {"employee_call": "original"}},
                     })
+                    self._remember_contracts(binding, [(spec, digest)], task_projection=True)
                     return tools
             batches = _original_batches(binding)
             try:
@@ -617,9 +616,10 @@ class XiaoxToolBridge:
                 if exc.code not in {"permission_denied", "capability_catalog_unavailable"}:
                     raise
                 selected = []
-            selected = [spec for spec in selected if inline_contract_supported(spec)][:8]
-            self._remember_contracts(binding, selected, task_projection=True)
-            return project_task_tool_definitions(definitions, selected, batches=batches)
+            return project_task_tool_definitions(
+                definitions, selected, batches=batches,
+                publish=lambda rows: self._remember_contracts(binding, rows, task_projection=True),
+            )
 
     def _prepare_host_read(
         self, binding: XiaoxBinding, arguments: dict[str, Any],
@@ -849,13 +849,16 @@ class XiaoxToolBridge:
                 )
             ]
             page = matches[offset:end]
-            published = list(page)
+            capabilities = [self._contract_for_run(binding, spec) for spec in page]
+            published = [(s, c["schema_digest"]) for s, c in zip(page, capabilities, strict=True)]
             employee_page = employees[offset:end]
+            employee_contract = {}
             employee_fields = (
                 "employee_id", "label", "department", "area", "description", "allowed_actions", "actions_status"
             )
             if employee_spec is not None and employee_page:
-                published.append(employee_spec)
+                employee_contract = capability_contract(employee_spec)
+                published.append((employee_spec, employee_contract["schema_digest"]))
             self._remember_contracts(binding, published)
             next_step = ("选中后直接用 execute_action，传 tool_id、action、params，不必再 describe。"
                          "execute_read 仅支持首层列出的只读项。" if page else "没有匹配动作，不重复相同查询。")
@@ -877,7 +880,7 @@ class XiaoxToolBridge:
                         next_step += "当前任务没有发布桌面观察能力。若确需界面操作，请检查本次登录的本机控制授权。"
             return {
                 "success": True,
-                "capabilities": [self._contract_for_run(binding, spec) for spec in page],
+                "capabilities": capabilities,
                 "next_step": next_step,
                 "total": len(matches),
                 "next_offset": end if end < len(matches) else None,
@@ -886,17 +889,15 @@ class XiaoxToolBridge:
                 ],
                 "employee_total": len(employees),
                 "employee_next_offset": end if end < len(employees) else None,
-                **(
-                    {"employee_execution_contract": capability_contract(employee_spec)}
-                    if employee_spec is not None and employee_page else {}
-                ),
+                **({"employee_execution_contract": employee_contract} if employee_contract else {}),
                 "desktop_navigation": navigation[offset:end],
                 "navigation_next_offset": end if end < len(navigation) else None,
             }
         if name == "capability_describe":
             spec = self.authorized_action_spec(binding, arguments, describe=True)
-            self._remember_contracts(binding, [spec])
-            return {"success": True, "capability": self._contract_for_run(binding, spec)}
+            contract = self._contract_for_run(binding, spec)
+            self._remember_contracts(binding, [(spec, contract["schema_digest"])])
+            return {"success": True, "capability": contract}
         if name == "request_input":
             question = arguments.get("question")
             if not isinstance(question, str) or not question.strip() or len(question) > 4000:

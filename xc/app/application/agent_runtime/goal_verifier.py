@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
-from xcagi_core import review_response_matches
+from xcagi_core import REVIEW_MAX_SECONDS, review_output_tokens, review_response_matches
 
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_admission import (
@@ -283,7 +283,7 @@ def _verify_runtime_goal_batch(
         return blocked(
             "goal_verification_task_missing", "目标核验没有原任务的持久核验授权，不能消耗预留资源。"
         )
-    seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time(), 90.0)
+    seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time(), REVIEW_MAX_SECONDS)
     # Verification can outlast a normal tool RPC; the original task still bounds it.
     capacity = int(config.context_window) - int(config.auto_compact_token_limit or 0)
     if (
@@ -383,11 +383,9 @@ def _verify_runtime_goal_batch(
         )
     from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
     payload_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    output_estimate = max(
-        # MiMo bills internal reasoning against the same output allowance.
-        8192 if mimo_reasoning or recovered_read_candidate(rows) else 2048,
-        1024 + len(contract["request"]["text"]) + 384 * len(snapshot["evidence"]),
-        min(32768, math.ceil(payload_size / 8)),
+    estimate = (
+        mimo_reasoning or recovered_read_candidate(rows),
+        len(contract["request"]["text"]), len(snapshot["evidence"]), payload_size,
     )
     if capacity < 512:
         return blocked(
@@ -480,45 +478,35 @@ def _verify_runtime_goal_batch(
                     }
                 )
             diagnostic: dict[str, Any] = {"attempt": attempt + 1}
-            output_budget = min(capacity, output_estimate * (attempt + 1))
+            segment_size = None
             if segment_plan:
-                output_budget = min(
-                    capacity,
-                    max(
-                        512,
-                        512
-                        + 384
-                        * (
-                            len(segment_plan["groups"][segment_index])
-                            + int(segment_index == len(segment_plan["groups"]) - 1)
-                        ),
-                    ),
-                )
+                groups = segment_plan["groups"]
+                segment_size = len(groups[segment_index]) + int(segment_index == len(groups) - 1)
                 diagnostic["segment"] = segment_index + 1
             from app.infrastructure.llm.token_estimator import estimate_context_tokens
 
             input_tokens = estimate_context_tokens(messages)
             diagnostic["estimated_input_tokens"] = input_tokens
-            available_output = int(config.context_window) - input_tokens - 256
             replaying_segment = bool(segment_plan and segment_index < len(segment_raws))
-            if available_output < 512 and replay_response is None and not replaying_segment:
+            replay = segment_raws[segment_index] if replaying_segment else replay_response
+            output_budget = review_output_tokens(
+                capacity, int(config.context_window) - input_tokens, attempt + 1, estimate,
+                replay is not None, segment_size,
+            )
+            report["attempts"].append(diagnostic)
+            if output_budget is None:
                 report.update(
                     error_code="goal_verification_context_exhausted",
                     feedback="原目标、证据与输出预留超过当前模型容量，全部原文和已执行回执保留；不能删减目标后宣称核验完成。",
                 )
-                report["attempts"].append(diagnostic)
                 break
-            output_budget = min(output_budget, max(512, available_output))
             diagnostic["max_output_tokens"] = output_budget
-            report["attempts"].append(diagnostic)
             try:
-                if segment_plan and segment_index < len(segment_raws):
-                    raw = copy.deepcopy(segment_raws[segment_index]["response"])
+                if replay is not None:
+                    raw = copy.deepcopy(replay["response"])
                     diagnostic["replayed_settled_response"] = True
-                elif replay_response is not None:
-                    raw = copy.deepcopy(replay_response["response"])
-                    replay_response = None
-                    diagnostic["replayed_settled_response"] = True
+                    if not replaying_segment:
+                        replay_response = None
                 else:
                     observe("requesting", attempt, review_repair=repair_context)
                     if client is None:

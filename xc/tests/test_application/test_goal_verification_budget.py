@@ -109,36 +109,24 @@ def test_large_source_admission_rejects_inadequate_original_budget(gateway, insu
     assert "verification_budget" not in store.binding.metadata
 
 
-@pytest.mark.parametrize("calls", [0, 1])
-def test_budget_too_small_for_execution_and_review_is_rejected(gateway, calls):
-    _, store, _, _, _ = gateway
-    with pytest.raises(XiaoxBindingError) as error:
-        reserve(store.run, store.binding.metadata, calls=calls)
-    assert error.value.code == "verification_budget_insufficient"
-    assert "verification_budget" not in store.binding.metadata
-
-
 @pytest.mark.parametrize(
-    "amount,expected_calls,ceiling",
-    [(64, 1, 1), (96, 1, 2), (100, 1, 2), (128, 1, 3), (256, 2, 3), (384, 3, 3), (512, 3, 3)],
+    "calls,amount,expected,ceiling",
+    [
+        (24, 64, 1, 1), (24, 96, 1, 2), (24, 100, 1, 2), (24, 128, 1, 3),
+        (24, 256, 2, 3), (24, 384, 3, 3), (24, 512, 3, 3),
+        (2, None, 1, 1), (3, None, 1, 2), (4, None, 1, 3),
+        (8, None, 2, 3), (12, None, 3, 3), (24, None, 3, 3),
+        (10**100, 10**100, 3, 3),
+    ],
 )
-def test_reserve_scales_down_to_original_affordable_cost(gateway, amount, expected_calls, ceiling):
+def test_reserve_respects_call_and_cost_limits(gateway, calls, amount, expected, ceiling):
     _, store, _, _, _ = gateway
-    store.run.metadata["ai_cost_budget_units"] = amount
-    budget = reserve(store.run, store.binding.metadata)
-    assert budget["model_calls"] == expected_calls
-    assert budget["max_model_calls"] == ceiling
-    assert budget["cost_units"] + 32 <= amount
-
-
-@pytest.mark.parametrize(
-    "calls,expected,ceiling", [(2, 1, 1), (3, 1, 2), (4, 1, 3), (8, 2, 3), (12, 3, 3), (24, 3, 3)]
-)
-def test_reserve_is_bounded_by_a_quarter_of_original_call_limit(gateway, calls, expected, ceiling):
-    _, store, _, _, _ = gateway
+    if amount is not None:
+        store.run.metadata["ai_cost_budget_units"] = amount
     budget = reserve(store.run, store.binding.metadata, calls=calls)
-    assert budget["model_calls"] == expected and expected < calls
+    assert budget["model_calls"] == expected < calls
     assert budget["max_model_calls"] == ceiling
+    assert amount is None or budget["cost_units"] + 32 <= amount
 
 
 def test_original_small_budget_keeps_a_review_slot_for_compensation_without_reset(gateway):
@@ -190,29 +178,28 @@ def test_old_frozen_reservation_does_not_receive_new_review_allowance(gateway):
     assert "max_model_calls" not in metadata["verification_budget"]
 
 
-@pytest.mark.parametrize("used", [3, 4])
-def test_existing_call_use_cannot_be_reset_by_initializing_a_reserve(gateway, used):
-    _, store, _, _, _ = gateway
-    store.binding.metadata["model_requests"] = {str(i): {"state": "completed"} for i in range(used)}
-    with pytest.raises(XiaoxBindingError) as error:
-        reserve(store.run, store.binding.metadata, calls=4)
-    assert error.value.code == "verification_budget_insufficient"
-    assert len(store.binding.metadata["model_requests"]) == used
-    assert "verification_budget" not in store.binding.metadata
-
-
-@pytest.mark.parametrize("amount,spent,held", [(63, 0, 0), (70, 7, 0), (70, 0, 7)])
-def test_inadequate_remaining_cost_is_rejected_before_any_call(gateway, amount, spent, held):
+@pytest.mark.parametrize(
+    "limit,used,amount,spent,held",
+    [
+        (0, 0, None, 0, 0), (1, 0, None, 0, 0), (4, 3, None, 0, 0), (4, 4, None, 0, 0),
+        (24, 0, 63, 0, 0), (24, 0, 70, 7, 0), (24, 0, 70, 0, 7),
+        (24, 0, 10**100 + 64, 10**100, 1),
+    ],
+)
+def test_inadequate_budget_preserves_original_ledger(gateway, limit, used, amount, spent, held):
     _, store, calls, _, _ = gateway
-    store.run.metadata.update(
-        ai_cost_budget_units=amount,
-        ai_cost_units_total=spent,
-        reserved_cost_units=held,
-    )
+    metadata = store.binding.metadata
+    if used:
+        metadata["model_requests"] = {str(i): {"state": "completed"} for i in range(used)}
+    if amount is not None:
+        store.run.metadata.update(
+            ai_cost_budget_units=amount, ai_cost_units_total=spent, reserved_cost_units=held
+        )
+    original = copy.deepcopy(metadata)
     with pytest.raises(XiaoxBindingError) as error:
-        reserve(store.run, store.binding.metadata)
+        reserve(store.run, metadata, calls=limit)
     assert error.value.code == "verification_budget_insufficient"
-    assert not calls and not store.binding.metadata.get("model_requests")
+    assert not calls and metadata == original and "verification_budget" not in metadata
 
 
 def test_execution_cannot_consume_final_review_call_allowance(gateway, monkeypatch):

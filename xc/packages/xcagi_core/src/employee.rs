@@ -336,6 +336,43 @@ fn py_cron_window<'py>(
     Ok((delay, due))
 }
 
+/// Dependencies require success. A successor can also follow a settled
+/// failure, but never a missing finish, a live lease or another owner's row.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_settled(
+    queued: [String; 4],
+    original: [String; 4],
+    state: &str,
+    finished: bool,
+    leased: bool,
+    dependency: bool,
+) -> bool {
+    queued == original
+        && finished
+        && !leased
+        && (matches!(state, "completed" | "succeeded")
+            || (!dependency && crate::task::TERMINAL.contains(&state)))
+}
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_state(
+    enabled: bool,
+    running: bool,
+    pending: bool,
+    status: &str,
+    retry: bool,
+    scheduled: bool,
+) -> &str {
+    match () {
+        _ if !enabled => "disabled",
+        _ if running => "running",
+        _ if pending || status == "blocked_config" => status,
+        _ if retry => "retrying",
+        _ if scheduled => "scheduled",
+        _ => "stopped",
+    }
+}
+
 // A confirmed SQL admission releases the slot even on business failure.
 // No admission retries after cancellation or a change in schedule ownership.
 #[cfg_attr(feature = "python", pyfunction)]
@@ -633,6 +670,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "EMPLOYEE_CONTINUITY_WAITING",
         pyo3::types::PyFrozenSet::new(m.py(), waits)?,
     )?;
+    m.add_function(wrap_pyfunction!(employee_cron_settled, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_cron_state, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
     m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
