@@ -66,7 +66,7 @@ local_admin_request = ContextVar("local_admin_request", default=False)
 # typed controller; never expose arbitrary remote paths or other HTTP methods.
 _CONSOLE_READS = {
     "/api/xcmax/admin/": (
-        r"modules|remote-status|token-usage|users/profiles|digest-identity|action-items(?:/stats)?",
+        r"modules|remote-status|token-usage|model-resources|users/profiles|digest-identity|action-items(?:/stats)?",
         r"daily-digests(?:/[0-9]+(?:/artifacts)?)?|(?:digest-vibe-prep|all-hands-report)/sessions/[\w-]+",
         r"retort-evolution(?:/[\w-]+)?|deploy/(?:check|install-receipts|jobs/[\w-]+)",
         r"mac-control/(?:fleet|tasks(?:/[\w-]+)?|task-requests|facts)",

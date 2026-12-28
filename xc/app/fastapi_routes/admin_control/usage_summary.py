@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime, timezone
 from collections.abc import Callable
 from typing import Any
 
@@ -98,8 +99,70 @@ class UsageSummary:
 
     async def admin_token_usage(self, request: Request):
         """平台制作 Token：本地账本 + Cursor + Codex + Trae + mimo。"""
-        from app.fastapi_routes.domains.misc.helpers import _session_id_from_request
+        from app.fastapi_routes.xcmax_admin_auth import require_platform_model_admin_session
 
-        if not _session_id_from_request(request):
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
-        return await asyncio.to_thread(self._call_build_token_usage_summary)
+        if (denied := require_platform_model_admin_session(request)) is not None:
+            return denied
+        return JSONResponse(
+            await asyncio.to_thread(self._call_build_token_usage_summary),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def admin_model_resources(self, request: Request):
+        """Read-only platform management projection; no external provider requests."""
+        from app.fastapi_routes.xcmax_admin_auth import require_platform_model_admin_session
+
+        if (denied := require_platform_model_admin_session(request)) is not None:
+            return denied
+        try:
+            local = await asyncio.to_thread(self._collect_local_ledger)
+        except self._errors.recoverable():
+            local = {}
+        return JSONResponse(
+            project_model_resources(local), headers={"Cache-Control": "no-store"},
+        )
+
+
+def project_model_resources(local: JsonObject) -> JsonObject:
+    """Project an existing ledger, not a second ledger or account quota collector.
+
+    Provider account quotas require an independently authenticated provider snapshot.
+    Neither internal cost units nor static/manual MiMo history supply that snapshot.
+    This projection is intentionally distinct from any future tenant/BYOK view.
+    """
+    def count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    sampled = datetime.now(timezone.utc).isoformat()
+    available = local.get("available") is True and local.get("estimated") is not True
+    by_model = local.get("by_model") if available else {}
+    by_model = by_model if isinstance(by_model, dict) else {}
+    providers = []
+    for provider, aliases in (("Kimi", {"kimi", "moonshot"}), ("MiMo", {"mimo", "xiaomi", "xiaomi-mimo"})):
+        counts = [
+            count(item.get("total")) for name, item in by_model.items()
+            if isinstance(name, str) and name.partition("/")[0].lower() in aliases and isinstance(item, dict)
+        ]
+        providers.append({
+            "provider": provider,
+            "sample_tokens": sum(counts) if counts and all(n is not None for n in counts) else None,
+            "quota_status": "unknown",
+            # Only an authenticated provider adapter may populate quota_windows.
+            "quota_windows": [],
+            "estimated_work_seconds": None,
+        })
+    return {
+        "success": True,
+        "scope": "platform_admin",
+        "sampled_at": sampled,
+        "ledger": {
+            "source": "local_model_usage_ledger",
+            "sample_window": "latest_500_records",
+            "records": count(local.get("records")) if available else None,
+            "prompt_tokens": count(local.get("prompt_tokens")) if available else None,
+            "completion_tokens": count(local.get("completion_tokens")) if available else None,
+            "total_tokens": count(local.get("total_tokens")) if available else None,
+        },
+        "providers": providers,
+        "task_budget": {"status": "unknown", "remaining_cost_units": None},
+    }

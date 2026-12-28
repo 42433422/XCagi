@@ -265,7 +265,10 @@ class TestAdminTokenUsageRoute:
         """Cover success path."""
         summary = {"success": True, "grand_total_tokens": 1000, "sources": {}}
         with (
-            session_cookie("sid"),
+            patch(
+                "app.fastapi_routes.xcmax_admin_auth.require_platform_model_admin_session",
+                return_value=None,
+            ),
             patch(
                 "app.fastapi_routes.xcmax_admin._build_token_usage_summary",
                 return_value=summary,
@@ -403,8 +406,8 @@ class TestAdminTokenUsage:
         }
         with (
             patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sid",
+                "app.fastapi_routes.xcmax_admin_auth.require_platform_model_admin_session",
+                return_value=None,
             ),
             patch(
                 "app.fastapi_routes.xcmax_admin._build_token_usage_summary",
@@ -414,3 +417,21 @@ class TestAdminTokenUsage:
             resp = client.get("/api/xcmax/admin/token-usage")
         assert resp.status_code == 200
         assert resp.json()["success"] is True
+
+
+def test_model_resource_route_is_registered_in_existing_admin_router(client: TestClient):
+    with (
+        patch(
+            "app.fastapi_routes.xcmax_admin_auth.require_platform_model_admin_session",
+            return_value=None,
+        ),
+        patch(
+            "app.fastapi_routes.xcmax_admin._collect_local_ledger",
+            return_value={"available": True, "records": 1, "total_tokens": 33},
+        ),
+    ):
+        resp = client.get("/api/xcmax/admin/model-resources")
+    assert resp.status_code == 200
+    assert resp.json()["scope"] == "platform_admin"
+    assert resp.json()["ledger"]["total_tokens"] == 33
+    assert resp.headers["Cache-Control"] == "no-store"

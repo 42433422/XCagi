@@ -388,5 +388,6 @@ def register_routes(
                 customer_tickets.admin_sensitive_decision_customer_ticket,
             ),
             ("/admin/token-usage", "GET", usage_summary.admin_token_usage),
+            ("/admin/model-resources", "GET", usage_summary.admin_model_resources),
         ),
     )

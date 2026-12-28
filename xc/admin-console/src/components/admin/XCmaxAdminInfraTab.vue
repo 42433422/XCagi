@@ -2,7 +2,7 @@
   <div class="xcmax-admin-infra">
     <div class="ops-toolbar"><button class="btn btn-secondary btn-sm" type="button" :disabled="loading" @click="refresh">{{ loading ? '刷新中…' : '刷新基础设施' }}</button></div>
     <p v-if="errorMessage" class="ops-error" role="alert">{{ errorMessage }}</p>
-    <AdminSectionNav v-model="section" label="工作分区" :items="[{ value: 'health', label: '岗位与服务状态' }, { value: 'blockers', label: '未闭环原因与下一步' }, { value: 'departments', label: '计划编制部门（非运行人数）' }]" />
+    <AdminSectionNav v-model="section" label="工作分区" :items="[{ value: 'health', label: '岗位与服务状态' }, { value: 'blockers', label: '未闭环原因与下一步' }, { value: 'departments', label: '计划编制部门（非运行人数）' }, { value: 'model-resources', label: 'AI资源与额度' }]" />
     <div class="admin-pane" tabindex="0" aria-label="工作内容">
     <section v-show="section === 'health'" class="admin-card">
       <div class="card-header"><h3>岗位与服务状态</h3><span class="status-badge" :class="checkState.ready ? 'badge-ok' : 'badge-warn'">{{ checkState.label }}</span></div>
@@ -32,6 +32,7 @@
       <p v-if="schedulerRunning === false">员工调度未运行；责任方尚未记录。请到员工自治核对失败与未运行任务，处理后回读。</p>
       <nav class="ops-links"><router-link :to="{ name: 'duty-roster-graph', query: { view: 'department' } }">查看编制与包状态</router-link><router-link :to="{ name: 'employee-autonomy' }">查看员工运行</router-link><router-link :to="{ name: 'autonomy-approval-hub' }">查看待审请求</router-link></nav>
     </section>
+    <AdminModelResourcesPanel v-if="section === 'model-resources'" />
     <section v-show="section === 'departments'" class="admin-card">
       <h3>计划编制部门（非运行人数）</h3>
       <ul class="dept-list"><li v-for="(dept, id) in YUANGON_AREAS" :key="id"><strong>{{ dept.label }}</strong><span>{{ dept.ids.length }} 个计划岗位 · 本端已装 {{ departmentCount(dept.ids, 'installed') }} · 目录缺岗 {{ departmentCount(dept.ids, 'missing') }} · 本端缺包 {{ departmentCount(dept.ids, 'local') }}</span></li></ul>
@@ -42,6 +43,7 @@
 
 <script setup lang="ts">
 import AdminSectionNav from './AdminSectionNav.vue'
+import AdminModelResourcesPanel from './AdminModelResourcesPanel.vue'
 const section = ref('health')
 import { computed, onMounted, ref } from 'vue'
 import { xcmaxOpsApi } from '@/api/xcmaxOps'
