@@ -238,16 +238,17 @@ def _initial_delivery(user_id: int) -> dict[str, Any] | None:
     zip_files = store.resolve_file_keys(user_id, ["zip"])
     client_files = zip_files or store.resolve_file_keys(user_id, ["report_pdf", "report_docx", "diary_pdf", "grade_docx"])
     preview = store.resolve_file_keys(user_id, ["report_pdf"])
-    all_c = list(dict.fromkeys(client_files + ([] if zip_files else preview)))[:4]
+    all_c = list(dict.fromkeys(client_files + (preview if zip_files else [])))[:4]
     miss = store.missing_cover_fields(user_id)
     ask = ""
     if miss:
-        ask = f"封面上的{'、'.join(miss)}我先留空了没乱填，你把这几项发我（小组成员、小组序号、指导老师要填也一起发），我收到后直接补进封面重打「学号-姓名-班级」压缩包发你。"
+        ask = f"封面还差的{'、'.join(miss)}我先空着没乱填，你把{'、'.join(miss)}发我（小组成员、指导教师有也一起发），我补进去直接按「学号-姓名-班级」重新命名压缩包再发你一版。"
     txt = (
-        f"{client}，实习材料初稿我按任务书附录A第01题《{st['config']['topic_title']}》做完了，"
-        "报告Word+PDF、第18到20周共15篇日志、成绩评定表和计算底稿都整理在包里，先给你发过去。"
-        "公开资料和规范都是真实可查的，调研明细先按合理口径填了完整示例数据（附录里标了估算说明，方便按你们实际踏勘替换），现场照片要实地拍，包里放了拍摄机位清单。"
-        + (f" {ask}" if ask else "封面信息也已经按你给的填好了，需要改哪部分直接说。")
+        f"初稿给你做好了，选题按附录A的01题《{st['config']['topic_title']}》（跟指导书和模板示范同一题，好对照）。"
+        "任务书要交的报告Word+PDF、成绩评定表Word、第18到20周共15篇日志PDF这些核心件都在压缩包里（另附了日志Word、底稿和5张图方便你改），我发你压缩包再附一份报告PDF方便手机先翻。"
+        "任务书规定上传课程网站的压缩包名叫「学号-姓名-班级.rar」，我先打通用zip（手机电脑都能直接解压），你正式上传前转成rar即可。"
+        "规范和政策文号都真实可查；现场调研明细先按自洽口径填了完整示例并在附录注明，可按实测替换；现场照片没伪造，包里附了拍摄点位清单，按机位实地补拍至少3张放进去就行。"
+        + (f" {ask}" if ask else "封面信息也已按你给的填好了，要改哪部分直接跟我说。")
     )
     store.enqueue_outbox(user_id, client, txt, all_c, source="initial_delivery_client")
     bfiles = preview or zip_files
@@ -269,10 +270,10 @@ def _run_bg_deliver(user_id: int, to_client: bool, to_boss: bool, redeliver_cove
     st = store.load(user_id)
     boss = st["config"]["boss_contact"]
     if res.get("ok"):
-        if to_client:
-            _initial_delivery(user_id)
-        bfiles = store.resolve_file_keys(user_id, ["zip"]) or store.resolve_file_keys(user_id, ["report_pdf"])
-        store.enqueue_outbox(user_id, boss, f"老板，实习资料{'重新' if res.get('elapsed_sec') else ''}生成完成（耗时 {res.get('elapsed_sec')}s，共 {res.get('file_count')} 类文件{'，已交付变树' if to_client else ''}）。压缩包发您一份备查。", bfiles, source="gen_done_boss")
+        delivered = _initial_delivery(user_id) if to_client else None
+        if not delivered:
+            bfiles = store.resolve_file_keys(user_id, ["report_pdf"]) or store.resolve_file_keys(user_id, ["zip"])
+            store.enqueue_outbox(user_id, boss, f"老板，实习资料生成完成（耗时 {res.get('elapsed_sec')}s，共 {res.get('file_count')} 类文件）。报告PDF发您一份备查，需要压缩包或调整哪部分直接跟我说。", bfiles, source="gen_done_boss")
     else:
         err = res.get("error") or res.get("log_tail") or "生成失败"
         store.enqueue_outbox(user_id, boss, f"老板，实习资料生成未成功：{str(err)[:140]}。我没有向客户发不存在的文件，正在排查。", [], source="gen_fail_boss")

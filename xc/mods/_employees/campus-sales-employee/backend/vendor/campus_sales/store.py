@@ -170,16 +170,15 @@ def update(user_id: int, fn: Callable[[dict[str, Any]], Any]) -> Any:
 
 
 def ensure_builder_dir(user_id: int) -> Path:
-    """把文档生成脚本持久化到 profile/campus-sales/u_<id>/docs-builder，避免 /tmp 被清理后丢失。"""
+    """把文档生成脚本与校徽持久化到 profile 下并在每次构建前同步最新版本，避免 /tmp 清理或旧缓存。"""
     st = load(user_id)
     persistent = _state_dir(user_id) / "docs-builder"
     src_dir = Path(str(st["config"].get("builder_dir") or "/tmp/xc-campus-docs-build"))
-    if (persistent / "run_all.py").is_file():
-        return persistent
     if (src_dir / "run_all.py").is_file() and src_dir.resolve() != persistent.resolve():
         persistent.mkdir(parents=True, exist_ok=True)
-        for f in src_dir.glob("*.py"):
-            shutil.copy2(f, persistent / f.name)
+        for f in list(src_dir.glob("*.py")) + [src_dir / "logo.jpeg"]:
+            if f.is_file():
+                shutil.copyfile(f, persistent / f.name)
         return persistent
     return src_dir
 
