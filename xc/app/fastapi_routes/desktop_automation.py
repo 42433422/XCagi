@@ -116,6 +116,46 @@ async def wechat_reception(body: dict[str, Any], request: Request):
     return await generate_reply(request, request_runtime_context(request), body)
 
 
+def _check_campus_desktop(request: Request) -> None:
+    from app.utils.deployment import is_desktop_mode
+
+    if not is_desktop_mode() or not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+        raise HTTPException(status_code=403, detail="仅限本机桌面端")
+
+
+@router.get("/wechat-outbox")
+async def wechat_outbox_claim(request: Request):
+    from app.application.desktop_consent import reception_level
+    from app.application.wechat_reception import campus_outbox_claim
+
+    _check_campus_desktop(request)
+    if await reception_level(request) < 5:
+        raise HTTPException(status_code=403, detail="自动回复需要 L5 或以上")
+    return await campus_outbox_claim(request_runtime_context(request))
+
+
+@router.post("/wechat-outbox/ack")
+async def wechat_outbox_ack(body: dict[str, Any], request: Request):
+    from app.application.desktop_consent import reception_level
+    from app.application.wechat_reception import campus_outbox_ack
+
+    _check_campus_desktop(request)
+    if await reception_level(request) < 5:
+        raise HTTPException(status_code=403, detail="自动回复需要 L5 或以上")
+    return await campus_outbox_ack(request_runtime_context(request), body)
+
+
+@router.post("/campus-sales")
+async def campus_sales_control(body: dict[str, Any], request: Request):
+    from app.application.desktop_consent import reception_level
+    from app.application.wechat_reception import campus_control
+
+    _check_campus_desktop(request)
+    if await reception_level(request) < 5:
+        raise HTTPException(status_code=403, detail="需要 L5 或以上")
+    return await campus_control(request, request_runtime_context(request), body)
+
+
 class LiveQuestion(BaseModel):
     question: str = Field(min_length=1, max_length=120)
     history: list[tuple[str, str]] = Field(default_factory=list, max_length=2)

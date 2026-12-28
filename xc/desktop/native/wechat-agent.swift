@@ -211,6 +211,72 @@ func resolveWindow(force: Bool = false) async throws -> (SCWindow, CGRect, pid_t
     return (scw, frame, pid)
 }
 
+func pixelRGB(_ cg: CGImage, _ x: Int, _ y: Int) -> (Int, Int, Int) {
+    guard let data = cg.dataProvider?.data else { return (0, 0, 0) }
+    let ptr = CFDataGetBytePtr(data)!
+    let bpp = cg.bitsPerPixel / 8
+    guard bpp >= 3, x >= 0, y >= 0, x < cg.width, y < cg.height else { return (0, 0, 0) }
+    let bgra = cg.bitmapInfo.contains(.byteOrder32Little)
+    let off = y * cg.bytesPerRow + x * bpp
+    return (Int(ptr[off + (bgra ? 2 : 0)]), Int(ptr[off + 1]), Int(ptr[off + (bgra ? 0 : 2)]))
+}
+
+/// 输入框顶边（点坐标）：从工具栏行上方沿水平边框线亮度（约34-75）向上扫描，兼容多行草稿向上扩展。
+func inputTopPoints(_ cg: CGImage, pointW: Double, pointH: Double, paneLeft: Double, paneRight: Double) -> Double {
+    let sx = Double(cg.width) / max(1.0, pointW)
+    let sy = Double(cg.height) / max(1.0, pointH)
+    var y = pointH - 85.0
+    let limit = pointH * 0.35
+    let xEnd = min(paneLeft + 320.0, paneRight - 40.0)
+    while y > limit {
+        var hits = 0
+        var total = 0
+        var x = paneLeft + 70.0
+        while x < xEnd {
+            let (r, g, b) = pixelRGB(cg, Int(x * sx), Int(y * sy))
+            let br = (r + g + b) / 3
+            if br >= 34 && br <= 75 { hits += 1 }
+            total += 1
+            x += 3.0
+        }
+        if total > 10 && Double(hits) / Double(total) > 0.65 {
+            return y
+        }
+        y -= 1.0
+    }
+    return pointH - 148.0
+}
+
+/// 绿色「发送」按钮中心（窗口相对点坐标）；输入框为空时按钮置灰返回 nil。
+func greenSendButtonRel(_ cg: CGImage, pointW: Double, pointH: Double, paneLeft: Double, paneRight: Double) -> CGPoint? {
+    let sx = Double(cg.width) / max(1.0, pointW)
+    let sy = Double(cg.height) / max(1.0, pointH)
+    var sumX = 0.0, sumY = 0.0, cnt = 0.0
+    var y = pointH * 0.80
+    let yMax = pointH * 0.96
+    let xStart = paneLeft + (paneRight - paneLeft) * 0.5
+    while y < yMax {
+        var x = xStart
+        while x < paneRight {
+            let (r, g, b) = pixelRGB(cg, Int(x * sx), Int(y * sy))
+            if g > 130 && r < 80 && (g - r) > 80 && g > b + 30 {
+                sumX += x
+                sumY += y
+                cnt += 1.0
+            }
+            x += 2.0
+        }
+        y += 2.0
+    }
+    guard cnt >= 12 else { return nil }
+    return CGPoint(x: sumX / cnt, y: sumY / cnt)
+}
+
+func moveMouseAway(_ frame: CGRect) {
+    let away = CGPoint(x: frame.origin.x + frame.width * 0.5, y: frame.origin.y + frame.height * 0.32)
+    CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .mouseMoved, mouseCursorPosition: away, mouseButton: .left)?.post(tap: .cghidEventTap)
+}
+
 func locateDialog() async throws -> (SCWindow, CGRect) {
     guard let app = wechatApp(), let frame = dialogAXFrame() else { throw fail("未找到搜索窗口") }
     let content = try await withTimeout(4) { try await SCShareableContent.current }
@@ -404,6 +470,11 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
             let itemsObj = (try JSONSerialization.jsonObject(with: JSONEncoder().encode(items))) as? [[String: Any]] ?? []
             var dict: [String: Any] = ["ok": true, "window": windowDict(frame), "width": frame.width, "height": frame.height, "items": itemsObj]
             if cropX <= 1 {
+                let pl = args.count >= 3 ? (Double(args[2]) ?? 430) : 430.0
+                let pr = args.count >= 4 ? (Double(args[3]) ?? min(frame.width - 20, pl + 420)) : min(frame.width - 20, 845)
+                dict["inputTop"] = inputTopPoints(cg, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr)
+            }
+            if cropX <= 1 {
                 let badges = findBadges(cg: cg, pointW: frame.width, pointH: frame.height, scale: Double(cg.width) / max(1, frame.width))
                 let bdata = try JSONEncoder().encode(badges)
                 dict["badges"] = (try JSONSerialization.jsonObject(with: bdata)) as? [[String: Any]] ?? []
@@ -476,31 +547,133 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
             usleep(200_000)
             if let old { pb.clearContents(); pb.setString(old, forType: .string) }
             return ["ok": true]
-        case "send":
-            guard args.count >= 3 else { return ["ok": false, "error": "缺少文本"] }
-            let (_, frame, pid) = try await resolveWindow()
+        case "clearInput":
+            let (win, frame, pid) = try await resolveWindow()
+            _ = win
             activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
-            let x = Double(args[0]) ?? 0, y = Double(args[1]) ?? 0
-            let text = args[2...].joined(separator: " ")
+            let x = Double(args.count > 0 ? args[0] : "637") ?? 637
+            let y = Double(args.count > 1 ? args[1] : "505") ?? 505
+            postClick(CGPoint(x: frame.origin.x + x, y: frame.origin.y + y))
+            usleep(200_000)
+            postKey(0, flags: .maskCommand)
+            usleep(80_000)
+            postKey(51)
+            usleep(120_000)
+            moveMouseAway(frame)
+            return ["ok": true]
+        case "openChat":
+            guard let target = args.first, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ["ok": false, "error": "缺少目标联系人"]
+            }
+            guard wechatApp() != nil else { return ["ok": false, "error": "微信未运行"] }
+            let (win, frame, pid) = try await resolveWindow()
+            _ = win
+            activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
             let pb = NSPasteboard.general
             let old = pb.string(forType: .string)
-            let pt = CGPoint(x: frame.origin.x + x, y: frame.origin.y + y)
-            postClick(pt)
-            usleep(140_000)
+            postKey(53)
+            usleep(250_000)
+            postClick(CGPoint(x: frame.origin.x + 150, y: frame.origin.y + 27))
+            usleep(750_000)
             postKey(0, flags: .maskCommand)
-            usleep(50_000)
-            pb.clearContents(); pb.setString(text, forType: .string)
-            usleep(70_000)
-            postKey(9, flags: .maskCommand)
-            usleep(180_000)
-            postKey(36)
-            usleep(200_000)
-            if let old { pb.clearContents(); pb.setString(old, forType: .string) }
-            // Move the cursor away so input hints/tooltips cannot be mistaken for chat messages.
-            let away = CGPoint(x: frame.origin.x + frame.width * 0.5, y: frame.origin.y + frame.height * 0.35)
-            CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .mouseMoved, mouseCursorPosition: away, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(80_000)
+            pb.clearContents(); pb.setString(target, forType: .string)
             usleep(60_000)
-            return ["ok": true]
+            postKey(9, flags: .maskCommand)
+            usleep(1_600_000)
+            var popFrame: CGRect? = nil
+            if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+                for w in list {
+                    guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
+                    guard let bdict = w[kCGWindowBounds as String] as? [String: Any] else { continue }
+                    guard let r = CGRect(dictionaryRepresentation: bdict as CFDictionary) else { continue }
+                    if r.width > 250 && r.width < 480 && r.height > 100 && abs(r.width - frame.width) > 5 && r.minY >= 0 {
+                        popFrame = r
+                        break
+                    }
+                }
+            }
+            if let pf = popFrame {
+                postClick(CGPoint(x: pf.minX + 140, y: pf.minY + 68))
+                usleep(1_400_000)
+            }
+            postKey(53)
+            usleep(450_000)
+            moveMouseAway(frame)
+            if let old { pb.clearContents(); pb.setString(old, forType: .string) }
+            return ["ok": true, "openedViaPopup": popFrame != nil]
+        case "sendFile":
+            guard args.count >= 5 else { return ["ok": false, "error": "sendFile 参数不足"] }
+            let (win, frame, pid) = try await resolveWindow()
+            _ = win
+            activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
+            let x = Double(args[0]) ?? 637, y = Double(args[1]) ?? 505
+            let pl = Double(args[2]) ?? 430
+            let pr = Double(args[3]) ?? min(frame.width - 20, 845)
+            let paths = Array(args[4...])
+            for p in paths where !FileManager.default.fileExists(atPath: p) {
+                return ["ok": false, "error": "文件不存在：\(p)"]
+            }
+            let pb = NSPasteboard.general
+            let old = pb.string(forType: .string)
+            pb.clearContents()
+            let urls = paths.map { NSURL(fileURLWithPath: $0) } as [NSPasteboardWriting]
+            pb.writeObjects(urls)
+            usleep(100_000)
+            postClick(CGPoint(x: frame.origin.x + x, y: frame.origin.y + y))
+            usleep(250_000)
+            postKey(9, flags: .maskCommand)
+            usleep(2_000_000)
+            let fallback = CGPoint(x: pr - 40, y: frame.height - 45)
+            var rel = fallback
+            if let scw = WindowCache.shared.scw, let cg = try? await capture(scw, frame: frame, rect: nil),
+               let btn = greenSendButtonRel(cg, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr) {
+                rel = btn
+            }
+            postClick(CGPoint(x: frame.origin.x + rel.x, y: frame.origin.y + rel.y))
+            usleep(2_000_000)
+            moveMouseAway(frame)
+            pb.clearContents()
+            if let old { pb.setString(old, forType: .string) }
+            return ["ok": true, "fileCount": paths.count]
+        case "send":
+            guard args.count >= 5 else { return ["ok": false, "error": "send 需要 x y paneLeft paneRight text"] }
+            let (win, frame, pid) = try await resolveWindow()
+            activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
+            let x = Double(args[0]) ?? 0, y = Double(args[1]) ?? 0
+            let pl = Double(args[2]) ?? 430, pr = Double(args[3]) ?? min(frame.width - 20, 845)
+            let text = args[4...].joined(separator: " ")
+            guard !text.isEmpty else { return ["ok": false, "error": "文本为空"] }
+            let pb = NSPasteboard.general
+            let old = pb.string(forType: .string)
+            postClick(CGPoint(x: frame.origin.x + x, y: frame.origin.y + y))
+            usleep(180_000)
+            postKey(0, flags: .maskCommand)
+            usleep(60_000)
+            postKey(51)
+            usleep(80_000)
+            pb.clearContents(); pb.setString(text, forType: .string)
+            usleep(80_000)
+            postKey(9, flags: .maskCommand)
+            let pasteWait = useconds_t(min(1_200_000, max(380_000, 350_000 + text.count * 2_500)))
+            usleep(pasteWait)
+            var rel = CGPoint(x: pr - 40, y: frame.height - 45)
+            if let cg = try? await capture(win, frame: frame, rect: nil) {
+                if let btn = greenSendButtonRel(cg, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr) {
+                    rel = btn
+                } else {
+                    usleep(450_000)
+                    if let cg2 = try? await capture(win, frame: frame, rect: nil),
+                       let btn2 = greenSendButtonRel(cg2, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr) {
+                        rel = btn2
+                    }
+                }
+            }
+            postClick(CGPoint(x: frame.origin.x + rel.x, y: frame.origin.y + rel.y))
+            usleep(1_000_000)
+            moveMouseAway(frame)
+            if let old { pb.clearContents(); pb.setString(old, forType: .string) }
+            return ["ok": true, "viaButton": true]
         case "key":
             let name = args.first ?? "esc"
             if name == "enter" { postKey(36) } else if name == "esc" { postKey(53) }
