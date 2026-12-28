@@ -15,7 +15,7 @@ from typing import Callable
 
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from xcagi_core import learning_snapshot, recovery_read_available
+from xcagi_core import dispatch_intervals, learning_snapshot, recovery_read_available
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
@@ -175,13 +175,14 @@ class AgentTaskDispatcher:
         self._run_repo = run_repository or get_agent_run_repository()
         assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._max_workers = max(1, int(max_workers or _configured_worker_count()))
-        self._poll_seconds = max(0.02, float(poll_seconds))
-        self._lease_seconds = max(3.0, float(lease_seconds))
-        self._heartbeat_seconds = min(
-            max(0.5, float(heartbeat_seconds)),
-            self._lease_seconds / 2,
+        (
+            self._poll_seconds,
+            self._lease_seconds,
+            self._heartbeat_seconds,
+            self._recovery_timeout_seconds,
+        ) = dispatch_intervals(
+            float(poll_seconds), float(lease_seconds), float(heartbeat_seconds), float(recovery_timeout_seconds)
         )
-        self._recovery_timeout_seconds = max(0.01, min(120.0, float(recovery_timeout_seconds)))
         self._orchestrator_factory = orchestrator_factory or (
             lambda repository: AgentOrchestrator(repository=repository)
         )
@@ -810,9 +811,8 @@ class AgentTaskDispatcher:
             WorkerLeaseLost,
         )
 
-        repository = self._run_repo
-        if isinstance(repository, SQLAlchemyAgentRunRepository):
-            repository = ClaimedRunRepository(repository, execution, owner_id)
+        durable = isinstance(self._run_repo, SQLAlchemyAgentRunRepository)
+        repository = ClaimedRunRepository(self._run_repo, execution, owner_id) if durable else self._run_repo
         error_code = ""
         state = "failed"
         abandon = False
@@ -825,7 +825,7 @@ class AgentTaskDispatcher:
             from app.node_role import company_platform_host
 
             preview = self._run_repo.get(execution.run_id)
-            if not same_execution_run(preview, execution):
+            if preview is None or not same_execution_run(preview, execution):
                 state, error_code = "unknown", "needs_verification"
                 return
             if company_platform_host():
@@ -835,33 +835,34 @@ class AgentTaskDispatcher:
                     company_control_session,
                 )
 
-                context = (preview.metadata.get("runtime_context") if preview else None) or {}
+                context = preview.metadata.get("runtime_context") or {}
                 try:
                     _bound_actor(context)
                 except AgentModAuthorizationError:
+                    authorized = False
+                else:
+                    authorized = company_control_session(context["_actor_authorization"])
+                if not authorized:
                     state, error_code = "blocked", "desktop_host_required"
                     return
-                if not company_control_session(context["_actor_authorization"]):
-                    state, error_code = "blocked", "desktop_host_required"
-                    return
-            if preview is not None and has_legacy_runtime_binding(preview):
+            if has_legacy_runtime_binding(preview):
                 # Never send an old runtime request to the generic step executor.
                 # Preserve its signed output and ledger for explicit reconciliation.
                 xiaox_run = True
                 state, error_code = "unknown", "needs_verification"
                 return
             orchestrator = self._orchestrator_factory(repository)
-            if preview is not None and preview.metadata.get("runtime_type") == "xiaox":
+            if preview.metadata.get("runtime_type") == "xiaox":
                 from app.infrastructure.xiaox.queued_runtime import execute_queued_runtime
 
                 xiaox_run = True
-                if not isinstance(self._run_repo, SQLAlchemyAgentRunRepository):
+                if not durable:
                     raise RuntimeError("queued Xiaox execution requires durable SQL storage")
                 with worker_claim_scope(self._run_repo, execution, owner_id):
                     result = execute_queued_runtime(self._run_repo, execution, owner_id)
                 state, error_code = xiaox_queue_outcome(result)
                 return
-            if preview is not None and cross_module_ready(preview):
+            if cross_module_ready(preview):
                 receipt = execute_claimed_cross_module(
                     orchestrator,
                     preview,
@@ -875,8 +876,7 @@ class AgentTaskDispatcher:
                 return
             scope = (
                 worker_claim_scope(self._run_repo, execution, owner_id)
-                if isinstance(self._run_repo, SQLAlchemyAgentRunRepository)
-                else nullcontext()
+                if durable else nullcontext()
             )
             with scope:
                 run = orchestrator.execute_dispatched_run(

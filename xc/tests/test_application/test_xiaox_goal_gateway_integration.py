@@ -1,6 +1,6 @@
 """Real CLI -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
 
-Only the upstream model and business data are synthetic. The pinned SDK/CLI,
+Only the upstream model and business data are synthetic. The pinned CLI,
 authorization, LangGraph action execution, SQL, original thread and billing run
 normally. This is protocol acceptance, not real-provider qualification or a
 measurement of the user's original exam.
@@ -9,9 +9,7 @@ measurement of the user's original exam.
 from __future__ import annotations
 
 import json
-import subprocess
 from contextlib import contextmanager
-from pathlib import Path
 
 import pytest
 from fastapi import FastAPI, Request
@@ -21,73 +19,21 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.agent_runtime import gateway
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
-from app.infrastructure.xiaox.policy import (
-    CODEX_VERSION,
-    ModelRoute,
-    RuntimeSettings,
-)
+from tests.fixtures import xiaox_http_runtime as fixture
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
-from tests.fixtures.xiaox_qualification import synthetic_qualification
-from tests.test_application.test_xiaox_gateway_integration import _events
 
 
-def _tool_target(tools, name):
-    for tool in tools:
-        if tool.get("type") == "function" and str(tool.get("name", "")).endswith(name):
-            return {"name": tool["name"]}
-        if tool.get("type") == "namespace":
-            for child in tool.get("tools", []):
-                if child.get("name") == name:
-                    return {"namespace": tool["name"], "name": child["name"]}
-    raise AssertionError(f"The real CLI did not discover controlled tool {name}")
-
-
-def _message(index, text):
-    return {
-        "type": "message",
-        "id": f"msg-goal-fixture-{index}",
-        "status": "completed",
-        "role": "assistant",
-        "phase": "final_answer",
-        "content": [{"type": "output_text", "text": text, "annotations": []}],
-    }
+def goal_message(index, text):
+    return fixture.message(index, text, prefix="msg-goal-fixture")
 
 
 @contextmanager
 def _pinned_runtime(upstream, tmp_path, monkeypatch):
-    pytest.importorskip("openai_codex")
-    cli = pytest.importorskip("codex_cli_bin")
-    binary = Path(cli.bundled_codex_path())
-    version = subprocess.run(
-        [str(binary), "--version"], capture_output=True, text=True, timeout=10, check=True
-    )
-    if CODEX_VERSION not in version.stdout.split():
-        pytest.skip("This integration requires the exact pinned CLI")
-
     with LocalRuntimeServer(upstream) as server:
-        route = ModelRoute(
-            base_url=server.url + "/v1",
-            model="goal-integration-fixture-model",
-            provider_id="goal-integration-fixture",
-            upstream_vendor="test-fixture",
-            api_key_env="XIAOX_GOAL_FIXTURE_KEY",
-            context_window=32000,
-            max_output_tokens=4000,
-        )
-        # Synthetic receipt for contract tests, never evidence of real route qualification.
-        qualification = tmp_path / "test-only-qualification.json"
-        qualification.write_text(
-            json.dumps(synthetic_qualification(route, qualification.parent)),
-            encoding="utf-8",
-        )
-        settings = RuntimeSettings(
-            engine="xiaox",
-            route=route,
-            runtime_root=tmp_path / "runtime",
-            codex_bin=str(binary),
-            qualification_file=qualification,
-            turn_timeout_seconds=45,
+        settings = fixture.cli_settings(
+            tmp_path, server.url, model="goal-integration-fixture-model",
+            provider_id="goal-integration-fixture", api_key_env="XIAOX_GOAL_FIXTURE_KEY",
         )
         monkeypatch.setattr(gateway, "runtime_settings", lambda: settings)
         yield settings
@@ -98,29 +44,18 @@ def _queued_host(actor, tmp_path, monkeypatch):
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
-    from app.infrastructure.billing import model_usage as ledger
     from app.infrastructure.xiaox import queued_runtime
 
-    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    monkeypatch.setenv("XIAOX_GOAL_FIXTURE_KEY", "synthetic-upstream-key")
+    repository, initial_balance, task_budget = fixture.cli_host(actor, tmp_path, monkeypatch)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
-    monkeypatch.setattr(gateway, "get_agent_run_repository", lambda: repository)
     monkeypatch.setattr(
         queued_runtime,
         "get_task_execution_repository",
         lambda: SQLAlchemyTaskExecutionRepository(session_factory=actor.factory),
     )
     monkeypatch.setattr(task_dispatcher, "notify_agent_task_dispatcher", lambda: None)
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
-    monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
-    monkeypatch.setenv("MODEL_USAGE_WALLET_REQUIRED", "1")
-    monkeypatch.setenv("XIAOX_GOAL_FIXTURE_KEY", "synthetic-upstream-key")
-    monkeypatch.setattr(
-        "app.infrastructure.llm.model_admission.admit_model_call", lambda *args, **kwargs: None
-    )
-    initial_balance = 100
-    task_budget = 96
-    ledger.set_model_wallet_balance(str(actor.user_id), initial_balance)
     return repository, queue, initial_balance, task_budget
 
 
@@ -135,9 +70,8 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     from app.db.models import Product
     from app.infrastructure.billing import model_usage as ledger
     from app.infrastructure.tenant_scope import tenant_scope
-    from tests.fixtures.xiaox_http_runtime import seed_pre_receipt_job
 
-    seed_pre_receipt_job(monkeypatch)  # Restore an in-flight independent review.
+    fixture.seed_pre_receipt_job(monkeypatch)  # Restore an in-flight independent review.
     actor = trusted_actor(permissions=["product.view"])
     with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
         db.add_all(Product(name=name, model_number=name) for name in ("first", "second"))
@@ -208,10 +142,8 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             assert body["stream"] is True
             cite_review_sources(content, prompt["source_batch"])
             index = f"review-{verify_count}"
-            item = _message(index, json.dumps(content, ensure_ascii=False))
-            return StreamingResponse(
-                iter(_events(index, item, body["model"])), media_type="text/event-stream"
-            )
+            item = goal_message(index, json.dumps(content, ensure_ascii=False))
+            return fixture.model_stream(index, item, body["model"])
         assert body.get("stream") is True
         stream_count += 1
         index = stream_count
@@ -251,23 +183,14 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             if index == 5:
                 expected.append(("products", "query", "second"))
             assert dispatched == expected
-            item = _message(
+            item = goal_message(
                 index, "已查询 first。" if index == 3 else "已按顺序查询 first 和 second。"
             )
-            return StreamingResponse(
-                iter(_events(index, item, body["model"])), media_type="text/event-stream"
-            )
-        item = {
-            "type": "function_call",
-            "id": f"fc-goal-fixture-{index}",
-            "call_id": f"call-goal-fixture-{index}",
-            **_tool_target(body["tools"], action),
-            "arguments": json.dumps(params),
-            "status": "completed",
-        }
-        return StreamingResponse(
-            iter(_events(index, item, body["model"])), media_type="text/event-stream"
+            return fixture.model_stream(index, item, body["model"])
+        item = fixture.function_call(
+            f"goal-fixture-{index}", fixture.tool_target(body["tools"], action), json.dumps(params)
         )
+        return fixture.model_stream(index, item, body["model"])
 
     with _pinned_runtime(upstream, tmp_path, monkeypatch) as settings:
         route = settings.route
@@ -367,20 +290,15 @@ def test_original_greeting_after_worker_reconnect(
         body = await request.json()
         requests.append(body)
         if body.get("tools") == []:
-            from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 
             prompt = json.loads(body["input"][1]["content"])
             assert prompt["task"] == "verify_runtime_goal"
             assert prompt["original_request"]["text"] == "你好"
             assert response in json.dumps(prompt, ensure_ascii=False)
-            review = fixture_goal_review(prompt, kind="reply")
-            item = _message(2, json.dumps(review, ensure_ascii=False))
-            return StreamingResponse(
-                iter(_events(2, item, body["model"])), media_type="text/event-stream"
-            )
-        return StreamingResponse(
-            iter(_events(1, _message(1, response), body["model"])), media_type="text/event-stream"
-        )
+            review = fixture.fixture_goal_review(prompt, kind="reply")
+            item = goal_message(2, json.dumps(review, ensure_ascii=False))
+            return fixture.model_stream(2, item, body["model"])
+        return fixture.model_stream(1, goal_message(1, response), body["model"])
 
     with _pinned_runtime(upstream, tmp_path, monkeypatch):
         result = run_runtime_chat(

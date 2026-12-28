@@ -14,6 +14,7 @@ from app.application.agent_orchestrator.run_models import (
     tool_call_from_dict,
 )
 from app.application.agent_orchestrator.trace_payloads import project_call_receipts
+from tests.fixtures.xiaox_posix_runtime import cli_protocol as cli_protocol
 
 
 def _run():
@@ -433,25 +434,29 @@ def test_unknown_native_identity_and_usage_are_not_fabricated_from_requested_mod
     assert observation["llm_trace"]["status"] == "unknown"
 
 
-def test_compression_counts_native_statusless_items_without_inventing_tokens_or_model_calls():
-    from openai_codex.generated.v2_all import ContextCompactionThreadItem
-
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
-    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
-
+@pytest.fixture
+def compaction_event(cli_protocol):
+    variant, = (
+        item for item in cli_protocol["ThreadItem"]["oneOf"]
+        if item["properties"]["type"]["enum"] == ["contextCompaction"]
+    )
+    item = {"id": "one", "type": "contextCompaction"}
+    assert set(item) == set(variant["required"])
+    assert "status" not in variant["properties"]
     run = _run()
     metadata = {"generation": 1, "thread_id": "thread"}
     run.metadata["xiaox_runtime"] = metadata
-    item = ContextCompactionThreadItem(id="one", type="contextCompaction").model_dump(
-        by_alias=True, mode="json"
-    )
-    assert "status" not in item
-    event = {
-        "method": "item/completed",
-        "thread_id": "thread",
-        "turn_id": "turn",
-        "payload": {"item": item},
-    }
+    return run, metadata, {"thread_id": "thread", "turn_id": "turn", "payload": {"item": item}}
+
+
+def test_compression_counts_native_statusless_items_without_inventing_tokens_or_model_calls(
+    compaction_event,
+):
+    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
+    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
+
+    run, metadata, event = compaction_event
+    event["method"] = "item/completed"
     reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
     with pytest.raises(RuntimeEventUnchanged):
         reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
@@ -470,19 +475,11 @@ def test_compression_counts_native_statusless_items_without_inventing_tokens_or_
 
 
 @pytest.mark.parametrize("turn_state", [None, "failed", "interrupted", "completed"])
-def test_started_compaction_without_completion_keeps_its_unknown_outcome(turn_state):
-    from openai_codex.generated.v2_all import ContextCompactionThreadItem
-
+def test_started_compaction_without_completion_keeps_its_unknown_outcome(turn_state, compaction_event):
     from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
     from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
 
-    run = _run()
-    metadata = {"generation": 1, "thread_id": "thread"}
-    run.metadata["xiaox_runtime"] = metadata
-    item = ContextCompactionThreadItem(id="one", type="contextCompaction").model_dump(
-        by_alias=True, mode="json"
-    )
-    event = {"thread_id": "thread", "turn_id": "turn", "payload": {"item": item}}
+    run, metadata, event = compaction_event
     reduce_runtime_event(
         run, metadata, {**event, "method": "item/started"}, generation=1, host_attempt=1
     )

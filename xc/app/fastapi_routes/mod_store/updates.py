@@ -80,9 +80,14 @@ class UpdateCoordinator:
                 activate=True,
                 download_path=download_path,
                 expected_sha256=update["package_sha256"],
+                owner_scope=owner,
             )
         return await self._install(
-            pkg_id, update["new_version"], activate=True, expected_sha256=update["package_sha256"]
+            pkg_id,
+            update["new_version"],
+            activate=True,
+            expected_sha256=update["package_sha256"],
+            owner_scope=owner,
         )
 
     async def discover(self, request: Request) -> ModStoreUpdatesResponse:

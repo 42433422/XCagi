@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import threading
-import time
+from functools import partial
 
 import pytest
 
-from app.application.agent_orchestrator import AgentOrchestrator, InMemoryAgentRunRepository
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
-from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
-from app.application.agent_orchestrator.task_execution_repository import (
-    InMemoryTaskExecutionRepository,
-)
-from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
 from tests.fixtures import dispatcher_scenarios as scenarios
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_agent_task_admission import (
@@ -26,189 +19,26 @@ def actor(trusted_actor):
     return trusted_actor()
 
 
-def _queued_run(actor, task_id: str, *, idempotent: bool = True) -> AgentRun:
-    run = AgentRun(user_id=str(actor.user_id), message=task_id, status="queued")
-    run.metadata["runtime_context"] = dict(actor.context)
-    run.metadata["task_context"] = {"task_id": task_id, "attempt": 1}
-    run.steps.append(
-        AgentStep(
-            node_id="query",
-            tool_id="business_db",
-            action="read",
-            params={"entity": "customers", "keyword": task_id},
-            risk="low" if idempotent else "high",
-            idempotent=idempotent,
-        )
-    )
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id=task_id,
-            intent="customers_query",
-            nodes=[
-                WorkflowNode(
-                    node_id="query",
-                    tool_id="business_db",
-                    action="read",
-                    params={"entity": "customers", "keyword": task_id},
-                    risk="low",
-                    idempotent=True,
-                )
-            ],
-        )
-    )
-    return run
-
-
-class _ConcurrentExecutor:
-    def __init__(self) -> None:
-        self.release = threading.Event()
-        self.two_started = threading.Event()
-        self._lock = threading.Lock()
-        self.active = 0
-        self.max_active = 0
-        self.contexts: list[dict[str, object]] = []
-
-    def execute(self, _step, *, runtime_context):
-        with self._lock:
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-            self.contexts.append(dict(runtime_context))
-            if self.active == 2:
-                self.two_started.set()
-        self.release.wait(timeout=3)
-        with self._lock:
-            self.active -= 1
-        return {"success": True, "data": []}
-
-
-def _stub_recovery_scans(monkeypatch, first):
-    delivered = threading.Event()
-    counts = dict.fromkeys(("goal", "verification", "outcome", "xiaox", "delivery"), 0)
-    scans = (
-        ("goal", "agent_runtime.goal_verification_task", "enqueue_pending_goal_verifications"),
-        (
-            "verification",
-            "agent_orchestrator.verification_recovery",
-            "reconcile_pending_verifications",
-        ),
-        ("outcome", "enterprise_cognition.outcomes", "reconcile_pending_outcomes"),
-        ("xiaox", None, "resume_ready_xiaox_runs"),
-        ("delivery", "ai_chat.queued_chat_delivery", "reconcile_pending_chat_replies"),
-    )
-    for name, module, function in scans:
-
-        def observe(*, _name=name, **kwargs):
-            counts[_name] += 1
-            if _name == "goal":
-                first(**kwargs)
-            if _name == "delivery":
-                delivered.set()
-            return 0
-
-        prefix = (
-            f"app.application.{module}" if module else "app.infrastructure.xiaox.receipt_projection"
-        )
-        monkeypatch.setattr(f"{prefix}.{function}", observe)
-    return (delivered, counts)
+_queued_run = partial(scenarios.queued_run, include_keyword=True)
 
 
 @pytest.mark.parametrize("open_effect", [False, True])
 @pytest.mark.parametrize("fault", [AssertionError, TimeoutError])
 def test_worker_assertion_persists_matching_run_task_and_queue(monkeypatch, actor, open_effect, fault):
-    repository = InMemoryAgentRunRepository()
-    queue = InMemoryTaskExecutionRepository()
-    run = _queued_run(actor, "worker-assertion")
-    repository.save(run)
-    queue.enqueue(run)
-    claim = queue.claim("worker", lease_seconds=30)
-
-    def fail_before_tool(*_args, **_kwargs):
-        if open_effect:
-            assert queue.mark_open_effect(
-                run.run_id, "external", owner_id="worker", execution_count=claim.execution_count
-            )
-        raise fault("workflow initialization failed")
-
-    monkeypatch.setattr(AgentOrchestrator, "_execute_ready_steps", fail_before_tool)
-    AgentTaskDispatcher(execution_repository=queue, run_repository=repository)._execute_claim(
-        claim, "worker"
-    )
-    saved = repository.get(run.run_id)
-    task = repository.get_task(user_id=run.user_id, task_id="worker-assertion")
-    execution = queue.get(run.run_id)
-    assert saved.status == task.status == ("blocked" if open_effect else "failed")
-    assert execution.state == ("unknown" if open_effect else "failed")
-    assert execution.last_error_code == (
-        "needs_verification" if open_effect else "worker_execution_failed"
-    )
-    assert bool(saved.metadata.get("non_retryable")) is open_effect
-    assert not saved.tool_calls
-    assert queue.claim("another-worker", lease_seconds=30) is None
+    scenarios.check_worker_failure(_queued_run, monkeypatch, actor, open_effect, fault)
 
 
-@pytest.mark.parametrize(
-    "status, tool, output, expected",
-    [
-        ("paused", "products", {}, "paused"),
-        ("blocked", "products", {}, "blocked"),
-        ("waiting_user", "clarify", {}, "waiting_input"),
-        ("waiting_user", "products", {}, "waiting_approval"),
-        ("completed", "products", {"success": True, "pending_approval": True}, "waiting_approval"),
-        ("completed", "products", {"success": True, "requires_token": True}, "waiting_auth"),
-        ("completed", "products", {"success": True, "outcome_unknown": True}, "unknown"),
-        ("running", "products", {}, "unknown"),
-    ],
-)
+@scenarios.worker_yield_cases()
 def test_worker_yield_preserves_unfinished_receipts(actor, status, tool, output, expected):
     scenarios.check_worker_yield_preserves_unfinished_receipts(_queued_run, actor, status, tool, output, expected)
 
 
-@pytest.mark.parametrize(
-    "state",
-    ["waiting_approval", "waiting_auth", "waiting_input", "unknown", "timeout", "timed_out"],
-)
+@scenarios.accepted_wait_cases()
 def test_real_step_preserves_accepted_wait_without_inventing_unknown(actor, state):
     scenarios.check_real_step_preserves_accepted_wait_without_inventing_unknown(_queued_run, actor, state)
 
 
-@pytest.mark.parametrize(
-    ("receipt", "expected"),
-    [
-        ({"execution_state": "paused"}, ("paused", "")),
-        ({"execution_state": "blocked"}, ("blocked", "")),
-        (
-            {"execution_state": "blocked", "error_code": "runtime_policy_blocked"},
-            ("blocked", "runtime_policy_blocked"),
-        ),
-        (
-            {"execution_state": "blocked", "error_code": "owner_changed"},
-            ("blocked", "owner_changed"),
-        ),
-        ({"execution_state": "waiting_user", "needs_user_input": True}, ("waiting_input", "")),
-        ({"execution_state": "waiting_user", "requires_token": True}, ("waiting_auth", "")),
-        ({"execution_state": "waiting_user", "pending_approval": True}, ("waiting_approval", "")),
-        ({"execution_state": "waiting_input"}, ("waiting_input", "")),
-        ({"execution_state": "waiting_auth"}, ("waiting_auth", "")),
-        ({"execution_state": "waiting_approval"}, ("waiting_approval", "")),
-        ({"execution_state": "running"}, ("waiting_approval", "")),
-        ({"execution_state": "cancelled"}, ("cancelled", "")),
-        ({"execution_state": "rejected"}, ("rejected", "")),
-        ({"execution_state": "unknown"}, ("unknown", "needs_verification")),
-        ({"execution_state": "partial"}, ("unknown", "needs_verification")),
-        (
-            {"execution_state": "blocked", "reconciliation_required": True},
-            ("unknown", "needs_verification"),
-        ),
-        ({"execution_state": "completed", "ok": False}, ("unknown", "needs_verification")),
-        (
-            {"execution_state": "completed", "ok": True, "reconciliation_required": True},
-            ("unknown", "needs_verification"),
-        ),
-        ({"execution_state": "completed", "ok": True}, ("succeeded", "")),
-        ({"execution_state": "failed", "error_code": "model_error"}, ("failed", "model_error")),
-        ({"execution_state": "unexpected"}, ("unknown", "needs_verification")),
-    ],
-)
+@scenarios.xiaox_queue_cases()
 def test_xiaox_queue_outcome_preserves_receipt_state(receipt, expected):
     scenarios.check_xiaox_queue_outcome_preserves_receipt_state(receipt, expected)
 

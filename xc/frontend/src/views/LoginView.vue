@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { authApi } from '@/api/auth'
@@ -76,10 +76,18 @@ const {
 } = actions
 const { completeLoginSuccess } = session
 
+const appVersion = ref('')
+
 let loginViewActive = true
 
 onMounted(async () => {
   applySavedLoginPreferences()
+  try {
+    const identity = await window.xcagiDesktop?.getAppIdentity?.()
+    if (loginViewActive && identity?.version) appVersion.value = String(identity.version).replace(/^v/i, '')
+  } catch {
+    appVersion.value = ''
+  }
   const sku = await fetchProductSku()
   if (!loginViewActive) return
   productSku.value = sku
@@ -212,8 +220,16 @@ onUnmounted(() => {
             </div>
 
             <label v-if="accountKind === 'enterprise' && loginMode !== 'offline'" class="login-field">
-              <span class="login-label">企业邀请码（使用方案码登录将自动安装已授权模块）</span>
-              <input id="lv-invitation-code" v-model.trim="invitationCode" type="password" class="login-input" autocomplete="off" :disabled="loading" />
+              <span class="login-label">{{ $t('login.invitationCodeLabel') }}</span>
+              <input
+                id="lv-invitation-code"
+                v-model.trim="invitationCode"
+                type="password"
+                class="login-input"
+                autocomplete="off"
+                :placeholder="$t('login.invitationCodePlaceholder')"
+                :disabled="loading"
+              />
             </label>
             <div v-if="loginMode !== 'offline'" class="login-options" role="group" :aria-label="$t('login.loginOptions')">
               <label class="login-option">
@@ -301,6 +317,8 @@ onUnmounted(() => {
           <span class="login-footer-sep" aria-hidden="true">·</span>
           <router-link :to="loginHelpRoute">{{ $t('login.help') }}</router-link>
         </footer>
+
+        <p v-if="appVersion" class="login-version" data-testid="login-version">{{ $t('login.appVersion', { version: appVersion }) }}</p>
 
         <div v-if="showAdminEntry" class="login-admin-entry">
           <button type="button" class="login-admin-link" :disabled="loading" @click="selectAdminLogin">

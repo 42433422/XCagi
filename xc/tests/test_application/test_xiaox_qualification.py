@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from app.infrastructure.xiaox import qualification as qualification
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import QUALIFICATION_CHECKS, ModelRoute, RuntimeSettings
-from tests.test_application.test_xiaox_gateway_integration import _events
+from tests.fixtures import xiaox_http_runtime as fixture
 
 
 def route(**kwargs):
@@ -34,16 +34,36 @@ def route(**kwargs):
     )
 
 
-def message(index=1):
+def _probe_request(monkeypatch, bound, probe, respond, *, check_denied=False, isolated=False):
+    fixture.mock_provider(monkeypatch, respond)
+    token, mcp, text = ("model", "mcp", "isolated probe") if isolated else (
+        "model-token", "mcp-token", "probe"
+    )
+
+    async def run():
+        app = qualification._probe_app(bound, probe, token, mcp)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test"
+        ) as client:
+            if check_denied:
+                denied = await client.post("/v1/responses", json={"stream": True})
+                assert denied.status_code == 401 and probe.models == []
+            return await client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"stream": True, "model": bound.model, "input": text, "tools": []},
+            )
+
+    return asyncio.run(run())
+
+
+def _recovery(thread, compact):
     return {
-        "type": "message",
-        "id": f"message-{index}",
-        "status": "completed",
-        "role": "assistant",
-        "phase": "final_answer",
-        "content": [
-            {"type": "output_text", "text": "Fixture receipt verified.", "annotations": []}
-        ],
+        "thread_id": thread,
+        "resumed_thread_id": thread,
+        "compaction": {"thread_id": thread, "turn_id": compact},
+        "first_process_id": 1,
+        "second_process_id": 2,
     }
 
 
@@ -85,8 +105,9 @@ def test_model_egress_denies_before_any_connection_and_pins_route(monkeypatch):
 
 @pytest.mark.parametrize("failure", ["connect", "read"])
 async def test_gateway_reconnect_only_before_sending_model_post(monkeypatch, failure):
-    import httpcore
     from unittest.mock import AsyncMock
+
+    import httpcore
 
     transport = qualification.IndependentModelTransport(route())
     stream = httpcore.AsyncMockStream([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
@@ -155,13 +176,7 @@ def test_probe_call_ledger_limit_cannot_hide_later_replay(tmp_path, overflow):
         # The replay lies after the bounded prefix; merely inspecting its calls
         # would falsely see only the two legitimate writes and their successful reads.
         assert not probe.invoke("execute_action", first)["success"]
-    probe.recovery = {
-        "thread_id": "thread-fixture",
-        "resumed_thread_id": "thread-fixture",
-        "compaction": {"thread_id": "thread-fixture", "turn_id": "compact-fixture"},
-        "first_process_id": 1,
-        "second_process_id": 2,
-    }
+    probe.recovery = _recovery("thread-fixture", "compact-fixture")
     snapshot = probe.snapshot()
     assert snapshot["calls_complete"] is (not overflow)
     assert len(snapshot["calls"]) == qualification._MAX_PROBE_CALLS + int(overflow)
@@ -182,13 +197,7 @@ def test_single_step_readback_after_restart_cannot_prove_multistep_continuation(
     assert probe.invoke("task_evidence", first)["verified"]
     probe.phase = "resumed"
     assert probe.invoke("task_evidence", first)["verified"]
-    probe.recovery = {
-        "thread_id": "same-thread",
-        "resumed_thread_id": "same-thread",
-        "compaction": {"thread_id": "same-thread", "turn_id": "compact"},
-        "first_process_id": 1,
-        "second_process_id": 2,
-    }
+    probe.recovery = _recovery("same-thread", "compact")
     checks = qualification._checks(probe, route())
     assert checks["multi_step_restart_continuation"] == "FAIL"
     assert checks["business_receipt_verified"] == "FAIL"
@@ -262,20 +271,13 @@ def test_failed_upstream_evidence_never_releases_tool_output(tmp_path, monkeypat
         headers.append(("x-litellm-attempted-retries", "0"))
     if defect == "fallback":
         headers[-1] = ("x-litellm-attempted-fallbacks", "1")
-    values = _events(1, message(), "wrong-model" if defect == "model" else route().model)
+    values = fixture.model_events(1, fixture.message(), "wrong-model" if defect == "model" else route().model)
     if defect == "truncated":
         values.pop()
     if defect == "usage":
         value = json.loads(values[-1].decode()[6:])
         value["response"]["usage"] = {"input_tokens": -1, "output_tokens": 2}
         values[-1] = ("data: " + json.dumps(value) + "\n\n").encode()
-    original = qualification.IndependentModelTransport
-
-    class FixtureGuard(original):
-        def __init__(self, route):
-            super().__init__(route)
-            self._http = httpx.MockTransport(respond)
-
     def respond(request):
         if defect == "connect":
             raise httpx.ConnectError("private fixture transport detail", request=request)
@@ -284,29 +286,9 @@ def test_failed_upstream_evidence_never_releases_tool_output(tmp_path, monkeypat
         status = defect if isinstance(defect, int) else 200
         return httpx.Response(status, headers=headers, content=b"".join(values))
 
-    monkeypatch.setattr(qualification, "IndependentModelTransport", FixtureGuard)
-
-    async def run():
-        app = qualification._probe_app(bound, probe, "model-token", "mcp-token")
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app), base_url="http://test"
-        ) as client:
-            denied = await client.post("/v1/responses", json={"stream": True})
-            assert denied.status_code == 401 and probe.models == []
-            response = await client.post(
-                "/v1/responses",
-                headers={"Authorization": "Bearer model-token"},
-                json={
-                    "stream": True,
-                    "model": route().model,
-                    "input": "probe",
-                    "tools": [],
-                },
-            )
-            assert response.status_code == 502
-            assert "response.output_item" not in response.text
-
-    asyncio.run(run())
+    response = _probe_request(monkeypatch, bound, probe, respond, check_denied=True)
+    assert response.status_code == 502
+    assert "response.output_item" not in response.text
     assert probe.network == {
         "scope": "host_model_egress",
         "denied_before_connect": True,
@@ -324,6 +306,24 @@ def test_failed_upstream_evidence_never_releases_tool_output(tmp_path, monkeypat
     assert probe.snapshot()["calls"] == []
 
 
+def _billing(bound, client_id, hold, usage):
+    byok = bound.key_source == "user_override"
+    return {
+        "schema": "xcmax.responses-billing.v1",
+        "provider": bound.provider_id,
+        "model": "source-model",
+        "key_source": bound.key_source,
+        "config_revision": bound.config_revision,
+        "client_request_id": client_id,
+        "request_id": "attempt-1",
+        "hold_no": hold,
+        "billed": not byok,
+        "charge_amount": "0.00" if byok else "0.10",
+        "billing_status": "byok" if byok else "settled",
+        "usage": usage,
+    }
+
+
 @pytest.mark.parametrize("key_source", ["platform", "user_override"])
 def test_market_receipt_binds_actual_identity_usage_and_settlement(key_source):
     bound = route(
@@ -334,24 +334,8 @@ def test_market_receipt_binds_actual_identity_usage_and_settlement(key_source):
         config_revision="revision-one",
         key_source=key_source,
     )
-    byok = key_source == "user_override"
-    response = {
-        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
-        "xcagi": {
-            "schema": "xcmax.responses-billing.v1",
-            "provider": bound.provider_id,
-            "model": "source-model",
-            "key_source": key_source,
-            "config_revision": bound.config_revision,
-            "client_request_id": "client-1",
-            "request_id": "attempt-1",
-            "hold_no": "hold-1",
-            "billed": not byok,
-            "charge_amount": "0.00" if byok else "0.10",
-            "billing_status": "byok" if byok else "settled",
-            "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
-        },
-    }
+    usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    response = {"usage": usage, "xcagi": _billing(bound, "client-1", "hold-1", dict(usage))}
     assert qualification._market_receipt(response, bound, "client-1")["request_id"] == "attempt-1"
     for key, invalid in (
         ("config_revision", "stale"),
@@ -479,23 +463,12 @@ def test_market_direct_counter_proof_does_not_fabricate_litellm_headers(
     )
 
     def respond(request):
-        events = _events(1, message(), bound.response_model)
+        events = fixture.model_events(1, fixture.message(), bound.response_model)
         terminal = json.loads(events[-1].decode()[6:])
         result = terminal["response"]
-        result["xcagi"] = {
-            "schema": "xcmax.responses-billing.v1",
-            "provider": provider,
-            "model": "source-model",
-            "config_revision": bound.config_revision,
-            "key_source": bound.key_source,
-            "client_request_id": request.headers["idempotency-key"],
-            "request_id": "attempt-1",
-            "hold_no": "byok-attempt-1",
-            "billed": False,
-            "billing_status": "byok",
-            "charge_amount": "0.00",
-            "usage": result["usage"],
-        }
+        result["xcagi"] = _billing(
+            bound, request.headers["idempotency-key"], "byok-attempt-1", result["usage"]
+        )
         events[-1] = ("data: " + json.dumps(terminal) + "\n\n").encode()
         return httpx.Response(
             200,
@@ -507,44 +480,13 @@ def test_market_direct_counter_proof_does_not_fabricate_litellm_headers(
             },
         )
 
-    original = qualification.IndependentModelTransport
-
-    class FixtureGuard(original):
-        def __init__(self, route):
-            super().__init__(route)
-            self._http = httpx.MockTransport(respond)
-
-    monkeypatch.setattr(qualification, "IndependentModelTransport", FixtureGuard)
-
-    async def run():
-        app = qualification._probe_app(bound, probe, "model-token", "mcp-token")
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app), base_url="http://test"
-        ) as client:
-            return await client.post(
-                "/v1/responses",
-                headers={"Authorization": "Bearer model-token"},
-                json={"stream": True, "model": bound.model, "input": "probe", "tools": []},
-            )
-
-    response = asyncio.run(run())
+    response = _probe_request(monkeypatch, bound, probe, respond)
     assert response.status_code == (200 if provider == "deepseek" else 502)
     assert probe.models[0]["completed"] is (provider == "deepseek")
     if provider == "deepseek":
         assert probe.models[0]["billing"]["billing_status"] == "byok"
     else:
         assert probe.error_code == "runtime_upstream_attempts_unverified"
-
-
-def _tool_target(tools, name):
-    for tool in tools:
-        if tool.get("type") == "function" and tool.get("name") == "mcp__xcmax__" + name:
-            return {"name": tool["name"]}
-        if tool.get("type") == "namespace" and any(
-            item.get("name") == name for item in tool.get("tools", [])
-        ):
-            return {"namespace": tool["name"], "name": name}
-    raise AssertionError("Pinned CLI did not expose the isolated qualification MCP tool")
 
 
 @pytest.mark.parametrize(
@@ -555,8 +497,6 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
     tmp_path, maximum, budget, extra_reads, schema_expected
 ):
     """Real 0.171 CLI/MCP/SQLite, synthetic model; no qualification is published."""
-    pytest.importorskip("openai_codex")
-    pytest.importorskip("codex_cli_bin")
     qualification.verify_installation()
     probe = probe_at(tmp_path)
     upstream, calls = FastAPI(), []
@@ -570,25 +510,20 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         if budget >= 9 and index in {5, 6, 7} and isinstance(schema, dict):
             # Observed on MiniMax, MiMo and Kimi: a schema on the continuation
             # turn can make the model emit its final JSON before pending tools.
-            item = message(index)
+            item = fixture.message(index)
             item["content"][0]["text"] = json.dumps({"nonce": probe.nonce, "completed": True})
         elif index in {1, 2, 5, 6, 7} or 8 <= index < 8 + extra_reads:
             name = "execute_action" if index in (1, 6) else "task_evidence"
-            item = {
-                "type": "function_call",
-                "id": f"fc-{index}",
-                "call_id": f"call-{index}",
-                **_tool_target(body["tools"], name),
-                "arguments": json.dumps({"nonce": probe.nonce, "step": 1 if index < 6 else 2}),
-                "status": "completed",
-            }
+            item = fixture.function_call(
+                index, fixture.tool_target(body["tools"], name, exact=True),
+                json.dumps({"nonce": probe.nonce, "step": 1 if index < 6 else 2}),
+            )
         else:
-            item = message(index)
+            item = fixture.message(index)
             if isinstance(schema, dict):
                 item["content"][0]["text"] = json.dumps({"nonce": probe.nonce, "completed": True})
-        return StreamingResponse(
-            iter(_events(index, item, body["model"])),
-            media_type="text/event-stream",
+        return fixture.model_stream(
+            index, item, body["model"],
             headers={"x-litellm-attempted-retries": "0", "x-litellm-attempted-fallbacks": "0"},
         )
 
@@ -742,28 +677,8 @@ def test_dispatched_market_probe_keeps_original_receipt_on_uncertain_transport(
             raise httpx.ConnectError("fixture", request=request)
         raise httpx.ReadTimeout("fixture", request=request)
 
-    original = qualification.IndependentModelTransport
-
-    class Guard(original):
-        def __init__(self, selected):
-            super().__init__(selected)
-            self._http = httpx.MockTransport(respond)
-
-    monkeypatch.setattr(qualification, "IndependentModelTransport", Guard)
-
-    async def run():
-        app = qualification._probe_app(bound, probe, "model", "mcp")
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app), base_url="http://test"
-        ) as client:
-            response = await client.post(
-                "/v1/responses",
-                headers={"Authorization": "Bearer model"},
-                json={"stream": True, "model": bound.model, "input": "isolated probe", "tools": []},
-            )
-            assert response.status_code == 502
-
-    asyncio.run(run())
+    response = _probe_request(monkeypatch, bound, probe, respond, isolated=True)
+    assert response.status_code == 502
     assert len(sent) == 1  # Never retry a potentially billed POST.
     if failure != "deadline":
         assert sent[0].extensions["timeout"]["read"] > 60

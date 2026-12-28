@@ -71,7 +71,7 @@ def test_each_installed_start_runs_real_cli_before_migration(monkeypatch, capsys
     verify = transport.verify_packaged_runtime
 
     def probe():
-        verify()  # Real pinned SDK/CLI initialization; no provider or model call.
+        verify()  # Real pinned RPC/CLI initialization; no provider or model call.
         startup[0].append("runtime")
 
     monkeypatch.setattr(transport, "verify_packaged_runtime", probe)

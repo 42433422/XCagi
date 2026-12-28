@@ -4,13 +4,20 @@ import json
 
 import pytest
 
+from app.application.ai_chat.queued_chat_delivery import (
+    queued_delivery_status,
+    reconcile_pending_chat_replies,
+)
+from app.db.models import AIConversation
+from app.db.models.agent import AgentRunRecord
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_xiaox_chat_delivery import (
     assert_only_delivery_changed,
-    delivery_offline,
+    chat_history,
     delivery_receipt,
     queue_chat,
+    queue_undelivered_chat,
 )
 
 BAD_RESULTS = {
@@ -54,16 +61,9 @@ def damage_result(payload, damage):
 )
 def test_recent_damaged_turn_does_not_block_original_reply(runtime_entry, monkeypatch, damage):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.ai_chat.queued_chat_delivery import reconcile_pending_chat_replies
-    from app.db.models import AIConversation
-    from app.db.models.agent import AgentRunRecord
-    from app.domain.shared_services.conversation_service import ConversationService
 
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch)
     with state.actor.factory.begin() as db:
         original = db.get(AgentRunRecord, run.run_id)
         payload = json.loads(original.payload_json)
@@ -121,16 +121,8 @@ def test_recent_damaged_turn_does_not_block_original_reply(runtime_entry, monkey
 
 @pytest.mark.parametrize("damage", DAMAGE_CASES)
 def test_history_keeps_damaged_original_until_repaired(runtime_entry, monkeypatch, damage):
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.db.models.agent import AgentRunRecord
-    from app.domain.shared_services.conversation_service import ConversationService
-    from app.infrastructure.tenant_scope import tenant_scope
-
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch)
     with state.actor.factory.begin() as db:
         row = db.get(AgentRunRecord, run.run_id)
         original = row.payload_json
@@ -145,13 +137,7 @@ def test_history_keeps_damaged_original_until_repaired(runtime_entry, monkeypatc
         damaged = row.payload_json = json.dumps(payload)
 
     def read():
-        with tenant_scope(state.actor.tenant_id):
-            page = TaskConversationStore().get_history(
-                session_id=context["conversation_id"],
-                user_id=state.actor.user_id,
-                mod_id=context.get("mod_id", ""),
-                turn_id=context["turn_id"],
-            )
+        page = chat_history(state, context)
         assert [r["id"] for r in page["messages"]] == ack["message_ids"]
         return page
 
@@ -162,8 +148,6 @@ def test_history_keeps_damaged_original_until_repaired(runtime_entry, monkeypatc
         assert receipt["requires_reconciliation"] and not receipt["retryable"]
         assert "请勿重复提交" in page["messages"][1]["content"] == receipt["message"]
         with state.actor.factory() as db:
-            from app.db.models import AIConversation
-
             assert db.get(AIConversation, ack["message_ids"][1]).content == queued["output"]
     else:
         assert page["messages"][1]["content"] == queued["output"]
@@ -179,20 +163,12 @@ def test_history_keeps_damaged_original_until_repaired(runtime_entry, monkeypatc
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("uncertain", [False, True])
 def test_control_before_chat_delivery(runtime_entry, monkeypatch, action, started, uncertain):
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.db.models import AIConversation
-    from app.domain.shared_services.conversation_service import ConversationService
-    from app.infrastructure.tenant_scope import tenant_scope
-    from tests.test_application.test_xiaox_chat_delivery import runtime_waiting
-
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    run_id = queued["run_id"]
     if started:
-        runtime_waiting(state, monkeypatch, "waiting_user")
-        with monkeypatch.context() as offline:
-            offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-            state.drain(run_id)
+        context, queued, ack, _ = queue_undelivered_chat(state, monkeypatch, status="waiting_user")
+    else:
+        context, queued, ack = queue_chat(state, monkeypatch)
+    run_id = queued["run_id"]
     if uncertain:
         run = state.repository.get(run_id)
         run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
@@ -204,13 +180,7 @@ def test_control_before_chat_delivery(runtime_entry, monkeypatch, action, starte
         row = db.get(AIConversation, ack["message_ids"][1])
         original = row.content, row.conversation_metadata
     for _ in range(2):
-        with tenant_scope(state.actor.tenant_id):
-            page = TaskConversationStore().get_history(
-                session_id=context["conversation_id"],
-                user_id=state.actor.user_id,
-                mod_id=context.get("mod_id", ""),
-                turn_id=context["turn_id"],
-            )
+        page = chat_history(state, context)
         message = page["messages"][1]
         expected = "unknown" if uncertain else controlled.status
         metadata = json.loads(message["metadata"])
@@ -233,10 +203,6 @@ def test_control_before_chat_delivery(runtime_entry, monkeypatch, action, starte
 
 @pytest.mark.parametrize("mismatch", ["current", "result", "pending"])
 def test_control_of_another_request_cannot_replace_history(runtime_entry, monkeypatch, mismatch):
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.tenant_scope import tenant_scope
-
     state = runtime_entry
     context, queued, _ = queue_chat(state, monkeypatch)
     run_id = queued["run_id"]
@@ -253,32 +219,18 @@ def test_control_of_another_request_cannot_replace_history(runtime_entry, monkey
         else:
             metadata["runtime_requests"][key]["result"]["run_id"] = "other"
         row.payload_json = json.dumps(payload)
-    with tenant_scope(state.actor.tenant_id):
-        page = TaskConversationStore().get_history(
-            session_id=context["conversation_id"],
-            user_id=state.actor.user_id,
-            mod_id=context.get("mod_id", ""),
-        )
+    page = chat_history(state, context, all_turns=True)
     assert json.loads(page["messages"][1]["metadata"])["summary"]["status"] == "queued"
     assert not state.calls
 
 
 def test_paused_queue_history_allows_delivery_after_resume(runtime_entry, monkeypatch):
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.infrastructure.tenant_scope import tenant_scope
-
     state = runtime_entry
     context, queued, ack = queue_chat(state, monkeypatch)
     run_id = queued["run_id"]
 
     def read():
-        with tenant_scope(state.actor.tenant_id):
-            page = TaskConversationStore().get_history(
-                session_id=context["conversation_id"],
-                user_id=state.actor.user_id,
-                mod_id=context.get("mod_id", ""),
-                turn_id=context["turn_id"],
-            )
+        page = chat_history(state, context)
         assert [row["id"] for row in page["messages"]] == ack["message_ids"]
         return json.loads(page["messages"][1]["metadata"])["summary"]["status"]
 
@@ -298,11 +250,6 @@ def test_paused_queue_history_allows_delivery_after_resume(runtime_entry, monkey
 def test_damaged_evidence_after_delivery_preserves_original_chat(
     runtime_entry, monkeypatch, damage
 ):
-    from app.application.ai_chat.queued_chat_delivery import queued_delivery_status
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.tenant_scope import tenant_scope
-
     state = runtime_entry
     context, queued, ack = queue_chat(state, monkeypatch)
     run = state.drain(queued["run_id"])
@@ -319,13 +266,7 @@ def test_damaged_evidence_after_delivery_preserves_original_chat(
         damaged = row.payload_json = json.dumps(payload)
     assert queued_delivery_status(state.repository.get(run.run_id)) == "pending"
     if damage == "business_receipts":
-        with tenant_scope(state.actor.tenant_id):
-            page = TaskConversationStore().get_history(
-                session_id=context["conversation_id"],
-                user_id=state.actor.user_id,
-                mod_id=context.get("mod_id", ""),
-                turn_id=context["turn_id"],
-            )
+        page = chat_history(state, context)
         assert [r["id"] for r in page["messages"]] == ack["message_ids"]
         assert page["messages"][1]["content"] == run.final_output["xiaox_result"]["output"]
     with state.actor.factory() as db:
@@ -334,17 +275,10 @@ def test_damaged_evidence_after_delivery_preserves_original_chat(
 
 
 def test_bad_earlier_result_does_not_hide_current_turn_on_same_run(runtime_entry, monkeypatch):
-    from app.application.ai_chat.queued_chat_delivery import reconcile_pending_chat_replies
-    from app.db.models import AIConversation
-    from app.db.models.agent import AgentRunRecord
-    from app.domain.shared_services.conversation_service import ConversationService
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch)
     turn = "earlier"
     key = canonical_digest({"turn_id": turn, "owner": run.user_id})
     earlier = {
@@ -373,16 +307,8 @@ def test_bad_earlier_result_does_not_hide_current_turn_on_same_run(runtime_entry
 
 @pytest.mark.parametrize("damage", ["status", "turn_id", "run_id", "nested"])
 def test_bad_history_row_does_not_block_other_replies(runtime_entry, monkeypatch, damage):
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.db.models import AIConversation
-    from app.domain.shared_services.conversation_service import ConversationService
-    from app.infrastructure.tenant_scope import tenant_scope
-
     state = runtime_entry
-    context, queued, ack = queue_chat(state, monkeypatch)
-    with monkeypatch.context() as offline:
-        offline.setattr(ConversationService, "settle_queued_reply", delivery_offline)
-        run = state.drain(queued["run_id"])
+    context, queued, ack, run = queue_undelivered_chat(state, monkeypatch)
     with state.actor.factory.begin() as db:
         original = db.get(AIConversation, ack["message_ids"][1])
         metadata = json.loads(original.conversation_metadata)
@@ -406,12 +332,7 @@ def test_bad_history_row_does_not_block_other_replies(runtime_entry, monkeypatch
         db.flush()
         bad_id = bad.id
     for _ in range(2):
-        with tenant_scope(state.actor.tenant_id):
-            page = TaskConversationStore().get_history(
-                session_id=context["conversation_id"],
-                user_id=state.actor.user_id,
-                mod_id=context.get("mod_id", ""),
-            )
+        page = chat_history(state, context, all_turns=True)
         assert [r["id"] for r in page["messages"]] == [*ack["message_ids"], bad_id]
         assert page["messages"][1]["content"] == run.final_output["xiaox_result"]["output"]
         assert page["messages"][2]["content"] == "原记录"
@@ -423,10 +344,6 @@ def test_bad_history_row_does_not_block_other_replies(runtime_entry, monkeypatch
 
 
 def test_missing_ack_key_keeps_reply_pending_until_original_is_restored(runtime_entry, monkeypatch):
-    from app.application.task_conversation_store import TaskConversationStore
-    from app.db.models import AIConversation
-    from app.infrastructure.tenant_scope import tenant_scope
-
     state = runtime_entry
     context, queued, ack = queue_chat(state, monkeypatch)
     message_id = ack["message_ids"][1]
@@ -439,12 +356,7 @@ def test_missing_ack_key_keeps_reply_pending_until_original_is_restored(runtime_
     run = state.drain(queued["run_id"])
 
     def read():
-        with tenant_scope(state.actor.tenant_id):
-            page = TaskConversationStore().get_history(
-                session_id=context["conversation_id"],
-                user_id=state.actor.user_id,
-                mod_id=context.get("mod_id", ""),
-            )
+        page = chat_history(state, context, all_turns=True)
         assert [r["id"] for r in page["messages"]] == ack["message_ids"]
         return page["messages"][1]["content"]
 

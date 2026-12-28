@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import psutil
+from xcagi_core import worker_disposition
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -29,6 +30,7 @@ from app.application.agent_orchestrator.worker_process_lifecycle import (
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     enable_orphan_adoption as _enable_orphan_adoption,
 )
+from app.utils.deployment import env_flag
 
 _STREAM_FRAME_LIMIT = 256 * 1024
 _RESOURCE_POLL_SECONDS = 0.1
@@ -298,12 +300,7 @@ def _sandbox_enabled() -> bool:
 
 def _env_scrub_enabled() -> bool:
     """环境清洗默认关闭：部分工具需要调用模型凭据，贸然删除会导致业务失败。"""
-    return str(os.environ.get("XCAGI_TOOL_SANDBOX_SCRUB_ENV") or "0").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return env_flag("XCAGI_TOOL_SANDBOX_SCRUB_ENV")
 
 
 def _limit_from_env(name: str, default: int) -> int:
@@ -887,10 +884,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
     # Trusted in-process budget, never a serialized caller context deadline.
     invocation_ceiling = time.monotonic() + remaining_invocation_seconds(math.inf)
     # Only the registered employee turn gets a larger default. Never trust task parameters.
+    file_deadlines = uses_elt_file_deadlines(step.tool_id, step.action, step.params or {})
     cpu_seconds = None
     if spec and (step.tool_id, step.action) == ("employee", "execute"):
         cpu_seconds = spec.timeout_seconds
-    elif uses_elt_file_deadlines(step.tool_id, step.action, step.params or {}):
+    elif file_deadlines:
         files = (step.params or {}).get("file_paths") or []
         batch = 250 + 30 * max(0, len(files) - 1)
         cpu_seconds = min(_limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60), batch)
@@ -931,7 +929,6 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         deadline = min(time.monotonic() + seconds, invocation_ceiling)
         return deadline
 
-    file_deadlines = uses_elt_file_deadlines(step.tool_id, step.action, step.params or {})
     try:
         supervisor.start()
         control_out.close()
@@ -1010,19 +1007,21 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             executor._tool_cleanup_failed = True
     if result:
         record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
-    if not clean and not early_exit:
-        return {"outcome": "unknown", "error_code": "tool_cleanup_failed", "retryable": False}
-    if resource_error is not None:
-        return resource_error
-    if result:
+    status = worker_disposition(clean, early_exit, resource_error is not None, bool(result), armed)
+    if status == "resource":
+        return cast(dict[str, Any], resource_error)
+    if status == "receipt":
         from app.application.tool_execution_deadline import invocation_deadline
 
         with invocation_deadline(deadline) as budget:
             budget.uncertain.extend(result["uncertain"])
         return cast(dict[str, Any], result["output"])
-    if not armed:
-        return {"success": False, "error_code": "tool_worker_not_started", "retryable": False}
-    if elt_claim is not None and early_exit and clean:
+    if status == "tool_worker_not_started":
+        return {"success": False, "error_code": status, "retryable": False}
+    failure = {"outcome": "unknown", "error_code": status, "retryable": False}
+    if status != "tool_worker_exited":
+        return failure
+    if elt_claim is not None and clean:
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
             EltCheckpointWorkerExited,
         )
@@ -1030,10 +1029,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
 
         if elt_claim[2] < DEFAULT_MAX_ATTEMPTS:
             raise EltCheckpointWorkerExited
-    return {
-        "outcome": "unknown",
-        "error_code": "tool_worker_exited" if early_exit else "tool_worker_incomplete",
-        "retryable": False,
-        **({"worker_exitcode": process.worker_exitcode} if early_exit else {}),
-        **({"cleanup_unresolved": True, "reconciliation_required": True} if not clean else {}),
-    }
+    failure["worker_exitcode"] = process.worker_exitcode
+    if not clean:
+        failure.update(cleanup_unresolved=True, reconciliation_required=True)
+    return failure

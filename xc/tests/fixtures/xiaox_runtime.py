@@ -321,17 +321,8 @@ def setup_runtime(tmp_path, monkeypatch):
         turn_timeout_seconds=30,
     )
 
-    def review(
-        binding,
-        _config,
-        *,
-        rows,
-        output,
-        consume_format_retry,
-        plan_delivery=None,
-        on_progress=None,
-        replay_response=None,
-    ):
+    def review(binding, _config, *, rows, output, consume_format_retry, plan_delivery=None,
+               on_progress=None, replay_response=None):
         store = stores[binding.run_id]
         if plan_delivery is not None:
             output = plan_delivery.output
@@ -392,15 +383,11 @@ def setup_runtime(tmp_path, monkeypatch):
 
     def invoke(store, transport, **kwargs):
         stores[store.run.run_id] = store
+        route = {"provider_id": "qualified-provider", "route_identity": "route-v1"}
         return runtime.run_xiaox_agent(
-            run_id=store.run.run_id,
-            task=store.run.message,
-            system_prompt="可信员工说明",
-            config=config,
-            binding_store=store,
-            transport_factory=transport.factory,
-            runtime_config={"provider_id": "qualified-provider", "route_identity": "route-v1"},
-            **kwargs,
+            run_id=store.run.run_id, task=store.run.message, system_prompt="可信员工说明",
+            config=config, binding_store=store, transport_factory=transport.factory,
+            runtime_config={**route, **kwargs.pop("runtime_config", {})}, **kwargs,
         )
 
     return invoke, config

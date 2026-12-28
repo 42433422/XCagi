@@ -54,7 +54,7 @@ def _live_full_scope(context: dict[str, Any], step: AgentStep) -> str | None:
             if (
                 actor.tier != "enterprise"
                 or not actor.tenant_id
-                or str(actor.tenant_id) != context.get("tenant_id")
+                or str(actor.tenant_id) != str(context.get("tenant_id") or "")
                 or market.get("account_kind") not in {"", "enterprise"}
                 or market.get("impersonating_owner_id") is not None
             ):

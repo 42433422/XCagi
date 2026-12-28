@@ -1,5 +1,5 @@
 {
-  "lines": 3121740,
+  "lines": 3121942,
   "updated": "2026-12-27",
-  "note": "Share application and Mod catalogs, recovery filters and revision outcome handling in the Rust core"
+  "note": "负控测试改走HTTP上传消除CodeQL污点告警、同步signed_install_intent归属断言"
 }

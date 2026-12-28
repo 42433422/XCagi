@@ -2,7 +2,7 @@
 
 ## 当前依赖声明与安装入口
 
-依赖声明以 [`pyproject.toml`](../../pyproject.toml) 为准：`[project.dependencies]` 包含固定 Codex SDK/CLI 和受管 LangGraph 基础运行时；`server-api`、`dev`、`ml` 分别补充服务器、测试与可选 ML/GPU 依赖。所有下列命令都在 `xc/` 执行。
+依赖声明以 [`pyproject.toml`](../../pyproject.toml) 为准：`[project.dependencies]` 包含固定 Codex CLI 和受管 LangGraph 基础运行时；`server-api`、`dev`、`ml` 分别补充服务器、测试与可选 ML/GPU 依赖。所有下列命令都在 `xc/` 执行。
 
 使用 [`uv.lock`](../../uv.lock) 安装已解析的完整依赖集合：
 
@@ -10,7 +10,7 @@
 uv sync --frozen --extra server-api --extra dev
 ```
 
-仅安装服务器运行环境时省略 `--extra dev`。`tool.uv.sources` 将 LangGraph 指向仓库内受管源码，固定 Codex SDK/CLI 已是基础依赖，旧 `codex-runtime` extra 只保留安装命令兼容。
+仅安装服务器运行环境时省略 `--extra dev`。`tool.uv.sources` 将 LangGraph 指向仓库内受管源码，固定 Codex CLI 已是基础依赖，已移除旧 `codex-runtime` extra。
 
 既有 pip、桌面构建和容器构建使用 [`requirements-server-api.txt`](../../requirements-server-api.txt)，其中包含基础运行时、服务器依赖和 `./packages/...` 本地源码条目。源码开发环境可按现有 Windows 后端构建方式安装：
 
@@ -28,7 +28,7 @@ python -m pip install -c ops/deploy/requirements-server-api.lock.txt -r requirem
 | `uv.lock` | 主仓完整依赖锁，配合 `uv sync --frozen` 使用 |
 | `requirements.txt` | `server-api` extra 的传统清单，不单独提供完整基础运行时 |
 | `requirements-ml.txt` | ML/GPU 可选 |
-| `requirements-server-api.txt` | CI、部署与桌面安装入口，含固定 SDK/CLI 和仓库内本地包 |
+| `requirements-server-api.txt` | CI、部署与桌面安装入口，含固定 Codex CLI 和仓库内本地包 |
 | `ops/deploy/requirements-server-api.lock.txt` | 服务端顶层版本约束与依赖告警的稳定路径 |
 | `XCAGI/requirements.txt` / `XCAGI/requirements.lock.txt` | 保留的传统清单与锁身份；旧锁未包含完整固定 Agent 运行时 |
 

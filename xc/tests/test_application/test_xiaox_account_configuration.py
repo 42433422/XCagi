@@ -255,14 +255,20 @@ def test_qualification_conflict_reads_only_original_receipt(account, prefix, key
     } == {f"{prefix.rstrip('/')}/api/llm/chat/requests/{key}".encode()}
 
 
-@pytest.mark.parametrize("succeeds", [True, False])
-def test_previous_single_step_qualification_gets_one_bounded_automatic_upgrade(account, succeeds):
-    previous = qualify_account()
-    certificate = previous.qualification_file
+def _previous_qualification():
+    settings = qualify_account()
+    certificate = settings.qualification_file
     receipt = synthetic_qualification(
-        previous.route, certificate.parent, checks=dict.fromkeys(QUALIFICATION_CHECKS[:-1], "PASS")
+        settings.route, certificate.parent, checks=dict.fromkeys(QUALIFICATION_CHECKS[:-1], "PASS")
     )
     certificate.write_text(json.dumps(receipt))
+    return settings, receipt
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_previous_single_step_qualification_gets_one_bounded_automatic_upgrade(account, succeeds):
+    previous, receipt = _previous_qualification()
+    certificate = previous.qualification_file
     original_evidence = Path(receipt["evidence_refs"][0])
     original_evidence_bytes = original_evidence.read_bytes()
     account.succeeds = succeeds
@@ -286,12 +292,8 @@ def test_previous_single_step_qualification_gets_one_bounded_automatic_upgrade(a
 
 
 def test_interrupted_upgrade_does_not_start_another_paid_probe(account):
-    previous = qualify_account()
+    previous, _ = _previous_qualification()
     certificate = previous.qualification_file
-    receipt = synthetic_qualification(
-        previous.route, certificate.parent, checks=dict.fromkeys(QUALIFICATION_CHECKS[:-1], "PASS")
-    )
-    certificate.write_text(json.dumps(receipt))
     certificate.with_name("setup-attempt.json").write_text(
         json.dumps({"state": "started", "route_identity": previous.route.identity})
     )
@@ -301,13 +303,7 @@ def test_interrupted_upgrade_does_not_start_another_paid_probe(account):
 
 
 def test_verified_seven_check_status_requires_upgrade_without_starting_it(account):
-    settings = qualify_account()
-    receipt = synthetic_qualification(
-        settings.route,
-        settings.qualification_file.parent,
-        checks=dict.fromkeys(QUALIFICATION_CHECKS[:-1], "PASS"),
-    )
-    settings.qualification_file.write_text(json.dumps(receipt))
+    settings, _ = _previous_qualification()
     before = settings.qualification_file.with_name("setup-attempt.json").read_bytes()
     status = configuration.get_account_runtime_status("41")
     assert status["qualification"] == "required" and status["retry_required"] is False
@@ -384,12 +380,8 @@ def test_missing_journal_cannot_turn_an_existing_certificate_into_a_first_attemp
 
 
 def test_missing_failed_upgrade_journal_does_not_repeat_a_paid_attempt(account):
-    settings = qualify_account()
+    settings, _ = _previous_qualification()
     certificate = settings.qualification_file
-    receipt = synthetic_qualification(
-        settings.route, certificate.parent, checks=dict.fromkeys(QUALIFICATION_CHECKS[:-1], "PASS")
-    )
-    certificate.write_text(json.dumps(receipt))
     account.succeeds = False
     with pytest.raises(configuration.RuntimeSetupError):
         qualify_account()
@@ -672,17 +664,20 @@ def test_storage_failure_stops_before_model_and_keeps_internal_path_private(acco
     assert account.attempts == []
 
 
+def _assert_account_rejected(owner, code, *, hidden=None):
+    for check in (configuration.get_account_runtime_status, configuration.get_account_runtime_settings):
+        with pytest.raises(configuration.RuntimeSetupError) as exc:
+            check(owner)
+        assert exc.value.code == code
+        if hidden is not None:
+            assert hidden not in str(exc.value)
+
+
 def test_status_cannot_borrow_another_accounts_directory(account):
     first = qualify_account()
     second, _, _, _ = configuration._account_runtime_inputs("42")
     second.runtime_root.symlink_to(first.runtime_root, target_is_directory=True)
-    for check in (
-        configuration.get_account_runtime_status,
-        configuration.get_account_runtime_settings,
-    ):
-        with pytest.raises(configuration.RuntimeSetupError) as exc:
-            check("42")
-        assert exc.value.code == "runtime_storage_invalid"
+    _assert_account_rejected("42", "runtime_storage_invalid")
     assert len(account.attempts) == 1
 
 
@@ -708,14 +703,7 @@ def test_offline_configuration_stays_actionable_without_model_calls(account, mon
         raise httpx.ConnectError("private-account-token at private-gateway")
 
     monkeypatch.setattr(configuration, "resolve_account_route", offline)
-    for check in (
-        configuration.get_account_runtime_status,
-        configuration.get_account_runtime_settings,
-    ):
-        with pytest.raises(configuration.RuntimeSetupError) as exc:
-            check("41")
-        assert exc.value.code == "runtime_platform_unavailable"
-        assert "private-" not in str(exc.value)
+    _assert_account_rejected("41", "runtime_platform_unavailable", hidden="private-")
     assert account.attempts == []
 
 
@@ -752,14 +740,7 @@ def test_directory_metadata_failure_is_safe_for_read_and_execution(account, monk
         return inspect(path)
 
     monkeypatch.setattr(Path, method, denied)
-    for check in (
-        configuration.get_account_runtime_status,
-        configuration.get_account_runtime_settings,
-    ):
-        with pytest.raises(configuration.RuntimeSetupError) as exc:
-            check("41")
-        assert exc.value.code == "runtime_storage_invalid"
-        assert "private-account-state-directory" not in str(exc.value)
+    _assert_account_rejected("41", "runtime_storage_invalid", hidden="private-account-state-directory")
     assert len(account.attempts) == 1
 
 
@@ -852,13 +833,7 @@ def test_split_account_state_blocks_before_paid_probe(account, tmp_path):
     renamed.mkdir(parents=True)
     for path in (settings.runtime_root, renamed):
         (path / "original-state").write_bytes(b"retain")
-    for check in (
-        configuration.get_account_runtime_status,
-        configuration.get_account_runtime_settings,
-    ):
-        with pytest.raises(configuration.RuntimeSetupError) as exc:
-            check("41")
-        assert exc.value.code == "runtime_storage_invalid"
+    _assert_account_rejected("41", "runtime_storage_invalid")
     assert account.attempts == []
     for path in (settings.runtime_root, renamed):
         assert (path / "original-state").read_bytes() == b"retain"

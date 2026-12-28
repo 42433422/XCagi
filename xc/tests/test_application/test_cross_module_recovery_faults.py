@@ -160,14 +160,14 @@ def test_verification_queue_fault_recovers_original_business_without_reexecution
         db.flush()
         raise _disconnect()
 
-    def interrupt_enqueue(store, parent, mutation, **kwargs):
+    def interrupt_enqueue(store, parent, mutation, *, model_checkpoint):
         # Receipt readback before this boundary refreshes observation timestamps;
         # rollback must preserve the exact input of the failed transaction.
-        assert kwargs["model_checkpoint"] == (parent.final_output.get("xiaox_result") or {}).get(
+        assert model_checkpoint == (parent.final_output.get("xiaox_result") or {}).get(
             "pending_model_checkpoint"
         )
         transaction_inputs.append(parent.to_dict())
-        result = enqueue_resume(store, parent, mutation, **kwargs)
+        result = enqueue_resume(store, parent, mutation, model_checkpoint=model_checkpoint)
         if phase == "after_commit":
             raise _disconnect()
         return result

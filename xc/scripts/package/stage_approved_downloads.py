@@ -59,20 +59,29 @@ def verify_ipa_versions(source, info):
         raise ValueError("iOS original version or application identity mismatch")
 
 
+def _attempt_within_run(recorded, latest):
+    """Accept a retained artifact from any attempt of the same successful run."""
+    return all(
+        isinstance(value, str) and value.isascii() and value.isdigit() and not value.startswith("0")
+        for value in (recorded, latest)
+    ) and 1 <= int(recorded) <= int(latest)
+
+
 def verify_original(platform, source, receipt, version, sha, run, attempt, digest):
-    """Read native build evidence from the same Actions attempt as the installer."""
+    """Read native build evidence from the same Actions run as the installer."""
     if platform == "windows":
         proof = json.loads((source.parent / "windows-signing-receipt.json").read_text())
         expected = dict(
             version=version,
             git_sha=sha,
             build_run_id=run,
-            build_run_attempt=attempt,
             filename=source.name,
             sha256=digest,
             size=source.stat().st_size,
         )
-        if any(proof.get(k) != v for k, v in expected.items()):
+        if any(proof.get(k) != v for k, v in expected.items()) or not _attempt_within_run(
+            proof.get("build_run_attempt"), attempt
+        ):
             raise ValueError("Windows Authenticode receipt mismatch")
         status, authenticode = proof.get("signature_status"), proof.get("authenticode_status")
         if (status, authenticode) not in {("signed", "Valid"), ("unsigned", "NotSigned")}:
@@ -103,7 +112,7 @@ def verify_original(platform, source, receipt, version, sha, run, attempt, diges
         info = dict(
             line.split("=", 1) for line in (receipt / "build-info.txt").read_text().splitlines()
         )
-        expected = dict(version=version, run_id=run, run_attempt=attempt)
+        expected = dict(version=version, run_id=run)
     elif platform == "ios":
         info = dict(
             line.split("=", 1) for line in (receipt / "ios-candidate.txt").read_text().splitlines()
@@ -112,13 +121,14 @@ def verify_original(platform, source, receipt, version, sha, run, attempt, diges
             product_version=version,
             source_sha=sha,
             run_id=run,
-            run_attempt=attempt,
             codesign="verified",
             embedded_profile="verified",
         )
     else:
         return  # The signed HAP digest is emitted by the upstream signing verification.
-    if any(info.get(k) != v for k, v in expected.items()):
+    if any(info.get(k) != v for k, v in expected.items()) or not _attempt_within_run(
+        info.get("run_attempt"), attempt
+    ):
         raise ValueError(f"native identity mismatch: {source.name}")
     if platform == "ios":
         verify_ipa_versions(source, info)
