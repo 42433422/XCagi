@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -131,6 +132,23 @@ async def draft_support_reply(
                 return SupportDraft("reply", cited, summary, reviewed)
         if action == "clarify" and reply:
             return SupportDraft("clarify", reply, summary)
+    if (
+        action in ("reply", "clarify")
+        and parsed.get("risk_level") == "low"
+        and math.isfinite(confidence)
+        and confidence >= 0.5
+        and reply
+        and len(reply) <= 160
+        and re.match(r"^(?:你好|您好|哈喽|嗨|hi\b|hello\b|在的|我在)", reply, re.I)
+        and not any(ch.isdigit() for ch in reply)
+        and not any(
+            word in reply
+            for word in ("保证", "承诺", "退款", "到账", "赔偿", "免费", "密码", "验证码", "%", "￥", "¥")
+        )
+        and "://" not in reply
+        and "www." not in reply.lower()
+    ):
+        return SupportDraft("clarify", reply, summary)
     return SupportDraft(
         "unresolved",
         "暂时没查到可靠答案。要报修，请发“提交工单：”加上出错页面、操作和报错原文。已有工单可发编号查进度。",
