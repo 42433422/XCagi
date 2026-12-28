@@ -1,5 +1,5 @@
 {
-  "lines": 3127210,
+  "lines": 3127624,
   "updated": "2026-12-28",
-  "note": "Standalone XCAGI stdio child, review checkpoint recovery and flow limits with Python ABI compatibility and regression tests (+186 after removing the Python pump and consolidating fixtures)."
+  "note": "小 X 原生会话隔离、绑定核验、记忆及会话事件泛型内核与兼容适配共增加 605 行，宿主与回归删重 191 行，维护行净增 414 行，提请 PR #3592 评审。"
 }
