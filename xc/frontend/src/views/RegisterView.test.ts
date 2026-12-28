@@ -84,6 +84,16 @@ describe('RegisterView', () => {
     expect(wrapper.get('[data-testid="register-error"]').text()).toContain('邮件服务暂不可用')
   })
 
+  it('keeps submit disabled until password confirmation is provided', async () => {
+    const { wrapper } = await mountView()
+    await wrapper.get('input[type="email"]').setValue('new@example.com')
+    await wrapper.findAll('input')[1].setValue('123456')
+    await wrapper.findAll('input[type="password"]')[0].setValue('secret123')
+    expect(wrapper.get('[data-testid="register-submit"]').attributes()).toHaveProperty('disabled')
+    await wrapper.findAll('input[type="password"]')[1].setValue('secret123')
+    expect(wrapper.get('[data-testid="register-submit"]').attributes()).not.toHaveProperty('disabled')
+  })
+
   it('blocks mismatched passwords from submitting', async () => {
     const { wrapper } = await mountView()
     await wrapper.get('input[type="email"]').setValue('new@example.com')

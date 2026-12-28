@@ -30,7 +30,7 @@ const loginBackRoute = computed(() => ({ name: 'login' as const, query: route.qu
 const emailValid = computed(() => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value.trim()))
 const passwordMismatch = computed(() => confirmPassword.value.length > 0 && password.value !== confirmPassword.value)
 const canSubmit = computed(() =>
-  emailValid.value && code.value.trim().length >= 4 && password.value.length >= 6 && !passwordMismatch.value
+  emailValid.value && code.value.trim().length >= 4 && password.value.length >= 6 && password.value === confirmPassword.value
 )
 const redirectTarget = computed(() => {
   const target = String(route.query.redirect || '/')

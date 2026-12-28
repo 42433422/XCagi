@@ -417,6 +417,31 @@ describe('LoginView functions – applySavedLoginPreferences', () => {
     expect(vm.rememberPassword).toBe(true)
   })
 
+  it('keeps explicit registered account without restoring another account or resuming its session', async () => {
+    mockLoadLoginPreferences.mockReturnValue({
+      rememberPassword: true, autoLogin: true, username: 'old-user', password: 'old-password',
+    })
+    mockIsDesktopShell.mockReturnValue(true)
+    mockFetchProductSku.mockResolvedValue('enterprise')
+    mockHasRecentEnterpriseSessionHint.mockReturnValue(true)
+    const { wrapper, router } = await mountLoginView({ username: 'new@example.com' })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as any
+      expect(vm.username).toBe('new@example.com')
+      expect(vm.password).toBe('')
+      expect(vm.autoLogin).toBe(false)
+      expect(mockCanResumeRecentDesktopSession).not.toHaveBeenCalled()
+      expect(mockAuthApiLogin).not.toHaveBeenCalled()
+      expect(router.currentRoute.value.path).toBe('/login')
+    } finally {
+      wrapper.unmount()
+      mockIsDesktopShell.mockReturnValue(false)
+      mockFetchProductSku.mockResolvedValue('generic')
+      mockHasRecentEnterpriseSessionHint.mockReturnValue(false)
+    }
+  })
+
   it('applySavedLoginPreferences does not restore credentials when rememberPassword is false', async () => {
     mockLoadLoginPreferences.mockReturnValue({
       rememberPassword: false,
