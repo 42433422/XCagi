@@ -160,7 +160,7 @@ impl View for Obj<'_> {
             verifier_version goal_digest evidence_digest response_digest hierarchy_digest call_id
             xiaox_runtime runtime_type coordinator_active expires_at non_retryable trace_mode control recovery
             conversation encrypted_content encrypted_function_args file_id container_id approval_request_id
-            namespace name arguments parent sampling scope index
+            namespace name arguments parent sampling scope index tool_id tool action params depends_on
             compensation_results compensation_failure compensated_node_ids node_id step_id
             runtime_context task source employee_id task_id plan_id verification_contract
             verification_output_sha256 _actor_authorization _mod_authorization _credential_authorization
