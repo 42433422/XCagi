@@ -206,8 +206,8 @@ def prepare_chat_turn(
         matched_previous = False
         if prior is not None and not _same_input(prior, text, context):
             if previous_execution_identity and prior.get("input_fingerprint"):
-                previous = {**context, "_execution_identity": previous_execution_identity}
-                matched_previous = _same_input(prior, text, previous)
+                previous_context = {**context, "_execution_identity": previous_execution_identity}
+                matched_previous = _same_input(prior, text, previous_context)
             if not matched_previous:
                 return {
                     **_payload(
