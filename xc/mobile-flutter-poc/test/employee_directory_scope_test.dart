@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xcagi_flutter_poc/src/api/mobile_api.dart';
@@ -126,8 +127,9 @@ void main() {
             .any((c) => c.id == extensionId),
         isFalse);
   });
-  for (final unavailable in [true, false]) {
-    test('admin directory cache respects server failure vs successful empty response: $unavailable',
+  for (final scenario in ['503', 'empty', 'timeout', 'socket']) {
+    final unavailable = scenario != 'empty';
+    test('admin directory cache respects server failure vs successful empty response: $scenario',
         () async {
       final api = _DirectoryApi(_session.copyWith(cachedModInfos: const [
         {
@@ -146,9 +148,13 @@ void main() {
       });
       final loading = repository.loadModInfos(adminMode: true);
       await api.requested.future;
-      if (unavailable) {
+      if (scenario == '503') {
         api.response.completeError(const MobileApiException(
             statusCode: 503, message: 'unavailable', body: {}));
+      } else if (scenario == 'timeout') {
+        api.response.completeError(TimeoutException('directory timed out'));
+      } else if (scenario == 'socket') {
+        api.response.completeError(const SocketException('directory offline'));
       } else {
         api.response.complete(const MobileEnvelope(
             success: true, message: '', raw: {}, data: []));
