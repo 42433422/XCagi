@@ -841,3 +841,23 @@ def test_market_null_identity_frames_remain_fail_closed(market_gateway, invalid)
     assert "response.completed" not in received.text
     assert post(client, model="enterprise/local-agent").status_code == 409
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("response_id", ["x" * 429, "x" * 1025, "bad\nid", " "], ids=["opaque429", "overlimit", "control", "blank"])
+def test_market_provider_response_id_bound_without_weakening_identity(market_gateway, response_id):
+    client, store, calls, response, _, _ = market_gateway
+    response["id"] = response_id
+    result = post(client, model="enterprise/local-agent", stream=True)
+    assert result.status_code == 200
+    row = _first_attempt(store)
+    if len(response_id) == 429:
+        assert row["provider_response_id"] == response_id
+        assert row["state"] == "completed"
+        assert row["model_identity_verified"] is True
+        assert row["usage"]["total_tokens"] == 2000
+    else:
+        assert row["state"] == "unknown"
+        assert row.get("usage") is None
+        assert row["diagnostic"]["failure_kind"] == "model_identity_missing"
+    assert len(calls) == 1
+    assert ledger.get_model_wallet("71")["balance_units"] == 100

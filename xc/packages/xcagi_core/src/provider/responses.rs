@@ -149,7 +149,13 @@ impl Responses {
                 }
                 let id = response[field]
                     .as_str()
-                    .filter(|v| valid_identity(v))
+                    .filter(|v| {
+                        if field == "id" {
+                            super::valid_provider_response_id(v)
+                        } else {
+                            valid_identity(v)
+                        }
+                    })
                     .ok_or("model_identity_missing")?;
                 if saved.get_or_insert_with(|| id.to_owned()) != id {
                     return Err("model_response_identity_conflict".into());
@@ -383,6 +389,48 @@ mod tests {
         s.event(json!({"type":"response.created","response":{"model":"m","id":"r"}}))
             .unwrap();
         s
+    }
+
+    #[test]
+    fn opaque_provider_response_id_is_bounded_and_bound_across_original_frames() {
+        let long = "x".repeat(429);
+        assert!(!valid_identity(&long));
+        assert!(super::super::valid_provider_response_id(&long));
+        assert!(super::super::valid_provider_response_id(&"x".repeat(1024)));
+        for invalid in [
+            "".to_string(),
+            " ".to_string(),
+            "bad\nid".to_string(),
+            "x".repeat(1025),
+        ] {
+            let mut bad = stream();
+            assert_eq!(
+                bad.event(json!({"type":"response.created","response":{"model":"m","id":invalid}}))
+                    .unwrap_err(),
+                "model_identity_missing"
+            );
+        }
+        let mut good = stream();
+        good.event(json!({"type":"response.created","response":{"model":"m","id":long}}))
+            .unwrap();
+        let mut terminal = complete(message());
+        terminal["response"]["id"] = json!(long);
+        good.event(terminal).unwrap();
+        let _ = good.finish(&contract()).unwrap();
+
+        for field in ["id", "model"] {
+            let mut mismatch = stream();
+            mismatch
+                .event(json!({"type":"response.created","response":{"model":"m","id":long}}))
+                .unwrap();
+            let mut terminal = complete(message());
+            terminal["response"]["id"] = json!(long);
+            terminal["response"][field] = json!("different");
+            assert_eq!(
+                mismatch.event(terminal).unwrap_err(),
+                "model_response_identity_conflict"
+            );
+        }
     }
 
     #[test]

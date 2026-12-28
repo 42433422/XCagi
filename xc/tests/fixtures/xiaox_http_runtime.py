@@ -124,10 +124,10 @@ def function_call(identity, target, arguments):
     }
 
 
-def model_events(index, item, model):
+def model_events(index, item, model, *, response_id=None):
     items = item if isinstance(item, list) else [item]
     response = {
-        "id": f"resp-fixture-{index}",
+        "id": response_id if response_id is not None else f"resp-fixture-{index}",
         "object": "response",
         "created_at": 1,
         "model": model,
@@ -166,9 +166,9 @@ def model_events(index, item, model):
     ]
 
 
-def model_stream(index, item, model, *, headers=None):
+def model_stream(index, item, model, *, headers=None, response_id=None):
     return StreamingResponse(
-        iter(model_events(index, item, model)), media_type="text/event-stream", headers=headers
+        iter(model_events(index, item, model, response_id=response_id)), media_type="text/event-stream", headers=headers
     )
 
 
