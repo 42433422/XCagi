@@ -337,7 +337,6 @@ async def fetch_xiaomi_token_plan_quota(api_key: str, *, base_url: str) -> dict[
         return {**unavailable, "error": "Xiaomi Token Plan quota unavailable"}
 
 
-
 def parse_moonshot_prepaid_balance(payload: Any) -> dict[str, Any]:
     """Kimi Open API mainland account money balance, never a Code/member quota.
 
@@ -347,8 +346,10 @@ def parse_moonshot_prepaid_balance(payload: Any) -> dict[str, Any]:
     from decimal import Decimal, InvalidOperation
 
     if (
-        not isinstance(payload, dict) or type(payload.get("code")) is not int
-        or payload["code"] != 0 or payload.get("status") is not True
+        not isinstance(payload, dict)
+        or type(payload.get("code")) is not int
+        or payload["code"] != 0
+        or payload.get("status") is not True
         or not isinstance(payload.get("data"), dict)
     ):
         raise ValueError("Kimi Open API balance response unavailable")

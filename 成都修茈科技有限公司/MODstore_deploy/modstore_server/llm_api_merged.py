@@ -360,22 +360,29 @@ async def self_byok_resources(
             providers = configured_user_provider_ids(db, int(user.id))
             credentials = (
                 resolve_credentials(db, int(user.id), "xiaomi", user_only=True)
-                if include_quota and "xiaomi" in providers else (None, None, "none")
+                if include_quota and "xiaomi" in providers
+                else (None, None, "none")
             )
         return providers, credentials
 
     providers, (key, base, source) = await asyncio.to_thread(read)
-    rows = [{"provider": provider, "quota_status": "unknown", "quota_windows": []}
-            for provider in providers]
+    rows = [
+        {"provider": provider, "quota_status": "unknown", "quota_windows": []}
+        for provider in providers
+    ]
     if include_quota and source == "user_override" and key and base:
         quota = await fetch_xiaomi_token_plan_quota(key, base_url=base)
         if quota.get("visibility") == "exact" and quota.get("source") == "xiaomi_token_plan_api":
             for row in rows:
                 if row["provider"] == "xiaomi":
                     # The existing provider quota monitor supplies the only quota facts.
-                    row.update(quota={
-                        field: quota.get(field) for field in ("source", "visibility", "remaining_percent", "resources")
-                    }, quota_checked_at=datetime.now(timezone.utc).isoformat())
+                    row.update(
+                        quota={
+                            field: quota.get(field)
+                            for field in ("source", "visibility", "remaining_percent", "resources")
+                        },
+                        quota_checked_at=datetime.now(timezone.utc).isoformat(),
+                    )
     return {
         "success": True,
         "scope": "customer_byok",

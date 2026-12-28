@@ -1,6 +1,7 @@
 """Signed quota Mod integration with synthetic accounts only; never calls model vendors."""
 import asyncio
 import json
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -9,11 +10,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.application.tools.mod_tool_registry import (
+    discover_mod_tool_declarations,
+    execute_mod_action,
+)
 from app.db.models.user import Session as LoginSession
 from app.enterprise.mod_entitlements import request_entitlement_scope, set_session_entitlements
-from app.fastapi_routes.mods_routes import get_mods_router
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
-from app.application.tools.mod_tool_registry import discover_mod_tool_declarations, execute_mod_action
+from app.fastapi_routes.mods_routes import get_mods_router
 from app.infrastructure.mods import mod_manager
 from app.infrastructure.mods.install_receipts import read_verified_install
 from app.infrastructure.mods.package import ModPackage
@@ -119,6 +123,7 @@ def test_signed_quota_mod_rechecks_current_user_entitlement_and_uninstall(tmp_pa
 async def test_desktop_own_provider_bridge_never_falls_back_to_request_token(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
+
     from app.application import market_account
 
     resolve = AsyncMock(return_value="fixture-bound-session-token")
@@ -152,7 +157,7 @@ async def test_desktop_own_provider_bridge_never_falls_back_to_request_token(mon
 
 def test_customer_only_projects_current_exact_mimo_monitor_facts():
     from datetime import datetime, timedelta, timezone
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     data = project_customer_resources({
         "success": True, "scope": "customer_byok", "providers": [{
             "provider": "xiaomi", "quota_checked_at": now.isoformat(),

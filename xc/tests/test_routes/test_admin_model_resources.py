@@ -1,5 +1,5 @@
 """Synthetic management quota fixtures; no customer ledger or provider calls."""
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -125,7 +125,7 @@ def test_desktop_console_whitelists_only_exact_read():
 
 def test_existing_mimo_quota_projection_uses_only_exact_current_window():
     from datetime import datetime, timedelta, timezone
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     sample = now.isoformat()
     future = int((now + timedelta(hours=1)).timestamp() * 1000)
     row = {

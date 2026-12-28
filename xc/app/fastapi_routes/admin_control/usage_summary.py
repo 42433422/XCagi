@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
@@ -141,7 +141,7 @@ def project_model_resources(local: JsonObject, snapshot: JsonObject | None = Non
     def count(value):
         return value if type(value) is int and value >= 0 else None
 
-    sampled = datetime.now(timezone.utc).isoformat()
+    sampled = datetime.now(UTC).isoformat()
     available = local.get("available") is True and local.get("estimated") is not True
     by_model = local.get("by_model") if available else {}
     by_model = by_model if isinstance(by_model, dict) else {}

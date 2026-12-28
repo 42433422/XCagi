@@ -2,7 +2,7 @@
 
 No credentials, model call, provider fetching, or accounting belongs here.
 """
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -21,7 +21,7 @@ def xiaomi_credit_windows(
 ) -> tuple[str, list[dict[str, Any]]]:
     """Consume the existing official MiMo monitor's normalized exact result."""
     sample = _date(checked_at)
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if quota.get("source") != "xiaomi_token_plan_api" or quota.get("visibility") != "exact" or not sample:
         return "unknown", []
     if not 0 <= (current - sample).total_seconds() <= 300:
@@ -38,7 +38,7 @@ def xiaomi_credit_windows(
         if type(total) is not int or total <= 0 or type(used) is not int or used < 0 or type(reset) is not int:
             continue
         try:
-            end = datetime.fromtimestamp(reset / 1000, timezone.utc)
+            end = datetime.fromtimestamp(reset / 1000, UTC)
         except (OverflowError, OSError, ValueError):
             continue
         if end <= current:
