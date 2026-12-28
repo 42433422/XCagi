@@ -1,6 +1,10 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 Apache License 2.0, rust-v0.171.0 (ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)
+XCAGI compared protocol/src/plan_tool.rs, core/src/session/rollout_reconstruction.rs
+and core/src/tools/context.rs. Host records preserve XCAGI revisions, original
+employee scope, independent delivery evidence and the frozen pytest collection.
+JUnit parsing uses roxmltree 0.21.3 (MIT OR Apache-2.0, https://github.com/RazrFalcon/roxmltree).
 XCAGI compared app-server-protocol/src/protocol/thread_history.rs, core/src/rollout_budget.rs,
 core/src/tools/handlers/mcp.rs, secrets/src/sanitizer.rs, core/src/agent/status.rs,
 app-server/src/bespoke_event_handling.rs, app-server-client/src/remote.rs,

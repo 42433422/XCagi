@@ -5,11 +5,13 @@ from __future__ import annotations
 import copy
 import uuid
 from dataclasses import MISSING, fields
-from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
+from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL
 from xcagi_core import RecordLayout, request_merge_allowed
 from xcagi_core import merge_llm_call as merge_llm_call
+from xcagi_core import read_result_history as read_result_history
+from xcagi_core import readable_plan_history as readable_plan_history
 from xcagi_core import recorded_llm_usage as recorded_llm_usage
 from xcagi_core import refresh_llm_totals as refresh_llm_totals
 
@@ -24,7 +26,6 @@ CallStatus = Literal[
     "pending", "running", "completed", "failed", "unknown", "cancelled", "waiting_user", "blocked"
 ]
 CALL_STATUSES = frozenset(get_args(CallStatus))
-_TERMINAL = frozenset(("completed", "failed", "cancelled"))
 
 
 def normalize_call_status(value: Any, *, default: str = "unknown") -> CallStatus:
@@ -61,105 +62,6 @@ def record_layout(model, first=(), **overrides):
     if set(projection) - keys or overrides.keys() - keys:
         raise TypeError(f"unknown persisted field on {model.__name__}")
     return RecordLayout(model, columns, projection)
-
-
-def _readable_plan(plan: Any, *, required: bool) -> bool:
-    """Check persisted node identities before indexing the graph or reading its dependencies."""
-    if not isinstance(plan, dict) or not isinstance(plan.get("metadata", {}), dict):
-        return False
-    nodes = plan.get("nodes", [])
-    if not isinstance(nodes, list) or (required and not nodes):
-        return False
-    seen: set[str] = set()
-    for node in nodes:
-        if not isinstance(node, dict):
-            return False
-        key = node.get("node_id")
-        dependencies = node.get("depends_on", [])
-        if (
-            not isinstance(key, str)
-            or not key.strip()
-            or key in seen
-            or not isinstance(node.get("params", {}), dict)
-            or not isinstance(dependencies, list)
-            or not all(isinstance(dep, str) and dep.strip() for dep in dependencies)
-        ):
-            return False
-        seen.add(key)
-    return True
-
-
-def readable_plan_history(run: AgentRun, *, require_plan: bool = False) -> bool:
-    """Legacy runs may lack a plan. Never coerce an unreadable graph into an empty plan."""
-    revision = run.metadata.get("plan_revision", {})
-    if not isinstance(revision, dict) or not _readable_plan(
-        run.metadata.get("plan", {}), required=require_plan
-    ):
-        return False
-    history = revision.get("history", [])
-    version = revision.get("version", 0)
-    if not isinstance(history, list) or type(version) is not int or version < 0:
-        return False
-    if require_plan and version != len(history):
-        return False
-    for index, entry in enumerate(history):
-        if not isinstance(entry, dict) or not _readable_plan(
-            entry.get("plan", {}), required=require_plan
-        ):
-            return False
-        if require_plan and (
-            type(entry.get("base_version")) is not int
-            or entry["base_version"] != index
-            or type(entry.get("version")) is not int
-            or entry["version"] != index + 1
-        ):
-            return False
-    ids = revision.get("superseded_step_ids", [])
-    return isinstance(ids, list) and all(isinstance(key, str) and key.strip() for key in ids)
-
-
-def read_result_history(
-    run: AgentRun, *, require_plan: bool = False
-) -> tuple[set[str], dict[str, Any]] | None:
-    """A missing legacy revision excludes nothing. Damaged evidence is inconclusive."""
-    if not readable_plan_history(run, require_plan=require_plan):
-        return None
-    ids = run.metadata.get("plan_revision", {}).get("superseded_step_ids", [])
-
-    runtime = run.metadata.get("xiaox_runtime", {})
-    if not isinstance(runtime, dict):
-        return None
-    calls = runtime.get("calls", {})
-    if not isinstance(calls, dict):
-        return None
-    result = run.final_output.get("xiaox_result", {})
-    if not isinstance(result, dict):
-        return None
-    rows = result.get("business_receipts", [])
-    if not isinstance(rows, list):
-        return None
-    for call in chain(calls.values(), rows):
-        if not isinstance(call, dict):
-            return None
-        receipt = call.get("receipt")
-        if receipt is None:
-            continue
-        if not isinstance(receipt, dict):
-            return None
-        dimensions = receipt.get("state_dimensions", {})
-        if not isinstance(dimensions, dict) or not isinstance(
-            dimensions.get("approval_status", ""), str
-        ):
-            return None
-        manifest = receipt.get("result_manifest")
-        if manifest is None:
-            continue
-        if not isinstance(manifest, dict):
-            return None
-        sources = manifest.get("sources", [])
-        if not isinstance(sources, list) or not all(isinstance(row, dict) for row in sources):
-            return None
-    return set(ids), calls
 
 
 def project_llm_totals(run: AgentRun, output: dict, *, retained: dict | None = None) -> None:

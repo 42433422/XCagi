@@ -18,7 +18,6 @@ from xml.etree.ElementTree import ParseError
 
 import xcagi_core as core
 from defusedxml.common import DefusedXmlException
-from defusedxml.ElementTree import fromstring
 
 from app.application.agent_orchestrator.development_workspace_evidence import (
     _MAX_BYTES,
@@ -507,8 +506,7 @@ def development_pytest_configuration(context: dict, *, create: bool = False) -> 
 
 
 def _junit(root: Path, report: str, test_files: list[str]) -> dict:
-    document = fromstring(read_development_file(root, report))
-    actual = core.development_junit(document, test_files, json.loads)
+    actual = core.development_junit(read_development_file(root, report), test_files)
     return {"cases": actual, "tests": len(actual), "failures": 0, "errors": 0, "skipped": 0}
 
 

@@ -28,8 +28,7 @@ pub mod context;
 pub mod continuation;
 pub mod contract_samples;
 pub mod cost;
-#[cfg(feature = "python")]
-mod development;
+pub mod development;
 pub mod dialogue;
 pub mod dimensions;
 pub mod discovery;
@@ -73,8 +72,7 @@ pub mod quality;
 pub mod queue;
 pub mod queue_state;
 pub mod recall;
-#[cfg(feature = "python")]
-mod record;
+pub mod record;
 pub mod recovery;
 pub mod relations;
 pub mod repair;
@@ -85,12 +83,10 @@ pub mod review_schedule;
 mod risk;
 pub mod rpc;
 pub mod run_result;
-#[cfg(feature = "python")]
-mod runtime_receipts;
+pub mod runtime_receipts;
 pub mod schedule;
 mod schema;
-#[cfg(feature = "python")]
-mod selection;
+pub mod selection;
 pub mod stale;
 pub mod step;
 mod stream;
@@ -101,8 +97,7 @@ pub mod task;
 pub mod time_budget;
 pub mod traffic;
 pub mod tutorial;
-#[cfg(feature = "python")]
-mod verification;
+pub mod verification;
 pub mod wire;
 pub mod workbook;
 pub mod workbook_write;

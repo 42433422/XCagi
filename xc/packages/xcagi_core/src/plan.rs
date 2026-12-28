@@ -244,7 +244,7 @@ impl Record for Bound<'_, PyAny> {
             }}
         }
         fields!(step_id node_id action tool_id params depends_on status output risk idempotent
-                read_only call_id metadata run_id employee_id message user_id event_type data)
+                read_only call_id metadata run_id employee_id message user_id event_type data event_id sequence)
         .map(Some)
     }
     fn dictionary(&self) -> PyResult<bool> {

@@ -16,36 +16,52 @@ fn failure(state: &str) -> bool {
     )
 }
 
-#[pyfunction]
-fn matching_read_failure(
-    row: &Dict<'_>,
-    receipt: &Dict<'_>,
-    steps: &Value<'_>,
+/// Legacy display messages may lack IDs. An explicit mismatch always wins.
+pub fn matches<R: Report>(
+    row: &R,
+    receipt: &R,
     strict: bool,
-) -> PyResult<bool> {
-    let state = dict_field!(row, "state");
-    if !state.extract::<&str>().is_ok_and(failure) || !state.eq(dict_field!(receipt, "status"))? {
-        return Ok(false);
-    }
-    // Legacy display messages may lack IDs. An explicit mismatch always wins.
+    consistent: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    let state = row.field("state")?;
     let mode = if strict {
         Binding::Failed
     } else {
         Binding::Display
     };
-    if !bound_ids(row, receipt, mode)? {
-        return Ok(false);
-    }
-    for item in envelopes(receipt.as_any(), steps, true)?.try_iter()? {
+    Ok(state.string().is_some_and(failure)
+        && state.same(&receipt.field("status")?)?
+        && bound_ids(row, receipt, mode)?
+        && consistent()?)
+}
+
+pub fn failed_part<R: Report>(part: &R) -> Result<bool, R::Error> {
+    Ok(!part.marked("pending_approval")?
+        && !part.marked("committed")?
+        && !part.marked("verified")?
+        && !part.marked("reconciliation_required")?
+        && !part.marked("requires_reconciliation")?
+        && !part.yes("success")?
+        && !part.yes("ok")?)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn matching_read_failure<'py>(
+    row: &Dict<'py>,
+    receipt: &Dict<'py>,
+    steps: &Value<'_>,
+    strict: bool,
+) -> PyResult<bool> {
+    matches(row.as_any(), receipt.as_any(), strict, || {
+        consistent(receipt.as_any(), steps)
+    })
+}
+#[cfg(feature = "python")]
+fn consistent(receipt: &Value<'_>, steps: &Value<'_>) -> PyResult<bool> {
+    for item in envelopes(receipt, steps, true)?.try_iter()? {
         let part = item?.cast_into::<PyDict>()?;
-        if dict_field!(&part, "pending_approval").is_truthy()?
-            || dict_field!(&part, "committed").is_truthy()?
-            || dict_field!(&part, "verified").is_truthy()?
-            || dict_field!(&part, "reconciliation_required").is_truthy()?
-            || dict_field!(&part, "requires_reconciliation").is_truthy()?
-            || flag(&part, "success", true)?
-            || flag(&part, "ok", true)?
-        {
+        if !failed_part(part.as_any())? {
             return Ok(false);
         }
         let mut conflict = false;
@@ -57,35 +73,32 @@ fn matching_read_failure(
     Ok(true)
 }
 
-#[pyfunction]
-pub(crate) fn read_failure_batch(
-    rows: &Value<'_>,
-    verify: &Value<'_>,
-    steps: &Value<'_>,
+/// Inspect only original failed reads. A later successful write may prove
+/// progress during recovery but may never erase an unresolved side effect.
+pub fn failed_reads<R: Report, I: IntoIterator<Item = Result<R, R::Error>>>(
+    rows: impl Fn() -> Result<I, R::Error>,
+    last: impl FnOnce() -> Result<Option<R>, R::Error>,
     recovery: bool,
-) -> PyResult<bool> {
-    // Successful batches are the common case. Skip expensive verification
-    // unless a failed attempt exists and the last call could prove progress.
+    mut verify: impl FnMut(&R) -> Result<bool, R::Error>,
+    mut consistent: impl FnMut(&R) -> Result<bool, R::Error>,
+    mut unknown: impl FnMut(R, bool) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    // Defer expensive verification until a failed attempt and a final
+    // completed call could actually prove progress.
     if recovery {
-        let py = rows.py();
-        if rows.len()? < 2 {
-            return Ok(false);
-        }
-        let item = rows.get_item(-1)?;
-        let Ok(last) = item.cast::<PyDict>() else {
+        let Some(last) = last()? else {
             return Ok(false);
         };
-        if !dict_field!(last, "state").eq(intern!(py, "completed"))? {
+        if !last.is_object() || !last.field("state")?.equals("completed")? {
             return Ok(false);
         }
-        let failed_state = intern!(py, "failed");
         let mut candidate = false;
-        for row in rows.try_iter()? {
-            let item = row?;
-            let Ok(row) = item.cast::<PyDict>() else {
+        for item in rows()? {
+            let row = item?;
+            if !row.is_object() {
                 return Ok(false);
-            };
-            if dict_field!(row, "state").eq(failed_state)? {
+            }
+            if row.field("state")?.equals("failed")? {
                 candidate = true;
                 break;
             }
@@ -95,52 +108,41 @@ pub(crate) fn read_failure_batch(
         }
     }
     let mut failed = false;
-    for item in rows.try_iter()? {
-        let item = item?;
-        let Ok(row) = item.cast::<PyDict>() else {
+    for row in rows()? {
+        let row = row?;
+        if !row.is_object() {
             return Ok(false);
-        };
-        let read = flag(row, "read_only", true)?;
+        }
+        let read = row.yes("read_only")?;
         if !read && !recovery {
             return Ok(false);
         }
-        if text(row, "state", "completed")? && verify.call1((row,))?.is_truthy()? {
+        if row.text("state", "completed")? && verify(&row)? {
             continue;
         }
-        let settled = text(row, "state", "failed")?;
+        let settled = row.text("state", "failed")?;
         if !read || (recovery && !settled) {
             return Ok(false);
         }
-        let Some(receipt) = child(row, "receipt")? else {
+        let Some(receipt) = row.object("receipt")? else {
             return Ok(false);
         };
-        if !flag(&receipt, "success", false)?
-            || dict_field!(&receipt, "needs_user_input").is_truthy()?
-            || !matching_read_failure(row, &receipt, steps, true)?
+        if !receipt.no("success")?
+            || receipt.marked("needs_user_input")?
+            || !matches(&row, &receipt, true, || consistent(&receipt))?
         {
             return Ok(false);
         }
-        let report = dict_field!(&receipt, "verification");
-        if !report.is_none() {
-            let Ok(review) = report.cast::<PyDict>() else {
-                return Ok(false);
-            };
-            if dict_field!(review, "accepted").is_truthy()?
-                || (text(row, "state", "unknown")? && flag(review, "accepted", false)?)
-                || verification_supports_business_completion(&report)?
-            {
-                return Ok(false);
-            }
+        let report = receipt.field("verification")?;
+        if !report.is_null()
+            && (!report.is_object()
+                || report.marked("accepted")?
+                || (row.text("state", "unknown")? && report.no("accepted")?)
+                || business_completion(&report)?)
+        {
+            return Ok(false);
         }
-        // Ignore only the outer phase. Uncertain nested effects still block publication.
-        let output = if settled {
-            receipt
-        } else {
-            let copy = receipt.copy()?;
-            copy.del_item("status")?;
-            copy
-        };
-        if unknown_output(output.as_any(), steps)? {
+        if unknown(receipt, settled)? {
             return Ok(false);
         }
         failed = true;
@@ -148,6 +150,39 @@ pub(crate) fn read_failure_batch(
     Ok(failed)
 }
 
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn read_failure_batch(
+    rows: &Value<'_>,
+    verify: &Value<'_>,
+    steps: &Value<'_>,
+    recovery: bool,
+) -> PyResult<bool> {
+    failed_reads(
+        || rows.try_iter(),
+        || {
+            if rows.len()? < 2 {
+                Ok(None)
+            } else {
+                rows.get_item(-1).map(Some)
+            }
+        },
+        recovery,
+        |row| verify.call1((row,))?.is_truthy(),
+        |receipt| consistent(receipt, steps),
+        |receipt, settled| {
+            // Ignore only the outer phase. Uncertain nested effects still block publication.
+            if settled {
+                return unknown_output(&receipt, steps);
+            }
+            let copy = receipt.cast::<PyDict>()?.copy()?;
+            copy.del_item("status")?;
+            unknown_output(copy.as_any(), steps)
+        },
+    )
+}
+
+#[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(matching_read_failure, m)?)?;
     m.add_function(wrap_pyfunction!(read_failure_batch, m)?)

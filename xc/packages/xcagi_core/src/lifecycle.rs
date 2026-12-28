@@ -302,6 +302,10 @@ mod python {
         m.add_function(wrap_pyfunction!(valid_identity, m)?)?;
         m.add("LIFECYCLE_PROTOCOL", PROTOCOL)?;
         m.add(
+            "MODEL_TERMINAL_STATES",
+            pyo3::types::PyFrozenSet::new(m.py(), MODEL_TERMINAL_STATES)?,
+        )?;
+        m.add(
             "LIFECYCLE_METHODS",
             pyo3::types::PyFrozenSet::new(m.py(), METHODS)?,
         )?;
@@ -321,8 +325,10 @@ pub enum Observation {
     Advance,
 }
 
+pub const MODEL_TERMINAL_STATES: [&str; 3] = ["completed", "failed", "cancelled"];
+
 pub(crate) fn terminal_model_state(s: &str) -> bool {
-    matches!(s, "completed" | "failed" | "cancelled")
+    MODEL_TERMINAL_STATES.contains(&s)
 }
 
 pub fn model_observation(before: &str, after: &str) -> Observation {

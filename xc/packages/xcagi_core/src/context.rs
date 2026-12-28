@@ -141,6 +141,13 @@ impl View for Obj<'_> {
             return Ok(None);
         };
         cached!(obj, get_item, key;
+            fingerprint hierarchy_parent_node_id narrowed_allowed_actions draft_scope context_keys committed
+            compensation_pending_node_ids plan plan_revision history base_version version
+            nodes metadata superseded_step_ids business_receipts result_manifest sources
+            code check_id business_fact_verified schema_sha256 completion_scope business_effect_verified
+            business_execution_verified surface_acceptance assertion current_state_verified verification_scope frozen_at
+            effect_request_id observations_sha256 contract_sha256 before_snapshot_sha256 snapshot_sha256 valid_rows_only
+            accept_suggested resume_params management_skill_id sequence event_id outcome
             expected_sha256 assertion_sha256 observed_sha256 expected steps downloads
             url size_bytes selector ref url_contains check
             request_id structuredContent structured_content content_blocks result_type resultType
@@ -220,6 +227,7 @@ impl View for Obj<'_> {
             return self.eq(intern!(self.py(), crate::lifecycle::PROTOCOL));
         }
         cached!(self, eq, text;
+            specialized reserved
             errors description goal_coverage
             waiting_user rejected expired unknown pending running
             cancelled failed needs_work not_required verified delivered

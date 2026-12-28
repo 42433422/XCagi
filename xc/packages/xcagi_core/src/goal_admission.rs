@@ -202,7 +202,7 @@ pub fn checkpoint<V: Receipt>(
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::{register, review_response, settled_review_available, settled_review_call};
+pub(crate) use python::{register, settled_review_available};
 #[cfg(feature = "python")]
 mod python {
     use crate::verification::{child, flag, text, Row};

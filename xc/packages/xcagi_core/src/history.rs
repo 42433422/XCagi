@@ -122,6 +122,164 @@ pub fn merge<T, K, E, M: Index<K, T, E>>(
     Ok(rows)
 }
 
+use crate::verification::Report;
+
+fn object_or_absent<R: Report>(row: &R, key: &'static str) -> Result<bool, R::Error> {
+    Ok(row.get(key)?.is_none_or(|v| v.is_object()))
+}
+
+fn identifiers<R: Report>(row: &R, key: &'static str) -> Result<bool, R::Error> {
+    let Some(ids) = row.get(key)? else {
+        return Ok(true);
+    };
+    Ok(ids.is_list() && !ids.any(|id| Ok(!id.nonblank()?))?)
+}
+
+/// Validate the stored graph as recorded. Never invent a missing dependency
+/// or discard an unreadable node before checking a child against its contract.
+pub fn readable_plan<R: Report>(plan: &R, required: bool) -> Result<bool, R::Error> {
+    if !plan.is_object() || !object_or_absent(plan, "metadata")? {
+        return Ok(false);
+    }
+    let Some(nodes) = plan.get("nodes")? else {
+        return Ok(!required);
+    };
+    if !nodes.is_list() || (required && !nodes.truthy()?) {
+        return Ok(false);
+    }
+    let mut seen = std::collections::HashSet::new();
+    Ok(!nodes.any(|node| {
+        if !node.is_object() {
+            return Ok(true);
+        }
+        let id = node.field("node_id")?;
+        Ok(!id.nonblank()?
+            || !seen.insert(id.string().unwrap_or_default().to_owned())
+            || !object_or_absent(&node, "params")?
+            || !identifiers(&node, "depends_on")?)
+    })?)
+}
+
+fn saved_plan<R: Report>(row: &R, required: bool) -> Result<bool, R::Error> {
+    row.get("plan")?
+        .map_or(Ok(!required), |plan| readable_plan(&plan, required))
+}
+
+pub fn plan_history<R: Report>(metadata: &R, required: bool) -> Result<bool, R::Error> {
+    if !metadata.is_object()
+        || !object_or_absent(metadata, "plan_revision")?
+        || !saved_plan(metadata, required)?
+    {
+        return Ok(false);
+    }
+    let revision = metadata.field("plan_revision")?;
+    let history = revision.get("history")?;
+    if history.as_ref().is_some_and(|v| !v.is_list()) {
+        return Ok(false);
+    }
+    let count = history.as_ref().map_or(Ok(0), |rows| rows.size())?;
+    match revision.get("version")? {
+        Some(v) if v.clone().count(0)?.is_none() || (required && !v.index(count)?) => {
+            return Ok(false)
+        }
+        None if required && count != 0 => return Ok(false),
+        _ => (),
+    }
+    if let Some(rows) = history {
+        let mut i = 0;
+        if rows.any(|entry| {
+            if !entry.is_object() || !saved_plan(&entry, required)? {
+                return Ok(true);
+            }
+            if required {
+                for (key, expected) in [("base_version", i), ("version", i + 1)] {
+                    let version = entry.field(key)?;
+                    if !version.integer() || !version.index(expected)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            i += 1;
+            Ok(false)
+        })? {
+            return Ok(false);
+        }
+    }
+    identifiers(&revision, "superseded_step_ids")
+}
+
+fn damaged<R: Report>(row: R) -> Result<bool, R::Error> {
+    if !row.is_object() {
+        return Ok(true);
+    }
+    let receipt = row.field("receipt")?;
+    if receipt.is_null() {
+        return Ok(false);
+    }
+    if !receipt.is_object() || !object_or_absent(&receipt, "state_dimensions")? {
+        return Ok(true);
+    }
+    if receipt
+        .field("state_dimensions")?
+        .get("approval_status")?
+        .is_some_and(|s| !s.is_string())
+    {
+        return Ok(true);
+    }
+    let manifest = receipt.field("result_manifest")?;
+    if manifest.is_null() {
+        return Ok(false);
+    }
+    if !manifest.is_object() {
+        return Ok(true);
+    }
+    let Some(sources) = manifest.get("sources")? else {
+        return Ok(false);
+    };
+    Ok(!sources.is_list() || sources.any(|v| Ok(!v.is_object()))?)
+}
+
+/// A missing legacy field excludes nothing. Explicitly damaged evidence
+/// withholds the entire history instead of silently removing one result.
+pub fn result_history<R: Report>(metadata: &R, output: &R) -> Result<bool, R::Error> {
+    if !metadata.is_object()
+        || !output.is_object()
+        || !object_or_absent(metadata, "xiaox_runtime")?
+        || !object_or_absent(output, "xiaox_result")?
+    {
+        return Ok(false);
+    }
+    let runtime = metadata.field("xiaox_runtime")?;
+    if !object_or_absent(&runtime, "calls")? {
+        return Ok(false);
+    }
+    let rows = output.field("xiaox_result")?.get("business_receipts")?;
+    if rows.as_ref().is_some_and(|v| !v.is_list()) {
+        return Ok(false);
+    }
+    let mut valid = Ok(true);
+    runtime.field("calls")?.visit_children(|row| {
+        if matches!(valid, Ok(true)) {
+            valid = damaged(row).map(|bad| !bad)
+        }
+    });
+    Ok(valid? && !rows.map_or(Ok(false), |v| v.any(damaged))?)
+}
+
+#[test]
+fn missing_legacy_fields_and_damaged_revisions_are_distinct() {
+    use serde_json::json;
+    let mut meta = json!({"plan":{"nodes":[{"node_id":"a"}]},"plan_revision":{"version":1,"history":[{"base_version":0,"version":1,"plan":{"nodes":[{"node_id":"b"}]}}]}});
+    assert!(plan_history(&&meta, true).unwrap());
+    meta["plan_revision"]["history"][0]["base_version"] = json!(false);
+    assert!(!plan_history(&&meta, true).unwrap());
+    assert!(plan_history(&&meta, false).unwrap());
+    assert!(result_history(&&meta, &&json!({})).unwrap());
+    meta["xiaox_runtime"] =
+        json!({"calls":{"a":{"receipt":{"result_manifest":{"sources":[null]}}}}});
+    assert!(!result_history(&&meta, &&json!({})).unwrap());
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 
@@ -132,7 +290,7 @@ mod python {
         exceptions::PyValueError,
         intern,
         prelude::*,
-        types::{PyDict, PyList, PyString, PyTuple},
+        types::{PyDict, PyList, PySet, PyString, PyTuple},
     };
 
     type Item<'py> = Bound<'py, PyAny>;
@@ -250,7 +408,46 @@ mod python {
         Ok(rows.values())
     }
 
+    #[pyfunction(name="readable_plan",signature=(plan,*,required))]
+    fn check_plan(plan: &Item<'_>, required: bool) -> PyResult<bool> {
+        readable_plan(plan, required)
+    }
+
+    #[pyfunction(name="readable_plan_history",signature=(run,*,require_plan=false))]
+    fn check_history(run: &Item<'_>, require_plan: bool) -> PyResult<bool> {
+        plan_history(&run.getattr(intern!(run.py(), "metadata"))?, require_plan)
+    }
+
+    #[pyfunction(name="read_result_history",signature=(run,*,require_plan=false))]
+    fn check_results<'py>(
+        run: &Item<'py>,
+        require_plan: bool,
+    ) -> PyResult<Option<(Bound<'py, PySet>, Bound<'py, PyDict>)>> {
+        let py = run.py();
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        if !plan_history(&meta, require_plan)?
+            || !result_history(&meta, &run.getattr(intern!(py, "final_output"))?)?
+        {
+            return Ok(None);
+        }
+        use crate::context::View;
+        let ids = PySet::empty(py)?;
+        if let Some(previous) = meta.field("plan_revision")?.get("superseded_step_ids")? {
+            for id in previous.cast::<PyList>()? {
+                ids.add(id)?
+            }
+        }
+        let calls = meta.field("xiaox_runtime")?.get("calls")?.map_or_else(
+            || Ok(PyDict::new(py)),
+            |v| v.cast_into::<PyDict>().map_err(PyErr::from),
+        )?;
+        Ok(Some((ids, calls)))
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(check_plan, m)?)?;
+        m.add_function(wrap_pyfunction!(check_history, m)?)?;
+        m.add_function(wrap_pyfunction!(check_results, m)?)?;
         m.add_function(wrap_pyfunction!(event_delta, m)?)?;
         m.add_function(wrap_pyfunction!(merge_run_events, m)?)
     }

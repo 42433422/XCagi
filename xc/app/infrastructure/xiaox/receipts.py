@@ -346,14 +346,14 @@ def _observe_call(store, binding, call, read_child):
     if history is None:
         # Duplicate IDs break graph indexing, but two readable nodes already
         # contradict the frozen single action when no revision was admitted.
-        from app.application.agent_orchestrator.run_model_support import _readable_plan
+        from xcagi_core import readable_plan
 
         plan = child.metadata.get("plan")
         nodes = plan.get("nodes") if isinstance(plan, dict) else None
         if (
             child.metadata.get("plan_revision", {}) == {}
             and isinstance(nodes, list) and len(nodes) > 1
-            and all(_readable_plan({**plan, "nodes": [node]}, required=True) for node in nodes)
+            and all(readable_plan({**plan, "nodes": [node]}, required=True) for node in nodes)
         ):
             raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
         return unreadable()
