@@ -1,7 +1,7 @@
 {
   "id": "campus-sales-employee",
   "name": "校园业务员",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "artifact": "employee_pack",
   "author": "xcagi",
   "category": "business",
@@ -54,7 +54,7 @@
       "id": "campus-sales-employee",
       "name": "校园业务员",
       "description": "负责校园实习材料等业务订单的客户对接、资料整理交付、主动跟进与老板汇报的业务员",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "area": "business-service"
     },
     "perception": {

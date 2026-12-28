@@ -1,7 +1,7 @@
 {
   "id": "user-customer-service-officer",
   "name": "用户客服员工",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": "admin",
   "description": "在企业软件专属客服会话中提供产品答疑、工单受理和进度查询，并承接本机微信、抖音私信与指定客户群的接待值守和需求采集。",
   "artifact": "employee_pack",
@@ -26,7 +26,7 @@
   "employee_config_v2": {
     "identity": {
       "id": "user-customer-service-officer",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "artifact": "employee_pack",
       "name": "用户客服员工",
       "description": "在企业软件专属客服会话中提供产品答疑、工单受理和进度查询，并承接本机微信、抖音私信与指定客户群的接待值守和需求采集。",

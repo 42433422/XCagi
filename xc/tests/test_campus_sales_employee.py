@@ -423,3 +423,68 @@ def test_money_event_bypasses_chat_report_throttle_and_sends_truth(mod):
     assert not st.claims_unverified_receipt(money_reports[0])
     facts = mod.status_snapshot(7)["facts"]
     assert any("¥88.00" in f and "未收款进账" in f for f in facts)
+
+
+@pytest.mark.parametrize(
+    ("initial", "message", "model_updates", "expected"),
+    [
+        ({"name": "测试甲", "student_id": "2026000001", "class_name": "测试班"},
+         "封面姓名：测试乙", {}, True),
+        ({"name": "测试甲", "student_id": "2026000001", "class_name": "测试班"},
+         "请调整封面", {"name": "测试乙"}, True),
+        ({"name": "测试甲", "class_name": "测试班"}, "学号：2026000001", {}, True),
+        ({"name": "测试甲", "student_id": "2026000001", "class_name": "测试班"},
+         "封面姓名：测试甲", {}, False),
+        ({"name": "测试甲"}, "封面姓名：测试乙", {}, False),
+    ],
+)
+def test_cover_change_uses_snapshot_before_updates(mod, monkeypatch, initial, message, model_updates, expected):
+    import json
+
+    uid = 7
+    mod.store.apply_cover_updates(uid, initial)
+    before = mod.brain._cover_key(mod.store.load(uid)["cover"])
+    mod.store.update(uid, lambda st: st["deliverables"].update(cover_key=before))
+    calls = []
+
+    def fake_generate(user_id, **kwargs):
+        calls.append((user_id, kwargs))
+        return {"ok": True, "started": True}
+
+    monkeypatch.setattr(mod.brain, "kick_generate", fake_generate)
+    monkeypatch.setattr(
+        mod.store, "enqueue_outbox", lambda *args, **kwargs: {"ok": True, "id": "synthetic"}
+    )
+
+    async def fake_llm(_system, _prompt):
+        return json.dumps({"reply": "收到信息", "cover_updates": model_updates})
+
+    contact = mod.store.load(uid)["config"]["client_contact"]
+    result = asyncio.run(mod.brain.handle_wechat_turn(uid, contact, "client", message, [], fake_llm))
+    assert result["queued"] is True
+    assert len(calls) == int(expected)
+    if expected:
+        assert calls == [(uid, {
+            "to_client": True, "to_boss": True, "redeliver_cover": True, "background": True,
+        })]
+    duplicate = asyncio.run(mod.brain.handle_wechat_turn(uid, contact, "client", message, [], fake_llm))
+    assert duplicate["duplicate"] is True
+    assert len(calls) == int(expected)
+
+
+def test_explicit_revision_takes_priority_over_cover_redelivery(mod, monkeypatch):
+    import json
+
+    uid = 7
+    mod.store.apply_cover_updates(uid, {"name": "测试甲", "student_id": "2026000001", "class_name": "测试班"})
+    calls = []
+    monkeypatch.setattr(mod.brain, "kick_generate", lambda user_id, **kwargs: calls.append((user_id, kwargs)))
+    monkeypatch.setattr(mod.store, "enqueue_outbox", lambda *args, **kwargs: {"ok": True, "id": "synthetic"})
+
+    async def fake_llm(_system, _prompt):
+        return json.dumps({"reply": "收到信息", "cover_updates": {"name": "测试乙"}})
+
+    contact = mod.store.load(uid)["config"]["client_contact"]
+    result = asyncio.run(mod.brain.handle_wechat_turn(uid, contact, "client", "修改报告封面", [], fake_llm))
+    assert result["queued"] is True
+    assert calls == [(uid, {"to_client": True, "to_boss": True, "revision": True, "background": True})]
