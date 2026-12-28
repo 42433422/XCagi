@@ -1,5 +1,5 @@
 {
-  "lines": 3145081,
+  "lines": 3145219,
   "updated": "2026-12-29",
-  "note": "Synced main a2be4f71da..17c773d6db including knowledge gap receipts, Mod regressions and PR coordination (+778 maintained lines). d40199a197 retires 3 Python modules (-18); combined +760."
+  "note": "Merge upstream daily changelog #3640 (138 lines). Since dffbada633 main adds 916 lines through 2fb6053ab4, trace/employee retirement removes 18; total +898."
 }
