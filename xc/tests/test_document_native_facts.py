@@ -457,7 +457,7 @@ def test_delimited_native_utf8_preflight_crosses_chunk_boundary_and_falls_back(t
     path = tmp_path / "split.csv"
     prefix = b"a,b\n" + b"x" * (64 * 1024 - 5)
     # The first byte of a four-byte scalar is the final byte of the first preflight chunk.
-    path.write_bytes(prefix + "💡".encode("utf-8") + b",0\n")
+    path.write_bytes(prefix + "💡".encode() + b",0\n")
     import csv
     old_limit = csv.field_size_limit()
     try:

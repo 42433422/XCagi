@@ -11,9 +11,9 @@ from typing import Any
 from app.application.elt.errors import EltError
 from app.application.elt.parser_ocr_provenance import enrich_ocr_provenance
 from app.application.elt.parser_structure import (
+    assign_header_pairs,
     business_note_text,
     detect_table_layout,
-    assign_header_pairs,
     is_auxiliary_sheet_name,
     probe_sheet_rows,
 )
