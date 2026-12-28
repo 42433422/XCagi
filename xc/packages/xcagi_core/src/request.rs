@@ -373,6 +373,109 @@ pub fn protect_review(
     }
 }
 
+/// Only portable text can use its serialized UTF-8 byte count as an upper
+/// bound. Unmeasured provider state needs the entire qualified route window.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn remediation_budget(
+    window: usize,
+    output: usize,
+    available: usize,
+    prompt: Option<usize>,
+) -> Option<(usize, usize)> {
+    if let Some(bytes) = prompt.filter(|n| *n < available) {
+        let allowed = output.min(available - bytes);
+        Some((window.min(bytes + allowed), allowed))
+    } else {
+        (window <= available).then_some((window, output))
+    }
+}
+
+/// The original turn owns both the verification slot and its reserved cost.
+/// Recheck against the live grant inside the host CAS as well as at ingress.
+pub fn verification_scope<V: View>(
+    metadata: &V,
+    job: &str,
+    expected: &str,
+    body: &V,
+) -> Result<Option<(u16, &'static str)>, V::Error> {
+    if job.is_empty() && !metadata.field("active_phase")?.equals("verification")? {
+        return Ok(None);
+    }
+    Ok(if job.is_empty() || job != expected {
+        Some((
+            403,
+            "Model request is not bound to the host verification task",
+        ))
+    } else if body.field("tools")?.truthy()? {
+        Some((400, "Independent verification must be a tool-free request"))
+    } else {
+        None
+    })
+}
+
+/// Do not debit child commitments or the review reserve a second time.
+/// Return the new amount held by this run and the total required headroom.
+pub fn sample_cost<U: crate::cost::Units>(
+    held: &U,
+    children: &U,
+    reserve: &U,
+    review: &U,
+    verification: bool,
+) -> Result<(U, U), U::Error> {
+    let next = held.plus(reserve)?;
+    let mut required = next.plus(children)?;
+    if !verification {
+        required = required.plus(review)?;
+    }
+    Ok((next, required))
+}
+
+/// A detached platform reread is only valid against its exact SQL snapshot.
+/// Live streaming has no detached snapshot and uses the active host lease.
+pub fn original_request<V: View>(
+    metadata: &V,
+    current: &V,
+    expected: &V,
+) -> Result<bool, V::Error> {
+    Ok(expected.is_null()
+        || (current.is_object()
+            && !metadata.field("coordinator_active")?.truthy()?
+            && current.same(expected)?))
+}
+
+#[test]
+fn verification_budget_and_late_receipts_stay_with_the_original_request() {
+    use serde_json::json;
+    let meta = json!({"active_phase":"verification"});
+    let body = json!({"tools":[]});
+    let reject = |job, input: &serde_json::Value| {
+        verification_scope(&&meta, job, "job", &input)
+            .unwrap()
+            .map(|(code, _)| code)
+    };
+    assert_eq!(reject("", &body), Some(403));
+    assert_eq!(reject("other", &body), Some(403));
+    assert_eq!(reject("job", &json!({"tools":[{}]})), Some(400));
+    assert_eq!(reject("job", &body), None);
+    assert_eq!(sample_cost(&10u128, &5, &3, &7, false), Ok((13, 25)));
+    assert_eq!(sample_cost(&10u128, &5, &3, &7, true), Ok((13, 18)));
+    assert!(sample_cost(&u128::MAX, &0, &1, &0, true).is_err());
+    assert_eq!(
+        remediation_budget(8000, 4000, 4000, Some(15)),
+        Some((4000, 3985))
+    );
+    assert_eq!(remediation_budget(8000, 4000, 4000, Some(4000)), None);
+    assert_eq!(remediation_budget(8000, 4000, 7999, None), None);
+    assert_eq!(
+        remediation_budget(8000, 4000, 8000, None),
+        Some((8000, 4000))
+    );
+    let call = json!({"state":"unknown","attempt":2});
+    assert!(original_request(&&meta, &&call, &&call).unwrap());
+    assert!(!original_request(&&meta, &&call, &&json!({"state":"unknown","attempt":1})).unwrap());
+    assert!(!original_request(&&json!({"coordinator_active":true}), &&call, &&call).unwrap());
+}
+
 /// Codex drains the outstanding tools before sampling again. SQL rows are
 /// unordered and failed routes leave gaps. Only a single continuous sequence
 /// of completed samples within this host attempt can authorize the next call.

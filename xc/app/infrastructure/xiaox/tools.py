@@ -17,6 +17,7 @@ from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
+from xcagi_core import parallel_read_eligible, publish_contracts, published_digest
 
 from app.application.agent_orchestrator import tool_spec
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -231,44 +232,21 @@ class XiaoxToolBridge:
     def _contract_key(spec: ToolActionSpecV2) -> str:
         return canonical_digest([spec.tool_id, spec.action])
 
-    @staticmethod
-    def _published_entries(metadata: dict[str, Any], field: str = "entries") -> dict[str, str]:
-        snapshot = metadata.get("published_contracts")
-        if not isinstance(snapshot, dict) or snapshot.get("generation") != metadata["generation"]:
-            return {}
-        entries = snapshot.get(field)
-        if not isinstance(entries, dict):
-            return {}
-        return {k: v for k, v in entries.items() if isinstance(k, str) and isinstance(v, str)}
-
     def _remember_contracts(
         self, binding: XiaoxBinding, specs: list[ToolActionSpecV2], *, task_projection: bool = False,
     ) -> None:
         if not specs and not task_projection:
             return
-        generation = binding.generation
-        published, projected = {}, {}
-        for spec in specs:
-            key = self._contract_key(spec)
-            published[key] = spec.schema_digest
-            if task_projection and host_read_eligible(spec):
-                projected[key] = spec.schema_digest
+        contracts = [
+            (self._contract_key(spec), spec.schema_digest, task_projection and host_read_eligible(spec),
+             parallel_read_eligible(spec, binding.run.metadata))
+            for spec in specs
+        ]
 
         def remember(_run: Any, metadata: dict[str, Any]) -> None:
-            # Publication evidence is not an authorization grant.
-            entries = self._published_entries(metadata)
-            for key, digest in published.items():
-                entries.pop(key, None)
-                entries[key] = digest
-            while len(entries) > 512:
-                entries.pop(next(iter(entries)))
-            reads = projected if task_projection else self._published_entries(metadata, "read_entries")
-            metadata["published_contracts"] = {
-                "generation": generation, "entries": entries,
-                "read_entries": {k: v for k, v in reads.items() if entries.get(k) == v},
-            }
+            publish_contracts(metadata, contracts, task_projection)
 
-        self.store.update(binding.run_id, remember, generation=generation, skip_unchanged=True)
+        self.store.update(binding.run_id, remember, generation=binding.generation, skip_unchanged=True)
 
     def _published_digest(
         self, binding: XiaoxBinding, spec: ToolActionSpecV2, args: dict[str, Any]
@@ -282,7 +260,7 @@ class XiaoxToolBridge:
             if digest:
                 return digest if isinstance(digest, str) else None
         # Always resolve live authority and compare the current digest before execution.
-        return self._published_entries(binding.run.metadata["xiaox_runtime"]).get(self._contract_key(spec))
+        return published_digest(binding.run.metadata["xiaox_runtime"], self._contract_key(spec))
 
     @staticmethod
     def _host_call_id(
@@ -645,17 +623,17 @@ class XiaoxToolBridge:
         # The public metadata snapshot deep-copies every past receipt. Read only
         # the two publication maps from this invocation's freshly admitted run.
         runtime = binding.run.metadata["xiaox_runtime"]
-        reads = self._published_entries(runtime, "read_entries")
         tool, action = arguments.get("tool_id"), arguments.get("action")
         key = canonical_digest([tool, action])
         # Only collapse an echoed action for a projected read. Registered dotted IDs win.
-        if key not in reads and isinstance(tool, str) and isinstance(action, str) and action:
+        digest = published_digest(runtime, key, "read_entries")
+        if digest is None and isinstance(tool, str) and isinstance(action, str) and action:
             base = tool.removesuffix(f".{action}")
             candidate = canonical_digest([base, action])
-            if base and candidate in reads and not tool_spec.build_tool_specs_v2(tool_id=tool):
+            projected = published_digest(runtime, candidate, "read_entries")
+            if base and projected and not tool_spec.build_tool_specs_v2(tool_id=tool):
                 arguments = {**arguments, "tool_id": base}
-                key = candidate
-        digest = reads.get(key)
+                key, digest = candidate, projected
         if not digest:
             raise XiaoxBindingError("capability_not_projected", "本轮未暴露此只读契约，请检索当前授权能力")
         batches = None
@@ -671,7 +649,7 @@ class XiaoxToolBridge:
         spec = self.authorized_action_spec(binding, arguments, describe=True)
         if (
             not host_read_eligible(spec)
-            or self._published_entries(runtime).get(key) != digest
+            or published_digest(runtime, key) != digest
             or spec.schema_digest != digest
             or (batches and not read_batches(spec, batches))
         ):
@@ -692,7 +670,7 @@ class XiaoxToolBridge:
     def _guide_discovered_read(self, binding: XiaoxBinding, args: dict, result: dict) -> None:
         """An unprojected read stays rejected. Only suggest a published, live read-only call."""
         identity = [args.get("tool_id"), args.get("action")]
-        digest = self._published_entries(binding.run.metadata["xiaox_runtime"]).get(canonical_digest(identity))
+        digest = published_digest(binding.run.metadata["xiaox_runtime"], canonical_digest(identity))
         if not digest or args.get("schema_digest", digest) != digest:
             return
         try:
@@ -883,8 +861,8 @@ class XiaoxToolBridge:
 
                 hint = device_guidance(binding.context)
                 if hint and binding.run.metadata["xiaox_runtime"].get("allowed_actions") is None:
-                    entries = self._published_entries(binding.run.metadata["xiaox_runtime"])
-                    if canonical_digest(["desktop_automation", "computer_observe"]) in entries:
+                    key = canonical_digest(["desktop_automation", "computer_observe"])
+                    if published_digest(binding.run.metadata["xiaox_runtime"], key) is not None:
                         next_step += (
                             "如结果与网页或应用任务无关，停止检索，调用 execute_action，"
                             'tool_id="desktop_automation",action="computer_observe",params={"include_controls":true}。'
@@ -1365,16 +1343,7 @@ class XiaoxToolBridge:
             generation=binding.generation,
             cost_units=spec.cost_units,
             isolated_artifact=isolated_artifact,
-            # employee.context is read-only but runs an employee model and its verifier.
-            parallel_read=host_read_eligible(spec)
-            and action != ("employee", "context")
-            and (
-                spec.cost_units == 0
-                or (
-                    type(binding.run.metadata.get("ai_cost_budget_units")) is int
-                    and binding.run.metadata["ai_cost_budget_units"] >= 0
-                )
-            ),
+            parallel_read=parallel_read_eligible(spec, binding.run.metadata),
             goal_node_id=args.get("goal_node_id", ""),
             schema_digest=args.get("schema_digest"),
         )

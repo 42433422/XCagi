@@ -1,7 +1,9 @@
 """Scoped I/O for a native sampling turn. No replay or tool execution policy here."""
 
+import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -55,19 +57,27 @@ async def list_tools(config) -> list[dict]:
         ]
 
 
-async def call_tool(config, command: dict) -> dict:
-    if (
-        not isinstance(command, dict)
-        or command.get("name") not in config.mcp_tools
-        or not isinstance(command.get("arguments"), dict)
-        or not isinstance(command.get("meta"), dict)
+async def call_tools(config, commands, sampler):
+    """One SDK session for a single authorized group. Never retry interrupted reads."""
+    if not commands or any(
+        not isinstance(cmd, dict) or cmd.get("name") not in config.mcp_tools
+        or not isinstance(cmd.get("arguments"), dict) or not isinstance(cmd.get("meta"), dict)
+        for cmd in commands
     ):
         raise XiaoxTransportError(
             "xiaox_tool_contract_invalid", "Invalid scoped MCP call", outcome_unknown=True
         )
+
     async with _session(config) as session:
-        reply = await session.call_tool(command["name"], command["arguments"], meta=command["meta"])
-        return reply.model_dump(mode="json", by_alias=True, exclude_none=True)
+        async def invoke(cmd):
+            start = time.monotonic()
+            reply = await session.call_tool(cmd["name"], cmd["arguments"], meta=cmd["meta"])
+            payload = reply.model_dump_json(by_alias=True, exclude_none=True)
+            sampler.settle(cmd["meta"]["callId"], payload, int((time.monotonic() - start) * 1000))
+
+        async with asyncio.TaskGroup() as group:
+            for command in commands:
+                group.create_task(invoke(command))
 
 
 async def _gateway_error(response: httpx.Response) -> str:

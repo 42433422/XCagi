@@ -213,3 +213,144 @@ fn partial_or_conflicting_output_never_reaches_dispatch() {
         assert!(s.checkpoint().is_err());
     }
 }
+
+fn business_calls(rows: Vec<Value>) -> Sampling {
+    let mut s = Sampling::open(
+        "scope",
+        "thread",
+        "model",
+        "policy",
+        json!([{"name":"execute_read","inputSchema":{"type":"object"}},
+        {"name":"execute_action","inputSchema":{"type":"object"}}]),
+        None,
+        &[],
+    )
+    .unwrap();
+    s.begin("turn", Some("read"), None, None, 65536, 2).unwrap();
+    operation(&mut s, "sample");
+    terminal(&mut s, &Value::Array(rows));
+    s.finish().unwrap();
+    notice(&mut s, "thread/tokenUsage/updated");
+    s
+}
+
+fn action(i: u8, params: Value) -> Value {
+    let args = json!({"tool_id":"catalog","action":"query","params":params,"call_id":format!("business-{i}")});
+    let mut row = call();
+    row["id"] = json!(format!("item-{i}"));
+    row["call_id"] = json!(format!("call-{i}"));
+    row["name"] = json!(if i == 1 {
+        "mcp__xcmax__execute_read"
+    } else {
+        "mcp__xcmax__execute_action"
+    });
+    row["arguments"] = json!(args.to_string());
+    row
+}
+
+fn window() -> Sampling {
+    let mut s = business_calls((1..=3).map(|i| action(i, json!({"page":i}))).collect());
+    assert!(s.has_read_candidates());
+    let mut observed = vec![];
+    let (kind, start) = s
+        .advance_with(2, |name, tool, action, digest| {
+            assert_eq!((tool, action, digest), ("catalog", "query", ""));
+            observed.push(name.to_owned());
+            true
+        })
+        .unwrap();
+    assert_eq!(observed, ["execute_read", "execute_action"]);
+    assert_eq!(kind, "notify");
+    assert_eq!(start["method"], "item/started");
+    assert_eq!(start["params"]["item"]["id"], "call-1");
+    assert_eq!(notice(&mut s, "item/started")["item"]["id"], "call-2");
+    let commands = operation(&mut s, "mcp_batch");
+    assert_eq!(commands.as_array().unwrap().len(), 2);
+    assert_eq!(commands[0]["meta"]["callId"], "call-1");
+    assert_eq!(commands[1]["meta"]["itemId"], "item-2");
+    s
+}
+
+#[test]
+fn reverse_completion_obeys_slot_and_output_order() {
+    let mut s = window();
+    s.receipt("call-2", &result(), 22).unwrap();
+    assert!(s.checkpoint().is_err());
+    s.receipt("call-1", &result(), 11).unwrap();
+    for i in 1..=2 {
+        let closed = notice(&mut s, "item/completed");
+        assert_eq!(closed["item"]["id"], format!("call-{i}"));
+        assert_eq!(closed["item"]["durationMs"], i * 11);
+    }
+    assert_eq!(notice(&mut s, "item/started")["item"]["id"], "call-3");
+    operation(&mut s, "mcp");
+    s.receipt("call-3", &result(), 33).unwrap();
+    notice(&mut s, "item/completed");
+    let request = operation(&mut s, "sample");
+    for i in 1..=3 {
+        assert_eq!(request["input"][i + 3]["call_id"], format!("call-{i}"));
+    }
+}
+
+#[test]
+fn no_partial_or_foreign_batch_continuation() {
+    for id in ["business-1", "call-2", "item-1", "call-3"] {
+        let mut s = window();
+        s.receipt("call-2", &result(), 1).unwrap();
+        assert!(s.receipt(id, &result(), 1).is_err());
+        assert!(s.advance().is_err());
+    }
+    let mut s = window();
+    s.receipt("call-1", &result(), 1).unwrap();
+    assert!(s.advance().is_err());
+    assert!(s.receipt("call-2", &result(), 1).is_err());
+}
+
+#[test]
+fn only_consecutive_distinct_authorized_reads_can_overlap() {
+    let first = action(1, json!({"a":true,"b":{"c":1,"d":2}}));
+    for reason in [
+        "plan",
+        "foreign",
+        "dependent",
+        "duplicate",
+        "equivalent",
+        "denied",
+        "unknown",
+        "budget",
+        "digest",
+        "argtype",
+        "batch",
+    ] {
+        let mut second = action(2, json!({"b":{"d":2,"c":1},"a":true}));
+        let mut args: Value = serde_json::from_str(second["arguments"].as_str().unwrap()).unwrap();
+        if reason != "equivalent" {
+            args["params"] = json!({"page":2});
+        }
+        match reason {
+            "foreign" => args["call_id"] = json!(null),
+            "dependent" => args["goal_node_id"] = json!("child"),
+            "duplicate" => args["call_id"] = json!("business-1"),
+            "denied" => args["action"] = json!("write"),
+            "unknown" => args["unknown"] = json!("extra"),
+            "digest" => args["schema_digest"] = json!("invalid"),
+            "batch" => args["params"] = json!({"original_batch":1}),
+            "argtype" => args["params"] = json!([]),
+            _ => (),
+        }
+        second["arguments"] = json!(args.to_string());
+        if reason == "plan" {
+            second = batch()[0].clone();
+        }
+        let mut s = business_calls(vec![first.clone(), second, action(3, json!({"page":3}))]);
+        assert_eq!(s.has_read_candidates(), reason != "plan");
+        let limit = if reason == "budget" { 1 } else { 3 };
+        s.advance_with(limit, |_, _, action, _| action == "query")
+            .unwrap();
+        assert_eq!(
+            operation(&mut s, "mcp")["meta"]["callId"],
+            "call-1",
+            "{reason}"
+        );
+    }
+}

@@ -13,7 +13,6 @@ import os
 import secrets
 import sys
 import tempfile
-import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -100,6 +99,7 @@ class XiaoxTransportConfig:
     turn_timeout_seconds: float = 180.0
     native_workspace: bool = False
     sampling_limits: tuple[int, int] | None = None
+    read_window: Callable | None = field(default=None, repr=False, compare=False)
     _policy: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -415,7 +415,7 @@ class XiaoxTransport:
         return thread
 
     async def _sample(self, text, feedback, schema):
-        from .sampling_io import call_tool, model_lines
+        from .sampling_io import call_tools, model_lines
 
         sampler = self._sampler
         if sampler is None or self._streaming or not self._sampling_open:
@@ -428,23 +428,24 @@ class XiaoxTransport:
             inputs = json.dumps({"text": text, "feedback": feedback, "schema": schema})
             sampler.start(self.turn_id, *self.config.sampling_limits, inputs)
             yield self._event("turn/started", payload)
+            window = ()
             while self._sampling_open:
-                kind, data = sampler.poll()
+                kind, data = sampler.poll(*window)
                 if kind == "sample":
                     async with aclosing(model_lines(self.config, data)) as lines:
                         async for line in lines:
                             for notice in sampler.push(line):
                                 if event := self._project(project, json.loads(notice)):
                                     yield event
-                    sampler.eof()
+                    window = ()
+                    if sampler.eof() and self.config.read_window:
+                        window = await asyncio.to_thread(self.config.read_window, self.config.mcp_token)
                 elif kind == "notify":
                     if event := self._project(project, json.loads(data)):
                         yield event
-                elif kind == "mcp":
-                    command = json.loads(data)
-                    start = time.monotonic()
-                    reply = await call_tool(self.config, command)
-                    sampler.settle(command["meta"]["callId"], json.dumps(reply), int((time.monotonic() - start) * 1000))
+                elif kind in {"mcp", "mcp_batch"}:
+                    commands = json.loads(data)
+                    await call_tools(self.config, [commands] if kind == "mcp" else commands, sampler)
                 elif kind == "checkpoint":
                     self._checkpoint(data)
                     terminal = {"id": self.turn_id, "status": "completed", "items": []}

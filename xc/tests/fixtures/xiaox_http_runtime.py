@@ -125,9 +125,7 @@ def function_call(identity, target, arguments):
 
 
 def model_events(index, item, model):
-    initial = (
-        {**item, "arguments": ""} if item["type"] == "function_call" else {**item, "content": []}
-    )
+    items = item if isinstance(item, list) else [item]
     response = {
         "id": f"resp-fixture-{index}",
         "object": "response",
@@ -136,27 +134,29 @@ def model_events(index, item, model):
         "status": "in_progress",
         "output": [],
     }
-    events = [
-        {"type": "response.created", "response": response},
-        {"type": "response.output_item.added", "output_index": 0, "item": initial},
-    ]
-    common = {"item_id": item["id"], "output_index": 0}
-    if item["type"] == "function_call":
-        arguments = item["arguments"]
-        events.append({"type": "response.function_call_arguments.delta", **common, "delta": arguments})
-        events.append({"type": "response.function_call_arguments.done", **common, "arguments": arguments})
-    else:
-        part = item["content"][0]
-        common["content_index"] = 0
-        events.append({"type": "response.content_part.added", **common, "part": {**part, "text": ""}})
-        events.append({"type": "response.output_text.delta", **common, "delta": part["text"]})
-        events.append({"type": "response.output_text.done", **common, "text": part["text"]})
-        events.append({"type": "response.content_part.done", **common, "part": part})
-    events.append({"type": "response.output_item.done", "output_index": 0, "item": item})
+    events = [{"type": "response.created", "response": response}]
+    for offset, item in enumerate(items):
+        initial = (
+            {**item, "arguments": ""} if item["type"] == "function_call" else {**item, "content": []}
+        )
+        events.append({"type": "response.output_item.added", "output_index": offset, "item": initial})
+        common = {"item_id": item["id"], "output_index": offset}
+        if item["type"] == "function_call":
+            arguments = item["arguments"]
+            events.append({"type": "response.function_call_arguments.delta", **common, "delta": arguments})
+            events.append({"type": "response.function_call_arguments.done", **common, "arguments": arguments})
+        else:
+            part = item["content"][0]
+            common["content_index"] = 0
+            events.append({"type": "response.content_part.added", **common, "part": {**part, "text": ""}})
+            events.append({"type": "response.output_text.delta", **common, "delta": part["text"]})
+            events.append({"type": "response.output_text.done", **common, "text": part["text"]})
+            events.append({"type": "response.content_part.done", **common, "part": part})
+        events.append({"type": "response.output_item.done", "output_index": offset, "item": item})
     terminal = {
         **response,
         "status": "completed",
-        "output": [item],
+        "output": items,
         "usage": {"input_tokens": 128, "output_tokens": 32, "total_tokens": 160},
     }
     events.append({"type": "response.completed", "response": terminal})

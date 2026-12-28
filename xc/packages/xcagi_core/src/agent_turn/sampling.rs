@@ -18,9 +18,74 @@ enum Phase {
     Sample,
     Stream(Box<Responses>),
     Dispatch,
-    Started(ModelCall),
-    Await(ModelCall),
+    Started(Vec<ModelCall>),
+    Await(Vec<Invocation>),
     Failed,
+}
+
+// Codex tools/parallel.rs uses read vs exclusive admission. Grant only a
+// contiguous window of independent host-approved reads. The SQL claim remains
+// authoritative when each individual request reaches the bridge.
+struct Invocation {
+    call: ModelCall,
+    completion: Option<(Value, Value)>,
+}
+
+fn business(call: &ModelCall) -> bool {
+    call.kind == ToolKind::Mcp && matches!(call.name.as_str(), "execute_action" | "execute_read")
+}
+
+fn independent_read(
+    call: &ModelCall,
+    group: &[ModelCall],
+    eligible: &mut impl FnMut(&str, &str, &str, &str) -> bool,
+) -> bool {
+    if !business(call) {
+        return false;
+    }
+    let args = &call.parsed;
+    let fields = &crate::mcp::BRIDGE[&call.name]["inputSchema"]["properties"];
+    let (Some(row), Some(tool), Some(action)) = (
+        args.as_object(),
+        args["tool_id"].as_str(),
+        args["action"].as_str(),
+    ) else {
+        return false;
+    };
+    let exact = |value: &str| valid_identity(value) && value.trim() == value;
+    if !exact(tool)
+        || !exact(action)
+        || !args["params"].is_object()
+        // Expansion can alias an explicit request for the same records.
+        || args["params"].get("original_batch").is_some()
+        || row
+            .keys()
+            .any(|k| k == "goal_node_id" || fields.get(k).is_none())
+        || row.get("call_id").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| exact(s) && s.chars().count() <= 160)
+        })
+    {
+        return false;
+    }
+    let digest = match args.get("schema_digest") {
+        None => "",
+        Some(Value::String(s))
+            if s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+        {
+            s.as_str()
+        }
+        _ => return false,
+    };
+    !group.iter().any(|previous| {
+        let before = &previous.parsed;
+        (row.contains_key("call_id") && args["call_id"] == before["call_id"])
+            || ["tool_id", "action", "params"]
+                .iter()
+                .all(|key| args[key] == before[key])
+    }) && eligible(&call.name, tool, action, digest)
 }
 
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "xcagi_core"))]
@@ -135,26 +200,58 @@ impl Sampling {
         self.phase = Phase::Dispatch;
         Ok(())
     }
+    pub fn has_read_candidates(&self) -> bool {
+        self.calls
+            .iter()
+            .zip(self.calls.iter().skip(1))
+            .any(|(a, b)| business(a) && business(b))
+    }
     fn take(&mut self) -> Phase {
         std::mem::replace(&mut self.phase, Phase::Failed)
     }
 
     pub fn receipt(&mut self, call_id: &str, result: &Value, duration_ms: u64) -> Result<()> {
-        let Phase::Await(call) = self.take() else {
+        let Phase::Await(mut group) = self.take() else {
             return Err(ORDER.into());
         };
-        if call.call_id != call_id {
-            return Err(TOOL.into());
+        let slot = group
+            .iter_mut()
+            .find(|s| s.call.call_id == call_id && s.completion.is_none())
+            .ok_or(TOOL)?;
+        slot.completion = Some(
+            slot.call
+                .mcp_completed(result, duration_ms)
+                .map_err(|_| TOOL)?,
+        );
+        if group.iter().any(|s| s.completion.is_none()) {
+            self.phase = Phase::Await(group);
+            return Ok(());
         }
-        let (params, reply) = call.mcp_completed(result, duration_ms).map_err(|_| TOOL)?;
-        self.replies.push(reply);
-        self.notices
-            .push_back(json!({"method":"item/completed","params":params}));
+        // As in session/turn.rs FuturesOrdered, preserve original request
+        // order even if a later read returned first.
+        for slot in group {
+            let (params, reply) = slot.completion.ok_or(ORDER)?;
+            self.replies.push(reply);
+            self.notices
+                .push_back(json!({"method":"item/completed","params":params}));
+        }
         self.phase = Phase::Dispatch;
         Ok(())
     }
     pub fn advance(&mut self) -> Result<(&'static str, Value)> {
+        self.advance_with(1, |_, _, _, _| false)
+    }
+    pub fn advance_with(
+        &mut self,
+        limit: usize,
+        mut eligible: impl FnMut(&str, &str, &str, &str) -> bool,
+    ) -> Result<(&'static str, Value)> {
         loop {
+            if matches!(self.phase, Phase::Dispatch | Phase::Started(_)) {
+                if let Some(event) = self.notices.pop_front() {
+                    return Ok(("notify", event));
+                }
+            }
             match self.take() {
                 Phase::Sample => {
                     self.remaining = self.remaining.checked_sub(1).ok_or("model_call_limit")?;
@@ -179,19 +276,30 @@ impl Sampling {
                     return Ok(("sample", body));
                 }
                 Phase::Dispatch => {
-                    if let Some(event) = self.notices.pop_front() {
-                        self.phase = Phase::Dispatch;
-                        return Ok(("notify", event));
-                    }
                     if let Some(call) = self.calls.pop_front() {
                         match call.kind {
                             ToolKind::Mcp => {
-                                let params = call.mcp_started().map_err(|_| TOOL)?;
-                                self.phase = Phase::Started(call);
-                                return Ok((
-                                    "notify",
-                                    json!({"method":"item/started","params":params}),
-                                ));
+                                let mut group = vec![call];
+                                if limit > 1
+                                    && !self.calls.is_empty()
+                                    && independent_read(&group[0], &[], &mut eligible)
+                                {
+                                    while group.len() < limit
+                                        && self.calls.front().is_some_and(|next| {
+                                            independent_read(next, &group, &mut eligible)
+                                        })
+                                    {
+                                        group.push(self.calls.pop_front().ok_or(ORDER)?);
+                                    }
+                                }
+                                for item in &group {
+                                    let params = item.mcp_started().map_err(|_| TOOL)?;
+                                    self.notices.push_back(
+                                        json!({"method":"item/started","params":params}),
+                                    );
+                                }
+                                self.phase = Phase::Started(group);
+                                continue;
                             }
                             ToolKind::Plan => {
                                 let (params, reply) = call.plan_update().map_err(|_| TOOL)?;
@@ -219,11 +327,22 @@ impl Sampling {
                     }
                     self.phase = Phase::Sample;
                 }
-                Phase::Started(call) => {
-                    let command =
-                        json!({"name":call.name,"arguments":call.parsed,"meta":call.metadata()});
-                    self.phase = Phase::Await(call);
-                    return Ok(("mcp", command));
+                Phase::Started(group) => {
+                    let mut commands = Vec::with_capacity(group.len());
+                    let mut pending = Vec::with_capacity(group.len());
+                    for call in group {
+                        commands.push(json!({"name":call.name,"arguments":call.parsed,"meta":call.metadata()}));
+                        pending.push(Invocation {
+                            call,
+                            completion: None,
+                        });
+                    }
+                    self.phase = Phase::Await(pending);
+                    return if commands.len() == 1 {
+                        Ok(("mcp", commands.pop().ok_or(ORDER)?))
+                    } else {
+                        Ok(("mcp_batch", Value::Array(commands)))
+                    };
                 }
                 _ => return Err(ORDER.into()),
             }
@@ -291,8 +410,33 @@ mod host {
             )
             .map_err(PyValueError::new_err)
         }
-        fn poll(&mut self) -> PyResult<(&'static str, String)> {
-            let (kind, value) = self.advance().map_err(PyValueError::new_err)?;
+        #[pyo3(signature = (limit=1, eligible=None))]
+        fn poll(
+            &mut self,
+            limit: usize,
+            eligible: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<(&'static str, String)> {
+            let mut failure = None;
+            let next = self.advance_with(limit, |name, tool, action, digest| {
+                let Some(callback) = eligible else {
+                    return false;
+                };
+                match callback
+                    .call1((name, tool, action, digest))
+                    .and_then(|v| v.extract::<bool>())
+                {
+                    Ok(allowed) => allowed,
+                    Err(err) => {
+                        failure = Some(err);
+                        false
+                    }
+                }
+            });
+            if let Some(err) = failure {
+                self.phase = Phase::Failed;
+                return Err(err);
+            }
+            let (kind, value) = next.map_err(PyValueError::new_err)?;
             Ok((kind, value.to_string()))
         }
         fn push(&mut self, line: &str) -> PyResult<Vec<String>> {
@@ -303,8 +447,9 @@ mod host {
                 .map(Value::to_string)
                 .collect())
         }
-        fn eof(&mut self) -> PyResult<()> {
-            self.finish().map_err(PyValueError::new_err)
+        fn eof(&mut self) -> PyResult<bool> {
+            self.finish().map_err(PyValueError::new_err)?;
+            Ok(self.has_read_candidates())
         }
         fn settle(&mut self, call_id: &str, result: &str, duration_ms: u64) -> PyResult<()> {
             self.receipt(call_id, &parse(result)?, duration_ms)

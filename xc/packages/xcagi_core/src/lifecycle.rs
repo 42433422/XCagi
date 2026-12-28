@@ -1,6 +1,9 @@
 //! Codex thread_history.rs projects starts and completions onto one item.
 //! XCAGI additionally binds each phase to its first authenticated receipt.
-use crate::{ITEM_ENDS, TURN_ENDS};
+use crate::{
+    context::{Meter, View},
+    ITEM_ENDS, TURN_ENDS,
+};
 
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";
 pub const METHODS: [&str; 4] = [
@@ -181,6 +184,189 @@ pub fn receipt_transition(
     }
 }
 
+/// Codex thread_history::handle_turn_complete resolves an exact turn before
+/// updating its items. Both live events and SQL replay check the same host
+/// intent here. No missing item or turn is materialized on refusal.
+pub struct Intent<V> {
+    pub generation: V,
+    pub host_attempt: V,
+}
+
+impl<V: Meter> Intent<V> {
+    fn authorized(&self, metadata: &V) -> Result<bool, V::Error> {
+        Ok(self.generation.clone().count(1)?.is_some()
+            && metadata.field("generation")?.same(&self.generation)?)
+    }
+
+    fn matches(&self, row: &V) -> Result<bool, V::Error> {
+        Ok(row.field("generation")?.same(&self.generation)?
+            && row.field("host_attempt")?.same(&self.host_attempt)?)
+    }
+
+    pub fn admission(
+        &self,
+        metadata: &V,
+        settled: impl FnOnce() -> Result<(), V::Error>,
+    ) -> Result<Option<&'static str>, V::Error> {
+        let host = self.host_attempt.clone().count(1)?;
+        let (true, Some(host)) = (self.authorized(metadata)?, host) else {
+            return Ok(Some("宿主轮次意图与原运行授权不一致"));
+        };
+        let prior = metadata.field("runtime_attempt")?;
+        if prior.truthy()? {
+            settled()?;
+            if prior.field("generation")?.same(&self.generation)? {
+                let previous = prior.field("host_attempt")?.count(0)?;
+                if !matches!(previous, Some(ref last) if V::compare(last,&host)?.is_lt()) {
+                    return Ok(Some("原宿主轮次已经派发，不能重复启动"));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn refusal(
+        &self,
+        metadata: &V,
+        fact: &V,
+        version: &V,
+        lookup: impl Fn(&V, &V) -> Result<V, V::Error>,
+    ) -> Result<Option<&'static str>, V::Error> {
+        if !self.authorized(metadata)? {
+            return Ok(Some("原运行授权代次已变化"));
+        }
+        let thread = fact.field("thread_id")?;
+        if !metadata.field("thread_id")?.same(&thread)? {
+            return Ok(Some("运行事件不属于原任务会话"));
+        }
+        if self.host_attempt.clone().count(1)?.is_none() {
+            return Ok(Some("宿主补偿次数无效"));
+        }
+        let attempt = metadata.field("runtime_attempt")?;
+        if attempt.truthy()? && !self.matches(&attempt)? {
+            return Ok(Some("运行事件与当前宿主派发意图不一致"));
+        }
+        let original = attempt.field("turn_id")?;
+        let id = fact.field("turn_id")?;
+        if !(original.is_null() || original.equals("")? || original.same(&id)?) {
+            return Ok(Some("同一宿主派发意图不能绑定另一个原生轮次"));
+        }
+        let Some(ledger) = metadata.get("lifecycle")? else {
+            return Ok(None);
+        };
+        if !ledger.field("version")?.same(version)? {
+            return Ok(Some("原运行事件协议版本不受支持"));
+        }
+        let turns = ledger.field("turns")?;
+        let turn = lookup(&turns, &id)?;
+        if turn.is_null() {
+            let active = lookup(&turns, &metadata.field("turn_id")?)?;
+            if active.field("state")?.equals("running")?
+                && active.field("generation")?.same(&self.generation)?
+            {
+                return Ok(Some("原生轮次尚未结束，不能绑定另一轮次"));
+            }
+        } else if !turn.field("thread_id")?.same(&thread)? || !self.matches(&turn)? {
+            return Ok(Some("原生轮次不能改变会话、授权代次或宿主补偿身份"));
+        } else {
+            let key = fact.field("item_id")?;
+            if !key.is_null() {
+                let item = lookup(&turn.field("items")?, &key)?;
+                if !item.is_null() && !item.field("type")?.same(&fact.field("item_type")?)? {
+                    return Ok(Some("原生条目身份不能改变类型"));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Only counts original tool terminal receipts, never derived interruptions.
+pub fn stage_summary<V: View>(fact: &V, target: &V) -> Result<String, V::Error> {
+    if !fact.field("method")?.equals("turn/completed")? {
+        return Ok(String::new());
+    }
+    let status = match fact.field("status")?.string() {
+        Some("completed") => "已结束",
+        Some("failed") => "执行失败",
+        Some("interrupted") => "已中断",
+        _ => return Ok(String::new()),
+    };
+    let mut counts = Ok((0usize, 0usize));
+    target.field("items")?.visit_children(|item| {
+        if let Ok((total, completed)) = counts {
+            counts = item.field("type").and_then(|kind| {
+                if !kind.equals("mcpToolCall")? {
+                    return Ok((total, completed));
+                }
+                let done = item.field("native_status")?.equals("completed")?;
+                Ok((total + 1, completed + usize::from(done)))
+            });
+        }
+    });
+    let (total, completed) = counts?;
+    Ok(format!(
+        "阶段性总结：本轮模型{status}。截至本轮回执，已观察到 \
+                {total} 项工具调用，其中 {completed} 项报告完成。\
+                工具报告不代表业务成功，最终结果仍须依据原任务回执核对。"
+    ))
+}
+
+#[test]
+fn only_the_bound_attempt_can_advance_or_claim_a_tool() {
+    use serde_json::{json, Value};
+    let one = json!(1);
+    let intent = Intent {
+        generation: &one,
+        host_attempt: &one,
+    };
+    let turn = json!({"generation":1,"host_attempt":1,"thread_id":"t","state":"running",
+        "items":{"m":{"type":"mcpToolCall","state":"interrupted"},"r":{"type":"mcpToolCall",
+        "native_status":"completed"},"a":{"type":"agentMessage","native_status":"completed"}}});
+    let mut ledger = json!({"generation":1,"thread_id":"t","turn_id":"r",
+        "runtime_attempt":{"generation":1,"host_attempt":1,"turn_id":"r"},
+        "lifecycle":{"version":1,"turns":{"r":turn}}});
+    let mut fact = json!({"thread_id":"t","turn_id":"r","item_id":"m","item_type":"mcpToolCall","method":"item/completed"});
+    let accepts = |ledger: &Value, fact: &Value| {
+        intent
+            .refusal(&ledger, &fact, &&one, |rows, key| {
+                Ok(&rows[key.as_str().unwrap()])
+            })
+            .unwrap()
+            .is_none()
+    };
+    assert!(accepts(&ledger, &fact));
+    assert!(stage_summary(&&fact, &&turn).unwrap().is_empty());
+    for key in ["thread_id", "turn_id", "item_type"] {
+        let original = fact[key].take();
+        fact[key] = json!("other");
+        assert!(!accepts(&ledger, &fact));
+        fact[key] = original;
+    }
+    assert!(intent.admission(&&ledger, || Ok(())).unwrap().is_some());
+    ledger["runtime_attempt"] = Value::Null;
+    fact["turn_id"] = json!("other");
+    assert!(!accepts(&ledger, &fact));
+    let summary = stage_summary(
+        &&json!({"method":"turn/completed","status":"failed"}),
+        &&turn,
+    )
+    .unwrap();
+    assert!(summary.contains("2 项工具调用，其中 1 项报告完成"));
+    assert_eq!(
+        receipt_transition(
+            true,
+            Some("mcpToolCall"),
+            "failed",
+            "unknown",
+            "inProgress",
+            "x",
+            None
+        ),
+        "unchanged"
+    );
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 
@@ -220,6 +406,44 @@ mod python {
     fn validate_lifecycle_fact(event: &Row<'_>) -> PyResult<()> {
         observation(event.as_any(), true)?.map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok(())
+    }
+
+    #[pyfunction]
+    fn admit_lifecycle_attempt<'py>(
+        metadata: &Row<'py>,
+        generation: Bound<'py, PyAny>,
+        host_attempt: Bound<'py, PyAny>,
+        settled: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<&'static str>> {
+        Intent {
+            generation,
+            host_attempt,
+        }
+        .admission(metadata.as_any(), || settled.call1((metadata,)).map(drop))
+    }
+
+    #[pyfunction]
+    fn lifecycle_refusal<'py>(
+        metadata: &Row<'py>,
+        fact: &Row<'py>,
+        generation: Bound<'py, PyAny>,
+        host_attempt: Bound<'py, PyAny>,
+    ) -> PyResult<Option<&'static str>> {
+        Intent {
+            generation,
+            host_attempt,
+        }
+        .refusal(
+            metadata.as_any(),
+            fact.as_any(),
+            &1u8.into_pyobject(metadata.py())?.into_any(),
+            crate::agent_turn::read_field,
+        )
+    }
+
+    #[pyfunction]
+    fn lifecycle_summary<'py>(fact: &Row<'py>, target: &Row<'py>) -> PyResult<String> {
+        stage_summary(fact.as_any(), target.as_any())
     }
 
     /// The host has authenticated this turn. A tool callback may have reached
@@ -309,6 +533,9 @@ mod python {
             "LIFECYCLE_METHODS",
             pyo3::types::PyFrozenSet::new(m.py(), METHODS)?,
         )?;
+        m.add_function(wrap_pyfunction!(admit_lifecycle_attempt, m)?)?;
+        m.add_function(wrap_pyfunction!(lifecycle_refusal, m)?)?;
+        m.add_function(wrap_pyfunction!(lifecycle_summary, m)?)?;
         m.add_function(wrap_pyfunction!(lifecycle_fact, m)?)?;
         m.add_function(wrap_pyfunction!(validate_lifecycle_fact, m)?)?;
         m.add_function(wrap_pyfunction!(receipt_transition, m)?)?;

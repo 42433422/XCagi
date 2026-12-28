@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import host_read_eligible as host_read_eligible
 from xcagi_core import mcp_schemas
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
@@ -149,11 +150,6 @@ def mcp_tool_definitions() -> list[Tool]:
     plans = ("task_plan_read", "task_plan_revise")
     core = [name for name in XIAOX_TOOL_NAMES if name not in plans]
     return [Tool(name=name, **definitions[name]) for name in (*core, *plans)]
-
-
-def host_read_eligible(spec: ToolActionSpecV2) -> bool:
-    """Only unconditional, idempotent, low-risk reads may omit model control fields."""
-    return bool(spec.read_only and spec.idempotent and not spec.approval_required and spec.risk == "low")
 
 
 def inline_contract_supported(spec: ToolActionSpecV2) -> bool:

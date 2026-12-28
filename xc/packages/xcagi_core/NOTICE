@@ -150,3 +150,6 @@ SOFTWARE.
 XCAGI adapted core/src/session/turn.rs, core/src/mcp_tool_call.rs,
 core/src/tools/handlers/plan.rs and codex-api/src/sse/responses.rs for
 scoped sampling, validated event history and settlement before dispatch.
+Read batches adapt core/src/tools/parallel.rs and session/turn.rs (FuturesOrdered).
+XCAGI binds the published read contracts to the original grant generation and
+checks billing, employee scope and SQL receipts before advancing the turn.

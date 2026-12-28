@@ -239,6 +239,55 @@ fn prepare_request_input<'py>(
     Ok(fields)
 }
 
+#[pyfunction]
+fn verify_sample(
+    metadata: &Row<'_>,
+    job: &str,
+    expected: &str,
+    body: &Obj<'_>,
+    http: &Bound<'_, PyType>,
+) -> PyResult<()> {
+    if let Some(reason) = super::verification_scope(metadata.as_any(), job, expected, body)? {
+        return Err(PyErr::from_value(http.call1(reason)?));
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn sample_cost<'py>(
+    held: &Obj<'py>,
+    children: &Obj<'py>,
+    reserve: &Obj<'py>,
+    review: &Obj<'py>,
+    verification: bool,
+) -> PyResult<(Obj<'py>, Obj<'py>)> {
+    super::sample_cost(held, children, reserve, review, verification)
+}
+
+#[pyfunction]
+fn original_request(
+    metadata: &Row<'_>,
+    id: &str,
+    expected: &Obj<'_>,
+    error: &Bound<'_, PyType>,
+) -> PyResult<()> {
+    if expected.is_none() {
+        return Ok(());
+    }
+    let current = match child(metadata, "model_requests")? {
+        Some(rows) => rows.get_item(id)?,
+        None => None,
+    }
+    .unwrap_or_else(|| metadata.py().None().into_bound(metadata.py()));
+    if !super::original_request(metadata.as_any(), &current, expected)? {
+        return Err(PyErr::from_value(error.call1((
+            "model_receipt_conflict",
+            "Original request changed during reconciliation",
+        ))?));
+    }
+    Ok(())
+}
+
 /// Admission and late settlement must agree about every other request.
 #[pyfunction]
 fn model_requests_unsettled(calls: &Row<'_>) -> PyResult<bool> {
@@ -708,6 +757,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         pyo3::types::PyFrozenSet::new(m.py(), super::TERMINAL_STATES)?,
     )?;
     m.add("MODEL_CALL_LIMIT", super::MODEL_CALL_LIMIT)?;
+    m.add_function(wrap_pyfunction!(super::remediation_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(sample_cost, m)?)?;
+    m.add_function(wrap_pyfunction!(original_request, m)?)?;
     m.add_function(wrap_pyfunction!(reserve_sample, m)?)?;
     m.add_function(wrap_pyfunction!(claim_model_tool, m)?)?;
     m.add_function(wrap_pyfunction!(admit_sampling, m)?)?;

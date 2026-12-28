@@ -38,11 +38,15 @@ from xcagi_core import (
     gateway_settlement,
     gateway_terminal,
     model_requests_unsettled,
+    original_request,
     prepare_provider_request,
     provider_identity,
+    remediation_budget,
     reserve_sample,
     response_usage,
     retain_model_response,
+    sample_cost,
+    verify_sample,
 )
 from xcagi_core import portable_fallback_body as _portable_fallback_body
 
@@ -201,22 +205,6 @@ def _prepare_body(body: Any, route: ModelRoute, tools=MODEL_TOOLS) -> dict[str, 
     return prepared
 
 
-def _bound_remediation_request(body: dict[str, Any], route: ModelRoute, available: int) -> int:
-    """Bound a text request and its output before the durable reservation is admitted."""
-    if _portable_fallback_body(body):
-        # UTF-8 bytes give a conservative bound for byte-tokenized text and
-        # include the serialized tool declarations and message framing.
-        prompt_bound = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
-        if prompt_bound < available:
-            body["max_output_tokens"] = min(body["max_output_tokens"], available - prompt_bound)
-            return min(route.context_window, prompt_bound + body["max_output_tokens"])
-    # Media, remote references and encrypted provider state cannot be counted
-    # from their wire text. Their only qualified bound is the route window.
-    if route.context_window <= available:
-        return route.context_window
-    raise HTTPException(402, "Employee remediation token budget is insufficient")
-
-
 class _ModelCallLimitReached(Exception):
     """Commit the refusal as a separate mutation after the claim rolls back."""
 
@@ -297,11 +285,10 @@ def _claim(
             )
             if expected_route_identity is not None and current_route != expected_route_identity:
                 raise HTTPException(409, "The task's effective model changed during this request")
-            expected_job = active_verification_job_id(run, metadata)
-            if (verification_job or metadata.get("active_phase") == "verification") and (
-                not verification_job or verification_job != expected_job
-            ):
-                raise HTTPException(403, "Model request is not bound to the host verification task")
+            verify_sample(
+                metadata, verification_job, active_verification_job_id(run, metadata),
+                prepared_body, HTTPException,
+            )
             if metadata.get("model_reconciliation_required"):
                 raise HTTPException(409, "Previous model usage requires reconciliation")
             calls = metadata.setdefault("model_requests", {})
@@ -319,7 +306,15 @@ def _claim(
                     available = event_model_budget_remaining(patch_limit, calls)
                     if prepared_body is None:
                         raise HTTPException(409, "Employee remediation request is missing")
-                    patch_reservation = _bound_remediation_request(prepared_body, route, available)
+                    prompt = None
+                    if _portable_fallback_body(prepared_body):
+                        prompt = len(json.dumps(prepared_body, ensure_ascii=False).encode("utf-8"))
+                    bound = remediation_budget(
+                        route.context_window, prepared_body["max_output_tokens"], min(available, sys.maxsize), prompt
+                    )
+                    if bound is None:
+                        raise HTTPException(402, "Employee remediation token budget is insufficient")
+                    patch_reservation, prepared_body["max_output_tokens"] = bound
             except ValueError as exc:
                 raise HTTPException(
                     409, "Employee remediation budget requires reconciliation"
@@ -351,12 +346,12 @@ def _claim(
                 )
             except SubtaskContractError as exc:
                 raise HTTPException(402, str(exc)) from exc
-            required = (
-                held + child_commitments + reserve + (0 if verification_job else reserved_cost)
+            reserved, required = sample_cost(
+                held, child_commitments, reserve, reserved_cost, bool(verification_job)
             )
             if budget_exceeded_payload(run, additional_cost_units=required, scope="xiaox_model"):
                 raise HTTPException(402, "Task model budget is insufficient")
-            run.metadata["reserved_cost_units"] = held + reserve
+            run.metadata["reserved_cost_units"] = reserved
             endpoint = ""
             if route.gateway_kind == "market":
                 address = httpx.URL(route.base_url)
@@ -446,26 +441,13 @@ def _finish(
 
     completed_observation: dict[str, Any] | None = None
 
-    def validate_original(metadata: dict[str, Any]) -> None:
-        if expected_request is None:
-            return
-        current = (metadata.get("model_requests") or {}).get(request_id)
-        if (
-            not isinstance(current, dict)
-            or metadata.get("coordinator_active")
-            or current != expected_request
-        ):
-            raise ModelGatewayContractError(
-                "model_receipt_conflict", "Original request changed during reconciliation"
-            )
-
     settled: dict[str, Any] | None
     if market_route is not None and usage is not None:
         from app.infrastructure.billing.model_reservation import record_platform_model_usage
 
         with _settlement_storage("binding_read"):
             binding = store.get(run_id)
-            validate_original(binding.metadata)
+            original_request(binding.metadata, request_id, expected_request, ModelGatewayContractError)
         with _settlement_storage("usage_ledger"):
             settled = record_platform_model_usage(
                 usage_key=usage_key,
@@ -484,7 +466,7 @@ def _finish(
     def finish(run: Any, metadata: dict[str, Any]) -> None:
         nonlocal completed_observation
         completed_observation = None  # A lost CAS may retry against an already settled request.
-        validate_original(metadata)
+        original_request(metadata, request_id, expected_request, ModelGatewayContractError)
         call = metadata["model_requests"][request_id]
         if observation:
             call["observation"] = observation
@@ -724,13 +706,10 @@ async def forward_responses(request: Request):
     inventory_job = request.headers.get(INVENTORY_HEADER, "")
     if inventory_job or binding.metadata.get("active_phase") == "goal_inventory":
         _inventory_context(binding.run, binding.metadata, body, inventory_job)
-    if verification_job or binding.metadata.get("active_phase") == "verification":
-        if not verification_job or verification_job != active_verification_job_id(
-            binding.run, binding.metadata
-        ):
-            raise HTTPException(403, "Model request is not bound to the host verification task")
-        if body.get("tools"):
-            raise HTTPException(400, "Independent verification must be a tool-free request")
+    verify_sample(
+        binding.metadata, verification_job, active_verification_job_id(binding.run, binding.metadata),
+        body, HTTPException,
+    )
     route.token()  # Validate the account credential without persisting it.
     request_group = "request_" + uuid.uuid4().hex
     observation = None

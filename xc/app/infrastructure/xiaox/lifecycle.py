@@ -215,19 +215,8 @@ def begin_runtime_attempt(
 
 def _admit_runtime_attempt(metadata: dict[str, Any], *, generation: int, host_attempt: int) -> None:
     """Share dispatch-intent admission with the original SQL history replay."""
-    if (
-        type(generation) is not int
-        or generation < 1
-        or metadata.get("generation") != generation
-        or type(host_attempt) is not int
-        or host_attempt < 1
-    ):
-        _conflict("宿主轮次意图与原运行授权不一致")
-    prior = metadata.get("runtime_attempt") or {}
-    if prior:
-        require_settled_runtime_attempt(metadata)
-        if prior.get("generation") == generation and host_attempt <= prior["host_attempt"]:
-            _conflict("原宿主轮次已经派发，不能重复启动")
+    if error := core.admit_lifecycle_attempt(metadata, generation, host_attempt, require_settled_runtime_attempt):
+        _conflict(error)
     metadata["runtime_attempt"] = {
         "generation": generation,
         "host_attempt": host_attempt,
@@ -259,30 +248,14 @@ def _advance_lifecycle(
     metadata: dict[str, Any], fact: dict[str, Any], *, generation: int, host_attempt: int
 ) -> dict[str, Any]:
     """One reducer serves live observation and the SQL append-only contract."""
-    if type(generation) is not int or generation < 1 or metadata.get("generation") != generation:
-        _conflict("原运行授权代次已变化")
-    if metadata.get("thread_id") != fact["thread_id"]:
-        _conflict("运行事件不属于原任务会话")
-    if type(host_attempt) is not int or host_attempt < 1:
-        _conflict("宿主补偿次数无效")
+    if error := core.lifecycle_refusal(metadata, fact, generation, host_attempt):
+        _conflict(error)
     attempt = metadata.get("runtime_attempt") or {}
-    if attempt and (attempt.get("generation"), attempt.get("host_attempt")) != (
-        generation,
-        host_attempt,
-    ):
-        _conflict("运行事件与当前宿主派发意图不一致")
-    if attempt.get("turn_id") not in (None, "", fact["turn_id"]):
-        _conflict("同一宿主派发意图不能绑定另一个原生轮次")
     ledger = metadata.setdefault("lifecycle", {"version": 1, "sequence": 0, "turns": {}})
-    if not isinstance(ledger, dict) or ledger.get("version") != 1:
-        _conflict("原运行事件协议版本不受支持")
     turns = ledger["turns"]
     turn_id, item_id = fact["turn_id"], fact["item_id"]
     turn = turns.get(turn_id)
     if turn is None:
-        active = turns.get(metadata.get("turn_id")) or {}
-        if active.get("state") == "running" and active.get("generation") == generation:
-            _conflict("原生轮次尚未结束，不能绑定另一轮次")
         turn = turns[turn_id] = {
             "thread_id": fact["thread_id"],
             "generation": generation,
@@ -292,19 +265,11 @@ def _advance_lifecycle(
             "seen": {},
         }
         metadata["turn_id"] = turn_id
-    elif (turn["thread_id"], turn["generation"], turn["host_attempt"]) != (
-        fact["thread_id"],
-        generation,
-        host_attempt,
-    ):
-        _conflict("原生轮次不能改变会话、授权代次或宿主补偿身份")
     target: dict[str, Any] = turn
     if item_id is not None:
         target = turn["items"].setdefault(
             item_id, {"type": fact["item_type"], "state": "unknown", "seen": {}}
         )
-        if target["type"] != fact["item_type"]:
-            _conflict("原生条目身份不能改变类型")
     state = core.project_native_receipt(fact, turn, target, ledger, attempt, metadata)
     if state == "conflict":
         _conflict("相同运行事件身份出现不同的原始回执")
@@ -313,22 +278,7 @@ def _advance_lifecycle(
     return target
 
 
-def _stage_summary(fact: dict[str, Any], target: dict[str, Any]) -> str:
-    """Summarize committed native observations, never private drafts or business success."""
-    if fact["method"] != "turn/completed":
-        return ""
-    tools = [item for item in target.get("items", {}).values() if item["type"] == "mcpToolCall"]
-    completed = sum(item.get("native_status") == "completed" for item in tools)
-    status = {
-        "completed": "已结束",
-        "failed": "执行失败",
-        "interrupted": "已中断",
-    }[fact["status"]]
-    return (
-        f"阶段性总结：本轮模型{status}。截至本轮回执，已观察到 "
-        f"{len(tools)} 项工具调用，其中 {completed} 项报告完成。"
-        "工具报告不代表业务成功，最终结果仍须依据原任务回执核对。"
-    )
+_stage_summary = core.lifecycle_summary
 
 
 def _matches_action(fact: dict, call: dict, server: Any, tool: Any) -> bool:

@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
-from xcagi_core import model_unsettled, thread_identity
+from xcagi_core import ReadWindow, model_unsettled, thread_identity
 
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import AgentRun, RunEvent, utc_now_iso
@@ -580,6 +580,15 @@ class XiaoxBindingStore:
         if audience == "model":
             self._check_model_stop(binding.run.metadata[_KEY])
         return binding
+
+    def read_window(self, token: str):
+        """Scheduling snapshot only. Every MCP invocation must claim its original proposal."""
+        binding = self.authenticate(token, "mcp")
+        if binding.run.metadata.get("runtime_hierarchy"):
+            return ()
+        metadata = binding.run.metadata[_KEY]
+        slots = lifecycle.parallel_read_capacity(metadata)["available_parallel_read_slots"]
+        return (slots, ReadWindow(metadata, canonical_digest)) if slots > 1 else ()
 
     def admit_tool_invocation(
         self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int

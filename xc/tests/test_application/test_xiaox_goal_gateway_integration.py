@@ -335,3 +335,90 @@ def test_original_greeting_after_worker_reconnect(
         assert result["reply_completed"] and not result["business_completed"]
         assert queue.get(run_id).execution_count == 1
         assert queue.claim("second-worker", lease_seconds=120) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("capacity", [2, 1])
+def test_native_parallel_reads_keep_original_grants_and_receipts(
+    trusted_actor, tmp_path, monkeypatch, local_tools, capacity
+):
+    import threading
+
+    from app.application.facades import tools_facade
+    from app.db.models import Product
+    from app.infrastructure.billing import model_usage as ledger
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    actor = trusted_actor(permissions=["product.view"])
+    with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
+        db.add_all(Product(name=name, model_number=name) for name in ("first", "second"))
+    repository, _, initial_balance, budget = _queued_host(actor, tmp_path, monkeypatch)
+    monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", str(capacity))
+    dispatch = tools_facade.execute_registered_workflow_tool
+    barrier = threading.Barrier(capacity, timeout=6)
+    finished = threading.Event()
+    observed = []
+
+    def query(tool, action, params):
+        key = params["keyword"]
+        assert (tool, action) == ("products", "query")
+        observed.append(("start", key))
+        barrier.wait()
+        if capacity == 2 and key == "first":
+            assert finished.wait(6)
+        result = dispatch(tool, action, params)
+        observed.append(("end", key))
+        finished.set()
+        return result
+
+    monkeypatch.setattr(tools_facade, "execute_registered_workflow_tool", query)
+    upstream = FastAPI()
+    reads = []
+
+    @upstream.post("/v1/responses")
+    async def respond(request: Request):
+        body = await request.json()
+        if not body["tools"]:
+            prompt = json.loads(body["input"][1]["content"])
+            review = fixture.fixture_goal_review(prompt, kind="read")
+            return _goal_stream("review", json.dumps(review, ensure_ascii=False), body)
+        reads.append(body)
+        target = {"tool_id": "products", "action": "query"}
+        if len(reads) == 1:
+            call = fixture.function_call("catalog", fixture.tool_target(body["tools"], "capability_describe"),
+                                         json.dumps(target))
+            return fixture.model_stream(1, call, body["model"])
+        if len(reads) == 2:
+            items = [
+                fixture.function_call(key, fixture.tool_target(body["tools"], "execute_action"), json.dumps({
+                    **target, "call_id": key, "params": {"keyword": key},
+                    "schema_digest": get_tool_action_spec("products", "query").schema_digest,
+                })) for key in ("first", "second")
+            ]
+            return fixture.model_stream(2, items, body["model"])
+        assert len(reads) == 3
+        return _goal_stream(3, "已查询两个产品。", body)
+
+    with _pinned_runtime(upstream, tmp_path, monkeypatch, native=True) as settings:
+        result = gateway.run_runtime_task(
+            task="查询两个产品 first 和 second", system_prompt="按授权查询两项，核验实际回执。",
+            runtime_context={**actor.context, "turn_id": f"native-reads-{capacity}", "ai_cost_budget_units": budget},
+            allowed_actions=["products.query"], completion_mode="auto", settings=settings,
+        )
+    parent = repository.get(result["run_id"])
+    metadata = parent.metadata["xiaox_runtime"]
+    assert result.get("business_completed"), (observed, len(reads), result.get("error_code"),
+                                               result.get("error"), list(metadata.get("calls", {})))
+    assert [row["call_id"] for row in _tool_outputs(reads[-1])][-2:] == ["call-first", "call-second"]
+    if capacity == 2:
+        assert set(observed[:2]) == {("start", "first"), ("start", "second")}
+        assert observed[2:] == [("end", "second"), ("end", "first")]
+    else:
+        assert observed == [(stage, key) for key in ("first", "second") for stage in ("start", "end")]
+    assert set(metadata["calls"]) == {"first", "second"}
+    for key, call in metadata["calls"].items():
+        assert call["parallel_read"] and call["receipt"]["verified"]
+        child = repository.get(call["receipt"]["run_id"])
+        assert len(child.tool_calls) == 1 and child.tool_calls[0].params["keyword"] == key
+    assert parent.metadata["reserved_cost_units"] == 0
+    assert ledger.get_model_wallet(str(actor.user_id))["balance_units"] == initial_balance - parent.metadata["ai_cost_units_total"]

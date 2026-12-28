@@ -717,6 +717,7 @@ async def run_runtime_task_async(
                 codex_bin=settings.codex_bin,
                 turn_timeout_seconds=turn_seconds,
                 native_workspace=native_workspace,
+                read_window=store.read_window if gate is None else None,
                 sampling_limits=(
                     (route.max_request_bytes, model_config.get("max_model_calls", route.max_model_calls))
                     if parent.metadata.get("runtime_transport") == "xcagi-responses-v1"
