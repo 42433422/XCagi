@@ -334,13 +334,20 @@ class _ModuleWorkspaceState extends State<ModuleWorkspace> {
                     final model = snap.data!;
                     final rows = model['items'] ?? model['data'] ?? model['records'] ?? model['rows'];
                     if (page == 1 && rows is List) firstPageCount = rows.length;
-                    final total = model['total'];
+                    final pagination = model['pagination'];
+                    final total = model['total'] is int
+                        ? model['total']
+                        : pagination is Map ? pagination['total'] : null;
+                    final pageSize = pagination is Map && pagination['page_size'] is int &&
+                            pagination['page_size'] > 0
+                        ? pagination['page_size'] as int
+                        : firstPageCount;
                     final after = model['next_after'] as String?;
                     final next = after != null ||
                         rows is List &&
                             rows.isNotEmpty &&
                             total is int &&
-                            firstPageCount > 0 && page * firstPageCount < total;
+                            pageSize > 0 && page * pageSize < total;
                     return ListView(padding: const EdgeInsets.all(16), children: [
                       Row(children: [
                         Expanded(
