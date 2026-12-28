@@ -95,6 +95,62 @@ function inlineMediaData(kind: 'image' | 'video', raw: string): string {
   return `data:${sniffMediaMime(kind, match[1].toLowerCase(), bytes)};base64,${match[2]}`
 }
 
+// Read-only bridge: React fiber props exist only in the main world. Stamp stable IDs onto DOM attributes.
+function stampCommentFiber() {
+  const out = { notices: 0, comments: 0 }
+  const propsChain = (el: Element, depth: number) => {
+    const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'))
+    let f = key ? (el as unknown as Record<string, { memoizedProps?: Record<string, unknown>, return?: unknown } | null>)[key] : null
+    const res: Record<string, unknown>[] = []
+    for (let d = 0; f && d < depth; d++, f = (f.return as typeof f) || null) {
+      if (f.memoizedProps && typeof f.memoizedProps === 'object') res.push(f.memoizedProps)
+    }
+    return res
+  }
+  for (const el of Array.from(document.querySelectorAll<HTMLElement>('div,li'))) {
+    if (!el.getClientRects().length) continue
+    for (const mp of propsChain(el, 5)) {
+      const rawId = mp.noticeId
+      const ni = mp.noticeInfo as { comment?: { cid?: unknown }, schema_url?: unknown } | undefined
+      const nid = typeof rawId === 'string' && /^\d{15,25}$/.test(rawId) ? rawId : ''
+      if (!nid && !ni) continue
+      if (nid) el.setAttribute('data-xc-nid', nid)
+      else el.removeAttribute('data-xc-nid')
+      if (ni?.comment?.cid) el.setAttribute('data-xc-cid', String(ni.comment.cid))
+      else el.removeAttribute('data-xc-cid')
+      const mentionCid = ni?.comment?.cid ? String(ni.comment.cid)
+        : String(ni?.schema_url || '').match(/[?&]cid=(\d{15,25})/)?.[1] || ''
+      if (mentionCid) el.setAttribute('data-xc-mcid', mentionCid)
+      else el.removeAttribute('data-xc-mcid')
+      out.notices++
+      break
+    }
+  }
+  for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-e2e="comment-item"]'))) {
+    if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue
+    for (const mp of propsChain(el, 6)) {
+      const c = mp.commentInfo as { cid?: unknown, text?: unknown, replyId?: unknown, replyToUserId?: unknown, user?: { nickname?: unknown } } | undefined
+      if (!c || !c.cid || typeof c.text !== 'string') continue
+      el.setAttribute('data-xc-cid', String(c.cid))
+      el.setAttribute('data-xc-text', encodeURIComponent(c.text))
+      el.setAttribute('data-xc-rid', String(c.replyId || '0'))
+      el.setAttribute('data-xc-toid', String(c.replyToUserId || '0'))
+      if (c.user?.nickname) el.setAttribute('data-xc-nick', String(c.user.nickname))
+      out.comments++
+      break
+    }
+  }
+  return out
+}
+
+function clickPagePoint(win: BrowserWindow, x: number, y: number) {
+  if (win.isDestroyed() || !Number.isFinite(x) || !Number.isFinite(y)) return
+  const wc = win.webContents
+  wc.sendInputEvent({ type:'mouseMove', x, y })
+  wc.sendInputEvent({ type:'mouseDown', button:'left', clickCount:1, x, y })
+  wc.sendInputEvent({ type:'mouseUp', button:'left', clickCount:1, x, y })
+}
+
 // Read-only list of the account's recent 1-on-1 DM conversations from the rendered drawer.
 function fanConversationList() {
   const items = Array.from(document.querySelectorAll('[data-e2e="conversation-item"]')).filter(e => e.getClientRects().length)
@@ -647,6 +703,10 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     const page = win.webContents
     if (page.isLoadingMainFrame() || !page.getURL().startsWith(origin + '/')) return {status:'等待抖音登录'}
     const comment = action.startsWith('comment:')
+    if (comment && action !== 'comment:challenge') {
+      // React fiber lives in the main world; stamp stable IDs onto DOM attributes for the isolated probe.
+      await page.executeJavaScript('(' + stampCommentFiber.toString() + ')()', true).catch(() => false)
+    }
     const args = [guest || profile,action.replace('comment:',''),id,reply].map(v=>JSON.stringify(v)).join(',')
     try {
       const result = await page.executeJavaScriptInIsolatedWorld(1001, [{code: '(' + (comment ? comments : surface).toString() + ')(' + args + ',' + arm.toString() + ')'}])
@@ -691,23 +751,74 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
   }
   const wake = (w: BrowserWindow): Promise<number> =>
     w.webContents.executeJavaScriptInIsolatedWorld(1001, [{code:'window.wake || 0'}]).catch(()=>0)
-  async function notifications(current: BrowserWindow) {
+  let lastNotesRefresh = 0
+  // A leftover work modal covers the whole page and blocks the top bar notification entry.
+  async function resetSelfSurface(current: BrowserWindow): Promise<void> {
+    if (current !== self || !live() || current.isDestroyed()) return
+    const hasModal = await current.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+      code: 'Array.from(document.querySelectorAll("[class*=modal-video-container]")).some(e => e.getClientRects().length > 0)',
+    }]).catch(() => false)
+    if (!hasModal) return
+    await current.loadURL(origin + '/user/self').catch(() => undefined)
+    for (let i = 0; i < 20; i++) {
+      await delay(400)
+      if (!live() || current !== self || current.isDestroyed()) return
+      const me = await inspect(current,'identify').catch(() => ({} as Data))
+      if (me.role === 'self' && me.number) return
+    }
+  }
+
+  const notesReady = (r: Data) => {
+    try { return JSON.parse(String(r.list || '[]')).length > 0 } catch { return false }
+  }
+  // Douyin's notification popover stays mounted with a stale snapshot. Close and reopen it to fetch fresh rows.
+  async function notifications(current: BrowserWindow, refresh = false): Promise<Data> {
+    if (refresh && current === self) {
+      lastNotesRefresh = Date.now()
+      await resetSelfSurface(current)
+      if (!live() || current.isDestroyed()) return {}
+    }
     let notes = await inspect(current,'comment:read')
-    if (notes.x && notes.y && !current.isDestroyed()) {
-      const point={x:Number(notes.x),y:Number(notes.y)}
-      current.webContents.sendInputEvent({type:'mouseMove',...point})
-      await delay(700)
+    if (!refresh && notesReady(notes)) return notes
+    if (refresh && notes.x) {
+      // Reset hover position away from the trigger first so returning fires a real mouseenter.
+      current.webContents.sendInputEvent({type:'mouseMove', x: 600, y: 320})
+      await delay(450)
+      const checkOpen = await inspect(current,'comment:read')
+      if (checkOpen.tabX && checkOpen.tabY) {
+        const tp = {x: Number(checkOpen.tabX), y: Number(checkOpen.tabY)}
+        current.webContents.sendInputEvent({type:'mouseDown', button:'left', clickCount:1, ...tp})
+        current.webContents.sendInputEvent({type:'mouseUp', button:'left', clickCount:1, ...tp})
+        await delay(300)
+        current.webContents.sendInputEvent({type:'mouseMove', x: 600, y: 320})
+        await delay(250)
+      }
       if (!live() || current.isDestroyed()) return notes
-      const hovered = await inspect(current,'comment:read')
-      if (hovered.list) return hovered
-      if (hovered.x && live() && !current.isDestroyed()) {
-        current.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,...point})
-        current.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,...point})
-        await delay(600)
-        notes = await inspect(current,'comment:read')
+      notes = {x: notes.x, y: notes.y}
+    }
+    if (notes.x && notes.y && !current.isDestroyed()) {
+      const point = {x:Number(notes.x),y:Number(notes.y)}
+      for (let attempt = 0; attempt < 2; attempt++) {
+        current.webContents.sendInputEvent({type:'mouseMove', x: point.x, y: point.y + 6})
+        await delay(80)
+        current.webContents.sendInputEvent({type:'mouseMove', ...point})
+        for (let probe = 0; probe < 4; probe++) {
+          await delay(500)
+          if (!live() || current.isDestroyed()) return {x: String(point.x), y: String(point.y)}
+          const hovered = await inspect(current,'comment:read')
+          if (notesReady(hovered)) {
+            if (refresh) console.info('[小X接待] 已强制刷新互动通知列表，条数', (JSON.parse(hovered.list) as unknown[]).length)
+            return hovered
+          }
+          if (probe === 1 && attempt === 0) {
+            // If hover did not open a fresh list, click the bell once on the first pass.
+            current.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,...point})
+            current.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,...point})
+          }
+        }
       }
     }
-    return notes
+    return await inspect(current,'comment:read')
   }
   // Open the comment's work to view real frames + caption, then restore /user/self so sending can reopen it cleanly.
   async function captureCommentVideo(current: BrowserWindow, id: string): Promise<{media:string; videoText:string; gone?:boolean}> {
@@ -767,7 +878,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     check.webContents.setAudioMuted(true)
     try {
       let opened = false, last = ''
-      for (let i=0; i<35 && current===self && check===reader; i++) {
+      for (let i=0; i<45 && current===self && check===reader; i++) {
         await delay(500)
         if (!live()) await recover()
         if (!opened) {
@@ -780,6 +891,8 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
         } else {
           const proof = await inspect(check,'comment:published',id,reply)
           if (proof.visible==='true') return true
+          if (proof.state==='expand') clickPagePoint(check, Number(proof.x), Number(proof.y))
+          else if (proof.state==='wait-target' && i%12===11) opened = false
           if (proof.state && last!==proof.state) console.info('[小X接待] 独立核对',last=proof.state)
         }
       }
@@ -941,6 +1054,19 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     } catch (e) {
       if (!loopActive || id !== loopGen) return
       const msg = e instanceof Error ? e.message : String(e)
+      if (pending) {
+        // pending is cleared before commit/Enter; one unsent draft must never kill fan DM and comment reception.
+        console.warn('[小X接待] 本条草稿未完成发送，跳过本条并继续接待：', msg)
+        const skipped = pending.event
+        pending = undefined
+        seen.add(skipped)
+        if (seen.size > 500) seen.delete(seen.values().next().value as string)
+        await resetSelfSurface(self as BrowserWindow)
+        if (!loopActive || id !== loopGen) return
+        setState('上一条评论未确认发送已跳过 · 接待继续运行中')
+        loopTimer = setTimeout(() => void tick(id, b, 0), 2000)
+        return
+      }
       if (fails >= 4) { loopActive = false; setState(msg + '（接待已暂停，可重新开启）'); return }
       setState(msg + '（正在重试…）')
       loopTimer = setTimeout(() => void tick(id, b, fails + 1), 8000)
@@ -1189,18 +1315,29 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
         }
         // A native dialog removes hover. Reopen the notification list and wait for the same event.
         result = {}
-        for (let i=0; i<15 && current===self && live(); i++) {
-          const notes = await notifications(current)
+        for (let i=0; i<20 && current===self && live(); i++) {
+          const notes = await notifications(current, i > 0 && i % 5 === 0)
           if (notes.list && JSON.parse(notes.list).some((item: Data)=>item.id===event.id)) {
             result = await inspect(win,'comment:locate',event.id)
             if (result.state==='opened' || result.error) break
           }
-          await delay(350)
+          await delay(1000)
         }
-        if (result.state!=='opened') return {error: result.error || '找不到原评论入口'}
-        for(let n=0;n<=15;n++){
-          if (n) await delay(400)
+        if (result.state!=='opened') {
+          console.warn('[小X接待] 评论未定位到原评论，已恢复主页', result.state || '', result.error || '')
+          await resetSelfSurface(current)
+          if (result.error === '此条已回复') {
+            pending = undefined
+            commentNotice = '此条已回复'
+            return {status:commentNotice}
+          }
+          return {error: result.error || '找不到原评论入口'}
+        }
+        for(let n=0;n<=25;n++){
+          if (n) await delay(500)
+          if (!live() || current!==self || pending!==event) break
           result = await inspect(win,'comment:target',event.id,data.reply)
+          if (result.state==='expand') { clickPagePoint(win, Number(result.x), Number(result.y)); continue }
           if(result.state==='targeted'||result.error) break
         }
         if (result.state!=='targeted') {
@@ -1208,6 +1345,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
           if (!live() || current!==self || pending!==event) return {error:'接待已停止'}
           pending = undefined
           commentNotice = result.error || '未确认原评论作者和内容，未发送'
+          await resetSelfSurface(current)
           return {status:commentNotice}
         }
         // Observe the rendered selection and draft. Neither probe writes to the editor.
@@ -1233,7 +1371,10 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
           const prepared=await rendered('comment:confirm')
           if (prepared.state!=='ready') {
             console.info('[小X接待] 评论未提交',prepared.state,prepared.status,prepared.error)
-            return {error:prepared.error || prepared.status || '评论尚未就绪'}
+            pending = undefined
+            commentNotice = prepared.error || prepared.status || '评论尚未就绪，未发送'
+            await resetSelfSurface(current)
+            return {status:commentNotice}
           }
         }
       } else if (event.media) {
@@ -1321,7 +1462,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     if (me.unread) unread = Number(me.unread)
     const refreshOwner = changedInbox && !reopening && dm.clean === 'true' && seen.has(hash('dm'+dm.id))
     if (dm.id) reopening = false
-    const notes = await notifications(current)
+    const notes = await notifications(current, Date.now() - lastNotesRefresh > 15000)
     if (current!==self || !live()) return {status:'等待本机连接恢复'}
     const events: Data[] = []
     function collect(item: Data, guest = '', channelOverride = '') {
@@ -1337,6 +1478,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       }
       if (item.direction !== 'in' || !item.message || seen.has(fingerprint(item.id))) return
       if (channel === 'fan' && (item.linked !== 'true' || /对方回复或关注你之前|请礼貌发言|抖音自律公约/.test(item.message))) return
+      if (item.message.length < 90 && /你撤回了一条消息|对方撤回了一条消息/.test(item.message)) return
       const split = rows.findIndex((_, i) => i>0 && seen.has(fingerprint(JSON.stringify(rows.slice(i)))))
       if (split>0) {
         const fresh = rows.slice(0,split).reverse().map(r=>r[1]).join('\n')
