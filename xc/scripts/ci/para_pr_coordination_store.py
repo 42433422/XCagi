@@ -122,6 +122,9 @@ class _GitStateStore:
         return _sha(ref["object"].get("sha"), "state revision")
 
     def read(self) -> tuple[str, dict]:
+        return self._read(self._validate_state)
+
+    def _read(self, validate: Callable) -> tuple[str, dict]:
         self._repository()
         revision = self._ref()
         commit = self.api(f"git/commits/{revision}")
@@ -162,7 +165,7 @@ class _GitStateStore:
             state = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
         except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CoordinationBlocked("engineering state cannot be decoded") from exc
-        self._validate_state(state)
+        validate(state)
         if self._ref() != revision:
             raise CompareAndSwapConflict("state changed during read; reread it")
         return revision, state
@@ -238,11 +241,25 @@ class _GitStateStore:
         return revision
 
     def write(
-        self, expected_revision: str, state: dict, *, authorize: Callable[[], None] | None = None
+        self,
+        expected_revision: str,
+        state: dict,
+        *,
+        authorize: Callable[[], None] | None = None,
+    ) -> str:
+        return self._write(expected_revision, state, self.read, authorize=authorize)
+
+    def _write(
+        self,
+        expected_revision: str,
+        state: dict,
+        read_previous: Callable,
+        *,
+        authorize: Callable[[], None] | None = None,
     ) -> str:
         _sha(expected_revision, "expected state revision")
         self._validate_state(state, _check_size=False)
-        current, previous = self.read()
+        current, previous = read_previous()
         if current != expected_revision:
             raise CompareAndSwapConflict("state revision changed; reread and recompute")
         bounded = self._prepare_update(previous, state, expected_revision)

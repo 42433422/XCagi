@@ -723,6 +723,31 @@ def engineering_command(
     if args.action == "check" and not args.path:
         raise CoordinationBlocked("scope validation requires at least one changed path")
     store = store or GitHubStateStore(read)
+    if args.action == "refresh" and getattr(args, "migrate_repository_identity", False):
+        if args.initialize:
+            raise CoordinationBlocked("repository migration cannot initialize state")
+        revision, original = store.read_pre_transfer()
+        assert_live_snapshot(snapshot, read, read_threads, clock=clock)
+        now = clock()
+        validate_snapshot(snapshot, now=now, require_complete=True)
+
+        def authorize_repository_migration():
+            assert_live_snapshot(snapshot, read, read_threads, clock=clock)
+            current, observed = store.read_pre_transfer()
+            if current != revision or observed != original:
+                raise CoordinationBlocked("coordination changed before repository migration")
+            validate_snapshot(snapshot, now=clock(), require_complete=True)
+
+        revision = store.migrate_repository(
+            revision, snapshot, now=now, authorize=authorize_repository_migration
+        )
+        validate_snapshot(snapshot, now=clock(), require_complete=True)
+        return {
+            "status": "REPOSITORY_IDENTITY_MIGRATED",
+            "revision": revision,
+            "snapshot_id": snapshot["snapshot_id"],
+            "main_sha": snapshot["main_sha"],
+        }
     try:
         revision, original = store.read()
     except StateNotInitialized:
@@ -876,11 +901,21 @@ def engineering_command(
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Shared engineering facts and fenced ownership")
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("snapshot", "refresh", "claim", "renew", "release", "check", "transition"):
+    for action in (
+        "snapshot",
+        "refresh",
+        "claim",
+        "renew",
+        "release",
+        "check",
+        "transition",
+    ):
         command = commands.add_parser(action)
         command.add_argument("--output", type=Path)
         if action == "refresh":
-            command.add_argument("--initialize", action="store_true")
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--initialize", action="store_true")
+            mode.add_argument("--migrate-repository-identity", action="store_true")
         if action in {"claim", "renew", "release", "check", "transition"}:
             command.add_argument("--task", required=True)
             command.add_argument("--owner", required=True)

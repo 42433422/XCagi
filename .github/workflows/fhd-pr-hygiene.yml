@@ -9,6 +9,12 @@ on:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, ready_for_review, closed]
   workflow_dispatch:
+    inputs:
+      migrate_repository_identity:
+        description: Migrate the existing same-ID pre-transfer coordination state
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -41,11 +47,20 @@ jobs:
           ref: main
           persist-credentials: false
       - name: Refresh the shared coordination view
+        if: github.event_name != 'workflow_dispatch' || !inputs.migrate_repository_identity
         env:
           RELEASE_PROTECTION_TOKEN: ${{ secrets.RELEASE_PROTECTION_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: >-
           python3 xc/scripts/ci/para_pr_integration.py refresh --initialize
+          --output "${RUNNER_TEMP}/engineering-state.json"
+      - name: Migrate the existing coordination identity
+        if: github.event_name == 'workflow_dispatch' && inputs.migrate_repository_identity
+        env:
+          RELEASE_PROTECTION_TOKEN: ${{ secrets.RELEASE_PROTECTION_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 xc/scripts/ci/para_pr_integration.py refresh --migrate-repository-identity
           --output "${RUNNER_TEMP}/engineering-state.json"
       - name: Preserve refresh evidence, including blocked reads
         if: always()
