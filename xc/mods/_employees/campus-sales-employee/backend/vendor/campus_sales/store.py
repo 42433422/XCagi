@@ -40,15 +40,14 @@ FILE_SPECS: list[tuple[str, str, str]] = [
 
 
 def _base_dir() -> Path:
-    explicit = os.environ.get("XCAGI_DATA_DIR") or os.environ.get("XCAGI_DESKTOP_DATA_DIR")
+    explicit = (
+        os.environ.get("XCAGI_DATA_DIR")
+        or os.environ.get("XCAGI_DESKTOP_DATA_DIR")
+        or os.environ.get("XCAGI_WORKSPACE_ROOT")
+    )
     if explicit:
         return Path(explicit)
-    try:
-        from app.utils.path_io.path_utils import get_app_data_dir
-
-        return Path(get_app_data_dir())
-    except (ImportError, OSError):
-        return Path("/tmp") / "xcagi-campus-sales"
+    return Path("/tmp") / "xcagi-campus-sales"
 
 
 def _state_dir(user_id: int) -> Path:
