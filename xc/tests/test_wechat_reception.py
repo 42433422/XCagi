@@ -1,5 +1,6 @@
 import pytest
 
+from app.application import wechat_reception
 from app.application.wechat_reception import build_wechat_prompt, clean_wechat_reply, generate_reply
 
 
@@ -43,9 +44,63 @@ def test_generate_reply_success(monkeypatch):
         assert "微信好友「张三」发来：报价发我" in body.context["memory_capture_message"]
         return {"success": True, "response": "  好的，明天发你  "}
 
+    async def no_cs(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.application.user_cs_im_bridge.reply_wechat", no_cs)
     monkeypatch.setattr("app.application.ai_chat.compat.entry.execute_compat_chat", fake_chat)
     out = asyncio.run(generate_reply(object(), {"tenant_id": 1}, {"contact": "张三", "message": "报价发我"}))
     assert out["action"] == "send" and out["reply"] == "好的，明天发你"
+
+
+def test_generate_reply_routes_non_campus_to_user_cs(monkeypatch):
+    from app.application import user_cs_im_bridge
+
+    monkeypatch.setattr(wechat_reception, "campus_role_for_contact", lambda uid, c: None)
+    calls = {}
+
+    async def cs_reply(request, context, **kwargs):
+        calls.update(kwargs)
+        return {"action": "reply", "reply": "您好，我是用户客服员工"}
+
+    monkeypatch.setattr(user_cs_im_bridge, "reply_wechat", cs_reply)
+    out = asyncio.run(generate_reply(object(), {"user_id": 2}, {"contact": "新加客户", "message": "你们做什么的"}))
+    assert out == {"action": "reply", "reply": "您好，我是用户客服员工"}
+    assert calls["is_group"] is False
+
+
+def test_generate_reply_campus_takes_priority_over_cs(monkeypatch):
+    from app.application import user_cs_im_bridge
+
+    monkeypatch.setattr(user_cs_im_bridge, "is_explicit_wechat_contact", lambda c: False)
+    monkeypatch.setattr(wechat_reception, "campus_role_for_contact", lambda uid, c: "client")
+    called = {"cs": False}
+
+    async def cs_reply(*args, **kwargs):
+        called["cs"] = True
+        return {"action": "reply", "reply": "客服"}
+
+    async def campus_reply(*args, **kwargs):
+        return {"action": "queued"}
+
+    monkeypatch.setattr(user_cs_im_bridge, "reply_wechat", cs_reply)
+    monkeypatch.setattr(wechat_reception, "_generate_campus_reply", campus_reply)
+    out = asyncio.run(generate_reply(object(), {"user_id": 2}, {"contact": "变树", "message": "你好"}))
+    assert out == {"action": "queued"} and called["cs"] is False
+
+
+def test_generate_reply_explicit_cs_contact_overrides_campus(monkeypatch):
+    from app.application import user_cs_im_bridge
+
+    monkeypatch.setattr(user_cs_im_bridge, "is_explicit_wechat_contact", lambda c: True)
+    monkeypatch.setattr(wechat_reception, "campus_role_for_contact", lambda uid, c: "client")
+
+    async def cs_reply(*args, **kwargs):
+        return {"action": "reply", "reply": "用户客服专属接管"}
+
+    monkeypatch.setattr(user_cs_im_bridge, "reply_wechat", cs_reply)
+    out = asyncio.run(generate_reply(object(), {"user_id": 2}, {"contact": "变树", "message": "你好"}))
+    assert out["reply"] == "用户客服专属接管"
 
 
 def test_generate_reply_skip_empty():
