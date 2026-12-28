@@ -65,43 +65,7 @@ def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read
 def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_parent(
     trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request
 ):
-    import copy
-    import json
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-    from app.application.agent_runtime.verification_budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-    )
-    from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
-    from tests.test_application.test_xiaox_plan_revisions import (
-        _controlled_runtime_clock,
-        _time_budget_bridge,
-    )
-
-    clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(
-        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions, runtime_config={}
-    )
-    scenarios._assert_time_ledger_dialect(setup, request)
-    setup.store.update(
-        setup.run.run_id,
-        lambda _run, metadata: metadata.update(
-            runtime_config={"max_active_seconds": 40.0}, active_seconds=7.0
-        ),
-    )
-    child = scenarios._admit_deferred_timed_child(setup, monkeypatch)
-    if old_evidence == "started_attempt":
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
-        scenarios._start_original_timed_attempt(
-            setup.store.repository, queue, child, owner="pre-upgrade-worker"
-        )
-    else:
-
+    def complete_call(setup, child, clock):
         def dispatch(tool, action, params):
             clock[0] += 5.0
             return {"success": True, "data": [{"unit_name": params["keyword"]}]}
@@ -131,49 +95,10 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
         assert completed.status == "completed", completed.to_dict()
         assert completed.tool_calls[0].status == "completed"
         assert completed.tool_calls[0].metadata["verification"]["status"] == "verified"
-    before = setup.store.repository.get(child.run_id)
-    calls = [call.to_dict() for call in before.tool_calls]
-    assert before.metadata["execution"]["active_time"]["segments"]
-    assert setup.store.get(setup.run.run_id).metadata["active_seconds"] == 7.0
-    with setup.store.repository.transaction() as db:
-        row = db.get(AgentRunRecord, child.run_id)
-        payload = json.loads(row.payload_json)
-        payload["metadata"]["execution"].pop("active_time")
-        row.payload_json = json.dumps(payload, ensure_ascii=False)
-    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
-    store = XiaoxBindingStore(reopened)
-    settled = store.reconcile_active_time(setup.run.run_id)
-    accounting = settled.metadata["active_budget"]
-    assert settled.metadata["active_seconds"] == accounting["initial_seconds"] == 7.0
-    assert accounting["measured"] == []
-    assert accounting["legacy_unresolved"] == {
-        child.run_id: {"reason": "missing_execution_intervals", "parent_call_id": "deferred-read"}
-    }
-    assert accounting["legacy_reserved_seconds"] == 23.0
-    assert settled.metadata["active_reserved_seconds"] == 23.0
-    assert runtime_time_remaining(settled.run, settled.metadata) == 0.0
-    assert runtime_time_remaining(settled.run, settled.metadata, verification=True) == 10.0
-    with pytest.raises(XiaoxBindingError) as error:
-        store.check_current(setup.run.run_id)
-    assert error.value.code == "time_reconciliation_required"
-    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls
-    changed = copy.deepcopy(settled.run)
-    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_unresolved"] = {}
-    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_reserved_seconds"] = 0.0
-    with pytest.raises(ValueError):
-        reopened.save(changed)
-    clock[0] += 20.0
-    started = clock[0]
-    clock[0] += 4.0
-    store.update(
-        setup.run.run_id, lambda _run, metadata: record_runtime_time(metadata, started, clock[0])
+
+    scenarios.check_legacy_child_time(
+        trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request, complete_call
     )
-    again = store.reconcile_active_time(setup.run.run_id)
-    assert again.metadata["active_seconds"] == 11.0
-    assert again.metadata["active_budget"]["initial_seconds"] == 7.0
-    assert again.metadata["active_budget"]["legacy_reserved_seconds"] == 23.0
-    assert runtime_time_remaining(again.run, again.metadata, verification=True) == 6.0
-    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls
 
 
 @pytest.mark.parametrize("uncertain_effect", [False, True])

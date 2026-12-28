@@ -1,17 +1,31 @@
 """Exercise explicit user corrections while the original SQL worker is executing."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
+
 import pytest
 
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import add_answer_goal, cite_review_sources
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
+from tests.test_application.test_xiaox_chat_delivery import queue_chat
+
+
+def _feedback_body(context, key, message):
+    return {
+        "message": message,
+        "request_id": key,
+        "runtime_context": {"queued_feedback_for_turn": context["turn_id"]},
+    }
 
 
 def _assert_completion_basis(state, run, pre_receipt):
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
-
     report = run.metadata["runtime_goal_verification"]
     assert len(state.model_requests) == int(pre_receipt)
     if pre_receipt:
@@ -28,26 +42,14 @@ def _assert_completion_basis(state, run, pre_receipt):
 def test_active_worker_reads_committed_correction_on_same_thread_before_review(
     dynamic_chat_runtime, monkeypatch, pre_receipt
 ):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.db.models.agent import AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
-    from tests.fixtures.xiaox_goal_review import cite_review_sources
-    from tests.fixtures.xiaox_http_runtime import fixture_goal_review
-    from tests.test_application.test_xiaox_chat_delivery import queue_chat
 
     state = dynamic_chat_runtime
     context, queued, _ = queue_chat(state, monkeypatch)
     run_id = queued["run_id"]
     url = f"/api/agent/runs/{run_id}/resume"
     correction = "请用可售库存举例"
-    body = {
-        "message": correction,
-        "request_id": "active-correction",
-        "runtime_context": {"queued_feedback_for_turn": context["turn_id"]},
-    }
+    body = _feedback_body(context, "active-correction", correction)
     entered, release = Event(), Event()
     turns = []
 
@@ -70,14 +72,7 @@ def test_active_worker_reads_committed_correction_on_same_thread_before_review(
         assert any(correction in source["text"] for source in sources)
         report = fixture_goal_review(prompt, kind="reply")
         answer = next(source for source in sources if source["source_id"].startswith("answer:"))
-        report["goals"].append(
-            {
-                **report["goals"][0],
-                "goal_id": "feedback",
-                "source_id": answer["source_id"],
-                "source": correction,
-            }
-        )
+        add_answer_goal(report, "feedback", answer["source_id"], correction)
         return cite_review_sources(report, sources)
 
     state.script = script
@@ -172,15 +167,6 @@ def test_feedback_target_is_only_advertised_for_the_current_root_request():
 def test_concurrent_feedback_and_duplicate_share_original_worker_and_verification(
     dynamic_chat_runtime, monkeypatch, pre_receipt
 ):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier, Event
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
-    from tests.fixtures.xiaox_goal_review import cite_review_sources
-    from tests.fixtures.xiaox_http_runtime import fixture_goal_review
-    from tests.test_application.test_xiaox_chat_delivery import queue_chat
-
     state = dynamic_chat_runtime
     context, queued, _ = queue_chat(state, monkeypatch)
     run_id = queued["run_id"]
@@ -194,14 +180,7 @@ def test_concurrent_feedback_and_duplicate_share_original_worker_and_verificatio
 
     def submit(key):
         start.wait()
-        return state.client.post(
-            url,
-            json={
-                "message": edits[key],
-                "request_id": key,
-                "runtime_context": {"queued_feedback_for_turn": context["turn_id"]},
-            },
-        )
+        return state.client.post(url, json=_feedback_body(context, key, edits[key]))
 
     def script(binding, text):
         turns.append((binding.run_id, binding.thread_id))
@@ -222,14 +201,7 @@ def test_concurrent_feedback_and_duplicate_share_original_worker_and_verificatio
         report = fixture_goal_review(prompt, kind="reply")
         for index, (source_id, answer) in enumerate(expected.items()):
             assert answer in answers[source_id]
-            report["goals"].append(
-                {
-                    **report["goals"][0],
-                    "goal_id": f"edit-{index}",
-                    "source_id": source_id,
-                    "source": answer,
-                }
-            )
+            add_answer_goal(report, f"edit-{index}", source_id, answer)
         return cite_review_sources(report, sources)
 
     state.script = script

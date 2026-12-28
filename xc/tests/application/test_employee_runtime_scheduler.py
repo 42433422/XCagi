@@ -457,6 +457,7 @@ def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
         "saved_history",
         "incoming_history",
         "native_history",
+        "step_dependencies",
         "revision",
     ],
 )
@@ -486,6 +487,8 @@ def test_cron_task_correlation_preserves_actual_conversation_fence(canonical_cro
         run.metadata["runtime_context"]["history"] = [{"role": "user", "content": "saved"}]
     elif changed == "incoming_history":
         context["history"] = [{"role": "user", "content": "incoming"}]
+    elif changed == "step_dependencies":
+        run.steps[0].depends_on = ["another-run"]
     elif changed == "native_history":
         run.metadata["_xiaox_history"] = [{"role": "user", "content": "native"}]
     elif changed == "revision":
@@ -751,6 +754,7 @@ def test_canonical_cron_original_unknown_effect_survives_restart(
         "foreign_owner",
         "foreign_task",
         "live_lease",
+        "orphan_lease",
         "unfinished_queue",
         "unknown_step",
         "open_effect",
@@ -784,6 +788,8 @@ def test_cron_terminal_label_cannot_hide_unresolved_original_evidence(canonical_
             queued.task_id = "other"
         elif damage == "live_lease":
             queued.lease_owner = "old-worker"
+            queued.lease_expires_at = "2999-01-01T00:00:00+00:00"
+        elif damage == "orphan_lease":
             queued.lease_expires_at = "2999-01-01T00:00:00+00:00"
         elif damage == "unfinished_queue":
             queued.finished_at = None
@@ -934,7 +940,6 @@ def test_automatic_cron_waits_for_scheduled_dependency(canonical_cron, monkeypat
     import copy
 
     from app.application.employee_runtime import scheduler_canonical
-
     from tests.application.test_employee_cron_scoped_admission import enrolled
 
     case = canonical_cron
@@ -1341,6 +1346,7 @@ def test_unregistered_cron_is_visible(canonical_cron):
 
 def test_explicit_cron_registration_without_run_and_revocation(canonical_cron, monkeypatch):
     from datetime import datetime, timedelta
+
     from app.application.employee_runtime import scheduler_execution
     from app.db.models.agent import AgentRunRecord
 
@@ -1378,6 +1384,7 @@ def test_explicit_cron_registration_without_run_and_revocation(canonical_cron, m
 def test_cron_renewal_requires_sealed_original_and_matching_live_account(canonical_cron):
     import copy
     from datetime import timedelta
+
     from app.application.employee_runtime.scheduler_canonical import renew_registered_context
     from app.db.models.user import Session
     from app.infrastructure.auth.agent_mod_scope import validate_actor_context
@@ -1416,19 +1423,21 @@ def test_registration_conflict_keeps_error_details_in_server_log(canonical_cron,
 def test_registration_generation_fences_new_occurrence(canonical_cron):
     from datetime import UTC, datetime, timedelta
 
-    from app.application.employee_runtime.scheduler_canonical import (
-        registered_contexts, set_registration, submit_occurrence,
-    )
     from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
+    from app.application.employee_runtime.scheduler_canonical import (
+        registered_contexts,
+        set_registration,
+        submit_occurrence,
+    )
 
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
     job.next_run_at = datetime.now(UTC) + timedelta(days=1)
     context = case.actor.context
-    kwargs = dict(
-        task=job.task, payload={}, context=context, scheduled_for=job.next_run_at,
-        repository=case.repository, queue=case.queue, automatic=True,
-    )
+    kwargs = {
+        "task": job.task, "payload": {}, "context": context, "scheduled_for": job.next_run_at,
+        "repository": case.repository, "queue": case.queue, "automatic": True,
+    }
     assert registered_contexts(job, case.repository) == []
     with pytest.raises(UnifiedTaskConflictError):
         submit_occurrence(job, **kwargs)
@@ -1593,10 +1602,13 @@ def test_weekday_registration_requires_explicit_renewal(canonical_cron):
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
 
-    from app.application.employee_runtime.scheduler_canonical import (
-        registered_contexts, registration_enabled, set_registration, submit_occurrence,
-    )
     from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
+    from app.application.employee_runtime.scheduler_canonical import (
+        registered_contexts,
+        registration_enabled,
+        set_registration,
+        submit_occurrence,
+    )
 
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
@@ -1608,10 +1620,10 @@ def test_weekday_registration_requires_explicit_renewal(canonical_cron):
     job.weekdays = (job.next_run_at.isoweekday(),)
     assert registration_enabled(job, context, case.repository) is False
     assert registered_contexts(job, case.repository) == []
-    kwargs = dict(
-        task=job.task, payload={}, context=context, scheduled_for=job.next_run_at,
-        repository=case.repository, queue=case.queue, automatic=True,
-    )
+    kwargs = {
+        "task": job.task, "payload": {}, "context": context, "scheduled_for": job.next_run_at,
+        "repository": case.repository, "queue": case.queue, "automatic": True,
+    }
     with pytest.raises(UnifiedTaskConflictError):
         submit_occurrence(job, registration_generation=old, **kwargs)
     set_registration(job, context, repository=case.repository, enabled=True)
@@ -1692,7 +1704,9 @@ def test_monthdays_explicit_registration_recovery_generation_and_original_run(ca
 
     from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
     from app.application.employee_runtime.scheduler_canonical import (
-        registered_contexts, registration_enabled, submit_occurrence,
+        registered_contexts,
+        registration_enabled,
+        submit_occurrence,
     )
 
     case = canonical_cron
@@ -1700,7 +1714,7 @@ def test_monthdays_explicit_registration_recovery_generation_and_original_run(ca
     context = case.actor.context
     tomorrow = datetime.now(ZoneInfo(job.timezone)) + timedelta(days=1)
     job.next_run_at = scheduler._initial_daily_run(tomorrow, job.hour, job.minute)
-    kwargs = dict(enabled=True, runtime_context=context)
+    kwargs = {"enabled": True, "runtime_context": context}
     register = scheduler.set_employee_cron_registration
     assert register(job.job_id, **kwargs)["success"]
     old = registered_contexts(job, case.repository)[0]["_cron_registration_generation"]
@@ -1712,8 +1726,8 @@ def test_monthdays_explicit_registration_recovery_generation_and_original_run(ca
     assert register(job.job_id, monthly_rule=rule, **kwargs)["success"]
     generation = registered_contexts(job, case.repository)[0]["_cron_registration_generation"]
     assert generation != old
-    args = dict(task=job.task, payload={}, context=context, repository=case.repository,
-                queue=case.queue, automatic=True)
+    args = {"task": job.task, "payload": {}, "context": context, "repository": case.repository,
+                "queue": case.queue, "automatic": True}
     with pytest.raises(UnifiedTaskConflictError):
         submit_occurrence(job, scheduled_for=job.next_run_at, registration_generation=old, **args)
     for delta in (timedelta(days=1), timedelta(minutes=1)):

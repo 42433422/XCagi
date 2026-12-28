@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from xcagi_core import HistoryCuts
 
 from app.application.agent_orchestrator.context_window_manager import (
     ContextWindowExceeded,
@@ -147,7 +148,7 @@ async def test_provider_oversized_summary_cannot_escape_postcondition():
 
 @pytest.mark.asyncio
 async def test_shared_budget_rejects_schema_plus_output_before_provider_io():
-    from app.domain.neuro.cognition.token_estimator import estimate_tokens
+    from xcagi_core import estimate_tokens
 
     model = provider()
     schemas = json.dumps({"tools": [{"function": {"name": "read", "description": "1" * 1000}}]})
@@ -386,20 +387,38 @@ async def test_fixed_overflow_diagnostics_and_output_limit_are_distinct():
 def test_openhands_component_is_pinned_and_license_preserved():
     import tomllib
 
-    from setuptools import find_packages
-
-    from app.infrastructure.llm._vendor import openhands_condenser
-
-    directory = Path(openhands_condenser.__file__).parent
-    provenance = json.loads((directory / "PROVENANCE.json").read_text())
+    directory = Path(__file__).resolve().parents[2] / "packages/xcagi_core"
+    provenance = json.loads((directory / "openhands.json").read_text())
     assert provenance["upstream_commit"] == "885242b563b1d2695d6c7b3d4bfe642f1c8838a3"
-    assert "OpenHands contributors" in (directory / "LICENSE").read_text()
+    assert "OpenHands contributors" in (directory / "LICENSE.OpenHands").read_text()
     for name, digest in provenance["local_sha256"].items():
         assert hashlib.sha256((directory / name).read_bytes()).hexdigest() == digest
-    project = Path(__file__).resolve().parents[2]
-    package = "app.infrastructure.llm._vendor.openhands_condenser"
-    assert package in find_packages(where=str(project), include=["app*"])
-    config = tomllib.loads((project / "pyproject.toml").read_text())
-    assert {"LICENSE", "PROVENANCE.json"} <= set(
-        config["tool"]["setuptools"]["package-data"][package]
-    )
+    config = tomllib.loads((directory / "pyproject.toml").read_text())
+    assert {"LICENSE.OpenHands", "openhands.json"} <= set(config["project"]["license-files"])
+
+
+def test_history_cuts_protect_parallel_and_legacy_calls_across_followups():
+    user = {"role": "user"}
+    events = [
+        user,
+        {"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]},
+        {"role": "tool", "tool_call_id": "b"},
+        user,
+        {"role": "tool", "tool_call_id": "a"},
+        user,
+        {"role": "assistant", "function_call": {"name": "f"}},
+        user,
+    ]
+    cuts = HistoryCuts(events)
+    assert cuts.latest == cuts.prefix(len(events), lambda _: True) == 5
+    assert cuts.can_resume(5) and not cuts.can_resume(3)
+    assert cuts.prefix(len(events), lambda n: n <= 4) == 0
+    assert HistoryCuts([*events, {"role": "function", "name": "f"}, user]).latest == 9
+
+
+def test_recent_window_respects_cache_and_probes_logarithmically():
+    cuts = HistoryCuts([{"role": "user"}] * 1024)
+    probes = []
+    assert cuts.recent(15, 1024, lambda i: not probes.append(i) and i >= 906) == 906
+    assert len(probes) <= 11 and min(probes) >= 15
+    assert cuts.recent(97, 1024, lambda _: True) == 97

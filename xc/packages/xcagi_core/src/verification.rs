@@ -1,244 +1,216 @@
 //! Codex FunctionCallOutputPayload.success is transport metadata. XCAGI also
 //! requires positive evidence for the exact scope, after host authentication.
-use pyo3::{
-    intern,
-    prelude::*,
-    types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString},
-};
-use std::collections::HashSet;
+pub mod recovery;
+use crate::{context::Meter, surface::Source};
+use serde_json::Value;
+use std::{borrow::Cow, collections::HashSet, convert::Infallible};
 
-pub(crate) type Row<'py> = Bound<'py, PyDict>;
-pub(crate) fn flag(row: &Row<'_>, key: &str, value: bool) -> PyResult<bool> {
-    Ok(row
-        .get_item(key)?
-        .is_some_and(|x| x.is(PyBool::new(row.py(), value))))
-}
-pub(crate) fn text(row: &Row<'_>, key: &str, value: &str) -> PyResult<bool> {
-    Ok(row
-        .get_item(key)?
-        .is_some_and(|x| x.extract::<&str>().ok() == Some(value)))
-}
-fn digest(row: &Row<'_>, key: &str) -> PyResult<bool> {
-    Ok(row
-        .get_item(key)?
-        .is_some_and(|v| v.extract::<&str>().is_ok_and(crate::digest_text)))
-}
-pub(crate) fn nonempty(row: &Row<'_>, keys: &[&str]) -> PyResult<bool> {
-    for key in keys {
-        if !row.get_item(key)?.is_some_and(|v| {
-            v.cast::<PyString>()
-                .is_ok_and(|s| !s.to_string_lossy().is_empty())
-        }) {
-            return Ok(false);
-        }
+pub trait Report: Source + Meter {
+    fn identity(&self) -> usize;
+    fn label(&self) -> Option<Cow<'_, str>>;
+    fn timed(&self, observed: &Self, exact: bool) -> Result<bool, Self::Error>;
+    #[inline]
+    fn object(&self, key: &'static str) -> Result<Option<Self>, Self::Error> {
+        Ok(self.get(key)?.filter(|v| v.is_object()))
     }
-    Ok(true)
+    #[inline]
+    fn text(&self, key: &'static str, value: &str) -> Result<bool, Self::Error> {
+        Ok(self.field(key)?.string() == Some(value))
+    }
+    fn digest(&self, key: &'static str) -> Result<bool, Self::Error> {
+        Ok(self.field(key)?.string().is_some_and(crate::digest_text))
+    }
+    fn nonempty(&self, keys: &[&'static str]) -> Result<bool, Self::Error> {
+        for key in keys {
+            let v = self.field(key)?;
+            if !v.is_string() || v.string() == Some("") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
-fn qualifies(check: &Row<'_>, read: bool, control: bool) -> PyResult<bool> {
-    let Some(evidence) = child(check, "evidence")? else {
+impl Report for &Value {
+    fn identity(&self) -> usize {
+        std::ptr::from_ref(*self) as usize
+    }
+    fn label(&self) -> Option<Cow<'_, str>> {
+        self.as_str().map(Cow::Borrowed)
+    }
+    fn timed(&self, observed: &Self, _: bool) -> Result<bool, Infallible> {
+        // Keep integral timestamps exact on either side of the comparison.
+        if let Some(at) = self.as_u64() {
+            if let Some(end) = observed.as_u64() {
+                return Ok(at > 0 && at <= end);
+            }
+            let Some(end) = observed.as_f64().filter(|t| t.is_finite()) else {
+                return Ok(false);
+            };
+            return Ok(at > 0 && self.before(end, 0)?);
+        }
+        let Some(at) = self.as_f64().filter(|x| x.is_finite() && *x > 0.) else {
+            return Ok(false);
+        };
+        observed.after(&at)
+    }
+}
+
+fn qualifies<R: Report>(check: &R, read: bool, control: bool) -> Result<bool, R::Error> {
+    let Some(evidence) = check.object("evidence")? else {
         return Ok(false);
     };
-    if evidence.is_empty() || !text(check, "status", "passed")? {
+    let len = evidence.observed_size()?;
+    if len == 0 || !check.text("status", "passed")? {
         return Ok(false);
     }
     if control {
-        return text(check, "source", "host_confirmation_event");
+        return check.text("source", "host_confirmation_event");
     }
     if read {
-        let extra = evidence.contains("business_fact_verified")?;
-        return Ok(check.len() == 4
-            && text(check, "check_id", "output_schema")?
-            && text(check, "source", "host_tool_contract")?
-            && digest(&evidence, "schema_sha256")?
-            && evidence.len() == 1 + usize::from(extra)
-            && (!extra || flag(&evidence, "business_fact_verified", false)?));
+        let extra = evidence.get("business_fact_verified")?;
+        return Ok(check.observed_size()? == 4
+            && check.text("check_id", "output_schema")?
+            && check.text("source", "host_tool_contract")?
+            && evidence.digest("schema_sha256")?
+            && len == 1 + usize::from(extra.is_some())
+            && extra.is_none_or(|value| value.is_false()));
     }
-    let Some(source) = check.get_item(intern!(check.py(), "source"))? else {
-        return Ok(false);
-    };
-    if !source.cast::<PyString>().is_ok_and(|s| {
-        !s.to_string_lossy()
-            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
-            .is_empty()
-    }) || source.eq("super_employee_outbox")?
+    let source = check.field("source")?;
+    if source.label().is_none_or(|s| crate::recovery::blank(&s))
+        || source.equals("super_employee_outbox")?
     {
         return Ok(false);
     }
-    for k in ["scope", "completion_scope"] {
-        if let Some(v) = evidence.get_item(k)? {
-            if !v.is_instance_of::<PyString>()
-                || v.eq("external_tool_receipt")?
-                || v.eq("task_admission")?
+    for key in ["scope", "completion_scope"] {
+        if let Some(value) = evidence.get(key)? {
+            if !value.is_string()
+                || value.equals("external_tool_receipt")?
+                || value.equals("task_admission")?
             {
                 return Ok(false);
             }
         }
     }
-    for k in ["business_effect_verified", "business_execution_verified"] {
-        if evidence
-            .get_item(k)?
-            .is_some_and(|v| !v.is(PyBool::new(evidence.py(), true)))
-        {
+    for key in ["business_effect_verified", "business_execution_verified"] {
+        if evidence.get(key)?.is_some_and(|v| !v.is_true()) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn checks(row: &Row<'_>, read: bool, control: bool) -> PyResult<bool> {
-    let Some(items) = row
-        .get_item(intern!(row.py(), "checks"))?
-        .and_then(|v| v.cast_into::<PyList>().ok())
-    else {
-        return Ok(false);
-    };
-    if items.is_empty()
+fn checks<R: Report>(row: &R, read: bool, control: bool) -> Result<bool, R::Error> {
+    let items = row.field("checks")?;
+    if !items.is_list()
         || (read
             && !control
-            && (items.len() != 1 || !text(row, "code", "read_only_output_contract_checked")?))
+            && (items.observed_size()? != 1
+                || !row.text("code", "read_only_output_contract_checked")?))
     {
         return Ok(false);
     }
-    for item in items.iter() {
-        let Ok(check) = item.cast::<PyDict>() else {
-            return Ok(false);
-        };
-        if !qualifies(check, read, control)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    items.every(|check| Ok(check.is_object() && qualifies(&check, read, control)?))
 }
 
-// Distinguish a valid host-control observation from a business step. Every
-// summary must contain business evidence of its own. Reject cycles without
-// recursing through an untrusted report on the native stack.
-#[pyfunction]
-pub(crate) fn verification_supports_business_completion(
-    report: &Bound<'_, PyAny>,
-) -> PyResult<bool> {
-    let py = report.py();
+// A host-control observation is not a business step. Every summary needs
+// its own business evidence. Use identity rather than deep object equality
+// so a reused report is safe and a cycle never overflows the native stack.
+pub fn business_completion<R: Report>(report: &R) -> Result<bool, R::Error> {
     let mut first = Some((report.clone(), false));
     let mut pending = Vec::new();
     let mut settled = HashSet::new();
     let mut path = HashSet::new();
-    while let Some((item, exit)) = first.take().or_else(|| pending.pop()) {
-        let Ok(row) = item.cast::<PyDict>() else {
+    while let Some((row, exit)) = first.take().or_else(|| pending.pop()) {
+        if !row.is_object() {
             return Ok(false);
-        };
+        }
+        let id = row.identity();
         if exit {
-            path.remove(&row.as_ptr());
-            settled.insert(row.as_ptr());
+            path.remove(&id);
+            settled.insert(id);
             continue;
         }
-        if row
-            .get_item(intern!(py, "accepted"))?
-            .is_some_and(|v| !v.is(PyBool::new(py, true)))
-        {
+        if row.get("accepted")?.is_some_and(|v| !v.is_true()) {
             return Ok(false);
         }
-        let Some(status) = row.get_item(intern!(py, "status"))? else {
-            return Ok(false);
-        };
-        let read = match status.extract::<&str>() {
-            Ok("not_required") => true,
-            Ok("verified") => false,
+        let read = match row.field("status")?.string() {
+            Some("not_required") => true,
+            Some("verified") => false,
             _ => return Ok(false),
         };
-        if let Some(steps) = row.get_item(intern!(py, "steps"))? {
-            if settled.contains(&row.as_ptr()) {
+        if let Some(steps) = row.get("steps")? {
+            if settled.contains(&id) {
                 continue;
             }
-            let Ok(steps) = steps.cast::<PyList>() else {
-                return Ok(false);
-            };
-            if !path.insert(row.as_ptr()) {
+            if !steps.is_list() || !path.insert(id) {
                 return Ok(false);
             }
-            pending.push((item.clone(), true));
+            pending.push((row, true));
             let start = pending.len();
-            for step in steps.iter() {
-                let Ok(child) = step.cast::<PyDict>() else {
-                    return Ok(false);
-                };
-                if text(child, "status", "not_required")?
-                    && text(child, "code", "host_control_answer_confirmed")?
-                    && flag(child, "accepted", true)?
-                    && checks(child, true, true)?
-                {
-                    continue;
+            let malformed = steps.any(|step| {
+                if !step.is_object() {
+                    return Ok(true);
                 }
-                pending.push((step, false));
-            }
-            if pending.len() == start {
+                if !(step.text("status", "not_required")?
+                    && step.text("code", "host_control_answer_confirmed")?
+                    && step.yes("accepted")?
+                    && checks(&step, true, true)?)
+                {
+                    pending.push((step, false));
+                }
+                Ok(false)
+            })?;
+            if malformed || pending.len() == start {
                 return Ok(false);
             }
-        } else if !checks(row, read, false)? {
+        } else if !checks(&row, read, false)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-pub(crate) fn child<'py>(row: &Row<'py>, key: &str) -> PyResult<Option<Row<'py>>> {
-    Ok(row
-        .get_item(key)?
-        .and_then(|v| v.cast_into::<PyDict>().ok()))
-}
-
-fn valid_time(start: &Row<'_>, end: &Row<'_>, exact: bool) -> PyResult<bool> {
-    let (Some(a), Some(b)) = (start.get_item("frozen_at")?, end.get_item("observed_at")?) else {
+fn valid_time<R: Report>(start: &R, end: &R, exact: bool) -> Result<bool, R::Error> {
+    let (Some(a), Some(b)) = (start.get("frozen_at")?, end.get("observed_at")?) else {
         return Ok(false);
     };
-    for x in [&a, &b] {
-        if x.is_instance_of::<PyBool>()
-            || (exact && !x.is_exact_instance_of::<PyFloat>() && !x.is_exact_instance_of::<PyInt>())
-            || !(x.is_instance_of::<PyInt>()
-                || x.extract::<f64>()
-                    .is_ok_and(|n| x.is_instance_of::<PyFloat>() && n.is_finite()))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(a.gt(0)? && a.le(b)?)
+    a.timed(&b, exact)
 }
-
-pub(crate) fn verified_surface(
-    report: &Row<'_>,
-    check: &Row<'_>,
-    evidence: &Row<'_>,
+pub fn surface_header<R: Report>(
+    report: &R,
+    check: &R,
+    evidence: &R,
     source: &str,
-) -> PyResult<bool> {
-    Ok(text(report, "protocol", "xcagi.result-verification.v1")?
-        && text(report, "status", "verified")?
-        && flag(report, "accepted", true)?
-        && text(report, "code", "result_verified")?
-        && text(check, "check_id", source)?
-        && text(check, "source", source)?
-        && text(check, "status", "passed")?
-        && flag(evidence, "business_effect_verified", false)?)
+) -> Result<bool, R::Error> {
+    Ok(report.text("protocol", "xcagi.result-verification.v1")?
+        && report.text("status", "verified")?
+        && report.yes("accepted")?
+        && report.text("code", "result_verified")?
+        && check.text("check_id", source)?
+        && check.text("source", source)?
+        && check.text("status", "passed")?
+        && evidence.no("business_effect_verified")?)
 }
 
-#[pyfunction]
-fn surface_policy(
-    report: &Row<'_>,
-    contract: &Row<'_>,
-    output: &Row<'_>,
-    check: &Row<'_>,
+pub fn surface_policy<R: Report>(
+    report: &R,
+    contract: &R,
+    output: &R,
+    check: &R,
     owned: bool,
-    actions: &Bound<'_, PyAny>,
-) -> PyResult<bool> {
-    let Some(acceptance) = child(contract, "surface_acceptance")? else {
+    actions: impl FnOnce(&R) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    let Some(acceptance) = contract.object("surface_acceptance")? else {
         return Ok(false);
     };
-    let Some(assertion) = child(&acceptance, "assertion")? else {
+    let Some(assertion) = acceptance.object("assertion")? else {
         return Ok(false);
     };
-    let Some(evidence) = child(check, "evidence")? else {
+    let Some(evidence) = check.object("evidence")? else {
         return Ok(false);
     };
-    let document = !owned && text(&acceptance, "scope", "recorded_document_origin")?;
+    let document = !owned && acceptance.text("scope", "recorded_document_origin")?;
     let source = if owned {
         "owned_screen"
     } else if document {
@@ -246,103 +218,94 @@ fn surface_policy(
     } else {
         "browser_session"
     };
-    if !(verified_surface(report, check, &evidence, source)?
-        && text(contract, "protocol", "xcagi.result-verification.v1")?
-        && flag(contract, "read_only", false)?
-        && flag(output, "success", true)?
-        && flag(&acceptance, "business_effect_verified", false)?)
+    if !(surface_header(report, check, &evidence, source)?
+        && contract.text("protocol", "xcagi.result-verification.v1")?
+        && contract.no("read_only")?
+        && output.yes("success")?
+        && acceptance.no("business_effect_verified")?)
     {
         return Ok(false);
     }
     if document {
-        let Some(observed) = output
-            .get_item("verification")?
-            .and_then(|v| v.cast_into::<PyDict>().ok())
-        else {
+        let Some(observed) = output.object("verification")? else {
             return Ok(false);
         };
-        return Ok(text(contract, "tool_id", "desktop_automation")?
-            && text(contract, "action", "computer_execute")?
-            && text(&evidence, "verification_scope", "recorded_document_origin")?
-            && nonempty(&acceptance, &["effect_request_id"])?
-            && flag(output, "verified", true)?
-            && flag(output, "executed", true)?
-            && text(&observed, "status", "passed")?
-            && text(&observed, "kind", "document_origin")?
-            && text(&assertion, "kind", "document_origin")?
-            && nonempty(&assertion, &["expected"])?
+        return Ok(contract.text("tool_id", "desktop_automation")?
+            && contract.text("action", "computer_execute")?
+            && evidence.text("verification_scope", "recorded_document_origin")?
+            && acceptance.nonempty(&["effect_request_id"])?
+            && output.yes("verified")?
+            && output.yes("executed")?
+            && observed.text("status", "passed")?
+            && observed.text("kind", "document_origin")?
+            && assertion.text("kind", "document_origin")?
+            && assertion.nonempty(&["expected"])?
             && valid_time(&acceptance, &observed, true)?);
     }
-    let Some(session) = output.get_item("session_id")? else {
+    let Some(session) = output.get("session_id")? else {
         return Ok(false);
     };
-    let Some(action) = contract.get_item("action")? else {
+    let Some(action) = contract.get("action")? else {
         return Ok(false);
     };
-    if !(nonempty(output, &["session_id"])?
-        && action.is_instance_of::<PyString>()
-        && flag(&acceptance, "current_state_verified", true)?
-        && flag(&evidence, "current_state_verified", true)?
+    if !(output.nonempty(&["session_id"])?
+        && action.is_string()
+        && acceptance.yes("current_state_verified")?
+        && evidence.yes("current_state_verified")?
         && valid_time(&acceptance, &evidence, false)?
-        && evidence.contains("assertion_sha256")?
-        && evidence.contains("contract_sha256")?
-        && session.eq(evidence.get_item("session_id")?)?)
+        && evidence.get("assertion_sha256")?.is_some()
+        && evidence.get("contract_sha256")?.is_some()
+        && session.same(&evidence.field("session_id")?)?)
     {
         return Ok(false);
     }
     if owned {
-        let Some(request) = evidence.get_item("request_id")? else {
+        let Some(request) = evidence.get("request_id")? else {
             return Ok(false);
         };
-        return Ok(evidence.len() == 9
-            && text(contract, "tool_id", "aiopen")?
-            && action.extract::<&str>().is_ok_and(crate::mcp::screen_write)
-            && text(&acceptance, "scope", "live_dom_assertions")?
-            && text(&evidence, "verification_scope", "visible_dom_assertions")?
-            && session.eq(assertion.get_item("session_id")?)?
-            && nonempty(&evidence, &["request_id"])?
-            && !request.eq(output.get_item("request_id")?)?
-            && digest(&evidence, "assertion_sha256")?
-            && digest(&evidence, "observations_sha256")?
-            && digest(&evidence, "contract_sha256")?);
+        return Ok(evidence.observed_size()? == 9
+            && contract.text("tool_id", "aiopen")?
+            && action.string().is_some_and(crate::mcp::screen_write)
+            && acceptance.text("scope", "live_dom_assertions")?
+            && evidence.text("verification_scope", "visible_dom_assertions")?
+            && session.same(&assertion.field("session_id")?)?
+            && evidence.nonempty(&["request_id"])?
+            && !request.same(&output.field("request_id")?)?
+            && evidence.digest("assertion_sha256")?
+            && evidence.digest("observations_sha256")?
+            && evidence.digest("contract_sha256")?);
     }
-    let Some(tool) = contract.get_item("tool_id")? else {
+    let Some(tool) = contract.get("tool_id")? else {
         return Ok(false);
     };
-    let Some(expected) = assertion.get_item("expected")? else {
+    let Some(expected) = assertion.get("expected")? else {
         return Ok(false);
     };
-    if !(evidence.len() == 8
-        && tool
-            .cast::<PyString>()
-            .is_ok_and(|s| s.to_string_lossy().starts_with("mcp__"))
-        && actions.contains(&action)?
-        && text(&acceptance, "scope", "live_page_assertion")?
-        && text(&evidence, "verification_scope", "visible_page_assertion")?
-        && nonempty(&acceptance, &["request_id", "session_scope"])?
-        && digest(&acceptance, "config_sha256")?
-        && digest(&evidence, "snapshot_sha256")?
-        && expected.is_instance_of::<PyString>()
-        && expected.call_method0("strip")?.is_truthy()?)
+    if !(evidence.observed_size()? == 8
+        && tool.label().is_some_and(|s| s.starts_with("mcp__"))
+        && actions(&action)?
+        && acceptance.text("scope", "live_page_assertion")?
+        && evidence.text("verification_scope", "visible_page_assertion")?
+        && acceptance.nonempty(&["request_id", "session_scope"])?
+        && acceptance.digest("config_sha256")?
+        && evidence.digest("snapshot_sha256")?
+        && expected.nonblank()?)
     {
         return Ok(false);
     }
-    if action.eq("browser_navigate")? {
-        return text(&assertion, "kind", "url");
+    if action.equals("browser_navigate")? {
+        return assertion.text("kind", "url");
     }
-    Ok(text(&assertion, "kind", "text")?
-        && session.eq(assertion.get_item("session_id")?)?
-        && nonempty(
-            &assertion,
-            &["observation_call_id", "before_run_id", "before_call_id"],
-        )?
-        && digest(&assertion, "before_snapshot_sha256")?)
+    Ok(assertion.text("kind", "text")?
+        && session.same(&assertion.field("session_id")?)?
+        && assertion.nonempty(&["observation_call_id", "before_run_id", "before_call_id"])?
+        && assertion.digest("before_snapshot_sha256")?)
 }
 
 /// Match the frozen declaration and the resolved execution alias independently.
 /// The host retains precedence, authorization and the original ledger reader.
-#[pyfunction]
-fn readback_routes(raw: (&str, &str), target: (&str, &str)) -> (&'static str, &'static str) {
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn readback_routes(raw: (&str, &str), target: (&str, &str)) -> (&'static str, &'static str) {
     let declared = match raw {
         (tool, action) if tool.starts_with("mod__") && !action.starts_with("query_") => "mod",
         ("excel_analysis", "read" | "structure" | "query" | "statistics" | "aggregate") => {
@@ -386,123 +349,117 @@ fn readback_routes(raw: (&str, &str), target: (&str, &str)) -> (&'static str, &'
     (declared, resolved)
 }
 
-/// The host validates each tool's dynamic JSON schema separately. This fixed
-/// readback protocol accepts extra fields but never an empty verified claim.
-#[pyfunction]
-fn readback_policy(report: &Row<'_>) -> PyResult<&'static str> {
-    let invalid = "verification_evidence_invalid";
-    let verified = text(report, "status", "verified")?;
-    let inconclusive = text(report, "status", "inconclusive")?;
-    let rows = dict_field!(report, "checks");
-    let Ok(items) = rows.cast::<PyList>() else {
-        return Ok(invalid);
-    };
-    if items.len() > 64
-        || !nonempty(report, &["code"])?
-        || !(verified || inconclusive || text(report, "status", "failed")?)
+/// Dynamic tool schemas are checked separately. Additional fields never
+/// compensate for an absent or empty verified observation.
+pub fn readback<R: Report>(report: &R) -> Result<&'static str, R::Error> {
+    const INVALID: &str = "verification_evidence_invalid";
+    let status = report.field("status")?;
+    let verified = status.string() == Some("verified");
+    let items = report.field("checks")?;
+    if !items.is_list()
+        || items.observed_size()? > 64
+        || !report.nonempty(&["code"])?
+        || !matches!(
+            status.string(),
+            Some("verified" | "failed" | "inconclusive")
+        )
     {
-        return Ok(invalid);
+        return Ok(INVALID);
     }
-    let mut missing = items.is_empty();
+    let mut missing = items.observed_size()? == 0;
     let mut failed = false;
-    for item in items {
-        let Ok(check) = item.cast::<PyDict>() else {
-            return Ok(invalid);
+    if items.any(|check| {
+        let Some(facts) = check.object("evidence")? else {
+            return Ok(true);
         };
-        let Some(facts) = child(check, "evidence")? else {
-            return Ok(invalid);
-        };
-        let passed = text(check, "status", "passed")?;
-        let failure = text(check, "status", "failed")?;
-        if !nonempty(check, &["source", "check_id"])?
-            || !(passed || failure || text(check, "status", "unavailable")?)
+        let state = check.field("status")?;
+        if !check.nonempty(&["source", "check_id"])?
+            || !matches!(state.string(), Some("passed" | "failed" | "unavailable"))
         {
-            return Ok(invalid);
+            return Ok(true);
         }
-        missing |= !passed || facts.is_empty();
-        failed |= failure;
+        missing |= state.string() != Some("passed") || facts.observed_size()? == 0;
+        failed |= state.string() == Some("failed");
+        Ok(false)
+    })? {
+        return Ok(INVALID);
     }
-    let unavailable = text(report, "code", "result_verifier_unavailable")?;
+    let unavailable = report.text("code", "result_verifier_unavailable")?;
     Ok(match () {
         _ if verified && missing => "verification_evidence_missing",
         _ if verified && unavailable => "unavailable_verified",
         _ if verified => "verified",
-        _ if inconclusive && unavailable && !failed => "contract_only",
+        _ if status.string() == Some("inconclusive") && unavailable && !failed => "contract_only",
         _ => "retain",
     })
 }
 
-/// Observation requires a host check ID. A continuation instead binds the
-/// proposed switches to the original accepted call, checked before this gate.
-#[pyfunction]
-fn preview_proof(
-    report: &Bound<'_, PyAny>,
-    output: &Bound<'_, PyAny>,
+/// A continuation binds the exact changes to the original accepted call.
+/// A plain preview needs the host check ID and cannot prove a business write.
+pub fn preview<R: Report>(
+    row: &R,
+    result: &R,
     protocol: &str,
     continuation: bool,
-) -> PyResult<bool> {
-    let (Ok(row), Ok(result)) = (report.cast::<PyDict>(), output.cast::<PyDict>()) else {
-        return Ok(false);
-    };
-    if !text(row, "status", "verified")? || !text(row, "code", "result_preview_verified")? {
+) -> Result<bool, R::Error> {
+    if !row.is_object()
+        || !result.is_object()
+        || !row.text("status", "verified")?
+        || !row.text("code", "result_preview_verified")?
+    {
         return Ok(false);
     }
     let changes = if continuation {
-        let Some(changes) = child(result, "resume_params")? else {
+        let Some(changes) = result.object("resume_params")? else {
             return Ok(false);
         };
-        if changes.is_empty()
-            || changes.len()
-                != usize::from(flag(&changes, "valid_rows_only", true)?)
-                    + usize::from(flag(&changes, "accept_suggested", true)?)
+        let n = changes.observed_size()?;
+        if n == 0
+            || n != usize::from(changes.yes("valid_rows_only")?)
+                + usize::from(changes.yes("accept_suggested")?)
         {
             return Ok(false);
         }
         Some(changes)
     } else {
-        if !text(row, "protocol", protocol)?
-            || !flag(row, "accepted", true)?
-            || !flag(result, "success", true)?
-        {
+        if !row.text("protocol", protocol)? || !row.yes("accepted")? || !result.yes("success")? {
             return Ok(false);
         }
         None
     };
-    let checks = dict_field!(row, "checks");
-    let Ok(checks) = checks.cast::<PyList>() else {
-        return Ok(false);
-    };
-    for value in checks {
-        let Ok(check) = value.cast::<PyDict>() else {
-            if continuation {
-                return Ok(false);
-            }
-            continue;
-        };
-        if !text(check, "source", "elt_preview")? || !text(check, "status", "passed")? {
-            continue;
+    let mut valid = false;
+    row.field("checks")?.any(|check| {
+        if !check.is_object() {
+            return Ok(continuation);
         }
-        let Some(facts) = child(check, "evidence")? else {
-            if continuation && check.contains("evidence")? {
-                return Ok(false);
-            }
-            continue;
+        if !check.text("source", "elt_preview")? || !check.text("status", "passed")? {
+            return Ok(false);
+        }
+        let Some(facts) = check.get("evidence")? else {
+            return Ok(false);
         };
-        if text(&facts, "scope", "preview_only")?
-            && flag(&facts, "business_effect_verified", false)?
+        if !facts.is_object() {
+            return Ok(continuation);
+        }
+        valid = facts.text("scope", "preview_only")?
+            && facts.no("business_effect_verified")?
             && match &changes {
-                Some(changes) => dict_field!(&facts, "resume_params").eq(changes)?,
-                None => text(check, "check_id", "elt_preview")?,
-            }
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+                Some(changes) => facts.field("resume_params")?.same(changes)?,
+                None => check.text("check_id", "elt_preview")?,
+            };
+        Ok(valid)
+    })?;
+    Ok(valid)
 }
 
-#[pyfunction]
-fn verification_totals(reports: Vec<Row<'_>>) -> PyResult<(&'static str, bool, usize, usize)> {
+pub type Totals = (&'static str, bool, usize, usize);
+pub fn totals<R: Report>(reports: impl ExactSizeIterator<Item = R>) -> Result<Totals, R::Error> {
+    count_statuses(reports.map(|row| row.field("status")))
+}
+
+fn count_statuses<R: Report>(
+    statuses: impl ExactSizeIterator<Item = Result<R, R::Error>>,
+) -> Result<Totals, R::Error> {
     let priority = [
         "failed",
         "inconclusive",
@@ -511,12 +468,13 @@ fn verification_totals(reports: Vec<Row<'_>>) -> PyResult<(&'static str, bool, u
         "verified",
         "not_required",
     ];
-    let mut rank = if reports.is_empty() { 3 } else { 5 };
+    let len = statuses.len();
+    let mut rank = if len == 0 { 3 } else { 5 };
     let (mut verified, mut reads) = (0, 0);
-    for row in &reports {
-        let status = dict_field!(row, "status");
-        status.hash()?;
-        if let Ok(value) = status.extract::<&str>() {
+    for status in statuses {
+        let status = status?;
+        status.hash_check()?;
+        if let Some(value) = status.string() {
             if let Some(index) = priority.iter().position(|s| *s == value) {
                 rank = rank.min(index);
                 verified += usize::from(value == "verified");
@@ -526,20 +484,167 @@ fn verification_totals(reports: Vec<Row<'_>>) -> PyResult<(&'static str, bool, u
     }
     Ok((
         priority[rank],
-        !reports.is_empty() && verified + reads == reports.len(),
+        len > 0 && verified + reads == len,
         verified,
         reads,
     ))
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(readback_routes, m)?)?;
-    m.add_function(wrap_pyfunction!(readback_policy, m)?)?;
-    m.add_function(wrap_pyfunction!(preview_proof, m)?)?;
-    m.add_function(wrap_pyfunction!(verification_totals, m)?)?;
-    m.add_function(wrap_pyfunction!(
-        verification_supports_business_completion,
-        m
-    )?)?;
-    m.add_function(wrap_pyfunction!(surface_policy, m)?)
+#[cfg(feature = "python")]
+pub(crate) use python::{
+    child, flag, nonempty, register, text, verification_supports_business_completion,
+    verified_surface, Row,
+};
+#[cfg(feature = "python")]
+mod python {
+    use super::readback_routes;
+    use pyo3::{
+        prelude::*,
+        types::{PyBool, PyDict, PyFloat, PyInt, PyString},
+    };
+
+    pub(crate) type Row<'py> = Bound<'py, PyDict>;
+    pub(crate) fn flag(row: &Row<'_>, key: &str, value: bool) -> PyResult<bool> {
+        Ok(row
+            .get_item(key)?
+            .is_some_and(|x| x.is(PyBool::new(row.py(), value))))
+    }
+    pub(crate) fn text(row: &Row<'_>, key: &str, value: &str) -> PyResult<bool> {
+        Ok(row
+            .get_item(key)?
+            .is_some_and(|x| x.extract::<&str>().ok() == Some(value)))
+    }
+    pub(crate) fn nonempty(row: &Row<'_>, keys: &[&'static str]) -> PyResult<bool> {
+        super::Report::nonempty(row.as_any(), keys)
+    }
+
+    pub(crate) fn child<'py>(row: &Row<'py>, key: &str) -> PyResult<Option<Row<'py>>> {
+        Ok(row
+            .get_item(key)?
+            .and_then(|v| v.cast_into::<PyDict>().ok()))
+    }
+
+    impl super::Report for Bound<'_, PyAny> {
+        fn identity(&self) -> usize {
+            self.as_ptr() as usize
+        }
+        fn label(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.cast::<PyString>().ok().map(|s| s.to_string_lossy())
+        }
+        fn timed(&self, observed: &Self, exact: bool) -> PyResult<bool> {
+            let (a, b) = (self, observed);
+            for x in [a, b] {
+                if x.is_instance_of::<PyBool>()
+                    || (exact
+                        && !x.is_exact_instance_of::<PyFloat>()
+                        && !x.is_exact_instance_of::<PyInt>())
+                    || !(x.is_instance_of::<PyInt>()
+                        || x.extract::<f64>()
+                            .is_ok_and(|n| x.is_instance_of::<PyFloat>() && n.is_finite()))
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(a.gt(0)? && a.le(b)?)
+        }
+    }
+    pub(crate) fn verified_surface(
+        report: &Row<'_>,
+        check: &Row<'_>,
+        evidence: &Row<'_>,
+        source: &str,
+    ) -> PyResult<bool> {
+        super::surface_header(report.as_any(), check.as_any(), evidence.as_any(), source)
+    }
+    #[pyfunction]
+    pub(crate) fn verification_supports_business_completion(
+        report: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        super::business_completion(report)
+    }
+    #[pyfunction]
+    fn readback_policy(report: &Row<'_>) -> PyResult<&'static str> {
+        super::readback(report.as_any())
+    }
+    #[pyfunction]
+    fn verification_totals(reports: Vec<Row<'_>>) -> PyResult<super::Totals> {
+        super::count_statuses(reports.iter().map(|row| Ok(dict_field!(row, "status"))))
+    }
+    #[pyfunction]
+    fn preview_proof<'py>(
+        report: &Bound<'py, PyAny>,
+        output: &Bound<'py, PyAny>,
+        protocol: &str,
+        continuation: bool,
+    ) -> PyResult<bool> {
+        super::preview(report, output, protocol, continuation)
+    }
+    #[pyfunction]
+    fn surface_policy<'py>(
+        report: &Row<'py>,
+        contract: &Row<'py>,
+        output: &Row<'py>,
+        check: &Row<'py>,
+        owned: bool,
+        actions: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        super::surface_policy(
+            report.as_any(),
+            contract.as_any(),
+            output.as_any(),
+            check.as_any(),
+            owned,
+            |a| actions.contains(a),
+        )
+    }
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::recovery::host::register(m)?;
+        m.add_function(wrap_pyfunction!(readback_routes, m)?)?;
+        m.add_function(wrap_pyfunction!(readback_policy, m)?)?;
+        m.add_function(wrap_pyfunction!(preview_proof, m)?)?;
+        m.add_function(wrap_pyfunction!(verification_totals, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            verification_supports_business_completion,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(surface_policy, m)?)
+    }
+}
+
+#[test]
+fn admitted_or_control_only_is_not_completed() {
+    use serde_json::json;
+    let mut fact = json!({"status":"verified","checks":[{"status":"passed","source":"readback","evidence":{"scope":"task_admission"}}]});
+    assert!(!business_completion(&&fact).unwrap());
+    fact["checks"][0]["evidence"]["scope"] = json!("business_object");
+    assert!(business_completion(&&fact).unwrap());
+    let control = json!({"status":"not_required","code":"host_control_answer_confirmed","accepted":true,
+        "checks":[{"status":"passed","source":"host_confirmation_event","evidence":{"event":1}}]});
+    let mut report = json!({"status":"verified","steps":[control]});
+    assert!(!business_completion(&&report).unwrap());
+    report["steps"].as_array_mut().unwrap().push(fact);
+    assert!(business_completion(&&report).unwrap());
+    report["accepted"] = json!(1);
+    assert!(!business_completion(&&report).unwrap());
+}
+
+#[test]
+fn document_origin_needs_fresh_independent_evidence() {
+    use serde_json::json;
+    let protocol = "xcagi.result-verification.v1";
+    let report =
+        json!({"protocol":protocol,"status":"verified","accepted":true,"code":"result_verified"});
+    let contract = json!({"protocol":protocol,"tool_id":"desktop_automation","action":"computer_execute",
+        "read_only":false,"surface_acceptance":{"scope":"recorded_document_origin","effect_request_id":"evt",
+        "business_effect_verified":false,"frozen_at":10,"assertion":{"kind":"document_origin","expected":"doc"}}});
+    let check = json!({"source":"computer_effect","check_id":"computer_effect","status":"passed",
+        "evidence":{"business_effect_verified":false,"verification_scope":"recorded_document_origin"}});
+    let verified = |time: Value| {
+        let output = json!({"verified":true,"executed":true,"success":true,
+            "verification":{"status":"passed","kind":"document_origin","observed_at":time}});
+        surface_policy(&&report, &&contract, &&output, &&check, false, |_| panic!()).unwrap()
+    };
+    assert!(verified(json!(10)));
+    assert!(!verified(json!(9.999)));
+    assert!(!verified(json!(true)));
 }

@@ -6,6 +6,8 @@ import copy
 import re
 from typing import Any
 
+from xcagi_core import queue_initial
+
 from app.application.agent_orchestrator.run_events import RunEvent
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
@@ -32,14 +34,11 @@ def _before_first_claim(
         and not execution.lease_owner
         and not execution.lease_expires_at
         and current.status == "queued"
-        and metadata.get("generation") == 0
+        and queue_initial(metadata, pending)
         and not metadata.get("coordinator_active")
-        and metadata.get("runtime_status") == "not_started"
-        and not (
-            metadata.get("calls") or metadata.get("model_requests") or metadata.get("thread_id")
-        )
+        and not metadata.get("model_requests")
+        and not metadata.get("thread_id")
         and not pending.get("answer_to_waiting_input")
-        and pending.get("generation") == 0
     )
 
 

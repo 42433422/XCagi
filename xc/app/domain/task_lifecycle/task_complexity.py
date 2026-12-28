@@ -7,13 +7,18 @@ No model invocation, dispatch, persistence or business callback occurs here.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from xcagi_core import COMPLEXITY_STRATEGIES as STRATEGIES
-from xcagi_core import complexity_advice, complexity_budget, dependency_order
+from xcagi_core import (
+    complexity_advice,
+    complexity_budget,
+    dependency_order,
+    previous_complexity,
+    routing_level,
+)
 
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -212,49 +217,7 @@ def _resource_check(
 
 def validated_complexity_level(assessment: Any) -> int | None:
     """Read an internal host result for existing routers, never grant authority."""
-    if not isinstance(assessment, dict):
-        return None
-    level, confidence = assessment.get("level"), assessment.get("confidence")
-    run_id, digest = assessment.get("run_id"), assessment.get("goal_digest")
-    if (
-        assessment.get("protocol") != TASK_COMPLEXITY_PROTOCOL
-        or assessment.get("policy_version") != POLICY_VERSION
-        or assessment.get("status") != "assessed"
-        or not isinstance(run_id, str)
-        or not run_id.strip()
-        or len(run_id) > 160
-        or not isinstance(digest, str)
-        or not re.fullmatch("[0-9a-f]{64}", digest)
-        or level not in _LEVELS
-        or assessment.get("minimum_level") != level
-        or isinstance(confidence, bool)
-        or not isinstance(confidence, (int, float))
-        or not 0.6 <= confidence <= 1
-    ):
-        return None
-    return int(level[1])
-
-
-def _previous_level(previous: dict[str, Any] | None, contract: dict[str, Any]) -> tuple[int | None, str]:
-    if not previous:
-        return None, "C2"
-    level = previous.get("level") or previous.get("minimum_level")
-    if level not in _LEVELS:
-        raise ValueError("previous_assessment_level_invalid")
-    number = _LEVELS.index(level)
-    floor = _LEVELS[max(2, number)]
-    if previous.get("source") == "awaiting_sdk_semantics" and previous.get("level") is None:
-        # Goal inventory freezes further obligations after this placeholder was
-        # created, changing the contract digest. It is not an observed assessment.
-        return None, floor
-    if (
-        previous.get("protocol") != TASK_COMPLEXITY_PROTOCOL
-        or previous.get("goal_digest") != contract["digest"]
-        or previous.get("run_id") != contract["scope"].get("run_id")
-    ):
-        raise ValueError("previous_assessment_identity_mismatch")
-    # An unknown report's conservative floor is not an observed prior level.
-    return (number if previous.get("level") is not None else None), floor
+    return routing_level(assessment, TASK_COMPLEXITY_PROTOCOL, POLICY_VERSION)
 
 
 def evaluate_complexity(
@@ -298,7 +261,8 @@ def evaluate_complexity(
     host = None
     try:
         host = HostComplexityFacts.model_validate(facts or {})
-        old_level, result["minimum_level"] = _previous_level(previous, goal)
+        old_level, floor = previous_complexity(previous, goal, TASK_COMPLEXITY_PROTOCOL)
+        result["minimum_level"] = _LEVELS[floor]
         result["evidence_digest"] = canonical_digest(
             {"goal": goal["digest"], "answers": answers, "host": host.model_dump(mode="json")}
         )

@@ -8,13 +8,12 @@ from copy import deepcopy
 from functools import cache, lru_cache
 from typing import Any
 
-from xcagi_core import normalize_field, reference_sites
+from xcagi_core import allows_empty_value, normalize_field
 from xcagi_core import numeric_bound_error as _numeric_bound_error
 from xcagi_core import string_constraint_error as _string_constraint_error
+from xcagi_core import type_matches as _type_matches
 
 from app.application.agent_orchestrator.param_references import validate_plan_references
-from app.domain.task_lifecycle.tool_schema_values import allows_empty_value
-from app.domain.task_lifecycle.tool_schema_values import type_matches as _type_matches
 
 
 def _is_empty(value: Any) -> bool:
@@ -161,11 +160,6 @@ def _validate_schema_payload(
 def validate_schema_object(schema: dict[str, Any], payload: dict[str, Any]) -> tuple[bool, str]:
     """Validate the exact execution contract, retaining existing input normalization."""
     return _validate_input_payload(schema or {}, payload)
-
-
-def _reference_paths(value: Any, path: tuple = ()):
-    for suffix, _ in reference_sites(value, False):
-        yield (*path, *suffix)
 
 
 def _deferred_input_error(error: Any, references: set[tuple], missing: set[str]) -> bool:

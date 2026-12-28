@@ -20,13 +20,14 @@ from typing import Any, Iterator, Mapping
 import httpx
 from openai import APIConnectionError
 from starlette.exceptions import HTTPException
+from xcagi_core import MODEL_CALL_LIMIT, model_gate_limits, model_rate_limits
 
 from app.domain.model_admission_errors import (
     ModelCircuitOpenError,
     ModelConcurrencyLimitError,
     ModelRateLimitError,
 )
-from app.utils.deployment import distributed_rate_limit_required
+from app.utils.deployment import distributed_rate_limit_required, env_float
 from app.utils.resilience.rate_limiter import (
     RateLimitBackendError,
     check_rate_limit,
@@ -209,23 +210,16 @@ def _route_key(provider: Any, model: str | None) -> str:
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
 
-def _model_gate_limits() -> tuple[int, int, float]:
+def _count(key: str, default: int) -> int:
+    """Parse Python integer settings, saturating before crossing the native boundary."""
     try:
-        concurrency = max(1, min(1000, int(os.environ.get("XCAGI_MODEL_MAX_INFLIGHT", "32"))))
-    except ValueError:
-        concurrency = 32
-    try:
-        threshold = max(1, min(100, int(os.environ.get("XCAGI_MODEL_BREAKER_THRESHOLD", "5"))))
-    except ValueError:
-        threshold = 5
-    try:
-        cooldown = max(
-            1.0,
-            min(600.0, float(os.environ.get("XCAGI_MODEL_BREAKER_COOLDOWN", "30"))),
-        )
-    except ValueError:
-        cooldown = 30.0
-    return concurrency, threshold, cooldown
+        return max(1, min(sys.maxsize, int(os.environ[key])))
+    except (KeyError, ValueError):
+        return default
+
+
+def model_call_ceiling() -> int:
+    return min(MODEL_CALL_LIMIT, _count("XCAGI_XIAOX_MAX_MODEL_CALLS", MODEL_CALL_LIMIT))
 
 
 def _is_transient_provider_failure(exc: BaseException) -> bool:
@@ -410,20 +404,13 @@ def model_call_slot(
     global _MODEL_INFLIGHT
     route_key = _route_key(provider, model)
     key = f"{_provider_identity(provider, kwargs)}:route:{route_key}"
-    concurrency, threshold, cooldown = _model_gate_limits()
-    try:
-        route_limit = max(
-            1, min(concurrency, int(os.environ.get("XCAGI_MODEL_MAX_INFLIGHT_PER_MODEL", "8")))
-        )
-    except ValueError:
-        route_limit = min(8, concurrency)
-    try:
-        actor_limit = int(os.environ.get("XCAGI_MODEL_MAX_INFLIGHT_PER_ACTOR", "4"))
-    except ValueError:
-        actor_limit = 4
-    # Keep room for another actor when capacity permits. A capacity-one model
-    # remains serial. The actor total also spans routes to protect global slots.
-    actor_limit = max(1, min(actor_limit, concurrency - 1, route_limit - 1))
+    concurrency, route_limit, actor_limit, threshold, cooldown = model_gate_limits(
+        _count("XCAGI_MODEL_MAX_INFLIGHT", 32),
+        _count("XCAGI_MODEL_MAX_INFLIGHT_PER_MODEL", 8),
+        _count("XCAGI_MODEL_MAX_INFLIGHT_PER_ACTOR", 4),
+        _count("XCAGI_MODEL_BREAKER_THRESHOLD", 5),
+        env_float("XCAGI_MODEL_BREAKER_COOLDOWN", 30.0),
+    )
     # Request kwargs/provider metadata are not an authenticated actor binding.
     actor = _MODEL_CONCURRENCY_IDENTITY.get() or "anonymous"
     from app.utils.resilience.rate_limiter import _get_redis_client
@@ -523,17 +510,10 @@ def admit_model_call(
     if _EMPLOYEE_PATCH_MODEL_LIMIT.get() and (profile != "xiaox" or provider is not None):
         raise HTTPException(409, "专项修复模型调用必须经过原任务计量入口")
     # One account quota spans planning, chat, memory, and repair calls.
-    try:
-        actor_limit = max(1, min(600, int(os.environ.get("XCAGI_MODEL_CALLS_PER_MINUTE", "60"))))
-    except ValueError:
-        actor_limit = 60
-    try:
-        tenant_limit = max(
-            1,
-            min(10000, int(os.environ.get("XCAGI_TENANT_MODEL_CALLS_PER_MINUTE", "600"))),
-        )
-    except ValueError:
-        tenant_limit = 600
+    actor_limit, tenant_limit = model_rate_limits(
+        _count("XCAGI_MODEL_CALLS_PER_MINUTE", 60),
+        _count("XCAGI_TENANT_MODEL_CALLS_PER_MINUTE", 600),
+    )
     try:
         ensure_rate_limit_backend()
         identity = _MODEL_IDENTITY.get()
@@ -629,6 +609,7 @@ __all__ = [
     "ModelCircuitOpenError",
     "admit_model_call",
     "model_rate_limit_scope",
+    "model_call_ceiling",
     "model_call_slot",
     "rate_limit_provider",
 ]

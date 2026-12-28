@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.utils.logging.audit_events import append_audit_event
-from app.utils.logging.audit_sanitizer import sanitize_audit_record
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _audit_logger = logging.getLogger("audit")
@@ -38,15 +37,12 @@ def audit_log(
     resolved_user_id = actor_id if actor_id is not None else user_id
     resolved_ip = ip if ip is not None else ip_address
     resolved_details = payload if payload is not None else (details or {})
+    # Console correlation is receipt-only. Identity and event payload stay
+    # in the sanitized audit store, including when persistence is uncertain.
     entry = {
         "audit_id": audit_id,
         "timestamp": datetime.now(UTC).isoformat(),
-        "event_type": event_type,
-        "user_id": resolved_user_id,
-        "ip_address": resolved_ip,
-        "details": resolved_details,
-        "success": success,
-        "severity": severity,
+        "success": success is True,
     }
     persisted = False
     try:
@@ -64,5 +60,5 @@ def audit_log(
     except RECOVERABLE_ERRORS:
         persisted = False
     entry["persistence_status"] = "persisted" if persisted else "unconfirmed"
-    _audit_logger.info(json.dumps(sanitize_audit_record(entry), ensure_ascii=False))
+    _audit_logger.info(json.dumps(entry))
     return audit_id if persisted else None

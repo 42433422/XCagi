@@ -34,3 +34,14 @@ class TestDefaultEmployeeTools:
     def test_import_error_returns_empty(self, mock_reg):
         result = default_employee_tools()
         assert result == []
+
+    @patch("app.application.tools.registered_capabilities._workflow_registry")
+    def test_default_erp_contract_excludes_recursive_dispatch(self, registry):
+        registry.return_value = {
+            name: {"actions": {action: {"input_schema": {}}}}
+            for name, action in (("employee", "execute"), ("business_db", "read"))
+        }
+        from app.application.employee_runtime.agent_runner import _xiaox_employee_tool_scope
+
+        actions, _ = _xiaox_employee_tool_scope(default_employee_tools(), None)
+        assert actions == ["business_db.read"]

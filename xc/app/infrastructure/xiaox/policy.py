@@ -21,25 +21,15 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from xcagi_core import QUALIFICATION_CHECKS as QUALIFICATION_CHECKS
+from xcagi_core import qualification_evidence
+
 from app.infrastructure.llm.response_completion import strict_json_loads, termination_reason
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
 
 CODEX_VERSION = "0.171.0"
-QUALIFICATION_CHECKS = (
-    "responses_stream",
-    "multi_turn_tools",
-    "openai_network_denied",
-    "business_receipt_verified",
-    # These require observed upstream evidence, not merely a pinned request.model.
-    "upstream_failover_disabled",
-    "response_model_identity",
-    # One real run on this exact route/version must force local compaction,
-    # restart the runtime, resume the same task and prove no effect was replayed.
-    "forced_compaction_restart_same_task_no_replay",
-    # A completed first step must be read back before the dependent second step
-    # is executed in the resumed process, then independently verified again.
-    "multi_step_restart_continuation",
-)
+NATIVE_TRANSPORT = "xcagi-responses-v1"
+CLI_TRANSPORT = "codex-app-server"
 
 
 class RuntimePolicyError(ValueError):
@@ -159,42 +149,21 @@ def read_qualification_attempt(path: Path, qualification: Path) -> dict:
     return {"state": "interrupted", "error_code": "runtime_qualification_interrupted"}
 
 
-def _verify_evidence(receipt: dict, certificate: Path) -> list[dict[str, Any]]:
-    refs, digests = receipt["evidence_refs"], receipt.get("evidence_sha256")
-    if (
-        not 1 <= len(refs) <= 8
-        or len(set(refs)) != len(refs)
-        or not isinstance(digests, dict)
-        or set(digests) != set(refs)
-    ):
-        raise RuntimePolicyError("Runtime qualification evidence digests are missing")
-    verified = []
-    for ref in refs:
-        raw = _read_evidence(Path(ref), certificate.parent, 1_048_576)
-        if hashlib.sha256(raw).hexdigest() != digests[ref]:
-            raise RuntimePolicyError("Runtime qualification evidence digest mismatch")
-        try:
-            evidence = strict_json_loads(raw)
-        except (UnicodeError, ValueError) as exc:
-            raise RuntimePolicyError("Runtime qualification evidence cannot be decoded") from exc
-        if (
-            not isinstance(evidence, dict)
-            or evidence.get("schema") != "xcmax.runtime-qualification-evidence.v1"
-            or evidence.get("ok") is not True
-            or any(
-                evidence.get(key) != receipt[key]
-                for key in ("route_identity", "host_identity", "codex_version", "checks")
-            )
-        ):
-            raise RuntimePolicyError("Runtime qualification evidence binding mismatch")
-        verified.append(evidence)
-    return verified
-
-
 def _positive(value: Any, name: str, maximum: int) -> int:
     if type(value) is not int or not 0 < value <= maximum:
         raise RuntimePolicyError(f"Invalid runtime {name}")
     return value
+
+
+def receipt_endpoint(base: str, *, platform: bool = False) -> str:
+    """Only a model API base includes the /v1 suffix. Keep the account root exact."""
+    import httpx
+
+    url = httpx.URL(base)
+    root = url.raw_path.rstrip(b"/")
+    if not platform:
+        root = root.removesuffix(b"/v1")
+    return str(url.copy_with(raw_path=root + b"/api/llm/chat/requests/"))
 
 
 def independent_gateway_url(raw: str) -> str:
@@ -401,7 +370,6 @@ def _message_text(response: dict, separator: str = "") -> str:
 def vision_observation_verified(observed: dict, route: ModelRoute) -> bool:
     from PIL import Image
 
-    from app.infrastructure.llm.response_completion import termination_reason
     from app.infrastructure.xiaox.model_gateway import response_usage
 
     encoded, response = observed.get("vision_image"), observed.get("vision_response")
@@ -504,6 +472,10 @@ class RuntimeSettings:
             identities.append(settings.route.identity)
         return identities
 
+    @property
+    def runtime_transport(self) -> str:
+        return NATIVE_TRANSPORT if self.codex_bin is None else CLI_TRANSPORT
+
     def execution_routes(self) -> tuple[ModelRoute, ...]:
         """Validate credentials for this account's frozen routes without probe calls."""
         routes = []
@@ -548,6 +520,7 @@ class RuntimeSettings:
             and not attempt.get("pending_request_id")
             and attempt.get("route_identity") == self.route.identity
             and attempt.get("host_identity") == qualification_host_identity()
+            and attempt.get("runtime_transport") == self.runtime_transport
             and isinstance(attempt.get("qualification_before_sha256"), str)
             and self.qualification_digest() not in {"", attempt["qualification_before_sha256"]}
         )
@@ -569,28 +542,28 @@ class RuntimeSettings:
             receipt = strict_json_loads(_read_evidence(certificate, certificate.parent, 65_536))
         except (OSError, ValueError) as exc:
             raise RuntimePolicyError("Xiaox gateway qualification cannot be read") from exc
-        if (
-            not isinstance(receipt, dict)
-            or receipt.get("schema") != "xcmax.runtime-qualification.v1"
-            or receipt.get("route_identity") != self.route.identity
-            or receipt.get("codex_version") != CODEX_VERSION
-            or receipt.get("model_kind") != "real"
-            or not isinstance(receipt.get("evidence_refs"), list)
-            or not receipt["evidence_refs"]
-            or any(not isinstance(ref, str) or not ref.strip() for ref in receipt["evidence_refs"])
-            or not isinstance(receipt.get("checks"), dict)
-            or any(receipt["checks"].get(key) != "PASS" for key in QUALIFICATION_CHECKS[:-1])
-        ):
-            raise RuntimePolicyError("Exact route has not passed independent runtime qualification")
-        if receipt.get("host_identity") != qualification_host_identity():
+
+        def read(ref: str, digest: str) -> dict:
+            raw = _read_evidence(Path(ref), certificate.parent, 1_048_576)
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise RuntimePolicyError("Runtime qualification evidence digest mismatch")
+            try:
+                return strict_json_loads(raw)
+            except (UnicodeError, ValueError) as exc:
+                raise RuntimePolicyError("Runtime qualification evidence cannot be decoded") from exc
+
+        error, evidence = qualification_evidence(
+            receipt, self.route.identity, CODEX_VERSION, self.runtime_transport,
+            qualification_host_identity, read,
+        )
+        if error == "host":
             raise QualificationHostChanged("Runtime build does not match its qualification")
-        evidence = _verify_evidence(receipt, certificate)
-        if QUALIFICATION_CHECKS[-1] not in receipt["checks"]:
+        if error == "upgrade":
             raise QualificationUpgradeRequired(
                 "Exact route requires multi-step runtime qualification"
             )
-        if receipt["checks"][QUALIFICATION_CHECKS[-1]] != "PASS":
-            raise RuntimePolicyError("Exact route has not passed independent runtime qualification")
+        if error:
+            raise RuntimePolicyError(error)
         return self.route, evidence
 
     def qualification_capabilities(self) -> dict[str, Any]:

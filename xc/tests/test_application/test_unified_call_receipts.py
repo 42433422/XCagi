@@ -13,7 +13,12 @@ from app.application.agent_orchestrator.run_models import (
     llm_call_from_dict,
     tool_call_from_dict,
 )
-from app.application.agent_orchestrator.trace_payloads import project_call_receipts
+from app.application.agent_orchestrator.run_state_dimensions import assert_no_active_success
+from app.application.agent_orchestrator.trace_model_usage import _llm_call_from_trace
+from app.application.agent_orchestrator.trace_payloads import (
+    project_call_receipts,
+    runtime_model_observation,
+)
 from tests.fixtures.xiaox_posix_runtime import cli_protocol as cli_protocol
 
 
@@ -50,28 +55,31 @@ def test_persisted_nonterminal_states_never_become_success(status):
         assert decode({"call_id": "original", "status": status}).status == expected
 
 
-def test_unsettled_model_requests_are_visible_without_completed_llm_calls():
+def _requested_models(requests):
     run = _run()
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {
-            "request-1": {
-                "state": "reserved",
-                "attempt": 1,
-                "request_group": "logical-model",
-                "model": "m",
+    run.metadata["xiaox_runtime"] = {"model_requests": requests}
+    return run
+
+
+def test_unsettled_model_requests_are_visible_without_completed_llm_calls():
+    run = _requested_models({
+        "request-1": {
+            "state": "reserved",
+            "attempt": 1,
+            "request_group": "logical-model",
+            "model": "m",
+        },
+        "request-2": {
+            "state": "unknown",
+            "attempt": 2,
+            "request_group": "logical-model",
+            "model": "m",
+            "diagnostic": {
+                "failure_kind": "upstream_timeout",
+                "upstream_error": "private-api-key",
             },
-            "request-2": {
-                "state": "unknown",
-                "attempt": 2,
-                "request_group": "logical-model",
-                "model": "m",
-                "diagnostic": {
-                    "failure_kind": "upstream_timeout",
-                    "upstream_error": "private-api-key",
-                },
-            },
-        }
-    }
+        },
+    })
     original = copy.deepcopy(run.to_dict())
     receipts = project_call_receipts(run)
     assert [row["execution"]["status"] for row in receipts] == ["running", "unknown"]
@@ -106,8 +114,6 @@ def test_unsettled_model_requests_are_visible_without_completed_llm_calls():
     ],
 )
 def test_missing_invalid_and_zero_usage_remain_distinguishable(trace, expected):
-    from app.application.agent_orchestrator.trace_model_usage import _llm_call_from_trace
-
     run = _run()
     run.llm_calls = [_llm_call_from_trace({"call_id": "model-original", "model": "m", **trace})]
     receipt = project_call_receipts(run)[0]
@@ -121,20 +127,17 @@ def test_missing_invalid_and_zero_usage_remain_distinguishable(trace, expected):
 
 
 def test_model_reservation_and_usage_record_share_one_original_receipt():
-    run = _run()
+    run = _requested_models({
+        "physical-request": {
+            "state": "completed",
+            "model": "m",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "cost_units": 0,
+        }
+    })
     run.llm_calls = [
         LLMCall(call_id="local-call", model="m", metadata={"request_id": "physical-request"})
     ]
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {
-            "physical-request": {
-                "state": "completed",
-                "model": "m",
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                "cost_units": 0,
-            }
-        }
-    }
     rows = project_call_receipts(run)
     assert len(rows) == 1
     assert (rows[0]["call_id"], rows[0]["request_id"]) == ("local-call", "physical-request")
@@ -173,11 +176,8 @@ def test_tool_transport_completion_cannot_override_original_outcome(output, stat
 
 @pytest.mark.parametrize("keys", [("request-a", "request-b"), ("request-b", "request-a")])
 def test_conflicting_call_and_request_identity_cannot_bind_or_crash(keys):
-    run = _run()
+    run = _requested_models({key: {"state": "completed", "model": "m"} for key in keys})
     run.llm_calls = [LLMCall(call_id="request-a", model="m", metadata={"request_id": "request-b"})]
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {key: {"state": "completed", "model": "m"} for key in keys}
-    }
     original = copy.deepcopy(run.to_dict())
     rows = project_call_receipts(run)
     assert len(rows) == 3
@@ -218,27 +218,25 @@ def test_failed_verification_does_not_erase_completed_execution_or_publish_secre
     assert run.to_dict() == before
 
 
+def _tool_receipt(action, **fields):
+    run = _run()
+    run.tool_calls = [ToolCall("step", "node", "test", action, **fields)]
+    return project_call_receipts(run)[0]
+
+
 @pytest.mark.parametrize("status", ["unknown", "cancelled", "failed"])
 def test_success_flag_cannot_override_explicit_persisted_uncertainty(status):
-    run = _run()
-    run.tool_calls = [
-        ToolCall("step", "node", "test", "write", status=status, output={"success": True})
-    ]
-    row = project_call_receipts(run)[0]
+    row = _tool_receipt("write", status=status, output={"success": True})
     assert row["execution"]["status"] == "unknown"
     assert row["reconciliation_required"] is True
 
 
 def test_large_integer_cost_does_not_overflow_float_conversion():
-    run = _run()
-    run.tool_calls = [ToolCall("step", "node", "test", "read", cost_units=10**400)]
-    assert project_call_receipts(run)[0]["usage"]["cost_units"] == 10**400
+    assert _tool_receipt("read", cost_units=10**400)["usage"]["cost_units"] == 10**400
 
 
 @pytest.mark.parametrize("cost", [0, 9])
 def test_recorded_cost_does_not_require_token_evidence(cost):
-    from app.application.agent_orchestrator.trace_model_usage import _llm_call_from_trace
-
     run = _run()
     call = _llm_call_from_trace({"call_id": "model-original", "model": "m", "cost_units": cost})
     call.metadata["usage_ledger"] = {"usage_key": "original-usage-key", "status": "recorded"}
@@ -251,34 +249,26 @@ def test_recorded_cost_does_not_require_token_evidence(cost):
 
 
 def test_nonfinite_historical_receipt_does_not_publish_invented_fingerprint():
-    run = _run()
-    run.tool_calls = [ToolCall("step", "node", "test", "read", output={"value": float("nan")})]
-    row = project_call_receipts(run)[0]
+    row = _tool_receipt("read", output={"value": float("nan")})
     assert row["evidence"]["output_sha256"] is None
     assert row["evidence"]["receipt_sha256"] is None
 
 
 def test_explicit_cancelled_call_is_not_reported_as_failed():
-    run = _run()
-    run.tool_calls = [
-        ToolCall("step", "node", "test", "read", status="cancelled", output={"success": False})
-    ]
-    assert project_call_receipts(run)[0]["execution"]["status"] == "cancelled"
+    row = _tool_receipt("read", status="cancelled", output={"success": False})
+    assert row["execution"]["status"] == "cancelled"
 
 
 def test_requested_model_is_not_evidence_of_an_observed_upstream_model():
-    run = _run()
-    run.llm_calls = [LLMCall(call_id="request-1", model="configured-model", status="failed")]
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {
-            "request-1": {
-                "state": "failed",
-                "model": "configured-model",
-                "diagnostic": {"outcome": "not_started"},
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            }
+    run = _requested_models({
+        "request-1": {
+            "state": "failed",
+            "model": "configured-model",
+            "diagnostic": {"outcome": "not_started"},
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         }
-    }
+    })
+    run.llm_calls = [LLMCall(call_id="request-1", model="configured-model", status="failed")]
     row = project_call_receipts(run)[0]
     assert row["target"]["requested_model"] == "configured-model"
     assert row["target"]["observed_model"] == ""
@@ -287,24 +277,17 @@ def test_requested_model_is_not_evidence_of_an_observed_upstream_model():
 
 @pytest.mark.parametrize("source", ["xiaox_child_receipt", "codex_child_receipt"])
 def test_child_display_copy_keeps_original_provenance(source):
-    run = _run()
-    run.tool_calls = [
-        ToolCall(
-            "step",
-            "node",
-            "test",
-            "write",
-            status="completed",
-            output={"success": True},
-            metadata={
-                "source": source,
-                "child_run_id": "child-run",
-                "child_call_id": "child-call",
-                "child_verification": {"output_sha256": "original-output-hash"},
-            },
-        )
-    ]
-    row = project_call_receipts(run)[0]
+    row = _tool_receipt(
+        "write",
+        status="completed",
+        output={"success": True},
+        metadata={
+            "source": source,
+            "child_run_id": "child-run",
+            "child_call_id": "child-call",
+            "child_verification": {"output_sha256": "original-output-hash"},
+        },
+    )
     assert row["evidence"]["display_only"] is True
     assert row["evidence"]["child_run_id"] == "child-run"
     assert row["evidence"]["child_call_id"] == "child-call"
@@ -358,42 +341,38 @@ def test_native_public_run_filters_fresh_child_output_without_mutating_storage()
 
 def test_native_public_model_observation_keeps_execution_identity_and_cannot_charge_again():
     from app.application.agent_orchestrator.trace_model_usage import _extract_llm_calls
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
     from app.application.agent_runtime.chat import runtime_chat_payload
 
-    run = _run()
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {
-            "original": {
-                "purpose": "execution",
-                "state": "completed",
-                "provider_id": "actual-provider",
-                "model": "requested",
-                "observed_model": "actual-model",
-                "model_identity_verified": True,
-                "started_at": 20.0,
-                "termination_reason": "completed",
-                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-                "api_key": "never-public",
-            },
-            "review": {
-                "purpose": "verification",
-                "state": "completed",
-                "provider_id": "reviewer",
-                "observed_model": "review-model",
-                "model_identity_verified": True,
-                "started_at": 30.0,
-            },
-            "older": {
-                "purpose": "execution",
-                "state": "completed",
-                "provider_id": "previous-provider",
-                "observed_model": "previous-model",
-                "model_identity_verified": True,
-                "started_at": 10.0,
-            },
-        }
-    }
+    run = _requested_models({
+        "original": {
+            "purpose": "execution",
+            "state": "completed",
+            "provider_id": "actual-provider",
+            "model": "requested",
+            "observed_model": "actual-model",
+            "model_identity_verified": True,
+            "started_at": 20.0,
+            "termination_reason": "completed",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            "api_key": "never-public",
+        },
+        "review": {
+            "purpose": "verification",
+            "state": "completed",
+            "provider_id": "reviewer",
+            "observed_model": "review-model",
+            "model_identity_verified": True,
+            "started_at": 30.0,
+        },
+        "older": {
+            "purpose": "execution",
+            "state": "completed",
+            "provider_id": "previous-provider",
+            "observed_model": "previous-model",
+            "model_identity_verified": True,
+            "started_at": 10.0,
+        },
+    })
     before = copy.deepcopy(run.to_dict())
     observation = runtime_model_observation(run)
     payload = runtime_chat_payload(
@@ -418,14 +397,9 @@ def test_native_public_model_observation_keeps_execution_identity_and_cannot_cha
 
 
 def test_unknown_native_identity_and_usage_are_not_fabricated_from_requested_model():
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
-
-    run = _run()
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {
-            "unconfirmed": {"model": "requested-only", "state": "unknown", "provider_id": "route"}
-        }
-    }
+    run = _requested_models({
+        "unconfirmed": {"model": "requested-only", "state": "unknown", "provider_id": "route"},
+    })
     observation = runtime_model_observation(run)
     assert observation["model"] == ""
     assert observation["llm_trace"]["requested_model"] == "requested-only"
@@ -446,92 +420,65 @@ def compaction_event(cli_protocol):
     run = _run()
     metadata = {"generation": 1, "thread_id": "thread"}
     run.metadata["xiaox_runtime"] = metadata
-    return run, metadata, {"thread_id": "thread", "turn_id": "turn", "payload": {"item": item}}
+
+    def apply(method, **payload):
+        from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
+
+        event = {
+            "thread_id": "thread", "turn_id": "turn",
+            "method": method, "payload": payload or {"item": item},
+        }
+        reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+
+    return run, metadata, apply
+
+
+def _check_compression(run, *, completed, incomplete, interrupted):
+    before = copy.deepcopy(run.to_dict())
+    assert runtime_model_observation(run)["context_compression"] == {
+        "source": "agent_runs.native_lifecycle",
+        "completed_count": completed,
+        "incomplete_count": incomplete,
+        "interrupted_count": interrupted,
+        "failed_count": None,
+        "tokens_saved": None,
+    }
+    assert run.to_dict() == before
 
 
 def test_compression_counts_native_statusless_items_without_inventing_tokens_or_model_calls(
     compaction_event,
 ):
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
-    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
+    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged
 
-    run, metadata, event = compaction_event
-    event["method"] = "item/completed"
-    reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+    run, _, apply = compaction_event
+    apply("item/completed")
     with pytest.raises(RuntimeEventUnchanged):
-        reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
-    before = copy.deepcopy(run.to_dict())
-    observation = runtime_model_observation(run)
-    assert observation["context_compression"] == {
-        "source": "agent_runs.native_lifecycle",
-        "completed_count": 1,
-        "incomplete_count": 0,
-        "interrupted_count": 0,
-        "failed_count": None,
-        "tokens_saved": None,
-    }
+        apply("item/completed")
+    _check_compression(run, completed=1, incomplete=0, interrupted=0)
     assert run.llm_calls == []
-    assert run.to_dict() == before
 
 
 @pytest.mark.parametrize("turn_state", [None, "failed", "interrupted", "completed"])
 def test_started_compaction_without_completion_keeps_its_unknown_outcome(turn_state, compaction_event):
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
-    from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
-
-    run, metadata, event = compaction_event
-    reduce_runtime_event(
-        run, metadata, {**event, "method": "item/started"}, generation=1, host_attempt=1
-    )
+    run, metadata, apply = compaction_event
+    apply("item/started")
     if turn_state:
-        reduce_runtime_event(
-            run,
-            metadata,
-            {
-                "thread_id": "thread",
-                "turn_id": "turn",
-                "method": "turn/completed",
-                "payload": {"turn": {"id": "turn", "status": turn_state}},
-            },
-            generation=1,
-            host_attempt=1,
-        )
-    before = copy.deepcopy(run.to_dict())
-    assert runtime_model_observation(run)["context_compression"] == {
-        "source": "agent_runs.native_lifecycle",
-        "completed_count": 0,
-        "incomplete_count": 1,
-        "interrupted_count": int(turn_state == "interrupted"),
-        "failed_count": None,
-        "tokens_saved": None,
-    }
-    assert run.to_dict() == before
+        apply("turn/completed", turn={"id": "turn", "status": turn_state})
+    _check_compression(run, completed=0, incomplete=1, interrupted=int(turn_state == "interrupted"))
     # A late original item receipt resolves only this compaction observation;
     # an interrupted or failed parent turn remains in its original state.
-    reduce_runtime_event(
-        run, metadata, {**event, "method": "item/completed"}, generation=1, host_attempt=1
-    )
-    compression = runtime_model_observation(run)["context_compression"]
-    assert compression["completed_count"] == 1
-    assert compression["incomplete_count"] == compression["interrupted_count"] == 0
-    assert compression["failed_count"] is compression["tokens_saved"] is None
+    apply("item/completed")
+    _check_compression(run, completed=1, incomplete=0, interrupted=0)
     assert metadata["lifecycle"]["turns"]["turn"]["state"] == (turn_state or "running")
     assert run.llm_calls == []
 
 
-@pytest.mark.parametrize("key", ["thread_id", "turn_id", "item_id"])
-@pytest.mark.parametrize("bad", [None, "", "  ", [], {}, 7, True])
-def test_malformed_persisted_compaction_does_not_corrupt_observation(key, bad):
+def _persisted_compaction(*events):
     from app.application.agent_orchestrator.run_events import run_event_from_dict
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
 
     run = _run()
-    for kind, item_id, status, extra in (
-        ("item.completed", "done", "completed", {}),
-        ("item.started", "pending", None, {}),
-        ("turn.completed", "pending", "interrupted", {}),
-        ("item.completed", "bad", "completed", {key: bad}),
-    ):
+    for kind, item_id, status, extra in events:
         run.events.append(run_event_from_dict({
             "run_id": run.run_id,
             "event_type": f"runtime.xiaox.{kind}",
@@ -545,54 +492,34 @@ def test_malformed_persisted_compaction_does_not_corrupt_observation(key, bad):
                 **extra,
             },
         }))
-    before = copy.deepcopy(run.to_dict())
-    assert runtime_model_observation(run)["context_compression"] == {
-        "source": "agent_runs.native_lifecycle",
-        "completed_count": 1,
-        "incomplete_count": 1,
-        "interrupted_count": 1,
-        "failed_count": None,
-        "tokens_saved": None,
-    }
-    assert run.to_dict() == before
+    return run
+
+
+@pytest.mark.parametrize("key", ["thread_id", "turn_id", "item_id"])
+@pytest.mark.parametrize("bad", [None, "", "  ", [], {}, 7, True])
+def test_malformed_persisted_compaction_does_not_corrupt_observation(key, bad):
+    run = _persisted_compaction(
+        ("item.completed", "done", "completed", {}),
+        ("item.started", "pending", None, {}),
+        ("turn.completed", "pending", "interrupted", {}),
+        ("item.completed", "bad", "completed", {key: bad}),
+    )
+    _check_compression(run, completed=1, incomplete=1, interrupted=1)
 
 
 @pytest.mark.parametrize("key", ["thread_id", "turn_id"])
 @pytest.mark.parametrize("bad", [[], {}, None, "", 1])
 def test_malformed_persisted_interruption_preserves_original_observation(key, bad):
-    from app.application.agent_orchestrator.run_events import run_event_from_dict
-    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
-
-    run = _run()
-    for kind, status, extra in (
-        ("item.started", None, {}),
-        ("turn.completed", "interrupted", {}),
-        ("turn.completed", "interrupted", {key: bad}),
-    ):
-        run.events.append(run_event_from_dict({
-            "run_id": run.run_id,
-            "event_type": f"runtime.xiaox.{kind}",
-            "data": {
-                "protocol": "xiaox.lifecycle.v1",
-                "thread_id": "thread",
-                "turn_id": "turn",
-                "item_id": "pending",
-                "item_type": "contextCompaction",
-                "status": status,
-                **extra,
-            },
-        }))
-    before = copy.deepcopy(run.to_dict())
-    compression = runtime_model_observation(run)["context_compression"]
-    assert compression["completed_count"] == 0
-    assert compression["incomplete_count"] == compression["interrupted_count"] == 1
-    assert run.to_dict() == before
+    run = _persisted_compaction(
+        ("item.started", "pending", None, {}),
+        ("turn.completed", "pending", "interrupted", {}),
+        ("turn.completed", "pending", "interrupted", {key: bad}),
+    )
+    _check_compression(run, completed=0, incomplete=1, interrupted=1)
 
 
 @pytest.mark.parametrize("source", ["xiaox_child_receipt", "codex_child_receipt"])
 def test_child_display_copy_does_not_block_completed_terminal(source):
-    from app.application.agent_orchestrator.run_state_dimensions import assert_no_active_success
-
     run = _run()
     run.status = "completed"
     run.tool_calls = [
@@ -613,7 +540,6 @@ def test_child_display_copy_does_not_block_completed_terminal(source):
 
 
 def test_running_local_tool_call_still_blocks_completed_terminal():
-    from app.application.agent_orchestrator.run_state_dimensions import assert_no_active_success
     from app.domain.task_lifecycle.adapters import LegacyTransitionError
 
     for metadata in ({}, {"source": "tool_executor"}):

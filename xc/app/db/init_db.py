@@ -36,6 +36,7 @@ from app.db.bootstrap.runtime import RuntimeBootstrap
 from app.db.bootstrap.template_tables import TemplateTables
 from app.db.db_base import Base
 from app.db.elt_bootstrap import ensure_sqlite_elt_bootstrap as ensure_sqlite_elt_bootstrap
+from app.desktop_runtime.desktop_runtime_paths import is_desktop_mode as _is_desktop_mode_env
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.path_utils import get_app_data_dir, get_base_dir, get_resource_path
 
@@ -46,7 +47,6 @@ DEFAULT_DB_FILES: tuple[str, ...] = (
     "voice_learning.db",
     "error_collection.db",
 )
-_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
 
 
 def _orm_table(model: type[Base]) -> Table:
@@ -86,10 +86,6 @@ def _database_files() -> locations.DatabaseFiles:
     return locations.DatabaseFiles(
         get_app_data_dir, _iter_seed_dirs, _bootstrap_sqlite_conn, shutil.copy2, logger
     )
-
-
-def _is_desktop_mode_env() -> bool:
-    return (os.environ.get("XCAGI_DESKTOP_MODE") or "").strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def refresh_config_database_urls(config: Any | None = None) -> None:

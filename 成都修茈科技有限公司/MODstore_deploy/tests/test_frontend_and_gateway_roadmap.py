@@ -33,7 +33,13 @@ def test_package_json_build_script_pins_vite():
     import json
 
     pkg = json.loads((MARKET / "package.json").read_text(encoding="utf-8"))
-    assert pkg["scripts"]["build"] == "vite build"
+    assert pkg["scripts"]["build"] == "node scripts/build-static.mjs"
+    scripts = MARKET / "scripts"
+    site = (scripts / "build-static.mjs").read_text(encoding="utf-8")
+    assert "import { buildStaticMarkdown } from './build-markdown.mjs'" in site
+    assert "await buildStaticMarkdown(path.join(dist, 'assets', 'zh-market'))" in site
+    markdown = (scripts / "build-markdown.mjs").read_text(encoding="utf-8")
+    assert "import { build } from 'vite'" in markdown and "await build({" in markdown
     script = pkg["scripts"]["test:coverage"]
     assert "vitest run" in script and "--coverage" in script
 

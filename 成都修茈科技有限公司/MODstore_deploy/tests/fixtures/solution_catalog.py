@@ -9,7 +9,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from modstore_server.models import CatalogItem, User
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 @pytest.fixture

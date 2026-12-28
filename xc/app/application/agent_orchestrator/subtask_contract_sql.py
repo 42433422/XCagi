@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 from app.application.agent_orchestrator.subtask_contracts import (
     CONTRACT_KEY,
+    allocated_child_budget,
     check_subtask_execution,
     prepare_subtask_contract,
-    recorded_budget_units,
-    unaccounted_child_budget,
+    reservation_aliases,
     validate_subtask_binding,
 )
 from app.domain.task_lifecycle.budget import extract_ai_cost_budget_units
@@ -214,10 +214,7 @@ def _budget_preflight(parent: Any, run: Any, fresh_reader: Any) -> None:
     ceiling = child_contract.budget.cost_units
     if ceiling is None or ceiling > budget:
         raise SubtaskContractError("subtask_budget_exceeded", "子任务未继承原父预算上限")
-    calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-    matching = [
-        call for call in calls.values() if call.get("child_task_id") == child_contract.task_id
-    ]
+    matching = reservation_aliases(parent, child_contract.task_id)
     # Receipt aliases must name the same reservation.
     if any(
         call.get("fingerprint") != matching[0].get("fingerprint")
@@ -228,11 +225,7 @@ def _budget_preflight(parent: Any, run: Any, fresh_reader: Any) -> None:
     ):
         raise SubtaskContractError("subtask_budget_reservation_changed", "原生调用预算预留与合同不一致")
     children = list(parent.metadata.get("child_results") or {})
-    allocated = (
-        recorded_budget_units(parent.metadata, "ai_cost_units_total")
-        + recorded_budget_units(parent.metadata, "reserved_cost_units")
-        + unaccounted_child_budget(parent, fresh_reader(children))
-    )
+    allocated = allocated_child_budget(parent, lambda: fresh_reader(children))
     # The matching native reservation is already in the parent's original counter.
     addition = 0 if matching else ceiling
     if allocated + addition > budget:

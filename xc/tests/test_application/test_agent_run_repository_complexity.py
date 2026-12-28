@@ -7,13 +7,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator import AgentRun, SQLAlchemyAgentRunRepository
+from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, canonical_digest
 
 
 @pytest.fixture
 def complexity_repository(tmp_path, monkeypatch):
     from app.application.agent_runtime.task_complexity import initialize_complexity
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-
     monkeypatch.delenv("FHD_TASK_COMPLEXITY_ENABLED", raising=False)
     engine = create_engine(f"sqlite:///{tmp_path / 'complexity-history.db'}")
     repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
@@ -29,7 +28,7 @@ def complexity_repository(tmp_path, monkeypatch):
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
     initialize_complexity(run)
     repository.save(run)
-    yield repository, run.run_id
+    yield repository, run.run_id, repository.get(run.run_id)
     engine.dispose()
 
 
@@ -45,8 +44,6 @@ def _complexity_candidate(original, level="C2"):
 
 
 def _resign_complexity(candidate):
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
     assessed = candidate.metadata["task_complexity"]
     assessed["assessment_id"] = canonical_digest(
         [
@@ -60,8 +57,7 @@ def _resign_complexity(candidate):
 
 
 def test_complexity_cas_history_survives_a_stale_ordinary_save(complexity_repository):
-    repo, identity = complexity_repository
-    first = repo.get(identity)
+    repo, identity, first = complexity_repository
     one = _complexity_candidate(first)
     assert repo.save_if_unchanged(one, first)
     stale = repo.get(identity)
@@ -81,12 +77,8 @@ def test_complexity_cas_history_survives_a_stale_ordinary_save(complexity_reposi
     )
     assert "task_complexity_reassessment" not in restored.metadata
     assert [event.to_dict() for event in restored.events] == expected["events"]
-    for key in (
-        "xiaox_runtime",
-        "ai_cost_budget_units",
-        "ai_cost_units_total",
-        "reserved_cost_units",
-    ):
+    costs = ("ai_cost_budget_units", "ai_cost_units_total", "reserved_cost_units")
+    for key in ("xiaox_runtime", *costs):
         assert restored.metadata[key] == first.metadata[key]
 
 
@@ -95,8 +87,7 @@ def test_complexity_cas_history_survives_a_stale_ordinary_save(complexity_reposi
     ["skip_revision", "wrong_run", "wrong_goal", "missing_event", "wrong_event", "bad_digest"],
 )
 def test_complexity_cas_rejects_unbound_or_noncontiguous_assessment(complexity_repository, change):
-    repo, identity = complexity_repository
-    before = repo.get(identity)
+    repo, identity, before = complexity_repository
     candidate = _complexity_candidate(before)
     if change == "skip_revision":
         candidate.metadata["task_complexity"]["revision"] += 1
@@ -120,8 +111,7 @@ def test_complexity_cas_rejects_unbound_or_noncontiguous_assessment(complexity_r
 
 
 def test_complexity_plain_save_cannot_add_or_rewrite_history(complexity_repository):
-    repo, identity = complexity_repository
-    original = repo.get(identity)
+    repo, identity, original = complexity_repository
     candidate = _complexity_candidate(original)
     with pytest.raises(ValueError, match="original run CAS"):
         repo.save(candidate)
@@ -140,10 +130,7 @@ def test_complexity_plain_save_cannot_add_or_rewrite_history(complexity_reposito
 
 
 def test_complexity_assessment_cannot_rebind_the_frozen_goal(complexity_repository):
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-
-    repo, identity = complexity_repository
-    before = repo.get(identity)
+    repo, identity, before = complexity_repository
     candidate = _complexity_candidate(before)
     candidate.message = "changed goal"
     contract = build_goal_contract(candidate)
@@ -159,8 +146,7 @@ def test_complexity_assessment_cannot_rebind_the_frozen_goal(complexity_reposito
 
 
 def test_complexity_cas_cannot_change_configuration_or_reuse_stale_revision(complexity_repository):
-    repo, identity = complexity_repository
-    current = repo.get(identity)
+    repo, identity, current = complexity_repository
     disabled = copy.deepcopy(current)
     disabled.metadata["task_complexity_config"]["enabled"] = False
     with pytest.raises(ValueError, match="configuration is frozen"):
@@ -173,10 +159,7 @@ def test_complexity_cas_cannot_change_configuration_or_reuse_stale_revision(comp
 
 def test_complexity_reassessment_marker_and_feedback_survive_stale_save(complexity_repository):
     from app.application.agent_orchestrator.run_events import RunEvent
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-    repo, identity = complexity_repository
-    before = repo.get(identity)
+    repo, identity, before = complexity_repository
     candidate = _complexity_candidate(before)
     assert repo.save_if_unchanged(candidate, before)
     before = repo.get(identity)
@@ -210,8 +193,7 @@ def test_complexity_reassessment_marker_and_feedback_survive_stale_save(complexi
 
 
 def test_stale_event_keeps_original_assessment_and_gets_next_sql_slot(complexity_repository):
-    repo, identity = complexity_repository
-    stale = repo.get(identity)
+    repo, identity, stale = complexity_repository
     current = _complexity_candidate(stale)
     delayed = stale.add_event("runtime.note", data={"note": "late"})
     delayed.sequence = len(stale.events)

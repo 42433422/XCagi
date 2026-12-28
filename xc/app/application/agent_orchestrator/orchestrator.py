@@ -8,7 +8,14 @@ from collections.abc import Callable
 from typing import Any, cast
 from uuid import UUID
 
-from xcagi_core import catalog_receipt_matches, plan_approvals, plan_bindings, plan_mismatch
+from xcagi_core import (
+    catalog_receipt_matches,
+    plan_approvals,
+    plan_bindings,
+    plan_dispatch_step,
+    plan_mismatch,
+    same_planned_call,
+)
 
 from app.application.agent_orchestrator.clarification import (
     apply_clarification_answer,
@@ -41,11 +48,16 @@ from app.application.agent_orchestrator.step_execution import StepExecution, ste
 from app.application.agent_orchestrator.task_background import AgentOrchestratorTaskMixin
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
+from app.application.agent_orchestrator.tool_spec import (
+    ToolValidationResult,
+    get_tool_action_spec,
+    validate_tool_call,
+)
 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.application.workflow.workflow_types import (
     PlanGraph,
     WorkflowNode,
+    plan_fingerprint,
     plan_from_dict,
     plan_to_dict,
     step_plan_nodes,
@@ -60,6 +72,7 @@ from app.domain.task_lifecycle.budget import (
 )
 from app.domain.task_lifecycle.results import execution_result_outcome_unknown
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
+from app.utils.path_io.json_records import canonical_digest as canonical_hash
 
 logger = logging.getLogger(__name__)
 
@@ -121,23 +134,18 @@ def _preflight_denial(
 def _authorized_step_matches_plan(run: AgentRun, step: AgentStep) -> bool:
     """The frozen plan is the authorization. A later param or dependency edit cannot reuse it."""
     stored = run.metadata.get("plan")
-    if not isinstance(stored, dict):
-        return True
-    nodes = stored.get("nodes")
+    nodes = stored.get("nodes") if isinstance(stored, dict) else None
     if not isinstance(nodes, list) or not nodes:
         return True
-    node = next(
-        (item for item in nodes if isinstance(item, dict) and item.get("node_id") == step.node_id),
-        None,
-    )
-    if not isinstance(node, dict):
-        return False
-    return (
-        node.get("tool_id") == step.tool_id
-        and node.get("action") == step.action
-        and dict(node.get("params") or {}) == dict(step.params or {})
-        and list(node.get("depends_on") or []) == list(step.depends_on or [])
-    )
+    for node in nodes:
+        if isinstance(node, dict) and node.get("node_id") == step.node_id:
+            # Preserve raw tool/action identity before the record loader coerces it to text.
+            frozen = WorkflowNode(
+                step.node_id, node.get("tool_id"), node.get("action"),
+                dict(node.get("params") or {}), depends_on=list(node.get("depends_on") or []),
+            )
+            return same_planned_call(frozen, step)
+    return False
 
 
 def _mark_prior_effects_for_reconciliation(run: AgentRun, error_code: str) -> list[str]:
@@ -299,13 +307,15 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         self._knowledge = RunKnowledge(self._repo)
         self._usage = RunUsageLedger(runtime)
         self._repair = RunRepair(self._repo, self._usage, runtime)
+        from app.application.agent_orchestrator.observation_contract import record_tool_observation
+
         self._step_execution = StepExecution(
             self._repo,
             self._tool_executor,
             self._usage,
             runtime,
             attach_artifacts=self._attach_artifacts_from_payload,
-            observe=self._record_observation,
+            observe=record_tool_observation,
         )
 
     _find_waiting_step = staticmethod(find_waiting_step)
@@ -347,9 +357,6 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             authorization_scope_hash,
         )
         from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-        from app.domain.task_lifecycle.agent_runtime_contract import (
-            canonical_digest as canonical_hash,
-        )
 
         scope = dict(context)
         if not isinstance(scope.get("_actor_authorization"), dict):
@@ -358,7 +365,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
         approval_plan = plan if stage_approval else None
         plan = copy.deepcopy(plan)
-        self._apply_approval_risk_policy(plan)
+        required_ids = self._apply_approval_risk_policy(plan)
         # Live capability projection can change after revocation. It must not
         # mint a new execution identity for the same submitted operation.
         submitted_plan_sha256 = canonical_hash(plan_to_dict(plan))
@@ -428,7 +435,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         )
         admitted = False
         try:
-            self._apply_plan(run, plan, stable_step_ids=True, contracts_frozen=True)
+            self._apply_plan(run, plan, stable_step_ids=True, frozen_approvals=required_ids)
             apply_ai_budget_metadata(run, dict(plan.metadata or {}), dict(runtime_context or {}))
             from app.application.agent_orchestrator.subtask_contracts import (
                 prepare_subtask_contract,
@@ -541,13 +548,12 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return None
         required = plan_approvals(plan.metadata) or set()
         approval_plan_sha256 = ""
-        if waiting_step.node_id in required or str(approval_request_id or "").strip():
+        request_id = str(approval_request_id or "").strip()
+        if waiting_step.node_id in required or request_id:
             from app.application.workflow.approval_persistence import (
                 load_workflow_snapshot_for_execution,
             )
-            from app.application.workflow.workflow_types import plan_fingerprint, plan_from_dict
 
-            request_id = str(approval_request_id or "").strip()
             snapshot = load_workflow_snapshot_for_execution(request_id) if request_id else None
             snapshot_plan = (
                 plan_from_dict(snapshot.get("plan")) if isinstance(snapshot, dict) else None
@@ -558,13 +564,12 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 or str(snapshot.get("agent_run_id") or "") != run.run_id
                 or expected_step not in {waiting_step.step_id, waiting_step.node_id}
                 or snapshot_plan is None
-                or plan_fingerprint(snapshot_plan) != plan_fingerprint(plan)
+                or plan_fingerprint(snapshot_plan) != (approval_plan_sha256 := plan_fingerprint(plan))
             ):
                 return reject_resume(
                     "approval.resume_proof_missing", "持久化审批与当前完整执行计划不匹配",
                     "审批凭据或计划摘要不匹配，未执行等待步骤",
                 )
-            approval_plan_sha256 = plan_fingerprint(plan)
         run.metadata["runtime_context"] = context
         apply_ai_budget_metadata(run, context)
         if not _authorized_step_matches_plan(run, waiting_step):
@@ -902,12 +907,14 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         plan: PlanGraph,
         *,
         stable_step_ids: bool = False,
-        contracts_frozen: bool = False,
+        frozen_approvals: set[str] | None = None,
     ) -> None:
-        self._apply_approval_risk_policy(plan)
-        from app.application.agent_orchestrator.plan_revision_execution import freeze_plan_contracts
+        if frozen_approvals is None:
+            from app.application.agent_orchestrator.plan_revision_execution import (
+                freeze_plan_contracts,
+            )
 
-        if not contracts_frozen:
+            frozen_approvals = self._apply_approval_risk_policy(plan)
             freeze_plan_contracts(plan, run.metadata.get("runtime_context") or {})
         run.plan_id = plan.plan_id
         run.intent = plan.intent
@@ -919,16 +926,11 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         freeze_trace_rules(run)
         record_plan_quality(run, plan)
         nodes, graph_error = step_plan_nodes(plan)
-        required_ids = plan_approvals(plan_metadata) or set()
         run.steps = [
-            self._step_from_node(node, approval_required=node.node_id in required_ids)
+            self._step_from_node(node, approval_required=node.node_id in frozen_approvals)
             for node in nodes
         ]
         if stable_step_ids:
-            from app.domain.task_lifecycle.agent_runtime_contract import (
-                canonical_digest as canonical_hash,
-            )
-
             for step in run.steps:
                 step.step_id = f"step_{canonical_hash([run.run_id, step.node_id])[:32]}"
         if graph_error:
@@ -936,7 +938,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.error = graph_error
             run.add_event("workflow.graph_rejected", run.error)
             return
-        self._apply_repair_policy(run, plan_metadata)
+        self._repair.apply_repair_policy(run, plan_metadata)
         self._attach_artifacts_from_payload(run, plan_metadata, source="plan.metadata")
         self._refresh_artifact_metadata(run)
         run.status = "queued" if run.steps else "blocked"
@@ -956,7 +958,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.add_event("planner.blocked", "计划没有可执行节点")
 
     @staticmethod
-    def _apply_approval_risk_policy(plan: PlanGraph) -> None:
+    def _apply_approval_risk_policy(plan: PlanGraph) -> set[str]:
         """Freeze host approval and scoped-reader policy before hashing the graph."""
         from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
 
@@ -969,6 +971,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 node.params
             ):
                 node.risk, node.idempotent = "low", True
+        return required_ids
 
     @staticmethod
     def _step_from_node(node: WorkflowNode, *, approval_required: bool = False) -> AgentStep:
@@ -1141,9 +1144,6 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         nodes_by_id = {node.node_id: node for node in plan.nodes}
         for node_id in approval_ids:
             nodes_by_id[node_id].risk = "high"
-        from app.domain.task_lifecycle.agent_runtime_contract import (
-            canonical_digest as canonical_hash,
-        )
 
         audited_plan = plan_to_dict(plan)
         run.add_event(
@@ -1185,6 +1185,30 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             self._repo.save(run)
             return True
 
+        def reject_validation(
+            step: AgentStep, validation: ToolValidationResult, *, concrete: bool = False
+        ) -> dict[str, Any]:
+            code = validation.error_code or ("schema_validation_failed" if concrete else "unknown_tool_action")
+            message = validation.message or ("工具参数未通过执行前复核" if concrete else "工具动作当前不可用")
+            run.status = step.status = "failed"
+            run.error = step.error = message
+            step.output = {"success": False, "error_code": code, "message": message}
+            call = {"tool_id": step.tool_id, "action": step.action}
+            if concrete:
+                run.add_event(
+                    "workflow.concrete_params_rejected",
+                    "引用解析后的真实参数未通过工具契约复核，未执行本节点",
+                    {**call, "node_id": step.node_id},
+                )
+                self._repo.save(run)
+            else:
+                run.add_event(
+                    "workflow.plan_policy_rejected",
+                    "计划工具动作未通过服务端注册表校验",
+                    {**call, "step_id": step.step_id, "error_code": code},
+                )
+            return dict(step.output)
+
         def dispatch(tool_id: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
             nonlocal stopped_for_interaction, waiting_for_enterprise_readback
             if waiting_for_enterprise_readback:
@@ -1192,16 +1216,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             state = params.get("_runtime_context")
             state = state if isinstance(state, dict) else {}
             node_id = str(state.get("_langgraph_node_id") or "")
-            step = steps_by_node.get(node_id)
-            if step is None:
-                candidates = [
-                    item
-                    for item in active_steps
-                    if item.tool_id == tool_id
-                    and item.action == action
-                    and item.status not in {"completed", "skipped"}
-                ]
-                step = candidates[0] if len(candidates) == 1 else None
+            step = plan_dispatch_step(steps_by_node, node_id, tool_id, action)
+
             def invalid_binding(message: str) -> dict[str, Any]:
                 return {"success": False, "error_code": "plan_node_binding_invalid", "message": message}
 
@@ -1223,25 +1239,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 allow_references_from=set(step.depends_on),
             )
             if not validation.ok or validation.spec is None:
-                step.status = "failed"
-                step.output = {
-                    "success": False,
-                    "error_code": validation.error_code or "unknown_tool_action",
-                    "message": validation.message or "工具动作当前不可用",
-                }
-                step.error = str(step.output["message"])
-                run.status, run.error = "failed", step.error
-                run.add_event(
-                    "workflow.plan_policy_rejected",
-                    "计划工具动作未通过服务端注册表校验",
-                    {
-                        "step_id": step.step_id,
-                        "tool_id": tool_id,
-                        "action": action,
-                        "error_code": step.output["error_code"],
-                    },
-                )
-                return dict(step.output)
+                return reject_validation(step, validation)
             contract_risk = (
                 validation.spec.risk
                 if validation.spec.risk in {"low", "medium", "high"}
@@ -1314,21 +1312,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             # again before approval or any side effect can proceed.
             concrete_validation = validate_tool_call(tool_id, action, step.params)
             if not concrete_validation.ok:
-                step.status = "failed"
-                step.error = concrete_validation.message or "工具参数未通过执行前复核"
-                step.output = {
-                    "success": False,
-                    "error_code": concrete_validation.error_code or "schema_validation_failed",
-                    "message": step.error,
-                }
-                run.status, run.error = "failed", step.error
-                run.add_event(
-                    "workflow.concrete_params_rejected",
-                    "引用解析后的真实参数未通过工具契约复核，未执行本节点",
-                    {"node_id": step.node_id, "tool_id": tool_id, "action": action},
-                )
-                self._repo.save(run)
-                return dict(step.output)
+                return reject_validation(step, concrete_validation, concrete=True)
             from app.application.agent_orchestrator.approval_grant import (
                 approval_scope_matches,
             )
@@ -1362,7 +1346,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 stopped_for_interaction = True
                 return {"success": True, "requires_approval": True, "step_id": step.step_id}
-            if auto_decision is not None and (automatic_wait or not self._can_auto_execute(step)):
+            if auto_decision is not None and (automatic_wait or not self._repair.can_auto_execute(step)):
                 # 自动审批模式下由共享自治策略授权，仍写事件供事后核对。
                 run.add_event(
                     "step.auto_approved",
@@ -1642,8 +1626,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 self._repo.save(run)
                 return
-            self._refresh_run_cost_metadata(run)
-            self._refresh_repair_metadata(run)
+            self._usage.refresh_run_cost_metadata(run)
+            self._usage.refresh_repair_metadata(run)
             self._project_execution(run, node_outputs, failure=failed.step_id if failed else "")
             self._knowledge.stage_terminal_feedback(run)
             self._repo.save(run)
@@ -1671,8 +1655,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return
         run.status = "completed"
         self._ingest_confirmed_plan_artifacts(run)
-        self._refresh_run_cost_metadata(run)
-        self._refresh_repair_metadata(run)
+        self._usage.refresh_run_cost_metadata(run)
+        self._usage.refresh_repair_metadata(run)
         self._project_execution(run, node_outputs, verification=verification)
         run.add_event("run.completed", "Agent run 执行完成", run.final_output)
         self._knowledge.stage_terminal_feedback(run)
@@ -1691,9 +1675,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         step.error = str(payload.get("message") or "AI cost budget exceeded")
         run.status = "failed"
         run.error = step.error
-        self._refresh_run_cost_metadata(run)
+        self._usage.refresh_run_cost_metadata(run)
         run.metadata["ai_cost_budget_exceeded"] = True
-        self._refresh_repair_metadata(run)
+        self._usage.refresh_repair_metadata(run)
         run.add_event("budget.exceeded", step.error, {**payload, **step_identity(step)})
         self._project_execution(run, node_outputs, failure=step.step_id, over_budget=True)
 
@@ -1720,17 +1704,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         if verification is not None:
             result["verification"] = copy.deepcopy(verification)
         run.final_output = result
-        self._append_llm_summary_to_final_output(run)
-
-    def _record_observation(self, run: AgentRun, step: AgentStep, *, tool_call: ToolCall, success: bool) -> dict[str, Any]:
-        from app.application.agent_orchestrator.observation_contract import record_tool_observation
-
-        return record_tool_observation(run, step, tool_call=tool_call, success=success)
+        self._usage.append_llm_summary_to_final_output(run)
 
     def _remember_run_outcome_for(self, run: AgentRun) -> None:
         return self._knowledge.remember_run_outcome_for(run)
-
-    _run_outcome_summary = staticmethod(RunKnowledge.run_outcome_summary)
 
     def _record_tool_usage_entry(self, run: AgentRun, tool_call: ToolCall) -> bool:
         return self._usage.record_tool_usage_entry(run, tool_call)
@@ -1738,51 +1715,18 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
     def _record_tool_usage_refund(self, run: AgentRun, tool_call: ToolCall, *, reason: str) -> None:
         return self._usage.record_tool_usage_refund(run, tool_call, reason=reason)
 
-    _refresh_wallet_balance_metadata = staticmethod(RunUsageLedger.refresh_wallet_balance_metadata)
-
-    _refresh_tool_usage_metadata = staticmethod(RunUsageLedger.refresh_tool_usage_metadata)
-
-    _refresh_tool_refund_metadata = staticmethod(RunUsageLedger.refresh_tool_refund_metadata)
-
-    _cost_units_total = staticmethod(RunUsageLedger.cost_units_total)
-
     def _step_cost_units(self, step: AgentStep) -> int:
         return self._usage.step_cost_units(step)
 
-    def _refresh_run_cost_metadata(self, run: AgentRun) -> None:
-        return self._usage.refresh_run_cost_metadata(run)
-
-    _refresh_model_usage_metadata = staticmethod(RunUsageLedger.refresh_model_usage_metadata)
-
     def _refresh_llm_metadata(self, run: AgentRun) -> None:
         return self._usage.refresh_llm_metadata(run)
-
-    _append_llm_summary_to_final_output = staticmethod(
-        RunUsageLedger.append_llm_summary_to_final_output
-    )
-
-    _refresh_repair_metadata = staticmethod(RunUsageLedger.refresh_repair_metadata)
 
     def _prepare_repair_or_retry(
         self, run: AgentRun, step: AgentStep, *, runtime_context: dict[str, Any]
     ) -> bool:
         return self._repair.prepare_repair_or_retry(run, step, runtime_context=runtime_context)
 
-    _coerce_positive_int = staticmethod(RunRepair.coerce_positive_int)
-
-    def _apply_repair_policy(self, run: AgentRun, plan_metadata: dict[str, Any]) -> None:
-        return self._repair.apply_repair_policy(run, plan_metadata)
-
-    _repair_override_for_step = staticmethod(RunRepair.repair_override_for_step)
-
-    def _repair_sources(
-        self, run: AgentRun, runtime_context: dict[str, Any]
-    ) -> list[tuple[str, dict[str, Any]]]:
-        return self._repair.repair_sources(run, runtime_context)
-
     _params_patch_from_repair = staticmethod(RunRepair.params_patch_from_repair)
-
-    _can_auto_execute = staticmethod(RunRepair.can_auto_execute)
 
     auto_execution_decision = staticmethod(RunRepair.auto_execution_decision)
 

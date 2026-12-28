@@ -14,8 +14,6 @@ def turn_lock(monkeypatch):
     monkeypatch.setattr(m, "_lock", lambda key: nullcontext())
     monkeypatch.setattr(m, "bind_chat_turn_context", lambda text, context: None)
     monkeypatch.setattr(m, "_read", lambda key, context: data)
-    monkeypatch.setattr(m, "_user_turn", lambda data, turn: None)
-    monkeypatch.setattr(m, "_assistant_for", lambda data, turn: None)
     monkeypatch.setattr(m, "_turn_is_live", lambda key, turn: False)
     monkeypatch.setattr(m, "_close_abandoned", lambda key, data: None)
     monkeypatch.setattr(m, "_turn_lock", lambda key, turn: lease)

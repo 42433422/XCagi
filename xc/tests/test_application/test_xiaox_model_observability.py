@@ -1,11 +1,8 @@
 """The real Responses route must preserve durable trace identity and model semantics."""
 
 import json
-import threading
-from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
-import anyio
 import httpx
 import pytest
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -14,10 +11,11 @@ from opentelemetry.trace import StatusCode
 
 from app.infrastructure.llm import genai_telemetry, trace_store
 from app.infrastructure.observability import metrics
+from tests.fixtures import xiaox_model_gateway as upstream
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_model_gateway import gateway as gateway
+from tests.fixtures.xiaox_model_gateway import post
 from tests.test_application.test_xiaox_binding import make_binding
-from tests.test_application.test_xiaox_model_gateway import gateway as gateway
-from tests.test_application.test_xiaox_model_gateway import post
 
 
 @pytest.fixture
@@ -82,20 +80,9 @@ def test_real_loopback_http_transport_records_measured_phases(gateway, observed)
         def log_message(self, *_args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
-            route = replace(
-                app.state.xiaox_model_route, base_url=f"http://127.0.0.1:{server.server_port}/v1"
-            )
-            app.state.xiaox_model_route = route
-            binding.binding.metadata["runtime_config"] = route.runtime_identity()
-            app.state.xiaox_http_client_factory = None
-            assert post(client).status_code == 200
-        finally:
-            server.shutdown()
-            worker.join(timeout=5)
+    with upstream.loopback(app, binding, Upstream):
+        app.state.xiaox_http_client_factory = None
+        assert post(client).status_code == 200
     row = next(iter(binding.binding.metadata["model_requests"].values()))
     phases = row["observation"]["phases_ms"]
     assert all(
@@ -108,12 +95,9 @@ def test_read_timeout_is_error_trace_but_keeps_unknown_usage(gateway, observed):
     client, binding, calls, _, app = gateway
 
     def fail(request):
-        calls.append(request)
         raise httpx.ReadTimeout("password=must-not-be-exported", request=request)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(fail), **kwargs
-    )
+    upstream.mock(app, calls, fail)
     assert post(client).status_code == 502
     assert len(calls) == 1
     row = next(iter(binding.binding.metadata["model_requests"].values()))
@@ -173,34 +157,7 @@ def test_sql_binding_reopen_keeps_observation_on_original_task(gateway, observed
 @pytest.mark.asyncio
 async def test_cancelled_request_finishes_trace_without_replaying_unknown_usage(gateway, observed):
     _, binding, calls, _, app = gateway
-    started = anyio.Event()
-    cancellation = anyio.CancelScope()
-
-    async def provider(request):
-        calls.append(request)
-        started.set()
-        await anyio.sleep_forever()
-
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(provider), **kwargs
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app), base_url="http://runtime.test"
-    ) as client:
-
-        async def invoke():
-            with cancellation:
-                await client.post(
-                    "/api/agent-runtime/xiaox/responses",
-                    headers={"authorization": "Bearer model-secret"},
-                    json={"model": "local-agent", "input": "test"},
-                )
-
-        async with anyio.create_task_group() as requests:
-            requests.start_soon(invoke)
-            with anyio.fail_after(5):
-                await started.wait()
-            cancellation.cancel()
+    (cancellation,) = await upstream.cancel_after_dispatch(app, calls, 5)
     assert cancellation.cancelled_caught and len(calls) == 1
     row = next(iter(binding.binding.metadata["model_requests"].values()))
     assert row["state"] == "unknown" and row["observation"]["group_outcome"] == "cancelled"

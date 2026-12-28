@@ -33,9 +33,8 @@ def _configured_jobs() -> dict[str, EmployeeCronJob]:
         return {}
     tz = _facade()._timezone()
     now = datetime.now(tz)
-    automation_enabled = automatic_employee_runtime_enabled()
-    auto_enabled = automation_enabled and _facade()._auto_cron_enabled()
-    daily_enabled = automation_enabled and _facade()._truthy(
+    auto_enabled = _facade()._auto_cron_enabled()
+    daily_enabled = _facade()._truthy(
         os.environ.get("MODSTORE_DAILY_ORCHESTRATOR_ENABLED"), default=True
     )
     hour = _facade()._int_env("MODSTORE_DAILY_ORCHESTRATOR_HOUR", 8, minimum=0, maximum=23)
@@ -105,20 +104,14 @@ def _parse_manifest_schedule(manifest: dict[str, Any]) -> dict[str, Any] | None:
     timezone 省略时沿用宿主时区，显式非法 IANA 名称拒绝该包。
     未声明 schedule 或 enabled=false 返回 None。
     """
-    if not isinstance(manifest, dict):
-        return None
-    v2 = manifest.get("employee_config_v2")
-    if not isinstance(v2, dict):
-        return None
-    metadata = v2.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    schedule = metadata.get("schedule")
-    if not isinstance(schedule, dict):
-        return None
-    if not _facade()._truthy(schedule.get("enabled"), default=False):
-        return None
-    return schedule
+    schedule = manifest
+    for key in ("employee_config_v2", "metadata", "schedule"):
+        if not isinstance(schedule, dict):
+            return None
+        schedule = schedule.get(key)
+    if isinstance(schedule, dict) and _facade()._truthy(schedule.get("enabled"), default=False):
+        return schedule
+    return None
 
 
 def _job_from_manifest(

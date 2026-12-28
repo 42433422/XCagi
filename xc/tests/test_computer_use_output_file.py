@@ -108,7 +108,8 @@ def test_save_dialog_contract_requires_a_supported_full_path_field(monkeypatch, 
     assert files.supports_native_save_as() is supported
 
 
-def test_approved_save_as_publishes_only_a_fresh_verified_file(agent_setup, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True])
+def test_approved_save_as_publishes_only_a_fresh_verified_file(agent_setup, monkeypatch, busy):
     agent, _, actor = agent_setup
     monkeypatch.setattr(files, "supports_native_save_as", lambda: True)
     gui = FakeGui()
@@ -134,6 +135,13 @@ def test_approved_save_as_publishes_only_a_fresh_verified_file(agent_setup, monk
         assert key == "enter" and len(entered) == 1
         with entered[0].open("xb") as stream:
             stream.write(DATA)
+        if busy:
+            from unittest.mock import DEFAULT, Mock
+
+            locked = PermissionError("sharing violation")
+            locked.winerror = 32
+            reader = Mock(wraps=files._read_artifact, side_effect=[locked, DEFAULT])
+            monkeypatch.setattr(files, "_read_artifact", reader)
 
     monkeypatch.setattr(gui, "write", enter_path)
     monkeypatch.setattr(gui, "press", confirm_save)

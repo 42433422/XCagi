@@ -33,6 +33,28 @@ from tests.fixtures.result_verification import _passed, _receipt
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
 
 
+def _saved(*runs):
+    repository = InMemoryAgentRunRepository()
+    for run in runs:
+        repository.save(run)
+    return repository
+
+
+def _compare(repository, old, new):
+    return compare_selection_cohorts(
+        repository, new, baseline_run_ids=[old.run_id], candidate_run_ids=[new.run_id]
+    )
+
+
+def _record_events(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
+        lambda *args: events.append(args) or True,
+    )
+    return events
+
+
 def selected_run(monkeypatch, *, case_id="case-1", policy="policy-1", parent_message="Create A"):
     run, step, call, context = _receipt(output={"success": True, "id": 1})
     monkeypatch.setattr(
@@ -96,28 +118,18 @@ def selected_run(monkeypatch, *, case_id="case-1", policy="policy-1", parent_mes
             {
                 "candidate_id": "second",
                 "fingerprint": canonical_digest("selected-full-plan"),
-                "predictions": {
-                    "success_probability": {
-                        "value": 0.8,
-                        "source": "model",
-                        "scope": "verified_selected_revision_effects",
-                    },
-                    "cost_units": {
-                        "value": 10,
-                        "source": "host",
-                        "scope": "selected_revision_tool_calls",
-                    },
-                    "duration_ms": {
-                        "value": 3000,
-                        "source": "historical",
-                        "scope": "selected_revision_call_makespan",
-                    },
-                },
+
             },
         ],
     }
-    state = run.metadata["plan_selection"]
-    state["forecasts"] = {"second": state["evaluations"][1].pop("predictions")}
+    run.metadata["plan_selection"]["forecasts"] = {"second": {
+        name: {"value": value, "source": source, "scope": scope}
+        for name, value, source, scope in (
+            ("success_probability", 0.8, "model", "verified_selected_revision_effects"),
+            ("cost_units", 10, "host", "selected_revision_tool_calls"),
+            ("duration_ms", 3000, "historical", "selected_revision_call_makespan"),
+        )
+    }}
     seal(run)
     return run
 
@@ -253,11 +265,7 @@ def test_failed_selected_step_with_pending_successor_enters_learning_history(
     SQLAlchemyAgentRunRepository(session_factory=admission_sessions).save(run)
     repository = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
     stored = repository.get(run.run_id)
-    events = []
-    monkeypatch.setattr(
-        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
-        lambda *args: events.append(args) or True,
-    )
+    events = _record_events(monkeypatch)
     propose_selection_learning(repository, stored)
     candidate = stored.metadata["selection_learning"]
     assert candidate["source"]["success"] is False
@@ -494,9 +502,7 @@ def test_history_limits_the_original_sql_owner_window_before_filtering(monkeypat
     good, changed = selected_run(monkeypatch), selected_run(monkeypatch)
     changed.metadata["plan_selection"]["evaluation_context"]["environment_version"] = "different"
     seal(changed)
-    repository = InMemoryAgentRunRepository()
-    for run in (reference, good, changed):
-        repository.save(run)
+    repository = _saved(reference, good, changed)
     original, calls = repository.list_recent, []
 
     def tracked(**kwargs):
@@ -524,12 +530,8 @@ def test_paired_cohorts_read_original_sql_and_do_not_authorize_release(monkeypat
         old.metadata["plan_selection"]["goal_comparison_digest"]
         == new.metadata["plan_selection"]["goal_comparison_digest"]
     )
-    repository = InMemoryAgentRunRepository()
-    repository.save(old)
-    repository.save(new)
-    result = compare_selection_cohorts(
-        repository, new, baseline_run_ids=[old.run_id], candidate_run_ids=[new.run_id]
-    )
+    repository = _saved(old, new)
+    result = _compare(repository, old, new)
     assert result["success_rate_delta"] == 1
     assert result["labeled_pairs"] == 1
     assert result["release_authorized"] is False
@@ -538,22 +540,16 @@ def test_paired_cohorts_read_original_sql_and_do_not_authorize_release(monkeypat
     pending = selected_run(monkeypatch, policy="new")
     pending.status = "running"
     repository.save(pending)
-    result = compare_selection_cohorts(
-        repository, pending, baseline_run_ids=[old.run_id], candidate_run_ids=[pending.run_id]
-    )
+    result = _compare(repository, old, pending)
     assert result["success_rate_delta"] is None
     assert result["status"] == "incomplete"
 
 
 def test_changed_original_request_cannot_enter_a_matching_case_cohort(monkeypatch):
     old, new = selected_run(monkeypatch), selected_run(monkeypatch, parent_message="Delete A")
-    repository = InMemoryAgentRunRepository()
-    repository.save(old)
-    repository.save(new)
+    repository = _saved(old, new)
     with pytest.raises(SelectionFeedbackBlocked, match="selection_cohort_context_changed"):
-        compare_selection_cohorts(
-            repository, new, baseline_run_ids=[old.run_id], candidate_run_ids=[new.run_id]
-        )
+        _compare(repository, old, new)
     assert selection_history(repository, new)["outcomes"] == []
 
 
@@ -621,17 +617,10 @@ def test_natural_task_history_does_not_require_a_fictional_holdout_dataset(monke
             dataset_digest=None, case_id=None
         )
         seal(run)
-    repository = InMemoryAgentRunRepository()
-    repository.save(previous)
-    repository.save(reference)
+    repository = _saved(previous, reference)
     assert selection_history(repository, reference)["calibration"]["labeled"] == 1
     with pytest.raises(SelectionFeedbackBlocked, match="selection_cohort_context_incomplete"):
-        compare_selection_cohorts(
-            repository,
-            reference,
-            baseline_run_ids=[previous.run_id],
-            candidate_run_ids=[reference.run_id],
-        )
+        _compare(repository, previous, reference)
 
 
 @pytest.mark.parametrize(
@@ -642,20 +631,14 @@ def test_mismatched_frozen_cohort_context_is_blocked(monkeypatch, key):
     old, new = selected_run(monkeypatch), selected_run(monkeypatch)
     new.metadata["plan_selection"]["evaluation_context"][key] = "mismatch"
     seal(new)
-    repository = InMemoryAgentRunRepository()
-    repository.save(old)
-    repository.save(new)
+    repository = _saved(old, new)
     with pytest.raises(SelectionFeedbackBlocked, match="selection_cohort_context_changed"):
-        compare_selection_cohorts(
-            repository, new, baseline_run_ids=[old.run_id], candidate_run_ids=[new.run_id]
-        )
+        _compare(repository, old, new)
 
 
 def test_missing_duplicate_and_cross_scope_cohorts_are_blocked(monkeypatch):
     old, new = selected_run(monkeypatch), selected_run(monkeypatch)
-    repository = InMemoryAgentRunRepository()
-    repository.save(old)
-    repository.save(new)
+    repository = _saved(old, new)
     with pytest.raises(SelectionFeedbackBlocked, match="selection_cohort_invalid"):
         compare_selection_cohorts(
             repository,
@@ -671,9 +654,7 @@ def test_missing_duplicate_and_cross_scope_cohorts_are_blocked(monkeypatch):
     foreign.user_id = "other-owner"
     repository.save(foreign)
     with pytest.raises(SelectionFeedbackBlocked, match="selection_cohort_scope_changed"):
-        compare_selection_cohorts(
-            repository, new, baseline_run_ids=[foreign.run_id], candidate_run_ids=[new.run_id]
-        )
+        _compare(repository, foreign, new)
 
 
 def test_learning_candidate_ignores_forged_approval_and_keeps_original_governance(monkeypatch):
@@ -743,12 +724,7 @@ def test_oversized_forecast_does_not_abort_first_commit(monkeypatch, factory):
 
 def test_auto_proposal_uses_committed_receipts_and_deduplicates_acks(monkeypatch):
     run = selected_run(monkeypatch)
-    repository, events = InMemoryAgentRunRepository(), []
-    repository.save(run)
-    monkeypatch.setattr(
-        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
-        lambda *args: events.append(args) or True,
-    )
+    repository, events = _saved(run), _record_events(monkeypatch)
     propose_selection_learning(repository, run)
     propose_selection_learning(repository, run)
     assert len(events) == 1
@@ -769,12 +745,7 @@ def test_uncommitted_success_and_changed_selection_do_not_publish(monkeypatch):
     run = selected_run(monkeypatch)
     stored = copy.deepcopy(run)
     stored.status = "running"
-    repository, events = InMemoryAgentRunRepository(), []
-    repository.save(stored)
-    monkeypatch.setattr(
-        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
-        lambda *args: events.append(args) or True,
-    )
+    repository, events = _saved(stored), _record_events(monkeypatch)
     propose_selection_learning(repository, run)
     assert run.metadata["selection_learning"]["blocked_reason"] == "selection_outcome_pending"
     stored.status = "completed"
@@ -786,8 +757,8 @@ def test_uncommitted_success_and_changed_selection_do_not_publish(monkeypatch):
 
 
 def test_bus_unavailable_preserves_retryable_observation_without_training(monkeypatch):
-    run, repository = selected_run(monkeypatch), InMemoryAgentRunRepository()
-    repository.save(run)
+    run = selected_run(monkeypatch)
+    repository = _saved(run)
     monkeypatch.setattr(
         "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime", lambda *args: False
     )
@@ -798,8 +769,6 @@ def test_bus_unavailable_preserves_retryable_observation_without_training(monkey
 
 
 def test_runs_without_selection_do_not_enter_the_new_feedback_projection():
-    from app.application.agent_orchestrator.run_models import AgentRun
-
     run = AgentRun(user_id="9", message="ordinary task")
     assert selection_learning_candidate(run) == {}
     assert selection_learning_metadata(run) == {}

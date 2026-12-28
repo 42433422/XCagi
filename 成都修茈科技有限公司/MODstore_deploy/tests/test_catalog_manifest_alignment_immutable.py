@@ -14,7 +14,6 @@ import pytest
 from modstore_server.catalog_store import package_manifest_alignment_errors
 from modstore_server.employee_config_v2 import validate_v2_config
 from modstore_server.host_foundation_pack import is_host_foundation_pack
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 @pytest.mark.parametrize("entry", ["manifest.json", "employee-pack/manifest.json"])

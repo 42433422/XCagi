@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from xcagi_core import employee_cron_admission
+
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_pending_state,
@@ -230,12 +232,13 @@ def _apply_job_outcome(
     job.last_run_at = finished
     job.last_duration_ms = duration_ms
     pending = execution_result_pending_state(result or {})
+    job.retry_count = 0
+    job.next_retry_at = None
     job.pending_execution = {}
     if pending:
         job.last_status = pending
         job.last_error = "原任务尚未完成或结果待核对，请处理原任务，不可重新派发。"
-        job.retry_count = 0
-        job.next_retry_at = job.next_run_at = None
+        job.next_run_at = None
         job.pending_execution = {"execution_state": pending}
         for envelope in execution_result_envelopes(result or {}):
             for key in ("run_id", "agent_run_id", "task_id", "execution_id"):
@@ -246,8 +249,6 @@ def _apply_job_outcome(
         job.success_count += 1
         job.last_status = "success"
         job.last_error = ""
-        job.retry_count = 0
-        job.next_retry_at = None
         _facade()._last_error = ""
     else:
         job.failure_count += 1
@@ -257,13 +258,9 @@ def _apply_job_outcome(
             _facade()._is_non_retryable_configuration_error(job.last_error)
         ):
             job.last_status = "blocked_config"
-            job.retry_count = 0
-            job.next_retry_at = None
             logger.warning("employee cron job blocked by configuration job_id=%s", job.job_id)
         else:
             job.last_status = "failed"
-            job.retry_count = 0
-            job.next_retry_at = None
     if not pending and job.enabled:
         try:
             tz = ZoneInfo(job.timezone or "UTC")
@@ -452,13 +449,14 @@ def _automatic_tick(job, configured, original_due, repository, dependencies, can
     with _facade()._lock:
         current = _facade()._jobs.get(job.job_id)
         active = _tick_still_active(configured, original_due)
+        complete, admitted, retries, delay = employee_cron_admission(
+            active, discovery_failed, unaccounted, bool(receipts), configured.retry_count
+        )
         if active:
-            if discovery_failed or unaccounted:
+            current.retry_count = retries
+            if delay:
                 current.next_run_at = slot
-                current.retry_count = min(current.retry_count + 1, 6)
-                current.next_retry_at = now.astimezone(UTC) + timedelta(
-                    seconds=min(300, 15 * 2 ** (current.retry_count - 1))
-                )
+                current.next_retry_at = now.astimezone(UTC) + timedelta(seconds=delay)
                 current.last_error = (
                     "正在等待前置任务的原轮次回执。若前置任务已完成，请用原账号核对该次执行。"
                     if dependency_pending
@@ -469,24 +467,17 @@ def _automatic_tick(job, configured, original_due, repository, dependencies, can
                 current.next_run_at = elapsed if elapsed > slot else _facade()._next_daily_run(
                     now, job.hour, job.minute, job.weekdays, job.monthdays
                 )
-                current.retry_count = 0
                 current.next_retry_at = None
                 current.last_error = ""
         snapshot = (current or configured).to_dict()
     return {
-        "success": (
-            active
-            and bool(receipts)
-            and not discovery_failed
-            and not unaccounted
-            and all(row.get("success") is True for row in receipts)
-        ),
+        "success": admitted and all(row.get("success") is True for row in receipts),
         "scheduled_for": slot.astimezone(UTC).isoformat(),
         "discovery_audit": discovery_audit,
         "scoped_audit_unavailable": audit_unavailable,
         "routing_audit": routing_audit,
-        "admission_complete": active and not discovery_failed and not unaccounted,
-        "admitted": active and bool(receipts) and not discovery_failed and not unaccounted,
+        "admission_complete": complete,
+        "admitted": admitted,
         **({"error_code": "employee_cron_registration_required"}
            if not contexts and not discovery_failed else {}),
         "job": snapshot,

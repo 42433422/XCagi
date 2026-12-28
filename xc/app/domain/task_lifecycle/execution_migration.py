@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from xcagi_core import migration_impact, migration_repair_sources
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.hierarchy import MAX_NODES, MAX_REVISIONS, HierarchyRevision, NodeId
@@ -20,7 +21,7 @@ Reference = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[^\s\x
 _REFERENCE = TypeAdapter(Reference)
 _NODE_ID = TypeAdapter(NodeId)
 _PHASE_FIELDS = frozenset(
-    {"state", "reason_code", "created_at", "updated_at", "committed_generation"}
+    {"state", "reason_code", "created_at", "updated_at", "committed_generation", "contract_digest"}
 )
 _CALL_FIELDS = (
     "fingerprint",
@@ -92,13 +93,21 @@ def _proposal(proposal: dict[str, Any]) -> dict[str, Any]:
         raise MigrationError("migration_invalid", "迁移提案不符合原层级计划合同") from exc
 
 
-def plan_migration_id(run_id: str, proposal: dict[str, Any]) -> str:
-    """Stable across retries and grant generations for this original intent."""
+def _request_id(run_id, proposal, *, normalized):
+    """Hash only validated proposals, retaining the original identity across grants."""
     try:
         _REFERENCE.validate_python(run_id, strict=True)
     except ValidationError as exc:
         raise MigrationError("migration_invalid", "迁移必须绑定原任务标识") from exc
-    return "migration_" + _digest({"run_id": run_id, "proposal": _proposal(proposal)})
+    return "migration_" + _digest({"run_id": run_id, "proposal": proposal if normalized else _proposal(proposal)})
+
+
+def plan_migration_id(run_id: str, proposal: dict[str, Any]) -> str:
+    return _request_id(run_id, proposal, normalized=False)
+
+
+def _contract_digest(entry):
+    return _digest({k: v for k, v in entry.items() if k not in _PHASE_FIELDS})
 
 
 def _plan_nodes(plan: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -117,67 +126,6 @@ def _plan_nodes(plan: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     except ValidationError as exc:
         raise MigrationError("migration_invalid", "迁移计划节点标识无效") from exc
     return nodes
-
-
-def _affected(
-    previous_plan: dict[str, Any] | None, next_plan: dict[str, Any]
-) -> tuple[list[str], list[str], dict[str, str | None]]:
-    old, new = _plan_nodes(previous_plan), _plan_nodes(next_plan)
-    old_dependencies = (previous_plan or {}).get("execution_dependencies", {})
-    new_dependencies = next_plan.get("execution_dependencies", {})
-    if not isinstance(old_dependencies, dict) or not isinstance(new_dependencies, dict):
-        _reject("迁移计划缺少有效执行依赖")
-    nodes = old.keys() | new.keys()
-    direct = {key for key in nodes if old.get(key) != new.get(key)}
-    affected = direct | {
-        key for key in nodes if old_dependencies.get(key, []) != new_dependencies.get(key, [])
-    }
-    # A changed ancestor can alter the execution envelope of its descendants.
-    # Ancestors added later only for aggregate invalidation do not freeze siblings.
-    descendants = set(direct)
-    for _ in range(MAX_NODES + 1):
-        expanded = descendants | {
-            key
-            for tree in (old, new)
-            for key, node in tree.items()
-            if node.get("parent_node_id") in descendants
-        }
-        if expanded == descendants:
-            break
-        descendants = expanded
-    affected |= descendants
-    for dependencies in (old_dependencies, new_dependencies):
-        if any(
-            key not in nodes
-            or not isinstance(values, list)
-            or any(not isinstance(value, str) or value not in nodes for value in values)
-            for key, values in dependencies.items()
-        ):
-            _reject("迁移计划存在无效依赖引用")
-    # Include consumers of changed evidence, including dependencies removed by the
-    # new plan. Topology validity remains the existing hierarchy validator's job.
-    for _ in range(MAX_NODES + 1):
-        expanded = affected | {
-            key
-            for dependencies in (old_dependencies, new_dependencies)
-            for key, values in dependencies.items()
-            if affected.intersection(values)
-        }
-        if expanded == affected:
-            break
-        affected = expanded
-    for _ in range(MAX_NODES + 1):
-        expanded = affected | {
-            node["parent_node_id"]
-            for tree in (old, new)
-            for key, node in tree.items()
-            if key in affected and node.get("parent_node_id") in nodes
-        }
-        if expanded == affected:
-            break
-        affected = expanded
-    mapping = {key: key if key in new else None for key in sorted(old)}
-    return sorted(affected), sorted((old.keys() & new.keys()) - affected), mapping
 
 
 def _call_digests(calls: dict[str, dict[str, Any]]) -> dict[str, str]:
@@ -234,8 +182,7 @@ def prepare_plan_migration(
 ) -> dict[str, Any]:
     """Describe an already validated revision; neither save nor activate it."""
     normalized = _proposal(proposal)
-    _plan_nodes(previous_plan)
-    _plan_nodes(next_plan)
+    old, new = _plan_nodes(previous_plan), _plan_nodes(next_plan)
     source_version = 0 if previous_plan is None else previous_plan["version"]
     if (
         normalized["expected_version"] != source_version
@@ -250,12 +197,19 @@ def prepare_plan_migration(
             _reject("迁移计划的原任务或目标绑定不一致")
     if constraints is not None and not isinstance(constraints, dict):
         _reject("迁移约束必须来自原任务状态")
-    affected, inherited, mapping = _affected(previous_plan, next_plan)
+    before = (previous_plan or {}).get("execution_dependencies", {})
+    after = next_plan.get("execution_dependencies", {})
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        _reject("迁移计划缺少有效执行依赖")
+    try:
+        affected, inherited, mapping = migration_impact(old, new, before, after)
+    except ValueError as exc:
+        raise MigrationError("migration_invalid", str(exc)) from exc
     entry = {
         "version": 1,
         "kind": "plan_revision",
         "state": "prepared",
-        "migration_id": plan_migration_id(run_id, normalized),
+        "migration_id": _request_id(run_id, normalized, normalized=True),
         "run_id": run_id,
         "generation": generation,
         "identity_digest": identity_digest,
@@ -273,9 +227,7 @@ def prepare_plan_migration(
         "constraints_digest": _digest({} if constraints is None else constraints),
         "freeze_unbound": previous_plan is None,
     }
-    entry["contract_digest"] = _digest(
-        {key: value for key, value in entry.items() if key not in _PHASE_FIELDS}
-    )
+    entry["contract_digest"] = _contract_digest(entry)
     validate_plan_migration(entry)
     return entry
 
@@ -292,24 +244,22 @@ def validate_plan_migration(entry: dict[str, Any]) -> None:
     if (
         entry["proposal"] != proposal
         or parsed.proposal_digest != _digest(proposal)
-        or parsed.migration_id != plan_migration_id(parsed.run_id, proposal)
+        or parsed.migration_id != _request_id(parsed.run_id, proposal, normalized=True)
         or parsed.source_plan_version != parsed.proposal.expected_version
         or parsed.target_plan_version != parsed.source_plan_version + 1
         or parsed.freeze_unbound != (parsed.source_plan_version == 0)
         or (parsed.freeze_unbound and parsed.source_plan_digest != _digest(None))
     ):
         _reject("迁移提案与原身份或计划版本不一致")
-    if parsed.affected_node_ids != sorted(
-        set(parsed.affected_node_ids)
-    ) or parsed.inherited_node_ids != sorted(set(parsed.inherited_node_ids)):
+    affected, inherited = parsed.affected_node_ids, parsed.inherited_node_ids
+    mapping = parsed.node_mapping
+    if any(ids != sorted(set(ids)) for ids in (affected, inherited)):
         _reject("迁移节点集合必须唯一且规范化")
     if (
-        any(target not in (None, source) for source, target in parsed.node_mapping.items())
-        or any(
-            parsed.node_mapping.get(key) != key or key in parsed.affected_node_ids
-            for key in parsed.inherited_node_ids
-        )
-        or (parsed.freeze_unbound and (parsed.node_mapping or parsed.inherited_node_ids))
+        any(target not in (None, source) for source, target in mapping.items())
+        or not set(affected).isdisjoint(inherited)
+        or any(mapping.get(key) != key for key in inherited)
+        or (parsed.freeze_unbound and (mapping or inherited))
     ):
         _reject("迁移成果继承映射无效")
     for name in ("created_at", "updated_at"):
@@ -324,10 +274,7 @@ def validate_plan_migration(entry: dict[str, Any]) -> None:
         _reject("迁移原因字段无效")
     if "committed_generation" in entry and type(entry["committed_generation"]) is not int:
         _reject("迁移提交代次无效")
-    immutable = {
-        key: value for key, value in entry.items() if key not in _PHASE_FIELDS | {"contract_digest"}
-    }
-    if parsed.contract_digest != _digest(immutable):
+    if parsed.contract_digest != _contract_digest(entry):
         _reject("迁移不可变合同摘要不匹配")
 
 
@@ -358,38 +305,4 @@ def no_effect_repair_sources(rows: list[dict[str, Any]]) -> set[str]:
     """
     from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 
-    sources: set[str] = set()
-    for row in rows:
-        receipt = row.get("receipt") or {}
-        if not isinstance(receipt, dict):
-            continue
-        node, version = row.get("goal_node_id"), row.get("hierarchy_plan_version")
-        child, task = row.get("child_run_id"), row.get("child_task_id")
-        if (
-            not isinstance(child, str)
-            or not child
-            or any(not isinstance(value, str) or not value for value in (node, task))
-            or type(version) is not int
-            or version < 1
-            or row.get("state") != "failed"
-            or receipt.get("status") != "failed"
-            or receipt.get("success") is not False
-            or receipt.get("verified") is True
-            or receipt.get("definitive_failure") is not True
-            or receipt.get("artifacts")
-            or receipt.get("run_id") != child
-            or receipt.get("task_id") != task
-            or not execution_result_proven_not_executed(receipt)
-        ):
-            continue
-        if any(
-            isinstance(target.get("repair_source_node_ids"), list)
-            and node in target["repair_source_node_ids"]
-            and target.get("goal_node_id") not in (None, "", node)
-            and target.get("child_run_id") not in (None, "", child)
-            and type(target.get("hierarchy_plan_version")) is int
-            and target["hierarchy_plan_version"] > version
-            for target in rows
-        ):
-            sources.add(child)
-    return sources
+    return migration_repair_sources(rows, execution_result_proven_not_executed)

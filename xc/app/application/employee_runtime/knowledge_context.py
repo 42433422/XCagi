@@ -9,10 +9,11 @@ deterministic offline fallback.
 from __future__ import annotations
 
 import logging
-import math
 import re
 from pathlib import Path
 from typing import Any
+
+from xcagi_core import rank_knowledge
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -26,8 +27,6 @@ _MAX_FILE_BYTES = 300_000
 _MAX_FILES = 24
 _SUFFIXES = frozenset({".md", ".txt"})
 _SECTION_SPLIT = re.compile(r"(?m)^(?=#{1,3}\s)")
-_ASCII_TOKEN = re.compile(r"[a-z0-9_]+")
-_CJK = re.compile(r"[\u4e00-\u9fff]+")
 _QUERY_STOPWORDS = frozenset(
     {
         "下列", "各项", "关于", "正确", "错误", "的有", "应当", "属于",
@@ -53,17 +52,6 @@ def knowledge_settings(manifest: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         top_k = 4
     return {"datasets": [str(x) for x in datasets], "pack_dir": pack_dir, "top_k": top_k}
-
-
-def _query_tokens(text: str) -> set[str]:
-    lowered = str(text or "").lower()
-    tokens = set(_ASCII_TOKEN.findall(lowered))
-    for run in _CJK.findall(lowered):
-        if len(run) == 1:
-            tokens.add(run)
-        else:
-            tokens.update(run[i : i + 2] for i in range(len(run) - 1))
-    return tokens
 
 
 def _dataset_sections(
@@ -131,36 +119,10 @@ def _pack_sections(employee_id: str, pack_dir: str) -> list[dict[str, str]]:
 
 
 def _rank_sections(sections: list[dict[str, str]], query: str, top_k: int) -> list[dict[str, str]]:
-    tokens = _query_tokens(query[:_MAX_QUERY_CHARS]) - _QUERY_STOPWORDS
-    if not tokens or not sections:
-        return []
-    section_tokens = []
-    heading_tokens = []
-    for item in sections:
-        text = item["text"]
-        heading = text.splitlines()[0] if text else ""
-        section_tokens.append(_query_tokens(text))
-        heading_tokens.append(_query_tokens(heading))
-    total = len(sections)
-    idf: dict[str, float] = {}
-    for token in tokens:
-        df = sum(1 for bag in section_tokens if token in bag)
-        if df:
-            idf[token] = math.log(1.0 + total / (1.0 + df))
-    scored: list[tuple[float, int]] = []
-    for index, bag in enumerate(section_tokens):
-        heading_bag = heading_tokens[index]
-        score = 0.0
-        for token, weight in idf.items():
-            if token in heading_bag:
-                score += weight * 4.0
-            elif token in bag:
-                score += weight
-        if score > 0:
-            length_norm = 1.0 + 0.003 * max(0, len(bag) - 40)
-            scored.append((score / length_norm, index))
-    scored.sort(key=lambda row: (-row[0], row[1]))
-    return [sections[index] for _, index in scored[:top_k]]
+    ranked = rank_knowledge(
+        query[:_MAX_QUERY_CHARS].lower(), _QUERY_STOPWORDS, (row["text"].lower() for row in sections)
+    )
+    return [sections[index] for index in ranked[:top_k]]
 
 
 def _format_context(sections: list[dict[str, str]]) -> str:

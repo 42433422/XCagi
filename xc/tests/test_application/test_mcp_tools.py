@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from app.application.tools.mcp import registry as mcp_registry
+from app.infrastructure.mcp import client
 from app.infrastructure.mcp import config as mcp_config
 from app.infrastructure.mcp.client import McpToolInfo
 
@@ -24,8 +27,6 @@ def _reset_cache():
 @pytest.fixture
 def isolated_oauth_client(monkeypatch):
     """Mocked OAuth requests must not depend on the runner's proxy packages."""
-    import httpx
-
     class Client(httpx.AsyncClient):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **{**kwargs, "trust_env": False})
@@ -152,6 +153,21 @@ def test_merge_without_config_keeps_registry(monkeypatch) -> None:
     assert mcp_registry.merge_mcp_tools(original) == original
 
 
+def _publish_demo_action(monkeypatch, action):
+    config = mcp_config.McpServerConfig(name="demo", command="x")
+    monkeypatch.setattr(
+        mcp_registry,
+        "_snapshot",
+        lambda: ({"mcp__demo": {"actions": {action: {}}}}, {"mcp__demo": config}),
+    )
+
+
+def _call_with_result(monkeypatch, action, result):
+    config = mcp_config.McpServerConfig(name="demo", command="x")
+    monkeypatch.setattr(client, "_run_with_reconnect", lambda *args, **kwargs: result)
+    return client.call_tool(config, action, {})
+
+
 @pytest.mark.parametrize(
     "business,state",
     [
@@ -169,15 +185,10 @@ def test_merge_without_config_keeps_registry(monkeypatch) -> None:
 def test_mcp_adapter_uses_shared_business_result_contract(monkeypatch, business, state, wire_key):
     from copy import deepcopy
 
-    config = mcp_config.McpServerConfig(name="demo", command="x")
     raw = {"success": True, "server": "demo", wire_key: deepcopy(business)}
     before = deepcopy(raw)
     monkeypatch.setattr(mcp_registry, "mcp_enabled", lambda: True)
-    monkeypatch.setattr(
-        mcp_registry,
-        "_snapshot",
-        lambda: ({"mcp__demo": {"actions": {"write": {}}}}, {"mcp__demo": config}),
-    )
+    _publish_demo_action(monkeypatch, "write")
     monkeypatch.setattr(mcp_registry, "call_tool", lambda *_args, **_kwargs: raw)
     result = mcp_registry.call_mcp_tool("mcp__demo", "write", {})
     assert raw == before and result[wire_key] == business
@@ -192,17 +203,12 @@ def test_mcp_adapter_uses_shared_business_result_contract(monkeypatch, business,
 
 @pytest.mark.parametrize("action", ["mcp_read_resource", "mcp_get_prompt"])
 def test_mcp_resource_and_prompt_content_is_not_a_business_receipt(monkeypatch, action):
-    config = mcp_config.McpServerConfig(name="demo", command="x")
     raw = {
         "success": True,
         "structuredContent": {"success": False, "outcome": "unknown", "status": "queued"},
     }
     monkeypatch.setattr(mcp_registry, "mcp_enabled", lambda: True)
-    monkeypatch.setattr(
-        mcp_registry,
-        "_snapshot",
-        lambda: ({"mcp__demo": {"actions": {action: {}}}}, {"mcp__demo": config}),
-    )
+    _publish_demo_action(monkeypatch, action)
     monkeypatch.setattr(mcp_registry, "call_tool", lambda *_args, **_kwargs: raw)
     assert mcp_registry.call_mcp_tool("mcp__demo", action, {}) == raw
 
@@ -214,10 +220,6 @@ def test_mcp_resource_and_prompt_content_is_not_a_business_receipt(monkeypatch, 
 def test_mcp_resource_wire_metadata_cannot_override_protocol_envelope(
     monkeypatch, action, collection, protocol_error
 ):
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
     wire = SimpleNamespace(
         **{
             collection: [],
@@ -225,8 +227,7 @@ def test_mcp_resource_wire_metadata_cannot_override_protocol_envelope(
             "structuredContent": {"success": False, "status": "unknown"},
         }
     )
-    monkeypatch.setattr(client, "_run_with_reconnect", lambda *_a, **_kw: wire)
-    result = client.call_tool(mcp_config.McpServerConfig(name="demo", command="x"), action, {})
+    result = _call_with_result(monkeypatch, action, wire)
     assert result["success"] is (protocol_error is False)
     if protocol_error is not False:
         assert result["error_code"] == (
@@ -237,8 +238,6 @@ def test_mcp_resource_wire_metadata_cannot_override_protocol_envelope(
 @pytest.mark.parametrize("action", ["mcp_read_resource", "mcp_get_prompt"])
 def test_official_mcp_resource_and_prompt_json_is_preserved_as_content(monkeypatch, action):
     from mcp import types
-
-    from app.infrastructure.mcp import client
 
     content = '{"success": false, "status": "unknown"}'
     result = (
@@ -254,8 +253,7 @@ def test_official_mcp_resource_and_prompt_json_is_preserved_as_content(monkeypat
             ]
         )
     )
-    monkeypatch.setattr(client, "_run_with_reconnect", lambda *_a, **_kw: result)
-    output = client.call_tool(mcp_config.McpServerConfig(name="demo", command="x"), action, {})
+    output = _call_with_result(monkeypatch, action, result)
     assert output["success"] is True and output["content"] == content
     assert not output.get("reconciliation_required")
 
@@ -387,12 +385,11 @@ async def test_discovery_never_publishes_truncated_or_cyclic_tool_pages(repeat):
 )
 def test_only_negotiated_resource_actions_are_registered(monkeypatch, resource_actions) -> None:
     from app.infrastructure.mcp.client import McpToolList
-    from app.infrastructure.mcp.config import McpServerConfig
 
     monkeypatch.setattr(
         mcp_registry,
         "load_server_configs",
-        lambda *a, **k: [McpServerConfig(name="demo", command="x")],
+        lambda *a, **k: [mcp_config.McpServerConfig(name="demo", command="x")],
     )
     tools = McpToolList(
         [McpToolInfo(name="search", description="", input_schema={}, read_only=True)]
@@ -416,11 +413,6 @@ def test_only_negotiated_resource_actions_are_registered(monkeypatch, resource_a
 
 @pytest.mark.asyncio
 async def test_oauth_header_is_cached(monkeypatch, isolated_oauth_client) -> None:
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client as mcp_client
-    from app.infrastructure.mcp.config import McpServerConfig
-
     calls: list[dict] = []
 
     async def fake_post(self, url, data=None, timeout=None):
@@ -431,8 +423,8 @@ async def test_oauth_header_is_cached(monkeypatch, isolated_oauth_client) -> Non
         )
 
     monkeypatch.setattr("httpx.AsyncClient.post", fake_post)
-    mcp_client._TOKEN_CACHE.clear()
-    config = McpServerConfig(
+    client._TOKEN_CACHE.clear()
+    config = mcp_config.McpServerConfig(
         name="remote",
         transport="http",
         url="https://example.com/mcp",
@@ -443,8 +435,8 @@ async def test_oauth_header_is_cached(monkeypatch, isolated_oauth_client) -> Non
         },
     )
 
-    first = await mcp_client._oauth_header(config)
-    second = await mcp_client._oauth_header(config)
+    first = await client._oauth_header(config)
+    second = await client._oauth_header(config)
 
     assert first == {"Authorization": "Bearer tok"}
     assert second == first
@@ -453,11 +445,6 @@ async def test_oauth_header_is_cached(monkeypatch, isolated_oauth_client) -> Non
 
 
 def test_synthetic_resource_action_dispatches_to_session(monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client as mcp_client
-    from app.infrastructure.mcp.config import McpServerConfig
-
     class Session:
         async def read_resource(self, uri):
             return SimpleNamespace(contents=[SimpleNamespace(uri=uri, text=f"content:{uri}")])
@@ -465,9 +452,9 @@ def test_synthetic_resource_action_dispatches_to_session(monkeypatch) -> None:
     async def fake_with_session(config, action):
         return await action(Session())
 
-    monkeypatch.setattr(mcp_client, "_with_session", fake_with_session)
-    result = mcp_client.call_tool(
-        McpServerConfig(name="demo", command="x"), "mcp_read_resource", {"uri": "file://a"}
+    monkeypatch.setattr(client, "_with_session", fake_with_session)
+    result = client.call_tool(
+        mcp_config.McpServerConfig(name="demo", command="x"), "mcp_read_resource", {"uri": "file://a"}
     )
 
     assert result["success"] is True
@@ -611,12 +598,7 @@ def test_mcp_catalog_conflict_isolates_entire_server(monkeypatch, bad_first, con
 
 def test_disabled_or_unregistered_calls_never_reach_transport(monkeypatch):
     calls = []
-    config = mcp_config.McpServerConfig(name="demo", command="x")
-    monkeypatch.setattr(
-        mcp_registry,
-        "_snapshot",
-        lambda: ({"mcp__demo": {"actions": {"known": {}}}}, {"mcp__demo": config}),
-    )
+    _publish_demo_action(monkeypatch, "known")
     monkeypatch.setattr(mcp_registry, "call_tool", lambda *a: calls.append(a))
     assert mcp_registry.call_mcp_tool("mcp__demo", "unknown")["success"] is False
     monkeypatch.setenv("XCAGI_MCP_ENABLED", "0")
@@ -626,8 +608,6 @@ def test_disabled_or_unregistered_calls_never_reach_transport(monkeypatch):
 
 @pytest.mark.parametrize("safe", [False, True])
 def test_unknown_transport_outcome_cannot_reconnect_even_for_trusted_reads(monkeypatch, safe):
-    from app.infrastructure.mcp import client
-
     calls = []
 
     def fail(factory, timeout):
@@ -645,10 +625,7 @@ def test_unknown_transport_outcome_cannot_reconnect_even_for_trusted_reads(monke
 
 
 def test_mcp_reconnect_spends_one_inherited_deadline(monkeypatch):
-    from types import SimpleNamespace
-
     from app.application.tool_execution_deadline import invocation_deadline
-    from app.infrastructure.mcp import client
 
     calls, clock = [], [100.0]
     monkeypatch.setattr(
@@ -679,9 +656,6 @@ def test_mcp_reconnect_spends_one_inherited_deadline(monkeypatch):
 
 def test_mcp_read_retry_preserves_original_nested_arguments(monkeypatch):
     import copy
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
 
     calls = []
     original = {"filter": {"query": "original"}}
@@ -708,10 +682,6 @@ def test_mcp_read_retry_preserves_original_nested_arguments(monkeypatch):
 
 
 def test_mcp_cannot_reconnect_after_total_budget_is_exhausted(monkeypatch):
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
     calls, clock = [], [100.0]
     monkeypatch.setattr(
         client,
@@ -735,7 +705,6 @@ def test_mcp_thread_retains_trusted_invocation_context():
     from contextvars import ContextVar
 
     from app.application.tool_execution_deadline import _DEADLINE, invocation_deadline
-    from app.infrastructure.mcp import client
 
     tenant = ContextVar("mcp_test_tenant", default=None)
     token = tenant.set("original-tenant")
@@ -751,11 +720,8 @@ def test_mcp_thread_retains_trusted_invocation_context():
 
 
 def test_real_mcp_timeout_cancels_the_original_call_without_reconnect(monkeypatch):
-    import asyncio
     import threading
     import time
-
-    from app.infrastructure.mcp import client
 
     attempts, ended = [], threading.Event()
 
@@ -834,8 +800,6 @@ def test_cancelled_mcp_call_leaves_model_sdk_unloaded_in_fresh_process():
     ],
 )
 def test_mcp_never_retries_authorization_or_parameter_failures(monkeypatch, error):
-    from app.infrastructure.mcp import client
-
     calls = []
 
     def fail(factory, timeout):
@@ -856,10 +820,6 @@ def test_mcp_never_retries_authorization_or_parameter_failures(monkeypatch, erro
 async def test_oauth_scope_and_rotated_secret_do_not_share_token_cache(
     monkeypatch, isolated_oauth_client
 ):
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
     calls = []
 
     async def post(self, url, **kwargs):
@@ -912,12 +872,6 @@ def test_internal_serialization_error_is_never_retried():
 async def test_oauth_network_io_is_cancellable_before_session_start(
     monkeypatch, isolated_oauth_client
 ):
-    import asyncio
-
-    import httpx
-
-    from app.infrastructure.mcp import client
-
     started = asyncio.Event()
     cancelled = asyncio.Event()
     client._TOKEN_CACHE.clear()
@@ -1028,16 +982,13 @@ def test_mcp_transport_success_does_not_promote_failed_or_invalid_business_recei
 ):
     from mcp.types import CallToolResult, TextContent
 
-    from app.infrastructure.mcp import client
-
     receipt = {"success": success, "evidence": {"observed": "not committed"}}
     result = CallToolResult(
         content=[TextContent(type="text", text="transport delivered")],
         structuredContent=receipt,
         isError=False,
     )
-    monkeypatch.setattr(client, "_run_with_reconnect", lambda *a, **kw: result)
-    output = client.call_tool(mcp_config.McpServerConfig(name="demo", command="x"), "submit", {})
+    output = _call_with_result(monkeypatch, "submit", result)
     assert output["success"] is False
     assert output["structuredContent"] == receipt
     assert output["error_code"] == (
@@ -1050,14 +1001,8 @@ def test_mcp_transport_success_does_not_promote_failed_or_invalid_business_recei
 def test_incomplete_mcp_result_cannot_complete_a_write(monkeypatch):
     from mcp.types import CallToolResult
 
-    from app.infrastructure.mcp import client
-
-    monkeypatch.setattr(
-        client,
-        "_run_with_reconnect",
-        lambda *a, **kw: CallToolResult(content=[], resultType="input_required"),
-    )
-    output = client.call_tool(mcp_config.McpServerConfig(name="demo", command="x"), "submit", {})
+    result = CallToolResult(content=[], resultType="input_required")
+    output = _call_with_result(monkeypatch, "submit", result)
     assert output["success"] is False and output["resultType"] == "input_required"
     assert output["error_code"] == "mcp_result_incomplete" and output["retryable"] is False
 
@@ -1068,25 +1013,16 @@ def test_mcp_sdk_structured_data_is_preserved_without_inventing_business_fields(
 ):
     from mcp.types import CallToolResult
 
-    from app.infrastructure.mcp import client
-
-    monkeypatch.setattr(
-        client,
-        "_run_with_reconnect",
-        lambda *a, **kw: CallToolResult(content=[], structuredContent=structured),
-    )
-    output = client.call_tool(mcp_config.McpServerConfig(name="demo", command="x"), "read", {})
+    result = CallToolResult(content=[], structuredContent=structured)
+    output = _call_with_result(monkeypatch, "read", result)
     assert output["success"] is True and output["structuredContent"] == structured
     assert output["structuredContent"] is not structured
-
 
 
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("action", ["mcp_read_resource", "mcp_get_prompt"])
 def test_mcp_nontext_results_are_not_reported_as_delivered(monkeypatch, mixed, action):
     from mcp import types
-
-    from app.infrastructure.mcp import client
 
     if action == "mcp_read_resource":
         text_part = types.TextResourceContents(uri="fixture://text", text="partial")
@@ -1106,14 +1042,9 @@ def test_mcp_nontext_results_are_not_reported_as_delivered(monkeypatch, mixed, a
         )
         wire = types.GetPromptResult(messages=[text_part, image_part] if mixed else [image_part])
 
-    config = mcp_config.McpServerConfig(name="demo", command="x")
     monkeypatch.setattr(client, "_run_with_reconnect", lambda *_a, **_kw: wire)
     monkeypatch.setattr(mcp_registry, "mcp_enabled", lambda: True)
-    monkeypatch.setattr(
-        mcp_registry,
-        "_snapshot",
-        lambda: ({"mcp__demo": {"actions": {action: {}}}}, {"mcp__demo": config}),
-    )
+    _publish_demo_action(monkeypatch, action)
     output = mcp_registry.call_mcp_tool("mcp__demo", action, {})
     assert output["success"] is False
     assert output["error_code"] == "mcp_content_unsupported"
@@ -1163,33 +1094,53 @@ def test_published_actions_bound_discovery_execution_and_revocation(monkeypatch)
     assert guard.get_action_spec("mcp__demo", "read") is None
     assert "mcp__demo" not in mcp_registry.merge_mcp_tools({})
 
-@pytest.mark.parametrize("count", [2, 8, 16])
-def test_oauth_same_key_refresh_is_shared_across_loops(
-    monkeypatch, isolated_oauth_client, count
-):
-    import asyncio
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
-    calls = []
-    barrier = threading.Barrier(count)
-    config = mcp_config.McpServerConfig(
-        name="shared-auth",
+def _oauth_server(name):
+    return mcp_config.McpServerConfig(
+        name=name,
         transport="http",
         url="https://example.invalid/mcp",
         auth={"token_url": "https://example.invalid/token", "scope": "read"},
     )
 
+
+def _token_response():
+    return SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {"access_token": "fixture", "expires_in": 300},
+    )
+
+
+def _pause_token_refresh(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def post(self, url, **kwargs):
+        calls.append(url)
+        started.set()
+        await release.wait()
+        return _token_response()
+
+    monkeypatch.setattr("httpx.AsyncClient.post", post)
+    client._TOKEN_CACHE.clear()
+    return started, release, calls
+
+
+@pytest.mark.parametrize("count", [2, 8, 16])
+def test_oauth_same_key_refresh_is_shared_across_loops(
+    monkeypatch, isolated_oauth_client, count
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls = []
+    barrier = threading.Barrier(count)
+    config = _oauth_server("shared-auth")
+
     async def post(self, url, **kwargs):
         calls.append(url)
         await asyncio.sleep(0.05)
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"access_token": "fixture", "expires_in": 300},
-        )
+        return _token_response()
 
     def run(_):
         barrier.wait(timeout=5)
@@ -1211,32 +1162,8 @@ def test_oauth_same_key_refresh_is_shared_across_loops(
 async def test_oauth_refresh_cancellation_releases_only_own_invocation(
     monkeypatch, isolated_oauth_client, cancel_owner
 ):
-    import asyncio
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
-    started = asyncio.Event()
-    release = asyncio.Event()
-    calls = []
-    config = mcp_config.McpServerConfig(
-        name="shared-auth",
-        transport="http",
-        url="https://example.invalid/mcp",
-        auth={"token_url": "https://example.invalid/token", "scope": "read"},
-    )
-
-    async def post(self, url, **kwargs):
-        calls.append(url)
-        started.set()
-        await release.wait()
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"access_token": "fixture", "expires_in": 300},
-        )
-
-    monkeypatch.setattr("httpx.AsyncClient.post", post)
-    client._TOKEN_CACHE.clear()
+    config = _oauth_server("shared-auth")
+    started, release, calls = _pause_token_refresh(monkeypatch)
     owner = asyncio.create_task(client._oauth_header(config))
     await started.wait()
     waiter = asyncio.create_task(client._oauth_header(config))
@@ -1262,30 +1189,8 @@ async def test_oauth_refresh_cancellation_releases_only_own_invocation(
 async def test_oauth_refresh_drops_cancelled_and_timed_out_waiters(
     monkeypatch, isolated_oauth_client
 ):
-    import asyncio
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
-    started = asyncio.Event()
-    release = asyncio.Event()
-    calls = []
-    config = mcp_config.McpServerConfig(
-        name="waiter-cleanup", transport="http", url="https://example.invalid/mcp",
-        auth={"token_url": "https://example.invalid/token", "scope": "read"},
-    )
-
-    async def post(self, url, **kwargs):
-        calls.append(url)
-        started.set()
-        await release.wait()
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"access_token": "fixture", "expires_in": 300},
-        )
-
-    monkeypatch.setattr("httpx.AsyncClient.post", post)
-    client._TOKEN_CACHE.clear()
+    config = _oauth_server("waiter-cleanup")
+    started, release, calls = _pause_token_refresh(monkeypatch)
     owner = asyncio.create_task(client._oauth_header(config))
     try:
         await started.wait()
@@ -1365,11 +1270,6 @@ def test_invalid_discovery_timeout_isolates_service(tmp_path, monkeypatch, value
 )
 @pytest.mark.parametrize("fail", [False, True])
 def test_discovery_timeout_is_independent(tmp_path, monkeypatch, raw, expected, fail):
-    import asyncio
-    from types import SimpleNamespace
-
-    from app.infrastructure.mcp import client
-
     _config_file(tmp_path, monkeypatch, {"servers": {"demo": {"command": "unused", **raw}}})
     config = mcp_config.load_server_configs()[0]
     seen = []

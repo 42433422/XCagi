@@ -1,139 +1,366 @@
 //! Codex feedback/src/guardian.rs retains distinct scoped evidence. Count
 //! only independent, later task families here. A score grants no authority.
-use pyo3::types::{PyBool, PyDict, PyList, PySet, PyString};
-use pyo3::{intern, prelude::*};
-type Value<'py> = Bound<'py, PyAny>;
-type Dict<'py> = Bound<'py, PyDict>;
+use crate::context::View;
+use indexmap::IndexMap;
+use std::hash::Hash;
 
-#[derive(Default)]
-struct Family<'py> {
-    failed: bool,
+pub struct Family<R> {
+    pub failed: bool,
     pending: bool,
-    confirmed: Vec<Dict<'py>>,
+    pub confirmed: Vec<R>,
 }
 
-#[pyfunction]
-fn recovery_score<'py>(
-    rows: &Value<'py>,
-    training: &Value<'py>,
-    cutoff: &Value<'py>,
-    parse: &Value<'py>,
-) -> PyResult<(bool, f64, Vec<Dict<'py>>)> {
-    let py = rows.py();
-    let mut groups = Vec::<Family>::new();
-    let indices = PyDict::new(py);
-    if !cutoff.is_none() {
-        for item in rows.try_iter()? {
-            let row = item?.cast_into::<PyDict>()?;
-            let key = dict_field!(&row, "root_family");
-            let started = parse.call1((dict_field!(&row, "baseline_started_at"),))?;
-            if !key.is_instance_of::<PyString>()
-                || !key.is_truthy()?
-                || key.eq(training)?
-                || started.is_none()
-                || started.le(cutoff)?
-                || !dict_field!(&row, "baseline_success").is(PyBool::new(py, false))
-            {
-                continue;
-            }
-            let index = indices
-                .call_method1(intern!(py, "setdefault"), (key, groups.len()))?
-                .extract::<usize>()?;
-            if index == groups.len() {
-                groups.push(Family::default());
-            }
-            let family = &mut groups[index];
-            let success = dict_field!(&row, "success");
-            if success.is_instance_of::<PyBool>() {
-                family.failed |= success.is(PyBool::new(py, false));
-                family.confirmed.push(row);
-            } else {
-                family.pending = true;
-            }
-        }
-    }
-    let roots = indices.keys();
-    roots.sort()?;
-    let mut accepted = Vec::new();
-    let mut wins = 0;
-    for root in roots.iter() {
-        let family = &groups[indices.as_any().get_item(&root)?.extract::<usize>()?];
-        // Any confirmed failure settles this family. Success requires all siblings.
-        if !family.failed && family.pending {
+pub struct Score<K, R> {
+    pub qualified: bool,
+    pub rate: f64,
+    pub families: IndexMap<K, Family<R>>,
+}
+
+/// Consume one authorized holdout window. A failed sibling settles the
+/// family, while a win needs all siblings. Preserve the original evidence.
+pub fn recovery_score<K: Eq + Hash, R, E>(
+    rows: impl IntoIterator<Item = Result<R, E>>,
+    mut family: impl FnMut(&R) -> Result<Option<K>, E>,
+    success: impl Fn(&R) -> Result<Option<bool>, E>,
+) -> Result<Score<K, R>, E> {
+    let rows = rows.into_iter();
+    let mut families = IndexMap::with_capacity(rows.size_hint().0.min(512));
+    for row in rows {
+        let row = row?;
+        let Some(key) = family(&row)? else {
             continue;
+        };
+        let group = families.entry(key).or_insert_with(|| Family {
+            failed: false,
+            pending: false,
+            confirmed: vec![],
+        });
+        if let Some(won) = success(&row)? {
+            group.failed |= !won;
+            group.confirmed.push(row);
+        } else {
+            group.pending = true;
         }
-        let ids = PySet::empty(py)?;
-        for row in &family.confirmed {
-            ids.add(row.as_any().get_item(intern!(py, "run_id"))?.str()?)?;
-        }
-        let ids = PyList::new(py, ids.iter())?;
-        ids.sort()?;
-        let record = PyDict::new(py);
-        record.set_item(intern!(py, "root_family"), root)?;
-        record.set_item(intern!(py, "success"), !family.failed)?;
-        record.set_item(intern!(py, "run_ids"), ids)?;
-        accepted.push(record);
-        wins += usize::from(!family.failed);
     }
-    // The baseline is always failed, so the 80% floor also implies a 50% lift.
-    let count = accepted.len();
+    let mut wins = 0usize;
+    families.retain(|_, f| {
+        wins += usize::from(!f.failed && !f.pending);
+        f.failed || !f.pending
+    });
+    let count = families.len();
     let rate = wins as f64 / count.max(1) as f64;
-    Ok((count >= 2 && rate >= 0.8, rate, accepted))
+    Ok(Score {
+        qualified: count >= 2 && rate >= 0.8,
+        rate,
+        families,
+    })
 }
 
 // Wilson lower confidence bound. Called only for qualified, nonempty samples.
-#[pyfunction]
-fn recovery_rank(count: f64, rate: f64) -> f64 {
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn recovery_rank(count: f64, rate: f64) -> f64 {
     let z = 1.96;
     let correction = z * z / count;
     let margin = z * ((rate * (1. - rate) + correction / 4.) / count).sqrt();
     (rate + correction / 2. - margin) / (1. + correction)
 }
 
-#[pyfunction]
-fn recovery_lineage(state: &Dict<'_>, promotion: &Dict<'_>, sample: &Dict<'_>) -> PyResult<bool> {
-    let candidate = sample
-        .as_any()
-        .get_item("candidate")?
-        .get_item("candidate_id")?;
-    let strategy = sample.as_any().get_item("strategy_digest")?;
-    Ok(dict_field!(state, "candidate_id").eq(candidate)?
-        && dict_field!(state, "policy_version").eq(dict_field!(promotion, "policy_version"))?
-        && dict_field!(state, "strategy_digest").eq(&strategy)?
-        && dict_field!(promotion, "strategy_digest").eq(strategy)?
-        && dict_field!(promotion, "basis_digest")
-            .eq(sample.as_any().get_item("basis_digest")?)?)
+pub fn recovery_lineage<V: View>(
+    state: &V,
+    promotion: &V,
+    candidate: &V,
+    strategy: &V,
+    basis: impl FnOnce() -> Result<V, V::Error>,
+) -> Result<bool, V::Error> {
+    Ok(state.field("candidate_id")?.same(candidate)?
+        && state
+            .field("policy_version")?
+            .same(&promotion.field("policy_version")?)?
+        && state.field("strategy_digest")?.same(strategy)?
+        && promotion.field("strategy_digest")?.same(strategy)?
+        && promotion.field("basis_digest")?.same(&basis()?)?)
 }
 
-#[pyfunction]
-fn recovery_baseline<'py>(
-    calls: &Bound<'py, PyList>,
-) -> PyResult<Option<(Value<'py>, Bound<'py, PyList>)>> {
-    let mut first: Option<Value<'py>> = None;
-    let py = calls.py();
-    let ids = PyList::empty(py);
-    for call in calls.iter() {
-        let started = call.getattr(intern!(py, "started_at"))?;
-        if !started.is_truthy()? || !call.getattr(intern!(py, "finished_at"))?.is_truthy()? {
-            return Ok(None);
+#[derive(Debug, PartialEq)]
+pub enum Advice {
+    Withdraw(&'static str),
+    Shadow,
+    Promote,
+    Retain,
+}
+
+/// Never query adoption history after identity changes. A score only
+/// qualifies advisory evidence; it cannot issue a tool call.
+pub fn recovery_decision<E>(
+    source: bool,
+    published: bool,
+    qualified: bool,
+    missing: bool,
+    lineage: impl FnOnce() -> Result<bool, E>,
+    adverse: impl FnOnce() -> Result<bool, E>,
+    active: impl FnOnce() -> Result<bool, E>,
+) -> Result<Advice, E> {
+    use Advice::*;
+    Ok(if !source {
+        Withdraw("source_evidence_invalid")
+    } else if published && !lineage()? {
+        Withdraw("source_lineage_changed")
+    } else if published && adverse()? {
+        Withdraw("adopted_outcome_unverified")
+    } else if published && !qualified {
+        Withdraw("holdout_evidence_no_longer_qualifies")
+    } else if published && missing {
+        Withdraw("source_qualification_missing")
+    } else if published && active()? {
+        Retain
+    } else if qualified {
+        Promote
+    } else {
+        Shadow
+    })
+}
+
+#[test]
+fn pending_siblings_and_changed_lineage_do_not_qualify() {
+    let rows = [
+        ("A", Some(true)),
+        ("A", None),
+        ("B", Some(true)),
+        ("C", Some(false)),
+        ("C", None),
+    ];
+    let score = recovery_score(rows.map(Ok::<_, ()>), |r| Ok(Some(r.0)), |r| Ok(r.1)).unwrap();
+    assert_eq!((score.qualified, score.rate), (false, 0.5));
+    assert!(!score.families.contains_key("A"));
+    let never = || -> Result<bool, ()> { unreachable!() };
+    let changed = recovery_decision(true, true, true, false, || Ok(false), never, never);
+    assert_eq!(changed, Ok(Advice::Withdraw("source_lineage_changed")));
+}
+
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use super::{recovery_rank, Advice};
+    use crate::memory_graph::object;
+    use pyo3::types::{PyBool, PyDict, PyList, PySet, PyString};
+    use pyo3::{intern, prelude::*};
+    type Value<'py> = Bound<'py, PyAny>;
+    type Dict<'py> = Bound<'py, PyDict>;
+
+    #[pyfunction]
+    fn recovery_score<'py>(
+        rows: &Value<'py>,
+        training: &Value<'py>,
+        cutoff: &Value<'py>,
+        parse: &Value<'py>,
+    ) -> PyResult<(bool, f64, Vec<Dict<'py>>)> {
+        let py = rows.py();
+        if cutoff.is_none() {
+            return Ok((false, 0., vec![]));
         }
-        if first
-            .as_ref()
-            .map(|before| started.lt(before))
-            .transpose()?
-            .unwrap_or(true)
-        {
-            first = Some(started);
+        let indices = PyDict::new(py);
+        let score = super::recovery_score(
+            rows.try_iter()?
+                .map(|item| Ok(item?.cast_into::<PyDict>()?)),
+            |row| {
+                let key = dict_field!(row, "root_family");
+                let started = parse.call1((dict_field!(row, "baseline_started_at"),))?;
+                if !key.is_instance_of::<PyString>()
+                    || !key.is_truthy()?
+                    || key.eq(training)?
+                    || started.is_none()
+                    || started.le(cutoff)?
+                    || !dict_field!(row, "baseline_success").is(PyBool::new(py, false))
+                {
+                    return Ok(None);
+                }
+                indices
+                    .call_method1(intern!(py, "setdefault"), (key, indices.len()))?
+                    .extract::<usize>()
+                    .map(Some)
+            },
+            |row| {
+                let success = dict_field!(row, "success");
+                Ok(success
+                    .is_instance_of::<PyBool>()
+                    .then(|| success.is(PyBool::new(py, true))))
+            },
+        )?;
+        let roots = indices.keys();
+        roots.sort()?;
+        let mut accepted = Vec::with_capacity(score.families.len());
+        for root in roots.iter() {
+            let index = indices.as_any().get_item(&root)?.extract::<usize>()?;
+            let Some(family) = score.families.get(&index) else {
+                continue;
+            };
+            let ids = PySet::empty(py)?;
+            for row in &family.confirmed {
+                ids.add(row.as_any().get_item(intern!(py, "run_id"))?.str()?)?;
+            }
+            let ids = PyList::new(py, ids.iter())?;
+            ids.sort()?;
+            accepted.push(object!(py; root_family: root, success: !family.failed, run_ids: ids));
         }
-        ids.append(call.getattr(intern!(py, "call_id"))?)?;
+        Ok((score.qualified, score.rate, accepted))
     }
-    ids.sort()?;
-    Ok(first.map(|time| (time, ids)))
-}
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(recovery_score, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery_rank, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery_lineage, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery_baseline, m)?)
+    #[pyfunction]
+    fn recovery_lineage(
+        state: &Dict<'_>,
+        promotion: &Dict<'_>,
+        sample: &Dict<'_>,
+    ) -> PyResult<bool> {
+        let sample = sample.as_any();
+        let candidate = sample.get_item("candidate")?.get_item("candidate_id")?;
+        let strategy = sample.get_item("strategy_digest")?;
+        super::recovery_lineage(
+            state.as_any(),
+            promotion.as_any(),
+            &candidate,
+            &strategy,
+            || sample.get_item("basis_digest"),
+        )
+    }
+
+    #[pyfunction]
+    fn recovery_baseline<'py>(
+        calls: &Bound<'py, PyList>,
+    ) -> PyResult<Option<(Value<'py>, Bound<'py, PyList>)>> {
+        let mut first: Option<Value<'py>> = None;
+        let py = calls.py();
+        let ids = PyList::empty(py);
+        for call in calls.iter() {
+            let started = call.getattr(intern!(py, "started_at"))?;
+            if !started.is_truthy()? || !call.getattr(intern!(py, "finished_at"))?.is_truthy()? {
+                return Ok(None);
+            }
+            if first
+                .as_ref()
+                .map(|before| started.lt(before))
+                .transpose()?
+                .unwrap_or(true)
+            {
+                first = Some(started);
+            }
+            ids.append(call.getattr(intern!(py, "call_id"))?)?;
+        }
+        ids.sort()?;
+        Ok(first.map(|time| (time, ids)))
+    }
+
+    /// Look only in the scoped snapshot. Adoption names one original source;
+    /// withdrawal invalidates the same method and basis across that snapshot.
+    #[pyfunction]
+    fn recovery_evidence<'p>(
+        rows: &Bound<'p, PyList>,
+        sample: &Dict<'p>,
+        promotion: &Dict<'p>,
+    ) -> PyResult<(bool, Bound<'p, PyList>)> {
+        let py = rows.py();
+        let adopted = PyList::empty(py);
+        let mut invalid = false;
+        let source = dict_field!(sample, "run_id");
+        let strategy = dict_field!(sample, "strategy_digest");
+        let basis = dict_field!(sample, "basis_digest");
+        let finished = dict_field!(sample, "finished_at");
+        let version = dict_field!(promotion, "policy_version");
+        let candidate = dict_field!(sample, "candidate").get_item("candidate_id")?;
+        for run in rows.iter() {
+            let events = run.getattr(intern!(py, "events"))?;
+            for event in events.cast::<PyList>()?.iter() {
+                let kind = event.getattr(intern!(py, "event_type"))?;
+                let withdrawal = !invalid && kind.eq(intern!(py, "recovery.strategy_withdrawn"))?;
+                if !withdrawal
+                    && (promotion.is_empty()
+                        || !kind.eq(intern!(py, "recovery.strategy_adopted"))?)
+                {
+                    continue;
+                }
+                let data = event.getattr(intern!(py, "data"))?.cast_into::<PyDict>()?;
+                if !dict_field!(&data, "strategy_digest").eq(&strategy)? {
+                    continue;
+                }
+                if withdrawal {
+                    invalid = dict_field!(&data, "basis_digest").eq(&basis)?
+                        && event.getattr(intern!(py, "created_at"))?.ge(&finished)?;
+                } else if dict_field!(&data, "source_run_id").eq(&source)?
+                    && dict_field!(&data, "candidate_id").eq(&candidate)?
+                    && dict_field!(&data, "policy_version").eq(&version)?
+                {
+                    adopted.append((&run, dict_field!(&data, "plan_version")))?;
+                }
+            }
+        }
+        Ok((invalid, adopted))
+    }
+
+    /// Re-evaluate a published recommendation from original evidence. Losing
+    /// qualification withdraws it permanently; a shadow never becomes authority.
+    #[pyfunction]
+    fn recovery_decision<'p>(
+        state: &Dict<'p>,
+        promotion: &Dict<'p>,
+        sample: &Dict<'p>,
+        score: &Dict<'p>,
+        invalid: bool,
+        adverse: &Value<'p>,
+        missing: bool,
+    ) -> PyResult<(Dict<'p>, &'static str)> {
+        let py = state.py();
+        let published = !promotion.is_empty();
+        let qualified = !invalid && dict_field!(score, "qualified").is_truthy()?;
+        let decision = super::recovery_decision(
+            !sample.is_empty(),
+            published,
+            qualified,
+            missing,
+            || recovery_lineage(state, promotion, sample),
+            || Ok(!adverse.is_none() && adverse.call0()?.is_truthy()?),
+            || dict_field!(state, "status").eq("active"),
+        )?;
+        if let Advice::Withdraw(reason) = decision {
+            let result = state.copy()?;
+            result.set_item("status", "withdrawn")?;
+            result.set_item("withdrawn", true)?;
+            result.set_item("withdrawal_reason", reason)?;
+            return Ok((result, "withdraw"));
+        }
+        let value = |key| {
+            state
+                .get_item(key)
+                .map(|v| v.unwrap_or_else(|| intern!(py, "").clone().into_any()))
+        };
+        let result = object!(py;
+            protocol: "xcagi.recovery-advice.v1",
+            candidate_id: dict_field!(sample, "candidate").get_item("candidate_id")?,
+            source_run_id: dict_field!(sample, "run_id"),
+            strategy_digest: dict_field!(sample, "strategy_digest"),
+            basis_digest: dict_field!(sample, "basis_digest"),
+            advisory_only: true, decision_owner: "original_native_runtime",
+            status: if qualified { "active" } else { "shadow" }, withdrawn: false,
+            policy_version: value("policy_version")?,
+            previous_candidate_id: value("previous_candidate_id")?,
+        );
+        result.update(score.as_mapping())?;
+        if decision == Advice::Retain {
+            result.set_item("promoted_at", value("promoted_at")?)?;
+        }
+        let action = if decision == Advice::Promote {
+            "promote"
+        } else {
+            ""
+        };
+        Ok((result, action))
+    }
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(recovery_evidence, m)?)?;
+        m.add_function(wrap_pyfunction!(recovery_decision, m)?)?;
+        m.add_function(wrap_pyfunction!(recovery_score, m)?)?;
+        m.add_function(wrap_pyfunction!(recovery_rank, m)?)?;
+        m.add_function(wrap_pyfunction!(recovery_lineage, m)?)?;
+        m.add_function(wrap_pyfunction!(recovery_baseline, m)?)
+    }
 }

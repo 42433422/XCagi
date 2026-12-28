@@ -1,5 +1,5 @@
 {
-  "lines": 3133452,
+  "lines": 3148115,
   "updated": "2026-12-29",
-  "note": "私有交付 AI 员工轨改版为粘土头像员工入职档案卡（仅前端模板/脚本/样式与对应测试更新）"
+  "note": "Incorporate main 547d4bac27 accounting employee Mod and authorized delivery (#3637), +2896 from upstream. Full main sync +3812, core work -18. Branch delta vs main +13737 including Rust runtime and tests."
 }

@@ -10,6 +10,8 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import revision_calls
+
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, LegacyTransitionError
 from app.utils.path_io.json_records import canonical_digest
@@ -30,17 +32,10 @@ def _operation(step: AgentStep) -> tuple[str, str, dict[str, Any]]:
     return step.tool_id, step.action, step.params
 
 
-def _safe_no_effect_failure(run: AgentRun) -> bool:
-    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
-
-    return all(replacement_effects_safe(run, step) for step in run.steps if step.status == "failed")
-
-
-def _validate_replacement_effects(previous: AgentRun, revision: PlanRevision) -> None:
+def _validate_replacement_effects(steps, attempts, revision: PlanRevision) -> None:
     from app.application.agent_orchestrator.plan_revision import PlanRevisionError
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
-    steps = {step.node_id: step for step in previous.steps}
     nodes = {node.node_id: node for node in revision.nodes}
 
     def read_only(node: Any) -> bool:
@@ -53,7 +48,7 @@ def _validate_replacement_effects(previous: AgentRun, revision: PlanRevision) ->
 
     for identity, replacements in revision.replacements.items():
         step = steps[identity]
-        calls = [call for call in previous.tool_calls if call.step_id == step.step_id]
+        calls = attempts.get(step.step_id, [])
         # validate_and_apply_revision already verifies every original binding.
         # Preserve its frozen effect class if the catalog subsequently changes.
         effects = (
@@ -77,7 +72,7 @@ def _validate_replacement_effects(previous: AgentRun, revision: PlanRevision) ->
 
 def settle_revision_no_effects(db: Any, previous: AgentRun, candidate: AgentRun) -> set[str]:
     """Settle only original pre-dispatch refusals in the publication transaction."""
-    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
+    from app.application.agent_orchestrator.plan_revision import _effects_safe
     from app.application.agent_orchestrator.task_models import tenant_id_of_run
     from app.domain.task_lifecycle.control import SessionBook
     from app.domain.task_lifecycle.results import execution_result_proven_not_executed
@@ -89,13 +84,14 @@ def settle_revision_no_effects(db: Any, previous: AgentRun, candidate: AgentRun)
     effects = set(body.get("effects") or [])
     settled: set[str] = set()
     receipts: list[str] = []
+    attempts = revision_calls(previous.tool_calls)
     for step in previous.steps:
         if step.node_id not in replaced or step.step_id not in effects:
             continue
-        calls = [call for call in previous.tool_calls if call.step_id == step.step_id]
+        calls = attempts.get(step.step_id, [])
         if (
             not calls
-            or not replacement_effects_safe(previous, step)
+            or not _effects_safe(previous, step, calls)
             or not all(
                 call.status == "failed" and execution_result_proven_not_executed(call.output)
                 for call in calls
@@ -122,6 +118,7 @@ def prepare_plan_revision(
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.plan_revision import (
         PlanRevisionError,
+        _effects_safe,
         plan_fingerprint,
         validate_and_apply_revision,
     )
@@ -135,12 +132,16 @@ def prepare_plan_revision(
         raise PlanRevisionError(
             "revision_run_inactive", "plan revision requires a stopped failed original run"
         )
+    attempts = revision_calls(previous.tool_calls)
     if (
         (previous.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
         or previous.metadata.get("stream_interruption")
         or (
             (previous.metadata.get("non_retryable") or verification_blocked(previous))
-            and not _safe_no_effect_failure(previous)
+            and any(
+                not _effects_safe(previous, step, attempts.get(step.step_id, []))
+                for step in previous.steps if step.status == "failed"
+            )
         )
         or any(step.status in {"running", "retrying"} for step in previous.steps)
         or any(call.status == "running" for call in previous.tool_calls)
@@ -162,16 +163,19 @@ def prepare_plan_revision(
     if original_graph is None:
         raise PlanRevisionError("invalid_plan", "Original durable plan is missing")
     graph = validate_and_apply_revision(original_graph, revision, previous)
-    _validate_replacement_effects(previous, revision)
+    old_steps = {step.node_id: step for step in previous.steps}
+    _validate_replacement_effects(old_steps, attempts, revision)
     freeze_revision_execution_contracts(previous, graph)
     run = copy.deepcopy(previous)
     state = run.metadata.get("plan_revision") or {}
-    old_steps = {step.node_id: step for step in previous.steps}
     replaced = set(revision.replacements)
     superseded = set(state.get("superseded_step_ids") or [])
     superseded.update(old_steps[node_id].step_id for node_id in replaced)
     operations = dict(state.get("business_operation_step_ids") or {})
     active = {node.node_id: node for node in graph.nodes}
+    blocked = {
+        e.data.get("node_id") for e in previous.events if e.event_type == "step.dependency_blocked"
+    }
     for step in run.steps:
         if step.step_id in superseded:
             step.status = "skipped"
@@ -180,27 +184,21 @@ def prepare_plan_revision(
             step.depends_on = list(node.depends_on or [])
             step.params = copy.deepcopy(node.params or {})
             step.risk, step.idempotent = node.risk, node.idempotent
-            if (
-                step.status == "skipped"
-                and not any(call.step_id == step.step_id for call in previous.tool_calls)
-                and any(
-                    event.event_type == "step.dependency_blocked"
-                    and event.data.get("node_id") == step.node_id
-                    for event in previous.events
-                )
-            ):
+            if step.status == "skipped" and step.step_id not in attempts and node.node_id in blocked:
                 step.status, step.error = "pending", ""
+    sources = {
+        node_id: old_steps[old_id]
+        for old_id, replacements in revision.replacements.items() for node_id in replacements
+    }
     for node in graph.nodes:
         if node.node_id in old_steps:
             continue
         step = AgentOrchestrator._step_from_node(node)
         step.risk, step.idempotent = node.risk, node.idempotent
         step.step_id = "step_rev_" + canonical_digest([run.run_id, version + 1, node.node_id])[:32]
-        for old_id, replacement_ids in revision.replacements.items():
-            old = old_steps[old_id]
-            if node.node_id in replacement_ids and _operation(old) == _operation(step):
-                operations[step.step_id] = operations.get(old.step_id, old.step_id)
-                break
+        old = sources[node.node_id]
+        if _operation(old) == _operation(step):
+            operations[step.step_id] = operations.get(old.step_id, old.step_id)
         run.steps.append(step)
     history = list(state.get("history") or [])
     history.append(
@@ -310,8 +308,7 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
     from app.application.agent_orchestrator.param_references import refuse_unresolved_step
     from app.application.agent_orchestrator.result_verification import (
         _accepted_report_valid,
-        latest_step_call,
-        verified_step_output,
+        _verified_output_for_call,
     )
     from app.application.agent_orchestrator.run_models import active_plan_steps
 
@@ -322,11 +319,12 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
     nodes = {node["node_id"]: node for node in actual.get("nodes") or []}
     steps = {step.node_id: step for step in active_plan_steps(previous)}
     updated = {step.node_id: step for step in active_plan_steps(run)}
+    latest = {call.step_id: call for call in previous.tool_calls}
     outputs = {
-        step.node_id: verified_step_output(previous, step)
+        step.node_id: _verified_output_for_call(previous, step, call)
         for step in steps.values()
         if step.status == "completed"
-        and (call := latest_step_call(previous, step)) is not None
+        and (call := latest.get(step.step_id)) is not None
         and call.status == "completed"
         and _accepted_report_valid(previous, step, call)
     }
@@ -336,9 +334,7 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
             return False
         if target.get("params") == node.get("params"):
             continue
-        if source.status not in {"pending", "waiting_user"} or any(
-            call.step_id == source.step_id for call in previous.tool_calls
-        ):
+        if source.status not in {"pending", "waiting_user"} or source.step_id in latest:
             return False
         resolved = copy.deepcopy(source)
         if refuse_unresolved_step(copy.deepcopy(previous), resolved, outputs):

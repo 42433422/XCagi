@@ -53,7 +53,7 @@ python -m pip install -e packages/retort_engine -e packages/xcagi_common \
 | [Google OR-Tools](https://github.com/google/or-tools/releases/tag/v9.15) | `9.15.6755` / Apache-2.0 | CP-SAT 处理依赖、风险及同公司多组合资源选择，保留各组合分组约束；产品层校验整数边界、审批范围及最终可行性 |
 | [SQLAlchemy](https://github.com/sqlalchemy/sqlalchemy) | 本轮验证 `2.0.58` / MIT，沿用既有依赖约束 | 公司预算、组合任务、调用预留与行动项使用同事务条件 UPDATE；真实责任未知时不采用 TTL 自动回收 |
 | [GrowthBook Python SDK](https://github.com/growthbook/growthbook-python) | `4.0.1` / MIT | 官方稳定身份分流；与既有 GrowthBook `5.2.0` REST 统计接口衔接真实曝光/结果 |
-| [promptfoo](https://github.com/promptfoo/promptfoo/releases/tag/0.126.0) | CLI `0.126.0` / MIT | 原员工、工作流和 RAG 提示词失败的成对回归；Python 断言复用生产校验器、原生文件执行与独立制品核验，只形成待审批候选 |
+| [promptfoo](https://github.com/promptfoo/promptfoo/releases/tag/0.128.0) | CLI `0.128.0` / MIT | 原员工、工作流和 RAG 提示词失败的成对回归；Python 断言复用生产校验器、原生文件执行与独立制品核验，只形成待审批候选 |
 | [openpyxl](https://pypi.org/project/openpyxl/3.1.5/) | `3.1.5` / MIT | 复用现有 XLSX 解析器核对工作表、类型、单元格值、数字格式和合并区域；产品只绑定原合同与独立基准，不另写电子表格引擎 |
 | [Anthropic Sandbox Runtime](https://github.com/anthropics/sandbox-runtime) | `0.0.83` / Apache-2.0 | 官方命名空间、seccomp、TLS 与请求过滤；原始 key 只在受信控制进程闭包中使用 |
 | [LangGraph](https://github.com/langchain-ai/langgraph) / [GEPA](https://github.com/gepa-ai/gepa) | `1.2.10` / `0.1.4`，MIT | 沿用仓库固定包、持久检查点、审批中断和辅助实验；产品只实现协议适配 |
@@ -81,7 +81,7 @@ CI 安装既有 `llm-router` extra，使用真实固定版 SDK 回归缺失、�
 
 业务重放复用原 `WorkflowEngine.run_sandbox(mock_employees=False)`、`EmployeeRuntimeClient` 和已批准的原生文件员工包，在临时 SQLite、目录和上述固定 SRT 0.0.83 的原生系统边界中执行：网络与 Unix socket 默认全部拒绝，仅本次回放目录可写，运行时与 SDK 源码只读。API 封存与 CLI `decide` 共用同一固定员工入口；缺少组件、不支持的宿主、超时或任一双臂执行未核验均不晋级，不降级到普通子进程。服务端与 CI 须配置 `PROMPTFOO_SANDBOX_ENTRY` 到该固定包的 `dist/cli.js`，安装 Node 22.12+；原生业务回放本轮仅准入下文 Ubuntu 22.04 非 root、bubblewrap / socat / ripgrep 与原生 seccomp 的命名空间合同；其他平台明确阻断。固定版 SRT 的 macOS 系统解析服务有残余边界，不据此承诺严格离线回放；外层模型生成沿其原有平台合同。原交付首次准入冻结输入原件、员工包及可选独立参考文件，后续重验复用摘要已核验的 SQL 快照，不重读或补造训练参考，客户权限、业务输入和员工包仍实时核验；候选仅能使用原合同输入和前序产物，输出与必交文件路径必须匹配原合同。参考字节不进入员工进程，由父进程用 openpyxl / 标准库 CSV 独立对账；未缓存的 Excel 公式不能据此证明计算正确。CSV 依据冻结参考文件的方言核对列与单元格并保留空白；方言有歧义或只有单列时，仅接受字节完全一致。promptfoo 原有导出脱敏保持开启，服务端只从已核验的冻结输入恢复被省略的摘要或字节，并独立执行；公开 Actions artifact 仅保留统计和摘要。进程退出、模型自报通过或仅生成同名文件都不足以通过核验。
 
-重放与外层 promptfoo 共用 `xc/scripts/autonomy/runtime_tools/capability_trainer_deps` 的完整依赖锁（SRT `0.0.83`、promptfoo `0.126.0`）。部署时将该目录的 `package.json` 和 `package-lock.json` 复制到运行时目录，使用 Node 22.12+ 执行 `npm ci --prefix <绝对运行时目录> --ignore-scripts --no-audit --no-fund`。服务环境的 `PROMPTFOO_SANDBOX_ENTRY` 须为 `<绝对运行时目录>/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js`；服务端通过既有 `promptfoo_sandbox.mjs --replay` 入口复用该固定 CLI。
+重放与外层 promptfoo 共用 `xc/scripts/autonomy/runtime_tools/capability_trainer_deps` 的完整依赖锁（SRT `0.0.83`、promptfoo `0.128.0`）。部署时将该目录的 `package.json` 和 `package-lock.json` 复制到运行时目录，使用 Node 22.12+ 执行 `npm ci --prefix <绝对运行时目录> --ignore-scripts --no-audit --no-fund`。服务环境的 `PROMPTFOO_SANDBOX_ENTRY` 须为 `<绝对运行时目录>/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js`；服务端通过既有 `promptfoo_sandbox.mjs --replay` 入口复用该固定 CLI。
 
 原业务输入按实际字节分组，稳定保留约五分之一组作 holdout；相同原件不能通过改名、换客户或模板进入两组。每轮在提案前按来源固定排序选择一个开发案例和一个保留案例，总私有上下文不超过 160 KB；这是执行与传输成本边界，不是线上效果所需样本量。只有开发组进入提示词提案，独立基准与保留任务不发送给提案模型；缺任一组、原件或有效基准时在付费提案前阻断。模型生成仍在原外层 SRT 内；业务断言明确返回尚未核验／失败，禁止为嵌套回放放宽命名空间。原 `seal_evaluation` 在外层结束后先校验完整案例、provider、源码摘要与 holdout 矩阵，再逐项建立独立 SRT 回放并按真实制品重算双臂得分；原始 promptfoo 全部 PASS 也不能代替此证据。服务端仍先从原 SQL 核对全部选中案例、合同、账号和发布身份，再沿同一封存入口独立重跑完整双臂评测；候选须无回归、全部保留案例通过且确有改善，才能沿原 Retort / LangGraph 审批进入 GrowthBook 客户实验。离线通过不是客户确认、线上收益或推广许可，推广、撤回和下一轮反馈仍走同一原链路。
 

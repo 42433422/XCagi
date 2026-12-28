@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from pydantic import ValidationError
-from xcagi_core import selection_signals
+from xcagi_core import selection_schedule, selection_signals
 
 from app.application.agent_orchestrator.plan_revision import (
     PlanRevision,
@@ -25,7 +25,7 @@ from app.application.agent_orchestrator.plan_revision import (
 from app.application.agent_orchestrator.redecomposition import RedecompositionBlocked
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
-from app.application.workflow.workflow_types import plan_to_dict, step_plan_nodes
+from app.application.workflow.workflow_types import plan_graph_profile, plan_to_dict
 from app.domain.neuro.cognition.plan_constraints import load_soft_constraints
 from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 from app.domain.task_lifecycle.plan_selection import (
@@ -248,47 +248,35 @@ def selection_receipt(binding: Any, child: Any) -> dict[str, Any] | None:
 def _schedule(
     bridge: Any, binding: Any, child: Any, graph: Any, revision: PlanRevision
 ) -> tuple[list[ScheduleNode], int, list[Any]]:
-    # The current original per-run executor is serial. Never assume extra worker
-    # slots just because the generator labels a plan "parallel".
-    completed = {step.node_id for step in child.steps if step.status == "completed"}
-    ordered, error = step_plan_nodes(graph)
+    parents: dict[str, set[str]] = {}
+    order, error, _, _ = plan_graph_profile(graph, parents=parents)
     if error:
         raise XiaoxBindingError("selection_dependency_invalid", error)
-    pending = [node for node in ordered if node.node_id not in completed]
-    identities = {node.node_id for node in pending}
-    parents = {node.node_id: set(node.depends_on) & identities for node in pending}
-    for source in pending:
-        for target in [source.next, *(branch.target for branch in source.branches)]:
-            if target in parents:
-                parents[target].add(source.node_id)
-    specs, schedule = [], []
-    for node in pending:
-        parameters = bridge.action_parameters(
-            {"tool_id": node.tool_id, "action": node.action, "params": node.params}
-        )
-        spec = bridge.authorized_action_spec(
-            binding, {"tool_id": node.tool_id, "action": node.action, "params": parameters}
-        )
-        specs.append(spec)
-        timeout = float(spec.timeout_seconds or 0)
-        if not math.isfinite(timeout) or timeout <= 0 or timeout * 1000 > _MAX_UNITS:
-            raise XiaoxBindingError(
-                "selection_duration_unknown", "宿主工具缺少有效时限，不能声称可按时完成"
-            )
-        resources = {"original_worker": 1}
+    completed = {step.node_id for step in child.steps if step.status == "completed"}
+    specs, ids, bounds = [], [], []
+    for index in order:
+        node = graph.nodes[index]
+        if node.node_id in completed:
+            continue
+        # The revised graph can remap references. Verify that exact invocation.
+        call = {"tool_id": node.tool_id, "action": node.action, "params": node.params}
+        call["params"] = bridge.action_parameters(call)
+        spec = bridge.authorized_action_spec(binding, call)
         contract = revision.contracts.get(node.node_id)
-        for key in contract.exclusive_resources if contract else ():
-            resources["exclusive:" + key] = 1
-        # This is a catalogue timeout bound, not an observed expected duration.
-        schedule.append(
-            ScheduleNode(
-                node_id=node.node_id,
-                duration_ms=math.ceil(timeout * 1000),
-                depends_on=sorted(parents[node.node_id]),
-                resources=resources,
-            )
+        ids.append(node.node_id)
+        specs.append(spec)
+        bounds.append((float(spec.timeout_seconds or 0), contract.exclusive_resources if contract else []))
+    bound = selection_schedule(bounds, _MAX_UNITS)
+    if bound is None:
+        raise XiaoxBindingError("selection_duration_unknown", "宿主工具缺少有效时限，不能声称可按时完成")
+    demands, duration = bound
+    schedule = [
+        ScheduleNode(
+            node_id=key, duration_ms=ms, depends_on=sorted(parents[key] - completed),
+            resources=dict.fromkeys(resources, 1),
         )
-    duration = sum(node.duration_ms for node in schedule)
+        for key, (ms, resources) in zip(ids, demands, strict=True)
+    ]
     if duration > _MAX_UNITS:
         raise XiaoxBindingError("selection_duration_invalid", "候选计划时间上界过大")
     return schedule, max(duration, revision.estimated_duration_ms), specs

@@ -236,6 +236,23 @@ class TestRecallKnowledgeContext:
         assert result["chunks"] == []
 
 
+def _history_outcome(actor, context, task, summary, *, metadata, tool_calls=(("customers", "query"),)):
+    return record_run_outcome(
+        user_id=str(actor.user_id),
+        context=context,
+        task=task,
+        summary=summary,
+        success=True,
+        session_id="history",
+        metadata=metadata,
+        tool_calls=tool_calls,
+    )
+
+
+def _pending_candidate(memory_id):
+    return {"success": True, "candidate": {"status": "pending", "memory_id": memory_id}}
+
+
 class TestRememberRunOutcome:
     @pytest.fixture
     def write_targets(self, trusted_actor):
@@ -269,20 +286,12 @@ class TestRememberRunOutcome:
                 "authority unavailable"
             )
         else:
-            authority.propose_memory_candidate.return_value = {
-                "success": True,
-                "candidate": {"status": "pending", "memory_id": "candidate-1"},
-            }
+            authority.propose_memory_candidate.return_value = _pending_candidate("candidate-1")
         with patch(
             "app.application.user_memory_vector_app_service.get_user_memory_vector_ingest_app_service"
         ) as raw_vectors:
-            receipt = record_run_outcome(
-                user_id=str(actor.user_id),
-                context=context,
-                task="private task",
-                summary="private result",
-                success=True,
-                session_id="history",
+            receipt = _history_outcome(
+                actor, context, "private task", "private result",
                 metadata={"run_id": "original", "feedback_id": "receipt"},
                 tool_calls=(
                     ("customers", "query"),
@@ -309,19 +318,10 @@ class TestRememberRunOutcome:
         actor, context, history, authority = write_targets
         child_context = {k: v for k, v in context.items() if k != "session_id"}
         child_context["parent_run_id"] = "run-parent-root"
-        authority.propose_memory_candidate.return_value = {
-            "success": True,
-            "candidate": {"status": "pending", "memory_id": "candidate-child"},
-        }
-        receipt = record_run_outcome(
-            user_id=str(actor.user_id),
-            context=child_context,
-            task="子任务原始请求",
-            summary="子任务交付已由原 SQL 与独立业务证据核验",
-            success=True,
-            session_id="history",
+        authority.propose_memory_candidate.return_value = _pending_candidate("candidate-child")
+        receipt = _history_outcome(
+            actor, child_context, "子任务原始请求", "子任务交付已由原 SQL 与独立业务证据核验",
             metadata={"run_id": "child-run-1", "feedback_id": "child-feedback-1"},
-            tool_calls=(("customers", "query"),),
         )
         history.save_turn.assert_not_called()
         assert receipt["conversation_status"] == "skipped"
@@ -330,19 +330,10 @@ class TestRememberRunOutcome:
     def test_root_run_outcome_without_parent_still_writes_chat_transcript(self, write_targets):
         actor, context, history, authority = write_targets
         root_context = {k: v for k, v in context.items() if k != "session_id"}
-        authority.propose_memory_candidate.return_value = {
-            "success": True,
-            "candidate": {"status": "pending", "memory_id": "candidate-root"},
-        }
-        receipt = record_run_outcome(
-            user_id=str(actor.user_id),
-            context=root_context,
-            task="根任务请求",
-            summary="根任务最终答案",
-            success=True,
-            session_id="history",
+        authority.propose_memory_candidate.return_value = _pending_candidate("candidate-root")
+        receipt = _history_outcome(
+            actor, root_context, "根任务请求", "根任务最终答案",
             metadata={"run_id": "root-run-1", "feedback_id": "root-feedback-1"},
-            tool_calls=(("customers", "query"),),
         )
         history.save_turn.assert_called_once()
         assert receipt["conversation_status"] == "written"
@@ -367,13 +358,8 @@ class TestRememberRunOutcome:
 
     def test_ephemeral_observation_actions_are_not_remembered(self, write_targets):
         actor, context, _, authority = write_targets
-        receipt = record_run_outcome(
-            user_id=str(actor.user_id),
-            context=context,
-            task="查看本机状态",
-            summary="状态正常",
-            success=True,
-            session_id="history",
+        receipt = _history_outcome(
+            actor, context, "查看本机状态", "状态正常",
             metadata={"run_id": "observation-run", "feedback_id": "observation-feedback"},
             tool_calls=(
                 ("desktop_automation", "computer_status"),
@@ -464,6 +450,13 @@ class TestRememberRunOutcome:
         assert remember_run_outcome(user_id="u1", task="", summary="") is False
 
 
+def _pending_writeback():
+    return patch(
+        "app.application.agent_runtime.pipeline.record_run_outcome",
+        return_value={"remembered": False, "memory_status": "pending"},
+    )
+
+
 class TestOrchestratorMainLinkWiring:
     def _build_orchestrator(self):
         from app.application.agent_orchestrator import AgentOrchestrator, InMemoryAgentRunRepository
@@ -481,10 +474,7 @@ class TestOrchestratorMainLinkWiring:
                 "app.application.agent_runtime.pipeline.agent_runtime_hooks_enabled",
                 return_value=True,
             ),
-            patch(
-                "app.application.agent_runtime.pipeline.record_run_outcome",
-                return_value={"remembered": False, "memory_status": "pending"},
-            ) as mock_remember,
+            _pending_writeback() as mock_remember,
         ):
             orch._remember_run_outcome_for(run)
 
@@ -579,10 +569,7 @@ class TestOrchestratorMainLinkWiring:
                 "app.application.facades.tools_facade.execute_registered_workflow_tool",
                 return_value={"success": True, "data": [{"model_number": "XG-5003"}]},
             ),
-            patch(
-                "app.application.agent_runtime.pipeline.record_run_outcome",
-                return_value={"remembered": False, "memory_status": "pending"},
-            ) as mock_remember,
+            _pending_writeback() as mock_remember,
         ):
             run = orch.start_run_from_plan(
                 user_id=str(actor.user_id),

@@ -10,18 +10,18 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from pydantic import ValidationError
 from xcagi_core import event_delta
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.execution_migration import (
     MigrationError,
-    plan_migration_id,
+    _proposal,
+    _request_id,
     prepare_plan_migration,
     validate_plan_migration,
 )
-from app.domain.task_lifecycle.hierarchy import HierarchyError, HierarchyRevision, revise_hierarchy
+from app.domain.task_lifecycle.hierarchy import MAX_REVISIONS, HierarchyError, revise_hierarchy
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
 
 MIGRATIONS_KEY = "runtime_migrations"
@@ -30,8 +30,8 @@ _EVENT = "runtime.migration."
 
 def _normalized(proposal):
     try:
-        return HierarchyRevision.model_validate(proposal).model_dump(mode="json")
-    except ValidationError as exc:
+        return _proposal(proposal)
+    except MigrationError as exc:
         raise XiaoxBindingError("hierarchy_invalid", "任务分解修订不符合当前合同") from exc
 
 
@@ -153,7 +153,7 @@ def _prepare_locked(store, run, metadata, proposal, generation, validator, contr
         return  # A pre-migration-protocol revision remains its original evidence.
     if any(row.get("state") in {"prepared", "waiting"} for row in records.values()):
         raise XiaoxBindingError("hierarchy_version_conflict", "原任务有待完成的计划交接")
-    if len(records) >= 64:
+    if len(records) >= MAX_REVISIONS:
         raise XiaoxBindingError("migration_limit", "原任务迁移次数已达上限")
     plan = _candidate(store, run, metadata, proposal, validator)
     entry = _contract(run, metadata, proposal, plan, generation, controls)
@@ -197,8 +197,8 @@ def _activate_locked(store, run, metadata, proposal, generation, validator, cont
         {
             "version": plan["version"],
             "proposal": proposal,
-            "previous_digest": canonical_digest(previous),
-            "plan_digest": canonical_digest(plan),
+            "previous_digest": fresh["source_plan_digest"],
+            "plan_digest": fresh["target_plan_digest"],
         },
     )
     from app.domain.task_lifecycle.replanning import record_replanning_decision
@@ -211,45 +211,36 @@ def _activate_locked(store, run, metadata, proposal, generation, validator, cont
 
 def prepare_plan_revision(store, run_id, proposal, *, generation, validator=None):
     """Persist intent and affected-node admission before activating any new plan."""
-    proposal = _normalized(proposal)
-    migration_id = plan_migration_id(run_id, proposal)
-    controls = []
-
-    def guard(db, run, metadata, current):
-        controls[:] = _own_root(store, generation, db, run, metadata, current)
-
-    def prepare(run, metadata):
-        _prepare_locked(
-            store, run, metadata, proposal, generation, validator, controls, migration_id
-        )
-
-    try:
-        return store.update(
-            run_id, prepare, generation=generation, guard=guard, skip_unchanged=True
-        )
-    except MigrationError as exc:
-        raise XiaoxBindingError(exc.code, str(exc)) from exc
+    return _update_revision(store, run_id, proposal, generation, validator, prepare=True)
 
 
 def commit_plan_revision(store, run_id, proposal, *, generation, validator=None):
     """Revalidate and activate the plan and its migration receipt in one SQL CAS."""
+    return _update_revision(store, run_id, proposal, generation, validator, prepare=False)
+
+
+def _update_revision(store, run_id, proposal, generation, validator, *, prepare):
     proposal = _normalized(proposal)
-    migration_id = plan_migration_id(run_id, proposal)
+    migration_id = _request_id(run_id, proposal, normalized=True)
     observed_digest = ""
     controls = []
 
     def guard(db, run, metadata, current):
         controls[:] = _own_root(store, generation, db, run, metadata, current)
 
-    def commit(run, metadata):
+    def update(run, metadata):
         nonlocal observed_digest
+        if prepare:
+            return _prepare_locked(
+                store, run, metadata, proposal, generation, validator, controls, migration_id
+            )
         entry = _pending_migration(run, migration_id, proposal)
         if entry is not None:
             observed_digest = entry["contract_digest"]
             _activate_locked(store, run, metadata, proposal, generation, validator, controls, entry)
 
     try:
-        return store.update(run_id, commit, generation=generation, guard=guard, skip_unchanged=True)
+        return store.update(run_id, update, generation=generation, guard=guard, skip_unchanged=True)
     except MigrationError as exc:
         raise XiaoxBindingError(exc.code, str(exc)) from exc
     except XiaoxBindingError as exc:
@@ -292,14 +283,12 @@ def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
     The commit CAS still sees a persisted prepared snapshot, but a failed
     activation rolls back that snapshot so the original run is unchanged.
     """
-    import copy
-
     from app.application.agent_runtime.verification_budget import time_budget_write
     from app.application.aiopen.service import api_key_execution_publication_scope
     from app.db.models.agent import AgentRunRecord
 
     proposal = _normalized(proposal)
-    key = plan_migration_id(run_id, proposal)
+    key = _request_id(run_id, proposal, normalized=True)
 
     try:
         for _ in range(8):
@@ -433,7 +422,7 @@ def preserve_migration_evidence(run, previous, *, cas):
         return
     if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() - new.keys():
         raise ValueError("original migration records cannot be removed")
-    if len(new) > 64:
+    if len(new) > MAX_REVISIONS:
         raise ValueError("migration record limit exceeded")
     if new and previous is None:
         raise ValueError("migration requires the original persisted task")
@@ -442,7 +431,15 @@ def preserve_migration_evidence(run, previous, *, cas):
         changed="original migration event cannot change",
         missing="original migration event cannot be removed",
     )
-    changed = []
+    by_migration = {}
+    for event in added:
+        migration_id = event.data.get("migration_id")
+        if isinstance(migration_id, str):
+            by_migration.setdefault(migration_id, []).append(event)
+    changed = activated = 0
+    switching = previous is not None and (old or new) and (
+        run.metadata.get("runtime_hierarchy") != previous.metadata.get("runtime_hierarchy")
+    )
     for key, entry in new.items():
         validate_plan_migration(entry)
         if key != entry["migration_id"] or entry["run_id"] != run.run_id:
@@ -450,7 +447,7 @@ def preserve_migration_evidence(run, previous, *, cas):
         prior = old.get(key)
         if prior == entry:
             continue
-        changed.append(key)
+        changed += 1
         if prior is None:
             if entry["state"] != "prepared" or entry["source_plan_digest"] != canonical_digest(
                 previous.metadata.get("runtime_hierarchy")
@@ -480,7 +477,7 @@ def preserve_migration_evidence(run, previous, *, cas):
             or entry["state"] not in {"committed", "aborted", "blocked", "waiting"}
         ):
             raise ValueError("migration contract or terminal state cannot change")
-        matches = [row for row in added if row.data.get("migration_id") == key]
+        matches = by_migration.get(key, ())
         if (
             len(matches) != 1
             or matches[0].event_type != _EVENT + entry["state"]
@@ -499,26 +496,14 @@ def preserve_migration_evidence(run, previous, *, cas):
                 != (previous.metadata.get("xiaox_runtime") or {}).get("generation")
             ):
                 raise ValueError("migration activation requires its target plan and current grant")
+            if switching and entry["source_plan_digest"] == canonical_digest(previous.metadata.get("runtime_hierarchy")):
+                activated += 1
         elif "committed_generation" in entry:
             raise ValueError("uncommitted migration cannot claim a committing grant")
-    if len(changed) != len(added):
+    if changed != len(added):
         raise ValueError("migration event requires one state transition")
-    if (
-        previous is not None
-        and (old or new)
-        and (run.metadata.get("runtime_hierarchy") != previous.metadata.get("runtime_hierarchy"))
-    ):
-        activated = [
-            entry
-            for key, entry in new.items()
-            if key in changed
-            and entry["state"] == "committed"
-            and (old.get(key) or {}).get("state") in {"prepared", "waiting"}
-            and entry["source_plan_digest"]
-            == canonical_digest(previous.metadata.get("runtime_hierarchy"))
-        ]
-        if len(activated) != 1:
-            raise ValueError("plan activation and its original migration must commit together")
+    if switching and activated != 1:
+        raise ValueError("plan activation and its original migration must commit together")
 
 
 def _own_root(store, generation, db: Any, run: AgentRun, metadata: dict[str, Any], current: bool):

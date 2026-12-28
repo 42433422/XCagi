@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from typing import Any, Literal
+
+from xcagi_core import dialogue_mode
+from xcagi_core import requested_mode_from_text as _requested_mode_from_text
+from xcagi_core import requests_plan_document as requests_plan_document
 
 ExecutionMode = Literal["plan", "execute"]
 
@@ -22,125 +25,26 @@ class ExecutionModeError(ValueError):
 def normalize_mode(value: Any, *, default: ExecutionMode = "execute") -> ExecutionMode:
     if value is None or value == "":
         return default
-    if value == "plan":
-        return "plan"
-    if value == "execute":
-        return "execute"
-    raise ExecutionModeError("execution_mode_invalid", "执行模式无效")
+    return turn_mode("execute", value, "")
+
+
+def requested_mode_from_text(text: str) -> ExecutionMode | None:
+    return _requested_mode_from_text(str(text or ""))
+
+
+def turn_mode(stored: ExecutionMode, requested: Any, text: str) -> ExecutionMode:
+    field = "" if requested is None else requested if isinstance(requested, str) else "invalid"
+    result = dialogue_mode(stored, field, str(text or ""))
+    if result == "execution_mode_locked":
+        raise ExecutionModeError(result, "方案模式只能通过明确的执行操作解除")
+    if result == "execution_mode_invalid":
+        raise ExecutionModeError(result, "执行模式无效")
+    return result
 
 
 def tighten(current: Any, requested: Any) -> ExecutionMode:
     """A caller may tighten to plan, never release a stored plan by requesting execute."""
-    stored = normalize_mode(current)
-    if requested is None:
-        return stored
-    wanted = normalize_mode(requested, default=stored)
-    if stored == "plan" and wanted == "execute":
-        raise ExecutionModeError("execution_mode_locked", "方案模式只能通过明确的执行操作解除")
-    return wanted
-
-
-_EXECUTE_PHRASES = (
-    "执行方案",
-    "按方案执行",
-    "按计划执行",
-    "开始执行",
-    "直接执行",
-    "立即执行",
-    "照这个做",
-    "就按这个来",
-)
-_PLAN_PHRASES = ("先不执行", "不要执行", "暂不执行", "怎么做", "如何做", "评估一下")
-_PLAN_REQUEST = re.compile(
-    r"(做|制定|起草|写|整理|列|出|给|设计|规划).{0,8}(方案|计划|草案|规划|思路)"
-)
-_EXECUTE_ACTION = re.compile("|".join(map(re.escape, _EXECUTE_PHRASES)))
-_EXECUTE_PREFIX = re.compile(
-    r"(?:\s|请|你|帮我|替我|为我|现在|本轮|本次|这次|那就|就|可以|然后|接着|再|明确|"
-    r"(?:我(?:已经|已|现在|明确)*\s*)?(?:确认|同意|批准|授权))*"
-)
-_EXECUTION_HOLD = re.compile(
-    r"(?:不(?:要|必|得|能|许|应|可|允许)?|别|勿|无需|禁止|暂停|暂缓|停止)"
-    r"\s*(?:再|马上|立即|直接|按.{0,8}方案)?\s*(?:执行|运行|操作)"
-    r"|(?:撤回|撤销|收回|取消).{0,12}(?:执行|授权|批准)"
-)
-_QUOTED_TEXT = re.compile(
-    r'“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)'
-    r"|```[\s\S]*?(?:```|$)|`[^`]*(?:`|$)"
-)
-_MODE_TRANSITION = re.compile(r"但是|不过|但|然后|并(?:且)?(?=请|立即|直接|开始|按方案|执行方案)")
-_MODE_CLAUSE = re.compile(r"[^，。；！？,;!?\n]+[！？?]?")
-_WAIT_FOR_AUTHORIZATION = re.compile(r"(?:等待?|待).{0,10}(?:确认|同意|授权|批准|审批)")
-_DEFERRED_CONDITION = re.compile(r"(?:.{2,}[后前]|之后|以后|之前|以前)(?:再|才|方可)?$")
-_CURRENT_AUTHORIZATION = re.compile(r"现在|本轮|本次|这次|确认|同意|授权|批准")
-# Require a complete, bounded directive instead of guessing from arbitrary prose.
-_EXECUTE_SUFFIX = re.compile(r"(?:(?:这个|当前|该|本)?(?:方案|计划))?\s*(?:吧)?[！!]?")
-_EXECUTE_TASK_SUFFIX = re.compile(
-    r"^(?:以下|如下|下面|下述)(?:的)?(?:派活|任务|指令|工作|事项|内容|问题|步骤)?(?:[：:，,]\s*.*)?$"
-)
-_TRAILING_QUALIFIER = re.compile(
-    r"审核|审批|批准|确认|举例|假设|为什么|为何|条件|前提|授权|风险|不要|先等|等等|暂缓|再说|还是"
-)
-
-
-def requests_plan_document(text: str) -> bool:
-    return bool(_PLAN_REQUEST.search(_QUOTED_TEXT.sub(" ", text)))
-
-
-def requested_mode_from_text(text: str) -> ExecutionMode | None:
-    """Only an unambiguous, current directive can release plan mode."""
-    body = str(text or "")
-    mode: ExecutionMode | None = (
-        "plan"
-        if any(_EXECUTE_ACTION.search(quote) for quote in _QUOTED_TEXT.findall(body))
-        else None
-    )
-    unquoted = _MODE_TRANSITION.sub("，", _QUOTED_TEXT.sub("\ufffc", body))
-    waiting = False
-    conditional = False
-    wait_end = 0
-    for part in _MODE_CLAUSE.finditer(unquoted):
-        clause = part.group().strip()
-        if clause.startswith(("如果", "若", "除非", "只有", "假设", "倘若", "要是")) or (
-            _DEFERRED_CONDITION.search(clause)
-        ):
-            # A hypothetical condition is not proof of authorization in this turn.
-            mode, waiting, conditional = "plan", True, True
-            continue
-        if _WAIT_FOR_AUTHORIZATION.search(clause):
-            mode, waiting = "plan", True
-            wait_end = part.end() - int(clause.endswith(("！", "!", "？", "?")))
-            continue
-        action = _EXECUTE_ACTION.search(clause)
-        if _EXECUTION_HOLD.search(clause):
-            mode = "plan"
-        elif action:
-            prefix = clause[: action.start()]
-            suffix = clause[action.end() :].lstrip()
-            suffix_ok = bool(_EXECUTE_SUFFIX.fullmatch(suffix)) or (
-                bool(_EXECUTE_TASK_SUFFIX.fullmatch(suffix))
-                and not any(word in suffix for word in ("不要", "别", "吗", "为什么"))
-            )
-            imperative = (
-                _EXECUTE_PREFIX.fullmatch(prefix)
-                and not clause.endswith(("?", "？", "吗", "么"))
-                and suffix_ok
-            )
-            # A new sentence can authorize after a wait; a comma/transition cannot.
-            after_wait = _CURRENT_AUTHORIZATION.search(prefix) and re.search(
-                r"[。！？!?]", unquoted[wait_end : part.start()]
-            )
-            if imperative and not conditional and (not waiting or after_wait):
-                mode, waiting = "execute", False
-            else:
-                mode = "plan"
-        elif _PLAN_REQUEST.search(clause) or any(phrase in clause for phrase in _PLAN_PHRASES):
-            mode = "plan"
-        elif mode == "execute" and clause and _TRAILING_QUALIFIER.search(clause):
-            # Only qualifying or retracting prose revokes the directive; ordinary
-            # task details after "直接执行" keep the user in execute mode.
-            mode = "plan"
-    return mode
+    return turn_mode(normalize_mode(current), requested, "")
 
 
 def is_read_only_call(

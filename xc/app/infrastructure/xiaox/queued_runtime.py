@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy.orm import Session
+from xcagi_core import queue_effects_open, queue_initial, queue_parent_status, queue_verdict
 
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
@@ -57,8 +58,7 @@ def first_queue_claim(run, turn_id):
     state = run.metadata.get("xiaox_runtime") or {}
     return (
         queued.get("state") == "queued" and queued.get("worker_turn_id") == turn_id
-        and queued.get("generation") == state.get("generation") == 0
-        and state.get("runtime_status") == "not_started" and not state.get("calls")
+        and queue_initial(state, queued)
         and not state.get("runtime_config") and len(run.metadata.get("runtime_requests", {})) == 1
     )
 
@@ -409,10 +409,7 @@ def enqueue_resume(
                     "resume_required": True,
                 },
             )
-        if model_unsettled(metadata) or any(
-            call.get("state") in {"claimed", "unknown"}
-            for call in metadata.get("calls", {}).values()
-        ):
+        if queue_effects_open(metadata):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚未确定，不能重放")
         expected, first_admission = parent, False
         if canonicalize("agent", parent.status) == "running":
@@ -592,18 +589,27 @@ def _execute_queued_runtime(
             raise XiaoxBindingError("binding_conflict", "队列请求已变化")
         from app.infrastructure.xiaox.model_checkpoint import pending_model_checkpoint
 
+        def original_request() -> bool:
+            requests = parent.metadata.get("runtime_requests") or {}
+            return (
+                not parent.tool_calls and not parent.steps
+                and len(requests) == 1 and pending["request_key"] in requests
+                and requests[pending["request_key"]].get("state") == "queued"
+            )
+
+        def rows():
+            return ({"call_id": key, **row} for key, row in current.get("calls", {}).items())
+
         checkpoint = result.get("pending_model_checkpoint")
-        rows = [{"call_id": key, **row} for key, row in current.get("calls", {}).items()]
-        waiting_model = bool(checkpoint and checkpoint == pending_model_checkpoint(parent, rows))
-        if (
-            result.get("model_reconciliation_required") and result.get("execution_state") == "partial"
-            and rows and all(receipt_verified(row) for row in rows)
-        ):
+        waiting_model = bool(checkpoint and checkpoint == pending_model_checkpoint(parent, list(rows())))
+        verdict = queue_verdict(
+            result, current, pending, waiting_model,
+            lambda: bool(current.get("calls")) and all(receipt_verified(row) for row in rows()),
+            original_request,
+        )
+        if verdict == "partial":
             result.update(retryable=False, reconciliation_required=True)
-        elif (model_unsettled(current) and not waiting_model) or any(
-            call.get("state") in {"claimed", "unknown"}
-            for call in current.get("calls", {}).values()
-        ):
+        elif verdict == "unknown":
             if result.get("ok") is True:
                 withhold_runtime_output(
                     result, status="unknown", error="执行或模型计量结果尚未确定，请核对原任务回执"
@@ -616,33 +622,7 @@ def _execute_queued_runtime(
                 exit_status="unknown",
                 reconciliation_required=True,
             )
-        elif (
-            result.get("ok") is False
-            and result.get("execution_state") == "blocked"
-            and result.get("failure_stage") == "runtime_setup"
-            and result.get("error_code") in (
-                "runtime_qualification_receipt_pending", "runtime_qualification_receipt_unknown"
-            )
-            and result.get("execution_started") is not True
-            and not result.get("reconciliation_required")
-            and not result.get("requires_reconciliation")
-            and not result.get("business_receipts")
-            and not result.get("tool_calls")
-            and not result.get("verified_operations")
-            and not result.get("business_completed")
-            and current.get("generation") == pending.get("generation") == 0
-            and current.get("runtime_status") == "not_started"
-            and current.get("coordinator_active") is False
-            and current.get("revoked") is True
-            and not current.get("calls")
-            and not current.get("model_requests")
-            and not parent.tool_calls
-            and not parent.steps
-            and set(parent.metadata.get("runtime_requests") or {}) == {pending["request_key"]}
-            and parent.metadata["runtime_requests"][pending["request_key"]].get("state") == "queued"
-        ):
-            # Initial queue only: no worker admission or execution generation.
-            # The separate setup-probe receipt can still require reconciliation.
+        elif verdict == "not_started":
             result["execution_started"] = False
         _return_queue_result(parent, pending["request_key"], result)
         if result.get("reconciliation_required"):
@@ -652,16 +632,11 @@ def _execute_queued_runtime(
             current.update(
                 revoked=True, coordinator_active=False, close_reason="reconciliation_required"
             )
-        if parent.status in {"queued", "running"}:
-            state = result.get("execution_state")
-            if state in {"completed", "waiting_user", "running", "paused", "cancelled"}:
-                parent.status = state
-            elif state in {"waiting_input", "waiting_auth", "waiting_approval"}:
-                parent.status = "waiting_user"
-            elif state == "blocked" or result.get("reconciliation_required"):
-                parent.status = "blocked"
-            else:
-                parent.status = "failed"
+        status = queue_parent_status(
+            parent.status, result.get("execution_state") or "", bool(result.get("reconciliation_required"))
+        )
+        if status:
+            parent.status = status
             parent.final_output["xiaox_result"] = copy.deepcopy(result)
 
     store.update(run.run_id, finish)

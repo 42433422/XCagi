@@ -261,25 +261,13 @@ def _run_windows(plan: dict, binary: str, env: dict[str, str]) -> None:
 
 
 def main(plan_file: str | None = None) -> None:
+    if sys.platform != "win32":
+        raise SystemExit("The Xiaox launcher is only used for Windows Job ownership")
     plan_path = Path(plan_file or sys.argv[1])
     if not plan_path.is_absolute() or plan_path.is_symlink():
         raise SystemExit("Xiaox launch configuration must be an absolute private file")
-    if os.name != "nt" and plan_path.stat().st_mode & 0o077:
-        raise SystemExit("Xiaox launch configuration must be private")
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    binary = str(Path(plan["binary"]).resolve(strict=True))
-    env = runtime_environment(plan)
-    if sys.platform == "win32":
-        _run_windows(plan, binary, env)
-        return
-    # Establish a private session before the native runtime can spawn children.
-    # The transport owns this launcher PID; exec preserves the session and PID.
-    if os.getsid(0) != os.getpid():
-        os.setsid()
-    # Only the controlled workspace is visible as cwd. Instruction discovery is
-    # separately disabled in config; parent-repository AGENTS.md is not loaded.
-    os.chdir(plan["workspace"])
-    os.execve(binary, [binary, "app-server", "--listen", "stdio://"], env)
+    _run_windows(plan, str(Path(plan["binary"]).resolve(strict=True)), runtime_environment(plan))
 
 
 if __name__ == "__main__":

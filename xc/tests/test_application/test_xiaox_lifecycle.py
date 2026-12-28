@@ -23,7 +23,7 @@ from tests.test_application.test_agent_task_admission import (
 from tests.test_application.test_xiaox_binding import binding_error, make_binding
 
 
-@pytest.fixture
+@pytest.fixture(name="state")
 def lifecycle(trusted_actor, admission_sessions):
     actor = trusted_actor()
     store, run, grant = make_binding(
@@ -43,19 +43,48 @@ def _record(state, notice, *, store=None, generation=None, attempt=1):
     )
 
 
+def _assert_rejected(state, notice, error, *, reopen=True):
+    before = state.store.get(state.run.run_id).run.to_dict()
+    with error:
+        _record(state, notice)
+    store = _reopen(state) if reopen else state.store
+    assert store.get(state.run.run_id).run.to_dict() == before
+
+
 def _notice(method, status=None, **item):
-    native = (
-        {"id": "item-one", "type": "agentMessage", **item}
-        if method.startswith("item/")
-        else {"id": "turn-one"}
-    )
     if status is not None:
-        native["status"] = status
-    return event(method, {"item" if method.startswith("item/") else "turn": native})
+        item["status"] = status
+    if method.startswith("item/"):
+        return event(method, {"item": {"id": "item-one", "type": "agentMessage", **item}})
+    turn = {"id": "turn-one", **item}
+    return event(method, {"turn": turn}, turn_id=turn["id"])
+
+
+def test_replay_checks_saved_receipt_without_rehashing_private_body(monkeypatch):
+    from app.infrastructure.xiaox import lifecycle as journal
+
+    args = {"params": ["private"]}
+    fact, native = journal._event_fact(_notice("item/completed", "completed", type="mcpToolCall", arguments=args))
+    args["params"].clear()
+    assert native["arguments"]["params"] == ["private"]
+    assert "private" not in str(fact)
+    monkeypatch.setattr(journal, "canonical_digest", lambda _: pytest.fail("no original body on replay"))
+    journal.core.validate_lifecycle_fact(fact)
+    for change in ({"receipt_digest": "bad"}, {"status": "inProgress"}, {"item_id": None}):
+        with pytest.raises(ValueError):
+            journal.core.validate_lifecycle_fact({**fact, **change})
 
 
 def _reopen(state):
     return XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.factory))
+
+
+def _begin(state, attempt=1, *, reopen=False, generation=None, **options):
+    store = _reopen(state) if reopen else state.store
+    store.begin_runtime_attempt(
+        state.run.run_id, generation=state.generation if generation is None else generation,
+        host_attempt=attempt, **options,
+    )
 
 
 def _customer_claim(
@@ -71,13 +100,12 @@ def _events(run):
     return [e for e in run.events if e.data.get("protocol") == PROTOCOL]
 
 
-def test_recovery_compaction_survives_reopen_without_changing_dispatch(lifecycle):
+def test_recovery_compaction_survives_reopen_without_changing_dispatch(state):
     from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
     from app.infrastructure.xiaox.lifecycle import record_recovery_compaction
 
-    state = lifecycle
     key = state.run.run_id
-    state.store.begin_runtime_attempt(key, generation=state.generation, host_attempt=1)
+    _begin(state)
     _record(state, _notice("turn/started", "inProgress"))
     _record(state, _notice("item/completed", type="contextCompaction"))
     _record(state, _notice("turn/completed", "completed"))
@@ -101,8 +129,7 @@ def test_recovery_compaction_survives_reopen_without_changing_dispatch(lifecycle
     assert after.run.llm_calls == before.run.llm_calls
 
 
-def test_duplicate_and_late_start_survive_reopen_without_writes(lifecycle):
-    state = lifecycle
+def test_duplicate_and_late_start_survive_reopen_without_writes(state):
     notices = [
         _notice("turn/started", "inProgress"),
         _notice("item/completed", text="private answer"),
@@ -144,25 +171,19 @@ def test_duplicate_and_late_start_survive_reopen_without_writes(lifecycle):
         ),
     ],
 )
-def test_same_native_identity_with_different_terminal_body_rejects(lifecycle, first, second):
-    assert _record(lifecycle, first)
-    before = lifecycle.store.get(lifecycle.run.run_id).run.to_dict()
-    with binding_error("runtime_event_conflict"):
-        _record(lifecycle, second)
-    assert _reopen(lifecycle).get(lifecycle.run.run_id).run.to_dict() == before
+def test_same_native_identity_with_different_terminal_body_rejects(state, first, second):
+    assert _record(state, first)
+    _assert_rejected(state, second, binding_error("runtime_event_conflict"))
 
 
 @pytest.mark.parametrize("field", ["threadId", "turnId", "itemId", "id"])
-def test_nested_native_identity_mismatch_never_reaches_ledger(lifecycle, field):
+def test_nested_native_identity_mismatch_never_reaches_ledger(state, field):
     notice = _notice("item/completed", text="message")
     if field == "id":
         notice["item_id"] = "outer-item"
     else:
         notice["payload"][field] = "foreign"
-    before = lifecycle.store.get(lifecycle.run.run_id).run.to_dict()
-    with pytest.raises(XiaoxBindingError):
-        _record(lifecycle, notice)
-    assert lifecycle.store.get(lifecycle.run.run_id).run.to_dict() == before
+    _assert_rejected(state, notice, pytest.raises(XiaoxBindingError), reopen=False)
 
 
 @pytest.mark.parametrize("method", ["item/started", "item/completed"])
@@ -178,30 +199,24 @@ def test_nested_native_identity_mismatch_never_reaches_ledger(lifecycle, field):
         "futureUnknownTool",
     ],
 )
-def test_native_tool_requires_its_original_status(lifecycle, method, kind):
+def test_native_tool_requires_its_original_status(state, method, kind):
     notice = _notice(method, type=kind)
-    before = lifecycle.store.get(lifecycle.run.run_id).run.to_dict()
-    with binding_error("runtime_event_conflict"):
-        _record(lifecycle, notice)
-    assert _reopen(lifecycle).get(lifecycle.run.run_id).run.to_dict() == before
+    _assert_rejected(state, notice, binding_error("runtime_event_conflict"))
 
 
 @pytest.mark.parametrize("status", [None, "", False])
-def test_explicit_invalid_status_cannot_be_replaced_by_method(lifecycle, status):
+def test_explicit_invalid_status_cannot_be_replaced_by_method(state, status):
     notice = _notice("item/completed", text="message")
     notice["payload"]["item"]["status"] = status
-    before = lifecycle.store.get(lifecycle.run.run_id).run.to_dict()
-    with pytest.raises(XiaoxBindingError):
-        _record(lifecycle, notice)
-    assert _reopen(lifecycle).get(lifecycle.run.run_id).run.to_dict() == before
+    _assert_rejected(state, notice, pytest.raises(XiaoxBindingError))
 
 
-def test_terminal_before_start_and_late_item_preserve_monotone_turn(lifecycle):
-    assert _record(lifecycle, _notice("turn/completed", "completed"))
-    assert not _record(lifecycle, _notice("turn/started", "inProgress"))
-    assert _record(lifecycle, _notice("item/completed", text="recovered final"))
-    assert not _record(lifecycle, _notice("item/started"))
-    binding = _reopen(lifecycle).get(lifecycle.run.run_id)
+def test_terminal_before_start_and_late_item_preserve_monotone_turn(state):
+    assert _record(state, _notice("turn/completed", "completed"))
+    assert not _record(state, _notice("turn/started", "inProgress"))
+    assert _record(state, _notice("item/completed", text="recovered final"))
+    assert not _record(state, _notice("item/started"))
+    binding = _reopen(state).get(state.run.run_id)
     assert binding.metadata["lifecycle"]["turns"]["turn-one"]["state"] == "completed"
     assert [e.data["next_status"] for e in _events(binding.run)] == ["completed", "completed"]
 
@@ -209,21 +224,21 @@ def test_terminal_before_start_and_late_item_preserve_monotone_turn(lifecycle):
 @pytest.mark.parametrize(
     "method,status", [("turn/started", "inProgress"), ("turn/completed", "completed"), ("item/completed", "completed")]
 )
-def test_two_independent_writers_commit_one_native_observation(lifecycle, method, status):
+def test_two_independent_writers_commit_one_native_observation(state, method, status):
     notice = _notice(method, status)
     with ThreadPoolExecutor(max_workers=2) as pool:
         calls = [
-            pool.submit(_record, lifecycle, notice, store=_reopen(lifecycle)) for _ in range(2)
+            pool.submit(_record, state, notice, store=_reopen(state)) for _ in range(2)
         ]
         results = [call.result(timeout=15) for call in calls]
-    persisted = _reopen(lifecycle).get(lifecycle.run.run_id)
+    persisted = _reopen(state).get(state.run.run_id)
     events = _events(persisted.run)
     assert len(events) == persisted.metadata["lifecycle"]["sequence"] == 1
     assert [event.to_dict() for event in results if event is not None] == [events[0].to_dict()]
 
 
-def test_cas_retry_keeps_other_committed_facts_and_no_phantom_event(lifecycle, monkeypatch):
-    repository = lifecycle.store.repository
+def test_cas_retry_keeps_other_committed_facts_and_no_phantom_event(state, monkeypatch):
+    repository = state.store.repository
     original = repository.save_if_unchanged
     calls = 0
 
@@ -233,7 +248,7 @@ def test_cas_retry_keeps_other_committed_facts_and_no_phantom_event(lifecycle, m
         assert candidate.metadata["xiaox_runtime"] is not previous.metadata["xiaox_runtime"]
         assert candidate.metadata["runtime_context"] is not previous.metadata["runtime_context"]
         if calls == 1:
-            other = _reopen(lifecycle).repository
+            other = _reopen(state).repository
             observed = other.get(previous.run_id)
             updated = copy.deepcopy(observed)
             updated.metadata["independent_observation"] = "committed"
@@ -241,8 +256,8 @@ def test_cas_retry_keeps_other_committed_facts_and_no_phantom_event(lifecycle, m
         return original(candidate, previous, **options)
 
     monkeypatch.setattr(repository, "save_if_unchanged", concurrent_update)
-    assert _record(lifecycle, _notice("turn/started", "inProgress"))
-    run = _reopen(lifecycle).get(lifecycle.run.run_id).run
+    assert _record(state, _notice("turn/started", "inProgress"))
+    run = _reopen(state).get(state.run.run_id).run
     assert calls == 2
     assert run.metadata["independent_observation"] == "committed"
     assert len(_events(run)) == 1
@@ -251,10 +266,10 @@ def test_cas_retry_keeps_other_committed_facts_and_no_phantom_event(lifecycle, m
 @pytest.mark.parametrize(
     "method,status", [("turn/started", "inProgress"), ("turn/completed", "completed"), ("item/completed", "completed")]
 )
-def test_real_transaction_failure_rolls_back_state_and_history(lifecycle, monkeypatch, method, status):
-    repository = lifecycle.store.repository
+def test_real_transaction_failure_rolls_back_state_and_history(state, monkeypatch, method, status):
+    repository = state.store.repository
     original = repository.save_in_session
-    before = repository.get(lifecycle.run.run_id).to_dict()
+    before = repository.get(state.run.run_id).to_dict()
 
     def fail_after_flush(db, run, **options):
         original(db, run, **options)
@@ -263,15 +278,14 @@ def test_real_transaction_failure_rolls_back_state_and_history(lifecycle, monkey
 
     monkeypatch.setattr(repository, "save_in_session", fail_after_flush)
     with pytest.raises(RuntimeError, match="injected lifecycle"):
-        _record(lifecycle, _notice(method, status))
-    assert _reopen(lifecycle).get(lifecycle.run.run_id).run.to_dict() == before
+        _record(state, _notice(method, status))
+    assert _reopen(state).get(state.run.run_id).run.to_dict() == before
     monkeypatch.setattr(repository, "save_in_session", original)
-    assert _record(lifecycle, _notice(method, status))
-    assert len(_events(_reopen(lifecycle).get(lifecycle.run.run_id).run)) == 1
+    assert _record(state, _notice(method, status))
+    assert len(_events(_reopen(state).get(state.run.run_id).run)) == 1
 
 
-def test_replaced_authorization_generation_rejects_late_events(lifecycle):
-    state = lifecycle
+def test_replaced_authorization_generation_rejects_late_events(state):
     assert _record(state, _notice("turn/started", "inProgress"))
     state.store.close(state.run.run_id, "waiting_user", generation=state.generation)
     state.store.create(state.run.run_id)
@@ -283,8 +297,7 @@ def test_replaced_authorization_generation_rejects_late_events(lifecycle):
 
 @pytest.mark.parametrize("match", [True, False])
 @pytest.mark.parametrize("server", ["xcmax", "foreign"])
-def test_native_tool_correlates_only_original_claim_and_fingerprint(lifecycle, match, server):
-    state = lifecycle
+def test_native_tool_correlates_only_original_claim_and_fingerprint(state, match, server):
     assert _record(state, _notice("turn/started", "inProgress"))
     call, created = _customer_claim(
         state, state.store, "business-call", {"scope": "original"}, action="list", parallel=False
@@ -313,13 +326,10 @@ def test_native_tool_correlates_only_original_claim_and_fingerprint(lifecycle, m
 
 
 @pytest.mark.parametrize("concurrent", [False, True])
-def test_tool_callback_before_native_start_keeps_original_host_intent(lifecycle, concurrent):
-    state = lifecycle
+def test_tool_callback_before_native_start_keeps_original_host_intent(state, concurrent):
     assert _record(state, _notice("turn/completed", "completed"))
-    state.store.begin_runtime_attempt(state.run.run_id, generation=state.generation, host_attempt=2)
-    next_turn = event(
-        "turn/started", {"turn": {"id": "turn-two", "status": "inProgress"}}, turn_id="turn-two"
-    )
+    _begin(state, 2)
+    next_turn = _notice("turn/started", "inProgress", id="turn-two")
 
     def claim():
         return _customer_claim(
@@ -343,15 +353,12 @@ def test_tool_callback_before_native_start_keeps_original_host_intent(lifecycle,
     assert persisted.metadata["lifecycle"]["turns"]["turn-one"]["state"] == "completed"
 
 
-def test_reopen_cannot_resend_unobserved_native_attempt(lifecycle):
-    state = lifecycle
-    state.store.begin_runtime_attempt(state.run.run_id, generation=state.generation, host_attempt=1)
+def test_reopen_cannot_resend_unobserved_native_attempt(state):
+    _begin(state)
     before = state.store.get(state.run.run_id).run.to_dict()
     for attempt in (1, 2):
         with pytest.raises(XiaoxBindingError):
-            _reopen(state).begin_runtime_attempt(
-                state.run.run_id, generation=state.generation, host_attempt=attempt
-            )
+            _begin(state, attempt, reopen=True)
     assert _reopen(state).get(state.run.run_id).run.to_dict() == before
 
 
@@ -360,10 +367,9 @@ def test_reopen_cannot_resend_unobserved_native_attempt(lifecycle):
     "change", ["delete", "generation", "attempt", "foreign_turn", "forged_admission"]
 )
 def test_cas_cannot_discard_or_replace_unconfirmed_dispatch_intent(
-    lifecycle, observed_start, change
+    state, observed_start, change
 ):
-    state = lifecycle
-    state.store.begin_runtime_attempt(state.run.run_id, generation=state.generation, host_attempt=1)
+    _begin(state)
     if observed_start:
         assert _record(state, _notice("turn/started", "inProgress"))
     repo = state.store.repository
@@ -393,22 +399,15 @@ def test_cas_cannot_discard_or_replace_unconfirmed_dispatch_intent(
         repo.save_if_unchanged(candidate, previous)
     assert _reopen(state).get(state.run.run_id).run.to_dict() == previous.to_dict()
     with binding_error("runtime_event_reconciliation_required"):
-        _reopen(state).begin_runtime_attempt(
-            state.run.run_id, generation=state.generation, host_attempt=2
-        )
+        _begin(state, 2, reopen=True)
     assert _reopen(state).get(state.run.run_id).run.to_dict() == previous.to_dict()
 
 
-def test_same_generation_advances_only_after_original_native_terminal(lifecycle):
-    state = lifecycle
-    state.store.begin_runtime_attempt(state.run.run_id, generation=state.generation, host_attempt=1)
+def test_same_generation_advances_only_after_original_native_terminal(state):
+    _begin(state)
     assert _record(state, _notice("turn/completed", "completed"))
-    _reopen(state).begin_runtime_attempt(
-        state.run.run_id, generation=state.generation, host_attempt=2
-    )
-    next_turn = event(
-        "turn/started", {"turn": {"id": "turn-two", "status": "inProgress"}}, turn_id="turn-two"
-    )
+    _begin(state, 2, reopen=True)
+    next_turn = _notice("turn/started", "inProgress", id="turn-two")
     assert _record(state, next_turn, attempt=2)
     persisted = _reopen(state).get(state.run.run_id)
     assert persisted.metadata["runtime_attempt"] == {
@@ -421,9 +420,8 @@ def test_same_generation_advances_only_after_original_native_terminal(lifecycle)
 
 
 @pytest.mark.parametrize("observed_terminal", [False, True])
-def test_new_generation_cannot_replace_unconfirmed_native_dispatch(lifecycle, observed_terminal):
-    state = lifecycle
-    state.store.begin_runtime_attempt(state.run.run_id, generation=state.generation, host_attempt=1)
+def test_new_generation_cannot_replace_unconfirmed_native_dispatch(state, observed_terminal):
+    _begin(state)
     if observed_terminal:
         assert _record(state, _notice("turn/completed", "completed"))
     state.store.close(state.run.run_id, "waiting_user", generation=state.generation)
@@ -431,14 +429,10 @@ def test_new_generation_cannot_replace_unconfirmed_native_dispatch(lifecycle, ob
     before = state.store.get(state.run.run_id).run.to_dict()
     if not observed_terminal:
         with binding_error("runtime_event_reconciliation_required"):
-            _reopen(state).begin_runtime_attempt(
-                state.run.run_id, generation=generation, host_attempt=1
-            )
+            _begin(state, reopen=True, generation=generation)
         assert _reopen(state).get(state.run.run_id).run.to_dict() == before
     else:
-        _reopen(state).begin_runtime_attempt(
-            state.run.run_id, generation=generation, host_attempt=1
-        )
+        _begin(state, reopen=True, generation=generation)
         current = state.store.get(state.run.run_id).metadata
         assert current["runtime_attempt"]["generation"] == generation
         assert current["lifecycle"]["turns"]["turn-one"]["generation"] == state.generation
@@ -446,11 +440,10 @@ def test_new_generation_cannot_replace_unconfirmed_native_dispatch(lifecycle, ob
 
 @pytest.mark.parametrize("failure_point", ["admission", "commit"])
 def test_progress_budget_and_dispatch_intent_share_one_transaction(
-    lifecycle, monkeypatch, failure_point
+    state, monkeypatch, failure_point
 ):
     from app.domain.task_lifecycle.react_progress import CONTROL_KEY, admit_turn, ensure_control
 
-    state = lifecycle
     state.store.update(state.run.run_id, lambda _run, metadata: ensure_control(metadata, 24))
     before = state.store.get(state.run.run_id).run.to_dict()
     repository = state.store.repository
@@ -469,17 +462,10 @@ def test_progress_budget_and_dispatch_intent_share_one_transaction(
     if failure_point == "commit":
         monkeypatch.setattr(repository, "save_in_session", fail_commit)
     with pytest.raises(RuntimeError, match="injected"):
-        state.store.begin_runtime_attempt(
-            state.run.run_id, generation=state.generation, host_attempt=1, admit=admit
-        )
+        _begin(state, admit=admit)
     assert _reopen(state).get(state.run.run_id).run.to_dict() == before
     monkeypatch.setattr(repository, "save_in_session", original)
-    state.store.begin_runtime_attempt(
-        state.run.run_id,
-        generation=state.generation,
-        host_attempt=1,
-        admit=lambda _run, metadata: admit_turn(metadata),
-    )
+    _begin(state, admit=lambda _run, metadata: admit_turn(metadata))
     persisted = _reopen(state).get(state.run.run_id)
     assert persisted.metadata[CONTROL_KEY]["execution_turns"] == 1
     assert persisted.metadata["runtime_attempt"] == {
@@ -489,26 +475,19 @@ def test_progress_budget_and_dispatch_intent_share_one_transaction(
     }
 
 
-def test_stale_ordinary_writer_does_not_replenish_progress_or_intent(lifecycle):
+def test_stale_ordinary_writer_does_not_replenish_progress_or_intent(state):
     from app.domain.task_lifecycle.react_progress import CONTROL_KEY, admit_turn, ensure_control
 
-    state = lifecycle
     state.store.update(state.run.run_id, lambda _run, metadata: ensure_control(metadata, 24))
     stale = state.store.repository.get(state.run.run_id)
-    state.store.begin_runtime_attempt(
-        state.run.run_id,
-        generation=state.generation,
-        host_attempt=1,
-        admit=lambda _run, metadata: admit_turn(metadata),
-    )
+    _begin(state, admit=lambda _run, metadata: admit_turn(metadata))
     state.store.repository.save(stale)
     persisted = _reopen(state).get(state.run.run_id)
     assert persisted.metadata[CONTROL_KEY]["execution_turns"] == 1
     assert persisted.metadata["runtime_attempt"]["host_attempt"] == 1
 
 
-def test_ordinary_stale_save_cannot_erase_or_invent_lifecycle(lifecycle):
-    state = lifecycle
+def test_ordinary_stale_save_cannot_erase_or_invent_lifecycle(state):
     stale = state.store.repository.get(state.run.run_id)
     assert _record(state, _notice("turn/started", "inProgress"))
     saved = state.store.repository.get(state.run.run_id)
@@ -526,10 +505,10 @@ def test_ordinary_stale_save_cannot_erase_or_invent_lifecycle(lifecycle):
 
 
 @pytest.mark.parametrize("change", ["state", "digest", "sequence", "history"])
-def test_cas_cannot_rewrite_native_terminal_or_detach_event_version(lifecycle, change):
-    assert _record(lifecycle, _notice("turn/completed", "completed"))
-    repo = lifecycle.store.repository
-    previous = repo.get(lifecycle.run.run_id)
+def test_cas_cannot_rewrite_native_terminal_or_detach_event_version(state, change):
+    assert _record(state, _notice("turn/completed", "completed"))
+    repo = state.store.repository
+    previous = repo.get(state.run.run_id)
     candidate = copy.deepcopy(previous)
     ledger = candidate.metadata["xiaox_runtime"]["lifecycle"]
     if change == "state":
@@ -542,18 +521,18 @@ def test_cas_cannot_rewrite_native_terminal_or_detach_event_version(lifecycle, c
         _events(candidate)[0].data["next_status"] = "failed"
     with pytest.raises(XiaoxBindingError):
         repo.save_if_unchanged(candidate, previous)
-    assert _reopen(lifecycle).get(lifecycle.run.run_id).run.to_dict() == previous.to_dict()
+    assert _reopen(state).get(state.run.run_id).run.to_dict() == previous.to_dict()
 
 
 @pytest.mark.parametrize("fabricated", ["empty", "mismatched_projection"])
 def test_cas_rejects_state_change_paired_with_unrelated_or_inconsistent_event(
-    lifecycle, fabricated
+    state, fabricated
 ):
     from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
 
-    assert _record(lifecycle, _notice("turn/started", "inProgress"))
-    repo = lifecycle.store.repository
-    previous = repo.get(lifecycle.run.run_id)
+    assert _record(state, _notice("turn/started", "inProgress"))
+    repo = state.store.repository
+    previous = repo.get(state.run.run_id)
     candidate = copy.deepcopy(previous)
     metadata = candidate.metadata["xiaox_runtime"]
     if fabricated == "empty":
@@ -564,27 +543,26 @@ def test_cas_rejects_state_change_paired_with_unrelated_or_inconsistent_event(
             candidate,
             metadata,
             _notice("turn/completed", "completed"),
-            generation=lifecycle.generation,
+            generation=state.generation,
             host_attempt=1,
         )
     metadata["lifecycle"]["turns"]["turn-one"]["state"] = "failed"
     with pytest.raises(XiaoxBindingError):
         repo.save_if_unchanged(candidate, previous)
-    assert _reopen(lifecycle).get(lifecycle.run.run_id).run.to_dict() == previous.to_dict()
+    assert _reopen(state).get(state.run.run_id).run.to_dict() == previous.to_dict()
 
 
-def test_repeated_agent_message_start_does_not_conflict_with_draft_evolution(lifecycle):
-    assert _record(lifecycle, _notice("item/started", text=""))
-    before = lifecycle.store.get(lifecycle.run.run_id).run.to_dict()
-    assert not _record(lifecycle, _notice("item/started", text="draft"), store=_reopen(lifecycle))
-    assert lifecycle.store.get(lifecycle.run.run_id).run.to_dict() == before
-    assert _record(lifecycle, _notice("item/completed", text="final"))
+def test_repeated_agent_message_start_does_not_conflict_with_draft_evolution(state):
+    assert _record(state, _notice("item/started", text=""))
+    before = state.store.get(state.run.run_id).run.to_dict()
+    assert not _record(state, _notice("item/started", text="draft"), store=_reopen(state))
+    assert state.store.get(state.run.run_id).run.to_dict() == before
+    assert _record(state, _notice("item/completed", text="final"))
     with pytest.raises(XiaoxBindingError):
-        _record(lifecycle, _notice("item/completed", text="different final"))
+        _record(state, _notice("item/completed", text="different final"))
 
 
-def test_runtime_feedback_returns_the_original_committed_event_after_reopen(lifecycle):
-    state = lifecycle
+def test_runtime_feedback_returns_the_original_committed_event_after_reopen(state):
     committed = _record(state, _notice("turn/started", "inProgress"))
     assert committed is not None
     reopened = _reopen(state)
@@ -596,9 +574,8 @@ def test_runtime_feedback_returns_the_original_committed_event_after_reopen(life
     assert len(_events(reopened.get(state.run.run_id).run)) == 1
 
 
-def test_independent_free_reads_share_original_sql_run_without_unlocking_writes(lifecycle, monkeypatch):
+def test_independent_free_reads_share_original_sql_run_without_unlocking_writes(state, monkeypatch):
     monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", "4")
-    state = lifecycle
     assert _record(state, _notice("turn/started", "inProgress"))
 
     def claim(index, *, parallel=True, read_only=True, cost=0, keyword=None):
@@ -632,8 +609,7 @@ def test_independent_free_reads_share_original_sql_run_without_unlocking_writes(
     assert persisted.run.metadata["reserved_cost_units"] == 0
 
 
-def test_parallel_read_claim_rejects_writes_and_unbounded_cost(lifecycle):
-    state = lifecycle
+def test_parallel_read_claim_rejects_writes_and_unbounded_cost(state):
     state.store.update(
         state.run.run_id,
         lambda run, metadata: run.metadata.update(ai_cost_budget_units=None),
@@ -647,9 +623,8 @@ def test_parallel_read_claim_rejects_writes_and_unbounded_cost(lifecycle):
     assert state.store.get(state.run.run_id).metadata["calls"] == {}
 
 
-def test_paid_independent_reads_reserve_original_budget_atomically(lifecycle, monkeypatch):
+def test_paid_independent_reads_reserve_original_budget_atomically(state, monkeypatch):
     monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", "4")
-    state = lifecycle
     assert _record(state, _notice("turn/started", "inProgress"))
     state.store.update(
         state.run.run_id,
@@ -674,11 +649,10 @@ def test_paid_independent_reads_reserve_original_budget_atomically(lifecycle, mo
     assert persisted.run.metadata["reserved_cost_units"] == 8
 
 
-def test_parallel_read_capacity_reports_actual_fence(lifecycle, monkeypatch):
+def test_parallel_read_capacity_reports_actual_fence(state, monkeypatch):
     monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", "6")
     limit = 6
 
-    state = lifecycle
     assert _record(state, _notice("turn/started", "inProgress"))
     metadata = state.store.get(state.run.run_id).metadata
     assert parallel_read_capacity(metadata)["available_parallel_read_slots"] == limit
@@ -772,8 +746,7 @@ def test_parallel_slots_count_consistent_receipt_aliases_once(claimed_read):
         (["private-unknown-kind"], None, None),
     ],
 )
-def test_native_error_survives_reopen_as_safe_category_only(lifecycle, info, code, status):
-    state = lifecycle
+def test_native_error_survives_reopen_as_safe_category_only(state, info, code, status):
     _record(state, _notice("turn/started", "inProgress"))
     notice = _notice("turn/completed", "failed")
     notice["payload"]["turn"]["error"] = {
@@ -790,8 +763,7 @@ def test_native_error_survives_reopen_as_safe_category_only(lifecycle, info, cod
     assert events[-1].data.get("native_http_status") == status
 
 
-def test_native_capability_rejection_keeps_only_safe_gateway_code(lifecycle):
-    state = lifecycle
+def test_native_capability_rejection_keeps_only_safe_gateway_code(state):
     _record(state, _notice("turn/started", "inProgress"))
     notice = _notice("turn/completed", "failed")
     notice["payload"]["turn"]["error"] = {

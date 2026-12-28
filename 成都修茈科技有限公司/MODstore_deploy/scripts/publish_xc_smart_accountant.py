@@ -143,7 +143,7 @@ def main() -> int:
         try:
             align_errs = package_manifest_alignment_errors(rec, tmp_path)
             if align_errs:
-                print(json.dumps({"ok": False, "errors": align_errs}, ensure_ascii=False))
+                print(json.dumps({"ok": False, "errors": ["manifest_mismatch"], "count": len(align_errs)}))
                 return 1
             saved = append_package(rec, tmp_path)
         finally:

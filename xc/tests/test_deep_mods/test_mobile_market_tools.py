@@ -144,7 +144,17 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
 
         monkeypatch.setattr(store, "fetch_market_catalog_page", page)
         monkeypatch.setattr(store, "catalog_download_to", download)
+        from app.middleware.industry_context import IndustryContextMiddleware
+
+        # Bind the original request just as the product host does. A global
+        # inventory query without a request must not expose tenant-owned installs.
+        app.add_middleware(IndustryContextMiddleware)
         app.include_router(store.router, prefix="/api/mod-store")
+
+        @app.get("/inventory")
+        def inventory():
+            return [list(_installed_by_id()), installed_mod_ids()]
+
         client = TestClient(app, headers={"X-Session-ID": "mod-session-1"})
 
         def market():
@@ -170,8 +180,10 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
             assert result.is_success and result.json()["success"], result.text
             assert Path(manager.resolve_mod_directory(mid)) == signed_runtime_mod.root / mid
         assert all(item["is_installed"] for item in market())
-        assert set(ids) <= set(_installed_by_id())
-        assert set(ids) <= set(installed_mod_ids())
+        listed, installed = client.get("/inventory").json()
+        assert set(ids) <= set(listed)
+        assert set(ids) <= set(installed)
+        assert not set(ids).intersection(installed_mod_ids())
         from app.infrastructure.mods.management.http_routes import unload_mod_routes
 
         unload_mod_routes(manager, "xcagi-qms")
@@ -213,9 +225,12 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
                 )
                 run(ctx, tid, action, params)
             assert receipt.read_bytes() == before
-        denied = client.post("/api/mod-store/uninstall", json={"mod_id": ids[-1]})
+        # The signed package belongs to tenant 1. A different tenant cannot see or remove it.
+        other_session = {"X-Session-ID": "mod-session-2"}
+        assert not set(ids).intersection(client.get("/inventory", headers=other_session).json()[1])
+        denied = client.post("/api/mod-store/uninstall", json={"mod_id": ids[-1]}, headers=other_session)
         assert denied.status_code == 403
-        assert ids[-1] in installed_mod_ids()
+        assert ids[-1] in client.get("/inventory").json()[1]
         with mod_accounts.sessions.begin() as db:
             db.get(User, 1).role = "admin"
             db.get(User, 1).tier = "admin"
@@ -228,7 +243,7 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
         for mid in reversed(ids):
             removed = client.post("/api/mod-store/uninstall", json={"mod_id": mid})
             assert removed.is_success and removed.json()["success"], removed.text
-            assert mid not in installed_mod_ids()
+            assert mid not in client.get("/inventory").json()[1]
             assert not discover_mod_tool_declarations(mid)
         assert not any(item["is_installed"] for item in market())
         client.close()

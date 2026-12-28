@@ -229,13 +229,14 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
 def _create_schema(engine: Engine) -> None:
     """Keep SQLite check/create and legacy upgrade in the same exclusive transaction."""
-    from modstore_server.db.alembic_bootstrap import upgrade_unified_models_20261216
+    from modstore_server.db import alembic_bootstrap
 
     with engine.begin() as connection:
         if engine.dialect.name == "sqlite":
             connection.exec_driver_sql("BEGIN EXCLUSIVE")
         Base.metadata.create_all(connection)
-        upgrade_unified_models_20261216(connection)
+        alembic_bootstrap.upgrade_unified_models_20261216(connection)
+        alembic_bootstrap.upgrade_catalog_category_20261227(connection)
 
 
 def _ensure_columns(engine: Engine) -> None:
@@ -269,7 +270,6 @@ def _ensure_columns(engine: Engine) -> None:
         ("ai_model_prices", "official_min_charge", "FLOAT"),
         ("ai_model_prices", "official_source", "VARCHAR(512) DEFAULT ''"),
         ("ai_model_prices", "official_synced_at", "DATETIME"),
-        ("catalog_items", "mod_category", "VARCHAR(32) DEFAULT ''"),
     ]
     for table, column, ddl in patches:
         _add_column_if_missing(engine, table, column, ddl)

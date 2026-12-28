@@ -1,4 +1,10 @@
 {
+  "app.application.employee_runtime": [
+    ["loader", ["DIRECT_PYTHON_RUNTIME_MISSING_MSG"]],
+    ["agent", ["EmployeeAgent"]],
+    ["executor", ["execute_employee_task_local"]],
+    ["loader", ["load_employee_pack_from_disk", "pack_has_direct_python_runtime", "parse_employee_config_v2", "resolve_pack_dir"]]
+  ],
   "app.application": [
     ["ai_chat_app_service", ["AIChatApplicationService", "get_ai_chat_app_service"]],
     ["auth_app_service", ["AuthApplicationService", "get_auth_app_service"]],

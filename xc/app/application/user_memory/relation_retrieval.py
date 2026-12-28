@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from math import ceil
 from typing import Any
 
-from xcagi_core import relation_mentions, relation_walk
+from xcagi_core import memory_records, relation_mentions, relation_walk
 
 from app.domain.user_memory.policy import is_recallable_memory
 
@@ -67,7 +67,7 @@ def relation_paths(
     """Return shortest evidence paths and whether the traversal exhausted its budget."""
     if max_hops <= 0:
         return {}, False
-    by_key = {key: row for row in rows if is_recallable_memory(row) and all(key := record_key(row))}
+    by_key = {key: row for row in memory_records(rows)[0] if all(key := record_key(row))}
     keys = sorted(by_key)
     entities = [_entities(key[0], by_key[key].get("value")) for key in keys]
     hits, truncated = relation_walk(memory_bytes(query.casefold()), entities, ceil(min(3, max_hops)))
@@ -221,12 +221,13 @@ def select_effective_records(
     records from the same authorized access context. No record is mutated.
     """
     instant = at or datetime.now(UTC)
+    records, structured = memory_records(rows)
+    if not structured:
+        return ([], [], len(records)) if require_explicit else (records, [], 0)
     eligible: list[dict[str, Any]] = []
     unavailable = 0
     groups: dict[tuple[str, str, str, str], list[tuple[dict[str, Any], str]]] = defaultdict(list)
-    for row in rows:
-        if not is_recallable_memory(row):
-            continue
+    for row in records:
         try:
             start, end = validity_bounds(row.get("value"))
         except ValueError:
@@ -258,7 +259,9 @@ def select_effective_records(
                 "resolution": "review_required",
             }
         )
-    return [row for row in eligible if record_key(row) not in withheld], conflicts, unavailable
+    if withheld:
+        eligible = [row for row in eligible if record_key(row) not in withheld]
+    return eligible, conflicts, unavailable
 
 
 def relation_write_conflicts(
@@ -278,8 +281,8 @@ def relation_write_conflicts(
     start, end = validity_bounds(value)
     singleton = value.get("relation_cardinality") == "one"
     conflicts: list[dict[str, Any]] = []
-    for row in rows:
-        if not is_recallable_memory(row) or row.get("memory_id") == candidate.get("memory_id"):
+    for row in memory_records(rows)[0]:
+        if row.get("memory_id") == candidate.get("memory_id"):
             continue
         other = _relation_key(row)
         if other is None or other[0] != key or other[1] == object_key:

@@ -11,26 +11,27 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
-from xcagi_core import dispatch_candidates
+from xcagi_core import dispatch_candidates, queue_enqueue, queue_release
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
-from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
     TaskExecutionRepository,
     _approval_timeout_run,
     approval_deadline_elapsed,
+    approval_outcome,
     approval_request_time,
     approval_timeout_fields,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
+    claim_enqueue_key,
     claim_fields,
     enqueue_fields,
+    execution_identity,
     execution_update,
     lease_fields,
     owns_lease,
-    parked_fields,
     queue_transition,
     record_open_effect,
     remember_approval_timeout,
@@ -110,25 +111,12 @@ class InMemoryTaskExecutionRepository:
         with self._lock:
             row = self._rows.get(run.run_id)
             require_execution_identity(run, row)
-            if idempotency_key:
-                prior = self._book.claim_key(
-                    "agent",
-                    tenant_id_of_run(run),
-                    idempotency_key,
-                    fingerprint or run.message,
-                    run.run_id,
-                )
-                if prior and prior in self._rows:
-                    return copy.deepcopy(self._rows[prior])
+            prior = claim_enqueue_key(self._book, run, idempotency_key, fingerprint)
+            if prior and prior in self._rows:
+                return copy.deepcopy(self._rows[prior])
             previous = row.state if row is not None else "created"
             if row is None:
-                row = AgentTaskExecution(
-                    run_id=run.run_id,
-                    task_id=task_id_of_run(run),
-                    user_id=run.user_id,
-                    tenant_id=tenant_id_of_run(run),
-                    created_at=now,
-                )
+                row = AgentTaskExecution(**execution_identity(run), created_at=now)
             from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
 
             recovery = run.metadata.get("recovery") or {}
@@ -266,7 +254,7 @@ class InMemoryTaskExecutionRepository:
                 if target == "running":
                     _apply(row, claim_fields(row, owner_id, current, lease_seconds, recovered))
                 else:
-                    _apply(row, parked_fields(target, code, current))
+                    _apply(row, queue_release(target, code, current))
                 record_queue_event(self._book, row, current, previous, target, code, owner_id)
                 self._publish_locked(row)
                 if target == "running":
@@ -390,9 +378,7 @@ class InMemoryTaskExecutionRepository:
             body = self._book.get("agent", row.tenant_id, row.run_id)
             if not approval_actor_allowed(body, actor):
                 raise TaskLifecycleError("无权审批该任务")
-            target = "queued" if decision == "approve" else "rejected"
-            if decision not in {"approve", "reject"}:
-                raise TaskLifecycleError("未知审批决定")
+            target, code = approval_outcome(decision)
             if self.expire_approval_if_due(run_id):
                 return None
             if target == "queued":
@@ -400,19 +386,11 @@ class InMemoryTaskExecutionRepository:
                     return None
                 previous = row.state
                 now = utc_now_iso()
-                row.state = "queued"
-                row.available_at = now
-                row.lease_owner = ""
-                row.lease_expires_at = ""
-                row.finished_at = ""
-                row.last_error_code = ""
-                row.updated_at = now
-                remember(
-                    body, at=now, source=previous, target="queued", code="approved", actor=actor
-                )
+                _apply(row, queue_enqueue(now))
+                remember(body, at=now, source=previous, target=target, code=code, actor=actor)
                 self._book.put("agent", row.tenant_id, row.run_id, body)
                 return self._publish_locked(row)
-            return self._transition_locked(row, target, error_code="approval_rejected")
+            return self._transition_locked(row, target, error_code=code)
 
     def lifecycle(self, run_id: str) -> dict[str, object]:
         with self._lock:

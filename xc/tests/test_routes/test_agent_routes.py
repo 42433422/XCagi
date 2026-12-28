@@ -4,16 +4,20 @@ import copy
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator import (
     AgentOrchestrator,
     InMemoryAgentRunRepository,
+    SQLAlchemyAgentRunRepository,
     get_agent_run_repository,
     set_agent_run_repository_for_tests,
 )
@@ -27,6 +31,9 @@ from app.application.agent_orchestrator.task_execution_repository import (
     InMemoryTaskExecutionRepository,
     get_task_execution_repository,
     set_task_execution_repository_for_tests,
+)
+from app.application.agent_orchestrator.task_execution_sql_repository import (
+    SQLAlchemyTaskExecutionRepository,
 )
 from app.fastapi_routes.domains.agent.agent_routes import router
 from app.infrastructure.auth.agent_principal import (
@@ -53,9 +60,6 @@ def test_agent_principal_keeps_actor_but_uses_verified_tutorial_tenant(
 
 @pytest.fixture(autouse=True)
 def _isolated_agent_task_repositories(tmp_path, monkeypatch):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
     from app.application.agent_orchestrator.approval_consumption_repository import (
         SQLAlchemyApprovalConsumptionRepository,
     )
@@ -77,6 +81,41 @@ def _isolated_agent_task_repositories(tmp_path, monkeypatch):
     set_task_execution_repository_for_tests(None)
     set_agent_run_repository_for_tests(None)
     engine.dispose()
+
+
+def _install_sql_repositories(factory):
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    set_agent_run_repository_for_tests(runs)
+    set_task_execution_repository_for_tests(queue)
+    return runs, queue
+
+
+@contextmanager
+def _task_repositories(path, durable=True):
+    if not durable:
+        yield get_agent_run_repository(), get_task_execution_repository(), None, None
+        return
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        factory = sessionmaker(bind=engine)
+        runs, queue = _install_sql_repositories(factory)
+        yield runs, queue, factory, engine
+    finally:
+        engine.dispose()
+
+
+def _interrupted_enqueue(queue, durable, message="queue write interrupted"):
+    method = "enqueue_in_session" if durable else "enqueue"
+    enqueue = getattr(queue, method)
+
+    def interrupt(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        if durable:
+            args[0].flush()
+        raise OSError(message)
+
+    return patch.object(queue, method, interrupt)
 
 
 @pytest.mark.parametrize(
@@ -251,14 +290,26 @@ def test_compact_task_list_trims_historical_rows_after_first_two():
     assert lite_runs and lite_runs[0]["call_receipts"] == []
 
 
-def test_empty_tenant_does_not_deduplicate_another_tenants_task():
-    body = {
-        "task_id": "same-id",
-        "title": "查询产品",
-        "tool_id": "products",
+def _query_task(task_id, title="查询产品", keyword="5003", *, tool_id="products", **extra):
+    return {
+        "task_id": task_id,
+        "title": title,
+        "tool_id": tool_id,
         "action": "query",
-        "params": {"keyword": "5003"},
+        "params": {"keyword": keyword},
+        **extra,
     }
+
+
+def _mod_client(mod_id, session_row_id=None):
+    authorization = {"mod_id": mod_id} if mod_id else None
+    if session_row_id is not None:
+        authorization.update(session_row_id=session_row_id, user_id="u1")
+    return _client(mod_authorization=authorization)
+
+
+def test_empty_tenant_does_not_deduplicate_another_tenants_task():
+    body = _query_task("same-id")
     scoped = _client(tenant_id="other").post("/api/agent/tasks", json=body)
     unscoped = _client().post("/api/agent/tasks", json=body)
     assert scoped.status_code == unscoped.status_code == 202
@@ -287,21 +338,13 @@ def test_create_task_reports_invalid_tool_reason(body, message):
 
 @pytest.mark.parametrize("second_mod", ["mod-b", ""])
 def test_unified_task_deduplication_rejects_different_mod_scope(second_mod):
-    body = {
-        "task_id": "same-mod-task-id",
-        "title": "查询产品",
-        "tool_id": "products",
-        "action": "query",
-        "params": {"keyword": "5003"},
-    }
-    first_client = _client(
-        mod_authorization={"mod_id": "mod-a", "session_row_id": 1, "user_id": "u1"}
-    )
+    body = _query_task("same-mod-task-id")
+    first_client = _mod_client("mod-a", 1)
     first = first_client.post("/api/agent/tasks", json=body)
     assert first.status_code == 202
     run_id = first.json()["data"]["run_id"]
     before = get_agent_run_repository().get(run_id).to_dict()
-    second = _client(mod_authorization={"mod_id": second_mod} if second_mod else None)
+    second = _mod_client(second_mod)
     rejected = second.post("/api/agent/tasks", json=body)
     assert rejected.status_code == 409
     assert run_id not in rejected.text
@@ -317,21 +360,12 @@ def test_unified_task_deduplication_rejects_different_mod_scope(second_mod):
 )
 @pytest.mark.parametrize("other_mod", ["mod-b", ""])
 def test_run_access_rejects_cross_mod_scope(method, suffix, other_mod):
-    owner = _client(mod_authorization={"mod_id": "mod-a", "session_row_id": 1, "user_id": "u1"})
-    created = owner.post(
-        "/api/agent/tasks",
-        json={
-            "task_id": "private-mod-task",
-            "title": "查询产品",
-            "tool_id": "products",
-            "action": "query",
-            "params": {"keyword": "5003"},
-        },
-    )
+    owner = _mod_client("mod-a", 1)
+    created = owner.post("/api/agent/tasks", json=_query_task("private-mod-task"))
     assert created.status_code == 202
     run_id = created.json()["data"]["run_id"]
     before = get_agent_run_repository().get(run_id).to_dict()
-    other = _client(mod_authorization={"mod_id": other_mod} if other_mod else None)
+    other = _mod_client(other_mod)
     rejected = other.request(method, f"/api/agent/runs/{run_id}{suffix}")
     assert rejected.status_code == 403
     assert run_id not in rejected.text
@@ -342,21 +376,12 @@ def test_run_access_rejects_cross_mod_scope(method, suffix, other_mod):
 @pytest.mark.parametrize("method,suffix", [("GET", ""), ("POST", "/read"), ("POST", "/archive")])
 @pytest.mark.parametrize("other_mod", ["mod-b", ""])
 def test_task_access_rejects_cross_mod_scope(method, suffix, other_mod):
-    owner = _client(mod_authorization={"mod_id": "mod-a", "session_row_id": 1, "user_id": "u1"})
-    created = owner.post(
-        "/api/agent/tasks",
-        json={
-            "task_id": "private-mod-task",
-            "title": "查询产品",
-            "tool_id": "products",
-            "action": "query",
-            "params": {"keyword": "5003"},
-        },
-    )
+    owner = _mod_client("mod-a", 1)
+    created = owner.post("/api/agent/tasks", json=_query_task("private-mod-task"))
     assert created.status_code == 202
     orchestrator = AgentOrchestrator()
     before = orchestrator.get_task(user_id="u1", task_id="private-mod-task", tenant_id="").to_dict()
-    other = _client(mod_authorization={"mod_id": other_mod} if other_mod else None)
+    other = _mod_client(other_mod)
     response = other.request(method, f"/api/agent/tasks/private-mod-task{suffix}")
     assert response.status_code == 404
     assert "private-mod-task" not in response.text
@@ -368,24 +393,12 @@ def test_task_access_rejects_cross_mod_scope(method, suffix, other_mod):
 
 
 def test_task_collection_filters_mod_before_limit_and_stream_snapshot():
-    owner = _client(mod_authorization={"mod_id": "mod-a", "session_row_id": 1, "user_id": "u1"})
-    other = _client(mod_authorization={"mod_id": "mod-b", "session_row_id": 2, "user_id": "u1"})
-    body = {
-        "title": "查询产品",
-        "tool_id": "products",
-        "action": "query",
-        "params": {"keyword": "5003"},
-    }
-    assert (
-        owner.post("/api/agent/tasks", json={**body, "task_id": "visible-task"}).status_code == 202
-    )
+    owner = _mod_client("mod-a", 1)
+    other = _mod_client("mod-b", 2)
+    assert owner.post("/api/agent/tasks", json=_query_task("visible-task")).status_code == 202
     for index in range(101):
-        assert (
-            other.post(
-                "/api/agent/tasks", json={**body, "task_id": f"hidden-task-{index}"}
-            ).status_code
-            == 202
-        )
+        task = _query_task(f"hidden-task-{index}")
+        assert other.post("/api/agent/tasks", json=task).status_code == 202
     listing = owner.get("/api/agent/tasks?limit=1").json()
     assert [task["task_id"] for task in listing["data"]] == ["visible-task"]
     assert listing["count"] == 1
@@ -486,6 +499,30 @@ def _client(
             )
         )
     return TestClient(app, raise_server_exceptions=False)
+
+
+def _enterprise_admin(trusted_actor, monkeypatch, **actor_options):
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, role="admin", **actor_options)
+    return actor, _client(actor=actor)
+
+
+def _approve_run(client, run_id):
+    url = f"/api/agent/runs/{run_id}"
+    grant = client.get(url).json()["approval"]["grant"]
+    return client.post(f"{url}/continue", json={"approval_grant": grant})
+
+
+def _pending_write_grant(actor, owner):
+    run_id = _seed_legacy_run(
+        user_id=str(actor.user_id), runtime_context=actor.context, write=True
+    ).run_id
+    _drain_background_run(run_id)
+    return run_id, owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
+
+
+def _watch_dispatcher():
+    return patch("app.fastapi_routes.domains.agent.agent_routes.notify_agent_task_dispatcher")
 
 
 @pytest.fixture
@@ -943,16 +980,8 @@ def test_record_observed_tool_rejects_write_or_unknown_tools() -> None:
     ],
 )
 def test_observed_receipt_classification_survives_sql_storage_and_bounded_view(trusted_actor, case):
-    from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-
     actor = trusted_actor(role="admin")
-    set_agent_run_repository_for_tests(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
-    set_task_execution_repository_for_tests(
-        SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
-    )
+    _install_sql_repositories(actor.factory)
     output = {"success": True}
     if case == "deep_unknown":
         child = {"outcome_unknown": True}
@@ -1040,9 +1069,7 @@ def test_approved_agent_run_without_source_evidence_stays_blocked(
     local_tools, trusted_actor, monkeypatch
 ) -> None:
     get_agent_run_repository().clear()
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, role="admin")
-    client = _client(actor=actor)
+    actor, client = _enterprise_admin(trusted_actor, monkeypatch)
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool"
     ) as mock_execute:
@@ -1098,18 +1125,12 @@ def test_continue_rejects_missing_mismatched_and_replayed_grants(
     local_tools, trusted_actor, monkeypatch
 ) -> None:
     get_agent_run_repository().clear()
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, role="admin")
-    owner = _client(actor=actor)
+    actor, owner = _enterprise_admin(trusted_actor, monkeypatch)
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
         return_value={"success": True},
     ) as execute:
-        run_id = _seed_legacy_run(
-            user_id=str(actor.user_id), runtime_context=actor.context, write=True
-        ).run_id
-        _drain_background_run(run_id)
-        grant = owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
+        run_id, grant = _pending_write_grant(actor, owner)
         second_grant = owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
 
         missing_grant = owner.post(f"/api/agent/runs/{run_id}/continue", json={})
@@ -1155,17 +1176,12 @@ def test_continue_rejects_missing_mismatched_and_replayed_grants(
 def test_approval_storage_failure_preserves_waiting_run_and_allows_retry(
     tmp_path, monkeypatch, local_tools, trusted_actor
 ):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
     from app.application.agent_orchestrator import approval_grant
     from app.application.agent_orchestrator.approval_consumption_repository import (
         SQLAlchemyApprovalConsumptionRepository,
     )
 
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, role="admin")
-    owner = _client(actor=actor)
+    actor, owner = _enterprise_admin(trusted_actor, monkeypatch)
     engine = create_engine(f"sqlite:///{tmp_path / 'unmigrated.db'}")
     durable_repository = approval_grant._consumption_repository()
     unavailable_repository = SQLAlchemyApprovalConsumptionRepository(sessionmaker(bind=engine))
@@ -1174,19 +1190,13 @@ def test_approval_storage_failure_preserves_waiting_run_and_allows_retry(
             "app.application.facades.tools_facade.execute_registered_workflow_tool",
             return_value={"success": True},
         ) as execute:
-            run_id = _seed_legacy_run(
-                user_id=str(actor.user_id), runtime_context=actor.context, write=True
-            ).run_id
-            _drain_background_run(run_id)
-            grant = owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
+            run_id, grant = _pending_write_grant(actor, owner)
             monkeypatch.setattr(
                 approval_grant,
                 "_consumption_repository",
                 lambda: unavailable_repository,
             )
-            with patch(
-                "app.fastapi_routes.domains.agent.agent_routes.notify_agent_task_dispatcher"
-            ) as notify:
+            with _watch_dispatcher() as notify:
                 rejected = owner.post(
                     f"/api/agent/runs/{run_id}/continue", json={"approval_grant": grant}
                 )
@@ -1214,63 +1224,47 @@ def test_approval_storage_failure_preserves_waiting_run_and_allows_retry(
 def test_durable_http_approval_rolls_back_enqueue_failure_and_retries(
     tmp_path, monkeypatch, renew_session
 ):
-    from sqlalchemy import create_engine
     from sqlalchemy.exc import OperationalError
-    from sqlalchemy.orm import sessionmaker
 
     from app.application.agent_orchestrator.approval_grant import issue_approval_grant
-    from app.application.agent_orchestrator.run_sql_repository import (
-        SQLAlchemyAgentRunRepository,
-    )
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.db.models.agent_approval import AgentApprovalConsumption
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'http-atomic.db'}")
-    factory = sessionmaker(bind=engine)
-    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    set_agent_run_repository_for_tests(runs)
-    set_task_execution_repository_for_tests(queue)
-    AgentApprovalConsumption.__table__.create(engine)
-    run = AgentRun(
-        user_id="owner",
-        message="approve",
-        status="waiting_user",
-        steps=[
-            AgentStep(
-                node_id="node",
-                tool_id="sales",
-                action="create_order",
-                status="waiting_user",
-            )
-        ],
-    )
-    previous_binding = {
-        "session_row_id": 1,
-        "user_id": "owner",
-        "mod_id": "sales",
-        "account_tenant_id": "",
-        "account_role": "user",
-    }
-    if renew_session:
-        run.metadata["runtime_context"] = {"_mod_authorization": previous_binding}
-    runs.save(run)
-    token = issue_approval_grant(run, principal_id="owner")["grant"]
-    enqueue = queue.enqueue_in_session
+    with _task_repositories(tmp_path / "http-atomic.db") as (runs, queue, factory, engine):
+        AgentApprovalConsumption.__table__.create(engine)
+        run = AgentRun(
+            user_id="owner",
+            message="approve",
+            status="waiting_user",
+            steps=[
+                AgentStep(
+                    node_id="node",
+                    tool_id="sales",
+                    action="create_order",
+                    status="waiting_user",
+                )
+            ],
+        )
+        previous_binding = {
+            "session_row_id": 1,
+            "user_id": "owner",
+            "mod_id": "sales",
+            "account_tenant_id": "",
+            "account_role": "user",
+        }
+        if renew_session:
+            run.metadata["runtime_context"] = {"_mod_authorization": previous_binding}
+        runs.save(run)
+        token = issue_approval_grant(run, principal_id="owner")["grant"]
+        enqueue = queue.enqueue_in_session
 
-    def interrupted(db, run, **kwargs):
-        enqueue(db, run, **kwargs)
-        db.flush()
-        raise OperationalError("injected failure", {}, RuntimeError("interrupted"))
+        def interrupted(db, run, **kwargs):
+            enqueue(db, run, **kwargs)
+            db.flush()
+            raise OperationalError("injected failure", {}, RuntimeError("interrupted"))
 
-    try:
         replacement = {**previous_binding, "session_row_id": 2} if renew_session else None
         client = _client("owner", mod_authorization=replacement)
-        with patch(
-            "app.fastapi_routes.domains.agent.agent_routes.notify_agent_task_dispatcher"
-        ) as notify:
+        with _watch_dispatcher() as notify:
             monkeypatch.setattr(queue, "enqueue_in_session", interrupted)
             failed = client.post(
                 f"/api/agent/runs/{run.run_id}/continue", json={"approval_grant": token}
@@ -1306,8 +1300,19 @@ def test_durable_http_approval_rolls_back_enqueue_failure_and_retries(
             )
             assert replay.status_code == 403
             notify.assert_called_once()
-    finally:
-        engine.dispose()
+
+
+def _waiting_inbound(**step_options):
+    step = AgentStep(
+        node_id="in", tool_id="inventory", action="stock_in", status="waiting_user", **step_options
+    )
+    return AgentRun(
+        user_id="owner",
+        message="inbound",
+        status="waiting_user",
+        steps=[step],
+        metadata={"runtime_context": {"tenant_id": "1"}},
+    )
 
 
 @pytest.mark.parametrize("fault", ["queue", "ledger", "consumed", "different_approver"])
@@ -1321,15 +1326,7 @@ def test_memory_http_approval_preserves_waiting_state_on_failure(monkeypatch, fa
 
     runs = get_agent_run_repository()
     queue = get_task_execution_repository()
-    run = AgentRun(
-        user_id="owner",
-        message="inbound",
-        status="waiting_user",
-        steps=[
-            AgentStep(node_id="in", tool_id="inventory", action="stock_in", status="waiting_user")
-        ],
-        metadata={"runtime_context": {"tenant_id": "1"}},
-    )
+    run = _waiting_inbound()
     runs.save(run)
     queue.enqueue_waiting_approval(
         run, approver="other" if fault == "different_approver" else "owner"
@@ -1354,9 +1351,7 @@ def test_memory_http_approval_preserves_waiting_state_on_failure(monkeypatch, fa
     endpoint = f"/api/agent/runs/{run.run_id}/continue"
     body = {"approval_grant": token}
     before = state()
-    with patch(
-        "app.fastapi_routes.domains.agent.agent_routes.notify_agent_task_dispatcher"
-    ) as notify:
+    with _watch_dispatcher() as notify:
         with monkeypatch.context() as injected:
             if fault in {"queue", "ledger"}:
                 target, method = (queue, "enqueue") if fault == "queue" else (runs, "_save")
@@ -1389,27 +1384,11 @@ def test_memory_http_approval_preserves_waiting_state_on_failure(monkeypatch, fa
 def test_approval_cannot_replace_persisted_tenant_and_does_not_consume_grant():
     from app.application.agent_orchestrator.approval_grant import issue_approval_grant
 
-    run = AgentRun(
-        user_id="owner",
-        message="inbound",
-        status="waiting_user",
-        steps=[
-            AgentStep(
-                node_id="in",
-                tool_id="inventory",
-                action="stock_in",
-                status="waiting_user",
-                params={"product_id": 1, "warehouse_id": 1, "quantity": 50},
-            )
-        ],
-    )
-    run.metadata["runtime_context"] = {"tenant_id": "1"}
+    run = _waiting_inbound(params={"product_id": 1, "warehouse_id": 1, "quantity": 50})
     get_agent_run_repository().save(run)
     token = issue_approval_grant(run, principal_id="owner")["grant"]
     client = _client("owner", tenant_id="1")
-    with patch(
-        "app.fastapi_routes.domains.agent.agent_routes.notify_agent_task_dispatcher"
-    ) as notify:
+    with _watch_dispatcher() as notify:
         response = client.post(
             f"/api/agent/runs/{run.run_id}/continue",
             json={"approval_grant": token, "runtime_context": {"tenant_id": "2"}},
@@ -1432,9 +1411,7 @@ def test_resume_rejects_tenant_change_without_control_command():
     repository = get_agent_run_repository()
     repository.save(run)
     before = repository.get(run.run_id).to_dict()
-    with patch(
-        "app.fastapi_routes.domains.agent.agent_routes.notify_agent_task_dispatcher"
-    ) as notify:
+    with _watch_dispatcher() as notify:
         response = _client("owner", tenant_id="1").post(
             f"/api/agent/runs/{run.run_id}/resume",
             json={"runtime_context": {"tenant_id": "2"}},
@@ -1507,14 +1484,10 @@ def test_run_list_filters_tenant_before_limit():
 def test_create_task_uses_authenticated_tenant_only(tenant):
     response = _client("owner", tenant_id=tenant).post(
         "/api/agent/tasks",
-        json={
-            "task_id": "tenant-binding",
-            "title": "客户查询",
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "示例"},
-            "runtime_context": {"tenant_id": "forged", "source": "test"},
-        },
+        json=_query_task(
+            "tenant-binding", "客户查询", "示例", tool_id="customers",
+            runtime_context={"tenant_id": "forged", "source": "test"},
+        ),
     )
     assert response.status_code == 202
     run = get_agent_run_repository().get(response.json()["data"]["run_id"])
@@ -1608,9 +1581,7 @@ def test_pause_resume_and_cancel_historical_run(
 ) -> None:
     get_agent_run_repository().clear()
     clear_run_controls_for_tests()
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, role="admin")
-    client = _client(actor=actor)
+    actor, client = _enterprise_admin(trusted_actor, monkeypatch)
     source_output, source_reads = route_read_source(actor, "products", [], "XG-5003")
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
@@ -1648,23 +1619,10 @@ def test_retry_agent_run_preserves_original_plan_and_task_identity(
     local_tools, trusted_actor, monkeypatch
 ) -> None:
     repository = get_agent_run_repository()
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, role="admin")
-    client = _client(actor=actor)
-    created = client.post(
-        "/api/agent/tasks",
-        json={
-            "task_id": "conversation-42",
-            "title": "库存核对任务",
-            "tool_id": "products",
-            "action": "query",
-            "params": {"keyword": "库存"},
-        },
-    ).json()["data"]
-    grant = client.get(f"/api/agent/runs/{created['run_id']}").json()["approval"]["grant"]
-    approved = client.post(
-        f"/api/agent/runs/{created['run_id']}/continue", json={"approval_grant": grant}
-    )
+    actor, client = _enterprise_admin(trusted_actor, monkeypatch)
+    body = _query_task("conversation-42", "库存核对任务", "库存")
+    created = client.post("/api/agent/tasks", json=body).json()["data"]
+    approved = _approve_run(client, created["run_id"])
     assert approved.status_code == 202
     assert approved.json()["data"]["status"] == "queued"
     with patch(
@@ -1686,13 +1644,7 @@ def test_retry_agent_run_preserves_original_plan_and_task_identity(
         user_id=str(actor.user_id), task_id="conversation-42"
     ).to_dict()
     history_before = queue.lifecycle(original.run_id)
-    enqueue = queue.enqueue
-
-    def interrupt_after_queue_write(*args, **kwargs):
-        enqueue(*args, **kwargs)
-        raise OSError("interrupted after retry queue write")
-
-    with patch.object(queue, "enqueue", interrupt_after_queue_write):
+    with _interrupted_enqueue(queue, False, "interrupted after retry queue write"):
         interrupted = client.post(f"/api/agent/runs/{original.run_id}/retry", json={})
     assert interrupted.status_code == 500
     assert repository.get(original.run_id).to_dict() == run_before
@@ -1805,44 +1757,16 @@ def test_get_agent_run_returns_404_for_missing_run() -> None:
 
 @pytest.mark.parametrize("durable", [True, False])
 def test_auto_admitted_http_task_and_queue_are_atomic(tmp_path, durable):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-
-    engine = None
-    if durable:
-        engine = create_engine(f"sqlite:///{tmp_path / 'auto-task.db'}")
-        factory = sessionmaker(bind=engine)
-        runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-        set_agent_run_repository_for_tests(runs)
-        set_task_execution_repository_for_tests(queue)
-    else:
-        runs = get_agent_run_repository()
-        queue = get_task_execution_repository()
-    body = {
-        "task_id": "read-orders",
-        "tool_id": "products",
-        "action": "query",
-        "params": {"keyword": "5003"},
-        "runtime_context": {"chat_approval_mode": "auto"},
-    }
-    client = _client()
-    write = "enqueue_in_session" if durable else "enqueue"
-    enqueue = getattr(queue, write)
-
-    def interrupt(*args, **kwargs):
-        enqueue(*args, **kwargs)
-        if durable:
-            args[0].flush()
-        raise OSError("queue write interrupted")
-
-    try:
-        with patch.object(queue, write, interrupt):
+    with _task_repositories(tmp_path / "auto-task.db", durable) as (runs, queue, _, _):
+        body = {
+            "task_id": "read-orders",
+            "tool_id": "products",
+            "action": "query",
+            "params": {"keyword": "5003"},
+            "runtime_context": {"chat_approval_mode": "auto"},
+        }
+        client = _client()
+        with _interrupted_enqueue(queue, durable):
             failed = client.post("/api/agent/tasks", json=body)
         assert failed.status_code == 500, failed.text
         assert runs.list_recent(user_id="u1") == []
@@ -1890,9 +1814,6 @@ def test_auto_admitted_http_task_and_queue_are_atomic(tmp_path, durable):
         assert old.json()["reconciliation_required"] is True
         assert runs.get(historical.run_id).to_dict() == original
         assert queue.get(historical.run_id) is None
-    finally:
-        if engine is not None:
-            engine.dispose()
 
 
 def test_unified_task_requires_approval_and_deduplicates_execution(
@@ -1900,9 +1821,7 @@ def test_unified_task_requires_approval_and_deduplicates_execution(
 ) -> None:
     repository = get_agent_run_repository()
     repository.clear()
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, role="admin")
-    client = _client(actor=actor)
+    actor, client = _enterprise_admin(trusted_actor, monkeypatch)
     body = {
         "task_id": "chat-shipment-001",
         "title": "生成客户甲发货单",
@@ -2029,13 +1948,7 @@ def test_cancelled_unstarted_shipment_can_be_previewed_again_without_execution(
 def test_cancelled_task_requires_an_explicit_new_business_request() -> None:
     repository = get_agent_run_repository()
     client = _client("task-owner")
-    body = {
-        "task_id": "cancelled-customer-query",
-        "title": "客户查询任务",
-        "tool_id": "customers",
-        "action": "query",
-        "params": {"keyword": "客户乙"},
-    }
+    body = _query_task("cancelled-customer-query", "客户查询任务", "客户乙", tool_id="customers")
     created = client.post("/api/agent/tasks", json=body).json()["data"]
     cancelled = client.post(f"/api/agent/runs/{created['run_id']}/cancel").json()["data"]
     assert cancelled["status"] == "cancelled"
@@ -2053,13 +1966,7 @@ def test_task_ssot_lists_details_and_archives_per_tenant() -> None:
     repository = get_agent_run_repository()
     repository.clear()
     client = _client("task-owner", tenant_id="tenant-a")
-    body = {
-        "task_id": "task-monthly-report",
-        "title": "生成月度经营报告",
-        "tool_id": "customers",
-        "action": "query",
-        "params": {"keyword": "客户甲"},
-    }
+    body = _query_task("task-monthly-report", "生成月度经营报告", "客户甲", tool_id="customers")
 
     created = client.post("/api/agent/tasks", json=body)
     assert created.status_code == 202
@@ -2115,24 +2022,13 @@ def test_completed_workspace_result_is_durably_marked_read_per_tenant(
 ) -> None:
     repository = get_agent_run_repository()
     repository.clear()
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(user_id=17, tenant_id=7, role="admin")
-    client = _client(actor=actor)
+    actor, client = _enterprise_admin(trusted_actor, monkeypatch, tenant_id=7)
     source_output, source_reads = route_read_source(
         actor, "customers", [{"name": "客户B"}], "客户B"
     )
-    body = {
-        "task_id": "workspace-result-001",
-        "title": "客户B销售结果",
-        "tool_id": "customers",
-        "action": "query",
-        "params": {"keyword": "客户B"},
-    }
+    body = _query_task("workspace-result-001", "客户B销售结果", "客户B", tool_id="customers")
     created = client.post("/api/agent/tasks", json=body).json()["data"]
-    grant = client.get(f"/api/agent/runs/{created['run_id']}").json()["approval"]["grant"]
-    approved = client.post(
-        f"/api/agent/runs/{created['run_id']}/continue", json={"approval_grant": grant}
-    )
+    approved = _approve_run(client, created["run_id"])
     assert approved.status_code == 202
     assert approved.json()["data"]["status"] == "queued"
     with patch(
@@ -2178,26 +2074,14 @@ def test_task_center_stream_emits_tenant_scoped_snapshot() -> None:
     client = _client("task-owner", tenant_id="tenant-a")
     created = client.post(
         "/api/agent/tasks",
-        json={
-            "task_id": "stream-task",
-            "title": "流式任务",
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "客户甲"},
-        },
+        json=_query_task("stream-task", "流式任务", "客户甲", tool_id="customers"),
     )
     assert created.status_code == 202
     assert (
         _client("task-owner", tenant_id="tenant-b")
         .post(
             "/api/agent/tasks",
-            json={
-                "task_id": "other-tenant-task",
-                "title": "其它租户任务",
-                "tool_id": "customers",
-                "action": "query",
-                "params": {"keyword": "客户乙"},
-            },
+            json=_query_task("other-tenant-task", "其它租户任务", "客户乙", tool_id="customers"),
         )
         .status_code
         == 202
@@ -2248,169 +2132,158 @@ def test_task_center_stream_emits_tenant_scoped_snapshot() -> None:
 def test_legacy_sql_task_read_projection(tmp_path, case, approval, attention):
     from dataclasses import asdict
 
-    from sqlalchemy import create_engine, event, select
-    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy import event, select
 
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.application.agent_orchestrator.task_models import AgentTask
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
     from app.domain.task_lifecycle.results import STATE_DIMENSION_FIELDS
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'legacy-task.db'}")
-    factory = sessionmaker(bind=engine)
-    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    set_agent_run_repository_for_tests(runs)
-    set_task_execution_repository_for_tests(queue)
-    runs.list_tasks(user_id="u1")
-    queue.list_for_run_ids(["legacy-run"])
-    status = {"read": "completed", "cancelled": "cancelled"}.get(case, "waiting_user")
-    run = AgentRun(user_id="u1", message="原审批步骤", status=status)
-    run.metadata = {
-        "task_context": {"task_id": "legacy-task", "attempt": 1},
-        "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
-    }
-    step = AgentStep(node_id="original", tool_id="customers", action="create", risk="high")
-    step.status = {"read": "completed", "cancelled": "skipped"}.get(case, "waiting_user")
-    if case == "clarification":
-        step.tool_id, step.action = "clarify", "ask"
-    elif case == "generic_wait":
-        step.risk = "low"
-    run.steps = [step]
-    task = AgentTask(
-        task_id="legacy-task",
-        user_id="u1",
-        tenant_id="7",
-        title="升级前已有任务",
-        status=status,
-        attention_state="" if case in {"read", "cancelled"} else "approval_required",
-        active_run_id=run.run_id,
-        root_run_id=run.run_id,
-        conversation_id="original-conversation",
-        metadata={"read_at": "2026-01-01T01:02:03Z"} if case == "read" else {},
-    )
-    if case == "partial_dimensions":
-        task.metadata["state_dimensions"] = {"execution_status": "waiting"}
-    elif case == "current_dimensions":
-        task.metadata["state_dimensions"] = run_state_dimensions(run)
-    elif case == "missing":
-        task.active_run_id = "missing-current-run"
-    elif case == "foreign_tenant":
-        run.metadata["runtime_context"]["tenant_id"] = "other-tenant"
-    elif case == "foreign_user":
-        run.user_id = "other-user"
-    elif case in {"foreign_task", "foreign_mod"}:
-        run.metadata["task_context"]["task_id"] = "other-task"
-        if case == "foreign_mod":
-            run.metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "other-mod"
-    elif case == "old_attempt":
-        task.attempt = 2
-    queue.enqueue(run, priority=0)
-    payload = run.to_dict()
-    for key in (*STATE_DIMENSION_FIELDS, "state_protocol"):
-        payload.pop(key, None)
-    with factory.begin() as db:
-        db.add(
-            AgentRunRecord(
-                run_id=run.run_id,
-                user_id=run.user_id,
-                status=run.status,
-                message=run.message,
-                payload_json=json.dumps(payload),
-                created_at=run.created_at,
-                updated_at=run.updated_at,
-            )
+    with _task_repositories(tmp_path / "legacy-task.db") as (runs, queue, factory, engine):
+        runs.list_tasks(user_id="u1")
+        queue.list_for_run_ids(["legacy-run"])
+        status = {"read": "completed", "cancelled": "cancelled"}.get(case, "waiting_user")
+        run = AgentRun(user_id="u1", message="原审批步骤", status=status)
+        run.metadata = {
+            "task_context": {"task_id": "legacy-task", "attempt": 1},
+            "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+        }
+        step = AgentStep(node_id="original", tool_id="customers", action="create", risk="high")
+        step.status = {"read": "completed", "cancelled": "skipped"}.get(case, "waiting_user")
+        if case == "clarification":
+            step.tool_id, step.action = "clarify", "ask"
+        elif case == "generic_wait":
+            step.risk = "low"
+        run.steps = [step]
+        task = AgentTask(
+            task_id="legacy-task",
+            user_id="u1",
+            tenant_id="7",
+            title="升级前已有任务",
+            status=status,
+            attention_state="" if case in {"read", "cancelled"} else "approval_required",
+            active_run_id=run.run_id,
+            root_run_id=run.run_id,
+            conversation_id="original-conversation",
+            metadata={"read_at": "2026-01-01T01:02:03Z"} if case == "read" else {},
         )
-        # Seed the pre-upgrade SQL row directly; save(run)/task_from_run would
-        # already persist the new dimensions and hide this compatibility seam.
-        records = [task]
-        if case in {"foreign_task", "foreign_mod"}:
-            records.append(
-                AgentTask(task_id="other-task", user_id="u1", tenant_id="7", title="other")
+        if case == "partial_dimensions":
+            task.metadata["state_dimensions"] = {"execution_status": "waiting"}
+        elif case == "current_dimensions":
+            task.metadata["state_dimensions"] = run_state_dimensions(run)
+        elif case == "missing":
+            task.active_run_id = "missing-current-run"
+        elif case == "foreign_tenant":
+            run.metadata["runtime_context"]["tenant_id"] = "other-tenant"
+        elif case == "foreign_user":
+            run.user_id = "other-user"
+        elif case in {"foreign_task", "foreign_mod"}:
+            run.metadata["task_context"]["task_id"] = "other-task"
+            if case == "foreign_mod":
+                run.metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "other-mod"
+        elif case == "old_attempt":
+            task.attempt = 2
+        queue.enqueue(run, priority=0)
+        payload = run.to_dict()
+        for key in (*STATE_DIMENSION_FIELDS, "state_protocol"):
+            payload.pop(key, None)
+        with factory.begin() as db:
+            db.add(
+                AgentRunRecord(
+                    run_id=run.run_id,
+                    user_id=run.user_id,
+                    status=run.status,
+                    message=run.message,
+                    payload_json=json.dumps(payload),
+                    created_at=run.created_at,
+                    updated_at=run.updated_at,
+                )
             )
-        for record in records:
-            values = asdict(record)
-            values["metadata_json"] = json.dumps(values.pop("metadata"))
-            db.add(AgentTaskRecord(**values))
+            # Seed the pre-upgrade SQL row directly; save(run)/task_from_run would
+            # already persist the new dimensions and hide this compatibility seam.
+            records = [task]
+            if case in {"foreign_task", "foreign_mod"}:
+                records.append(
+                    AgentTask(task_id="other-task", user_id="u1", tenant_id="7", title="other")
+                )
+            for record in records:
+                values = asdict(record)
+                values["metadata_json"] = json.dumps(values.pop("metadata"))
+                db.add(AgentTaskRecord(**values))
 
-    def stored_rows():
-        with engine.connect() as connection:
-            return tuple(
-                connection.execute(select(model.__table__)).all()
-                for model in (AgentRunRecord, AgentTaskRecord)
-            )
+        def stored_rows():
+            with engine.connect() as connection:
+                return tuple(
+                    connection.execute(select(model.__table__)).all()
+                    for model in (AgentRunRecord, AgentTaskRecord)
+                )
 
-    before = stored_rows()
-    writes = []
-    event.listen(
-        engine,
-        "before_cursor_execute",
-        lambda conn, cursor, statement, *args: (
-            writes.append(statement)
-            if statement.lstrip().split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}
-            else None
-        ),
-    )
-    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
-    with patch.object(AgentOrchestrator, "execute_dispatched_run") as execute:
-        detail = client.get("/api/agent/tasks/legacy-task")
-        listing = client.get("/api/agent/tasks")
-        if case == "current_dimensions":
-            with patch.object(
-                SQLAlchemyAgentRunRepository,
-                "get",
-                side_effect=AssertionError("modern SSE must not refetch runs"),
-            ):
+        before = stored_rows()
+        writes = []
+        event.listen(
+            engine,
+            "before_cursor_execute",
+            lambda conn, cursor, statement, *args: (
+                writes.append(statement)
+                if statement.lstrip().split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}
+                else None
+            ),
+        )
+        client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+        with patch.object(AgentOrchestrator, "execute_dispatched_run") as execute:
+            detail = client.get("/api/agent/tasks/legacy-task")
+            listing = client.get("/api/agent/tasks")
+            if case == "current_dimensions":
+                with patch.object(
+                    SQLAlchemyAgentRunRepository,
+                    "get",
+                    side_effect=AssertionError("modern SSE must not refetch runs"),
+                ):
+                    streamed = client.get("/api/agent/tasks/events/stream?once=true")
+            else:
                 streamed = client.get("/api/agent/tasks/events/stream?once=true")
+            execute.assert_not_called()
+        assert detail.status_code == listing.status_code == streamed.status_code == 200
+        snapshot = json.loads(
+            next(line[6:] for line in streamed.text.splitlines() if line.startswith("data: ["))
+        )
+        views = [
+            detail.json()["data"],
+            *(
+                next(item for item in rows if item["task_id"] == task.task_id)
+                for rows in (listing.json()["data"], snapshot)
+            ),
+        ]
+        for view in views:
+            assert view["approval_status"] == approval
+            assert view["approval_required"] is (approval == "pending")
+            assert view["attention_state"] == attention
+            assert view["status"] == task.status
+            assert view["active_run_id"] == task.active_run_id
+            assert view["attempt"] == task.attempt
+            assert view["unread_count"] == 0
+            assert view["metadata"].get("read_at") == task.metadata.get("read_at")
+            if view["execution"] is not None:
+                assert view["execution"]["priority"] == 0
+        if case in {
+            "pending",
+            "partial_dimensions",
+            "current_dimensions",
+            "clarification",
+            "generic_wait",
+            "read",
+            "cancelled",
+        }:
+            # Detail, collection and the SSE snapshot all read the same SQL receipt.
+            assert [view["execution"]["priority"] for view in views] == [0, 0, 0]
+        if approval == "unknown":
+            for view in views[:2]:
+                assert view["active_run"] is None
+                assert view["capabilities"] == {}
         else:
-            streamed = client.get("/api/agent/tasks/events/stream?once=true")
-        execute.assert_not_called()
-    assert detail.status_code == listing.status_code == streamed.status_code == 200
-    snapshot = json.loads(
-        next(line[6:] for line in streamed.text.splitlines() if line.startswith("data: ["))
-    )
-    views = [
-        detail.json()["data"],
-        *(
-            next(item for item in rows if item["task_id"] == task.task_id)
-            for rows in (listing.json()["data"], snapshot)
-        ),
-    ]
-    for view in views:
-        assert view["approval_status"] == approval
-        assert view["approval_required"] is (approval == "pending")
-        assert view["attention_state"] == attention
-        assert view["status"] == task.status
-        assert view["active_run_id"] == task.active_run_id
-        assert view["attempt"] == task.attempt
-        assert view["unread_count"] == 0
-        assert view["metadata"].get("read_at") == task.metadata.get("read_at")
-        if view["execution"] is not None:
-            assert view["execution"]["priority"] == 0
-    if case in {
-        "pending",
-        "partial_dimensions",
-        "current_dimensions",
-        "clarification",
-        "generic_wait",
-        "read",
-        "cancelled",
-    }:
-        # Detail, collection and the SSE snapshot all read the same SQL receipt.
-        assert [view["execution"]["priority"] for view in views] == [0, 0, 0]
-    if approval == "unknown":
-        for view in views[:2]:
-            assert view["active_run"] is None
-            assert view["capabilities"] == {}
-    else:
-        assert views[0]["capabilities"]["approve"] is (approval == "pending")
-    assert stored_rows() == before
-    assert writes == []
-    engine.dispose()
+            assert views[0]["capabilities"]["approve"] is (approval == "pending")
+        assert stored_rows() == before
+        assert writes == []
 
 
 @pytest.mark.parametrize(
@@ -2422,125 +2295,110 @@ def test_queue_recovery_stop_projects_consistently_without_overwriting_receipts(
 ):
     from datetime import datetime, timedelta
 
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    from app.application.agent_orchestrator.run_sql_repository import (
-        SQLAlchemyAgentRunRepository,
-    )
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'recovery-projection.db'}")
-    factory = sessionmaker(bind=engine)
-    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    set_agent_run_repository_for_tests(runs)
-    set_task_execution_repository_for_tests(queue)
-    run = AgentRun(user_id="u1", message="保留已确认结果", status=run_status)
-    run.metadata["task_context"] = {"task_id": "recovery-projection"}
-    run.final_output = {"business_result": {"receipt_id": "confirmed-part", "rows_written": 3}}
-    run.steps = [
-        AgentStep(
-            node_id="confirmed",
-            tool_id="products",
-            action="query",
-            status="completed",
-            output={"success": True, "receipt_id": "confirmed-part"},
-        )
-    ]
-    runs.save(run)
-    before = runs.get(run.run_id).to_dict()
-    task_before = runs.get_task(user_id="u1", task_id="recovery-projection").to_dict()
-    queued = queue.enqueue(run)
-    now = datetime.fromisoformat(queued.available_at)
-    lease_seconds = 30 if error_code == "worker_incomplete_state" else 1
-    assert (
-        claim := queue.claim("expired-worker", lease_seconds=lease_seconds, now=now.isoformat())
-    ) is not None
-    if error_code == "worker_incomplete_state":
-        assert queue.finish(
-            run.run_id,
-            "expired-worker",
-            "unknown",
-            error_code=error_code,
-            execution_count=claim.execution_count,
-        )
-    elif error_code == "needs_verification":
-        queue.mark_open_effect(
-            run.run_id,
-            "unconfirmed-next-write",
-            execution_count=claim.execution_count,
-            owner_id="expired-worker",
-        )
-    else:
-        for attempt in range(1, DEFAULT_MAX_ATTEMPTS):
-            assert (
-                queue.claim(
-                    f"worker-{attempt}",
-                    lease_seconds=1,
-                    now=(now + timedelta(seconds=attempt * 2)).isoformat(),
-                )
-                is not None
+    with _task_repositories(tmp_path / "recovery-projection.db") as (runs, queue, _, _):
+        run = AgentRun(user_id="u1", message="保留已确认结果", status=run_status)
+        run.metadata["task_context"] = {"task_id": "recovery-projection"}
+        run.final_output = {"business_result": {"receipt_id": "confirmed-part", "rows_written": 3}}
+        run.steps = [
+            AgentStep(
+                node_id="confirmed",
+                tool_id="products",
+                action="query",
+                status="completed",
+                output={"success": True, "receipt_id": "confirmed-part"},
             )
-    assert (
-        queue.claim(
-            "replacement",
-            lease_seconds=1,
-            now=(now + timedelta(seconds=20)).isoformat(),
-        )
-        is None
-    )
-    settled_code = "needs_verification" if error_code == "worker_incomplete_state" else error_code
-    assert queue.get(run.run_id).last_error_code == settled_code
-    expected = (
-        "completed"
-        if run_status == "completed"
-        else "unknown"
-        if settled_code == "needs_verification"
-        else "failed"
-    )
-    client = _client()
-    with patch.object(AgentOrchestrator, "execute_dispatched_run") as execute:
-        run_response = client.get(f"/api/agent/runs/{run.run_id}").json()
-        run_listing = client.get("/api/agent/runs").json()["data"][0]
-        task = client.get("/api/agent/tasks/recovery-projection").json()["data"]
-        listing = client.get("/api/agent/tasks").json()["data"][0]
-        streamed = client.get("/api/agent/tasks/events/stream?once=true").text
-        snapshot = json.loads(
-            next(line[6:] for line in streamed.splitlines() if line.startswith("data: ["))
-        )[0]
-        overview = client.get("/api/agent/task-runtime").json()["data"]["progress"]
-        execute.assert_not_called()
-    assert run_response["data"]["status"] == expected
-    assert run_listing["status"] == expected
-    assert run_response["data"]["final_output"] == before["final_output"]
-    assert run_response["data"]["steps"] == before["steps"]
-    assert run_response["capabilities"]["retry"] is False
-    for payload in (task, listing, snapshot):
-        assert payload["status"] == payload["progress"]["status"] == expected
-        assert payload["execution"]["last_error_code"] == settled_code
-        assert payload["metadata"]["business_result"] == before["final_output"]["business_result"]
-        assert payload["progress"]["completed_units"] == 1
+        ]
+        runs.save(run)
+        before = runs.get(run.run_id).to_dict()
+        task_before = runs.get_task(user_id="u1", task_id="recovery-projection").to_dict()
+        queued = queue.enqueue(run)
+        now = datetime.fromisoformat(queued.available_at)
+        lease_seconds = 30 if error_code == "worker_incomplete_state" else 1
         assert (
-            payload["attention_state"]
-            == {"completed": "result_unread", "unknown": "blocked", "failed": "failed"}[expected]
-        )
-    assert task["active_run"]["status"] == task["runs"][0]["status"] == expected
-    assert task["capabilities"]["retry"] is False
-    if expected == "unknown":
+            claim := queue.claim("expired-worker", lease_seconds=lease_seconds, now=now.isoformat())
+        ) is not None
+        if error_code == "worker_incomplete_state":
+            assert queue.finish(
+                run.run_id,
+                "expired-worker",
+                "unknown",
+                error_code=error_code,
+                execution_count=claim.execution_count,
+            )
+        elif error_code == "needs_verification":
+            queue.mark_open_effect(
+                run.run_id,
+                "unconfirmed-next-write",
+                execution_count=claim.execution_count,
+                owner_id="expired-worker",
+            )
+        else:
+            for attempt in range(1, DEFAULT_MAX_ATTEMPTS):
+                assert (
+                    queue.claim(
+                        f"worker-{attempt}",
+                        lease_seconds=1,
+                        now=(now + timedelta(seconds=attempt * 2)).isoformat(),
+                    )
+                    is not None
+                )
         assert (
-            run_response["data"]["metadata"]["recovery"]["state"]
-            == "manual_reconciliation_required"
+            queue.claim(
+                "replacement",
+                lease_seconds=1,
+                now=(now + timedelta(seconds=20)).isoformat(),
+            )
+            is None
         )
-    assert overview["active_count"] == 0
-    assert overview["attention_count"] == int(expected != "completed")
-    assert overview["completed_count"] == int(expected == "completed")
-    assert runs.get(run.run_id).to_dict() == before
-    assert runs.get_task(user_id="u1", task_id="recovery-projection").to_dict() == task_before
-    engine.dispose()
+        settled_code = "needs_verification" if error_code == "worker_incomplete_state" else error_code
+        assert queue.get(run.run_id).last_error_code == settled_code
+        expected = (
+            "completed"
+            if run_status == "completed"
+            else "unknown"
+            if settled_code == "needs_verification"
+            else "failed"
+        )
+        client = _client()
+        with patch.object(AgentOrchestrator, "execute_dispatched_run") as execute:
+            run_response = client.get(f"/api/agent/runs/{run.run_id}").json()
+            run_listing = client.get("/api/agent/runs").json()["data"][0]
+            task = client.get("/api/agent/tasks/recovery-projection").json()["data"]
+            listing = client.get("/api/agent/tasks").json()["data"][0]
+            streamed = client.get("/api/agent/tasks/events/stream?once=true").text
+            snapshot = json.loads(
+                next(line[6:] for line in streamed.splitlines() if line.startswith("data: ["))
+            )[0]
+            overview = client.get("/api/agent/task-runtime").json()["data"]["progress"]
+            execute.assert_not_called()
+        assert run_response["data"]["status"] == expected
+        assert run_listing["status"] == expected
+        assert run_response["data"]["final_output"] == before["final_output"]
+        assert run_response["data"]["steps"] == before["steps"]
+        assert run_response["capabilities"]["retry"] is False
+        for payload in (task, listing, snapshot):
+            assert payload["status"] == payload["progress"]["status"] == expected
+            assert payload["execution"]["last_error_code"] == settled_code
+            assert payload["metadata"]["business_result"] == before["final_output"]["business_result"]
+            assert payload["progress"]["completed_units"] == 1
+            assert (
+                payload["attention_state"]
+                == {"completed": "result_unread", "unknown": "blocked", "failed": "failed"}[expected]
+            )
+        assert task["active_run"]["status"] == task["runs"][0]["status"] == expected
+        assert task["capabilities"]["retry"] is False
+        if expected == "unknown":
+            assert (
+                run_response["data"]["metadata"]["recovery"]["state"]
+                == "manual_reconciliation_required"
+            )
+        assert overview["active_count"] == 0
+        assert overview["attention_count"] == int(expected != "completed")
+        assert overview["completed_count"] == int(expected == "completed")
+        assert runs.get(run.run_id).to_dict() == before
+        assert runs.get_task(user_id="u1", task_id="recovery-projection").to_dict() == task_before
 
 
 def test_task_control_command_survives_process_local_control_reset() -> None:
@@ -2651,26 +2509,7 @@ def test_clarification_answer_is_bound_validated_and_does_not_approve_write():
 def test_clarification_answer_rolls_back_with_queue_and_retries_on_original_run(
     tmp_path, durable, prior_execution
 ):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-
-    engine = None
-    if durable:
-        engine = create_engine(f"sqlite:///{tmp_path / 'clarification.db'}")
-        factory = sessionmaker(bind=engine)
-        runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-        set_agent_run_repository_for_tests(runs)
-        set_task_execution_repository_for_tests(queue)
-    else:
-        runs = get_agent_run_repository()
-        queue = get_task_execution_repository()
-    try:
+    with _task_repositories(tmp_path / "clarification.db", durable) as (runs, queue, _, _):
         run = _start_clarification_run()
         original = runs.get(run.run_id).to_dict()
         url = f"/api/agent/runs/{run.run_id}/clarification"
@@ -2687,16 +2526,7 @@ def test_clarification_answer_rolls_back_with_queue_and_retries_on_original_run(
             )
         prior_row = queue.get(run.run_id)
         prior_history = queue.lifecycle(run.run_id)
-        write = "enqueue_in_session" if durable else "enqueue"
-        enqueue = getattr(queue, write)
-
-        def interrupt_after_write(*args, **kwargs):
-            enqueue(*args, **kwargs)
-            if durable:
-                args[0].flush()
-            raise OSError("queue write interrupted")
-
-        with patch.object(queue, write, interrupt_after_write):
+        with _interrupted_enqueue(queue, durable):
             assert client.post(url, json=answer).status_code == 500
         assert runs.get(run.run_id).to_dict() == original
         assert queue.get(run.run_id) == prior_row
@@ -2712,9 +2542,6 @@ def test_clarification_answer_rolls_back_with_queue_and_retries_on_original_run(
         )
         assert client.post(url, json=answer).status_code == 400
         assert queue.claim("duplicate-worker", lease_seconds=30) is None
-    finally:
-        if engine is not None:
-            engine.dispose()
 
 
 def test_exported_spreadsheet_download_checks_owner_and_file_content(
@@ -2790,8 +2617,7 @@ def test_generated_shipment_download_contains_real_business_cells(
     from io import BytesIO
 
     from openpyxl import Workbook, load_workbook
-    from sqlalchemy import create_engine, text
-    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy import text
 
     import app.di.registry as _di_registry
     from app.application.agent_orchestrator.run_models import artifact_from_dict
@@ -2977,33 +2803,19 @@ def test_workspace_requires_host_authority_and_retires_old_employee_before_enque
 
 
 def test_finance_enum_clarification_survives_reopen_without_authorizing_a_write(tmp_path):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.workflow.clarification_node import build_clarify_node
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'finance-clarification.db'}")
-    factory = sessionmaker(bind=engine)
-    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-    set_agent_run_repository_for_tests(runs)
-    set_task_execution_repository_for_tests(
-        SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    )
-    question = build_clarify_node(
-        "请选择收支类型",
-        ambient={
-            "target_node_id": "transaction",
-            "clarification": {"reason": "missing_required", "missing_fields": ["transaction_type"]},
-        },
-    )
-    target = WorkflowNode("transaction", "finance", "create_transaction", {"amount": 18})
-    try:
+    with _task_repositories(tmp_path / "finance-clarification.db") as (runs, _, factory, engine):
+        question = build_clarify_node(
+            "请选择收支类型",
+            ambient={
+                "target_node_id": "transaction",
+                "clarification": {"reason": "missing_required", "missing_fields": ["transaction_type"]},
+            },
+        )
+        target = WorkflowNode("transaction", "finance", "create_transaction", {"amount": 18})
         run = AgentOrchestrator().start_run_from_plan(
             user_id="u1",
             message="登记收支",
@@ -3043,8 +2855,6 @@ def test_finance_enum_clarification_survives_reopen_without_authorizing_a_write(
         assert continued.steps[1].status == "waiting_user"
         assert not continued.tool_calls
         assert client.post(url, json=valid).status_code in {400, 409}
-    finally:
-        engine.dispose()
 
 
 @pytest.mark.parametrize("status", ["succeeded", "timed_out", "rejected", "unknown"])

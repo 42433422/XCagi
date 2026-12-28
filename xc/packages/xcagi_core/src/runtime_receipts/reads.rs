@@ -1,0 +1,189 @@
+//! A failed read can be shown to the user, but only a settled failure can
+//! precede a later verified result in a goal review.
+use super::*;
+
+fn failure(state: &str) -> bool {
+    matches!(
+        state,
+        "failed"
+            | "timed_out"
+            | "interrupted"
+            | "unknown"
+            | "not_started"
+            | "not_executed"
+            | "cancelled"
+            | "rejected"
+    )
+}
+
+/// Legacy display messages may lack IDs. An explicit mismatch always wins.
+pub fn matches<R: Report>(
+    row: &R,
+    receipt: &R,
+    strict: bool,
+    consistent: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    let state = row.field("state")?;
+    let mode = if strict {
+        Binding::Failed
+    } else {
+        Binding::Display
+    };
+    Ok(state.string().is_some_and(failure)
+        && state.same(&receipt.field("status")?)?
+        && bound_ids(row, receipt, mode)?
+        && consistent()?)
+}
+
+pub fn failed_part<R: Report>(part: &R) -> Result<bool, R::Error> {
+    Ok(!part.marked("pending_approval")?
+        && !part.marked("committed")?
+        && !part.marked("verified")?
+        && !part.marked("reconciliation_required")?
+        && !part.marked("requires_reconciliation")?
+        && !part.yes("success")?
+        && !part.yes("ok")?)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn matching_read_failure<'py>(
+    row: &Dict<'py>,
+    receipt: &Dict<'py>,
+    steps: &Value<'_>,
+    strict: bool,
+) -> PyResult<bool> {
+    matches(row.as_any(), receipt.as_any(), strict, || {
+        consistent(receipt.as_any(), steps)
+    })
+}
+#[cfg(feature = "python")]
+fn consistent(receipt: &Value<'_>, steps: &Value<'_>) -> PyResult<bool> {
+    for item in envelopes(receipt, steps, true)?.try_iter()? {
+        let part = item?.cast_into::<PyDict>()?;
+        if !failed_part(part.as_any())? {
+            return Ok(false);
+        }
+        let mut conflict = false;
+        crate::outcomes::visit(&part, false, None, |s| conflict |= !failure(s))?;
+        if conflict {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Inspect only original failed reads. A later successful write may prove
+/// progress during recovery but may never erase an unresolved side effect.
+pub fn failed_reads<R: Report, I: IntoIterator<Item = Result<R, R::Error>>>(
+    rows: impl Fn() -> Result<I, R::Error>,
+    last: impl FnOnce() -> Result<Option<R>, R::Error>,
+    recovery: bool,
+    mut verify: impl FnMut(&R) -> Result<bool, R::Error>,
+    mut consistent: impl FnMut(&R) -> Result<bool, R::Error>,
+    mut unknown: impl FnMut(R, bool) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    // Defer expensive verification until a failed attempt and a final
+    // completed call could actually prove progress.
+    if recovery {
+        let Some(last) = last()? else {
+            return Ok(false);
+        };
+        if !last.is_object() || !last.field("state")?.equals("completed")? {
+            return Ok(false);
+        }
+        let mut candidate = false;
+        for item in rows()? {
+            let row = item?;
+            if !row.is_object() {
+                return Ok(false);
+            }
+            if row.field("state")?.equals("failed")? {
+                candidate = true;
+                break;
+            }
+        }
+        if !candidate {
+            return Ok(false);
+        }
+    }
+    let mut failed = false;
+    for row in rows()? {
+        let row = row?;
+        if !row.is_object() {
+            return Ok(false);
+        }
+        let read = row.yes("read_only")?;
+        if !read && !recovery {
+            return Ok(false);
+        }
+        if row.text("state", "completed")? && verify(&row)? {
+            continue;
+        }
+        let settled = row.text("state", "failed")?;
+        if !read || (recovery && !settled) {
+            return Ok(false);
+        }
+        let Some(receipt) = row.object("receipt")? else {
+            return Ok(false);
+        };
+        if !receipt.no("success")?
+            || receipt.marked("needs_user_input")?
+            || !matches(&row, &receipt, true, || consistent(&receipt))?
+        {
+            return Ok(false);
+        }
+        let report = receipt.field("verification")?;
+        if !report.is_null()
+            && (!report.is_object()
+                || report.marked("accepted")?
+                || (row.text("state", "unknown")? && report.no("accepted")?)
+                || business_completion(&report)?)
+        {
+            return Ok(false);
+        }
+        if unknown(receipt, settled)? {
+            return Ok(false);
+        }
+        failed = true;
+    }
+    Ok(failed)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn read_failure_batch(
+    rows: &Value<'_>,
+    verify: &Value<'_>,
+    steps: &Value<'_>,
+    recovery: bool,
+) -> PyResult<bool> {
+    failed_reads(
+        || rows.try_iter(),
+        || {
+            if rows.len()? < 2 {
+                Ok(None)
+            } else {
+                rows.get_item(-1).map(Some)
+            }
+        },
+        recovery,
+        |row| verify.call1((row,))?.is_truthy(),
+        |receipt| consistent(receipt, steps),
+        |receipt, settled| {
+            // Ignore only the outer phase. Uncertain nested effects still block publication.
+            if settled {
+                return unknown_output(&receipt, steps);
+            }
+            let copy = receipt.cast::<PyDict>()?.copy()?;
+            copy.del_item("status")?;
+            unknown_output(copy.as_any(), steps)
+        },
+    )
+}
+
+#[cfg(feature = "python")]
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(matching_read_failure, m)?)?;
+    m.add_function(wrap_pyfunction!(read_failure_batch, m)?)
+}

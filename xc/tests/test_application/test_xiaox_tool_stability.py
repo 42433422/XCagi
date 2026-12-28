@@ -648,7 +648,17 @@ def test_independent_customer_queries_reach_real_dispatch_concurrently(bridge_se
 @pytest.mark.parametrize("change", ["generation", "digest", "cleared", "malformed"])
 def test_read_projection_rejects_stale_publication(customer_read_bridge, monkeypatch, change):
     setup = customer_read_bridge
+    monkeypatch.setenv("XCAGI_XIAOX_PARALLEL_READ_LIMIT", "2")
     args = _action_args("customers", "query", {})
+    # A paid read has no parallel capacity until the parent funds it and republishes.
+    _, unfunded = setup.store.read_window(setup.grant.mcp_token)
+    assert not unfunded("execute_read", "customers", "query", "")
+    setup.store.update(setup.run.run_id, lambda parent, _: parent.metadata.update(ai_cost_budget_units=10))
+    assert "execute_read" in _published_tools(setup)
+    limit, eligible = setup.store.read_window(setup.grant.mcp_token)
+    assert limit == 2 and eligible("execute_read", "customers", "query", "")
+    assert not eligible("execute_action", "customers", "query", "0" * 64)
+    assert not eligible("execute_read", "customers", "create", "")
     if change == "cleared":
         monkeypatch.setattr(XiaoxToolBridge, "_task_specs", lambda *args: [])
         assert "execute_read" not in _published_tools(setup)
@@ -663,6 +673,8 @@ def test_read_projection_rejects_stale_publication(customer_read_bridge, monkeyp
                 snapshot["entries"] = dict.fromkeys(snapshot["entries"], "0" * 64)
 
         setup.store.update(setup.run.run_id, invalidate)
+    _, refreshed = setup.store.read_window(setup.grant.mcp_token)
+    assert not refreshed("execute_read", "customers", "query", "")
     rejected = setup.bridge.invoke(setup.grant.mcp_token, "execute_read", args)
     assert rejected["status"] == "not_started"
     assert rejected["error_code"] == (

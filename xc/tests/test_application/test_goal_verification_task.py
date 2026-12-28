@@ -18,6 +18,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStor
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import _finish as _finish
 from tests.fixtures.goal_verification_task import _review as _review
+from tests.fixtures.goal_verification_task import interrupt_review, restart_review, save_progress
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
@@ -33,21 +34,8 @@ def test_checkpoint_and_settled_progress_survive_a_new_sql_repository(review_tas
         "response": response,
         "response_digest": canonical_digest(response),
     }
-    checkpoint.save_verification_progress(
-        state.store,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        progress=progress,
-    )
-    state.store.update(
-        state.run_id,
-        lambda run, metadata: checkpoint.interrupted_verification(
-            run,
-            metadata,
-            cancelled=False,
-        ),
-    )
+    save_progress(state, progress)
+    interrupt_review(state)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     original = state.store.get(state.run_id).run
     recovered = reopened.get(state.run_id).run
@@ -58,6 +46,19 @@ def test_checkpoint_and_settled_progress_survive_a_new_sql_repository(review_tas
     assert checkpoint.resumable_verification(recovered, [], now=time.time() + 30)
     assert recovered.tool_calls == original.tool_calls == []
     assert recovered.metadata["runtime_goal_contract"] == original.metadata["runtime_goal_contract"]
+
+
+def _resign_report(report):
+    report["report_digest"] = canonical_digest(
+        {key: value for key, value in report.items() if key != "report_digest"}
+    )
+
+
+def _gap_report(state, **details):
+    report = _review(state, status="needs_work")
+    report["review"]["goals"][0].update(status="unmet", evidence_ids=[], **details)
+    _resign_report(report)
+    return report
 
 
 @pytest.mark.parametrize(
@@ -71,11 +72,7 @@ def test_canonical_terminal_run_cannot_reopen_review_or_business_repair(
     if kind == "resume":
         report = _review(state, status="unavailable", error_code="goal_verification_timeout")
     else:
-        report = _review(state, status="needs_work")
-        report["review"]["goals"][0].update(status="unmet", evidence_ids=[])
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        report = _gap_report(state)
     _finish(state, report)
     observed = state.repository.get(state.run_id)
 
@@ -115,9 +112,7 @@ def test_batch_checkpoint_cannot_drop_or_replace_original_hierarchy_identity(rev
         },
         generation=state.generation,
     )
-    job = checkpoint.begin_verification(
-        state.store, state.run_id, generation=state.generation, rows=[], output=state.output
-    )
+    job = restart_review(state)
     assert job["hierarchy_digest"]
     progress = {
         "state": "requesting",
@@ -125,26 +120,14 @@ def test_batch_checkpoint_cannot_drop_or_replace_original_hierarchy_identity(rev
         "batch_id": "batch-0",
         "batch_checkpoint": {"input": checkpoint.review_input_identity(job), "reports": []},
     }
-    checkpoint.save_verification_progress(
-        state.store,
-        state.run_id,
-        job_id=job["job_id"],
-        generation=state.generation,
-        progress=progress,
-    )
+    save_progress(state, progress, job=job)
     invalid = copy.deepcopy(progress)
     if mutation == "missing":
         invalid["batch_checkpoint"]["input"].pop("hierarchy_digest")
     else:
         invalid["batch_checkpoint"]["input"]["hierarchy_digest"] = "0" * 64
     with pytest.raises(XiaoxBindingError, match="核验批次不属于原任务输入"):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=job["job_id"],
-            generation=state.generation,
-            progress=invalid,
-        )
+        save_progress(state, invalid, job=job)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     retained = reopened.get(state.run_id).run.metadata[JOB_KEY]
     assert retained["progress"] == progress
@@ -190,13 +173,7 @@ def test_late_progress_cannot_change_a_canonical_terminal_review_checkpoint(
     state.store.update(state.run_id, lambda run, _metadata: setattr(run, "status", run_status))
     before = state.repository.get(state.run_id)
     with pytest.raises(XiaoxBindingError):
-        checkpoint.save_verification_progress(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            progress={"state": "response_received", "response": {"id": "late-response"}},
-        )
+        save_progress(state, {"state": "response_received", "response": {"id": "late-response"}})
     after = state.repository.get(state.run_id)
     assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
     assert after.status == before.status == run_status
@@ -222,13 +199,7 @@ def test_conversation_revision_fences_a_late_semantic_verdict(review_task):
 )
 def test_pending_review_cannot_reuse_stale_or_unsettled_evidence(review_task, monkeypatch, changed):
     state = review_task
-    checkpoint.finish_verification(
-        state.store,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        review=_review(state, status="unavailable", error_code="goal_verification_timeout"),
-    )
+    _finish(state, _review(state, status="unavailable", error_code="goal_verification_timeout"))
     run = state.repository.get(state.run_id)
     if changed == "answer":
         run.add_event("runtime.input_answered", "new answer", {"answer": "另一个定义"})
@@ -355,9 +326,7 @@ def test_self_consistent_report_digest_cannot_publish_incomplete_goal_as_success
         report["review"]["goals"][0]["status"] = "unmet"
     else:
         report["review"]["uncovered_sources"] = ["request"]
-    report["report_digest"] = canonical_digest(
-        {key: value for key, value in report.items() if key != "report_digest"}
-    )
+    _resign_report(report)
     with pytest.raises(XiaoxBindingError):
         _finish(state, report)
     saved = state.repository.get(state.run_id)
@@ -370,13 +339,7 @@ def test_third_recoverable_timeout_is_explicitly_exhausted_and_cannot_claim_agai
     report = _review(state, status="unavailable", error_code="goal_verification_timeout")
     for attempt in range(1, 4):
         if attempt > 1:
-            state.job = checkpoint.begin_verification(
-                state.store,
-                state.run_id,
-                generation=state.generation,
-                rows=[],
-                output=state.output,
-            )
+            state.job = restart_review(state)
         result = _finish(state, report)
         assert result["attempts"] == attempt
         assert result["state"] == ("pending" if attempt < 3 else "blocked")
@@ -386,13 +349,7 @@ def test_third_recoverable_timeout_is_explicitly_exhausted_and_cannot_claim_agai
     assert saved.metadata[JOB_KEY]["output"] == state.output
     assert not checkpoint.resumable_verification(saved, [], now=time.time() + 120)
     with pytest.raises(XiaoxBindingError) as exhausted:
-        checkpoint.begin_verification(
-            state.store,
-            state.run_id,
-            generation=state.generation,
-            rows=[],
-            output=state.output,
-        )
+        restart_review(state)
     assert exhausted.value.code == "goal_verification_budget_exhausted"
 
 
@@ -401,13 +358,7 @@ def test_original_sql_queue_admits_only_current_unmet_goal_compensation_once(
     review_task, runtime_entry, control
 ):
     state = review_task
-    report = _review(state, status="needs_work")
-    report["review"]["goals"][0].update(
-        status="unmet", evidence_ids=[], reason="The original explanation still lacks an example."
-    )
-    report["report_digest"] = canonical_digest(
-        {key: value for key, value in report.items() if key != "report_digest"}
-    )
+    report = _gap_report(state, reason="The original explanation still lacks an example.")
     _finish(state, report)
     if control == "unbound_source":
         # An old checkpoint can have matching hashes while asking for an action
@@ -416,9 +367,7 @@ def test_original_sql_queue_admits_only_current_unmet_goal_compensation_once(
             source_id="unrequested_purchase",
             source="另行创建采购订单",
         )
-        report["report_digest"] = canonical_digest(
-            {key: value for key, value in report.items() if key != "report_digest"}
-        )
+        _resign_report(report)
 
     def park(run, _metadata):
         run.status = "blocked"
@@ -659,13 +608,7 @@ def test_expired_worker_lease_cannot_publish_a_late_semantic_verdict(review_task
     claimed = XiaoxBindingStore(
         _ClaimedRuntimeRepository(state.repository, execution, "original-verifier")
     )
-    checkpoint.save_verification_progress(
-        claimed,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        progress={"state": "requesting"},
-    )
+    save_progress(state, {"state": "requesting"}, store=claimed)
     before = state.repository.get(state.run_id)
     report = _review(state)
     with state.actor.factory.begin() as db:

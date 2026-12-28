@@ -8,6 +8,9 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
+from xcagi_core import is_recallable_memory as is_recallable_memory
+from xcagi_core import memory_position
+
 from app.domain.user_memory.records import UserMemory
 
 
@@ -104,10 +107,7 @@ class MemoryPolicy:
         }
 
     def find_record(self, memory: UserMemory, memory_id: str) -> tuple[int, dict[str, Any] | None]:
-        for idx, record in enumerate(memory.memory_v2_records):
-            if str(record.get("memory_id") or "") == str(memory_id or ""):
-                return (idx, record)
-        return (-1, None)
+        return memory_position(memory.memory_v2_records, str(memory_id or ""), False)
 
 
 def is_scoped_memory_owner(user_id: str) -> bool:
@@ -125,15 +125,6 @@ def is_erp_bound_memory(record: Any) -> bool:
     evidence = record.get("evidence")
     return isinstance(evidence, list) and any(
         isinstance(item, dict) and item.get("kind") == "erp_fact_reference_v1" for item in evidence
-    )
-
-
-def is_recallable_memory(record: Any) -> bool:
-    return (
-        isinstance(record, dict)
-        and record.get("status") == "active"
-        and record.get("eligible_for_planner") is True
-        and record.get("source_policy") != "blocked"
     )
 
 

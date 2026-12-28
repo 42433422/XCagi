@@ -13,7 +13,7 @@ import time
 from dataclasses import asdict
 from typing import Any
 
-from xcagi_core import SCREEN_WRITES as _SCREEN_WRITES
+import xcagi_core as core
 
 from app.application.agent_orchestrator.verification_readback import _report
 from app.domain.autonomy.browser_policy import BROWSER_ACTIONS, BROWSER_OBSERVATIONS
@@ -28,12 +28,11 @@ _PROFILE_ACTIONS = frozenset({"list", "app_status", "open_app"})
 _MAX_BYTES = 25 * 1024 * 1024
 
 
-
 def supports_surface_verification(tool_id: str, action: str) -> bool:
     return (
         (tool_id, action) in _NATIVE
         or (tool_id == "desktop_automation" and action in _PROFILE_ACTIONS)
-        or (tool_id == "aiopen" and action in _SCREEN_WRITES)
+        or (tool_id == "aiopen" and action in core.SCREEN_WRITES)
         or (
             tool_id.startswith("mcp__")
             and action in (BROWSER_ACTIONS - BROWSER_OBSERVATIONS) | {"browser_snapshot"}
@@ -65,19 +64,16 @@ def capture_surface_acceptance(run: Any, step: Any, context: dict) -> dict:
                 for key in ("session_id", "ref", "selector")
                 if key in step.params
             }
-            if step.action == "ui_type" and (target.get("ref") or target.get("selector")):
-                params = {**target, "value": step.params["text"]}
-            elif (
-                step.action == "ui_select"
-                and "value" in step.params
-                and (target.get("ref") or target.get("selector"))
-            ):
-                params = {**target, "value": step.params["value"]}
-            elif step.action == "ui_navigate":
+            if step.action == "ui_navigate":
                 params = {
                     "session_id": step.params.get("session_id"),
                     "url_contains": step.params["path"],
                 }
+            elif target.get("ref") or target.get("selector"):
+                if step.action == "ui_type":
+                    params = {**target, "value": step.params["text"]}
+                elif step.action == "ui_select" and "value" in step.params:
+                    params = {**target, "value": step.params["value"]}
             if not params.get("session_id") or not any(
                 params.get(key) for key in ("ref", "selector", "text", "url_contains")
             ):
@@ -89,7 +85,7 @@ def capture_surface_acceptance(run: Any, step: Any, context: dict) -> dict:
                 from app.application.aiopen.agent_bridge import read_aiopen_postcondition
 
                 before = read_aiopen_postcondition(copy.deepcopy(params), context)
-                if not _screen_checks_match(before, params, passed=False):
+                if not core.screen_checks_match(before, params, passed=False):
                     raise ValueError("screen postcondition is already present or unavailable")
                 acceptance["before_observation_sha256"] = evidence_hash(before["checks"])
         elif step.tool_id.startswith("mcp__"):
@@ -186,13 +182,13 @@ def _mcp_action_acceptance(run: Any, step: Any, context: dict) -> dict:
     scope = mcp_session_scope({**context, "run_id": run.run_id})
     if config is None or not scope:
         raise ValueError("original browser contract unavailable")
+    session = {
+        "config_sha256": canonical_hash(asdict(config)),
+        "session_scope": scope,
+        "current_state_verified": True,
+    }
     if step.action == "browser_snapshot":
-        return {
-            "scope": "live_page_observation",
-            "config_sha256": canonical_hash(asdict(config)),
-            "session_scope": scope,
-            "current_state_verified": True,
-        }
+        return {"scope": "live_page_observation", **session}
     condition = copy.deepcopy(step.params.get("verification"))
     if not Draft202012Validator(BROWSER_POSTCONDITION_SCHEMA).is_valid(condition):
         raise ValueError("original browser contract unavailable")
@@ -227,8 +223,7 @@ def _mcp_action_acceptance(run: Any, step: Any, context: dict) -> dict:
             before.get("success") is not True
             or not call.output.get("session_id")
             or before.get("session_id") != call.output["session_id"]
-            or type(before.get("observed_at")) not in {int, float}
-            or not observed_at <= before["observed_at"] <= time.time() + 5
+            or not core.surface_fresh(before, observed_at, time.time)
             or not snapshot
             or not targets_observed(step.params, snapshot)
             or condition["expected"] in snapshot
@@ -240,13 +235,7 @@ def _mcp_action_acceptance(run: Any, step: Any, context: dict) -> dict:
             before_call_id=call.call_id,
             session_id=call.output["session_id"],
         )
-    return {
-        "scope": "live_page_assertion",
-        "assertion": condition,
-        "config_sha256": canonical_hash(asdict(config)),
-        "session_scope": scope,
-        "current_state_verified": True,
-    }
+    return {"scope": "live_page_assertion", "assertion": condition, **session}
 
 
 def _binding(contract: dict) -> dict:
@@ -293,27 +282,19 @@ def execution_surface_binding(run: Any, params: dict, context: dict) -> dict:
 
 
 def _assertion_matches(expected: dict, actual: dict, frozen_at: float) -> bool:
-    return bool(
-        isinstance(actual, dict)
-        and actual.get("status") == "passed"
-        and actual.get("kind") == expected["kind"]
-        and actual.get("assertion_sha256") == evidence_hash(expected)
-        and actual.get("observed_sha256")
-        == actual.get("expected_sha256")
-        == evidence_hash(assertion_value(expected["kind"], expected.get("expected")))
-        and type(actual.get("observed_at")) in {int, float}
-        and frozen_at <= actual["observed_at"] <= time.time() + 5
-    )
+    return core.surface_assertion(expected, actual, frozen_at, evidence_hash, assertion_value, time.time)
 
 
-def _assertions_match(expected: list, actual: Any, frozen_at: float) -> bool:
-    return (
-        isinstance(actual, list)
-        and len(expected) == len(actual)
-        and all(
-            _assertion_matches(check, observed, frozen_at)
-            for check, observed in zip(expected, actual)
-        )
+def _verified(source: str, scope: str, contract: dict, *, current: bool = True, **evidence) -> dict:
+    return _report(
+        "verified",
+        "result_verified",
+        source,
+        verification_scope=scope,
+        current_state_verified=current,
+        business_effect_verified=False,
+        contract_sha256=contract["contract_sha256"],
+        **evidence,
     )
 
 
@@ -327,6 +308,7 @@ def _artifact_checks(run: Any, call: Any, output: dict, context: dict) -> tuple[
     if not isinstance(artifacts, list) or not 1 <= len(artifacts) <= 32:
         raise ValueError("missing original surface artifacts")
     checks, receipts = [], []
+    scope = None
     for artifact in artifacts:
         if not isinstance(artifact, dict) or artifact.get("artifact_type") != "file":
             raise ValueError("invalid surface artifact")
@@ -334,18 +316,17 @@ def _artifact_checks(run: Any, call: Any, output: dict, context: dict) -> tuple[
         if not isinstance(identity, str) or not identity:
             raise ValueError("invalid surface artifact identity")
         metadata = artifact.get("metadata") or {}
+        if scope is None:
+            scope = {
+                "run_id": run.run_id,
+                "owner_user_id": context["user_id"],
+                "tenant_id": context["tenant_id"],
+                "call_id": call.call_id,
+                "step_id": call.step_id,
+                "params_sha256": canonical_hash(call.params),
+            }
         if (
-            any(
-                str(metadata.get(field)) != str(value)
-                for field, value in {
-                    "run_id": run.run_id,
-                    "owner_user_id": context["user_id"],
-                    "tenant_id": context["tenant_id"],
-                    "call_id": call.call_id,
-                    "step_id": call.step_id,
-                    "params_sha256": canonical_hash(call.params),
-                }.items()
-            )
+            any(str(metadata.get(field)) != str(value) for field, value in scope.items())
             or artifact.get("uri") != f"/api/agent/runs/{run.run_id}/artifacts/{identity}"
         ):
             raise ValueError("surface artifact scope changed")
@@ -376,6 +357,7 @@ def _browser(run: Any, step: Any, call: Any, output: dict, context: dict, contra
     checks, receipt, receipt_artifact = _artifact_checks(run, call, output, context)
     acceptance = contract["surface_acceptance"]
     frozen_at = acceptance["frozen_at"]
+    attachment = step.action == "execute" and acceptance.get("scope") == "direct_attachment"
     if (
         receipt.get("binding") != _binding(contract)
         or receipt.get("success") is not True
@@ -383,65 +365,24 @@ def _browser(run: Any, step: Any, call: Any, output: dict, context: dict, contra
         or receipt.get("artifacts")
         != [item for item in output["artifacts"] if item != receipt_artifact]
         or receipt.get("downloads", []) != output.get("downloads", [])
+        or (attachment and not core.surface_attachment(acceptance, receipt))
     ):
         return _report("failed", "result_surface_binding_mismatch", "surface_receipt")
-    if step.action == "execute" and acceptance.get("scope") == "direct_attachment":
-        downloads = receipt.get("downloads") or []
-        files = receipt["artifacts"]
-        if (
-            not isinstance(downloads, list)
-            or len(downloads) != 1
-            or not isinstance(downloads[0], dict)
-            or len(files) != 1
-            or receipt.get("url") != acceptance["source_url"]
-        ):
-            return _report("failed", "result_surface_binding_mismatch", "surface_receipt")
-        download, saved = downloads[0], files[0]
-        metadata = saved["metadata"]
-        if (
-            download.get("source") != "direct_attachment"
-            or download.get("artifact_id") != saved["artifact_id"]
-            or download.get("sha256") != metadata["sha256"]
-            or download.get("size_bytes") != metadata["size_bytes"]
-        ):
-            return _report("failed", "result_surface_binding_mismatch", "surface_receipt")
-    elif step.action == "execute":
-        expected_steps, actual_steps = acceptance["steps"], receipt.get("steps")
-        if (
-            not acceptance["assertions"]
-            or not _assertions_match(
-                acceptance["assertions"], receipt.get("verification"), frozen_at
-            )
-            or not isinstance(actual_steps, list)
-            or len(expected_steps) != len(actual_steps)
-            or any(
-                actual.get("index") != index
-                or actual.get("action") != expected["action"]
-                or actual.get("status") != "completed"
-                or not _assertions_match(
-                    expected["assertions"], actual.get("verification"), frozen_at
-                )
-                for index, (expected, actual) in enumerate(zip(expected_steps, actual_steps))
-            )
+    if step.action == "execute":
+        if not attachment and not core.surface_steps(
+            acceptance, receipt, frozen_at, evidence_hash, assertion_value, time.time
         ):
             return _report(
                 "inconclusive", "result_surface_assertion_unavailable", "surface_receipt"
             )
     elif receipt.get("snapshot_sha256") != evidence_hash(output.get("snapshot")):
         return _report("failed", "result_surface_observation_mismatch", "surface_receipt")
-    checks.extend(
-        _report(
-            "verified",
-            "result_verified",
-            "surface_receipt",
-            verification_scope=acceptance["scope"],
-            current_state_verified=False,
-            business_effect_verified=False,
-            contract_sha256=contract["contract_sha256"],
-            receipt_artifact_id=receipt_artifact["artifact_id"],
-        )["checks"]
+    report = _verified(
+        "surface_receipt", acceptance["scope"], contract,
+        current=False, receipt_artifact_id=receipt_artifact["artifact_id"],
     )
-    return {"status": "verified", "code": "result_verified", "checks": checks}
+    report["checks"] = checks + report["checks"]
+    return report
 
 
 def _computer_record_matches(
@@ -555,10 +496,9 @@ def _computer(run: Any, step: Any, call: Any, output: dict, context: dict, contr
     actual = record.get("result") or {}
     if not record or record.get("state") != "finished":
         return _report("inconclusive", "result_surface_receipt_unavailable", "computer_effect")
+    binding = _binding(contract)
     if (
-        not _computer_record_matches(
-            record, _binding(contract), run, step, acceptance.get("effect_request_id")
-        )
+        not _computer_record_matches(record, binding, run, step, acceptance.get("effect_request_id"))
         or output.get("request_id") != actual.get("request_id")
         or actual.get("success") is not True
         or actual.get("steps_completed") != len(step.params.get("steps") or [])
@@ -581,25 +521,13 @@ def _computer(run: Any, step: Any, call: Any, output: dict, context: dict, contr
             and observed.get("scope") == "desktop_output_file"
             and observed.get("initially_absent") is True
             and observed == output.get("verification")
-            and type(observed.get("observed_at")) in {int, float}
-            and acceptance["frozen_at"] <= observed["observed_at"] <= time.time() + 5
+            and core.surface_fresh(observed, acceptance["frozen_at"], time.time)
             and actual.get("artifacts") == output.get("artifacts")
         ):
-            evidence = verify_output_artifact(
-                condition, output.get("artifacts"), context, _binding(contract)
-            )
+            evidence = verify_output_artifact(condition, output.get("artifacts"), context, binding)
         if not evidence:
             return _report("inconclusive", "result_surface_assertion_unavailable", "run_artifact")
-        return _report(
-            "verified",
-            "result_verified",
-            "run_artifact",
-            **evidence,
-            verification_scope="desktop_output_file",
-            current_state_verified=True,
-            business_effect_verified=False,
-            contract_sha256=contract["contract_sha256"],
-        )
+        return _verified("run_artifact", acceptance["scope"], contract, **evidence)
     if acceptance["scope"] in {"new_native_button", "recorded_visual_pixels", "recorded_document_origin"}:
         from app.desktop_automation.control_grounding import matches_desktop_readback
 
@@ -619,21 +547,13 @@ def _computer(run: Any, step: Any, call: Any, output: dict, context: dict, contr
         matched = _assertion_matches(expected, observed, acceptance["frozen_at"])
     if not matched:
         return _report("inconclusive", "result_surface_assertion_unavailable", "computer_effect")
-    return _report(
-        "verified",
-        "result_verified",
-        "computer_effect",
-        verification_scope=acceptance["scope"],
+    live = acceptance["scope"] == "live_sales_order_state"
+    return _verified(
+        "computer_effect", acceptance["scope"], contract,
+        current=live,
         request_id=acceptance["effect_request_id"],
         params_sha256=record["fingerprint"],
-        contract_sha256=contract["contract_sha256"],
-        current_state_verified=acceptance["scope"] == "live_sales_order_state",
-        **(
-            {"business_state_verified": True}
-            if acceptance["scope"] == "live_sales_order_state"
-            else {}
-        ),
-        business_effect_verified=False,
+        **({"business_state_verified": True} if live else {}),
     )
 
 
@@ -716,66 +636,29 @@ def _profile_readback(step: Any, output: dict, context: dict, contract: dict) ->
             "running": observed["running"],
             "accessibility_trusted": observed["accessibility_trusted"],
         }
-    return _report(
-        "verified",
-        "result_verified",
-        scope,
-        verification_scope=scope,
-        current_state_verified=True,
-        business_effect_verified=False,
-        contract_sha256=contract["contract_sha256"],
-        **evidence,
-    )
+    return _verified(scope, scope, contract, **evidence)
 
 
 def _aiopen(run: Any, step: Any, call: Any, output: dict, context: dict, contract: dict) -> dict:
     from app.application.aiopen.agent_bridge import read_aiopen_postcondition
 
-    assertion = contract["surface_acceptance"]["assertion"]
+    acceptance = contract["surface_acceptance"]
+    assertion = acceptance["assertion"]
     observed = read_aiopen_postcondition(copy.deepcopy(assertion), context)
     if (
-        not _screen_checks_match(observed, assertion, passed=True)
+        not core.screen_checks_match(observed, assertion, passed=True)
         or output.get("session_id") != assertion["session_id"]
         or observed["request_id"] == output.get("request_id")
-        or type(observed.get("observed_at")) not in {int, float}
-        or not contract["surface_acceptance"]["frozen_at"]
-        <= observed["observed_at"]
-        <= time.time() + 5
+        or not core.surface_fresh(observed, acceptance["frozen_at"], time.time)
     ):
         return _report("inconclusive", "result_surface_postcondition_unmet", "owned_screen")
-    return _report(
-        "verified",
-        "result_verified",
-        "owned_screen",
-        verification_scope="visible_dom_assertions",
-        current_state_verified=True,
-        business_effect_verified=False,
+    return _verified(
+        "owned_screen", "visible_dom_assertions", contract,
         session_id=assertion["session_id"],
         request_id=observed["request_id"],
         observed_at=observed["observed_at"],
         assertion_sha256=evidence_hash(assertion),
         observations_sha256=evidence_hash(observed["checks"]),
-        contract_sha256=contract["contract_sha256"],
-    )
-
-
-def _screen_checks_match(observed: dict, assertion: dict, *, passed: bool) -> bool:
-    expected = ["元素存在"] if assertion.get("ref") or assertion.get("selector") else []
-    expected += [
-        label
-        for field, label in (("value", "控件值"), ("text", "页面文本"), ("url_contains", "URL"))
-        if field in assertion and (field == "value" or assertion[field])
-    ]
-    checks = observed.get("checks")
-    return bool(
-        observed.get("success") is passed
-        and observed.get("session_id") == assertion["session_id"]
-        and observed.get("request_id")
-        and isinstance(checks, list)
-        and expected
-        and all(isinstance(item, dict) and type(item.get("ok")) is bool for item in checks)
-        and [item.get("check") for item in checks] == expected
-        and all(item["ok"] for item in checks) is passed
     )
 
 
@@ -806,86 +689,38 @@ def _mcp_browser(
         observed.get("success") is not True
         or observed.get("session_id") != generation
         or not snapshot
-        or type(observed.get("observed_at")) not in {int, float}
-        or not acceptance["frozen_at"] <= observed["observed_at"] <= time.time() + 5
+        or not core.surface_fresh(observed, acceptance["frozen_at"], time.time)
     ):
         return _report("inconclusive", "result_surface_readback_unavailable", "browser_session")
     if step.action == "browser_snapshot":
-        return _mcp_snapshot(output, observed, contract, config.name)
-    condition = acceptance["assertion"]
-    matched = (
-        condition["expected"] == snapshot_url(observed)
-        if condition["kind"] == "url"
-        else condition["expected"] in snapshot
-    )
-    if not matched:
-        return _report("inconclusive", "result_surface_postcondition_unmet", "browser_session")
-    return _report(
-        "verified",
-        "result_verified",
-        "browser_session",
-        verification_scope="visible_page_assertion",
-        current_state_verified=True,
-        business_effect_verified=False,
-        session_id=generation,
-        snapshot_sha256=evidence_hash(snapshot),
-        assertion_sha256=evidence_hash(condition),
-        observed_at=observed["observed_at"],
-        contract_sha256=contract["contract_sha256"],
-    )
-
-
-def _mcp_snapshot(output: dict, observed: dict, contract: dict, server: str) -> dict:
-    from app.domain.autonomy.browser_evidence import snapshot_text
-
-    # Only the MCP client's registered envelope is evidence. Arbitrary extra
-    # claims cannot inherit the page's verification, even if the DOM matches.
-    fields = {
-        "success",
-        "tool",
-        "server",
-        "content",
-        "message",
-        "content_blocks",
-        "structured_content",
-        "structuredContent",
-        "result_type",
-        "resultType",
-        "session_id",
-    }
-    claimed = {key: value for key, value in output.items() if key != "observed_at"}
-    actual = {key: value for key, value in observed.items() if key != "observed_at"}
-    acceptance = contract["surface_acceptance"]
-    if (
-        contract.get("read_only") is not True
-        or acceptance.get("scope") != "live_page_observation"
-        or not snapshot_text(output)
-        or not set(claimed) <= fields
-        or not set(actual) <= fields
-        or output.get("server") != server
-        or output.get("tool", "browser_snapshot") != "browser_snapshot"
-        or any(output.get(key, "complete") != "complete" for key in ("result_type", "resultType"))
-        or (
-            "observed_at" in output
-            and (
-                type(output["observed_at"]) not in {int, float}
-                or not acceptance["frozen_at"] <= output["observed_at"] <= time.time() + 5
+        proof = (
+            contract.get("read_only") is True
+            and acceptance.get("scope") == "live_page_observation"
+            and snapshot_text(output)
+            and core.surface_snapshot(
+                output, observed, config.name, acceptance["frozen_at"], time.time, canonical_hash
             )
         )
-        or canonical_hash(claimed) != canonical_hash(actual)
-    ):
-        return _report("inconclusive", "result_surface_observation_changed", "browser_session")
-    return _report(
-        "verified",
-        "result_verified",
-        "browser_session",
-        verification_scope="visible_page_observation",
-        current_state_verified=True,
-        business_effect_verified=False,
-        session_id=output["session_id"],
-        snapshot_sha256=evidence_hash(snapshot_text(observed)),
-        observation_sha256=canonical_hash(actual),
-        verified_fields=sorted(claimed),
+        if not proof:
+            return _report("inconclusive", "result_surface_observation_changed", "browser_session")
+        digest, fields = proof
+        scope = "visible_page_observation"
+        evidence = {"observation_sha256": digest, "verified_fields": fields}
+    else:
+        condition = acceptance["assertion"]
+        matched = (
+            condition["expected"] == snapshot_url(observed)
+            if condition["kind"] == "url"
+            else condition["expected"] in snapshot
+        )
+        if not matched:
+            return _report("inconclusive", "result_surface_postcondition_unmet", "browser_session")
+        scope = "visible_page_assertion"
+        evidence = {"assertion_sha256": evidence_hash(condition)}
+    return _verified(
+        "browser_session", scope, contract,
+        session_id=generation,
+        snapshot_sha256=evidence_hash(snapshot),
         observed_at=observed["observed_at"],
-        contract_sha256=contract["contract_sha256"],
+        **evidence,
     )

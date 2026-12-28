@@ -19,17 +19,26 @@ from app.infrastructure.xiaox.model_gateway import (
     forward_responses,
     response_usage,
 )
-from tests.test_application.test_xiaox_model_gateway import gateway as gateway
-from tests.test_application.test_xiaox_model_gateway import post
+from tests.fixtures import xiaox_model_gateway as upstream
+from tests.fixtures.xiaox_model_gateway import gateway as gateway
+from tests.fixtures.xiaox_model_gateway import post
 
 
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("failure", ["storage", "response", "client"])
-def test_failed_model_cleanup_releases_actual_capacity(gateway, monkeypatch, stream, failure):
-    client, store, calls, _, app = gateway
-    closed = []
-    monkeypatch.setattr(model_admission, "_MODEL_INFLIGHT", 0)
-    monkeypatch.setattr(model_admission, "_MODEL_BREAKERS", {})
+def _created():
+    return upstream.frame({
+        "type": "response.created",
+        "response": {"model": "local-agent", "status": "in_progress"},
+    })
+
+
+def _respond_with_stream(app, calls, client, stream):
+    def respond(_request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream())
+
+    upstream.mock(app, calls, respond, client=client)
+
+
+def _fail_store_after_dispatch(store, calls, failure, monkeypatch):
     original_update = store.update
 
     def update(*args, **kwargs):
@@ -39,14 +48,18 @@ def test_failed_model_cleanup_releases_actual_capacity(gateway, monkeypatch, str
 
     monkeypatch.setattr(store, "update", update)
 
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["storage", "response", "client"])
+def test_failed_model_cleanup_releases_actual_capacity(gateway, monkeypatch, stream, failure):
+    client, store, calls, _, app = gateway
+    closed = []
+    _fail_store_after_dispatch(store, calls, failure, monkeypatch)
+
     class BrokenStream(httpx.AsyncByteStream):
         async def __aiter__(self):
             if stream:
-                payload = {
-                    "type": "response.created",
-                    "response": {"model": "local-agent", "status": "in_progress"},
-                }
-                yield f"data: {json.dumps(payload)}\n\n".encode()
+                yield _created()
             raise httpx.ReadError("injected provider disconnect")
 
         async def aclose(self):
@@ -61,15 +74,7 @@ def test_failed_model_cleanup_releases_actual_capacity(gateway, monkeypatch, str
             if failure == "client":
                 raise OSError("injected client close failure")
 
-    def provider(request):
-        calls.append(request)
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, stream=BrokenStream()
-        )
-
-    app.state.xiaox_http_client_factory = lambda **kwargs: TrackedClient(
-        transport=httpx.MockTransport(provider), **kwargs
-    )
+    _respond_with_stream(app, calls, TrackedClient, BrokenStream)
     with pytest.raises(OSError):
         post(client, stream=stream)
 
@@ -88,18 +93,7 @@ async def test_request_cancellation_keeps_unknown_usage_and_releases_capacity(
 ):
     _, store, calls, _, app = gateway
     closed = []
-    started = anyio.Event()
-    cancellations = []
-    monkeypatch.setattr(model_admission, "_MODEL_INFLIGHT", 0)
-    monkeypatch.setattr(model_admission, "_MODEL_BREAKERS", {})
-    original_update = store.update
-
-    def update(*args, **kwargs):
-        if calls and failure == "storage":
-            raise OSError("injected receipt store outage")
-        return original_update(*args, **kwargs)
-
-    monkeypatch.setattr(store, "update", update)
+    _fail_store_after_dispatch(store, calls, failure, monkeypatch)
 
     class TrackedClient(httpx.AsyncClient):
         async def aclose(self):
@@ -109,33 +103,7 @@ async def test_request_cancellation_keeps_unknown_usage_and_releases_capacity(
             if failure == "client":
                 raise OSError("injected client close failure")
 
-    async def provider(request):
-        calls.append(request)
-        started.set()
-        await anyio.sleep_forever()
-
-    app.state.xiaox_http_client_factory = lambda **kwargs: TrackedClient(
-        transport=httpx.MockTransport(provider), **kwargs
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app), base_url="http://runtime.test"
-    ) as client:
-
-        async def send():
-            with anyio.CancelScope() as cancellation:
-                cancellations.append(cancellation)
-                await client.post(
-                    "/api/agent-runtime/xiaox/responses",
-                    headers={"authorization": "Bearer model-secret"},
-                    json={"model": "local-agent", "input": "test"},
-                )
-
-        async with anyio.create_task_group() as requests:
-            requests.start_soon(send)
-            with anyio.fail_after(10):
-                await started.wait()
-            cancellations[0].cancel()
-
+    cancellations = await upstream.cancel_after_dispatch(app, calls, 10, client=TrackedClient)
     assert cancellations[0].cancelled_caught
     assert len(calls) == 1
     assert closed == ["client"]
@@ -155,17 +123,11 @@ async def test_stream_send_failure_closes_iterator_and_transports(
 ):
     _, store, calls, _, app = gateway
     closed, iterated = [], []
-    monkeypatch.setattr(model_admission, "_MODEL_INFLIGHT", 0)
-    monkeypatch.setattr(model_admission, "_MODEL_BREAKERS", {})
 
     class PendingStream(httpx.AsyncByteStream):
         async def __aiter__(self):
             iterated.append(True)
-            payload = {
-                "type": "response.created",
-                "response": {"model": "local-agent", "status": "in_progress"},
-            }
-            yield f"data: {json.dumps(payload)}\n\n".encode()
+            yield _created()
 
         async def aclose(self):
             closed.append("response")
@@ -175,15 +137,7 @@ async def test_stream_send_failure_closes_iterator_and_transports(
             await super().aclose()
             closed.append("client")
 
-    def provider(request):
-        calls.append(request)
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, stream=PendingStream()
-        )
-
-    app.state.xiaox_http_client_factory = lambda **kwargs: TrackedClient(
-        transport=httpx.MockTransport(provider), **kwargs
-    )
+    _respond_with_stream(app, calls, TrackedClient, PendingStream)
     scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -273,12 +227,9 @@ def test_stalled_transport_close_has_a_bounded_grace_and_releases_capacity(gatew
                 await super().aclose()
 
     async def stalled(request):
-        calls.append(request)
         await anyio.sleep_forever()
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: StalledClient(
-        transport=httpx.MockTransport(stalled), **kwargs
-    )
+    upstream.mock(app, calls, stalled, client=StalledClient)
     started = time.monotonic()
     assert post(client).status_code == 504
     assert time.monotonic() - started < 1
@@ -315,7 +266,6 @@ def test_backoff_disconnect_cannot_clear_an_existing_model_failure(gateway, monk
 
     client, store, calls, _, app = gateway
     monkeypatch.setenv("XCAGI_MODEL_BREAKER_THRESHOLD", "2")
-    monkeypatch.setattr(model_admission, "_MODEL_BREAKERS", {})
     route = app.state.xiaox_model_route
     provider = SimpleNamespace(
         provider_id=route.provider_id, model=route.model, route_identity=route.identity
@@ -325,7 +275,6 @@ def test_backoff_disconnect_cannot_clear_an_existing_model_failure(gateway, monk
             raise TimeoutError("prior provider failure")
 
     def fail(request):
-        calls.append(request)
         if failure == "connect":
             raise httpx.ConnectError("not sent", request=request)
         return httpx.Response(429)
@@ -334,9 +283,7 @@ def test_backoff_disconnect_cannot_clear_an_existing_model_failure(gateway, monk
         return False
 
     monkeypatch.setattr(model_gateway, "_wait_for_model_retry", disconnected)
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(fail), **kwargs
-    )
+    upstream.mock(app, calls, fail)
     assert post(client).status_code == 499
     with (
         model_admission.model_rate_limit_scope(store.binding.context),

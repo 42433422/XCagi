@@ -12,15 +12,15 @@ from __future__ import annotations
 
 import re
 import sys
+from copy import deepcopy
 from typing import Any
 
-from xcagi_core import reference_sites
+from xcagi_core import reference_sites, reference_tokens
 
 _FULL = re.compile(r"^\s*\{\{([^{}]+)\}\}\s*$")
 _EMBEDDED = re.compile(r"\{\{([^{}]+)\}\}")
-_TOKEN = re.compile(r"\[(\d+)\]|\.?([A-Za-z_\u4e00-\u9fff][\w\-\u4e00-\u9fff]*)")
+_TOKEN = re.compile(r"\[(\d+)\]|\.?([A-Za-z_\u4e00-\u9fff][\w\-\u4e00-\u9fff]*)|([\s\S]+)")
 _ALIASES = {"data_preview": "data", "rows": "data", "items": "data", "result": "data"}
-_PREFIXES = ("node_outputs", "outputs", "steps", "nodes")
 _NO_SELECTION = object()
 
 
@@ -46,29 +46,32 @@ def validate_plan_references(
     for location, text in reference_sites(value, False):
         if paths is not None:
             paths.add(location)
-        error = _check_reference(text, allowed)
-        if error:
-            return error
+        parts = _EMBEDDED.split(text)
+        residue = "".join(parts[::2])
+        if len(parts) == 1 or "{{" in residue or "}}" in residue:
+            return "参数引用格式无效"
+        for path in parts[1::2]:
+            try:
+                tokens = _tokens(path.strip())
+            except UnresolvedReference:
+                return "参数引用路径无效"
+            if len(tokens) < 2 or tokens[0] is None:
+                return "参数引用必须包含前序节点和结果字段"
+            if tokens[0] not in allowed:
+                return f"参数引用的前序节点 {tokens[0]} 未声明为直接依赖"
     return None
 
 
-def _check_reference(value: str, allowed: set[str]) -> str | None:
-    matches = list(_EMBEDDED.finditer(value))
-    residue = _EMBEDDED.sub("", value)
-    if not matches or "{{" in residue or "}}" in residue:
-        return "参数引用格式无效"
-    for match in matches:
-        path = match.group(1).strip()
-        try:
-            tokens = _tokens(path)
-        except UnresolvedReference:
-            return "参数引用路径无效"
-        source = tokens[0] if tokens else ""
-        if len(tokens) < 2 or not isinstance(source, str):
-            return "参数引用必须包含前序节点和结果字段"
-        if source not in allowed:
-            return f"参数引用的前序节点 {source} 未声明为直接依赖"
-    return None
+def apply_reference_values(payload, replacements):
+    """Apply admitted sites to a private copy, including restored employee inputs."""
+    for path, value in replacements:
+        if not path:
+            return value
+        target = payload
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+    return payload
 
 
 def host_reference_params(
@@ -90,8 +93,6 @@ def host_reference_params(
     steps = nested.get("steps", params.get("steps"))
     if not isinstance(steps, list) or len(steps) != 4:
         return params, []
-    from copy import deepcopy
-
     host = deepcopy(params)
     host_steps = host["input"]["steps"] if len(location) == 2 else host["steps"]
     if not isinstance(host_steps, list):
@@ -110,26 +111,12 @@ def host_reference_params(
     return host, deferred
 
 
-def _tokens(path: str) -> list[str | int]:
-    tokens: list[str | int] = []
-    pos = 0
-    while pos < len(path):
-        match = _TOKEN.match(path, pos)
-        if match is None or match.end() == pos:
-            raise UnresolvedReference(f"无法识别的引用 {{{{{path}}}}}")
-        index = match.group(1)
-        if index is None:
-            tokens.append(match.group(2))
-        else:
-            # [0] denotes a unique row, never a positional choice. Keep admission
-            # and replay identical, even when Python limits integer conversion.
-            if len(index) > sys.int_info.str_digits_check_threshold or int(index) != 0:
-                raise UnresolvedReference("引用的下标无法唯一确定")
-            tokens.append(0)
-        pos = match.end()
-    while len(tokens) > 1 and tokens[0] in _PREFIXES:
-        tokens.pop(0)
-    return tokens
+def _tokens(path: str) -> list[str | None]:
+    # Keep the host's Unicode word and decimal tables, including unsupported characters.
+    try:
+        return reference_tokens(_TOKEN.findall(path), sys.int_info.str_digits_check_threshold)
+    except ValueError as exc:
+        raise UnresolvedReference(str(exc) or f"无法识别的引用 {{{{{path}}}}}") from exc
 
 
 def _single(rows: list[Any], path: str, selected_row: Any = _NO_SELECTION) -> Any:
@@ -159,8 +146,8 @@ def _lookup(
         raise UnresolvedReference(f"{{{{{path}}}}} 引用的步骤 {head or '?'} 尚未完成")
     current: Any = outputs[head]
     for token in tokens[1:]:
-        if isinstance(token, int):
-            if not isinstance(current, list) or token != 0:
+        if token is None:
+            if not isinstance(current, list):
                 raise UnresolvedReference(f"{{{{{path}}}}} 的下标无法唯一确定")
             current = _single(current, path, selected_row)
             continue
@@ -182,8 +169,6 @@ def _lookup(
     if (expected_type == "array" and isinstance(current, list)) or (
         expected_type == "object" and isinstance(current, dict)
     ):
-        from copy import deepcopy
-
         return deepcopy(current)
     if isinstance(current, list):
         current = _single(current, path, selected_row)
@@ -196,8 +181,6 @@ def substitute_selected_reference(value: str, path: str, selected: Any) -> Any:
     """Replace only the answered reference, preserving other text and placeholders."""
     full = _FULL.match(value)
     if full and full.group(1).strip() == path.strip():
-        from copy import deepcopy
-
         return deepcopy(selected)
     if not any(match.group(1).strip() == path.strip() for match in _EMBEDDED.finditer(value)):
         raise UnresolvedReference("澄清目标引用已变化，请重新规划任务")
@@ -234,13 +217,10 @@ def resolve_references(
         if full:
             return _lookup(outputs, full.group(1), str(schema.get("type") or ""))
         return _EMBEDDED.sub(lambda m: str(_lookup(outputs, m.group(1))), value)
-    except AmbiguousReference as exc:
-        exc.expected_type = str(schema.get("type") or "")
-        problems.append(str(exc))
-        if ambiguities is not None:
-            ambiguities.append(exc)
-        return value
     except UnresolvedReference as exc:
+        if isinstance(exc, AmbiguousReference) and ambiguities is not None:
+            exc.expected_type = str(schema.get("type") or "")
+            ambiguities.append(exc)
         problems.append(str(exc))
         return value
 
@@ -282,11 +262,7 @@ def refuse_unresolved_step(run: Any, step: Any, node_outputs: dict[str, Any]) ->
     if not problems:
         problems = [f"无法识别的占位符 {p[:80]}" for p in unresolved_placeholders(resolved)]
     if not problems:
-        for path, original in deferred:
-            target = resolved
-            for key in path[:-1]:
-                target = target[key]
-            target[path[-1]] = original
+        apply_reference_values(resolved, deferred)
         if resolved != step.params:
             step.params = resolved
             run.add_event("step.references_resolved", f"步骤 {step.node_id} 参数引用已解析")
@@ -296,13 +272,11 @@ def refuse_unresolved_step(run: Any, step: Any, node_outputs: dict[str, Any]) ->
         for token in ("create", "update", "delete", "write", "clear", "correct", "stock_in")
     )
     if ambiguities and mutating:
-        from app.application.agent_orchestrator.clarification import (
-            _ambiguous_field,
-            pause_for_ambiguous_target,
-        )
+        from app.application.agent_orchestrator.clarification import pause_for_ambiguous_target
 
         ambiguity = ambiguities[0]
-        destination = _ambiguous_field(step.params, ambiguity.path)
+        sites = reference_sites(step.params, False, "{{" + ambiguity.path + "}}")
+        destination = list(sites[0][0]) if sites else []
         try:
             projections = [
                 _lookup(node_outputs, ambiguity.path, ambiguity.expected_type, selected_row=row)

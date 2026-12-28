@@ -46,16 +46,13 @@ def test_scrubbed_env_reads_inherited_environ(monkeypatch):
     assert scrubbed["HOME"] == "/root"
 
 
-def _record_limits(monkeypatch):
+def _apply_limits(monkeypatch, *, setter=None, **options):
     import resource
 
     calls = {}
-
-    def fake_setrlimit(which, limits):
-        calls[which] = limits
-
     monkeypatch.setattr(resource, "getrlimit", lambda _which: (resource.RLIM_INFINITY,) * 2)
-    monkeypatch.setattr(resource, "setrlimit", fake_setrlimit)
+    monkeypatch.setattr(resource, "setrlimit", setter or calls.__setitem__)
+    tool_process._apply_resource_limits(**options)
     return resource, calls
 
 
@@ -63,10 +60,7 @@ def _record_limits(monkeypatch):
 def test_resource_limits_use_defaults(monkeypatch):
     for name in ("XCAGI_TOOL_CPU_SECONDS", "XCAGI_TOOL_MEMORY_MB", "XCAGI_TOOL_MAX_FILES"):
         monkeypatch.delenv(name, raising=False)
-    resource, calls = _record_limits(monkeypatch)
-
-    tool_process._apply_resource_limits()
-
+    resource, calls = _apply_limits(monkeypatch)
     assert calls[resource.RLIMIT_CPU][0] == 60
     assert calls[resource.RLIMIT_AS][0] == 2048 * 1024 * 1024
     assert calls[resource.RLIMIT_NOFILE][0] == 256
@@ -77,10 +71,7 @@ def test_resource_limits_follow_env_overrides(monkeypatch):
     monkeypatch.setenv("XCAGI_TOOL_CPU_SECONDS", "15")
     monkeypatch.setenv("XCAGI_TOOL_MEMORY_MB", "256")
     monkeypatch.setenv("XCAGI_TOOL_MAX_FILES", "64")
-    resource, calls = _record_limits(monkeypatch)
-
-    tool_process._apply_resource_limits()
-
+    resource, calls = _apply_limits(monkeypatch)
     assert calls[resource.RLIMIT_CPU][0] == 15
     assert calls[resource.RLIMIT_AS][0] == 256 * 1024 * 1024
     assert calls[resource.RLIMIT_NOFILE][0] == 64
@@ -91,35 +82,21 @@ def test_invalid_env_values_fall_back_to_defaults(monkeypatch):
     monkeypatch.setenv("XCAGI_TOOL_MEMORY_MB", "not-a-number")
     monkeypatch.setenv("XCAGI_TOOL_MAX_FILES", "-8")
     monkeypatch.delenv("XCAGI_TOOL_SANDBOX", raising=False)
-    resource, calls = _record_limits(monkeypatch)
-
-    tool_process._apply_resource_limits()
-
+    resource, calls = _apply_limits(monkeypatch)
     assert calls[resource.RLIMIT_AS][0] == 2048 * 1024 * 1024
     assert calls[resource.RLIMIT_NOFILE][0] == 256
 
 
 @posix_only
 def test_resource_limit_failures_are_not_fatal(monkeypatch):
-    import resource
-
-    monkeypatch.setattr(resource, "getrlimit", lambda _which: (resource.RLIM_INFINITY,) * 2)
-    monkeypatch.setattr(resource, "setrlimit", Mock(side_effect=OSError("denied")))
-
-    tool_process._apply_resource_limits()
+    _apply_limits(monkeypatch, setter=Mock(side_effect=OSError("denied")))
 
 
 @posix_only
 def test_sandbox_can_be_disabled(monkeypatch):
     monkeypatch.setenv("XCAGI_TOOL_SANDBOX", "0")
-    import resource
-
     calls = []
-    monkeypatch.setattr(resource, "getrlimit", lambda _which: (resource.RLIM_INFINITY,) * 2)
-    monkeypatch.setattr(resource, "setrlimit", lambda *a: calls.append(a))
-
-    tool_process._apply_resource_limits()
-
+    _apply_limits(monkeypatch, setter=lambda *a: calls.append(a))
     assert calls == []
 
 
@@ -134,6 +111,5 @@ def test_env_scrub_is_opt_in(monkeypatch):
 @pytest.mark.parametrize("requested", [1, 250, 700])
 def test_batch_cpu_sizing_cannot_raise_the_configured_ceiling(monkeypatch, requested):
     monkeypatch.setenv("XCAGI_TOOL_CPU_SECONDS", "15")
-    resource, calls = _record_limits(monkeypatch)
-    tool_process._apply_resource_limits(cpu_seconds=requested)
+    resource, calls = _apply_limits(monkeypatch, cpu_seconds=requested)
     assert calls[resource.RLIMIT_CPU][0] == min(15, requested)

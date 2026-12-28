@@ -19,7 +19,8 @@ import pytest
 
 os.environ.setdefault("SECRET_KEY", "xcagi-test-only-secret-key-32-bytes-minimum")
 
-_PYTEST_RUNTIME_ROOT = Path(tempfile.mkdtemp(prefix="xcagi_fhd_pytest_"))
+# Match the same canonical root used by the workspace guard, including macOS /var.
+_PYTEST_RUNTIME_ROOT = Path(tempfile.mkdtemp(prefix="xcagi_fhd_pytest_")).resolve(strict=True)
 atexit.register(shutil.rmtree, _PYTEST_RUNTIME_ROOT, True)
 _PYTEST_DATABASE_URL = f"sqlite+pysqlite:///{_PYTEST_RUNTIME_ROOT / 'xcagi-test.sqlite3'}"
 os.environ.setdefault("DATABASE_URL", _PYTEST_DATABASE_URL)

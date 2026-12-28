@@ -7,15 +7,14 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import psutil
 import pytest
 
-from app.infrastructure.xiaox.launcher import launch_arguments, stop_owned_posix_group
+from app.infrastructure.xiaox.launcher import stop_owned_posix_group
+from app.infrastructure.xiaox.transport import _close_runtime_client, _RuntimeClient
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX session contract")
 
@@ -61,27 +60,16 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
         encoding="utf-8",
     )
     binary.chmod(0o700)
-    plan = tmp_path / "launch.json"
-    plan.write_text(
-        json.dumps(
-            {
-                "binary": str(binary),
-                "state_dir": str(tmp_path),
-                "workspace": str(tmp_path),
-                "provider_token": "synthetic",
-                "mcp_token": "synthetic",
-            }
-        ),
-        encoding="utf-8",
-    )
-    plan.chmod(0o600)
-
-    runtime = subprocess.Popen(
-        launch_arguments(plan),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    plan = {
+        "binary": str(binary),
+        "state_dir": str(tmp_path),
+        "workspace": str(tmp_path),
+        "provider_token": "synthetic",
+        "mcp_token": "synthetic",
+    }
+    client = _RuntimeClient(plan, tmp_path / "launch.json")
+    runtime = client._proc
+    waiter = client._router.subscribe()
     unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     owned = None
     try:
@@ -102,23 +90,20 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
         assert unrelated.poll() is None
         assert not stop_owned_posix_group(unrelated), "never signal an unowned host group"
         assert unrelated.poll() is None
-        if close_path == "native":
-            from app.infrastructure.xiaox.transport import _close_runtime_client
-
-            released = []
-            client = SimpleNamespace(
-                _proc=runtime,
-                _router=SimpleNamespace(close=lambda: released.append(True)),
-                _reader_thread=None,
-                _stderr_thread=None,
-                _lock=threading.Lock(),
-            )
-            _close_runtime_client(client)
-            assert client._proc is None and len(released) == 1
-            assert all(stream.closed for stream in (runtime.stdin, runtime.stdout, runtime.stderr))
-        else:
+        assert not (tmp_path / "launch.json").exists()
+        if close_path == "group":
             assert stop_owned_posix_group(runtime)
-            runtime.communicate(timeout=5)  # Inherited output pipes must also reach EOF.
+            # Closing inherited pipe writers must wake the real reader at EOF.
+            deadline = time.monotonic() + 5
+            while runtime.poll() is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        _close_runtime_client(client)
+        assert client._proc is None
+        with pytest.raises(ConnectionError):
+            waiter.receive()
+        with pytest.raises(ConnectionError):
+            client._router.subscribe()
         assert runtime.returncode is not None
         deadline = time.monotonic() + 3
         while _alive(owned) and time.monotonic() < deadline:
@@ -130,13 +115,11 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
         # Fixture cleanup is not the proof: all assertions occur before this.
         if owned is not None:
             _kill_fixture(owned)
-        for process in (runtime, unrelated):
-            if process.poll() is None:
-                process.kill()
-            if process.stdin is not None and process.stdin.closed:
-                process.wait(timeout=5)
-            else:
-                process.communicate(timeout=5)
+        if client._proc is not None:
+            _close_runtime_client(client)
+        if unrelated.poll() is None:
+            unrelated.kill()
+        unrelated.wait(timeout=5)
 
 
 @pytest.mark.parametrize("orphan_writer", [False, True])

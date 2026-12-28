@@ -8,7 +8,13 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.application.agent_orchestrator.run_events import RunEvent
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.ai_chat import dialogue_memory as memory
+from app.application.ai_chat.conversation_history import persist_chat_turn
 from app.application.task_conversation_store import TaskConversationStore
+from app.infrastructure.tenant_scope import tenant_scope
 
 
 @pytest.fixture
@@ -26,10 +32,8 @@ def store(dialogue_db, monkeypatch):
 def turn_history(store, monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from app.application.ai_chat import dialogue_memory
-
     monkeypatch.setenv("XCAGI_DIALOGUE_MEMORY_DIR", str(tmp_path / "turn-memory"))
-    monkeypatch.setattr(dialogue_memory, "task_conversation_store", store)
+    monkeypatch.setattr(memory, "task_conversation_store", store)
     monkeypatch.setattr(
         "app.application.agent_orchestrator.AgentOrchestrator",
         lambda: SimpleNamespace(list_runs=lambda **_: []),
@@ -43,7 +47,7 @@ def turn_history(store, monkeypatch, tmp_path):
         "turn_id": "original-turn",
     }
     yield context
-    dialogue_memory._release_turn(dialogue_memory.conversation_key(context), "original-turn")
+    memory._release_turn(memory.conversation_key(context), "original-turn")
 
 
 def _original_turn(store, *, user_id=41, mod_id="employee-mod"):
@@ -52,12 +56,18 @@ def _original_turn(store, *, user_id=41, mod_id="employee-mod"):
     )
 
 
+def _bind_running_turn(monkeypatch, repository, run, context):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+        lambda: repository,
+    )
+    memory.settle_chat_turn(
+        run.message, context, {"run_id": run.run_id, "response": "旧进度"}, "running"
+    )
+
+
 @pytest.mark.parametrize("sql_only", [False, True])
 def test_history_reads_original_text_turn_with_scoped_sql_recovery(store, turn_history, sql_only):
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.application.ai_chat.conversation_history import persist_chat_turn
-    from app.infrastructure.tenant_scope import tenant_scope
-
     assert memory.prepare_chat_turn("原问题", turn_history) is None
     payload = {"success": True, "response": "原来的完整回复。", "execution_state": "completed"}
     persist_chat_turn("41", "原问题", turn_history, payload)
@@ -75,7 +85,6 @@ def test_history_reads_original_text_turn_with_scoped_sql_recovery(store, turn_h
         assert "turn_receipt" not in _original_turn(store, mod_id="another-mod")
     with tenant_scope(13):
         assert "turn_receipt" not in _original_turn(store)
-
 
 
 _READ_FAILURE_EXECUTION = {
@@ -114,10 +123,6 @@ _READ_FAILURE_EXECUTION = {
     ],
 )
 def test_history_preserves_only_proven_read_failure_receipt(store, turn_history, extra, expected):
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.application.ai_chat.conversation_history import persist_chat_turn
-    from app.infrastructure.tenant_scope import tenant_scope
-
     assert memory.prepare_chat_turn("查询", turn_history) is None
     payload = {
         "success": False,
@@ -136,9 +141,6 @@ def test_history_preserves_only_proven_read_failure_receipt(store, turn_history,
 
 
 def test_history_reads_unfinished_turn_without_settling_or_reexecuting(store, turn_history):
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.infrastructure.tenant_scope import tenant_scope
-
     assert memory.prepare_chat_turn("原问题", turn_history) is None
     key = memory.conversation_key(turn_history)
     before = memory._path(key).read_bytes()
@@ -154,9 +156,6 @@ def test_history_reads_unfinished_turn_without_settling_or_reexecuting(store, tu
 
 
 def test_client_metadata_cannot_claim_a_scoped_completed_receipt(store, turn_history):
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.infrastructure.tenant_scope import tenant_scope
-
     metadata = json.dumps(
         {
             "business_harness": {
@@ -187,11 +186,6 @@ def test_client_metadata_cannot_claim_a_scoped_completed_receipt(store, turn_his
 def test_history_refreshes_only_original_owned_run(
     store, turn_history, monkeypatch, tmp_path, mismatch
 ):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.infrastructure.tenant_scope import tenant_scope
-
     assert memory.prepare_chat_turn("原问题", turn_history) is None
     factory = sessionmaker(bind=create_engine(f"sqlite:///{tmp_path / 'runs.sqlite'}"))
     repository = SQLAlchemyAgentRunRepository(session_factory=factory)
@@ -243,11 +237,6 @@ def test_history_refreshes_only_original_owned_run(
 def test_history_rechecks_completed_xiaox_reply(
     store, turn_history, dialogue_db, monkeypatch, output, reply_only
 ):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.infrastructure.tenant_scope import tenant_scope
-
     task = "按名单顺序列出客户名称和电话：甲店、乙店"
     assert memory.prepare_chat_turn(task, turn_history) is None
     run = AgentRun(user_id="41", message=task, status="completed")
@@ -304,9 +293,6 @@ def test_history_rechecks_completed_xiaox_reply(
 def test_history_does_not_turn_acceptance_or_nested_failure_into_success(
     store, turn_history, state, extra, expected
 ):
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.infrastructure.tenant_scope import tenant_scope
-
     memory.prepare_chat_turn("原问题", turn_history)
     memory.settle_chat_turn(
         "原问题",
@@ -335,11 +321,7 @@ def test_history_does_not_turn_acceptance_or_nested_failure_into_success(
 def test_history_rechecks_original_run_approval_and_business_outcome(
     store, turn_history, dialogue_db, monkeypatch, run_state, tool_id, result, expected
 ):
-    from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.ai_chat import dialogue_memory as memory
     from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.tenant_scope import tenant_scope
 
     memory.prepare_chat_turn("原问题", turn_history)
     repository = SQLAlchemyAgentRunRepository(session_factory=dialogue_db)
@@ -377,13 +359,7 @@ def test_history_rechecks_original_run_approval_and_business_outcome(
             )
     else:
         original = repository.save(original)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: repository,
-    )
-    memory.settle_chat_turn(
-        "原问题", turn_history, {"run_id": original.run_id, "response": "旧进度"}, "running"
-    )
+    _bind_running_turn(monkeypatch, repository, original, turn_history)
     with tenant_scope(12):
         history = _original_turn(store)
     receipt = history.get("active_turn") or history["turn_receipt"]
@@ -393,12 +369,6 @@ def test_history_rechecks_original_run_approval_and_business_outcome(
 def test_running_stage_summary_is_derived_from_scoped_persisted_evidence(
     store, turn_history, dialogue_db, monkeypatch
 ):
-    from app.application.agent_orchestrator.run_events import RunEvent
-    from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.ai_chat import dialogue_memory as memory
-    from app.infrastructure.tenant_scope import tenant_scope
-
     memory.prepare_chat_turn("整理资料", turn_history)
     original = AgentRun(
         user_id="41",
@@ -424,22 +394,12 @@ def test_running_stage_summary_is_derived_from_scoped_persisted_evidence(
             run_id=original.run_id,
             event_type="runtime.xiaox.item.completed",
             data=event_data,
-        ),
-        RunEvent(
-            run_id=original.run_id,
-            event_type="runtime.xiaox.item.completed",
-            data=event_data,
-        ),
+        )
+        for _ in range(2)
     ]
     repository = SQLAlchemyAgentRunRepository(session_factory=dialogue_db)
     original = repository.save(original)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: repository,
-    )
-    memory.settle_chat_turn(
-        "整理资料", turn_history, {"run_id": original.run_id, "response": "旧进度"}, "running"
-    )
+    _bind_running_turn(monkeypatch, repository, original, turn_history)
     with tenant_scope(12):
         first = _original_turn(store)["active_turn"]
         second = _original_turn(store)["active_turn"]
@@ -454,8 +414,6 @@ def test_running_stage_summary_is_derived_from_scoped_persisted_evidence(
 
 
 def test_stage_summary_does_not_infer_work_from_model_activity_or_a_broken_event_history():
-    from app.application.agent_orchestrator.run_events import RunEvent
-    from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
     from app.application.task_conversation_store import _stage_summary
 
     run = AgentRun(user_id="41", message="task", status="running")

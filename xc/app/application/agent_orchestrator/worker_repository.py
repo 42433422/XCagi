@@ -166,15 +166,12 @@ def task_state_snapshot(
 def lock_execution_claim(db, *, run_id, owner_id, execution_count, execution=None):
     """Hold the queue row's conditional write lock until the caller commits."""
     from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.task_execution_sql_repository import owned_claim
     from app.db.models.agent import AgentTaskExecutionRecord
 
-    claim = db.query(AgentTaskExecutionRecord).filter(
-        AgentTaskExecutionRecord.run_id == run_id,
-        AgentTaskExecutionRecord.state.in_(("running", "claimed")),
-        AgentTaskExecutionRecord.lease_owner == owner_id,
-        AgentTaskExecutionRecord.execution_count == execution_count,
-        AgentTaskExecutionRecord.lease_expires_at > utc_now_iso(),
-    )
+    claim = owned_claim(
+        db.query(AgentTaskExecutionRecord).filter_by(run_id=run_id), owner_id, execution_count
+    ).filter(AgentTaskExecutionRecord.lease_expires_at > utc_now_iso())
     if execution is not None:
         claim = claim.filter_by(
             task_id=execution.task_id, user_id=execution.user_id, tenant_id=execution.tenant_id

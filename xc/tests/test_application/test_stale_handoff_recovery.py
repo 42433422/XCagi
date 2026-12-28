@@ -30,6 +30,7 @@ from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
 from tests.test_application.test_stale_run_reconciler import (
+    _active_repo,
     _backdate_run,
     _iso,
     _make_repo,
@@ -129,8 +130,7 @@ def test_registered_handoff_keeps_original_child_after_restart(
 
     engine, factory, repo = _make_repo(tmp_path, "registered-handoff.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         ancestors, child = _registered_handoff(repo, handoff_reader, attempt=attempt, depth=depth)
         assert child.metadata["task_context"]["attempt"] == 1
         assert safe_continuation_error(child) == ""
@@ -155,9 +155,6 @@ def test_registered_handoff_keeps_original_child_after_restart(
         )
         for run_id, before in parent_snapshots.items():
             assert repo.get(run_id).to_dict() == before
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -187,8 +184,7 @@ def test_handoff_recovery_refuses_unbound_or_stopped_ancestors(tmp_path, invalid
 
     engine, factory, repo = _make_repo(tmp_path, "refused-handoff.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         ancestors, child = _registered_handoff(repo, handoff_reader, attempt=2, depth=2)
         root, parent = ancestors
         if invalid in {"pause_requested", "cancel_requested"}:
@@ -283,23 +279,16 @@ def test_handoff_recovery_refuses_unbound_or_stopped_ancestors(tmp_path, invalid
         )
         for run_id, before in parent_snapshots.items():
             assert repo.get(run_id).to_dict() == before
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 @pytest.mark.parametrize("depth", [15, 16])
 def test_registered_handoff_recovery_has_a_bounded_ancestor_walk(tmp_path, depth, handoff_reader):
     engine, factory, repo = _make_repo(tmp_path, "handoff-depth.db")
-    try:
-        set_agent_run_repository_for_tests(repo)
+    with _active_repo(engine, repo):
         _, child = _registered_handoff(repo, handoff_reader, attempt=2, depth=depth)
         _backdate_run(factory, child.run_id, status="running", updated_at=_iso(-300))
         assert reconciler.reconcile_stale_running_runs() == 1
         assert repo.get(child.run_id).status == ("queued" if depth < 16 else "failed")
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
 
 
 def test_handoff_recovery_fences_a_parent_cancelled_after_its_read(

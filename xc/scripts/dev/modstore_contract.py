@@ -22,8 +22,7 @@ def contract_root() -> Path:
 
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
-    # Main 6913b1f803 includes the shared search and citation implementation for Xiaox and employees.
-    "modstore_server": "db2c100e2a52b0bfee40dc74a8aa9c2ac3fa31df",
+    "modstore_server": "64c495fd414ac24b521f399be800c7f90581a31d",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

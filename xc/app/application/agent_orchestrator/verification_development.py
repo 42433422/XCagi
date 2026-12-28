@@ -16,9 +16,8 @@ from pathlib import Path
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
+import xcagi_core as core
 from defusedxml.common import DefusedXmlException
-from defusedxml.ElementTree import fromstring
-from xcagi_core import requested_employee
 
 from app.application.agent_orchestrator.development_workspace_evidence import (
     _MAX_BYTES,
@@ -30,15 +29,11 @@ from app.application.agent_orchestrator.development_workspace_evidence import (
     read_development_file,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
+from app.domain.task_lifecycle.verification_receipt_shape import _report
 
 _EMPLOYEE = ("employee", "execute")
 _ENGINEERING = ("super_employee", "develop")
 _SCOPE_FIELDS = ("employee_tool_allowlist", "_credential_authorization", "mutation_policy")
-_ACTIONS = {
-    ("fhd-core-maintainer", "write_file"),
-    ("fhd-core-maintainer", "run_pytest"),
-    ("vibe-coding-maintainer", "read_file"),
-}
 _EMPTY_PYTEST_CONFIG = b"[pytest]\n"
 _EMPTY_CONFIG_FACT = {
     "path": "",
@@ -67,23 +62,14 @@ _CONTEXT_FLAGS = (
 )
 
 
-def development_action(params: dict) -> tuple[str, str]:
-    employee = requested_employee(params)
-    payload = params.get("input")
-    if not isinstance(payload, dict) or payload.get("handler") != "specialized":
-        return "", ""
-    skill = payload.get("management_skill_id")
-    if skill:
-        from app.mod_sdk.duty_roster import load_duty_roster_document
+def _skill_owner(skill: str) -> str | None:
+    from app.mod_sdk.duty_roster import load_duty_roster_document
 
-        if (
-            not isinstance(skill, str)
-            or load_duty_roster_document().get("management_skill_owners", {}).get(skill) != employee
-        ):
-            return "", ""
-        employee = skill
-    tool = str(payload.get("tool") or "").strip()
-    return (employee, tool) if (employee, tool) in _ACTIONS else ("", "")
+    return load_duty_roster_document().get("management_skill_owners", {}).get(skill)
+
+
+def development_action(params: dict) -> tuple[str, str]:
+    return core.development_action(params, _skill_owner)
 
 
 def _pack(employee: str) -> dict:
@@ -91,16 +77,15 @@ def _pack(employee: str) -> dict:
         load_employee_pack_from_disk,
         verify_direct_python_pack_trust,
     )
-    from app.mod_sdk.duty_roster import load_duty_roster_document
     from app.mod_sdk.employee_specialized_tools import get_employee_tools
 
-    official = load_duty_roster_document().get("management_skill_owners", {}).get(employee)
-    pack = load_employee_pack_from_disk(official or employee)
+    official = _skill_owner(employee) or employee
+    pack = load_employee_pack_from_disk(official)
     if (
-        pack.get("pack_id") != (official or employee)
+        pack.get("pack_id") != official
         or not verify_direct_python_pack_trust(pack["pack_dir"])[0]
         or not any(
-            owner == employee and tool in get_employee_tools(employee) for owner, tool in _ACTIONS
+            owner == employee and tool in get_employee_tools(employee) for owner, tool in core.DEVELOPMENT_ACTIONS
         )
     ):
         raise PermissionError("development employee is not a trusted installed capability")
@@ -108,20 +93,18 @@ def _pack(employee: str) -> dict:
 
 
 def trusted_development_reader(params: dict) -> bool:
-    if development_action(params) != ("vibe-coding-maintainer", "read_file"):
-        return False
-    try:
-        _pack("vibe-coding-maintainer")
-        return True
-    except (OSError, TypeError, ValueError, KeyError):
-        return False
+    return development_execution_policy(params) == ("low", True)
 
 
 def development_execution_policy(params: dict) -> tuple[str, bool] | None:
-    _, tool = development_action(params)
-    if tool == "read_file" and trusted_development_reader(params):
+    employee, tool = development_action(params)
+    if tool != "read_file":
+        return ("high", False) if tool in {"write_file", "run_pytest"} else None
+    try:
+        _pack(employee)
         return "low", True
-    return ("high", False) if tool in {"write_file", "run_pytest"} else None
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
 
 
 def _params(params: dict) -> dict:
@@ -192,7 +175,9 @@ def _pytest_configuration(root: Path, files: list[str], frozen: list[dict]) -> d
     return observed
 
 
-def _development_write_versions(run: Any, root: Path) -> dict[str, tuple[Any, Any]]:
+def _development_write_versions(
+    run: Any, root: Path | None = None, *, writes: list | None = None
+) -> dict[str, tuple[Any, Any]]:
     """Keep every original receipt, selecting the latest verified version per path."""
     from app.application.agent_orchestrator.result_verification import (
         _accepted_report_valid,
@@ -203,17 +188,19 @@ def _development_write_versions(run: Any, root: Path) -> dict[str, tuple[Any, An
         execution_result_proven_not_executed,
     )
 
-    versions = {}
+    root = root or _root()
     identity = _git_identity(root)
-    owners = None
-    for call in run.tool_calls:
-        if (call.tool_id, call.action) != _EMPLOYEE:
-            continue
-        if development_action(call.params)[1] != "write_file":
-            continue
-        if owners is None:
-            # Preserve the first matching SQL step even for duplicate historical IDs.
-            owners = {item.step_id: item for item in reversed(run.steps)}
+    if writes is None:
+        writes = [
+            call for call in run.tool_calls
+            if (call.tool_id, call.action) == _EMPLOYEE and development_action(call.params)[1] == "write_file"
+        ]
+    if not writes:
+        return {}
+    versions = {}
+    # Preserve the first matching SQL step even for duplicate historical IDs.
+    owners = {item.step_id: item for item in reversed(run.steps)}
+    for call in writes:
         owner = owners.get(call.step_id)
         if owner is None:
             raise ValueError("development write lost its original SQL step")
@@ -519,54 +506,7 @@ def development_pytest_configuration(context: dict, *, create: bool = False) -> 
 
 
 def _junit(root: Path, report: str, test_files: list[str]) -> dict:
-    document = fromstring(read_development_file(root, report))
-    cases = document.findall(".//testcase")
-    if not cases or any(
-        case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped")
-    ):
-        raise ValueError("native pytest did not pass every collected case")
-
-    # Pytest emits a testsuites wrapper (or one testsuite). A report with
-    # passing testcase elements but contradictory suite counts cannot attest
-    # that every collected case passed.
-    def totals_match(suite, count):
-        expected = {"tests": str(count), "failures": "0", "errors": "0", "skipped": "0"}
-        optional = suite.tag == "testsuites"
-        return all(suite.get(k, v if optional else None) == v for k, v in expected.items())
-
-    suites = [document] if document.tag == "testsuite" else document.findall("./testsuite")
-    counts = [len(suite.findall("./testcase")) for suite in suites]
-    if (
-        document.tag not in {"testsuite", "testsuites"}
-        or sum(counts) != len(cases)
-        or not all(map(totals_match, suites, counts))
-        or (document.tag == "testsuites" and not totals_match(document, len(cases)))
-    ):
-        raise ValueError("native pytest suite totals contradict collected cases")
-    manifests = [
-        item.get("value", "")
-        for suite in suites
-        for item in suite.iterfind("./properties/property[@name='xcagi_development_cases']")
-    ]
-    if len(manifests) != 1:
-        raise ValueError("native pytest collection evidence is unavailable")
-    collected = json.loads(manifests[0])
-    actual: list[str] = []
-    for case in cases:
-        identities = [
-            p.get("value")
-            for p in case.iterfind("./properties/property[@name='xcagi_development_nodeid']")
-        ]
-        if len(identities) != 1 or not identities[0]:
-            raise ValueError("native pytest case identity is unavailable")
-        actual.append(identities[0])
-    if (
-        not isinstance(collected, list)
-        or sorted(actual) != sorted(collected)
-        or len(actual) != len(set(actual))
-        or {node.split("::", 1)[0] for node in actual} != set(test_files)
-    ):
-        raise ValueError("native pytest collection was reduced or changed")
+    actual = core.development_junit(read_development_file(root, report), test_files)
     return {"cases": actual, "tests": len(actual), "failures": 0, "errors": 0, "skipped": 0}
 
 
@@ -619,7 +559,6 @@ def publish_development_result(result: dict, context: dict) -> dict:
 
 def _development_artifact(run, step, call, output, context, evidence) -> dict:
     from app.application.agent_orchestrator.artifact_files import read_verified_run_file
-    from app.application.agent_orchestrator.verification_readback import _report
 
     artifacts = output.get("artifacts")
     if not isinstance(artifacts, list) or len(artifacts) != 1:
@@ -684,8 +623,6 @@ def _superseded_development_file(
 
 def verify_development(run: Any, step: Any, call: Any, output: dict, context: dict) -> dict:
     """Reopen actual Git, source/config and JUnit; a result bundle alone never passes."""
-    from app.application.agent_orchestrator.verification_readback import _report
-
     employee, tool = development_action(step.params)
     try:
         _actor(context, employee)
@@ -722,15 +659,11 @@ def verify_development(run: Any, step: Any, call: Any, output: dict, context: di
             and _superseded_development_file(run, step, call, root, expected, observed, evidence)
         ):
             artifact = _development_artifact(run, step, call, output, context, evidence)
-            return {
-                **artifact,
-                "checks": artifact["checks"]
-                + [
-                    check
-                    for check in call.metadata["verification"]["checks"]
-                    if check.get("source") == "development_readback"
-                ],
-            }
+            artifact["checks"].extend(
+                check for check in call.metadata["verification"]["checks"]
+                if check.get("source") == "development_readback"
+            )
+            return artifact
         if changed or evidence.get("files") != observed:
             return _report(
                 "failed",
@@ -799,24 +732,11 @@ def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
     from app.application.agent_orchestrator.run_models import active_plan_steps
     from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.agent_orchestrator.verification_readback import verify_independent_result
     from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
-    def development_delivery(call: dict) -> bool:
-        action = (call.get("tool_id"), call.get("action"))
-        return action == _ENGINEERING or (
-            action == _EMPLOYEE and bool(development_action(call.get("params") or {})[1])
-        )
-
-    relevant = [
-        row
-        for row in rows
-        if development_delivery(row)
-        or any(
-            isinstance(call, dict) and development_delivery(call)
-            for call in (row.get("receipt") or {}).get("tool_calls") or []
-        )
-    ]
+    relevant = core.development_rows(rows, _skill_owner)
     if not relevant:
         return
     repository = _original_repository(
@@ -841,7 +761,8 @@ def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
                 raise ValueError("the original development SQL child is unavailable")
             continue
         # Check source and JUnit drift before model review.
-        parent_id = str((child.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
+        runtime = child.metadata.get("runtime_context") or {}
+        parent_id = str(runtime.get("parent_run_id") or "")
         if not parent_id:
             raise ValueError("development evidence lost its original parent")
         binding = store.get(parent_id)
@@ -861,65 +782,25 @@ def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
         if child.run_id in checked:
             continue
         checked.add(child.run_id)
-        versions = {}
-        if any(
-            (call.tool_id, call.action) == _EMPLOYEE and development_action(call.params)[1]
-            for call in child.tool_calls
-        ):
-            versions = _development_write_versions(child, _root())
-        active = {step.step_id: step for step in active_plan_steps(child)}
-        latest = {call.step_id: call for call in child.tool_calls}
-        positions = {call.call_id: index for index, call in enumerate(child.tool_calls)}
-        selected = {}
-        for call in child.tool_calls:
-            step = active.get(call.step_id)
-            if step is None or latest[call.step_id].call_id != call.call_id:
-                continue
-            _, tool = development_action(call.params)
-            engineering = (call.tool_id, call.action) == _ENGINEERING
-            if not engineering and ((call.tool_id, call.action) != _EMPLOYEE or not tool):
-                continue
-            if (
-                call.status != "completed"
-                or step.status != "completed"
-                or not _accepted_report_valid(child, step, call)
-            ):
-                raise ValueError("active development delivery has no valid original report")
-            if engineering:
-                selected[("engineering", call.call_id)] = (step, call)
-                continue
-            frozen = (call.metadata.get("verification_contract") or {}).get("development") or {}
-            if tool in {"read_file", "write_file"}:
-                name = _params(call.params)["path"]
-                if (
-                    name in versions
-                    and positions[versions[name][1].call_id] > positions[call.call_id]
-                ):
-                    continue  # The original later write owns the current version.
-                selected[("file", name)] = (step, call)
-            else:
-                selected[("pytest", *frozen.get("test_files", []))] = (step, call)
-        if not selected:
-            raise ValueError("the original active plan has no development delivery")
-        for step, call in selected.values():
+        selected = core.development_deliveries(
+            child, active_plan_steps, _skill_owner,
+            lambda run, writes: _development_write_versions(run, writes=writes),
+            _accepted_report_valid,
+        )
+        for step, call in selected:
             context = {
-                **(child.metadata.get("runtime_context") or {}),
+                **runtime,
                 "run_id": child.run_id,
                 "step_id": step.step_id,
                 "node_id": step.node_id,
                 "call_id": call.call_id,
                 **task_execution_context(child, step),
             }
-            if (step.tool_id, step.action) == _ENGINEERING:
-                from app.application.agent_orchestrator.verification_readback import (
-                    verify_independent_result,
-                )
-
-                report = verify_independent_result(
-                    run=child, step=step, call=call, output=call.output, context=context
-                )
-            else:
-                report = verify_development(child, step, call, call.output, context)
+            verify = (
+                verify_independent_result
+                if (step.tool_id, step.action) == _ENGINEERING else verify_development
+            )
+            report = verify(run=child, step=step, call=call, output=call.output, context=context)
             if report.get("status") != "verified":
                 raise ValueError(
                     "current development delivery failed independent readback: "

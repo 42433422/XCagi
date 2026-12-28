@@ -9,6 +9,7 @@ from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -16,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.infrastructure.billing import model_usage as ledger
+from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.model_gateway import MODEL_PATH, router
 from app.infrastructure.xiaox.policy import ModelRoute
 from tests.fixtures.xiaox_http_runtime import use_model_transport
@@ -41,9 +43,17 @@ class Store:
         assert run_id == self.run.run_id
         return self.binding
 
-    def authenticate(self, token, audience="mcp"):
-        from app.infrastructure.xiaox.binding import XiaoxBindingError
+    def revoke_when(self, condition, reason):
+        authenticate = self.authenticate
 
+        def check_authority(token, audience="mcp"):
+            if condition():
+                raise XiaoxBindingError("cancelled", reason)
+            return authenticate(token, audience)
+
+        self.authenticate = check_authority
+
+    def authenticate(self, token, audience="mcp"):
         if token != "model-secret" or audience != "model":
             raise XiaoxBindingError("token_invalid", "wrong audience")
         return self.binding
@@ -110,10 +120,10 @@ def gateway(tmp_path, monkeypatch):
         yield client, store, calls, response, app
 
 
-def post(client, **body):
+def post(client, *, auth_token="model-secret", **body):
     return client.post(
         MODEL_PATH,
-        headers={"authorization": "Bearer model-secret"},
+        headers={"authorization": f"Bearer {auth_token}"},
         json={"model": "local-agent", "input": "test", **body},
     )
 
@@ -144,14 +154,63 @@ def set_route(app, store, **changes):
     return route
 
 
-def mock(app, calls, reply, *, decode=False):
+def mock(app, calls, reply, *, decode=False, client=None):
     """Record each physical request, including attempts that raise before a response."""
 
     def handle(request):
         calls.append(json.loads(request.content) if decode else request)
         return reply(request)
 
-    use_model_transport(app, handle)
+    if client is None:
+        use_model_transport(app, handle)
+    else:
+        app.state.xiaox_http_client_factory = lambda **kw: client(
+            transport=httpx.MockTransport(handle), **kw
+        )
+
+
+def rate_limit(app, calls, response, *, refusals=1, decode=False, retry_after=None):
+    def respond(request):
+        if len(calls) <= refusals:
+            headers = {"retry-after": retry_after} if retry_after else {}
+            return httpx.Response(429, headers=headers)
+        return httpx.Response(200, json=response)
+
+    mock(app, calls, respond, decode=decode)
+
+
+def assert_replay_blocked(gateway, **body):
+    client, store, calls, *_ = gateway
+    assert store.binding.metadata["model_reconciliation_required"] is True
+    assert post(client, **body).status_code == 409
+    assert len(calls) == 1
+
+
+async def cancel_after_dispatch(app, calls, timeout, *, client=None):
+    """Cancel the original ASGI request only after its provider has begun waiting."""
+    started = anyio.Event()
+    cancellations = []
+
+    async def pending(request):
+        started.set()
+        await anyio.sleep_forever()
+
+    mock(app, calls, pending, client=client)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://runtime.test"
+    ) as http:
+
+        async def send():
+            with anyio.CancelScope() as cancellation:
+                cancellations.append(cancellation)
+                await post(http)
+
+        async with anyio.create_task_group() as requests:
+            requests.start_soon(send)
+            with anyio.fail_after(timeout):
+                await started.wait()
+            cancellations[0].cancel()
+    return cancellations
 
 
 @contextmanager

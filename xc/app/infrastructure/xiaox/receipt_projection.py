@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import copy
 import logging
-import re
 import time
 from collections.abc import Callable
 from typing import Any, NoReturn, cast
+
+from xcagi_core import (
+    claim_receipt,
+    continuation_refusal,
+    model_receipt_status,
+    models_closed,
+    receipt_candidate,
+    reservation_settled,
+    single_gateway_attempt,
+)
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
@@ -30,7 +39,6 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_state,
     runtime_failure_diagnostics,
 )
-from app.domain.task_lifecycle.verification_schedule import valid_recovery_time
 from app.infrastructure.llm.response_completion import strict_json_loads
 from app.infrastructure.xiaox.binding import (
     _KEY,
@@ -50,11 +58,6 @@ from app.infrastructure.xiaox.receipts import project_child_calls
 logger = logging.getLogger(__name__)
 
 
-def _receipt_read_interval(gateway_state: object) -> int:
-    # Poll late originals less frequently than live settlements.
-    return 300 if gateway_state == "receipt_missing" else 30
-
-
 def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRun:
     """Read bounded original receipts; this path never sends a model or tool call.
 
@@ -70,10 +73,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
         PlatformModelReceiptScope,
     )
     from app.infrastructure.llm.retry_policy import verified_refusal
-    from app.infrastructure.xiaox.model_checkpoint import (
-        missing_reconciled_inventory_response,
-        original_model_response,
-    )
+    from app.infrastructure.xiaox.model_checkpoint import original_model_response
     from app.infrastructure.xiaox.model_gateway import (
         _ZERO_USAGE,
         _finish,
@@ -83,7 +83,9 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
     from app.infrastructure.xiaox.model_tool_contract import (
         ModelGatewayContractError,
         _ModelOutputItemError,
+        run_model_tools,
     )
+    from app.infrastructure.xiaox.policy import receipt_endpoint
     from app.infrastructure.xiaox.qualification import _market_receipt, _QualificationError
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -99,50 +101,22 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
     for key, observed in list(calls.items())[:1000]:
         if time.monotonic() >= deadline:
             break
-        if not isinstance(observed, dict) or not isinstance(key, str):
+        candidate = receipt_candidate(
+            key, observed, PlatformModelReceiptScope.__dataclass_fields__, time.time
+        )
+        if candidate is None:
             continue
-        lease = observed.get("reconciliation_after", 0)
-        if not valid_recovery_time(lease):
-            continue
-        repair_inventory = missing_reconciled_inventory_response(observed)
-        if (
-            (observed.get("state") not in ("unknown", "reserved") and not repair_inventory)
-            or observed.get("gateway_kind") != "market"
-            or lease > time.time()
-            or re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", key) is None
-        ):
-            continue
-        scope = observed.get("receipt_scope")
-        endpoint = observed.get("receipt_endpoint")
-        fields = PlatformModelReceiptScope.__dataclass_fields__
-        if (
-            not isinstance(scope, dict)
-            or any(not isinstance(scope.get(name), str) or not scope[name] for name in fields)
-            or not isinstance(endpoint, str)
-            or not endpoint
-        ):
-            continue
-        expected = PlatformModelReceiptScope(**{name: scope[name] for name in fields})
+        repair_inventory, endpoint, scope = candidate
+        expected = PlatformModelReceiptScope(**scope)
         try:
             connection = _account_connection(run.user_id)
-            address = httpx.URL(connection.platform_url)
-            authorized_endpoint = str(
-                address.copy_with(
-                    raw_path=address.raw_path.rstrip(b"/") + b"/api/llm/chat/requests/"
-                )
-            )
-            if not connection.auth_token or endpoint != authorized_endpoint:
+            if not connection.auth_token or endpoint != receipt_endpoint(connection.platform_url, platform=True):
                 continue
             claimed: dict[str, Any] | None = None
 
             def claim(_parent: AgentRun, current: dict[str, Any]) -> None:
                 nonlocal claimed
-                claimed = None
-                call = (current.get("model_requests") or {}).get(key)
-                if not current.get("coordinator_active") and call == observed:
-                    delay = _receipt_read_interval(call.get("gateway_receipt_state"))
-                    call.update(reconciliation_after=time.time() + delay)
-                    claimed = copy.deepcopy(call)
+                claimed = copy.deepcopy(claim_receipt(current, key, observed, time.time))
 
             store.update(run.run_id, claim)
             if claimed is None:
@@ -160,11 +134,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                         if len(raw) > 16_777_216 or time.monotonic() >= deadline:
                             raise ValueError("Original model receipt exceeds its read budget")
             payload = strict_json_loads(raw)
-            if not isinstance(payload, dict) or payload.get("client_request_id") != key:
-                continue
-            gateway_state = payload.get("state")
-            if not isinstance(gateway_state, str):
-                continue
+            gateway_state, _ = model_receipt_status(payload, key)
             if gateway_state != "completed":
                 if gateway_state in {
                     "processing",
@@ -175,16 +145,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                 }:
 
                     def record_pending(parent: AgentRun, current: dict[str, Any]) -> None:
-                        pending = (current.get("model_requests") or {}).get(key) or {}
-                        if (
-                            not current.get("coordinator_active")
-                            and pending == claimed
-                            and pending.get("state") in {"reserved", "unknown"}
-                            and pending.get("gateway_receipt_state") != gateway_state
-                        ):
-                            pending["gateway_receipt_state"] = gateway_state
-                            delay = _receipt_read_interval(gateway_state)
-                            pending["reconciliation_after"] = time.time() + delay
+                        if claim_receipt(current, key, claimed, time.time, gateway_state) is not None:
                             parent.add_event(
                                 "runtime.model.receipt_pending",
                                 (
@@ -231,13 +192,10 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                 not isinstance(k, str) or not isinstance(v, str) for k, v in raw_headers.items()
             ):
                 continue
-            headers = httpx.Headers(raw_headers)
-            if headers.get_list("x-xcmax-upstream-attempts") != ["1"] or headers.get_list(
-                "x-xcmax-upstream-fallbacks"
-            ) != ["0"]:
+            if not single_gateway_attempt("market", httpx.Headers(raw_headers)):
                 continue
             try:
-                _validate_model_output(terminal)
+                _validate_model_output(terminal, run_model_tools(metadata))
             except (_ModelOutputItemError, ModelGatewayContractError):
                 usage = response_usage(terminal)
                 if usage is not None:
@@ -578,7 +536,7 @@ def _validate_settled_child_receipts(
 
     for call in calls.values():
         if (
-            not _reservation_settled(call)
+            not reservation_settled(call)
             or receipt_state(call)
             not in {"completed", "failed", "cancelled", "rejected", "blocked"}
             or not (child_id := call.get("child_run_id"))
@@ -618,17 +576,6 @@ def _binding_closed(run: AgentRun, metadata: Any) -> bool:
     )
 
 
-def _reservation_settled(call: Any) -> bool:
-    return isinstance(call, dict) and call.get("reservation_state") == "settled" and call.get("reservation_units") == 0
-
-
-def _models_closed(models: Any) -> bool:
-    return isinstance(models, dict) and all(
-        isinstance(row, dict) and row.get("state") in {"completed", "failed"}
-        for row in models.values()
-    )
-
-
 def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> None:
     """Prove one closed Xiaox failure can resume, under the original SQL run fence."""
     from app.application.agent_orchestrator.task_context import task_id_of_run
@@ -657,7 +604,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
         reject()
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
-    if not _models_closed(models) or not isinstance(calls, dict):
+    if not models_closed(models) or not isinstance(calls, dict):
         reject()
     command = (
         db.query(AgentTaskCommandRecord)
@@ -721,39 +668,8 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
         raise XiaoxBindingError("binding_conflict", "原同步运行尚未安全关闭，不能首次入队")
     models = metadata.get("model_requests", {})
     calls = metadata.get("calls")
-    if (
-        not _models_closed(models)
-        or metadata.get("model_reconciliation_required")  # All model rows above are terminal.
-        or any(
-            not isinstance(row, dict)
-            or row.get("state") != "returned"
-            or not isinstance(result := row.get("result"), dict)
-            or result.get("execution_state") == "unknown"
-            or result.get("reconciliation_required")
-            for row in requests.values()
-        )
-        or not isinstance(calls, dict)
-        or not calls
-        or not all(map(_reservation_settled, calls.values()))
-    ):
-        raise XiaoxBindingError("reconciliation_required", "原同步请求或调用尚未结清")
-    config = metadata.get("runtime_config") or {}
-    spent = metadata.get("active_seconds", 0)
-    reserved = metadata.get("active_reserved_seconds", 0)
-    if not valid_recovery_time(reserved):
-        raise XiaoxBindingError("runtime_budget_exhausted", "原任务未知活动占额无效")
-    limit = config.get("max_active_seconds") if isinstance(config, dict) else None
-    maximum_calls = config.get("max_model_calls") if isinstance(config, dict) else None
-    if (
-        not valid_recovery_time(spent)
-        or not valid_recovery_time(limit)
-        or not 0 < limit <= 3570
-        or spent + reserved >= limit
-        or type(maximum_calls) is not int
-        or not 0 < maximum_calls <= 1000
-        or len(models) >= maximum_calls
-    ):
-        raise XiaoxBindingError("runtime_budget_exhausted", "原同步运行预算无效或已耗尽")
+    if refusal := continuation_refusal(metadata, requests, models, calls):
+        raise XiaoxBindingError(*refusal)
     goal = XiaoxBindingStore._validate_goal(run, metadata)
     rows = [{"call_id": call_id, **call} for call_id, call in calls.items()]
     if (

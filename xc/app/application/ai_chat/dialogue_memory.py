@@ -8,7 +8,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
@@ -19,6 +18,7 @@ from typing import Any
 
 from filelock import FileLock, Timeout
 from langchain_core.messages import convert_to_openai_messages, trim_messages
+from xcagi_core import dialogue_pending, dialogue_receipts, dialogue_turn
 
 from app.application.ai_chat.chat_delivery_validation import redact_chat_text as _redact_input
 from app.application.task_conversation_store import task_conversation_store
@@ -29,7 +29,14 @@ from app.domain.shared_services.conversation_service import (
     read_chat_metadata,
 )
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
-from app.domain.task_lifecycle.execution_mode import CONVERSATION_KEY
+from app.domain.task_lifecycle.execution_mode import (
+    CONTEXT_KEY,
+    CONVERSATION_KEY,
+    ExecutionModeError,
+    normalize_mode,
+    tighten,
+    turn_mode,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -116,28 +123,11 @@ def apply_turn_execution_mode(
     data: MutableMapping[str, Any], context: MutableMapping[str, Any], text: str = ""
 ) -> str:
     """Resolve the persisted mode; request fields may tighten, only the user may release."""
-    from app.domain.task_lifecycle.execution_mode import (
-        CONTEXT_KEY,
-        ExecutionModeError,
-        normalize_mode,
-        requested_mode_from_text,
-        tighten,
-    )
-
     stored = normalize_mode(data.get(CONVERSATION_KEY))
-    explicit = requested_mode_from_text(text)
-    if stored == "plan" and explicit == "execute":
-        mode = "execute"
-    elif explicit is None:
-        try:
-            mode = tighten(stored, context.get(CONTEXT_KEY))
-        except ExecutionModeError as exc:
-            raise ConversationRevisionError(str(exc)) from exc
-    else:
-        try:
-            mode = tighten(stored, explicit)
-        except ExecutionModeError as exc:
-            raise ConversationRevisionError(str(exc)) from exc
+    try:
+        mode = turn_mode(stored, context.get(CONTEXT_KEY), text)
+    except ExecutionModeError as exc:
+        raise ConversationRevisionError(str(exc)) from exc
     data[CONVERSATION_KEY] = mode
     context[CONTEXT_KEY] = mode
     return mode
@@ -145,11 +135,6 @@ def apply_turn_execution_mode(
 
 def set_execution_mode(context: MutableMapping[str, Any], mode: str) -> str:
     """Explicit host action for entering plan mode or releasing it for one conversation."""
-    from app.domain.task_lifecycle.execution_mode import (
-        CONTEXT_KEY,
-        normalize_mode,
-    )
-
     resolved = normalize_mode(mode)
     key = conversation_key(context)
     if key:
@@ -163,8 +148,6 @@ def set_execution_mode(context: MutableMapping[str, Any], mode: str) -> str:
 
 def attach_execution_mode(context: MutableMapping[str, Any]) -> str:
     """Read-only binding for entry points that do not persist a chat turn."""
-    from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, tighten
-
     key = conversation_key(context)
     if not key:
         context[CONTEXT_KEY] = "execute"
@@ -201,12 +184,12 @@ def prepare_chat_turn(
                 ),
                 "error_code": "EXECUTION_MODE_LOCKED",
             }
-        prior = _user_turn(data, turn_id)
+        prior, previous, _, _ = dialogue_turn(data, turn_id)
         matched_previous = False
         if prior is not None and not _same_input(prior, text, context):
             if previous_execution_identity and prior.get("input_fingerprint"):
-                previous = {**context, "_execution_identity": previous_execution_identity}
-                matched_previous = _same_input(prior, text, previous)
+                previous_context = {**context, "_execution_identity": previous_execution_identity}
+                matched_previous = _same_input(prior, text, previous_context)
             if not matched_previous:
                 return {
                     **_payload(
@@ -221,7 +204,7 @@ def prepare_chat_turn(
         if turn_id and _turn_is_live(key, turn_id):
             return _payload("这一轮正在处理，不会重复执行。", "processing", replay=True)
         try:
-            _restore_settled_turn(key, data, turn_id)
+            _restore_settled_turn(key, data, turn_id, prior, previous)
         except RECOVERABLE_ERRORS:
             return {
                 **_payload("本轮原始回执暂时无法读取，请稍后核对原任务。", "unknown", replay=True),
@@ -230,11 +213,9 @@ def prepare_chat_turn(
             }
         _close_abandoned(key, data)
         data = _read(key, context)
-        data[CONVERSATION_KEY] = mode
         if turn_id:
-            prior = _user_turn(data, turn_id)
-            assistant = _assistant_for(data, turn_id) if prior is not None else None
-            if assistant is not None:
+            prior, assistant, _, _ = dialogue_turn(data, turn_id)
+            if prior is not None and assistant is not None:
                 stored = assistant.get("payload")
                 if isinstance(stored, dict):
                     details = stored.get("data")
@@ -257,7 +238,6 @@ def prepare_chat_turn(
                 "status": "processing",
                 "at": time.time(),
             }
-        if turn_id:
             lease = _turn_lock(key, turn_id)
             lease.acquire(timeout=0)
             _INFLIGHT[key, turn_id] = _TurnLease(lease, _lease_binding(text, context))
@@ -300,12 +280,11 @@ def settle_chat_turn(
     try:
         with _lock(key):
             data = _read(key, context)
-            prior = _user_turn(data, turn_id)
+            prior, previous, in_turns, stored = dialogue_turn(data, turn_id)
             if prior is not None and not _same_input(prior, text, context or {}):
                 release_lease = False
                 logger.warning("dialogue settle skipped: turn already bound to another input")
                 return
-            previous = _assistant_for(data, turn_id)
             if previous and previous.get("status") in AGENT_TERMINAL_STATES:
                 release_lease = True
                 return
@@ -327,22 +306,8 @@ def settle_chat_turn(
                 "at": time.time(),
                 "payload": _public_payload(payload, status),
             }
-            in_turns = any(
-                item.get("role") == "user" and item.get("turn_id") == turn_id
-                for item in data.get("turns") or []
-            )
             if in_turns or not turn_id:
                 data["active"] = True
-                stored = next(
-                    (
-                        item
-                        for item in data["turns"]
-                        if turn_id
-                        and item.get("role") == "assistant"
-                        and item.get("turn_id") == turn_id
-                    ),
-                    None,
-                )
                 if stored is None:
                     data["turns"].append(receipt)
                 else:
@@ -379,10 +344,7 @@ def stored_turn_receipt(
         return None
     with _lock(key):
         data = _read(key, context)
-        if not _turn_is_live(key, turn_id):
-            _restore_settled_turn(key, data, turn_id)
-        user = _user_turn(data, turn_id)
-        assistant = _assistant_for(data, turn_id)
+        user, assistant = _recover_turn(key, data, turn_id, _turn_is_live(key, turn_id))
         if user is None or assistant is None or not isinstance(assistant.get("payload"), dict):
             return None
         if assistant.get("scope_key", key) != key:
@@ -415,18 +377,6 @@ def mark_history_persisted(
         _write(key, data)
 
 
-def _request_messages(text: str, context: Mapping[str, Any] | None) -> list[dict[str, str]]:
-    key = conversation_key(context)
-    if key and (context or {}).get("_chat_evidence_authorized") is True:
-        return [{"role": "system", "content": _SYSTEM}, *conversation_history_messages(context)]
-    loaded = _read(key, context) if key else {"turns": []}
-    if not key:
-        _append_user(loaded, text, "", context)
-    return _model_messages(
-        loaded, str((context or {}).get("turn_id") or ""), exclude_current_user=True
-    )
-
-
 def conversation_history_messages(context: Mapping[str, Any] | None) -> list[dict[str, str]]:
     """One authorized, lossless history projection; budgeting happens at provider IO."""
     key = conversation_key(context)
@@ -452,40 +402,6 @@ def conversation_history_messages(context: Mapping[str, Any] | None) -> list[dic
         str((context or {}).get("turn_id") or ""),
         exclude_current_user=True,
     )[1:]
-
-
-_QUESTION_HINT = re.compile(r"[?？]|请确认|请选择|请回复|是否(?:要|需要|继续|确认)")
-_AFFIRM_QUESTION_HINT = re.compile(r"请确认|请选择|请回复|是否(?:要|需要|继续|确认)")
-
-
-def last_assistant_question(
-    context: Mapping[str, Any] | None,
-    *,
-    max_chars: int = 600,
-    require_explicit_request: bool = False,
-) -> str | None:
-    """返回最近一条真正在向用户提问的助手消息，用于跨轮续跑。
-
-    ``require_explicit_request`` 为 True 时，只认「请确认/请选择/请回复/是否…」，
-    避免把「还有别的需要吗？」这类寒暄当成待确认操作而重放写操作。
-    """
-    try:
-        messages = conversation_history_messages(context)
-    except RECOVERABLE_ERRORS:
-        return None
-    for item in reversed(messages):
-        if item.get("role") == "user":
-            return None
-        if item.get("role") != "assistant":
-            continue
-        content = str(item.get("content") or "").strip()
-        if not content:
-            continue
-        pattern = _AFFIRM_QUESTION_HINT if require_explicit_request else _QUESTION_HINT
-        if pattern.search(content):
-            return content[-max_chars:]
-        return None
-    return None
 
 
 def recent_conversation_messages(
@@ -566,10 +482,16 @@ def enrich_model_messages(
     context: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]]:
     """Add owned transcript to the existing model turn without replacing its execution chain."""
-    if not conversation_key(context):
+    key = conversation_key(context)
+    if not key:
         return messages
-    memory = _request_messages(message, context)
-    system_message = memory[0]["content"]
+    if (context or {}).get("_chat_evidence_authorized") is True:
+        system_message, history = _SYSTEM, conversation_history_messages(context)
+    else:
+        system, *history = _model_messages(
+            _read(key, context), str((context or {}).get("turn_id") or ""), exclude_current_user=True
+        )
+        system_message = system["content"]
     if context:
         evidence_blocks: list[str] = []
         memory_evidence = str(context.get("chat_memory_evidence") or "").strip()
@@ -608,11 +530,8 @@ def enrich_model_messages(
             )
             system_message += "\n\n" + "\n\n".join(evidence_blocks)
     # The current model message may contain images or tool protocol fields; preserve it.
-    history = memory[1:]
-    if not history:
-        if not messages:
-            return [{"role": "system", "content": system_message}]
-        return [*messages[:-1], {"role": "system", "content": system_message}, messages[-1]]
+    if not history and not messages:
+        return [{"role": "system", "content": system_message}]
     return [
         *messages[:-1],
         {"role": "system", "content": system_message},
@@ -713,14 +632,12 @@ def turn_status(key: str, turn_id: str) -> str:
         with _lock(key):
             data = _read(key)
             live = _turn_is_live(key, turn_id)
-            if not live:
-                _restore_settled_turn(key, data, turn_id)
-            assistant = _assistant_for(data, turn_id)
+            user, assistant = _recover_turn(key, data, turn_id, live)
             if assistant:
                 return str(assistant.get("status") or "")
             if live:
                 return "processing"
-            return "interrupted" if _user_turn(data, turn_id) is not None else ""
+            return "interrupted" if user is not None else ""
     except RECOVERABLE_ERRORS:
         return "unknown"
 
@@ -728,11 +645,6 @@ def turn_status(key: str, turn_id: str) -> str:
 def _payload(
     reply: str, status: str, context: Mapping[str, Any] | None = None, *, replay: bool = False
 ) -> dict[str, Any]:
-    attachments: list[dict[str, Any]] = []
-    if context:
-        raw = context.get("multimodal_attachments") or context.get("attachments") or []
-        if isinstance(raw, list):
-            attachments = [_safe_attachment(item) for item in raw if isinstance(item, dict)]
     body = {
         "success": status == "completed",
         "execution_state": status,
@@ -753,7 +665,7 @@ def _payload(
             "data": {
                 "intent": "dialogue_memory",
                 "status": status,
-                "attachments": attachments,
+                "attachments": _attachments(context),
             },
         },
     }
@@ -775,11 +687,6 @@ def _append_user(
     data: dict[str, Any], text: str, turn_id: str, context: Mapping[str, Any] | None
 ) -> None:
     data["active"] = True
-    attachments: list[dict[str, Any]] = []
-    if context:
-        raw = context.get("multimodal_attachments") or context.get("attachments") or []
-        if isinstance(raw, list):
-            attachments = [_safe_attachment(item) for item in raw if isinstance(item, dict)]
     data["turns"].append(
         {
             "role": "user",
@@ -788,15 +695,20 @@ def _append_user(
             "turn_id": turn_id,
             "status": "accepted",
             "at": time.time(),
-            "attachments": attachments,
+            "attachments": _attachments(context),
         }
     )
 
 
-def _restore_settled_turn(key: str, data: dict[str, Any], turn_id: str) -> None:
+def _recover_turn(key, data, turn_id, live):
+    user, reply, _, _ = dialogue_turn(data, turn_id)
+    if not live and _restore_settled_turn(key, data, turn_id, user, reply):
+        user, reply, _, _ = dialogue_turn(data, turn_id)
+    return user, reply
+
+
+def _restore_settled_turn(key, data, turn_id, prior, previous):
     """Repair only this admission from its original SQL receipt; never dispatch."""
-    prior = _user_turn(data, turn_id)
-    previous = _assistant_for(data, turn_id)
     if prior is None or (
         previous is not None
         and (
@@ -811,8 +723,7 @@ def _restore_settled_turn(key: str, data: dict[str, Any], turn_id: str) -> None:
     if snapshot is None or snapshot["revision"] != data["revision"]:
         raise ConversationRevisionError("conversation changed while restoring receipt")
     restored = _restore_snapshot(snapshot, key=key)
-    original_user = _user_turn(restored, turn_id)
-    receipt = _assistant_for(restored, turn_id)
+    original_user, receipt, _, _ = dialogue_turn(restored, turn_id)
     original_fingerprint = (original_user or {}).get("input_fingerprint")
     if (
         receipt is None
@@ -837,68 +748,29 @@ def _restore_settled_turn(key: str, data: dict[str, Any], turn_id: str) -> None:
         "input_fingerprint": fingerprint,
     }
     _write(key, data)
+    return True
 
 
 def _close_abandoned(key: str, data: dict[str, Any]) -> None:
-    turns = data.get("turns") or []
-    changed = False
-    index = 0
-    while index < len(turns):
-        item = turns[index]
-        if (
-            item.get("role") == "user"
-            and item.get("turn_id")
-            and not _turn_is_live(key, str(item["turn_id"]))
-        ):
-            if _assistant_for(data, str(item["turn_id"])) is None:
-                turns.insert(
-                    index + 1,
-                    {
-                        "role": "assistant",
-                        "content": "生成中断，没有完成回复。未完成的内容不能当成已完成的分析。",
-                        "turn_id": item["turn_id"],
-                        "status": "interrupted",
-                        "at": time.time(),
-                        "payload": _payload(
-                            "生成中断，没有完成回复。未完成的内容不能当成已完成的分析。",
-                            "interrupted",
-                        ),
-                    },
-                )
-                changed = True
-                index += 1
-        index += 1
-    if changed:
+    inserted = 0
+    text = "生成中断，没有完成回复。未完成的内容不能当成已完成的分析。"
+    for index, turn_id in dialogue_pending(data):
+        if _turn_is_live(key, str(turn_id)):
+            continue
+        data["turns"].insert(
+            index + inserted + 1,
+            {
+                "role": "assistant",
+                "content": text,
+                "turn_id": turn_id,
+                "status": "interrupted",
+                "at": time.time(),
+                "payload": _payload(text, "interrupted"),
+            },
+        )
+        inserted += 1
+    if inserted:
         _write(key, data)
-
-
-def _user_turn(data: dict[str, Any], turn_id: str) -> dict[str, Any] | None:
-    if not turn_id:
-        return None
-    receipt = (data.get("receipts") or {}).get(turn_id)
-    if isinstance(receipt, dict):
-        return {
-            "role": "user",
-            "content": receipt.get("message"),
-            "input_fingerprint": receipt.get("input_fingerprint"),
-            "turn_id": turn_id,
-        }
-    for item in data.get("turns") or []:
-        if item.get("role") == "user" and item.get("turn_id") == turn_id:
-            return dict(item)
-    return None
-
-
-def _assistant_for(data: dict[str, Any], turn_id: str) -> dict[str, Any] | None:
-    if not turn_id:
-        return None
-    for item in data.get("turns") or []:
-        if item.get("role") == "assistant" and item.get("turn_id") == turn_id:
-            return dict(item)
-    receipt = (data.get("receipts") or {}).get(turn_id)
-    if isinstance(receipt, dict) and isinstance(receipt.get("payload"), dict):
-        return receipt
-    return None
 
 
 def _memory_dir() -> Path:
@@ -1047,11 +919,18 @@ def _read(key: str, context: Mapping[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+def dispatch_metadata(dispatch: dict[str, Any]) -> dict[str, str]:
+    return {
+        key: str(dispatch[key])
+        for key in ("request_id", "task_id", "status")
+        if dispatch.get(key) is not None
+    }
+
+
 def _restore_snapshot(snapshot: Mapping[str, Any], *, key: str) -> dict[str, Any]:
     from datetime import datetime
 
     turns: list[dict[str, Any]] = []
-    receipts: dict[str, dict[str, Any]] = {}
     for row in snapshot["messages"]:
         raw = row.get("metadata")
         metadata = read_chat_metadata(raw)
@@ -1083,19 +962,14 @@ def _restore_snapshot(snapshot: Mapping[str, Any], *, key: str) -> dict[str, Any
         role = "user" if row["role"] == "user" else "assistant"
         ui = metadata.get("ui")
         approval = isinstance(ui, dict) and bool(ui.get("approvalCard"))
-        fallback = (
-            "accepted"
-            if role == "user"
-            else (
-                "waiting_approval"
-                if approval
-                else "failed"
-                if summary.get("success") is False
-                else "completed"
-                if summary.get("success") is True
-                else "unknown"
-            )
-        )
+        if role == "user":
+            fallback = "accepted"
+        elif approval:
+            fallback = "waiting_approval"
+        elif summary.get("success") is False:
+            fallback = "failed"
+        else:
+            fallback = "completed" if summary.get("success") is True else "unknown"
         status = str(summary.get("status") or fallback)
         if turn_id and not scope_key:
             status = "unknown"
@@ -1113,29 +987,17 @@ def _restore_snapshot(snapshot: Mapping[str, Any], *, key: str) -> dict[str, Any
         }
         if role == "assistant":
             payload = _payload(content, status)
-            payload["execution_state"] = status
             payload["run_id"] = harness.get("run_id") or summary.get("run_id")
             if scope_key and summary.get("execution_identity") and summary.get("execution_tool"):
                 payload["execution_identity"] = summary["execution_identity"]
                 payload["execution_tool"] = summary["execution_tool"]
                 dispatch = summary.get("dispatch")
                 if isinstance(dispatch, dict):
-                    payload["dispatch"] = {
-                        key: str(dispatch[key])
-                        for key in ("request_id", "task_id", "status")
-                        if dispatch.get(key) is not None
-                    }
+                    payload["dispatch"] = dispatch_metadata(dispatch)
                     payload["task_id"] = dispatch.get("task_id")
             item["payload"] = payload
-            prior = _user_turn({"turns": turns, "receipts": receipts}, turn_id)
-            if turn_id:
-                receipts[turn_id] = {
-                    **item,
-                    "message": prior.get("content", "") if prior else "",
-                    "input_fingerprint": prior.get("input_fingerprint") if prior else None,
-                }
         turns.append(item)
-    return {"active": bool(turns), "turns": turns, "receipts": receipts}
+    return {"active": bool(turns), "turns": turns, "receipts": dialogue_receipts(turns)}
 
 
 def _write(key: str, data: dict[str, Any]) -> None:
@@ -1189,20 +1051,23 @@ def _write(key: str, data: dict[str, Any]) -> None:
         db.commit()
 
 
+def _attachments(context):
+    raw = (context or {}).get("multimodal_attachments") or (context or {}).get("attachments")
+    if not isinstance(raw, list):
+        return []
+    return [_safe_attachment(item) for item in raw if isinstance(item, dict)]
+
+
 def _safe_attachment(item: Mapping[str, Any]) -> dict[str, Any]:
     """Persist descriptive attachment metadata only; never retain file bytes or paths."""
-    safe: dict[str, Any] = {}
-    for source, target in (("name", "name"), ("mime_type", "mime_type"), ("size", "size")):
-        value = item.get(source)
-        if source == "size":
-            if value is None:
-                continue
-            try:
-                safe[target] = max(0, int(value))
-            except (TypeError, ValueError):
-                continue
-        elif value is not None:
-            safe[target] = str(value)[:255]
+    safe: dict[str, Any] = {
+        key: str(item[key])[:255] for key in ("name", "mime_type") if item.get(key) is not None
+    }
+    if item.get("size") is not None:
+        try:
+            safe["size"] = max(0, int(item["size"]))
+        except (TypeError, ValueError):
+            pass
     return safe
 
 

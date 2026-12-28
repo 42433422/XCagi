@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import copy
 import itertools
 import json
@@ -230,23 +229,28 @@ def test_dominated_candidate_is_not_removed_before_resource_feasibility():
     assert result["selected_candidate_id"] == "low"
 
 
+@pytest.mark.parametrize("fault", ["overlap", "wrong_value", "absent"])
+def test_solver_result_is_checked_against_frozen_inputs(monkeypatch, fault):
+    def solve(rows, objective, policy):
+        target = "missing" if fault == "absent" else "a"
+        proof = {"objective_value": objective["a"] + int(fault == "wrong_value")}
+        schedule = {"read": [0, 1], "build": [0, 1] if fault == "overlap" else [1, 2]}
+        return "OPTIMAL", target, schedule, "constraint_solver", proof
+
+    monkeypatch.setattr("app.domain.task_lifecycle.plan_selection._solve_schedule", solve)
+    nodes = [ScheduleNode(node_id=k, duration_ms=1, resources={"r": 1}) for k in ("read", "build")]
+    row = _evaluation("a", schedule_nodes=nodes, resource_capacities={"r": 1})
+    result = select_candidates(_set("a"), [row])
+    assert result["status"] == "MODEL_INVALID" and result["selected_candidate_id"] is None
+    assert result["schedule"] == {} and result["execution_authorized"] is False
+
+
 def test_missing_solver_or_forced_enumeration_never_fabricates_a_schedule(monkeypatch):
-    row = _evaluation("a", schedule_nodes=[ScheduleNode(node_id="n", duration_ms=1)])
-    actual_import = builtins.__import__
-
-    def absent(name, *args, **kwargs):
-        if name.startswith("ortools"):
-            raise ImportError("not installed")
-        return actual_import(name, *args, **kwargs)
-
     import sys
 
-    for module_name in list(sys.modules):
-        if module_name == "ortools" or module_name.startswith("ortools."):
-            monkeypatch.setitem(sys.modules, module_name, None)
-    monkeypatch.setitem(sys.modules, "ortools", None)
-    monkeypatch.setitem(sys.modules, "ortools.sat.python.cp_model", None)
-    monkeypatch.setattr(builtins, "__import__", absent)
+    row = _evaluation("a", schedule_nodes=[ScheduleNode(node_id="n", duration_ms=1)])
+    for name in ("ortools", "ortools.sat.python.cp_model"):
+        monkeypatch.setitem(sys.modules, name, None)
     result = select_candidates(_set("a"), [row])
     assert result["status"] == "UNKNOWN" and result["reason"] == "ortools_unavailable"
     result = select_candidates(_set("a"), [row], SelectionPolicy(solver="enumeration"))
@@ -366,6 +370,10 @@ def test_counterfactual_stress_is_explicitly_simulated_and_cannot_mutate_evidenc
         )
 
 
+def _record_digest(record):
+    return selection_digest({k: v for k, v in record.items() if k != "record_digest"})
+
+
 def test_flat_selection_history_restores_original_digests_and_rejects_rewrites():
     from app.infrastructure.xiaox.plan_selection import _record_valid
 
@@ -385,9 +393,7 @@ def test_flat_selection_history_restores_original_digests_and_rejects_rewrites()
     # Stored history is deliberately flat; its original digest covers the
     # complete record, including all preceding rounds at its original time.
     prior = record["history"][1]
-    assert prior["record_digest"] != selection_digest(
-        {key: value for key, value in prior.items() if key != "record_digest"}
-    )
+    assert prior["record_digest"] != _record_digest(prior)
     for variant in ("source_changed", "flat_digest_rewritten", "reordered", "too_many"):
         changed = copy.deepcopy(record)
         if variant == "source_changed":
@@ -395,9 +401,7 @@ def test_flat_selection_history_restores_original_digests_and_rejects_rewrites()
         elif variant == "flat_digest_rewritten":
             prior = changed["history"][1]
             prior["decision_id"] = "f" * 64
-            prior["record_digest"] = selection_digest(
-                {key: value for key, value in prior.items() if key != "record_digest"}
-            )
+            prior["record_digest"] = _record_digest(prior)
         elif variant == "reordered":
             changed["history"][0], changed["history"][1] = (
                 changed["history"][1],
@@ -405,9 +409,7 @@ def test_flat_selection_history_restores_original_digests_and_rejects_rewrites()
             )
         else:
             changed["history"].append(copy.deepcopy(history[-1]))
-        changed["record_digest"] = selection_digest(
-            {key: value for key, value in changed.items() if key != "record_digest"}
-        )
+        changed["record_digest"] = _record_digest(changed)
         assert not _record_valid(changed), variant
 
 
@@ -429,27 +431,17 @@ def test_real_host_policy_file_round_trip_and_change_block_frozen_activation(tmp
     assert loaded.plan_selection == configured.model_dump(mode="json")
     assert loaded.w_latency == 0.31
     assert json.loads(path.read_text(encoding="utf-8"))["plan_selection"] == loaded.plan_selection
-    parent = SimpleNamespace(
-        run_id="parent",
-        metadata={
-            "ai_cost_budget_units": 100,
-            "ai_cost_units_total": 10,
-            "reserved_cost_units": 20,
-        },
-    )
-    binding = SimpleNamespace(
-        run=parent,
-        run_id=parent.run_id,
-        metadata={"verification_budget": {"model_calls": 1, "per_call_cost_units": 7}},
-    )
-    child = SimpleNamespace(
-        run_id="child",
-        metadata={
-            "ai_cost_budget_units": 70,
-            "ai_cost_units_total": 5,
-            "xiaox_runtime": {"verification_budget": {"model_calls": 1, "per_call_cost_units": 3}},
-        },
-    )
+    def budget(limit, used, reserve):
+        return {
+            "ai_cost_budget_units": limit,
+            "ai_cost_units_total": used,
+            "xiaox_runtime": {"verification_budget": {"model_calls": 1, "per_call_cost_units": reserve}},
+        }
+
+    parent = SimpleNamespace(run_id="parent", metadata=budget(100, 10, 7))
+    parent.metadata["reserved_cost_units"] = 20
+    binding = SimpleNamespace(run=parent, run_id=parent.run_id, metadata=parent.metadata.pop("xiaox_runtime"))
+    child = SimpleNamespace(run_id="child", metadata=budget(70, 5, 3))
     frozen = _policy(binding, child)
     assert frozen.budget_units == 62  # Original child ceiling minus spend and final review reserve.
     assert frozen.weights == configured.weights and frozen.minimum_confidence == 0.65
@@ -547,8 +539,7 @@ def _freeze_selection_for_storage(repository, run, *, settle=True):
         evaluations=[evaluation.model_dump(mode="json")],
         decision=select_candidates(candidates, [evaluation], policy),
     )
-    record.pop("record_digest")
-    record["record_digest"] = selection_digest(record)
+    record["record_digest"] = _record_digest(record)
     return _freeze(bridge, current, record)
 
 
@@ -569,14 +560,9 @@ def test_selection_sql_ordinary_save_preserves_same_version_record_and_events(
     ]
     stale = copy.deepcopy(original if mutation == "missing" else evaluated)
     if mutation == "rewritten":
-        stale.metadata["plan_selection"]["decision"]["selected_candidate_id"] = "forged"
-        stale.metadata["plan_selection"]["record_digest"] = selection_digest(
-            {
-                key: value
-                for key, value in stale.metadata["plan_selection"].items()
-                if key != "record_digest"
-            }
-        )
+        record = stale.metadata["plan_selection"]
+        record["decision"]["selected_candidate_id"] = "forged"
+        record["record_digest"] = _record_digest(record)
         for event in stale.events:
             if event.event_type == "plan.candidates.evaluated":
                 event.data["selected_candidate_id"] = "forged"
@@ -609,8 +595,7 @@ def test_selection_sql_cas_cannot_erase_or_rewrite_frozen_evidence(selection_sql
             record["decision"]["selected_candidate_id"] = "forged"
         else:
             record["activated_version"] = 1
-        record.pop("record_digest")
-        record["record_digest"] = selection_digest(record)
+        record["record_digest"] = _record_digest(record)
     with pytest.raises(ValueError, match="selection"):
         repository.save_if_unchanged(changed, evaluated)
     assert repository.get(evaluated.run_id).to_dict() == evaluated.to_dict()

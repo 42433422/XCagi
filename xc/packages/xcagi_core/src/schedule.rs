@@ -4,6 +4,54 @@
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+/// Codex tools/parallel.rs shares one lock per execution. The host rechecks
+/// permissions before each call. Waiting never holds the Python interpreter.
+#[cfg_attr(feature = "python", pyclass(frozen))]
+pub struct WorkflowGate(tokio::sync::RwLock<()>);
+
+impl WorkflowGate {
+    pub fn bounded(readers: u32) -> Self {
+        Self(tokio::sync::RwLock::with_max_readers(
+            (),
+            readers.clamp(1, 32),
+        ))
+    }
+
+    pub fn execute<T>(&self, reader: bool, run: impl FnOnce() -> T) -> T {
+        if reader {
+            let _guard = self.0.blocking_read();
+            run()
+        } else {
+            let _guard = self.0.blocking_write();
+            run()
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl WorkflowGate {
+    #[new]
+    fn new(readers: u32) -> Self {
+        Self::bounded(readers)
+    }
+
+    #[pyo3(signature=(reader, dispatch, *args))]
+    fn invoke<'py>(
+        &self,
+        py: Python<'py>,
+        reader: bool,
+        dispatch: Py<PyAny>,
+        args: Py<pyo3::types::PyTuple>,
+    ) -> PyResult<Py<PyAny>> {
+        py.detach(move || {
+            self.execute(reader, || {
+                Python::attach(|py| dispatch.call1(py, args.into_bound(py)))
+            })
+        })
+    }
+}
+
 type Node = (String, Vec<String>, Vec<String>, bool);
 #[cfg_attr(feature = "python", pyclass(frozen))]
 pub struct WorkflowSchedule {
@@ -100,7 +148,7 @@ impl WorkflowSchedule {
         done.insert(failed.to_owned());
         let mut lost = HashSet::from([failed.to_owned()]);
         if local {
-            self.propagate(&mut lost);
+            self.propagate(&mut lost, None);
         }
         let isolated = local
             && self.nodes.iter().all(|(id, _, _, writer)| {
@@ -118,10 +166,28 @@ impl WorkflowSchedule {
         (isolated, affected)
     }
 
+    /// A checkpoint already records conditional routing. Only explicit
+    /// dependencies propagate here, and a completed node is a barrier.
+    pub fn unfinished(
+        &self,
+        done: HashSet<String>,
+        mut blocked: HashSet<String>,
+    ) -> (HashSet<String>, Vec<&str>) {
+        while self.propagate(&mut blocked, Some(&done)) {}
+        let mut pending: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| node.0.as_str())
+            .filter(|id| !done.contains(*id) && !blocked.contains(*id))
+            .collect();
+        pending.sort_unstable();
+        (blocked, pending)
+    }
+
     pub fn impact(&self, failed: HashSet<String>) -> (HashSet<String>, HashSet<String>) {
         // Revision-only resource and consistency edges can introduce cycles.
         let closure = |mut lost: HashSet<String>| {
-            while self.propagate(&mut lost) {}
+            while self.propagate(&mut lost, None) {}
             lost
         };
         let mut roots = failed.clone();
@@ -140,17 +206,21 @@ impl WorkflowSchedule {
 }
 
 impl WorkflowSchedule {
-    fn propagate(&self, lost: &mut HashSet<String>) -> bool {
+    fn propagate(&self, lost: &mut HashSet<String>, completed: Option<&HashSet<String>>) -> bool {
         let count = lost.len();
         for &i in &self.order {
             let Some((id, deps, _, _)) = self.nodes.get(i) else {
                 continue;
             };
+            if completed.is_some_and(|done| done.contains(id)) {
+                continue;
+            }
             if deps.iter().any(|d| lost.contains(d))
-                || self
-                    .sources
-                    .get(id)
-                    .is_some_and(|s| s.iter().all(|&j| lost.contains(&self.nodes[j].0)))
+                || completed.is_none()
+                    && self
+                        .sources
+                        .get(id)
+                        .is_some_and(|s| s.iter().all(|&j| lost.contains(&self.nodes[j].0)))
             {
                 lost.insert(id.clone());
             }
@@ -179,4 +249,22 @@ fn alternate_route_needs_evidence_and_cannot_exclude_a_writer() {
         plan.failure("a", true, done, HashSet::new()),
         (false, vec!["write"])
     );
+}
+
+#[test]
+fn checkpoint_propagation_preserves_executed_and_conditional_children() {
+    let graph = WorkflowSchedule::new(
+        vec![
+            ("d".into(), vec!["c".into()], vec![], false),
+            ("c".into(), vec!["b".into()], vec![], false),
+            ("b".into(), vec!["a".into()], vec![], false),
+            ("a".into(), vec![], vec!["e".into()], false),
+            ("e".into(), vec![], vec![], false),
+        ],
+        vec![3, 2, 1, 0, 4],
+    );
+    let blocked = HashSet::from(["a".into()]);
+    let (_, pending) = graph.unfinished(HashSet::from(["c".into()]), blocked.clone());
+    assert_eq!(pending, ["d", "e"]);
+    assert_eq!(graph.unfinished(HashSet::new(), blocked).1, ["e"]);
 }

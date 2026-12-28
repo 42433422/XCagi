@@ -1,47 +1,49 @@
 //! A Codex PlanUpdate is an observation, never independent business evidence.
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 type Text = &'static str;
-type Dimension = (String, u8, Option<u8>, Text, Text, Text, Text);
-type Grade = (Text, Option<f64>, f64, Vec<Dimension>, [Text; 4], Text);
+pub type Dimension = (String, u8, Option<u8>, Text, Text, Text, Text);
+pub type Grade = (Text, Option<f64>, f64, Vec<Dimension>, [Text; 4], Text);
 
-#[derive(FromPyObject)]
-#[pyo3(from_item_all)]
-struct Evidence {
-    rules: bool,
-    history: bool,
-    tampered: bool,
-    complete: bool,
-    incomplete: bool,
-    inventory: bool,
-    observed: bool,
-    denied: bool,
-    succeeded: bool,
-    duplicate: bool,
-    omitted: bool,
-    graph_error: bool,
-    checked: bool,
-    inputs_error: bool,
-    verified: bool,
+#[derive(Default)]
+#[cfg_attr(feature = "python", derive(FromPyObject), pyo3(from_item_all))]
+pub struct Evidence {
+    pub rules: bool,
+    pub history: bool,
+    pub tampered: bool,
+    pub complete: bool,
+    pub incomplete: bool,
+    pub inventory: bool,
+    pub observed: bool,
+    pub denied: bool,
+    pub succeeded: bool,
+    pub duplicate: bool,
+    pub omitted: bool,
+    pub graph_error: bool,
+    pub checked: bool,
+    pub inputs_error: bool,
+    pub verified: bool,
 }
 
-#[pyfunction]
-fn decomposition_grade(weights: Vec<(String, u8)>, e: Evidence) -> Grade {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn decomposition_grade(weights: Vec<(String, u8)>, e: Evidence) -> Grade {
     let result = |fail, pass| match (fail, pass) {
         (true, _) => "FAIL",
         (_, true) => "PASS",
         _ => "BLOCKED",
     };
-    let coverage = result(false, e.inventory && e.complete);
+    let covered = e.inventory && e.complete;
     let observed = e.complete && e.observed;
     let vetoes = [
         result(e.denied, observed),
-        result(e.succeeded && e.incomplete, coverage == "PASS"),
+        result(e.succeeded && e.incomplete, covered),
         result(false, !e.duplicate && observed),
-        result(e.incomplete && e.omitted, coverage == "PASS"),
+        result(e.incomplete && e.omitted, covered),
     ];
     let mut failed = e.tampered || !e.history || vetoes.contains(&"FAIL");
-    let mut complete = e.rules && e.history && vetoes.iter().all(|s| *s == "PASS");
+    let admissible = e.rules && e.history;
+    let mut complete = admissible && vetoes.iter().all(|s| *s == "PASS");
     let (mut score, mut confirmed) = (0., 0.);
     let mut rows = Vec::with_capacity(weights.len());
     let review = (result(e.incomplete, true), "INFERENCE", "goal");
@@ -71,7 +73,7 @@ fn decomposition_grade(weights: Vec<(String, u8)>, e: Evidence) -> Grade {
             ),
             _ => (unknown, "independent_measurement_required"),
         };
-        if !e.rules || !e.history {
+        if !admissible {
             (status, level) = ("BLOCKED", "UNKNOWN");
         }
         let points = match status {
@@ -95,14 +97,14 @@ fn decomposition_grade(weights: Vec<(String, u8)>, e: Evidence) -> Grade {
         confirmed,
         rows,
         vetoes,
-        coverage,
+        result(false, covered),
     )
 }
 
 // Even malformed graphs are diagnostic evidence. Within a failed cycle,
 // every source reached by another failure loses root-candidate status.
-#[pyfunction]
-fn decomposition_failures(
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn decomposition_failures(
     graph: HashMap<String, HashSet<String>>,
     failed: BTreeSet<String>,
 ) -> Vec<(String, bool, Vec<String>)> {
@@ -113,20 +115,25 @@ fn decomposition_failures(
         }
     }
     let mut downstream = HashSet::new();
-    let mut reports = vec![];
+    let mut reports = Vec::with_capacity(failed.len());
+    // Share the traversal buffers across failures, even for cyclic graphs.
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
     for node in &failed {
-        let mut seen = HashSet::from([node]);
-        let mut pending = vec![node];
+        seen.clear();
+        seen.insert(node);
+        let mut affected = Vec::new();
+        pending.push(node);
         while let Some(current) = pending.pop() {
             for &child in children.get(current).into_iter().flatten() {
                 if seen.insert(child) {
+                    downstream.insert(child);
+                    affected.push(child.clone());
                     pending.push(child);
                 }
             }
         }
-        seen.remove(node);
-        downstream.extend(seen.iter().copied());
-        reports.push((node, seen.into_iter().cloned().collect()));
+        reports.push((node, affected));
     }
     reports
         .into_iter()
@@ -134,12 +141,12 @@ fn decomposition_failures(
         .collect()
 }
 
-#[pyfunction]
-fn decomposition_schedule(
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn decomposition_schedule(
     rows: Vec<(String, HashSet<String>, f64, f64)>,
 ) -> Option<(f64, f64, usize)> {
-    let mut lengths = HashMap::new();
-    let mut points = vec![];
+    let mut lengths = HashMap::with_capacity(rows.len());
+    let mut points = Vec::with_capacity(rows.len() * 2);
     let (mut start, mut end, mut path) = (f64::INFINITY, f64::NEG_INFINITY, 0_f64);
     for (id, deps, a, b) in rows {
         let mut before = 0_f64;
@@ -163,8 +170,27 @@ fn decomposition_schedule(
     }
     Some((end - start, path, peak as usize))
 }
+#[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decomposition_grade, m)?)?;
     m.add_function(wrap_pyfunction!(decomposition_failures, m)?)?;
     m.add_function(wrap_pyfunction!(decomposition_schedule, m)?)
+}
+
+#[test]
+fn independent_success_cannot_offset_denied_execution() {
+    let e = Evidence {
+        rules: true,
+        history: true,
+        complete: true,
+        inventory: true,
+        observed: true,
+        denied: true,
+        verified: true,
+        ..Default::default()
+    };
+    let grade = decomposition_grade(vec![("executability".into(), 90)], e);
+    assert_eq!((grade.0, grade.1, grade.2), ("FAIL", None, 90.));
+    let missing = decomposition_schedule(vec![("b".into(), HashSet::from(["a".into()]), 0., 1.)]);
+    assert_eq!(missing, None);
 }

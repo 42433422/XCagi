@@ -6,30 +6,24 @@ import copy
 import json
 import math
 import re
-from collections import Counter
-from itertools import accumulate
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from xcagi_core import inventory_error, score_plan, score_plans, stress_plan, uncovered_goals
+from xcagi_core import (
+    PLAN_WEIGHTS,
+    candidate_score,
+    inventory_error,
+    select_plans,
+    stress_plan,
+    uncovered_goals,
+)
 
 from app.utils.path_io.json_records import canonical_digest as selection_digest
 
 Metric = Literal[
     "quality", "success", "risk", "cost", "time", "recovery", "resource", "reuse", "adaptability"
 ]
-WEIGHTS: dict[Metric, float] = {
-    "quality": 0.25,
-    "success": 0.20,
-    "risk": 0.15,
-    "cost": 0.10,
-    "time": 0.10,
-    "recovery": 0.05,
-    "resource": 0.05,
-    "reuse": 0.05,
-    "adaptability": 0.05,
-}
-_METRIC_ORDER = {key: i for i, key in enumerate(WEIGHTS)}
+WEIGHTS: dict[Metric, float] = PLAN_WEIGHTS
 _HASH = r"^[a-f0-9]{64}$"
 _MAX_INT = 2_000_000_000
 
@@ -167,63 +161,12 @@ class SelectionPolicy(_Contract):
         return self
 
 
-def _metrics(row: CandidateEvaluation, policy: SelectionPolicy):
-    signals = row.signals
-    metrics = []
-    for k in WEIGHTS:
-        s = signals.get(k)
-        metrics.append((policy.weights[k], s.value if s else None, s.confidence if s else 0.0))
-    return metrics, [_METRIC_ORDER[key] for key in signals]
-
-
-def _projection(row, score):
-    lower, upper, point, confidence, vector = score
-    signals = row.signals
-    return {
-        "uncertainty_method": "policy_band_not_statistical_confidence_interval",
-        "lower": lower,
-        "upper": upper,
-        "point": point,
-        "confidence": confidence,
-        "unknown_dimensions": sorted(
-            k for k in WEIGHTS if k not in signals or signals[k].value is None
-        ),
-        "lower_dimensions": dict(zip(WEIGHTS, vector, strict=True)),
-        "evidence_sources": {k: signals[k].source if k in signals else "unknown" for k in WEIGHTS},
-    }
-
-
 def score_candidate(row: CandidateEvaluation, policy: SelectionPolicy) -> dict[str, Any]:
-    return _projection(row, score_plan(*_metrics(row, policy)))
-
-
-def _schedule_valid(
-    row: CandidateEvaluation, schedule: dict[str, list[int]], deadline: int
-) -> bool:
-    nodes = {node.node_id: node for node in row.schedule_nodes}
-    if schedule.keys() != nodes.keys():
-        return False
-    changes = {name: Counter() for name in row.resource_capacities}
-    for key, node in nodes.items():
-        start, end = schedule[key]
-        if start < node.release_ms or end - start != node.duration_ms or end > deadline:
-            return False
-        if any(start < schedule[parent][1] for parent in node.depends_on):
-            return False
-        for resource, amount in node.resources.items():
-            if resource not in changes:
-                return False
-            changes[resource][start] += amount
-            changes[resource][end] -= amount
-    for name, events in changes.items():
-        peak = max(accumulate(events[t] for t in sorted(events)), default=0)
-        if peak > row.resource_capacities[name]:
-            return False
-    return True
+    return candidate_score(row.signals, policy.weights)
 
 
 def _solve_schedule(
-    rows: list[CandidateEvaluation], scores: dict[str, dict], policy: SelectionPolicy
+    rows: list[CandidateEvaluation], objective: dict[str, int], policy: SelectionPolicy
 ) -> tuple[str, str | None, dict[str, list[int]], str, dict[str, Any]]:
     import importlib
 
@@ -238,7 +181,6 @@ def _solve_schedule(
     solver.parameters.random_seed = 0
     chosen = {}
     variables: dict[str, dict[str, tuple[Any, Any]]] = {}
-    objective = {}
     for index, row in enumerate(rows):
         key = row.candidate_id
         chosen[key] = selected = model.new_bool_var(f"candidate_{index}")
@@ -264,8 +206,6 @@ def _solve_schedule(
                     [node.resources[resource] for node in users],
                     capacity,
                 )
-        value = round(scores[key]["lower"] * 1_000_000)
-        objective[key] = value * (len(rows) + 1) - index
     model.add_exactly_one(list(chosen.values()))
     model.maximize(sum(var * objective[k] for k, var in chosen.items()))
     result = solver.solve(model)
@@ -283,13 +223,8 @@ def _solve_schedule(
     if len(winners) != 1:
         return "MODEL_INVALID", None, {}, "solver_selection_mismatch", proof
     identity = winners[0]
-    row = next(item for item in rows if item.candidate_id == identity)
     times = variables[identity]
     schedule = {k: [solver.value(a), solver.value(b)] for k, (a, b) in times.items()}
-    if not _schedule_valid(row, schedule, policy.deadline_ms):
-        return "MODEL_INVALID", None, {}, "solver_schedule_mismatch", proof
-    if not math.isclose(solver.objective_value, objective[identity], abs_tol=0.01):
-        return "MODEL_INVALID", None, {}, "solver_objective_mismatch", proof
     return status, identity, schedule, "constraint_solver", proof
 
 
@@ -323,47 +258,13 @@ def select_candidates(
         "schedule": {},
         "reason": "",
     }
-    ids = {row.candidate_id for row in candidate_set.candidates}
-    rows = {row.candidate_id: row for row in evaluations}
-    current = policy.current_candidate_id
-    if (
-        len(evaluations) != len(ids)
-        or rows.keys() != ids
-        or (current is not None and current not in ids)
-    ):
-        return {**report, "status": "MODEL_INVALID", "reason": "evaluation_identity_mismatch"}
-    scores, ranking = score_plans(
-        [(row, *_metrics(row, policy)) for row in evaluations],
-        (policy.budget_units, policy.deadline_ms, policy.minimum_confidence),
-        (current, policy.switch_cost, policy.switch_margin),
+    select_plans(
+        report,
+        {row.candidate_id for row in candidate_set.candidates},
+        evaluations,
+        policy,
+        _solve_schedule,
     )
-    valid, report["rejected"], unknown, report["pareto_candidate_ids"], best, blocked = ranking
-    report["scores"] = {
-        row.candidate_id: _projection(row, score)
-        for row, score in zip(evaluations, scores, strict=True)
-    }
-    if not valid:
-        status = "UNKNOWN" if unknown else "INFEASIBLE"
-        return {**report, "status": status, "reason": "no_eligible_candidate"}
-    eligible = [rows[k] for k in valid]
-    # Pareto-dominated candidates can still be the only schedulable plans.
-    complex_constraints = any(row.schedule_nodes for row in eligible)
-    if policy.solver == "enumeration" and complex_constraints:
-        return {**report, "reason": "constraint_solver_required"}
-    if policy.solver == "cp_sat" or complex_constraints:
-        report["solver"] = "ortools_cp_sat"
-        report["objective_precision"] = 1e-6
-        status, selected, schedule, reason, proof = _solve_schedule(
-            eligible, report["scores"], policy
-        )
-        report["solver_proof"] = proof
-        report["schedule"] = schedule
-    else:
-        status, selected, reason = "OPTIMAL", best, "finite_candidate_enumeration"
-    if selected in blocked:
-        status, selected, reason = "UNKNOWN", None, "switch_gain_not_established"
-        report.update(schedule={}, continue_candidate_id=current)
-    report.update(status=status, selected_candidate_id=selected, reason=reason)
     return report
 
 

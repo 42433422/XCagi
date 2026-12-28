@@ -74,17 +74,17 @@ def test_agent_eval_harness_baseline_passes(monkeypatch, tmp_path) -> None:
         if not case["passed"]
     ]
     assert not failures, json.dumps(failures, ensure_ascii=False, indent=2)
-    assert result["passed"] == len(eval_module.load_tasks()) == 123
+    assert result["passed"] == len(eval_module.load_tasks()) == 127
     assert len(result["results"]) == len(eval_module.load_tasks())
     assert result["score"] == 1.0
     assert result["coverage"] == {
-        "fixture_contract_passed": 123,
+        "fixture_contract_passed": 127,
         "business_effect_verified": 16,
         "artifact_integrity_verified": 2,
         "task_admission_verified": 1,
         "read_only_contract": 8,
         "unverified": 45,
-        "not_exercised": 51,
+        "not_exercised": 55,
     }
     dispatch_only = [
         row for row in result["results"] if row["coverage_scope"] == "dispatch_contract_only"
@@ -92,6 +92,10 @@ def test_agent_eval_harness_baseline_passes(monkeypatch, tmp_path) -> None:
     assert len(dispatch_only) == 39
     assert all(row["business_goal_expected"] for row in dispatch_only)
     assert all(row["result_coverage"] == "unverified" for row in dispatch_only)
+    pending = [row for row in result["results"] if row["coverage_scope"] == "approval_contract_only"]
+    assert len(pending) == 4
+    assert all(row["result_coverage"] == "not_exercised" for row in pending)
+    assert all(row["details"]["response"]["approval_request_id"] for row in pending)
     denied = [
         row for row in result["results"] if row["coverage_scope"] == "authorization_contract_only"
     ]

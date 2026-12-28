@@ -13,19 +13,19 @@ from app.db.models.purchase_unit import PurchaseUnit
 from app.infrastructure.tenant_scope import tenant_scope
 from scripts.dev.verify_handoff_smoke import ROUNDS_PER_SHARD, verify_receipts
 
-from .test_employee_handoff_durability import _commit
+from .test_employee_handoff_durability import _commit, _handoff_env
 from .test_employee_handoff_durability import customers_db as customers_db
-from .test_employee_handoff_durability import handoff_env as handoff_env
 from .test_employee_handoff_durability import trusted_actor as trusted_actor
-from .test_employee_handoff_e25 import CUSTOMER, _start
+from .test_employee_handoff_e25 import CUSTOMER
 
 
 @pytest.mark.skipif("HANDOFF_SMOKE_OUTPUT" not in os.environ, reason="opt-in handoff campaign")
-def test_registered_read_campaign(handoff_env, monkeypatch):
+def test_registered_read_campaign(customers_db, tmp_path, monkeypatch, trusted_actor):
     start, count = int(os.environ["HANDOFF_FIRST_ROUND"]), int(os.environ["HANDOFF_ROUNDS"])
     assert 0 <= start < 1000 and 1 <= count <= 25 and start + count <= 1000
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     assert sha == os.environ["HANDOFF_SOURCE_SHA"]
+    handoff_env = _handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor, count)
     original_execute = AgentToolExecutor.execute
     executions = []
 
@@ -38,12 +38,8 @@ def test_registered_read_campaign(handoff_env, monkeypatch):
         customer = db.get(PurchaseUnit, 42)
         assert customer.tenant_id == 11 and customer.unit_name == CUSTOMER
     with Path(os.environ["HANDOFF_SMOKE_OUTPUT"]).open("x", encoding="utf-8") as output:
-        for offset in range(count):
-            task_id = (
-                handoff_env.context["task_id"]
-                if offset == 0
-                else _start(handoff_env.workspace)["task_id"]
-            )
+        assert len(handoff_env.seed["tasks"]) == count
+        for offset, task_id in enumerate(handoff_env.seed["tasks"]):
             context = {**handoff_env.context, "task_id": task_id}
             body = {**handoff_env.body, "idempotency_key": f"smoke-{task_id}"}
             executions.clear()

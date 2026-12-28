@@ -6,20 +6,28 @@ import json
 import httpx
 import pytest
 
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_runtime import goal_verification_task as checkpoint
 from app.application.agent_runtime.goal_admission import (
     restore_review_segments,
     review_input_identity,
     review_segment_plan,
 )
 from app.application.agent_runtime.goal_verifier import verify_runtime_goal
-from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
+from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
 from app.domain.task_lifecycle.agent_runtime_contract import (
     build_goal_contract,
     canonical_digest,
     goal_evidence_snapshot,
 )
-from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
+from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.goal_verification_task import (
+    _finish,
+    interrupt_review,
+    restart_review,
+    save_progress,
+)
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_goal_review import goal, receipt, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
@@ -57,6 +65,18 @@ def _attach_hierarchy(state):
     return nodes
 
 
+def _settled_segment(job, response):
+    return {
+        "state": "completed",
+        "purpose": "verification",
+        "verification_job_id": job["job_id"],
+        "verification_input_digest": job["input_digest"],
+        "verification_version": VERIFIER_VERSION,
+        "verification_response": response,
+        "verification_response_digest": canonical_digest(response),
+    }
+
+
 @pytest.fixture
 def segmented(verifier):
     names = ["first", "second", "third", "fourth"]
@@ -92,15 +112,7 @@ def segmented(verifier):
         if isinstance(raw, dict):
             verifier.run.metadata["xiaox_runtime"].setdefault("model_requests", {}).setdefault(
                 "request-" + raw["id"],
-                {
-                    "state": "completed",
-                    "purpose": "verification",
-                    "verification_job_id": job["job_id"],
-                    "verification_input_digest": job["input_digest"],
-                    "verification_version": VERIFIER_VERSION,
-                    "verification_response": copy.deepcopy(raw),
-                    "verification_response_digest": canonical_digest(raw),
-                },
+                _settled_segment(job, copy.deepcopy(raw)),
             )
         job["progress"] = copy.deepcopy(value)
         if "review_segments" in value:
@@ -303,8 +315,6 @@ def test_unknown_original_model_request_blocks_the_next_segment(segmented):
 
 
 def _begin_hierarchy_review(state):
-    from app.application.agent_runtime import goal_verification_task as checkpoint
-
     state.store.update(
         state.run_id, lambda _run, metadata: metadata.update(active_phase="execution")
     )
@@ -325,20 +335,13 @@ def _begin_hierarchy_review(state):
         },
         generation=state.generation,
     )
-    state.job = checkpoint.begin_verification(
-        state.store, state.run_id, generation=state.generation, rows=[], output=state.output
-    )
+    state.job = restart_review(state)
 
 
 @pytest.mark.parametrize("with_hierarchy", [False, True])
 def test_segment_checkpoint_survives_sql_reopen_even_if_next_request_was_in_progress(
     review_task, with_hierarchy
 ):
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_runtime import goal_verification_task as checkpoint
-    from app.application.agent_runtime.verification_budget import JOB_KEY
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore
-
     state = review_task
     if with_hierarchy:
         _begin_hierarchy_review(state)
@@ -353,38 +356,13 @@ def test_segment_checkpoint_survives_sql_reopen_even_if_next_request_was_in_prog
     state.store.update(
         state.run_id,
         lambda _run, metadata: metadata.update(
-            model_requests={
-                "original-request": {
-                    "state": "completed",
-                    "purpose": "verification",
-                    "verification_job_id": state.job["job_id"],
-                    "verification_input_digest": state.job["input_digest"],
-                    "verification_version": VERIFIER_VERSION,
-                    "verification_response": raw,
-                    "verification_response_digest": canonical_digest(raw),
-                }
-            }
+            model_requests={"original-request": _settled_segment(state.job, raw)}
         ),
     )
-    checkpoint.save_verification_progress(
-        state.store,
-        state.run_id,
-        job_id=state.job["job_id"],
-        generation=state.generation,
-        progress={"state": "requesting", "review_segments": segment_state},
-    )
-    state.store.update(
-        state.run_id,
-        lambda run, metadata: checkpoint.interrupted_verification(run, metadata, cancelled=False),
-    )
+    save_progress(state, {"state": "requesting", "review_segments": segment_state})
+    interrupt_review(state)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
-    job = checkpoint.begin_verification(
-        reopened,
-        state.run_id,
-        generation=state.generation,
-        rows=[],
-        output=state.output,
-    )
+    job = restart_review(state, store=reopened)
     assert job["job_id"] == state.job["job_id"]
     assert job["review_segments"] == segment_state and job["attempts"] == 2
     persisted = reopened.get(state.run_id).run
@@ -470,11 +448,6 @@ def test_context_overflow_preserves_original_goals_without_a_model_call(verifier
 def test_capacity_rejection_survives_original_sql_job(review_task, with_hierarchy, monkeypatch):
     from types import SimpleNamespace
 
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_runtime import goal_verification_task as checkpoint
-    from app.application.agent_runtime.verification_budget import JOB_KEY
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore
-
     state = review_task
     if with_hierarchy:
         _begin_hierarchy_review(state)
@@ -491,23 +464,14 @@ def test_capacity_rejection_survives_original_sql_job(review_task, with_hierarch
     assert review_input_identity(report) == review_input_identity(state.job)
     assert ("hierarchy_digest" in report) is with_hierarchy
 
-    def finish(value):
-        return checkpoint.finish_verification(
-            state.store,
-            state.run_id,
-            job_id=state.job["job_id"],
-            generation=state.generation,
-            review=value,
-        )
-
     for key in review_input_identity(report):
         forged = dict(report, **{key: "other"})
         forged.pop("report_digest")
         forged["report_digest"] = canonical_digest(forged)
         with pytest.raises(XiaoxBindingError) as error:
-            finish(forged)
+            _finish(state, forged)
         assert error.value.code == "goal_verification_changed"
-    finish(report)
+    _finish(state, report)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     saved = reopened.get(state.run_id).run
     job = saved.metadata[JOB_KEY]

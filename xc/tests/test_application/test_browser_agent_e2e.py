@@ -22,6 +22,7 @@ from app.application.agent_orchestrator.result_verification import (
 from app.application.agent_orchestrator.run_models import ToolCall
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+from app.domain.browser_receipt import evidence_hash
 from tests.fixtures.browser_runtime import (
     browser_executable as browser_executable,
 )
@@ -56,15 +57,18 @@ from tests.test_application.test_surface_worker import (
 harness, sessions, surface = _harness, _sessions, _surface
 
 
-def test_approved_agent_spawns_real_browser_and_reuses_durable_receipt(
-    surface, sessions, website, browser_executable, monkeypatch
-):
-    origin, state = website
-    monkeypatch.setenv("XCAGI_BROWSER_ALLOWED_ORIGINS", json.dumps({"7": [origin]}))
+@pytest.fixture
+def browser_site(website, browser_executable, monkeypatch):
+    monkeypatch.setenv("XCAGI_BROWSER_ALLOWED_ORIGINS", json.dumps({"7": [website[0]]}))
     if browser_executable:
         monkeypatch.setenv("XCAGI_BROWSER_EXECUTABLE", browser_executable)
     else:
         monkeypatch.delenv("XCAGI_BROWSER_EXECUTABLE", raising=False)
+    return website
+
+
+def test_approved_agent_spawns_real_browser_and_reuses_durable_receipt(surface, sessions, browser_site):
+    origin, state = browser_site
     reference = surface.upload(content=b"approved browser evidence")
     verification = {
         "kind": "text",
@@ -116,14 +120,8 @@ def test_approved_agent_spawns_real_browser_and_reuses_durable_receipt(
             assert document == expected
 
 
-def test_native_observation_query_preserves_owned_receipt(
-    surface, sessions, website, browser_executable, monkeypatch
-):
-    from app.domain.browser_receipt import evidence_hash
-
-    origin, state = website
-    monkeypatch.setenv("XCAGI_BROWSER_ALLOWED_ORIGINS", json.dumps({"7": [origin]}))
-    monkeypatch.setenv("XCAGI_BROWSER_EXECUTABLE", browser_executable)
+def test_native_observation_query_preserves_owned_receipt(surface, sessions, browser_site):
+    origin, state = browser_site
     query = "cafe\u0301 order-42"
     run, step, context = surface.task(
         "observe", approved=False, params={"url": origin + "/long-observation", "query": query}
@@ -188,13 +186,8 @@ def _execute_and_verify(surface, sessions, run, step, context):
     return result
 
 
-def test_direct_attachment_is_bound_to_approved_run_and_read_back(
-    surface, sessions, website, browser_executable, monkeypatch
-):
-    origin, state = website
-    monkeypatch.setenv("XCAGI_BROWSER_ALLOWED_ORIGINS", json.dumps({"7": [origin]}))
-    if browser_executable:
-        monkeypatch.setenv("XCAGI_BROWSER_EXECUTABLE", browser_executable)
+def test_direct_attachment_is_bound_to_approved_run_and_read_back(surface, sessions, browser_site):
+    origin, state = browser_site
     path = "/named-a?synthetic_signature=must-not-appear"
     run, step, context = surface.task(params={"url": origin + path, "direct_attachment": True})
     result = _execute_and_verify(surface, sessions, run, step, context)
@@ -219,18 +212,35 @@ def test_direct_attachment_is_bound_to_approved_run_and_read_back(
     assert json.loads(saved)["downloads"] == result["downloads"]
 
 
-@pytest.mark.parametrize("expected", [True, False])
-def test_approved_computer_browser_checks_real_control(
-    website, browser_executable, agent_setup, monkeypatch, expected
-):
-    from app.application.computer_use import ComputerUseService
-    from app.domain.browser_receipt import evidence_hash
-
-    origin, state = website
-    monkeypatch.setenv("XCAGI_COMPUTER_USE_ALLOWED_ORIGINS", json.dumps([origin]))
+@pytest.fixture
+def computer_site(website, browser_executable, monkeypatch):
+    monkeypatch.setenv("XCAGI_COMPUTER_USE_ALLOWED_ORIGINS", json.dumps([website[0]]))
     if browser_executable:
         monkeypatch.setenv("XCAGI_COMPUTER_USE_BROWSER_EXECUTABLE", browser_executable)
+    return website
+
+
+def _approve_computer(agent_setup, state, params):
+    from app.application.computer_use import ComputerUseService
+
     agent, _, actor = agent_setup
+    waiting = request_desktop_effect(agent, actor, params)
+    assert state["requests"] == [] and state["submissions"] == []
+    completed = agent.continue_run(
+        waiting.run_id, approved_by="reviewer", approved_step_id=waiting.steps[0].step_id
+    )
+    assert completed.status == "completed", completed.error
+    metadata = completed.tool_calls[0].metadata
+    assert metadata["verification"]["accepted"] is True
+    original = ComputerUseService().invoke(
+        "computer_result", {"request_id": params["request_id"]}, actor
+    )
+    return metadata["verification_contract"]["surface_acceptance"], original["verification"]
+
+
+@pytest.mark.parametrize("expected", [True, False])
+def test_approved_computer_browser_checks_real_control(computer_site, agent_setup, expected):
+    origin, state = computer_site
     target = {"label": "Accept"}
     params = {
         "request_id": "checked-control",
@@ -247,26 +257,18 @@ def test_approved_computer_browser_checks_real_control(
             "expected": expected,
         },
     }
-    waiting = request_desktop_effect(agent, actor, params)
-    assert state["submissions"] == []
-    completed = agent.continue_run(
-        waiting.run_id, approved_by="reviewer", approved_step_id=waiting.steps[0].step_id
-    )
-    assert completed.status == "completed", completed.error
-    call = completed.tool_calls[0]
-    contract = call.metadata["verification_contract"]["surface_acceptance"]
+    contract, receipt = _approve_computer(agent_setup, state, params)
     assert contract["assertion"]["kind"] == "checked"
     assert contract["assertion"]["expected"] is expected
-    assert call.metadata["verification"]["accepted"] is True
-
-    original = ComputerUseService().invoke(
-        "computer_result", {"request_id": "checked-control"}, actor
-    )
-    receipt = original["verification"]
     assert receipt["assertion_sha256"] == evidence_hash(contract["assertion"])
     assert receipt["observed_sha256"] == receipt["expected_sha256"] == evidence_hash(expected)
     assert contract["frozen_at"] <= receipt["observed_at"]
     assert [row["accepted"] for row in state["submissions"]] == [expected]
+
+
+def _assert_single_edit(state):
+    assert state["submissions"] == [{"order": "WO-42", "status": "Reviewed"}]
+    assert state["requests"].count("/work-orders/WO-42") == 1
 
 
 def _work_order_steps(locator_key, value_key):
@@ -279,15 +281,8 @@ def _work_order_steps(locator_key, value_key):
     ]
 
 
-def test_approved_computer_edits_work_order(website, browser_executable, agent_setup, monkeypatch):
-    from app.application.computer_use import ComputerUseService
-    from app.domain.browser_receipt import evidence_hash
-
-    origin, state = website
-    monkeypatch.setenv("XCAGI_COMPUTER_USE_ALLOWED_ORIGINS", json.dumps([origin]))
-    if browser_executable:
-        monkeypatch.setenv("XCAGI_COMPUTER_USE_BROWSER_EXECUTABLE", browser_executable)
-    agent, _, actor = agent_setup
+def test_approved_computer_edits_work_order(computer_site, agent_setup):
+    origin, state = computer_site
     params = {
         "request_id": "work-order-edit",
         "target": "browser",
@@ -301,42 +296,69 @@ def test_approved_computer_edits_work_order(website, browser_executable, agent_s
             "expected": "WO-42: Reviewed",
         },
     }
-    waiting = request_desktop_effect(agent, actor, params)
-    assert state["requests"] == []
-    completed = agent.continue_run(
-        waiting.run_id, approved_by="reviewer", approved_step_id=waiting.steps[0].step_id
-    )
-    assert completed.status == "completed", completed.error
-    assert completed.tool_calls[0].metadata["verification"]["accepted"] is True
-    original = ComputerUseService().invoke(
-        "computer_result", {"request_id": params["request_id"]}, actor
-    )
-    receipt = original["verification"]
+    _, receipt = _approve_computer(agent_setup, state, params)
     assert receipt["assertion_sha256"] == evidence_hash(params["verification"])
     assert (
         receipt["observed_sha256"] == receipt["expected_sha256"] == evidence_hash("WO-42: Reviewed")
     )
-    assert state["submissions"] == [{"order": "WO-42", "status": "Reviewed"}]
-    assert state["requests"].count("/work-orders/WO-42") == 1
+    _assert_single_edit(state)
 
 
-def test_approved_browser_edits_work_order(
-    surface, sessions, website, browser_executable, monkeypatch
-):
-    origin, state = website
-    monkeypatch.setenv("XCAGI_BROWSER_ALLOWED_ORIGINS", json.dumps({"7": [origin]}))
-    if browser_executable:
-        monkeypatch.setenv("XCAGI_BROWSER_EXECUTABLE", browser_executable)
-    run, step, context = surface.task(
-        params={
-            "url": origin + "/work-orders",
-            "steps": _work_order_steps("locator", "value"),
-            "verify": [
-                {"kind": "text", "locator": {"selector": "#receipt"}, "expected": "WO-42: Reviewed"}
-            ],
-        }
-    )
+def test_approved_browser_edits_work_order(surface, sessions, browser_site):
+    origin, state = browser_site
+    run, step, context = surface.task(params=_work_order_params(origin))
     result = _execute_and_verify(surface, sessions, run, step, context)
     assert result["verification"][0]["status"] == "passed"
-    assert state["submissions"] == [{"order": "WO-42", "status": "Reviewed"}]
-    assert state["requests"].count("/work-orders/WO-42") == 1
+    _assert_single_edit(state)
+
+
+def _work_order_params(origin):
+    return {
+        "url": origin + "/work-orders",
+        "steps": _work_order_steps("locator", "value"),
+        "verify": [
+            {"kind": "text", "locator": {"selector": "#receipt"}, "expected": "WO-42: Reviewed"}
+        ],
+    }
+
+
+def test_xiaox_browser_contracts_observe_then_approve_once(
+    browser_site, trusted_actor, tmp_path, monkeypatch
+):
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from tests.test_application.test_browser_mcp_live import browser_host
+
+    origin, state = browser_site
+    with browser_host(tmp_path, monkeypatch, trusted_actor) as host:
+        def invoke(name, **arguments):
+            return host.bridge.invoke(host.tokens[0], name, arguments, model_view=True)
+
+        catalog = invoke("capability_search", query="browser")
+        actions = {row["action"]: row for row in catalog["capabilities"]}
+        assert actions["observe"]["read_only"] and not actions["execute"]["read_only"], catalog
+        query = {"url": origin + "/long-observation", "query": "order-42"}
+        read = {"tool_id": "browser", "action": "observe", "params": query}
+        observed = invoke("execute_action", **read)
+        assert invoke("execute_action", **read)["run_id"] == observed["run_id"]
+        assert state["requests"].count("/long-observation") == 1
+        assert observed["success"] and observed["execution_receipt_verified"], observed
+        assert not observed["verified"] and not observed["business_effect_verified"]
+        assert observed["verification_scope"] == "recorded_page_observation"
+        output = observed["tool_calls"][0]["output"]
+        assert output["untrusted_page_content"] and "ORDER-42 Café" in output["snapshot"]
+        assert "synthetic-secret" not in json.dumps(observed)
+        write = {"tool_id": "browser", "action": "execute", "params": _work_order_params(origin)}
+        with pytest.raises(XiaoxBindingError) as denied:
+            host.bridge.invoke(host.tokens[1], "execute_action", write, model_view=True)
+        assert denied.value.code == "permission_denied"
+        with pytest.raises(XiaoxBindingError) as forged:
+            invoke("execute_action", tool_id="browser", action="observe", params={**query, "tenant_id": 8})
+        assert forged.value.code == "identity_override"
+        pending = invoke("execute_action", **write)
+        assert pending["pending_approval"] and "/work-orders" not in state["requests"]
+        receipt = host.approve(0, pending)
+        assert receipt["execution_receipt_verified"], receipt
+        assert receipt["verification_scope"] == "recorded_dom_assertions"
+        assert receipt["reconciliation_required"] and not receipt["retryable"]
+        assert not receipt["verified"] and not receipt["business_effect_verified"]
+        _assert_single_edit(state)

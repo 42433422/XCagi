@@ -11,25 +11,29 @@ import logging
 import math
 import os
 import secrets
-import subprocess
 import sys
 import tempfile
-import threading
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import suppress
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
-    TURN_ENDS,
+    XIAOX_TOOL_NAMES,
+    Compaction,
     RuntimeRouter,
+    Sampling,
     TurnItems,
     TurnMessages,
+    linux_reexec,
     notice_scope,
+    project_notice,
+    thread_binding,
+    wire_config,
     wire_history,
     wire_turn,
 )
@@ -37,14 +41,14 @@ from xcagi_core import (
 from app.infrastructure.xiaox.launcher import (
     WindowsRuntimeJob,
     launch_arguments,
+    runtime_environment,
     stop_owned_posix_group,
 )
-from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 CODEX_SDK_VERSION = CODEX_PROTOCOL_VERSION  # Persisted receipt field for pre-migration tasks.
 CODEX_RUNTIME_VERSION = "0.171.0"
-_PROVIDER = "xcmax_gateway"
+
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +98,11 @@ class XiaoxTransportConfig:
     codex_bin: str | None = None
     timeout_seconds: float = 60.0
     turn_timeout_seconds: float = 180.0
+    native_workspace: bool = False
+    sampling_limits: tuple[int, int] | None = None
+    read_window: Callable | None = field(default=None, repr=False, compare=False)
+    request_fits_context: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
+    _policy: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not Path(self.runtime_root).is_absolute():
@@ -103,15 +112,26 @@ class XiaoxTransportConfig:
             for v in (self.scope_id, self.model, self.provider_token, self.mcp_token)
         ):
             raise ValueError("Xiaox requires an explicit scope, model and scoped credentials")
-        _endpoint(self.provider_url, loopback_only=True)
-        _endpoint(self.mcp_url, loopback_only=False)
-        if type(self.context_window) is not int or self.context_window <= 0:
-            raise ValueError("Xiaox context capacity must be supplied by the model route")
-        limit = self.auto_compact_token_limit
-        if limit is not None and (type(limit) is not int or not 0 < limit < self.context_window):
-            raise ValueError("Xiaox compaction threshold must fit the model context")
-        if not self.mcp_tools or set(self.mcp_tools) - set(XIAOX_TOOL_NAMES):
-            raise ValueError("Xiaox may only expose the controlled business bridge tools")
+        if self.sampling_limits is not None:
+            if self.native_workspace and (sys.platform not in {"darwin", "linux"} or self.codex_bin is not None):
+                raise ValueError("Workspace sampling requires the pinned sandbox")
+            if len(self.sampling_limits) != 2 or any(
+                type(v) is not int or v <= 0 for v in self.sampling_limits
+            ):
+                raise ValueError("Invalid scoped sampling policy")
+            _endpoint(self.mcp_url, loopback_only=True)
+        # Freeze exactly the tool list checked by the native launcher.
+        object.__setattr__(self, "mcp_tools", tuple(self.mcp_tools or ()))
+        sizes = (self.context_window, self.auto_compact_token_limit)
+        if self.context_window is None or any(type(n) is not int or n < 0 for n in sizes if n is not None):
+            raise ValueError("Xiaox context sizes must be unsigned integers")
+        policy = wire_config(
+            self.model, self.context_window, self.auto_compact_token_limit,
+            _endpoint(self.provider_url, loopback_only=True),
+            _endpoint(self.mcp_url, loopback_only=False), self.mcp_tools,
+            None if self.sampling_limits and not self.native_workspace else self.native_workspace,
+        )
+        object.__setattr__(self, "_policy", policy)
         for value in (self.timeout_seconds, self.turn_timeout_seconds):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Xiaox timeouts must be positive and finite")
@@ -136,64 +156,24 @@ def _write_private(path: Path, text: str) -> None:
 
 
 class _RuntimeClient:
-    """One isolated stdio process. The Rust router owns request and stream state."""
+    """The host owns launch policy and isolation. Rust owns the process and pipes."""
 
-    def __init__(self):
-        self._router = RuntimeRouter()
-        self._lock = threading.Lock()
-        self._proc = self._reader_thread = self._stderr_thread = None
-
-    def start(self, plan, workspace):
-        pipe = subprocess.PIPE
-        self._proc = subprocess.Popen(
-            launch_arguments(plan), cwd=workspace, stdin=pipe, stdout=pipe, stderr=pipe
-        )
-        self._stderr_thread = threading.Thread(target=self._drain, args=(self._proc.stderr,), daemon=True)
-        self._reader_thread = threading.Thread(target=self._read, args=(self._proc.stdout,), daemon=True)
-        self._stderr_thread.start()
-        self._reader_thread.start()
-
-    @staticmethod
-    def _drain(stream):
-        while stream.read(65536):
-            pass
-
-    def _read(self, stream):
-        try:
-            for line in stream:
-                reply = self._router.route(line)
-                if reply is not None:
-                    self._write(reply)
-        except (OSError, ValueError) as exc:
-            logger.warning("Runtime reader stopped (%s)", type(exc).__name__)
-        finally:
-            self._router.close()
-
-    def _write(self, message):
-        with self._lock:
-            proc = self._proc
-            if proc is None:
-                raise ConnectionError("Runtime closed")
-            stream = proc.stdin
-            stream.write((message + "\n").encode())
-            stream.flush()
+    def __init__(self, plan, plan_path):
+        if sys.platform == "win32":
+            _write_private(plan_path, json.dumps(plan))
+            self._router, self._proc = RuntimeRouter.start(launch_arguments(plan_path), plan["workspace"])
+        else:
+            self._router, self._proc = RuntimeRouter.start(
+                [str(Path(plan["binary"]).resolve(strict=True))], plan["workspace"], runtime_environment(plan)
+            )
 
     def request(self, method, params):
-        identity, inbox = self._router.reserve(method)
         try:
-            self._write(json.dumps({"id": identity, "method": method, "params": params}, allow_nan=False))
+            inbox = self._router.request(method, json.dumps(params, allow_nan=False))
         except (ValueError, TypeError, OSError):
             self._router.close()
             raise
         return json.loads(inbox.receive())["result"]
-
-    def initialize(self):
-        result = self.request("initialize", {
-            "clientInfo": {"name": "xcmax_runtime", "title": "XCAGI", "version": CODEX_PROTOCOL_VERSION},
-            "capabilities": {"experimentalApi": False},
-        })
-        self._write('{"method":"initialized"}')
-        return result
 
     def unsubscribe(self):
         self._router.unsubscribe()
@@ -207,56 +187,19 @@ class _RuntimeClient:
             ) from exc
 
 
-def _notice(notice, thread_id, turn_id):
-    payload = notice["params"]
-    try:
-        return payload, notice_scope(thread_id, turn_id, payload)
-    except (TypeError, ValueError) as exc:
-        code = str(exc) if isinstance(exc, ValueError) else "xiaox_invalid_event"
-        raise XiaoxTransportError(code, "Invalid notification identity", outcome_unknown=True) from exc
-
-
 def _close_runtime_client(client, job: WindowsRuntimeJob | None = None) -> None:
     process, client._proc = client._proc, None
-    client._router.close()
-
+    if client._router.close():
+        logger.warning("Runtime reader stopped before EOF")
     try:
         if job is not None:
             job.close()
-        if process is not None:
-            # POSIX launchers enter a private session before exec. Stop the
-            # whole owned group before polling/reaping the leader.
-            if job is None and stop_owned_posix_group(process):
-                process.wait(timeout=3)
-            elif process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=3)
+        elif process is not None:
+            # Signal only the owned private session, before reaping its leader.
+            stop_owned_posix_group(process)
     finally:
         if process is not None:
-            # A surviving pipe writer can leave a reader holding the buffered
-            # stream lock. Never block close() on that lock after a timeout.
-            streams = (
-                (process.stdout, client._reader_thread),
-                (process.stderr, client._stderr_thread),
-            )
-            for stream, reader in streams:
-                if reader is not None and reader.is_alive():
-                    reader.join(timeout=0.5)
-                if stream is not None and (reader is None or not reader.is_alive()):
-                    stream.close()
-            # The client serializes every stdin write with this lock. Do not wait
-            # on a blocked writer when a descendant still owns the pipe reader.
-            if process.stdin is not None and client._lock.acquire(blocking=False):
-                try:
-                    # Buffered close can flush a failed readback to a dead process.
-                    with suppress(BrokenPipeError):
-                        process.stdin.close()
-                finally:
-                    client._lock.release()
+            process.finish()
 
 
 class XiaoxTransport:
@@ -279,85 +222,40 @@ class XiaoxTransport:
         self._job: WindowsRuntimeJob | None = None
         self._streaming = False
         self._scope_hash = scope_hash
+        self._sampling_open = False
+        self._sampler: Sampling | None = None
+        self._workspace = None
 
-    def _prepare(self) -> Path:
+    def _prepare(self, binary: Path | None = None) -> Path:
         for directory in (self.runtime_dir, self.workspace, self.runtime_dir / "tmp"):
             if directory.is_symlink():
                 raise XiaoxTransportError(
                     "xiaox_scope_invalid", "Runtime directory is not isolated"
                 )
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        q = json.dumps
-        cfg = self.config
-        settings = [
-            f"model = {q(cfg.model)}",
-            f"model_provider = {q(_PROVIDER)}",
-            f"model_context_window = {cfg.context_window}",
-            # Keep the largest core tool contract visible without unbounding other outputs.
-            "tool_output_token_limit = 4096",
-            'approval_policy = "never"',
-            'sandbox_mode = "read-only"',
-            "project_doc_max_bytes = 0",
-            'web_search = "disabled"',
-            "check_for_update_on_startup = false",
-            'cli_auth_credentials_store = "file"',
-            'mcp_oauth_credentials_store = "file"',
-            "analytics.enabled = false",
-            "feedback.enabled = false",
-            'otel.exporter = "none"',
-            "agents.enabled = false",
-            "tools.experimental_request_user_input.enabled = false",
-            "tools.update_plan.enabled = true",
-            "features.skip_host_skill_discovery = true",
-            *(f"features.{name} = false" for name in (
-                "api_key_model_discovery", "api_key_cyber_access_programs", "shell_tool",
-                "shell_snapshot", "unified_exec", "apply_patch_freeform", "default_mode_request_user_input",
-                "goals", "view_image", "browser_use", "computer_use", "image_generation", "code_mode",
-                "apps", "plugins", "remote_plugin", "hooks", "memories", "memory_tool", "multi_agent",
-                "multi_agent_v2", "request_permissions_tool", "skill_search", "skill_mcp_dependency_install",
-                "search_tool", "tool_search",
-            )),
-            "plugins._default.enabled = false",
-            "skills.include_instructions = false",
-            "skills.bundled.enabled = false",
-            "memories.generate_memories = false",
-            "memories.use_memories = false",
-        ]
-        if cfg.auto_compact_token_limit is not None:
-            settings.append(f"model_auto_compact_token_limit = {cfg.auto_compact_token_limit}")
-        settings.extend(
-            [
-                f"[model_providers.{_PROVIDER}]",
-                'name = "XCMAX scoped gateway"',
-                f"base_url = {q(_endpoint(cfg.provider_url, loopback_only=True))}",
-                'env_key = "XCMAX_XIAOX_PROVIDER_KEY"',
-                'wire_api = "responses"',
-                "requires_openai_auth = false",
-                "supports_websockets = false",
-                "request_max_retries = 0",
-                "stream_max_retries = 0",
-                'capabilities.remote_compaction = "unsupported"',
-                "capabilities.external_web_access = false",
-                "[mcp_servers.xcmax]",
-                f"url = {q(_endpoint(cfg.mcp_url, loopback_only=False))}",
-                'bearer_token_env_var = "XCMAX_XIAOX_MCP_TOKEN"',
-                "required = true",
-                f"enabled_tools = {q(list(cfg.mcp_tools))}",
-                "supports_parallel_tool_calls = true",
-                'default_tools_approval_mode = "prompt"',
-            ]
-        )
-        # Permit entry into the host-controlled gates. This does not approve
-        # business operations: execute_action still enforces XCMAX authorization.
-        for name in cfg.mcp_tools:
-            settings.extend([f"[mcp_servers.xcmax.tools.{q(name)}]", 'approval_mode = "approve"'])
-        _write_private(self.runtime_dir / "config.toml", "\n".join(settings) + "\n")
+        if not self.config._policy:
+            return self.runtime_dir / "launch.json"
+        policy = self.config._policy
+        if self.config.native_workspace:
+            if sys.platform == "darwin":
+                # Codex Seatbelt adds implicit global scratch grants even for :minimal.
+                policy = "".join(
+                    f'permissions.xcagi-task.filesystem."{path}" = "none"\n'
+                    for path in ("/private/tmp", "/private/var/tmp")
+                ) + policy
+            if binary is not None and (sys.platform == "linux" or self.config.sampling_limits):
+                policy = linux_reexec(str(binary)) + policy
+        _write_private(self.runtime_dir / "config.toml", policy)
         return self.runtime_dir / "launch.json"
 
     async def __aenter__(self) -> XiaoxTransport:
         try:
             if CODEX_PROTOCOL_VERSION != CODEX_RUNTIME_VERSION:
                 raise XiaoxTransportError("xiaox_sdk_version_mismatch", "Runtime protocol mismatch")
+            if self.config.sampling_limits and not self.config.native_workspace:
+                self._prepare()
+                self._sampling_open = True
+                return self
             binary = self.config.codex_bin
             if binary is None:
                 bundled = importlib.import_module("codex_cli_bin")
@@ -372,29 +270,29 @@ class XiaoxTransport:
                 raise XiaoxTransportError(
                     "xiaox_runtime_unavailable", "Pinned Xiaox runtime is unavailable"
                 )
-            plan_path = self._prepare()
+            if sys.platform == "linux" or self.config.sampling_limits:
+                binary_path = binary_path.resolve(strict=True)
+            plan_path = self._prepare(binary_path)
+            if self.config.sampling_limits:
+                from xcagi_core import WorkspaceSession
+
+                self._workspace = WorkspaceSession(binary_path, self.runtime_dir, self._scope_hash)
+                self._sampling_open = True
+                return self
             if sys.platform == "win32":
                 self._job = WindowsRuntimeJob()
-            _write_private(
+            self._client = _RuntimeClient(
+                {
+                    "binary": str(binary_path),
+                    "state_dir": str(self.runtime_dir),
+                    "workspace": str(self.workspace),
+                    "provider_token": self.config.provider_token,
+                    "mcp_token": self.config.mcp_token,
+                    "job_name": self._job.name if self._job is not None else None,
+                },
                 plan_path,
-                json.dumps(
-                    {
-                        "binary": str(binary_path),
-                        "state_dir": str(self.runtime_dir),
-                        "workspace": str(self.workspace),
-                        "provider_token": self.config.provider_token,
-                        "mcp_token": self.config.mcp_token,
-                        "job_name": self._job.name if self._job is not None else None,
-                    }
-                ),
             )
-            self._client = _RuntimeClient()
-            self._client.start(plan_path, self.workspace)
-            metadata = await self._call(self._client.initialize)
-            version = (metadata.get("serverInfo") or {}).get("version")
-            if not version:
-                version = (metadata.get("userAgent") or "").split("/", 1)[-1]
-            if not version.split() or version.split()[0] != CODEX_RUNTIME_VERSION:
+            if not await self._call(self._client._router.handshake, self.config.native_workspace):
                 raise XiaoxTransportError(
                     "xiaox_runtime_version_mismatch", "Pinned Xiaox runtime is required"
                 )
@@ -470,122 +368,192 @@ class XiaoxTransport:
         self._streaming = True
         return client, subscription
 
-    async def _next_notice(self, client, subscription):
+    async def _next_notice(self, client, subscription, project):
         # The turn deadline, not the short RPC timeout, covers real model latency.
         notice = await self._call(
             client.next_notification, subscription, timeout=self.config.turn_timeout_seconds, outcome_unknown=True
         )
         if notice is None:
             raise XiaoxTransportError("xiaox_connection_lost", "Notification EOF", outcome_unknown=True)
-        return notice
+        return self._project(project, notice)
 
-    def _thread_params(self, instructions: str | None) -> dict:
-        if self._client is None or self.thread_id:
-            raise XiaoxTransportError(
-                "xiaox_session_invalid", "Open one thread per runtime session"
-            )
-        return {
-            "cwd": str(self.workspace),
-            "model": self.config.model,
-            "modelProvider": _PROVIDER,
-            "approvalPolicy": "never",
-            "sandbox": "read-only",
-            **({"developerInstructions": instructions} if instructions is not None else {}),
-        }
-
-    def _binding(self, thread_id: str) -> dict:
-        return {
-            "scope": self._scope_hash,
-            "thread_id": thread_id,
-            "model": self.config.model,
-            "provider": _PROVIDER,
-            "runtime_version": CODEX_RUNTIME_VERSION,
-        }
-
-    def _validate_thread(self, actual: dict) -> str:
-        thread_id = actual["thread"]["id"]
-        if (
-            actual.get("modelProvider") != _PROVIDER
-            or actual.get("model") != self.config.model
-            or actual.get("cwd") != str(self.workspace)
-            or actual.get("approvalPolicy") != "never"
-            or actual.get("sandbox", {}).get("type") != "readOnly"
-            or actual.get("instructionSources")
-            or not thread_id
-        ):
-            raise XiaoxTransportError(
-                "xiaox_policy_mismatch", "Runtime did not retain the scoped policy"
-            )
-
-        return thread_id
+    @staticmethod
+    def _project(project, notice):
+        try:
+            return project(notice["method"], notice["params"])
+        except (TypeError, ValueError) as exc:
+            code = str(exc) if isinstance(exc, ValueError) else "xiaox_invalid_event"
+            raise XiaoxTransportError(code, "Invalid runtime notification", outcome_unknown=True) from exc
 
     async def start_thread(
         self, *, developer_instructions: str = "", history: list[dict[str, str]] | None = None
     ) -> str:
-        params = self._thread_params(developer_instructions)
-        if (self.runtime_dir / "binding.json").exists():
-            raise XiaoxTransportError(
-                "xiaox_resume_required", "Existing runtime scope must be resumed"
-            )
-        result = await self._call(self._client.request, "thread/start", params)
-        thread_id = self._validate_thread(result)
-        if history:
-            await self._call(self._client.request, "thread/inject_items", wire_history(thread_id, history))
-        self.thread_id = thread_id
-        _write_private(self.runtime_dir / "binding.json", json.dumps(self._binding(self.thread_id)))
-        return self.thread_id
+        return await self._open_thread(None, developer_instructions, history)
 
     async def resume_thread(
         self, thread_id: str, *, developer_instructions: str | None = None
     ) -> str:
-        params = self._thread_params(developer_instructions)
-        try:
-            binding = json.loads((self.runtime_dir / "binding.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            binding = None
-        if binding != self._binding(thread_id):
-            raise XiaoxTransportError(
-                "xiaox_scope_mismatch", "Thread is not bound to this runtime scope"
-            )
-        result = await self._call(
-            self._client.request, "thread/resume", {"threadId": thread_id, **params, "excludeTurns": True}
+        if not isinstance(thread_id, str) or not thread_id.strip():
+            raise XiaoxTransportError("xiaox_scope_mismatch", "Missing original thread")
+        return await self._open_thread(thread_id, developer_instructions)
+
+    async def _open_thread(self, resume, instructions, history=None) -> str:
+        if self._sampling_open and not self.thread_id:
+            return await self._open_sampling(resume, instructions, history)
+        if self._client is None or self.thread_id:
+            raise XiaoxTransportError("xiaox_session_invalid", "Open one thread per runtime session")
+        path = self.runtime_dir / "binding.json"
+        cwd, model, native = str(self.workspace), self.config.model, self.config.native_workspace
+        thread_id = await self._call(
+            self._client._router.open_thread, (cwd, model, native), (self._scope_hash, path),
+            instructions, resume, XiaoxTransportError,
         )
-        if self._validate_thread(result) != thread_id:
-            raise XiaoxTransportError("xiaox_scope_mismatch", "Runtime returned a different thread")
+        if history:
+            await self._call(self._client.request, "thread/inject_items", wire_history(thread_id, history))
+        if resume is None:
+            _write_private(path, json.dumps(thread_binding(self._scope_hash, thread_id, model, native)))
         self.thread_id = thread_id
         return thread_id
 
+    def _checkpoint(self, snapshot: str) -> None:
+        if any(token in snapshot for token in (self.config.provider_token, self.config.mcp_token)):
+            raise XiaoxTransportError("xiaox_history_invalid", "Credential in thread history")
+        _write_private(self.runtime_dir / "binding.json", snapshot)
+
+    async def _open_sampling(self, resume, instructions, history):
+        from .sampling_io import list_tools
+
+        path = self.runtime_dir / "binding.json"
+        thread = resume or "xcagi-" + secrets.token_hex(16)
+        if path.is_symlink() or not thread.startswith("xcagi-") or bool(resume) != path.is_file():
+            raise XiaoxTransportError("xiaox_scope_mismatch", "Missing or conflicting thread binding")
+        options = {"items": wire_history(thread, history)["items"] if history else [],
+                   "workspace": self._workspace is not None}
+        try:
+            snapshot = path.read_text(encoding="utf-8") if resume else None
+            options["tools"] = await list_tools(self.config)
+            sampler = Sampling(self._scope_hash, thread, self.config.model, instructions or "", json.dumps(options), snapshot)
+            if not resume:
+                self._checkpoint(sampler.snapshot())
+        except (ValueError, OSError) as exc:
+            raise XiaoxTransportError("xiaox_history_invalid", "Invalid scoped history") from exc
+        self._sampler, self.thread_id = sampler, thread
+        return thread
+
+    def _check_turn(self, deadline):
+        if not self._sampling_open:
+            raise XiaoxTransportError("xiaox_interrupted", "Sampling was interrupted", outcome_unknown=True)
+        # timeout_at only cancels on a loop tick. A buffered stream can remain synchronous.
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
+
+    async def _native_turn(self, inputs=None):
+        """Keep a single deadline, including tool waits, without cancelling the event consumer."""
+        sampler = self._sampler
+        if sampler is None or self._streaming or not self._sampling_open:
+            raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
+        self._streaming = True
+        self.turn_id = secrets.token_hex(16)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.turn_timeout_seconds
+        committed = False
+        observations = TurnItems()
+        try:
+            async with aclosing(self._exchange(sampler, inputs, deadline, observations)) as events:
+                while True:
+                    self._check_turn(deadline)
+                    async with asyncio.timeout_at(deadline):
+                        event = await anext(events)
+                    self._check_turn(deadline)
+                    if isinstance(event, str):
+                        self._checkpoint(event)
+                        committed = True
+                        break
+                    yield event
+            if inputs is None:
+                yield {"thread_id": self.thread_id, "turn_id": self.turn_id}
+            else:
+                terminal = {"id": self.turn_id, "status": "completed", "items": []}
+                yield project_notice(self.thread_id, self.turn_id, observations,
+                                     "turn/completed", {"threadId": self.thread_id, "turn": terminal})
+        except TimeoutError as exc:
+            raise XiaoxTransportError("xiaox_timeout", "Native turn timed out", outcome_unknown=True) from exc
+        except (ValueError, OSError) as exc:
+            code = str(exc)
+            if inputs is None:
+                code = "xiaox_compaction_failed"
+            elif not code.isascii() or not code.isidentifier() or len(code) > 96:
+                code = "xiaox_request_failed"
+            raise XiaoxTransportError(code, "Native sampling failed", outcome_unknown=True) from exc
+        finally:
+            self.turn_id = ""
+            self._streaming = False
+            if not committed:
+                await self.close()
+
+    async def _exchange(self, sampler, inputs, deadline, observations):
+        from .sampling_io import call_tools, model_lines
+
+        if inputs is None:
+            body = sampler.compact_request(self.turn_id, self.config.sampling_limits[0])
+            async with aclosing(model_lines(self.config, body)) as lines:
+                async for line in lines:
+                    sampler.push(line)
+            yield sampler.compact_result()
+            return
+        project = partial(project_notice, self.thread_id, self.turn_id, observations)
+        sampler.start(self.turn_id, *self.config.sampling_limits, *inputs)
+        yield self._event("turn/started", {"threadId": self.thread_id,
+                                           "turn": {"id": self.turn_id, "status": "inProgress"}})
+        window = ()
+        while True:
+            self._check_turn(deadline)
+            if self.config.request_fits_context is None:
+                kind, data = sampler.poll(*window)
+            else:
+                kind, data = sampler.poll(*window, fits_context=self.config.request_fits_context)
+            if kind == "sample":
+                async with aclosing(model_lines(self.config, data)) as lines:
+                    async for line in lines:
+                        self._check_turn(deadline)
+                        for notice in sampler.push(line):
+                            if event := self._project(project, json.loads(notice)):
+                                yield event
+                window = ()
+                if sampler.eof() and self.config.read_window:
+                    window = await asyncio.to_thread(self.config.read_window, self.config.mcp_token)
+            elif kind == "notify":
+                if event := self._project(project, json.loads(data)):
+                    yield event
+            elif kind in {"mcp", "mcp_batch"}:
+                commands = json.loads(data)
+                await call_tools(self.config, [commands] if kind == "mcp" else commands, sampler)
+            elif kind == "workspace" and self._workspace is not None:
+                remaining = int((deadline - asyncio.get_running_loop().time()) * 1000)
+                if remaining < 1:
+                    raise TimeoutError
+                await asyncio.to_thread(self._workspace.execute, sampler, remaining)
+            elif kind == "checkpoint":
+                yield data
+                return
+            else:
+                raise XiaoxTransportError("xiaox_session_invalid", "Unexpected sampling operation")
+
     async def _read_terminal_turn(self, turn_id: str) -> dict[str, Any] | None:
         """Read the original scoped turn, never start a second execution."""
+        timeout = min(self.config.timeout_seconds, 5.0)
+        read = self._client._router.terminal_read(timeout)
         try:
-            async with asyncio.timeout(min(self.config.timeout_seconds, 5.0)):
-                # The notification can disappear just before the original turn
-                # commits. Only an exact in-progress match warrants another read.
-                for delay in (0, 0.2, 0.5):
-                    if delay:
-                        await asyncio.sleep(delay)
-                    try:
-                        response = await self._call(
-                            self._client.request, "thread/read", {"threadId": self.thread_id, "includeTurns": True}
-                        )
-                    except XiaoxTransportError:
-                        return None
-                    if response["thread"]["id"] != self.thread_id:
-                        raise XiaoxTransportError(
-                            "xiaox_scope_mismatch", "Readback belongs to another thread",
-                            outcome_unknown=True,
-                        )
-                    matches = [turn for turn in response["thread"]["turns"] if turn["id"] == turn_id]
-                    if len(matches) != 1:
-                        return None
-                    status = matches[0]["status"]
-                    if status in TURN_ENDS:
-                        return matches[0]
-                    if status != "inProgress":
-                        return None
-        except TimeoutError:
+            return await self._call(
+                read.receive, self.thread_id, turn_id, XiaoxTransportError,
+                timeout=timeout, outcome_unknown=True,
+            )
+        except XiaoxTransportError as exc:
+            if exc.code == "xiaox_scope_mismatch":
+                raise
             return None
-        return None
+        finally:
+            read.close()
 
     def _event(self, method, payload, **extra):
         return dict(method=method, thread_id=self.thread_id, turn_id=self.turn_id, payload=payload, **extra)
@@ -603,11 +571,12 @@ class XiaoxTransport:
         self, terminal: dict[str, Any], observations: TurnItems
     ) -> Iterator[dict[str, Any]]:
         """Project the original native terminal and only its observed items."""
-        yield self._event(
-            "turn/completed", {"threadId": self.thread_id, "turn": terminal},
-            observation_source="native_snapshot",
-            terminal_readback_pending=terminal["status"] == "completed" and observations.unsettled(),
+        event = project_notice(
+            self.thread_id, self.turn_id, observations, "turn/completed",
+            {"threadId": self.thread_id, "turn": terminal},
         )
+        event["observation_source"] = "native_snapshot"
+        yield event
         yield from self._readback_items(terminal, observations)
 
     async def stream_turn(
@@ -617,28 +586,34 @@ class XiaoxTransport:
         goal_feedback: str | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        if (text is None) == (goal_feedback is None):
-            raise ValueError("Supply either user text or host goal feedback")
+        if self.config.sampling_limits:
+            inputs = (text, goal_feedback, json.dumps(output_schema) if output_schema is not None else None)
+            async with aclosing(self._native_turn(inputs)) as stream:
+                async for event in stream:
+                    yield event
+            return
+        params = wire_turn(self.thread_id, text, goal_feedback, output_schema)
         client, subscription = self._subscribe()
         completed = False
         observations = TurnItems()
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 result = await self._call(
-                    client.request, "turn/start", wire_turn(self.thread_id, text, goal_feedback, output_schema),
+                    client.request, "turn/start", params,
                     outcome_unknown=True,
                 )
-                self.turn_id = result["turn"]["id"]
-                if not isinstance(self.turn_id, str) or not self.turn_id.strip():
+                payload = {"threadId": self.thread_id, "turn": result["turn"]}
+                try:
+                    self.turn_id = notice_scope(self.thread_id, "", payload)
+                except (TypeError, ValueError) as exc:
                     raise XiaoxTransportError(
-                        "xiaox_invalid_event",
-                        "Runtime started an invalid turn",
-                        outcome_unknown=True,
-                    )
-                yield self._event("turn/started", {"threadId": self.thread_id, "turn": result["turn"]})
+                        "xiaox_invalid_event", "Runtime started an invalid turn", outcome_unknown=True
+                    ) from exc
+                project = partial(project_notice, self.thread_id, self.turn_id, observations)
+                yield self._event("turn/started", payload)
                 while True:
                     try:
-                        notice = await self._next_notice(client, subscription)
+                        event = await self._next_notice(client, subscription, project)
                     except XiaoxTransportError as exc:
                         if exc.code not in {"xiaox_connection_lost", "xiaox_request_failed", "xiaox_timeout"}:
                             raise
@@ -649,33 +624,13 @@ class XiaoxTransport:
                         for recovered in self._terminal_readback_events(terminal, observations):
                             yield recovered
                         break
-                    payload, _ = _notice(notice, self.thread_id, self.turn_id)
-                    if notice["method"] == "turn/started":
+                    if event is None:
                         continue
-                    event = self._event(notice["method"], payload)
-                    item = payload.get("item", {})
-                    if identity := item.get("id") or payload.get("itemId"):
-                        event["item_id"] = identity
-                        if notice["method"] == "item/completed":
-                            observations.finish(identity)
-                        elif notice["method"] == "item/started":
-                            observations.start(identity, item["type"])
-                        elif notice["method"] == "item/agentMessage/delta":
-                            observations.start(identity, "agentMessage")
-                    if notice["method"] == "turn/completed":
-                        turn = payload.get("turn", {})
-                        if turn.get("id") != self.turn_id or turn.get("status") not in TURN_ENDS:
-                            raise XiaoxTransportError(
-                                "xiaox_invalid_event",
-                                "Runtime completion is invalid",
-                                outcome_unknown=True,
-                            )
+                    if event["method"] == "turn/completed":
+                        turn = event["payload"]["turn"]
                         # Persist the authenticated terminal before any optional
                         # readback can block, fail, or be cancelled by the host.
                         completed = True
-                        event["terminal_readback_pending"] = (
-                            turn["status"] == "completed" and observations.unsettled()
-                        )
                         yield event
                         if event["terminal_readback_pending"]:
                             for recovered in self._readback_items(turn, observations):
@@ -714,7 +669,15 @@ class XiaoxTransport:
                 await self.close()
             self.turn_id = ""
 
+    async def _close_workspace(self):
+        workspace, self._workspace = self._workspace, None
+        if workspace is not None:
+            await asyncio.to_thread(workspace.close)
+
     async def interrupt(self) -> None:
+        if self.turn_id:
+            self._sampling_open = False
+            await self._close_workspace()
         if self._client is not None and self.turn_id:
             await self._call(
                 self._client.request, "turn/interrupt",
@@ -723,46 +686,26 @@ class XiaoxTransport:
 
     @property
     def process_id(self) -> int | None:
+        if self._sampling_open:
+            return os.getpid()
         process = getattr(self._client, "_proc", None)
         return process.pid if process is not None and process.poll() is None else None
 
     async def compact_thread(self) -> dict[str, str]:
         """Force compaction and observe completion, not merely its ACK."""
+        if self.config.sampling_limits:
+            async with aclosing(self._native_turn()) as stream:
+                return await anext(stream)
         client, subscription = self._subscribe()
-        compact_turn = compact_item_id = ""
+        project = Compaction(self.thread_id).notice
         completed = False
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
                 await self._call(client.request, "thread/compact/start", {"threadId": self.thread_id}, outcome_unknown=True)
-                while True:
-                    notice = await self._next_notice(client, subscription)
-                    payload, compact_turn = _notice(notice, self.thread_id, compact_turn)
-                    if (
-                        notice["method"] == "item/completed"
-                        and payload.get("item", {}).get("type") == "contextCompaction"
-                    ):
-                        item_id = payload["item"].get("id")
-                        if len(item_id) > 256 or (compact_item_id and compact_item_id != item_id):
-                            raise XiaoxTransportError(
-                                "xiaox_invalid_event",
-                                "Ambiguous compaction item",
-                                outcome_unknown=True,
-                            )
-                        compact_item_id = item_id
-                    if notice["method"] == "turn/completed":
-                        turn = payload.get("turn", {})
-                        if turn.get("status") != "completed" or not compact_item_id:
-                            raise XiaoxTransportError(
-                                "xiaox_compaction_failed",
-                                "Runtime compaction did not complete",
-                                outcome_unknown=True,
-                            )
-                        completed = True
-                        return {
-                            "thread_id": self.thread_id,
-                            "turn_id": compact_turn,
-                            "item_id": compact_item_id,
-                        }
+                while (receipt := await self._next_notice(client, subscription, project)) is None:
+                    pass
+                completed = True
+                return receipt
         except TimeoutError:
             raise XiaoxTransportError(
                 "xiaox_timeout",
@@ -776,6 +719,9 @@ class XiaoxTransport:
             client.unsubscribe()
 
     async def close(self) -> None:
+        self._sampling_open = False
+        self._sampler = None
+        await self._close_workspace()
         client, self._client = self._client, None
         job, self._job = self._job, None
         if client is not None:
@@ -795,7 +741,9 @@ def verify_packaged_runtime() -> None:
     messages = TurnMessages()
     messages.complete("final", "XCAGI", "final_answer", True)
     messages.complete("late", "draft", "partial_answer", True)
-    if messages.response() != "XCAGI" or notice_scope("t", "", {"threadId": "t", "turnId": "a"}) != "a":
+    terminal = {"threadId": "t", "turn": {"id": "a", "status": "completed"}}
+    event = project_notice("t", "a", TurnItems(), "turn/completed", terminal)
+    if messages.response() != "XCAGI" or event["turn_id"] != "a" or event["terminal_readback_pending"]:
         raise RuntimeError("XCAGI native turn probe failed")
     with tempfile.TemporaryDirectory(prefix="xcagi-xiaox-probe-") as temporary:
         config = XiaoxTransportConfig(

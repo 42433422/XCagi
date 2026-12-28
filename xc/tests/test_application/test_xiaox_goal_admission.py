@@ -11,9 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.application.agent_orchestrator import attachment_inputs
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_runtime import goal_admission
-from app.application.agent_runtime.goal_admission import prepare_runtime_goal
+from app.application.agent_runtime.goal_admission import (
+    attach_context_evidence,
+    prepare_runtime_goal,
+)
+from app.application.agent_task_context import scoped_personal_memory_id
 from app.application.tool_execution_deadline import (
     check_invocation_deadline,
     invocation_deadline,
@@ -29,11 +34,30 @@ from app.infrastructure.xiaox.binding import XiaoxBinding
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
+def _actor_run(actor, message, **metadata):
+    run = AgentRun(user_id=str(actor.user_id), message=message)
+    run.metadata.update(runtime_context=actor.context, xiaox_runtime={}, **metadata)
+    return run
+
+
+def _memory_sources(monkeypatch, *, memory=None, query=None):
+    def empty_memory(**_):
+        return "【MemoryV2】无已确认记忆。"
+
+    monkeypatch.setattr(
+        "app.domain.shared_services.user_memory_service.get_user_memory_service",
+        lambda: SimpleNamespace(format_memory_v2_for_prompt=memory or empty_memory),
+    )
+    monkeypatch.setattr(
+        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
+        lambda: SimpleNamespace(query=query or (lambda **_: {"hits": []})),
+    )
+
+
 @pytest.fixture
 def raw_goal(monkeypatch):
     import openai
 
-    from app.application.agent_orchestrator import attachment_inputs
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
     def no_effect(*_args, **_kwargs):
@@ -71,10 +95,6 @@ def test_admission_binds_original_request_without_generating_plan(raw_goal):
 def test_live_memory_recall_uses_scoped_owner_and_ignores_caller_evidence(
     trusted_actor, monkeypatch, tenant, mod
 ):
-    from types import SimpleNamespace
-
-    from app.application.agent_task_context import scoped_personal_memory_id
-
     actor = trusted_actor(tenant_id=tenant, mod_id=mod)
     run = AgentRun(user_id=str(actor.user_id), message="按已确认的格式解释库存")
     run.metadata.update(
@@ -89,14 +109,7 @@ def test_live_memory_recall_uses_scoped_owner_and_ignores_caller_evidence(
         calls.append(kwargs)
         return "【MemoryV2】已确认：使用简短中文。"
 
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_memory_service.get_user_memory_service",
-        lambda: SimpleNamespace(format_memory_v2_for_prompt=memory),
-    )
-    monkeypatch.setattr(
-        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
-        lambda: SimpleNamespace(query=lambda **kwargs: {"hits": []}),
-    )
+    _memory_sources(monkeypatch, memory=memory)
     goal = prepare_runtime_goal(XiaoxBinding(run))
     evidence = goal.contract["request"]["context_evidence"]
     assert calls == [{"user_id": owner, "max_items": 6}]
@@ -109,8 +122,6 @@ def test_live_memory_recall_uses_scoped_owner_and_ignores_caller_evidence(
         }
     ]
     assert "FORGED" not in str(evidence)
-    from app.application.agent_runtime.goal_admission import attach_context_evidence
-
     attach_context_evidence(run, goal.contract)
     attach_context_evidence(run, goal.contract)
     assert len(run.memory_references) == 1
@@ -134,24 +145,9 @@ def test_live_memory_recall_uses_scoped_owner_and_ignores_caller_evidence(
 def test_memory_rag_invalid_or_failed_response_records_unavailable(
     trusted_actor, monkeypatch, result
 ):
-    from types import SimpleNamespace
-
-    from app.application.agent_runtime.goal_admission import attach_context_evidence
-    from app.application.agent_task_context import scoped_personal_memory_id
-
     actor = trusted_actor()
-    run = AgentRun(user_id=str(actor.user_id), message="解释已确认偏好")
-    run.metadata.update(runtime_context=actor.context, xiaox_runtime={})
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_memory_service.get_user_memory_service",
-        lambda: SimpleNamespace(
-            format_memory_v2_for_prompt=lambda **_: "【MemoryV2】无已确认记忆。"
-        ),
-    )
-    monkeypatch.setattr(
-        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
-        lambda: SimpleNamespace(query=lambda **_: result),
-    )
+    run = _actor_run(actor, "解释已确认偏好")
+    _memory_sources(monkeypatch, query=lambda **_: result)
     contract = prepare_runtime_goal(XiaoxBinding(run)).contract
     evidence = contract["request"]["context_evidence"]
     assert {
@@ -169,27 +165,17 @@ def test_memory_rag_invalid_or_failed_response_records_unavailable(
 
 
 def test_revocation_during_memory_recall_prevents_goal_freeze(trusted_actor, monkeypatch):
-    from types import SimpleNamespace
-
     from app.db.models.user import Session
 
     actor = trusted_actor()
-    run = AgentRun(user_id=str(actor.user_id), message="解释已确认偏好")
-    run.metadata.update(runtime_context=actor.context, xiaox_runtime={})
+    run = _actor_run(actor, "解释已确认偏好")
 
     def revoke(**kwargs):
         with actor.factory.begin() as db:
             db.query(Session).filter(Session.id == actor.session_row_id).delete()
         return "撤权前读出的数据不能被送入新模型运行"
 
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_memory_service.get_user_memory_service",
-        lambda: SimpleNamespace(format_memory_v2_for_prompt=revoke),
-    )
-    monkeypatch.setattr(
-        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
-        lambda: SimpleNamespace(query=lambda **kwargs: {"hits": []}),
-    )
+    _memory_sources(monkeypatch, memory=revoke)
     with pytest.raises(AgentRuntimeContractError, match="权限已失效"):
         prepare_runtime_goal(XiaoxBinding(run))
     assert not run.metadata.get("runtime_goal_contract")
@@ -198,8 +184,6 @@ def test_revocation_during_memory_recall_prevents_goal_freeze(trusted_actor, mon
 def test_host_skill_guidance_keeps_switch_budget_paths_and_original_snapshot(
     trusted_actor, monkeypatch, tmp_path
 ):
-    from types import SimpleNamespace
-
     from app.application.skills import skill_registry
 
     root, outside = tmp_path / "skills", tmp_path / "outside"
@@ -217,23 +201,9 @@ def test_host_skill_guidance_keeps_switch_budget_paths_and_original_snapshot(
     )
     (root / "external").symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(skill_registry, "_workspace_roots", lambda: [root])
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_memory_service.get_user_memory_service",
-        lambda: SimpleNamespace(
-            format_memory_v2_for_prompt=lambda **kwargs: "【MemoryV2】无已确认记忆。"
-        ),
-    )
-    monkeypatch.setattr(
-        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
-        lambda: SimpleNamespace(query=lambda **kwargs: {"hits": []}),
-    )
+    _memory_sources(monkeypatch)
     actor = trusted_actor()
-    run = AgentRun(user_id=str(actor.user_id), message="explain inventory")
-    run.metadata.update(
-        runtime_context=actor.context,
-        xiaox_runtime={},
-        _xiaox_input_data={"skill_rules": ["FORGED"]},
-    )
+    run = _actor_run(actor, "explain inventory", _xiaox_input_data={"skill_rules": ["FORGED"]})
     monkeypatch.setenv("XCAGI_AGENT_SKILLS_ENABLED", "0")
     assert prepare_runtime_goal(XiaoxBinding(run)).contract["request"]["context_evidence"] == []
     monkeypatch.setenv("XCAGI_AGENT_SKILLS_ENABLED", "1")
@@ -253,7 +223,6 @@ def test_explicit_host_skill_is_frozen_and_unavailable_selection_rejected(
     trusted_actor, monkeypatch, tmp_path
 ):
     from hashlib import sha256
-    from types import SimpleNamespace
 
     from app.application.skills import skill_registry
 
@@ -266,19 +235,9 @@ def test_explicit_host_skill_is_frozen_and_unavailable_selection_rejected(
     )
     monkeypatch.setattr(skill_registry, "_workspace_roots", lambda: [tmp_path])
     monkeypatch.setenv("XCAGI_AGENT_SKILLS_ENABLED", "1")
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_memory_service.get_user_memory_service",
-        lambda: SimpleNamespace(
-            format_memory_v2_for_prompt=lambda **kwargs: "【MemoryV2】无已确认记忆。"
-        ),
-    )
-    monkeypatch.setattr(
-        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
-        lambda: SimpleNamespace(query=lambda **kwargs: {"hits": []}),
-    )
+    _memory_sources(monkeypatch)
     actor = trusted_actor()
-    run = AgentRun(user_id=str(actor.user_id), message="/skill inventory-check")
-    run.metadata.update(runtime_context=actor.context, xiaox_runtime={})
+    run = _actor_run(actor, "/skill inventory-check")
     contract = prepare_runtime_goal(XiaoxBinding(run)).contract
     source_id = contract["request"]["context_evidence"][0]["selection"][0]["source_id"]
     assert len(bytes.fromhex(source_id)) == 32
@@ -304,8 +263,7 @@ def test_explicit_host_skill_is_frozen_and_unavailable_selection_rejected(
     source.write_text("replacement", encoding="utf-8")
     assert prepare_runtime_goal(XiaoxBinding(run)).contract == contract
 
-    unknown = AgentRun(user_id=str(actor.user_id), message="/skill missing")
-    unknown.metadata.update(runtime_context=actor.context, xiaox_runtime={})
+    unknown = _actor_run(actor, "/skill missing")
     with pytest.raises(AgentRuntimeContractError, match="不可用") as exc:
         prepare_runtime_goal(XiaoxBinding(unknown))
     assert exc.value.code == "goal_skill_unavailable"
@@ -315,8 +273,7 @@ def test_explicit_host_skill_is_frozen_and_unavailable_selection_rejected(
         "---\nname: inventory-check\nmanual_only: true\n---\n" + "字" * 1501,
         encoding="utf-8",
     )
-    oversized = AgentRun(user_id=str(actor.user_id), message="/skill inventory-check")
-    oversized.metadata.update(runtime_context=actor.context, xiaox_runtime={})
+    oversized = _actor_run(actor, "/skill inventory-check")
     with pytest.raises(AgentRuntimeContractError, match="不能完整加载") as exc:
         prepare_runtime_goal(XiaoxBinding(oversized))
     assert exc.value.code == "goal_skill_unavailable"
@@ -327,10 +284,6 @@ def test_explicit_host_skill_is_frozen_and_unavailable_selection_rejected(
 def test_knowledge_recall_passes_live_tenant_mod_acl_and_records_original_citations(
     trusted_actor, monkeypatch
 ):
-    from types import SimpleNamespace
-
-    from app.application.agent_runtime.goal_admission import attach_context_evidence
-
     actor = trusted_actor(tenant_id=8, mod_id="owned-mod", permissions=["dataset.read"])
     run = AgentRun(user_id=str(actor.user_id), message="解释这份知识记录")
     run.metadata.update(
@@ -350,16 +303,7 @@ def test_knowledge_recall_passes_live_tenant_mod_acl_and_records_original_citati
         "app.application.dataset_rag_app_service.get_dataset_rag_app_service",
         lambda: SimpleNamespace(query=query, recall_revision=lambda: 1),
     )
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_memory_service.get_user_memory_service",
-        lambda: SimpleNamespace(
-            format_memory_v2_for_prompt=lambda **kwargs: "【MemoryV2】无已确认记忆。"
-        ),
-    )
-    monkeypatch.setattr(
-        "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
-        lambda: SimpleNamespace(query=lambda **kwargs: {"hits": []}),
-    )
+    _memory_sources(monkeypatch)
     contract = prepare_runtime_goal(XiaoxBinding(run)).contract
     assert len(requests) == 1
     request = requests[0]
@@ -410,8 +354,6 @@ def test_user_answer_is_separate_evidence_and_never_replaces_original_goal(raw_g
 
 
 def test_only_host_upload_resolver_can_add_attachment_evidence(raw_goal, monkeypatch):
-    from app.application.agent_orchestrator import attachment_inputs
-
     verified = [
         {
             "source": "owned_elt_upload",
@@ -439,8 +381,6 @@ def test_only_host_upload_resolver_can_add_attachment_evidence(raw_goal, monkeyp
 
 
 def test_invalid_attachment_waits_then_uses_host_persisted_reupload(raw_goal, monkeypatch):
-    from app.application.agent_orchestrator import attachment_inputs
-
     raw_goal.metadata["_xiaox_input_data"] = {"attachment_upload_ids": ["wrong-owner"]}
 
     def resolve(context):
@@ -469,9 +409,7 @@ def test_invalid_attachment_waits_then_uses_host_persisted_reupload(raw_goal, mo
 def test_goal_memory_evidence_is_limited_to_second_authority_and_budget(
     trusted_actor, monkeypatch, tmp_path, scenario, expected_count
 ):
-    from app.application.agent_runtime.goal_admission import attach_context_evidence
     from app.application.agent_runtime.instructions import _input_text
-    from app.application.agent_task_context import scoped_personal_memory_id
     from app.application.excel_vector_app_service import HashEmbedder
     from app.application.user_memory.write import remember
     from app.application.user_memory_vector_app_service import UserMemoryRagApplicationService
@@ -535,8 +473,7 @@ def test_goal_memory_evidence_is_limited_to_second_authority_and_budget(
             "app.application.user_memory_vector_app_service.get_user_memory_rag_app_service",
             lambda: rag,
         )
-        run = AgentRun(user_id=str(actor.user_id), message="解释已确认偏好")
-        run.metadata.update(runtime_context=actor.context, xiaox_runtime={})
+        run = _actor_run(actor, "解释已确认偏好")
         contract = prepare_runtime_goal(XiaoxBinding(run)).contract
         [evidence] = [
             row

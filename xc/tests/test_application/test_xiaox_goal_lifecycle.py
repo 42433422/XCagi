@@ -18,11 +18,13 @@ from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 from app.infrastructure.xiaox import XiaoxTransportError
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import add_answer_goal, cite_review_sources
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import (
     fixture_goal_review,
     fixture_task_complexity,
     seed_pre_receipt_job,
+    use_model_transport,
 )
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
@@ -70,18 +72,11 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     state.script = script
 
     def review(prompt):
-        from tests.fixtures.xiaox_goal_review import cite_review_sources
-
         report = fixture_goal_review(prompt, kind="read")
         sources = prompt["source_batch"]
         answer = next(row for row in sources if row["source_id"].startswith("answer:"))
         assert "first 和 second" in answer["text"]
-        report["goals"].append({
-            **report["goals"][0],
-            "goal_id": "product-names",
-            "source_id": answer["source_id"],
-            "source": "first 和 second",
-        })
+        add_answer_goal(report, "product-names", answer["source_id"], "first 和 second")
         return cite_review_sources(report, sources)
 
     state.review = review
@@ -161,25 +156,15 @@ def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime, monkeyp
 def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     goal_runtime, local_tools, monkeypatch, failure
 ):
-    from sqlalchemy import select
-
-    from app.application.agent_orchestrator.approval_consumption_repository import (
-        SQLAlchemyApprovalConsumptionRepository,
-    )
     from app.application.facades.tools_facade import execute_registered_workflow_tool
-    from app.db.models.purchase_unit import PurchaseUnit
-    from app.infrastructure.tenant_scope import tenant_scope
-    from app.utils.resilience import rate_limiter
+    from tests.fixtures.xiaox_goal_review import customer_write_controls
     from tests.test_application.test_agent_user_decision_pause import _approve_and_execute
 
     state = goal_runtime
     monkeypatch.setattr(
         "app.application.customer_app_service.get_customers_session", state.actor.factory
     )
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.approval_grant._consumption_repository",
-        lambda: SQLAlchemyApprovalConsumptionRepository(state.actor.factory),
-    )
+    window, names = customer_write_controls(state.actor, monkeypatch)
     dispatches = []
     adapter_failure = failure.startswith("adapter_")
     unproven_refusal = failure in {"missing_proof", "digest_mismatch"}
@@ -187,11 +172,7 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     if not unknown_write:
         seed_pre_receipt_job(monkeypatch)
     proven = not unknown_write
-    endpoint = "agent-tool:customers.create"
-    limiter = rate_limiter._InMemoryRateLimiter(max_requests=120)
-    monkeypatch.setitem(rate_limiter._rate_limiters, endpoint, limiter)
-    for _ in range(0 if adapter_failure else 120):
-        assert rate_limiter.check_rate_limit(str(state.actor.tenant_id), endpoint)["allowed"]
+    window(exhausted=not adapter_failure)
     if failure == "missing_proof":
         # Exercise an original receipt made by the previous host version, which
         # had a definite rejection but did not persist a no-effect attestation.
@@ -199,16 +180,6 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
             "app.application.agent_orchestrator.tool_executor._pre_dispatch_refusal",
             lambda result: result,
         )
-
-    def names():
-        with tenant_scope(state.actor.tenant_id), state.actor.factory() as db:
-            return list(
-                db.scalars(
-                    select(PurchaseUnit.unit_name).where(
-                        PurchaseUnit.tenant_id == state.actor.tenant_id
-                    )
-                )
-            )
 
     def dispatch(tool, action, params):
         assert (tool, action) == ("customers", "create")
@@ -276,9 +247,7 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         if not dispatches:
             assert names() == []
         # A new backend window permits the later, separately approved action.
-        monkeypatch.setitem(
-            rate_limiter._rate_limiters, endpoint, rate_limiter._InMemoryRateLimiter(120)
-        )
+        window()
         reassessed = state.assess(recognition)
         assert reassessed["success"] is True, reassessed
         second = execute("recovered-customer", "corrected-attempt")
@@ -287,9 +256,11 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
             import httpx
             from fastapi.testclient import TestClient
 
-            from app.infrastructure.xiaox.model_gateway import MODEL_PATH
+            from tests.fixtures.xiaox_model_gateway import post
 
-            upstream = httpx.MockTransport(
+            app = state.servers[-1]
+            use_model_transport(
+                app,
                 lambda request: httpx.Response(
                     200,
                     json={
@@ -298,19 +269,14 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
                         "status": "completed",
                         "output": [],
                     },
-                )
-            )
-            app = state.servers[-1]
-            app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-                transport=upstream, **kwargs
+                ),
             )
             with TestClient(app) as client:
-                response = client.post(
-                    MODEL_PATH,
-                    headers={
-                        "authorization": f"Bearer {state.transports[-1].config.provider_token}"
-                    },
-                    json={"model": state.settings.route.model, "input": "read original receipts"},
+                response = post(
+                    client,
+                    auth_token=state.transports[-1].config.provider_token,
+                    model=state.settings.route.model,
+                    input="read original receipts",
                 )
             assert response.status_code == 502, response.text
         return "原客户已创建并通过独立读回核验。"
@@ -442,52 +408,41 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
             "runtime_status": "completed",
         },
     )
-    read = {
-        "call_id": "read-call",
-        "child_run_id": "read",
-        "child_task_id": "read-task",
-        "tool_id": "products",
-        "action": "query",
-        "params": {},
-        "read_only": True,
-        "state": read_state,
-        "receipt": {
-            "run_id": "read",
-            "task_id": "read-task",
-            "status": read_state,
-            "success": False,
-            "verified": False,
-            "outcome": "not_started" if read_state == "failed" else "unknown",
-        },
-    }
-    write = {
-        "call_id": "write-call",
-        "child_run_id": "write",
-        "child_task_id": "write-task",
-        "tool_id": "shipment",
-        "action": "create",
-        "params": {},
-        "read_only": False,
-        "state": "completed",
-        "receipt": {
-            "run_id": "write",
-            "task_id": "write-task",
-            "status": "completed",
-            "success": True,
-            "verified": True,
-            "verification": {
-                "status": "verified",
-                "accepted": True,
-                "checks": [
-                    {"status": "passed", "source": "tool", "evidence": {"effect_committed": True}}
-                ],
+
+    def child(name, tool_id, action, *, state, read_only, **evidence):
+        operation = {"tool_id": tool_id, "action": action, "params": {}}
+        return {
+            "call_id": f"{name}-call",
+            "child_run_id": name,
+            "child_task_id": f"{name}-task",
+            **operation,
+            "read_only": read_only,
+            "state": state,
+            "receipt": {
+                "run_id": name,
+                "task_id": f"{name}-task",
+                "status": state,
+                "success": state == "completed",
+                "verified": state == "completed",
+                **evidence,
             },
+            "fingerprint": canonical_digest(operation),
+        }
+
+    read = child(
+        "read", "products", "query", state=read_state, read_only=True,
+        outcome="not_started" if read_state == "failed" else "unknown",
+    )
+    write = child(
+        "write", "shipment", "create", state="completed", read_only=False,
+        verification={
+            "status": "verified",
+            "accepted": True,
+            "checks": [
+                {"status": "passed", "source": "tool", "evidence": {"effect_committed": True}}
+            ],
         },
-    }
-    for row in (read, write):
-        row["fingerprint"] = canonical_digest(
-            {key: row[key] for key in ("tool_id", "action", "params")}
-        )
+    )
     waiting = copy.deepcopy(write)
     waiting.update(state="waiting_approval")
     waiting["receipt"].update(status="waiting_approval", success=False, verified=False)
@@ -558,6 +513,25 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
         assert parent.to_dict() == frozen
 
 
+def _await_product_name(state):
+    state.script = lambda _binding, _text: state.bridge.invoke(
+        state.token, "request_input", {"question": "请确认产品名称。"}
+    )["question"]
+    waiting = asyncio.run(state.invoke())
+    return state.repository.get(waiting["run_id"])
+
+
+def _answer_product_name(state, parent, turn_id):
+    return asyncio.run(
+        state.invoke(
+            run_id=parent.run_id,
+            task="first",
+            answer_to_waiting_input=True,
+            runtime_context={**state.actor.context, "turn_id": turn_id},
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("gate", "after_grant"),
     [
@@ -573,11 +547,7 @@ def test_clarification_answer_does_not_consume_an_independent_gate(
     goal_runtime, monkeypatch, gate, after_grant
 ):
     state = goal_runtime
-    state.script = lambda _binding, _text: state.bridge.invoke(
-        state.token, "request_input", {"question": "请确认产品名称。"}
-    )["question"]
-    waiting = asyncio.run(state.invoke())
-    parent = state.repository.get(waiting["run_id"])
+    parent = _await_product_name(state)
     if gate in {"waiting_auth", "unknown"}:
         parent.status = "queued"
         state.repository.save(parent)
@@ -601,14 +571,7 @@ def test_clarification_answer_does_not_consume_an_independent_gate(
     question = copy.deepcopy(parent.metadata["xiaox_runtime"]["waiting_input"])
     contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
 
-    result = asyncio.run(
-        state.invoke(
-            run_id=parent.run_id,
-            task="first",
-            answer_to_waiting_input=True,
-            runtime_context={**state.actor.context, "turn_id": "answer-with-independent-gate"},
-        )
-    )
+    result = _answer_product_name(state, parent, "answer-with-independent-gate")
 
     saved = state.repository.get(parent.run_id)
     assert not result["ok"] and not result["business_completed"]
@@ -624,11 +587,7 @@ def test_independent_gate_after_answer_commit_prevents_synchronous_continuation(
     goal_runtime, monkeypatch, gate
 ):
     state = goal_runtime
-    state.script = lambda _binding, _text: state.bridge.invoke(
-        state.token, "request_input", {"question": "请确认产品名称。"}
-    )["question"]
-    waiting = asyncio.run(state.invoke())
-    original = state.repository.get(waiting["run_id"])
+    original = _await_product_name(state)
     contract = copy.deepcopy(original.metadata["runtime_goal_contract"])
     update = XiaoxBindingStore.update
     gated = []
@@ -644,14 +603,7 @@ def test_independent_gate_after_answer_commit_prevents_synchronous_continuation(
         return binding
 
     monkeypatch.setattr(XiaoxBindingStore, "update", update_then_gate)
-    result = asyncio.run(
-        state.invoke(
-            run_id=original.run_id,
-            task="first",
-            answer_to_waiting_input=True,
-            runtime_context={**state.actor.context, "turn_id": "gate-after-original-answer"},
-        )
-    )
+    result = _answer_product_name(state, original, "gate-after-original-answer")
 
     saved = state.repository.get(original.run_id)
     assert len(gated) == 1

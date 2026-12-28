@@ -18,15 +18,33 @@ from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from resources.config.risk_actions_loader import get_autonomy_guard
 
 
+def _install_contract(monkeypatch, schema, *, dispatch=None, read_only=False):
+    contract = tool_spec.ToolActionSpecV2(
+        "contract_fixture", "execute", input_schema=schema, read_only=read_only
+    )
+    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
+    if dispatch is not None:
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.tool_executor.get_tool_action_spec",
+            lambda *_: contract,
+        )
+        monkeypatch.setattr(
+            "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+        )
+    return contract
+
+
 def test_tool_schema_uses_domain_value_predicates():
     from importlib.util import find_spec
 
-    from app.application.agent_orchestrator import tool_schema
-    from app.domain.task_lifecycle import tool_schema_values
+    import xcagi_core
 
-    assert tool_schema.allows_empty_value is tool_schema_values.allows_empty_value
-    assert tool_schema._type_matches is tool_schema_values.type_matches
+    from app.application.agent_orchestrator import tool_schema
+
+    assert tool_schema.allows_empty_value is xcagi_core.allows_empty_value
+    assert tool_schema._type_matches is xcagi_core.type_matches
     assert find_spec("app.application.agent_orchestrator.tool_schema_values") is None
+    assert find_spec("app.domain.task_lifecycle.tool_schema_values") is None
 
     assert tool_schema._type_matches(None, ["string", "null"])
     assert not tool_schema._type_matches(True, "integer")
@@ -116,17 +134,8 @@ def test_contract_owns_nested_input_schema_after_provider_updates(monkeypatch):
     ],
 )
 def test_full_schema_is_enforced_by_executor_and_plan_preflight(monkeypatch, schema, params):
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture", "execute", input_schema={"type": "object", **schema}
-    )
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.tool_executor.get_tool_action_spec", lambda *_: contract
-    )
     dispatch = Mock(side_effect=AssertionError("invalid input must never reach business execution"))
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
-    )
+    contract = _install_contract(monkeypatch, {"type": "object", **schema}, dispatch=dispatch)
     plan = PlanGraph(
         "invalid",
         "reject before first action",
@@ -145,17 +154,15 @@ def test_full_schema_is_enforced_by_executor_and_plan_preflight(monkeypatch, sch
 
 
 def test_declared_reference_is_deferred_but_its_resolved_value_is_checked(monkeypatch):
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture",
-        "execute",
-        input_schema={
+    _install_contract(
+        monkeypatch,
+        {
             "type": "object",
             "required": ["id"],
             "$defs": {"id": {"type": "integer", "minimum": 1}},
             "properties": {"id": {"$ref": "#/$defs/id"}},
         },
     )
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
     reference = {"id": "{{lookup.data.id}}"}
     assert tool_spec.validate_tool_call(
         *("contract_fixture", "execute"), reference, allow_references_from={"lookup"}
@@ -201,16 +208,9 @@ def test_executor_dispatches_validated_copy_without_changing_original_plan(
     from app.application.agent_orchestrator import tool_permission
     from app.application.workflow.workflow_types import plan_fingerprint
 
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture", "execute", input_schema={"type": "object", **schema}, read_only=True
-    )
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.tool_executor.get_tool_action_spec", lambda *_: contract
-    )
     dispatch = Mock(return_value={"success": True, "data": [], "message": "ok"})
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    contract = _install_contract(
+        monkeypatch, {"type": "object", **schema}, dispatch=dispatch, read_only=True
     )
     original = deepcopy(params)
     step = AgentStep("first", contract.tool_id, contract.action, params=params)
@@ -236,7 +236,7 @@ def test_executor_dispatches_validated_copy_without_changing_original_plan(
     assert plan_fingerprint(plan) == fingerprint
 
 
-def test_concrete_execution_reuses_identical_schema_validation(monkeypatch):
+def _validate_id_array(monkeypatch, params):
     contract = tool_spec.ToolActionSpecV2(
         "contract_fixture",
         "execute",
@@ -248,13 +248,16 @@ def test_concrete_execution_reuses_identical_schema_validation(monkeypatch):
     )
     validator = Mock(wraps=tool_spec._validate_input_payload)
     monkeypatch.setattr(tool_spec, "_validate_input_payload", validator)
-    params = {"ids": "one;two"}
 
     result = tool_spec.validate_tool_call(
-        contract.tool_id, contract.action, params,
-        resolved_spec=contract, require_exact_input=True,
+        contract.tool_id, contract.action, params, resolved_spec=contract, require_exact_input=True
     )
+    return result, validator
 
+
+def test_concrete_execution_reuses_identical_schema_validation(monkeypatch):
+    params = {"ids": "one;two"}
+    result, validator = _validate_id_array(monkeypatch, params)
     assert result.ok
     assert result.normalized_params == {"ids": ["one", "two"]}
     assert params == {"ids": "one;two"}
@@ -266,28 +269,12 @@ def test_concrete_execution_reuses_identical_schema_validation(monkeypatch):
     [({"ids": 7}, None), ({"ids": "one;two"}, {"ids": ["one", "two"]})],
 )
 def test_concrete_execution_keeps_exact_check_after_domain_projection(monkeypatch, params, expected):
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture",
-        "execute",
-        input_schema={
-            "type": "object",
-            "required": ["ids"],
-            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
-        },
-    )
     monkeypatch.setattr(
         "app.application.agent_orchestrator.param_references.host_reference_params",
         lambda *_: ({"ids": ["projected"]}, []),
     )
-    validator = Mock(wraps=tool_spec._validate_input_payload)
-    monkeypatch.setattr(tool_spec, "_validate_input_payload", validator)
     original = deepcopy(params)
-
-    result = tool_spec.validate_tool_call(
-        contract.tool_id, contract.action, params,
-        resolved_spec=contract, require_exact_input=True,
-    )
-
+    result, validator = _validate_id_array(monkeypatch, params)
     assert result.ok is (expected is not None)
     assert result.normalized_params == expected
     assert params == original
@@ -323,8 +310,7 @@ def test_validated_shipment_alias_is_carried_without_rewriting_original():
 
 @pytest.mark.parametrize("params", [None, {}])
 def test_validated_empty_params_are_an_independent_object(monkeypatch, params):
-    contract = tool_spec.ToolActionSpecV2("contract_fixture", "execute", input_schema={})
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
+    _install_contract(monkeypatch, {})
     validation = tool_spec.validate_tool_call("contract_fixture", "execute", params)
     assert validation.ok and validation.normalized_params == {}
     assert validation.normalized_params is not params
@@ -334,10 +320,7 @@ def test_validated_empty_params_are_an_independent_object(monkeypatch, params):
 def test_legacy_required_metadata_rejects_missing_and_null_without_narrowing_values(
     monkeypatch, value
 ):
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture", "execute", input_schema=tool_spec._schema_from_required(["value"])
-    )
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
+    _install_contract(monkeypatch, tool_spec._schema_from_required(["value"]))
     assert tool_spec.validate_tool_call("contract_fixture", "execute", {"value": value}).ok
     for invalid in ({}, {"value": None}):
         result = tool_spec.validate_tool_call("contract_fixture", "execute", invalid)
@@ -462,17 +445,15 @@ def test_catalog_required_values_refuse_null_before_original_effect_lookup(
 def test_pending_field_never_hides_an_independent_known_violation(
     monkeypatch, deferred, known_schema, known
 ):
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture",
-        "execute",
-        input_schema={
+    _install_contract(
+        monkeypatch,
+        {
             "type": "object",
             "required": ["pending", "known"],
             "$defs": {"positive": {"type": "integer", "minimum": 1}},
             "properties": {"pending": {"type": "integer"}, "known": known_schema},
         },
     )
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
     params = {"known": known}
     if deferred == "reference":
         params["pending"] = "{{lookup.data.id}}"
@@ -494,8 +475,7 @@ def test_anyof_can_defer_only_a_branch_without_known_violations(monkeypatch):
             {"properties": {"pending": {"type": "boolean"}, "known": {"const": "b"}}},
         ],
     }
-    contract = tool_spec.ToolActionSpecV2("contract_fixture", "execute", input_schema=schema)
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
+    _install_contract(monkeypatch, schema)
     args = {"pending": "{{lookup.data.id}}", "known": "c"}
     assert not tool_spec.validate_tool_call(
         "contract_fixture", "execute", args, allow_references_from={"lookup"}
@@ -522,10 +502,7 @@ def test_anyof_can_defer_only_a_branch_without_known_violations(monkeypatch):
 def test_reference_does_not_hide_known_object_or_conditional_constraints(
     monkeypatch, schema, params
 ):
-    contract = tool_spec.ToolActionSpecV2(
-        "contract_fixture", "execute", input_schema={"type": "object", **schema}
-    )
-    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lambda *_: contract)
+    _install_contract(monkeypatch, {"type": "object", **schema})
     result = tool_spec.validate_tool_call(
         "contract_fixture",
         "execute",
@@ -624,3 +601,21 @@ def test_mcp_dispatch_uses_the_same_exact_schema_guard(monkeypatch):
     result = registry.call_mcp_tool("mcp__sample", "submit", {"value": "wrong"})
     assert result["error_code"] == "mcp_arguments_invalid"
     dispatch.assert_not_called()
+
+
+def test_contract_clone_preserves_only_internal_aliases_and_mod_copy_hooks():
+    from xcagi_core import clone_contract
+
+    shared = [{"enum": [True, 1, None, 2**96]}]
+    schema = {"a": shared, "b": shared}
+    shared.append(schema)
+    first, second = clone_contract(schema), clone_contract(schema)
+    assert first["a"] is first["b"] and first["a"][1] is first
+    first["a"][0]["enum"].clear()
+    assert second["b"][0]["enum"] == shared[0]["enum"] == [True, 1, None, 2**96]
+
+    class Custom(dict):
+        def __deepcopy__(self, memo):
+            return {"copied": True}
+
+    assert clone_contract({"mod": [Custom()]}) == {"mod": [{"copied": True}]}

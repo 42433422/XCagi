@@ -11,7 +11,13 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import execution_wait_flags, raw_execution, run_execution, step_approval
+from xcagi_core import (
+    raw_execution,
+    run_approval_status,
+    run_execution,
+    run_input_reason,
+    run_projection,
+)
 
 from app.application.agent_orchestrator.run_audit_scope import _step_results
 from app.application.agent_orchestrator.run_model_support import read_result_history
@@ -61,7 +67,7 @@ def _mapping(value: Any) -> dict[str, Any]:
 def _run_evidence_snapshot(run: AgentRun) -> dict:
     """Specialized CAS validates source facts, excluding their derived views."""
     snapshot = copy.deepcopy(run.to_dict())
-    for key in STATE_DIMENSION_FIELDS:
+    for key in (*STATE_DIMENSION_FIELDS, "updated_at"):
         snapshot.pop(key)
     return snapshot
 
@@ -113,8 +119,6 @@ def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
 
 def _only_appended_event(before: dict, after: dict, event_type: str) -> bool:
     prior, events = before.pop("events"), after.pop("events")
-    before.pop("updated_at")
-    after.pop("updated_at")
     return (
         len(events) == len(prior) + 1 and events[:-1] == prior
         and events[-1].get("event_type") == event_type and before == after
@@ -149,13 +153,6 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
         requested_by=control.get("requested_by", ""),
         command_id=control.get("command_id", ""),
     )
-    if run.status == "paused":
-        expected.metadata["control"]["resume_status"] = (
-            previous.status
-            if previous.status
-            in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
-            else "running"
-        )
     before, after = _run_evidence_snapshot(expected), _run_evidence_snapshot(run)
     events = after.pop("events")
     before.pop("events")
@@ -165,8 +162,6 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
         for event in events[len(original) :]
     ):
         return False
-    before.pop("updated_at")
-    after.pop("updated_at")
     return before == after
 
 
@@ -185,6 +180,7 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     Runtime/goal/delivery writers already use the existing whole-run SQL CAS.
     Execution and approval retain their original receipt-specific write paths.
     """
+    prior, target = previous.metadata, run.metadata
     for key in (
         "trace_quality_contract",
         "decomposition_quality_contract",
@@ -195,13 +191,13 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         "runtime_replanning_strategy_digest",
         "runtime_planning_source_sha",
     ):
-        if key in previous.metadata:
-            if key in run.metadata and run.metadata[key] != previous.metadata[key]:
+        if key in prior:
+            if key in target and target[key] != prior[key]:
                 raise ValueError("frozen quality contract cannot change")
-            run.metadata[key] = copy.deepcopy(previous.metadata[key])
-    if previous.metadata.get("runtime_goal_contract") is not None:
-        original = previous.metadata["runtime_goal_contract"]
-        current = run.metadata.get("runtime_goal_contract", original)
+            target[key] = copy.deepcopy(prior[key])
+    original = prior.get("runtime_goal_contract")
+    if original is not None:
+        current = target.get("runtime_goal_contract", original)
         if cas and current != original:
             if original.get("obligations") is not None or current.get("obligations") is None:
                 raise ValueError("original goal contract cannot change")
@@ -209,18 +205,14 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
 
             require_goal_inventory(run)
         elif not cas:
-            for key in (
-                "runtime_goal_contract",
-                "runtime_goal_digest",
-                "runtime_goal_inventory_task",
-            ):
-                if key in previous.metadata:
-                    run.metadata[key] = copy.deepcopy(previous.metadata[key])
+            for key in ("runtime_goal_contract", "runtime_goal_digest", "runtime_goal_inventory_task"):
+                if key in prior:
+                    target[key] = copy.deepcopy(prior[key])
                 else:
-                    run.metadata.pop(key, None)
-    old_inventory = previous.metadata.get("runtime_goal_inventory_task")
+                    target.pop(key, None)
+    old_inventory = prior.get("runtime_goal_inventory_task")
     if cas and old_inventory:
-        new_inventory = run.metadata.get("runtime_goal_inventory_task")
+        new_inventory = target.get("runtime_goal_inventory_task")
         if not isinstance(new_inventory, dict) or any(
             new_inventory.get(key) != old_inventory.get(key)
             for key in ("version", "job_id", "goal_digest", "input_digest", "answers")
@@ -232,8 +224,8 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         ):
             raise ValueError("frozen goal inventory cannot change")
     for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
-        old = previous.metadata.get(key, [])
-        new = run.metadata.get(key, [])
+        old = prior.get(key, [])
+        new = target.get(key, [])
         if not isinstance(old, list) or not isinstance(new, list):
             raise ValueError("decomposition evidence history must be a list")
         common = min(len(old), len(new))
@@ -241,7 +233,7 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
             raise ValueError("committed decomposition evidence cannot change")
         if old or new:
             # Late writers may have an old prefix, never permission to erase it.
-            run.metadata[key] = copy.deepcopy(new if len(new) >= len(old) else old)
+            target[key] = copy.deepcopy(new if len(new) >= len(old) else old)
     if not cas:
         for key in (
             "xiaox_runtime",
@@ -252,30 +244,26 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
             "delivery_receipts",
             "delivery_acceptances",
         ):
-            if key in previous.metadata:
-                run.metadata[key] = copy.deepcopy(previous.metadata[key])
+            if key in prior:
+                target[key] = copy.deepcopy(prior[key])
             elif key == "runtime_current_request_key":
-                run.metadata.pop(key, None)
+                target.pop(key, None)
         if "xiaox_result" in previous.final_output:
             run.final_output["xiaox_result"] = copy.deepcopy(previous.final_output["xiaox_result"])
-    for key in ("approval_receipt", "approval_decision", "approval_timeout"):
-        if key in previous.metadata and key not in run.metadata and not cas:
-            run.metadata[key] = copy.deepcopy(previous.metadata[key])
-    receipts = copy.deepcopy(_mapping(previous.metadata.get("delivery_receipts")))
-    for key, receipt in _mapping(run.metadata.get("delivery_receipts")).items():
-        old = _mapping(receipts.get(key))
-        if (
-            delivered_receipt(old)
-            and old.get("result_digest") == _mapping(receipt).get("result_digest")
-            and all(
-                old.get(name) == _mapping(receipt).get(name)
-                for name in ("run_id", "turn_id", "scope")
-            )
-        ):
+        for key in ("approval_receipt", "approval_decision", "approval_timeout"):
+            if key in prior and key not in target:
+                target[key] = copy.deepcopy(prior[key])
+        if "delivery_receipts" in prior:
+            return  # Already restored the committed copy. Only CAS can replace it.
+    receipts = copy.deepcopy(_mapping(prior.get("delivery_receipts")))
+    identity = ("result_digest", "run_id", "turn_id", "scope")
+    for key, receipt in _mapping(target.get("delivery_receipts")).items():
+        old, new = _mapping(receipts.get(key)), _mapping(receipt)
+        if delivered_receipt(old) and all(old.get(k) == new.get(k) for k in identity):
             continue
         receipts[key] = copy.deepcopy(receipt)
     if receipts:
-        run.metadata["delivery_receipts"] = receipts
+        target["delivery_receipts"] = receipts
 
 
 def _child_receipts(run: Any) -> list[dict[str, Any]]:
@@ -300,23 +288,9 @@ def _waiting_outputs(run: Any):
 
 
 def _input_reason(run: Any, children: list[dict[str, Any]], *, check_auth: bool) -> str:
-    required = bool(_mapping(run.metadata.get("xiaox_runtime")).get("waiting_input")) or any(
-        s.status == "waiting_user" and (s.tool_id, s.action) == ("clarify", "ask") for s in run.steps
+    return run_input_reason(
+        run, children, _waiting_outputs(run), execution_result_envelopes, check_auth
     )
-    for output in _waiting_outputs(run):
-        if required and not check_auth:
-            return "input"
-        auth, explicit = execution_wait_flags(execution_result_envelopes(output))
-        if check_auth and auth:
-            return "authorization"
-        required |= explicit
-    # Child authorization stays local. A child may still need an explicit answer.
-    if required or any(
-        execution_wait_flags(execution_result_envelopes(_mapping(row.get("receipt"))))[1]
-        for row in children
-    ):
-        return "input"
-    return ""
 
 
 def run_requires_input(run: Any) -> bool:
@@ -335,7 +309,18 @@ def _wait_reason(run: AgentRun) -> str:
     return _input_reason(run, children, check_auth=True)
 
 
-def _requested_step_approval(run: Any, step: Any) -> bool:
+def _requested_step_approval(run: Any, step: Any, evidence: str) -> bool:
+    if evidence == "preview":
+        from app.application.agent_orchestrator.result_verification import (
+            latest_step_call,
+            preview_continuation_params,
+        )
+
+        call = latest_step_call(run, step)
+        return (
+            call is not None and step.output == call.output
+            and step.params == preview_continuation_params(run, step, call)
+        )
     for event in run.events:
         data = event.data
         if event.run_id != run.run_id or data.get("step_id") != step.step_id:
@@ -350,103 +335,31 @@ def _requested_step_approval(run: Any, step: Any) -> bool:
             and data.get("idempotent") is step.idempotent
         ):
             return True
-    return False
+    return step.risk == "high" or evidence == "pending"
 
 
 def _approval_status(run: Any, children: list[dict[str, Any]]) -> str:
-    child_states = set()
-    for row in children:
-        receipt = _mapping(row.get("receipt"))
-        phase = _mapping(receipt.get("state_dimensions")).get("approval_status")
-        if isinstance(phase, str) and phase in {
-            "pending", "rejected", "expired", "unknown", "approved", "not_required",
-        }:
-            child_states.add(phase)
-        elif receipt.get("pending_approval") is True:
-            child_states.add("pending")
-    decision = _mapping(run.metadata.get("approval_decision"))
-    if decision.get("decision") in {"rejected", "expired"}:
-        return str(decision["decision"])
-    if run.status == "waiting_user" and run.metadata.get("approval_timeout"):
-        return "expired"
-    if "pending" in child_states:
-        return "pending"
-    for step in run.steps:
-        if step.status != "waiting_user" or (step.tool_id, step.action) == ("clarify", "ask"):
-            continue
-        evidence = step_approval(execution_result_envelopes(step.output))
-        if evidence == "input":
-            continue
-        if evidence == "preview":
-            from app.application.agent_orchestrator.result_verification import (
-                latest_step_call,
-                preview_continuation_params,
-            )
-
-            call = latest_step_call(run, step)
-            if (
-                call is not None
-                and step.output == call.output
-                and step.params == preview_continuation_params(run, step, call)
-            ):
-                return "pending"
-            continue
-        if _requested_step_approval(run, step) or step.risk == "high" or evidence == "pending":
-            return "pending"
-    receipt = _mapping(run.metadata.get("approval_receipt"))
-    if receipt:
-        step = next((step for step in run.steps if step.step_id == receipt.get("step_id")), None)
-        if step is not None and (
-            receipt.get("tool_id"),
-            receipt.get("action"),
-            receipt.get("params_sha256"),
-        ) == (step.tool_id, step.action, canonical_digest(step.params)):
-            return "approved"
-        return "unknown"
-    priority = ("rejected", "expired", "unknown", "approved")
-    return next((state for state in priority if state in child_states), "not_required")
+    return run_approval_status(
+        run, children, execution_result_envelopes, _requested_step_approval, canonical_digest
+    )
 
 
-def _verification_status(run: Any, children: list[dict[str, Any]]) -> str:
-    job = _mapping(run.metadata.get("runtime_goal_verification_task"))
-    if job.get("state") in {"running", "pending", "blocked", "cancelled"}:
-        return str(job["state"])
-    if job.get("state") == "needs_work":
-        return "failed"
-    report = _mapping(run.metadata.get("runtime_goal_verification"))
-    if report:
-        direct = report.get("status") == "not_required"
-        if direct or (report.get("status") == "verified" and report.get("accepted") is True):
-            from app.domain.task_lifecycle.agent_runtime_contract import goal_report_coverage
-            from app.domain.task_lifecycle.agent_runtime_results import hierarchy_report_verified
+def _goal_verified(run, children, job, report):
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_report_coverage
+    from app.domain.task_lifecycle.agent_runtime_results import hierarchy_report_verified
 
-            output = str(
-                job.get("output")
-                or _mapping(run.final_output.get("xiaox_result")).get("goal_response")
-                or ""
-            )
-            valid = goal_report_coverage(
-                run.metadata.get("runtime_goal_contract"),
-                children,
-                output,
-                goal_answers(run),
-                report,
-            )["completed"] and hierarchy_report_verified(run.metadata, children, report)
-            if valid and direct:
-                return "not_required"
-            return "passed" if valid else "inconclusive"
-        return "failed" if report.get("status") in {"needs_work", "failed"} else "inconclusive"
-    if run.steps:
-        from app.application.agent_orchestrator.result_verification import summarize_verification
+    result = _mapping(run.final_output.get("xiaox_result"))
+    output = str(job.get("output") or result.get("goal_response") or "")
+    coverage = goal_report_coverage(
+        run.metadata.get("runtime_goal_contract"), children, output, goal_answers(run), report
+    )
+    return coverage["completed"] and hierarchy_report_verified(run.metadata, children, report)
 
-        report = summarize_verification(run)
-        state = report["status"]
-        if state in {"verified", "not_required"} and report["accepted"]:
-            return "passed" if state == "verified" else "not_required"
-        return {"failed": "failed", "pending": "pending", "inconclusive": "inconclusive"}.get(
-            state, "not_started"
-        )
-    return "not_started"
+
+def _step_verification(run):
+    from app.application.agent_orchestrator.result_verification import summarize_verification
+
+    return summarize_verification(run)
 
 
 def run_state_dimensions(run: Any) -> dict[str, str]:
@@ -454,28 +367,14 @@ def run_state_dimensions(run: Any) -> dict[str, str]:
     children = _child_receipts(run)
     approval = _approval_status(run, children)
     if read_result_history(run) is None:
-        return {
-            "state_protocol": STATE_DIMENSION_PROTOCOL,
-            "execution_status": "unknown",
-            "approval_status": approval,
-            "verification_status": "inconclusive",
-            "delivery_status": "withheld",
-        }
-    execution = run_execution(run, children, StepOutputs)
-    verification = _verification_status(run, children)
-    from app.application.ai_chat.queued_chat_delivery import queued_delivery_status
+        execution, verification, delivered = "unknown", "inconclusive", "withheld"
+    else:
+        from app.application.ai_chat.queued_chat_delivery import queued_delivery_status
 
-    delivered = queued_delivery_status(run)
-    result = _mapping(run.final_output.get("xiaox_result"))
-    publishable = run.status == "completed" and verification in {"passed", "not_required"}
-    if run.metadata.get("runtime_type") == "xiaox":
-        publishable = publishable and result.get("ok") is True
-    # A persisted notification alone cannot deliver an unverified result.
-    if delivered is None:
-        withheld = execution in {"completed", "partial"}
-        delivered = "ready" if publishable else "withheld" if withheld else "not_started"
-    elif delivered == "delivered" and not publishable:
-        delivered = "withheld"
+        execution = run_execution(run, children, StepOutputs)
+        verification, delivered = run_projection(
+            run, children, execution, _goal_verified, _step_verification, queued_delivery_status
+        )
     return {
         "state_protocol": STATE_DIMENSION_PROTOCOL,
         **dict(zip(STATE_DIMENSION_FIELDS, (execution, approval, verification, delivered))),

@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from xcagi_core import compare_complexity
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from xcagi_core import complexity_evaluation
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -66,11 +66,7 @@ class ComplexityTrial(_Strict):
     duplicate_effect: bool | None
 
 
-def _indexed(rows, key: str) -> dict[str, Any]:
-    index = {getattr(row, key): row for row in rows}
-    if len(index) != len(rows):
-        raise ValueError(f"duplicate_{key}")
-    return index
+_trials = TypeAdapter(list[ComplexityTrial])
 
 
 def evaluate_complexity_regression(
@@ -102,28 +98,7 @@ def evaluate_complexity_regression(
         report["dataset_digest"] = digest
         if not expected_dataset_digest or digest != expected_dataset_digest:
             raise ValueError("frozen_dataset_mismatch")
-        cases = _indexed(frozen.cases, "sample_id")
-        for key in ("independent_case_id", "input_digest", "label_evidence_digest"):
-            _indexed(frozen.cases, key)
-        old = _indexed([ComplexityTrial.model_validate(row) for row in baseline], "sample_id")
-        new = _indexed([ComplexityTrial.model_validate(row) for row in candidate], "sample_id")
-        if set(cases) != set(old) or set(cases) != set(new):
-            raise ValueError("frozen_case_inventory_mismatch")
-        for rows in (old, new):
-            _indexed(list(rows.values()), "run_id")
-            _indexed(list(rows.values()), "assessment_id")
-            identities = {(r.source_sha, r.policy_version, r.environment_digest) for r in rows.values()}
-            if len(identities) != 1:
-                raise ValueError("mixed_candidate_identity")
-            if any(row.source_sha == frozen.labeler_source_sha for row in rows.values()):
-                raise ValueError("independent_labeler_identity_required")
-            if any(row.input_digest != cases[key].input_digest for key, row in rows.items()):
-                raise ValueError("frozen_input_mismatch")
-        if (
-            next(iter(old.values())).environment_digest
-            != next(iter(new.values())).environment_digest
-        ):
-            raise ValueError("environment_mismatch")
+        comparison = complexity_evaluation(frozen, baseline, candidate, _trials.validate_python)
     except (ValidationError, ValueError, TypeError, KeyError, RecursionError) as exc:
         # Validation error strings may include private inputs; record only codes.
         reason = (
@@ -135,5 +110,5 @@ def evaluate_complexity_regression(
         return report
 
     # The core only compares independently bound evidence. Even PASS cannot publish.
-    report.update(compare_complexity(cases, old, new, frozen.evidence_scope == "independent_live"))
+    report.update(comparison)
     return report

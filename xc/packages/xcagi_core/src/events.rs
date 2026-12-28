@@ -1,41 +1,29 @@
 //! Like Codex protocol::EventMsg, validate the declared event variant, not the
 //! routing tag supplied by the caller. Payload values and identity stay in place.
-use pyo3::exceptions::PyValueError;
-use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
-use pyo3::{intern, prelude::*};
+use crate::outcomes::Receipt;
+use std::fmt::Display;
 
-#[pyfunction]
-fn validate_event_payload(
-    event: &Bound<'_, PyString>,
-    payload: &Bound<'_, PyAny>,
-    fields: &Bound<'_, PyTuple>,
-    any_of: bool,
-) -> PyResult<()> {
-    // Membership, not truthiness: null and zero remain valid business values.
-    for field in fields.iter_borrowed() {
-        if payload.contains(field)? {
-            if any_of {
-                return Ok(());
-            }
-        } else if !any_of {
-            let field = field.extract::<String>()?;
-            return Err(PyValueError::new_err(format!(
-                "{event} 缺少必要字段: {field}"
-            )));
-        }
-    }
-    if any_of {
-        let alternatives = fields.extract::<Vec<String>>()?.join(" 或 ");
-        return Err(PyValueError::new_err(format!(
-            "{event} 需要 {alternatives}"
-        )));
-    }
-    Ok(())
+#[derive(Debug, PartialEq)]
+pub enum Missing {
+    Field(usize),
+    Alternatives,
 }
 
-#[pyfunction]
-fn resolve_application_domain(service_class_name: &Bound<'_, PyAny>) -> &'static str {
-    match service_class_name.extract::<&str>().unwrap_or_default() {
+/// Probe declared fields lazily. Null and zero count as present.
+pub fn missing_field<E>(
+    presence: impl IntoIterator<Item = Result<bool, E>>,
+    any_of: bool,
+) -> Result<Option<Missing>, E> {
+    for (i, found) in presence.into_iter().enumerate() {
+        if found? == any_of {
+            return Ok((!any_of).then_some(Missing::Field(i)));
+        }
+    }
+    Ok(any_of.then_some(Missing::Alternatives))
+}
+
+pub fn resolve_application_domain(service_class_name: &str) -> &'static str {
+    match service_class_name {
         "ShipmentApplicationService" => "order",
         "ProductImportApplicationService"
         | "UnitProductsImportService"
@@ -51,59 +39,65 @@ fn resolve_application_domain(service_class_name: &Bound<'_, PyAny>) -> &'static
     }
 }
 
-// Keep separate probes. A stopped bus takes precedence over backlog, whereas
-// the queue is evaluated independently from the rolling drop window.
-#[pyfunction]
-fn bus_health(
-    stats: &Bound<'_, PyDict>,
-    drops: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
-) -> PyResult<Option<(&'static str, String)>> {
-    let py = stats.py();
-    if drops.is_none() && !dict_field!(stats, "running").is_truthy()? {
+pub type Issue = (&'static str, String);
+pub fn bus_health(
+    running: bool,
+    queue_size: u64,
+    errors: u64,
+    processed: u64,
+    drops: Option<(u64, u64)>,
+) -> Option<Issue> {
+    inspect(
+        || Ok(Some(queue_size)),
+        drops,
+        || Ok::<_, std::convert::Infallible>(running),
+        |n, limit| Ok(*n > limit),
+        |rate| Ok((errors as f64 > processed as f64 * rate).then_some((errors, processed))),
+    )
+    .unwrap()
+}
+
+// Keep Python's arbitrary-precision comparisons and numeric exceptions lazy.
+fn inspect<T: Display, E>(
+    queue: impl FnOnce() -> Result<Option<T>, E>,
+    drops: Option<(T, T)>,
+    running: impl FnOnce() -> Result<bool, E>,
+    above: impl Fn(&T, u64) -> Result<bool, E>,
+    excessive: impl FnOnce(f64) -> Result<Option<(T, T)>, E>,
+) -> Result<Option<Issue>, E> {
+    if drops.is_none() && !running()? {
         return Ok(Some(("unhealthy", "NeuroBus 未运行".into())));
     }
-    if let Some(size) = stats.get_item(intern!(py, "queue_size"))? {
-        if drops.is_some() && size.gt(8000)? {
+    if let Some(size) = queue()? {
+        if drops.is_some() && above(&size, 8000)? {
             return Ok(Some(("unhealthy", format!("队列严重积压: {size}"))));
         }
-        if size.gt(5000)? {
+        if above(&size, 5000)? {
             return Ok(Some(("degraded", format!("队列积压: {size}"))));
         }
     }
     if let Some((recent, total)) = drops {
-        if recent.gt(50)? {
+        if above(&recent, 50)? {
             return Ok(Some((
                 "degraded",
                 format!("事件丢弃过多: {recent}/60s（累计 {total}）"),
             )));
         }
-    } else {
-        let zero = 0i32.into_pyobject(py)?.into_any();
-        let errors = stats
-            .get_item(intern!(py, "errors"))?
-            .unwrap_or_else(|| zero.clone());
-        let processed = stats.get_item(intern!(py, "processed"))?;
-        let limit = match &processed {
-            Some(value) => value.mul(0.1)?,
-            None => 0.1f64.into_pyobject(py)?.into_any(),
-        };
-        if errors.gt(limit)? {
-            return Ok(Some((
-                "degraded",
-                format!("错误率过高: {errors}/{}", processed.unwrap_or(zero)),
-            )));
-        }
+    } else if let Some((errors, processed)) = excessive(0.1)? {
+        return Ok(Some((
+            "degraded",
+            format!("错误率过高: {errors}/{processed}"),
+        )));
     }
-    // Healthy ticks allocate no diagnostic strings across the language boundary.
     Ok(None)
 }
 
-#[pyfunction]
-fn feedback_health_reasons(
-    feedback: &Bound<'_, PyDict>,
+pub fn feedback_health_reasons<V: Receipt>(
+    feedback: &V,
     running: bool,
     age: Option<f64>,
-) -> PyResult<Vec<String>> {
+    backlog: impl Fn(V, u64) -> Result<bool, V::Error>,
+) -> Result<Vec<String>, V::Error> {
     let mut reasons = Vec::new();
     if !running {
         reasons.push("dispatcher_stopped".into());
@@ -114,61 +108,144 @@ fn feedback_health_reasons(
     } else {
         reasons.push("consumer_not_observed".into());
     }
-    let py = feedback.py();
     for name in ["observations", "learning", "files", "external"] {
-        let Some(entry) = feedback.get_item(name)? else {
+        let Some(row) = feedback.get(name)?.filter(|v| v.is_object()) else {
             continue;
         };
-        let Ok(row) = entry.cast::<PyDict>() else {
-            continue;
-        };
-        let status = dict_field!(row, "status");
-        if dict_field!(row, "error").is_truthy()?
-            || dict_field!(row, "errors").is_truthy()?
-            || dict_field!(row, "reason").eq("error")?
-            || status.eq("error")?
-            || dict_field!(row, "failed").is_truthy()?
+        let status = row.field("status")?;
+        if row.marked("error")?
+            || row.marked("errors")?
+            || row.field("reason")?.equals("error")?
+            || status.equals("error")?
+            || row.marked("failed")?
         {
             reasons.push(format!("{name}_error"));
         }
-        status.hash()?;
-        if matches!(
-            status.extract::<&str>(),
-            Ok("stalled" | "stopped" | "stopping")
-        ) {
+        status.hash_check()?;
+        if matches!(status.string(), Some("stalled" | "stopped" | "stopping")) {
             reasons.push(format!("{name}_stalled"));
         }
-        let mut count = dict_field!(row, "pending");
-        if !count.is_truthy()? {
-            count = dict_field!(row, "backlog");
+        let mut count = row.field("pending")?;
+        if !count.truthy()? {
+            count = row.field("backlog")?;
         }
-        if count.is_truthy()? && py.get_type::<PyInt>().call1((count,))?.gt(100)? {
+        if count.truthy()? && backlog(count, 100)? {
             reasons.push(format!("{name}_backlog"));
         }
-        if status.eq("device_binding_required")? {
+        if status.equals("device_binding_required")? {
             reasons.push("device_binding_required".into());
         }
-        if status.eq("blocked")? || dict_field!(row, "blocked").is_truthy()? {
+        if status.equals("blocked")? || row.marked("blocked")? {
             reasons.push(format!("{name}_blocked"));
         }
-        if dict_field!(row, "scope_issues").is_truthy()? {
+        if row.marked("scope_issues")? {
             reasons.push(format!("{name}_dependency_unavailable"));
         }
-        if dict_field!(row, "blocked_missing_routing_decision").is_truthy()?
-            || dict_field!(row, "blocked_independent_result_unavailable").is_truthy()?
+        if row.marked("blocked_missing_routing_decision")?
+            || row.marked("blocked_independent_result_unavailable")?
         {
             reasons.push(format!("{name}_evidence_gap"));
         }
     }
-    if dict_field!(feedback, "source_error").is_truthy()? {
+    if feedback.marked("source_error")? {
         reasons.push("source_discovery_error".into());
     }
     Ok(reasons)
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(resolve_application_domain, m)?)?;
-    m.add_function(wrap_pyfunction!(bus_health, m)?)?;
-    m.add_function(wrap_pyfunction!(feedback_health_reasons, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_event_payload, m)?)
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use super::Missing;
+    use pyo3::exceptions::PyValueError;
+    use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
+    use pyo3::{intern, prelude::*};
+    #[pyfunction]
+    fn validate_event_payload(
+        event: &Bound<'_, PyString>,
+        payload: &Bound<'_, PyAny>,
+        fields: &Bound<'_, PyTuple>,
+        any_of: bool,
+    ) -> PyResult<()> {
+        let presence = fields.iter_borrowed().map(|field| payload.contains(field));
+        let message = match super::missing_field(presence, any_of)? {
+            None => return Ok(()),
+            Some(Missing::Field(i)) => {
+                let field = fields.get_item(i)?.extract::<String>()?;
+                format!("{event} 缺少必要字段: {field}")
+            }
+            Some(Missing::Alternatives) => {
+                let alternatives = fields.extract::<Vec<String>>()?.join(" 或 ");
+                format!("{event} 需要 {alternatives}")
+            }
+        };
+        Err(PyValueError::new_err(message))
+    }
+
+    #[pyfunction]
+    fn resolve_application_domain(service_class_name: &Bound<'_, PyAny>) -> &'static str {
+        super::resolve_application_domain(service_class_name.extract::<&str>().unwrap_or_default())
+    }
+
+    #[pyfunction]
+    fn bus_health<'py>(
+        stats: &Bound<'py, PyDict>,
+        drops: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    ) -> PyResult<Option<super::Issue>> {
+        let py = stats.py();
+        super::inspect(
+            || stats.get_item(intern!(py, "queue_size")),
+            drops,
+            || dict_field!(stats, "running").is_truthy(),
+            |v, n| v.gt(n),
+            |rate| {
+                let zero = 0i32.into_pyobject(py)?.into_any();
+                let errors = stats
+                    .get_item(intern!(py, "errors"))?
+                    .unwrap_or_else(|| zero.clone());
+                let processed = stats.get_item(intern!(py, "processed"))?;
+                let limit = match &processed {
+                    Some(v) => v.mul(rate)?,
+                    None => rate.into_pyobject(py)?.into_any(),
+                };
+                Ok(errors
+                    .gt(limit)?
+                    .then(|| (errors, processed.unwrap_or(zero))))
+            },
+        )
+    }
+
+    #[pyfunction]
+    fn feedback_health_reasons(
+        feedback: &Bound<'_, PyDict>,
+        running: bool,
+        age: Option<f64>,
+    ) -> PyResult<Vec<String>> {
+        super::feedback_health_reasons(feedback.as_any(), running, age, |count, limit| {
+            feedback.py().get_type::<PyInt>().call1((count,))?.gt(limit)
+        })
+    }
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(resolve_application_domain, m)?)?;
+        m.add_function(wrap_pyfunction!(bus_health, m)?)?;
+        m.add_function(wrap_pyfunction!(feedback_health_reasons, m)?)?;
+        m.add_function(wrap_pyfunction!(validate_event_payload, m)?)
+    }
+}
+
+#[test]
+fn presence_and_probe_order() {
+    let fields = [Ok::<_, ()>(true), Ok(false), Err(())];
+    assert_eq!(missing_field(fields, false), Ok(Some(Missing::Field(1))));
+    assert_eq!(missing_field(fields, true), Ok(None));
+    assert_eq!(
+        bus_health(false, 8001, 1, 1, None).unwrap().1,
+        "NeuroBus 未运行"
+    );
+    assert_eq!(bus_health(true, 5000, 1, 10, None), None);
+    assert_eq!(
+        bus_health(true, 8001, 1, 1, Some((51, 70))).unwrap().0,
+        "unhealthy"
+    );
 }

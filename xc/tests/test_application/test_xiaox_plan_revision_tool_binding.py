@@ -7,20 +7,26 @@ import pytest
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_plan_revisions import _failed_native_child
+from tests.test_application.test_xiaox_tools import (
+    _action_args,
+    _describe_action,
+    _execute,
+    official_customers_output,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
-from tests.test_application.test_xiaox_tools import official_customers_output
+
+
+def _customer_lookup():
+    return _action_args("business_db", "read", {"entity": "customers", "keyword": "lookup"})
 
 
 def test_cross_tool_revision_cannot_expand_frozen_child_scope(bridge_setup, monkeypatch):
     setup = bridge_setup
     child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
-    described = setup.bridge.invoke(
-        setup.grant.mcp_token, "capability_describe", {"tool_id": "business_db", "action": "read"}
-    )["capability"]
+    operation = _customer_lookup()
+    described = _describe_action(setup.bridge, setup.grant.mcp_token, operation)["capability"]
     args["revision"]["nodes"][0].update(
-        tool_id="business_db",
-        action="read",
-        params={"entity": "customers", "keyword": "lookup"},
+        **operation,
         risk=described["risk"],
         idempotent=described["idempotent"],
     )
@@ -44,19 +50,6 @@ def test_initial_scoped_tool_keeps_its_authorized_schema_binding(bridge_setup, m
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
-    described = setup.bridge.invoke(
-        setup.grant.mcp_token, "capability_describe", {"tool_id": "business_db", "action": "read"}
-    )["capability"]
-    result = setup.bridge.invoke(
-        setup.grant.mcp_token,
-        "execute_action",
-        {
-            "tool_id": "business_db",
-            "action": "read",
-            "call_id": "original-scoped-query",
-            "params": {"entity": "customers", "keyword": "lookup"},
-            "schema_digest": described["schema_digest"],
-        },
-    )
+    result = _execute(setup, _customer_lookup(), call_id="original-scoped-query")
     assert result["status"] == "completed", result.get("message")
     assert dispatched == [("business_db", "read", "customers")]

@@ -6,28 +6,23 @@ executes a capability, or treats installation as an account permission.
 
 from __future__ import annotations
 
-import math
 import re
 import unicodedata
-from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from copy import deepcopy
 from dataclasses import replace
 from functools import cache
-from threading import Lock
 from typing import Any
 
-from xcagi_core import CapabilityLexicon
+from xcagi_core import (
+    CapabilityLexicon,
+    clone_contract,
+    descriptor_matches,
+    discovery_order,
+    merge_recall,
+)
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
-from app.application.capability_search_terms import (
-    ACTION_CONCEPTS as _ACTION_CONCEPTS,
-)
-from app.application.capability_search_terms import (
-    DOMAIN_CONCEPTS as _DOMAIN_CONCEPTS,
-)
 from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
-from app.domain.dataset_rag.vector_similarity import cosine_similarity
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _EMPLOYEE_OBSERVATION_LIMIT = 100
@@ -51,7 +46,7 @@ def _project_registry(
             tool_id,
             {"description": spec.description, "availability": "shared", "actions": {}},
         )
-        tool["actions"][action] = deepcopy(spec.to_dict())
+        tool["actions"][action] = clone_contract(spec.to_dict())
     return result
 
 
@@ -370,7 +365,7 @@ def _employee_execution_facts(
         },
         "capacity": {"status": "unknown", "limit": None, "available_slots": None},
     }
-    unavailable = {employee: deepcopy(unknown) for employee in employees}
+    unavailable = {employee: clone_contract(unknown) for employee in employees}
     scope = (
         str(context.get("user_id") or ""),
         str(context.get("tenant_id") or ""),
@@ -432,7 +427,7 @@ def _employee_execution_facts(
         return unavailable
     except RECOVERABLE_ERRORS:
         return unavailable
-    facts = deepcopy(unavailable)
+    facts = clone_contract(unavailable)
     for item in facts.values():
         item["status"] = "partial" if partial else "observed"
         item["sample"]["truncated"] = len(candidates) > _EMPLOYEE_OBSERVATION_LIMIT
@@ -641,18 +636,23 @@ def rank_available_employees(query: str, employees: list[dict[str, Any]]) -> lis
     scores = capability_search_scores(
         query,
         (
-            (str(row["employee_id"]), str(row.get("label", "")) + " "
-             + str(row.get("description", "")), "")
+            (str(row["employee_id"]), " ".join(
+                str(row.get(key) or "") for key in ("label", "description", "department", "area")
+            ).strip(), "")
             for row in employees
         ),
     )
 
-    def rank(row):
-        identity = str(row["employee_id"])
-        history = (row.get("execution_facts") or {}).get("history") or {}
-        return (-scores[identity], -historical_success_rate(history), identity)
+    def rate(row):
+        return historical_success_rate((row.get("execution_facts") or {}).get("history") or {})
 
-    return [row for row in sorted(employees, key=rank) if scores[str(row["employee_id"])] > 0]
+    return _ranked(employees, "employee_id", scores, rate)
+
+
+def _ranked(rows, field, scores, rate):
+    keys = [(str(row[field]), "") for row in rows]
+    history = {identity: rate(row) for (identity, _), row in zip(keys, rows)}
+    return [rows[i] for i in discovery_order(keys, scores, history, set()) if scores[keys[i][0]] > 0]
 
 
 def discover_capabilities(
@@ -680,10 +680,7 @@ def discover_capabilities(
                 ))
                 hits = {key for key, score in scores.items() if score > 0}
                 history = capability_history_rates(context, hits) if include_execution_facts else {}
-                entries = [e for e in entries if e["capability_id"] in hits]
-                entries.sort(key=lambda e: (
-                    -scores[e["capability_id"]], -history.get(e["capability_id"], 0.5), e["capability_id"]
-                ))
+                entries = _ranked(entries, "capability_id", scores, lambda e: history.get(e["capability_id"], 0.5))
                 employees = rank_available_employees(term, employees)
         size = min(500, max(1, int(limit)))
         return {
@@ -705,29 +702,9 @@ def discover_capabilities(
         }
 
 
-_ALIASES = (
-    ("商品数量", "商品总数"),
-    ("商品个数", "商品总数"),
-    ("商品总量", "商品总数"),
-    ("市场有多少商品", "市场 商品总数"),
-    ("市场有几个商品", "市场 商品总数"),
-    ("商品有多少", "商品总数"),
-    ("商品有几个", "商品总数"),
-    ("交付情况", "交付统计"),
-    ("客户交付进度", "客户交付"),
-    ("销售单", "销售订单"),
-    ("采购单", "采购订单"),
-    ("存货", "库存"),
-    ("考勤打卡", "考勤"),
-    ("工资条", "薪资"),
-    ("对账单", "对账"),
-    ("售后工单", "售后服务"),
-)
-
-
 @cache
 def _lexicon():
-    return CapabilityLexicon(_DOMAIN_CONCEPTS, _ACTION_CONCEPTS)
+    return CapabilityLexicon()
 
 
 def historical_success_rate(history: dict) -> float:
@@ -744,30 +721,19 @@ def historical_success_rate(history: dict) -> float:
     return 0.5
 
 
-def _normalize(value: str) -> str:
-    text = unicodedata.normalize("NFKC", value).casefold()
-    for source, target in _ALIASES:
-        text = text.replace(source, target)
-    return text.strip()
-
-
 def _lexical_scores(query: str, rows: list[tuple[str, str, str]]) -> list[int]:
-    return _lexicon().scores(
-        _normalize(query)[:200],
-        [(_normalize(name), _normalize(description), _normalize(domain)) for name, description, domain in rows],
-    )
+    # Use the same Unicode database as the host's registered identifiers.
+    def fold(value):
+        return unicodedata.normalize("NFKC", value).casefold()
+
+    return _lexicon().workflow_scores(fold(query), [
+        (fold(name), fold(description), fold(domain)) for name, description, domain in rows
+    ])
 
 
 def capability_search_score(query: str, identity: str, description: str, *, domain: str = "") -> int:
     """Rank a single descriptor with the same vocabulary as bulk discovery."""
     return _lexical_scores(query, [(identity, description, domain)])[0]
-
-
-# Cache immutable descriptor vectors only; never cache task queries or authority.
-_VECTOR_LIMIT = 1024
-_VECTOR_CACHE: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
-_VECTOR_LOCK = Lock()
-_SEMANTIC_MIN = 0.80
 
 
 def _semantic_scores(query: str, descriptors: dict[str, str]) -> dict[str, float]:
@@ -781,43 +747,9 @@ def _semantic_scores(query: str, descriptors: dict[str, str]) -> dict[str, float
         vectors = service.embed_cached_local([query])
         if len(vectors) != 1 or not vectors[0]:
             return {}
-        query_vector = vectors[0]
-        if not all(map(math.isfinite, query_vector)):
-            return {}
-        fingerprint = service.embedding_fingerprint
-        missing: dict[str, str] = {}
-        found: dict[str, list[float]] = {}
-        with _VECTOR_LOCK:
-            for identity, descriptor in descriptors.items():
-                key = (fingerprint, descriptor)
-                vector = _VECTOR_CACHE.get(key)
-                if vector is None:
-                    missing[identity] = descriptor
-                else:
-                    _VECTOR_CACHE.move_to_end(key)
-                    found[identity] = vector
-        pending = list(missing.items())
-        for start in range(0, len(pending), 64):
-            batch = pending[start:start + 64]
-            values = service.embed_cached_local([description for _, description in batch])
-            if len(values) != len(batch):
-                continue
-            with _VECTOR_LOCK:
-                for (identity, descriptor), vector in zip(batch, values):
-                    if len(vector) != len(query_vector) or not all(map(math.isfinite, vector)):
-                        continue
-                    found[identity] = vector
-                    key = (fingerprint, descriptor)
-                    _VECTOR_CACHE[key] = vector
-                    _VECTOR_CACHE.move_to_end(key)
-                while len(_VECTOR_CACHE) > _VECTOR_LIMIT:
-                    _VECTOR_CACHE.popitem(last=False)
-        result = {}
-        for identity, vector in found.items():
-            similarity = cosine_similarity(query_vector, vector)
-            if math.isfinite(similarity) and similarity >= _SEMANTIC_MIN:
-                result[identity] = similarity
-        return result
+        return descriptor_matches(
+            service.embedding_fingerprint, vectors[0], list(descriptors.items()), service.embed_cached_local
+        )
     except RECOVERABLE_ERRORS + (RuntimeError, TypeError, OverflowError):
         return {}
 
@@ -836,12 +768,7 @@ def capability_search_scores(
         identity: f"{identity} {description} {domain}"[:1000]
         for identity, description, domain in rows
     }
-    for identity, similarity in _semantic_scores(query, descriptors).items():
-        old = lexical[identity]
-        if old >= 100:
-            continue
-        semantic = 20 + int(40 * (min(1.0, similarity) - _SEMANTIC_MIN) / (1 - _SEMANTIC_MIN))
-        lexical[identity] = min(99, max(old, semantic) + (8 if old else 0))
+    merge_recall(lexical, _semantic_scores(query, descriptors))
     return lexical
 
 

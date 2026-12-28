@@ -449,7 +449,7 @@ def _resolve_checkout_fields(
     return subject, total_amount, item_id, plan_id, order_kind, wallet_recharge
 
 
-def _checkout_return_url(request, out_trade_no: str) -> str | None:
+def _checkout_return_url(request, out_trade_no: str) -> str:
     """收银台回跳地址（page/wap pay 的 return_url / quit_url）。"""
     origin = (os.environ.get("MODSTORE_PUBLIC_ORIGIN") or "").strip().rstrip("/")
     if not origin:

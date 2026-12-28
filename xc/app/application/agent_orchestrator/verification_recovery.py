@@ -8,9 +8,16 @@ import time
 import uuid
 from collections.abc import Callable
 from functools import partial
+from itertools import tee
 from typing import Any
 
-from xcagi_core import same_planned_call
+from xcagi_core import (
+    execution_outcome,
+    original_receipts_match,
+    result_error,
+    reverification_targets,
+    stopped_queue_matches,
+)
 
 from app.application.agent_orchestrator.result_verification import (
     pending_execution_receipt,
@@ -45,12 +52,18 @@ from app.application.agent_orchestrator.verification_recovery_candidates import 
 from app.application.super_employee import para_recovery
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
 from app.domain.task_lifecycle.results import (
+    execution_result_envelopes,
     execution_result_error,
     execution_result_requires_reconciliation,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _LEASE_SECONDS = 120.0
+_UNRECOVERABLE = {
+    "verification_contract_missing": "原任务没有冻结的核验契约，不能补造核验证据",
+    "verification_step_missing": "原执行回执缺少对应步骤，不能推定成功",
+    "verification_receipt_not_observable": "原任务没有可重新核验的完整成功回执",
+}
 logger = logging.getLogger(__name__)
 
 
@@ -71,10 +84,10 @@ def verification_report(run: AgentRun) -> dict[str, Any]:
 
 def public_verification_report(run: AgentRun) -> dict[str, Any]:
     """Expose the parent's goal verdict without authorizing tool recovery or replay."""
-    if run.metadata.get("runtime_type") != "xiaox" or any(
-        call.metadata.get("verification_contract") for call in run.tool_calls
-    ):
+    if run.metadata.get("runtime_type") != "xiaox":
         return verification_report(run)
+    if any(call.metadata.get("verification_contract") for call in run.tool_calls):
+        return summarize_verification(run)
     unknown = {"status": "not_verified", "accepted": False, "steps": []}
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
     from app.application.agent_runtime.goal_verification_task import verified_goal_checkpoint
@@ -118,18 +131,12 @@ def _read_context(run: AgentRun, current: dict[str, Any] | None) -> dict[str, An
     context = copy.deepcopy(run.metadata.get("runtime_context") or {})
     if current is None:
         return context
-    original_mod = str(
-        (context.get("_mod_authorization") or {}).get("mod_id")
-        or context.get("mod_id")
-        or context.get("active_mod_id")
-        or ""
-    )
-    current_mod = str(
-        (current.get("_mod_authorization") or {}).get("mod_id")
-        or current.get("mod_id")
-        or current.get("active_mod_id")
-        or ""
-    )
+
+    def mod_id(scope):
+        binding = scope.get("_mod_authorization") or {}
+        return str(binding.get("mod_id") or scope.get("mod_id") or scope.get("active_mod_id") or "")
+
+    original_mod, current_mod = mod_id(context), mod_id(current)
     if (
         str(current.get("user_id") or "") != run.user_id
         or str(current.get("tenant_id") or "") != tenant_id_of_run(run)
@@ -187,17 +194,8 @@ def _stopped_queue_proof(
     execution = queue.get(run.run_id)
     if execution is None and optional:
         return None
-    if (
-        execution is None
-        or (execution.run_id, execution.task_id, execution.user_id, execution.tenant_id)
-        != (run.run_id, task_id_of_run(run), run.user_id, tenant_id_of_run(run))
-        or execution.state
-        not in ({"unknown", "failed", "blocked"} if allow_parked else {"unknown", "failed"})
-        or (not allow_parked and execution.last_error_code != "needs_verification")
-        or execution.lease_owner
-        or execution.lease_expires_at
-        or (execution.state == "failed" and not execution.finished_at)
-        or (execution.state in {"unknown", "blocked"} and execution.finished_at)
+    if execution is None or not stopped_queue_matches(
+        execution, (run.run_id, task_id_of_run(run), run.user_id, tenant_id_of_run(run)), allow_parked
     ):
         raise VerificationRecoveryError("执行租约尚未确认终止，不能接管核验")
     return queue, execution
@@ -208,87 +206,87 @@ def _stopped_queue_conditions(execution: Any) -> tuple[Any, ...]:
 
     from app.db.models.agent import AgentTaskExecutionRecord as Record
 
+    def matches(name):
+        column, value = getattr(Record, name), getattr(execution, name)
+        return column == value if value else or_(column.is_(None), column == "")
+
     return (
         Record.run_id == execution.run_id,
         Record.task_id == execution.task_id,
         Record.user_id == execution.user_id,
         Record.tenant_id == execution.tenant_id,
         Record.state == execution.state,
-        Record.last_error_code == execution.last_error_code
-        if execution.last_error_code
-        else or_(Record.last_error_code.is_(None), Record.last_error_code == ""),
+        matches("last_error_code"),
         Record.execution_count == execution.execution_count,
         Record.updated_at == execution.updated_at,
-        Record.finished_at == execution.finished_at
-        if execution.finished_at
-        else or_(Record.finished_at.is_(None), Record.finished_at == ""),
+        matches("finished_at"),
         or_(Record.lease_owner.is_(None), Record.lease_owner == ""),
         or_(Record.lease_expires_at.is_(None), Record.lease_expires_at == ""),
     )
 
 
+def _clean_return(output):
+    if output.get("success") is not True:
+        return False
+    # Reuse the same lazy envelopes without reading beyond an explicit failure.
+    errors, outcomes = tee(execution_result_envelopes(output))
+    return not result_error(errors) and not execution_outcome(outcomes)[3]
+
+
 def _completed_original_receipts(run: AgentRun) -> bool:
-    """A stopped graph can retain a complete return while its readback is unavailable."""
-    latest = {call.step_id: call for call in run.tool_calls}
-    completed = [step for step in run.steps if step.status == "completed"]
-    return bool(
+    return (
         run.status in {"blocked", "failed"}
         and (run.metadata.get("execution") or {}).get("state") != "active"
         and not run.metadata.get("non_retryable")
         and (run.metadata.get("recovery") or {}).get("state") != "manual_reconciliation_required"
-        and completed
-        and all(step.status in {"completed", "skipped"} for step in run.steps)
-        and all(
-            (call := latest.get(step.step_id)) is not None
-            and call.status == "completed"
-            and call.metadata.get("verification_contract")
-            and call.output == step.output
-            and call.output.get("success") is True
-            and not execution_result_error(call.output)
-            and not execution_result_requires_reconciliation(call.output)
-            for step in completed
-        )
+        and original_receipts_match(run, _clean_return)
     )
 
 
-def _can_settle_queue(
-    run: AgentRun, previous: AgentRun, body: dict[str, Any], queue_state: str
-) -> bool:
-    """Every open effect must name a verified original step, never a guessed dispatch."""
+def _models_closed(run):
+    return not any(model_unsettled(run.metadata.get(k) or {}) for k in ("xiaox_runtime", "codex_runtime"))
+
+
+def _settlement_report(run, previous, body, state):
+    """Pin the report checked under the queue fence for the same transaction's digest."""
     from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
 
-    return bool(
+    para = para_recovery.can_settle(run, previous)
+    pending = (previous.metadata.get("recovery") or {}).get("state") == "result_pending"
+    report = None
+    if (
         (
-            (
-                (previous.metadata.get("recovery") or {}).get("state") == "result_pending"
-                and any(pending_execution_receipt(call.output) for call in run.tool_calls)
-            )
-            or para_recovery.can_settle(run, previous)
-            or (queue_state == "unknown" and _completed_original_receipts(previous))
+            (pending and any(pending_execution_receipt(c.output) for c in run.tool_calls))
+            or para
+            or (state == "unknown" and _completed_original_receipts(previous))
         )
         and run.steps
         and not run.metadata.get("reserved_cost_units")
-        and not any(
-            model_unsettled(run.metadata.get(key) or {})
-            for key in ("xiaox_runtime", "codex_runtime")
-        )
-        and verification_report(run).get("accepted") is True
+        and _models_closed(run)
+        and (candidate := verification_report(run)).get("accepted") is True
         and verified_execution_frontier(run)
         and not safe_continuation_error(run)
         and set(body.get("effects") or [])
         <= {step.step_id for step in run.steps if step.status == "completed"}
-    )
+    ):
+        report = candidate
+    elif para:
+        raise VerificationRecoveryError("原执行队列仍有未核对的作用，不能结算")
+    run.metadata["verification_queue_state"] = "blocked" if report else state
+    return report
 
 
-def _settlement_body(body: dict[str, Any], run: AgentRun, state: str, now: str) -> None:
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
+def _settlement_body(body, run, state, now, report):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.control import remember
 
     body["effects"] = []
-    body["verification_receipt_sha256"] = canonical_hash(verification_report(run))
-    remember(
-        body, at=now, source=state, target="blocked", code="result_verified", actor=run.user_id
-    )
+    body["verification_receipt_sha256"] = canonical_digest(report)
+    remember(body, at=now, source=state, target="blocked", code="result_verified", actor=run.user_id)
+
+
+def _settled(row, now):
+    row.state, row.last_error_code, row.updated_at = "blocked", "result_verified", now
 
 
 def _save_observation(
@@ -319,13 +317,10 @@ def _save_observation(
                 body = book.get("agent", execution.tenant_id, execution.run_id, strict=True)
             except TaskLifecycleError:
                 return False
-            settle = _can_settle_queue(run, previous, body, execution.state)
-            if para_recovery.can_settle(run, previous) and not settle:
-                raise VerificationRecoveryError("原执行队列仍有未核对的作用，不能结算")
-            run.metadata["verification_queue_state"] = "blocked" if settle else execution.state
+            report = _settlement_report(run, previous, body, execution.state)
             if not repository.save_if_unchanged_in_session(db, run, previous):
                 return False
-            if settle:
+            if report:
                 now = utc_now_iso()
                 if (
                     query.update(
@@ -339,43 +334,28 @@ def _save_observation(
                     != 1
                 ):
                     raise VerificationRecoveryError("核验期间原执行队列已变化")
-                _settlement_body(body, run, execution.state, now)
+                _settlement_body(body, run, execution.state, now, report)
                 book.put("agent", execution.tenant_id, execution.run_id, body)
         # The transaction has committed. Preserve every other original field;
         # a fresh read here could accidentally adopt a competing worker's result.
-        if settle:
-            execution.state, execution.last_error_code, execution.updated_at = (
-                "blocked",
-                "result_verified",
-                now,
-            )
+        if report:
+            _settled(execution, now)
         return True
     with queue._lock:
         latest = queue.get(previous.run_id)
         if latest is None or latest.to_dict() != execution.to_dict():
             return False
         body = queue._book.get("agent", execution.tenant_id, execution.run_id)
-        settle = _can_settle_queue(run, previous, body, execution.state)
-        if para_recovery.can_settle(run, previous) and not settle:
-            raise VerificationRecoveryError("原执行队列仍有未核对的作用，不能结算")
-        run.metadata["verification_queue_state"] = "blocked" if settle else execution.state
+        report = _settlement_report(run, previous, body, execution.state)
         if not repository.save_if_unchanged(run, previous):
             return False
-        if settle:
+        if report:
             now = utc_now_iso()
-            latest.state, latest.last_error_code, latest.updated_at = (
-                "blocked",
-                "result_verified",
-                now,
-            )
+            _settled(latest, now)
             queue._rows[latest.run_id] = copy.deepcopy(latest)
-            _settlement_body(body, run, execution.state, now)
+            _settlement_body(body, run, execution.state, now, report)
             queue._book.put("agent", execution.tenant_id, execution.run_id, body)
-            execution.state, execution.last_error_code, execution.updated_at = (
-                "blocked",
-                "result_verified",
-                now,
-            )
+            _settled(execution, now)
         return True
 
 
@@ -399,64 +379,25 @@ def reverify_run(
         raise VerificationRecoveryError("只有已停止的失败或待核验任务可以重新核验")
     context = _read_context(previous, runtime_context)
     run = copy.deepcopy(previous)
-    steps = {step.step_id: step for step in run.steps}
-    latest = {call.step_id: call for call in run.tool_calls}
-    contracted = [call for call in latest.values() if call.metadata.get("verification_contract")]
-    if not contracted:
-        raise VerificationRecoveryError(
-            "原任务没有冻结的核验契约，不能补造核验证据", code="verification_contract_missing"
-        )
-    if any(call.step_id not in steps for call in contracted):
-        raise VerificationRecoveryError(
-            "原执行回执缺少对应步骤，不能推定成功", code="verification_step_missing"
-        )
-    # Independent parallel steps may have failed while another completed action
-    # awaits readback. Keep failed/unknown receipts intact; observing the completed
-    # action must not require replaying or accepting those other steps.
     from app.application.agent_orchestrator.verification_cognition import plan_admission_receipt
     from app.application.agent_orchestrator.verification_kellai import can_observe_kellai_delivery
 
-    calls = [
-        call
-        for call in contracted
-        if (
-            steps[call.step_id].status == call.status == "completed"
-            and (
-                pending_execution_receipt(call.output)
-                or (call.output.get("success") is True and not execution_result_error(call.output))
-                or (
-                    call.output.get("success") is True
-                    and (call.tool_id, call.action) == ("enterprise_cognition", "plan")
-                    and plan_admission_receipt(call.output)
-                )
-            )
-        )
-        or can_observe_kellai_delivery(run, steps[call.step_id], call)
-        or para_recovery.pending_original(steps[call.step_id], call)
-    ]
-    if not calls:
-        raise VerificationRecoveryError(
-            "原任务没有可重新核验的完整成功回执", code="verification_receipt_not_observable"
-        )
-    unknown_delivery = any(
-        can_observe_kellai_delivery(run, steps[call.step_id], call)
-        or para_recovery.pending_original(steps[call.step_id], call)
-        for call in calls
+    targets, kind = reverification_targets(
+        run, pending_execution_receipt, execution_result_error, plan_admission_receipt,
+        can_observe_kellai_delivery, para_recovery.pending_original,
     )
-    proof = (
-        _stopped_queue_proof(
-            repository,
-            previous,
-            allow_parked=require_stopped_queue or unknown_delivery or previous.status == "unknown",
-        )
-        if require_stopped_queue
-        or unknown_delivery
+    if not targets:
+        code = kind or "verification_receipt_not_observable"
+        raise VerificationRecoveryError(_UNRECOVERABLE[code], code=code)
+    parked = require_stopped_queue or kind == "delivery" or previous.status == "unknown"
+    proof = None
+    if (
+        parked or previous.status == "running"
         or previous.metadata.get("verification_queue_state") == "unknown"
-        or previous.status in {"running", "unknown"}
         or (previous.metadata.get("execution") or {}).get("state") == "active"
-        else None
-    )
-    if proof is None and any(pending_execution_receipt(call.output) for call in calls):
+    ):
+        proof = _stopped_queue_proof(repository, previous, allow_parked=parked)
+    elif kind == "pending":
         proof = _stopped_queue_proof(repository, previous, optional=True)
     if proof is None and _completed_original_receipts(previous):
         # Queue and run must be fenced together even when the writer returned
@@ -468,8 +409,7 @@ def reverify_run(
         # Carry the observer's original generation through the read and its CAS.
         # Only _save_observation may advance it after committing our own writes.
         proof = proof[0], expected_execution
-    for call in calls:
-        step = steps[call.step_id]
+    for step, call in targets:
         verify_step_result(
             run=run,
             step=step,
@@ -497,13 +437,10 @@ def reverify_run(
     report = verification_report(run)
     if (
         report.get("accepted") is True
-        and any(pending_execution_receipt(call.output) for call in calls)
+        and any(pending_execution_receipt(call.output) for _, call in targets)
         and verified_execution_frontier(run)
         and not run.metadata.get("reserved_cost_units")
-        and not any(
-            model_unsettled(run.metadata.get(key) or {})
-            for key in ("xiaox_runtime", "codex_runtime")
-        )
+        and _models_closed(run)
         and (run.metadata.get("recovery") or {}).get("state") == "result_pending"
     ):
         # Only the original accepted effects are settled. Their immutable raw
@@ -525,7 +462,7 @@ def reverify_run(
         {
             "status": report["status"],
             "accepted": report["accepted"],
-            "call_ids": [call.call_id for call in calls],
+            "call_ids": [call.call_id for _, call in targets],
         },
     )
     if not _save_observation(repository, run, previous, proof):
@@ -578,40 +515,16 @@ def verification_can_finalize(run: AgentRun) -> bool:
     )
 
 
-def checkpoint_readback_source(run: AgentRun) -> str:
-    """Identify an original read checkpoint, never permission to retry an action."""
-    from app.application.agent_orchestrator.result_verification import _binding_valid
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.application.workflow.workflow_types import (
-        plan_from_dict,
-        run_checkpoint_thread,
-        validate_plan_graph,
-    )
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
-    from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS, budget_exceeded_payload
+def _checkpoint_allowed(run, plan):
+    from app.application.workflow.workflow_types import run_checkpoint_thread
+    from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
-    plan = plan_from_dict(run.metadata.get("plan"))
-    completed = [step for step in run.steps if step.status == "completed"]
-    pending = [step for step in run.steps if step.status == "pending"]
-    context = run.metadata.get("runtime_context") or {}
     checkpoint = run.metadata.get("checkpoint") or {}
-    calls = {call.step_id: call for call in run.tool_calls}
     if (
-        plan is None
-        or validate_plan_graph(plan)
-        or plan.plan_id != run.plan_id
-        or not completed
-        or not pending
-        or len(completed) + len(pending) != len(run.steps)
-        or len(calls) != len(run.tool_calls)
-        or set(calls) != {step.step_id for step in completed}
-        or run.metadata.get("non_retryable")
+        run.metadata.get("non_retryable")
         or run.metadata.get("reserved_cost_units")
         or budget_exceeded_payload(run) is not None
-        or any(
-            model_unsettled(run.metadata.get(key) or {})
-            for key in ("xiaox_runtime", "codex_runtime")
-        )
+        or not _models_closed(run)
         or str(run.metadata.get("trace_mode") or "").startswith("legacy_planner_run")
         or (run.metadata.get("control") or {}).get("state") in {"paused", "cancelled"}
         or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
@@ -620,51 +533,32 @@ def checkpoint_readback_source(run: AgentRun) -> str:
         or checkpoint.get("backend") != "langgraph"
         or checkpoint.get("schema_version") != 1
     ):
-        return ""
+        return False
     try:
-        expected_threads = {
-            run_checkpoint_thread(run, plan, parallel=False),
-            run_checkpoint_thread(run, plan, parallel=True),
-        }
+        threads = {run_checkpoint_thread(run, plan, parallel=mode) for mode in (False, True)}
     except ValueError:
+        return False
+    return checkpoint.get("thread_id") in threads
+
+
+def checkpoint_readback_source(run: AgentRun) -> str:
+    """Identify an original read checkpoint, never permission to retry an action."""
+    from app.application.agent_orchestrator.result_verification import _binding_valid
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
+    from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS
+
+    plan = plan_from_dict(run.metadata.get("plan"))
+    if plan is None or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
         return ""
-    if checkpoint.get("thread_id") not in expected_threads:
-        return ""
-    steps = {step.node_id: step for step in run.steps}
-    if len(steps) != len(run.steps) or set(steps) != {node.node_id for node in plan.nodes}:
-        return ""
-    for node in plan.nodes:
-        step = steps[node.node_id]
-        spec = get_tool_action_spec(step.tool_id, step.action)
-        if (
-            not same_planned_call(node, step)
-            or spec is None
-            or not (spec.read_only and spec.idempotent and step.idempotent and node.idempotent)
-            or not (spec.risk == step.risk == node.risk == "low")
-        ):
-            return ""
-    if any(
-        step.attempt_count
-        or step.started_at
-        or step.finished_at
-        or step.output
-        or step.error
-        or step.repair_history
-        for step in pending
-    ) or any(
-        calls[step.step_id].status != "completed"
-        or calls[step.step_id].output.get("success") is not True
-        or execution_result_error(calls[step.step_id].output)
-        or execution_result_requires_reconciliation(calls[step.step_id].output)
-        or not _binding_valid(
-            run,
-            step,
-            calls[step.step_id],
-            context,
-            calls[step.step_id].metadata.get("verification_contract"),
-        )
-        for step in completed
-    ):
+    context = run.metadata.get("runtime_context") or {}
+
+    def bound(run, step, call, contract):
+        return _binding_valid(run, step, call, context, contract)
+
+    checks = (plan, _checkpoint_allowed, get_tool_action_spec, bound)
+    if not original_receipts_match(run, _clean_return, checks):
         return ""
     # Observation metadata can advance; original receipts, plan, scope and all
     # original budget ceilings cannot. This is a fence over SQL, not another store.
@@ -790,14 +684,12 @@ def recover_stopped_verification(
                 if run is None:
                     return None
                 report = verification_report(run)
-                result = {
-                    "status": "observed" if report.get("accepted") else "pending",
-                    "reason_code": "verified_receipts_only"
-                    if report.get("accepted")
-                    else "evidence_pending",
-                }
                 if _observed(report):
                     result = {"status": "observed", "reason_code": "original_receipts_observed"}
+                elif report.get("accepted"):
+                    result = {"status": "observed", "reason_code": "verified_receipts_only"}
+                else:
+                    result = {"status": "pending", "reason_code": "evidence_pending"}
                 resume_checkpoint = verification_can_resume_checkpoint(run)
                 if (
                     (run.metadata.get("interrupted") or {}).get("checkpoint_readback_sha256")
@@ -831,16 +723,7 @@ def recover_stopped_verification(
                         result["reason_code"] = "verification_finalization_denied"
             except VerificationRecoveryError as exc:
                 result = {
-                    "status": (
-                        "not_recoverable"
-                        if exc.code
-                        in {
-                            "verification_contract_missing",
-                            "verification_step_missing",
-                            "verification_receipt_not_observable",
-                        }
-                        else "pending"
-                    ),
+                    "status": "not_recoverable" if exc.code in _UNRECOVERABLE else "pending",
                     "reason_code": exc.code,
                 }
         current = repository.get(run_id)

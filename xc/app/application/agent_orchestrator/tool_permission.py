@@ -23,17 +23,24 @@ from xcagi_core import (
     TOOL_CONTROL_FIELDS,
     employee_tool_denial,
     execution_scope_matches,
+    expired_lease_claim,
+    memory_owner_matches,
     replay_scope_denial,
     replay_scope_fields,
     retained_tool_result,
     review_duty_denial,
+    reviewed_query_policy,
     tool_approval_review,
     tool_context_fields,
     tool_effect_summary,
     tool_http_error,
     tool_session_granted,
+    tool_turn_context,
 )
 from xcagi_core import redact as redact
+from xcagi_core import (
+    reject_empty_business_result as reject_empty_business_result,
+)
 
 from app.application.agent_orchestrator.run_audit_scope import (
     attach_child_result as attach_child_result,
@@ -97,40 +104,28 @@ def _denial(
     execution_state: str = "",
 ) -> dict[str, Any]:
     user_id = str(context.get("user_id") or "")
-    task_id = str(context.get("task_id") or context.get("run_id") or "")
-    audit = {
+    identity = {
         "reason": reason,
         "user_id": user_id,
         "tool_id": tool_id,
-        "task_id": task_id,
-        "tenant_id": str(context.get("tenant_id") or ""),
+        "task_id": str(context.get("task_id") or context.get("run_id") or ""),
         "action": action,
-        "execution_state": execution_state,
     }
-    try:
-        from app.utils.logging.audit_logger import audit_log
+    audit = {**identity, "tenant_id": str(context.get("tenant_id") or ""), "execution_state": execution_state}
+    if not _CATALOG_LISTING.get():
+        try:
+            from app.utils.logging.audit_logger import audit_log
 
-        if not _CATALOG_LISTING.get():
-            audit_log(
-                event_type,
-                user_id=user_id or None,
-                success=False,
-                severity="warning",
-                details=audit,
-            )
-    except RECOVERABLE_ERRORS:
-        pass
+            audit_log(event_type, user_id=user_id or None, success=False, severity="warning", details=audit)
+        except RECOVERABLE_ERRORS:
+            pass
     return {
         "success": False,
         "error_code": code,
         "outcome": "denied",
         "retryable": False,
         "message": message,
-        "tool_id": tool_id,
-        "action": action,
-        "reason": reason,
-        "user_id": user_id,
-        "task_id": task_id,
+        **identity,
         "audit": audit,
     }
 
@@ -265,49 +260,37 @@ def actor_tool_denial(
     if str(tool_id) == "catalog_products_v1" or not bound:
         return None
     from app.domain.shared_services.auth_service import get_auth_service
-    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
+    from app.infrastructure.auth import agent_mod_scope
 
     try:
-        actor = resolved_actor if resolved_actor is not None else _bound_actor(ctx)
+        actor = resolved_actor if resolved_actor is not None else agent_mod_scope._bound_actor(ctx)
+        grant = None
         if tool_id == "business_db" and action in {"read", "write"}:
             tenant = getattr(actor, "tenant_id", None)
             if type(tenant) is not int or tenant <= 0:
                 return deny("owned_tenant_required", "业务读写需要已认证企业归属")
-            if action == "read" and (params or {}).get("entity") == "products":
-                from fastapi import HTTPException
-
-                from app.infrastructure.auth.business_scope_gate import (
-                    check_owned_business_permission,
-                )
-
-                try:
-                    check_owned_business_permission(actor, "product.view")
-                except HTTPException as exc:
-                    return deny("owned_business_permission_denied", str(exc.detail))
-        if spec.policy.get("data_scope") == "legacy_global":
+            if action == "read":
+                _, grant, _ = reviewed_query_policy(tool_id, action, (params or {}).get("entity") == "products")
+        legacy = spec.policy.get("data_scope") == "legacy_global"
+        if grant is not None or legacy:
             from fastapi import HTTPException
 
-            from app.infrastructure.auth.business_scope_gate import (
-                check_legacy_business_user_permission,
-            )
+            from app.infrastructure.auth import business_scope_gate
 
             try:
-                check_legacy_business_user_permission(actor, spec.permission)
+                if grant is not None:
+                    reason = "owned_business_permission_denied"
+                    business_scope_gate.check_owned_business_permission(actor, grant)
+                if legacy:
+                    reason = "legacy_store_not_scoped"
+                    business_scope_gate.check_legacy_business_user_permission(actor, spec.permission)
             except HTTPException as exc:
-                return deny("legacy_store_not_scoped", str(exc.detail))
+                return deny(reason, str(exc.detail))
         if tool_id == "memory_v2":
-            aliases = {str(actor.id)}
-            if not str(actor.username).isdecimal():
-                aliases.add(str(actor.username))
-            target = str(
-                (params or {}).get("user_id")
-                or (params or {}).get("userId")
-                or ctx.get("user_id")
-                or ""
-            )
-            if target not in aliases:
+            data = params or {}
+            target = data.get("user_id") or data.get("userId") or ctx.get("user_id") or ""
+            if not memory_owner_matches(actor, [str(target)]):
                 return deny("memory_owner_mismatch", "只能操作当前账户的记忆")
-        from app.infrastructure.auth.agent_mod_scope import primary_admin
 
         local_overview = False
         if tool_id in {"market", "delivery"} and action == "overview" and spec.read_only:
@@ -320,7 +303,7 @@ def actor_tool_denial(
 
             return permits_admin_action(ctx["_actor_authorization"], action)
 
-        if tool_session_granted(ctx, tool_id, actor, local_overview, primary_admin, desktop_consent):
+        if tool_session_granted(ctx, tool_id, actor, local_overview, agent_mod_scope.primary_admin, desktop_consent):
             return None
         permission = spec.permission
         if (tool_id, action) == ("business_db", "read"):
@@ -336,7 +319,7 @@ def actor_tool_denial(
             allowed = get_auth_service().has_permission(actor, permission)
         if not allowed:
             return deny("permission_denied", "权限不足，已拒绝执行工具", contract=spec)
-    except AgentModAuthorizationError:
+    except agent_mod_scope.AgentModAuthorizationError:
         return deny(
             "actor_binding_rejected",
             "工具任务需要有效的身份授权，请重新登录或授权",
@@ -921,21 +904,6 @@ def _lease_claim_marker(claim: tuple[str, str, int], kind: str) -> str:
     return f"{kind}-lease-v1:{canonical_hash(run_id)}:{generation}:{canonical_hash(owner_id)}:"
 
 
-def _expired_lease_claim(owner: str, claim: tuple[str, str, int], kind: str) -> bool:
-    parts = owner.split(":")
-    expected = _lease_claim_marker(claim, kind).split(":")
-    if len(parts) == 6 and parts[1].endswith("-lease-v1"):
-        return (
-            parts[1] == expected[0]
-            and parts[2] == expected[1]
-            and parts[3].isdigit()
-            and int(parts[3]) < claim[2]
-        )
-    # Existing claims predate queue-generation markers. Only proven process
-    # death can release a legacy read, never a live/unknown owner or any write.
-    return kind == "read" and _owner_liveness(owner) == "dead"
-
-
 def _begin_idempotent_replay(
     context: dict[str, Any],
     tool_id: str,
@@ -1001,7 +969,9 @@ def _begin_idempotent_replay(
         return refuse("idempotency_outcome_unknown", unresolved, uncertain=True)
 
     previous = str(current.get("owner") or "")
-    if lease_claim is not None and _expired_lease_claim(previous, lease_claim, claim_kind):
+    if lease_claim is not None and expired_lease_claim(
+        previous, receipt_marker, lease_claim[2], _owner_liveness
+    ):
         # The worker still holds the queue generation lock across this CAS.
         if _replace_dead_claim(key, str(current["owner"]), fingerprint, owner, effect_kind):
             return acquired(owner)
@@ -1084,26 +1054,6 @@ def classify_http_status(status: int) -> dict[str, Any]:
     return {"success": False, "error_code": code, "retryable": retryable}
 
 
-def reject_empty_business_result(result: dict[str, Any], *, action: str) -> dict[str, Any] | None:
-    """Null, blank, and empty mutation payloads are not a successful business result."""
-    if result.get("success") is not True:
-        return None
-    field = "data" if "data" in result else "result"
-    if field not in result:
-        return None
-    payload = result.get(field)
-    empty_list = payload == [] and action not in {"read", "query", "list", "ledger_query", "exists"}
-    if payload is None or payload == "" or empty_list:
-        return {
-            **result,
-            "success": False,
-            "error_code": "empty_business_result",
-            "retryable": False,
-            "message": "空结果不能当作业务成功",
-        }
-    return None
-
-
 def seal_server_context(context: dict[str, Any] | None) -> dict[str, Any]:
     """Drop client control fields. Server identity and tenant stay as already bound."""
     from app.infrastructure.workspace import workspace_root
@@ -1117,31 +1067,8 @@ def seal_server_context(context: dict[str, Any] | None) -> dict[str, Any]:
 
 def merge_turn_context(server: dict[str, Any], turn: dict[str, Any] | None) -> dict[str, Any]:
     """Untrusted documents, mail, and tool text stay data and cannot change authority."""
-    merged = dict(server or {})
-    untrusted: list[dict[str, str]] = [
-        item for item in list(merged.get("untrusted_sources") or []) if isinstance(item, dict)
-    ]
     updates = turn if type(turn) is dict else dict(turn or {})
-    for key, value in tool_context_fields(updates, _TURN_DROP).items():
-        if key == "untrusted_sources" and isinstance(value, list):
-            untrusted.extend(
-                {
-                    "source": str(item.get("source") or "unknown")[:40],
-                    "text": str(item.get("text") or "")[:4000],
-                }
-                for item in value if isinstance(item, dict)
-            )
-            continue
-        if key in {"message", "document", "knowledge", "email", "excel", "ticket"}:
-            untrusted.append({"source": key, "text": str(value)[:4000]})
-            continue
-        merged[key] = value
-    merged["untrusted_sources"] = untrusted
-    merged["context_summary"] = {
-        "system": str(merged.get("system_instruction") or ""),
-        "data": untrusted,
-    }
-    return merged
+    return tool_turn_context(dict(server or {}), updates, _TURN_DROP)
 
 
 def absorb_tool_output(context: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]:

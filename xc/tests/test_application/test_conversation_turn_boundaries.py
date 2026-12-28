@@ -11,18 +11,26 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from app.application.agent_runtime.chat import runtime_chat_payload
 from app.application.ai_chat import dialogue_memory as memory
 from app.application.ai_chat.compat import entry as compat
 from app.application.ai_chat.compat.models import XcagiCompatChatBody
-from app.application.ai_chat.conversation_history import persist_chat_turn, retry_stored_chat_turn
+from app.application.ai_chat.conversation_history import (
+    persist_chat_turn,
+    reconcile_queued_chat_reply,
+    retry_stored_chat_turn,
+)
 from app.application.task_conversation_store import task_conversation_store as store
 from app.db.models import AIConversation, AIConversationSession
 from app.domain.shared_services.conversation_service import ConversationRevisionError
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
-from tests.test_application.test_task_conversation_store import store as history_store
+from tests.test_application import test_task_conversation_store
+
+history_store = test_task_conversation_store.store
 
 
 @pytest.fixture
@@ -202,27 +210,40 @@ def test_missing_epoch_cannot_default_to_unfenced_sql(runtime):
     assert _rows(runtime) == []
 
 
-@pytest.mark.parametrize("settled_by", ["worker", "ack", "history", "withdrawn"])
-def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, settled_by):
+def _queued_turn(actor, run_id):
     from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_runtime.chat import runtime_chat_payload
-    from app.application.ai_chat.chat_evidence import _prepare_history
-    from app.application.ai_chat.conversation_history import reconcile_queued_chat_reply
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    body = compat._prepare_compat_chat_body(actor.request, _body())
+    turn = body.context["turn_id"]
+    owner = str(actor.user_id)
+    key = canonical_digest({"turn_id": turn, "owner": owner})
+    run = AgentRun(user_id=owner, message=body.message, run_id=run_id)
+    run.metadata.update(
+        runtime_context=body.context,
+        runtime_type="xiaox",
+        runtime_requests={key: {"state": "queued", "turn_id": turn}},
+    )
+    return body, run, key
+
+
+def _turn_history(actor, turn):
     from app.infrastructure.tenant_scope import tenant_scope
 
-    body = compat._prepare_compat_chat_body(runtime.actor.request, _body())
+    with tenant_scope(actor.tenant_id):
+        return store.get_history(
+            session_id="boundary-session", user_id=actor.user_id, turn_id=turn
+        )
+
+
+@pytest.mark.parametrize("settled_by", ["worker", "ack", "history", "withdrawn"])
+def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, settled_by):
+    from app.application.ai_chat.chat_evidence import _prepare_history
+
+    body, run, request_key = _queued_turn(runtime.actor, "queued-run")
     context = body.context
     turn = context["turn_id"]
-    owner = str(runtime.actor.user_id)
-    request_key = canonical_digest({"turn_id": turn, "owner": owner})
-    run = AgentRun(user_id=owner, message=body.message, run_id="queued-run")
-    receipt = {"state": "queued", "turn_id": turn}
-    run.metadata.update(
-        runtime_context=context,
-        runtime_type="xiaox",
-        runtime_requests={request_key: receipt},
-    )
+    owner = run.user_id
+    receipt = run.metadata["runtime_requests"][request_key]
     run.final_output["xiaox_result"] = {"ok": True, "output": "其他轮次的结果"}
     repository = runtime.compiled.repository
     queued = runtime_chat_payload(
@@ -270,10 +291,7 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
             {**context, "_conversation_revision": 1}, turn, run.run_id
         )
         assert reconcile_queued_chat_reply(context, turn, run.run_id)
-    with tenant_scope(runtime.actor.tenant_id):
-        history = store.get_history(
-            session_id="boundary-session", user_id=runtime.actor.user_id, turn_id=turn
-        )
+    history = _turn_history(runtime.actor, turn)
     assert _rows(runtime) == [("user", body.message), ("assistant", "本轮结果")]
     assert history["message_count"] == 2
     assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
@@ -286,29 +304,13 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
 
 @pytest.mark.parametrize("settlement", ["retry", "historical"])
 def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch, settlement):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_runtime.chat import runtime_chat_payload
-    from app.application.ai_chat.conversation_history import (
-        persist_chat_turn,
-        reconcile_queued_chat_reply,
-    )
     from app.db.models.agent import AgentRunRecord
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-    from app.infrastructure.tenant_scope import tenant_scope
 
-    body = compat._prepare_compat_chat_body(runtime.actor.request, _body())
+    body, run, original_key = _queued_turn(runtime.actor, "retry-run")
     context = body.context
     turn = context["turn_id"]
-    owner = str(runtime.actor.user_id)
-    run = AgentRun(user_id=owner, message=body.message, run_id="retry-run")
-    original_key = canonical_digest({"turn_id": turn, "owner": owner})
-    original = {"state": "queued", "turn_id": turn}
-    run.metadata.update(
-        runtime_context=context,
-        runtime_type="xiaox",
-        runtime_requests={original_key: original},
-        _xiaox_input_data={"attachment_upload_ids": ["owned-file"]},
-    )
+    owner = run.user_id
+    run.metadata["_xiaox_input_data"] = {"attachment_upload_ids": ["owned-file"]}
     repository = runtime.compiled.repository
     repository.save(run)
     queued = runtime_chat_payload(
@@ -397,10 +399,7 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch, sett
     }
     assert persisted.final_output["xiaox_result"] == latest
     committed = persisted.to_dict()
-    with tenant_scope(runtime.actor.tenant_id):
-        history = store.get_history(
-            session_id="boundary-session", user_id=runtime.actor.user_id, turn_id=turn
-        )
+    history = _turn_history(runtime.actor, turn)
     assert _rows(runtime) == [("user", body.message), ("assistant", "校验后的答复")]
     assert history["message_count"] == 2
     assert history["turn_receipt"]["status"] == "completed"
@@ -752,8 +751,8 @@ def test_runtime_error_keeps_original_failure_and_turn_observation(
     '{broken',
 ], ids=["deeply-nested", "invalid-json"])
 def test_chat_evidence_isolates_damaged_history_metadata(history_store, raw):
-    from app.application.ai_chat.chat_evidence import prepare_chat_evidence
     from app.application import task_conversation_store
+    from app.application.ai_chat.chat_evidence import prepare_chat_evidence
     from app.domain.shared_services.conversation_service import read_chat_metadata
 
     scope = {"session_id": "damaged-history", "user_id": 41}

@@ -17,13 +17,11 @@ const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
 // Reuse the pinned SRT CLI for a single product-owned entry. No command, policy
 // or network allowance is accepted from the replay's model/package payload.
 export function replaySpec({ directory, python }, env = process.env) {
-  const runtime = pinnedPackage(env.PROMPTFOO_SANDBOX_ENTRY,
-    '@anthropic-ai/sandbox-runtime', '0.0.83');
-  if (!['cli.js', 'index.js'].some(name => runtime.path === join(runtime.root, 'dist', name))) {
-    throw new Error('training_replay_runtime_required');
-  }
-  runtime.path = realpathSync(join(runtime.root, 'dist/cli.js'));
-  if (runtime.path !== join(runtime.root, 'dist/cli.js')) throw new Error('training_replay_runtime_required');
+  const runtime = pinnedPackage(env.PROMPTFOO_SANDBOX_ENTRY, '@anthropic-ai/sandbox-runtime');
+  const cli = join(runtime.root, 'dist/cli.js');
+  if (![cli, join(runtime.root, 'dist/index.js')].includes(runtime.path)
+      || realpathSync(cli) !== cli) throw new Error('training_replay_runtime_required');
+  runtime.path = cli;
   const root = realpathSync(directory);
   if (!python || !statSync(python).isFile() || !statSync(root).isDirectory() || root === dirname(root)) {
     throw new Error('training_replay_runtime_required');
@@ -138,20 +136,22 @@ async function runReplaySandbox(options) {
   await import(pathToFileURL(spec.runtime.path));
 }
 
-function pinnedPackage(executable, name, version) {
+function pinnedPackage(executable, name) {
+  const pins = new URL('./capability_trainer_deps/package.json', import.meta.url);
+  const version = JSON.parse(readFileSync(pins, 'utf8')).dependencies[name];
   const path = realpathSync(executable || '');
   for (let directory = dirname(path); directory !== dirname(directory); directory = dirname(directory)) {
     const manifest = join(directory, 'package.json');
     if (!existsSync(manifest)) continue;
     const value = JSON.parse(readFileSync(manifest, 'utf8'));
-    if (value.name === name && value.version === version) return { root: directory, path };
+    if (version && value.name === name && value.version === version) return { root: directory, path };
   }
   throw new Error('training_runtime_version_mismatch');
 }
 
 export function trainerSpec({ config, output }, env = process.env) {
-  const cli = pinnedPackage(env.PROMPTFOO_CLI, 'promptfoo', '0.126.0');
-  const runtime = pinnedPackage(env.PROMPTFOO_SANDBOX_ENTRY, '@anthropic-ai/sandbox-runtime', '0.0.83');
+  const cli = pinnedPackage(env.PROMPTFOO_CLI, 'promptfoo');
+  const runtime = pinnedPackage(env.PROMPTFOO_SANDBOX_ENTRY, '@anthropic-ai/sandbox-runtime');
   const endpoint = new URL(env.XCAGI_LLM_BASE_URL || '');
   const model = env.XCAGI_LLM_MODEL?.trim();
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search

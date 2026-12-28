@@ -13,6 +13,7 @@ from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.db.db_base import Base
+from app.desktop_runtime.desktop_runtime_paths import is_desktop_mode as _sqlite_desktop_mode
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -139,15 +140,6 @@ def _get_database_url(db_path: str | None = None) -> str:
         return _database_url_for_active_mod(env_url)
     # 无 DATABASE_URL 时与 Config 一致：默认本机 PostgreSQL（请在 .env 中设置 DATABASE_URL 或使用 SQLite URL）。
     return _database_url_for_active_mod(_DEFAULT_DATABASE_URL)
-
-
-def _sqlite_desktop_mode() -> bool:
-    return (os.environ.get("XCAGI_DESKTOP_MODE") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
 
 
 def _create_engine_for_url(url: str):

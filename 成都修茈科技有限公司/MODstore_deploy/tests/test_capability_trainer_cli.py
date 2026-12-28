@@ -19,6 +19,36 @@ FIXTURE = Path(__file__).parent / "fixtures" / "promptfoo-0.126.0"
 RESULT_SHA256 = "9cbc0c0327376ebeb03112aab6c76b4605399efb97751d45c0dbead0d69e4844"
 
 
+def test_trainer_matches_locked_cli_and_rejects_previous_engine(tmp_path):
+    deps = (
+        Path(__file__).resolve().parents[3]
+        / "xc/scripts/autonomy/runtime_tools/capability_trainer_deps"
+    )
+    manifest = json.loads((deps / "package.json").read_bytes())
+    packages = json.loads((deps / "package-lock.json").read_bytes())["packages"]
+    assert manifest["dependencies"]["promptfoo"] == trainer.PROMPTFOO_VERSION
+    assert packages[""]["dependencies"]["promptfoo"] == trainer.PROMPTFOO_VERSION
+    assert packages["node_modules/promptfoo"]["version"] == trainer.PROMPTFOO_VERSION
+
+    shutil.copytree(FIXTURE, tmp_path, dirs_exist_ok=True)
+    bundle_path = tmp_path / "training-bundle.json"
+    result = tmp_path / "actual-promptfoo-result.json"
+    with pytest.raises(ValueError, match="training_bundle_schema_mismatch"):
+        trainer.seal_evaluation(bundle_path, result)
+    bundle = json.loads(bundle_path.read_bytes())
+    bundle["engine"] = f"promptfoo@{trainer.PROMPTFOO_VERSION}"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    with pytest.raises(ValueError, match="training_engine_version_unverified"):
+        trainer.seal_evaluation(bundle_path, result)
+
+
+@pytest.fixture
+def captured_engine(monkeypatch):
+    # Replay the immutable 0.126.0 capture under its original pin only.
+    monkeypatch.setattr(trainer, "PROMPTFOO_VERSION", "0.126.0")
+
+
+@pytest.mark.usefixtures("captured_engine")
 def test_captured_real_cli_output_seals_without_installing_node():
     output = FIXTURE / "actual-promptfoo-result.json"
     assert trainer._file_hash(output) == RESULT_SHA256
@@ -48,6 +78,7 @@ def test_captured_real_cli_output_seals_without_installing_node():
     assert evidence["results_sha256"] == RESULT_SHA256
 
 
+@pytest.mark.usefixtures("captured_engine")
 @pytest.mark.parametrize("name", ["baseline", "candidate", "config", "tests"])
 def test_captured_bundle_rejects_changed_input_bytes(tmp_path, name):
     shutil.copytree(FIXTURE, tmp_path, dirs_exist_ok=True)
@@ -59,6 +90,7 @@ def test_captured_bundle_rejects_changed_input_bytes(tmp_path, name):
         trainer.seal_evaluation(bundle_path, tmp_path / "actual-promptfoo-result.json")
 
 
+@pytest.mark.usefixtures("captured_engine")
 @pytest.mark.parametrize("field", ["prompt_sha256", "case_sha256"])
 def test_captured_bundle_rejects_inconsistent_metadata_hashes(tmp_path, field):
     shutil.copytree(FIXTURE, tmp_path, dirs_exist_ok=True)
@@ -77,7 +109,7 @@ def test_captured_bundle_rejects_inconsistent_metadata_hashes(tmp_path, field):
 def test_real_promptfoo_cli_seals_paired_results_without_model_credentials(tmp_path, monkeypatch):
     cli = os.environ.get("PROMPTFOO_CLI") or shutil.which("promptfoo")
     if not cli:
-        pytest.skip("install promptfoo@0.126.0 and set PROMPTFOO_CLI to exercise its real output")
+        pytest.skip(f"install promptfoo@{trainer.PROMPTFOO_VERSION} and set PROMPTFOO_CLI")
     monkeypatch.setenv("XCAGI_LLM_MODEL", "unused-fixture")
     monkeypatch.setenv("XCAGI_LLM_BASE_URL", "https://unused.invalid/v1")
     control, candidate = "BASELINE_ONLY\r\n---\r\n", "CANDIDATE_PASS\r\n---\r\n"

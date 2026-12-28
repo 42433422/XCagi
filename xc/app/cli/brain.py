@@ -260,6 +260,7 @@ def _deployment_runtime_check(*, retry: bool) -> dict:
             "runtime": "xiaox",
             "codex_version": CODEX_VERSION,
             "qualification": "passed",
+            "runtime_transport": settings.runtime_transport,
             "managed_by": "deployment",
             "route": settings.require_qualified().runtime_identity(),
             "turn_timeout_seconds": settings.turn_timeout_seconds,
