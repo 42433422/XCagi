@@ -255,7 +255,9 @@ abstract class _RepoSessionBase extends _RepoRootBase {
       if (error.statusCode == 401 || error.statusCode == 403) rethrow;
       directoryServerUnavailable = error.statusCode >= 500 && error.statusCode < 600;
       directory = null;
-    } catch (_) {
+    } catch (error) {
+      directoryServerUnavailable =
+          error is TimeoutException || error is SocketException;
       directory = null;
     }
     final available = directory?.success == true;
