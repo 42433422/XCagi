@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import cache
 from urllib.parse import urlsplit
 
@@ -49,12 +50,41 @@ def retrieve_public_product_guide(query: str) -> list[RetrievedChunk]:
     return _public_guide_retriever().retrieve(query)
 
 
+_URL_PATTERN = re.compile(r"(?:https?://|www\.)[^\s<>\"'()\[\]，。；！？、）】]+")
+
+
+def _url_key(url: str) -> str:
+    for prefix in ("https://", "http://"):
+        if url.startswith(prefix):
+            url = url[len(prefix) :]
+            break
+    return url.rstrip("/")
+
+
 def cite_product_reply(reply: str, evidence: CitationTracker) -> str:
     """Append only sources independently resolved from retrieved citation indexes."""
-    if "://" in reply or "www." in reply.lower():
+    known = {
+        _url_key(str(getattr(chunk, "source_url", "") or ""))
+        for chunk in getattr(evidence, "_chunks", ())
+        if getattr(chunk, "source_url", "")
+    }
+
+    def _strip_known(match: re.Match[str]) -> str:
+        token = match.group(0).rstrip(".,;:")
+        if _url_key(token) in known:
+            return ""
+        raise ValueError("unverified url in reply")
+
+    try:
+        cleaned = _URL_PATTERN.sub(_strip_known, reply)
+    except ValueError:
         return ""
-    clean, citations = evidence.attach_citations(reply)
-    indexes = set(CitationTracker.CITE_PATTERN.findall(reply))
+    cleaned = re.sub(r"[ \t]+([，。；、！？])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    if "://" in cleaned or "www." in cleaned.lower():
+        return ""
+    clean, citations = evidence.attach_citations(cleaned)
+    indexes = set(CitationTracker.CITE_PATTERN.findall(cleaned))
     if not clean or not citations or {str(citation.index) for citation in citations} != indexes:
         return ""
     references = dict.fromkeys(citation.source_url for citation in citations)
