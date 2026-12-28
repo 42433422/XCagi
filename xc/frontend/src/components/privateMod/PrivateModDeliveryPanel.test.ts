@@ -200,7 +200,7 @@ it('shows module and employee progress and updates the exact offered private ver
   expect(wrapper.text()).toContain('用真实工资样例验证')
   expect(wrapper.text()).toContain('日期格式与银行要求不符')
   expect(wrapper.text()).toContain('返工完成，重回测试')
-  expect(wrapper.findAll('.private-mod-track--employees .private-mod-flow__step').every(node => node.attributes('data-done') === 'true')).toBe(true)
+  expect(wrapper.findAll('.private-mod-track--employees .onboard-step').every(node => node.attributes('data-state') === 'done')).toBe(true)
   vi.mocked(apiFetch).mockResolvedValueOnce(centerResponse({})).mockResolvedValueOnce(centerResponse({ projects: [{ ...project, current_version: '1.1.0', update_available: false }] }))
   await wrapper.get('.private-mod-project__update button').trigger('click')
   await flushPromises()

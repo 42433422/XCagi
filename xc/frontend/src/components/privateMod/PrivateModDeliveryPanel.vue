@@ -3,6 +3,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiFetch } from '@/utils/apiBase'
+import { employeeAvatarUrl } from '@/utils/employeeAvatar'
 import { useAccountProfileStore } from '@/stores/accountProfile'
 
 const account = useAccountProfileStore()
@@ -98,6 +99,97 @@ const reworkDialog = ref({
   nodeLabel: '',
   problem: '',
 })
+const expandedTimeline = ref('')
+const brokenAvatars = ref({})
+const onboardingSteps = [
+  { id: 'production', index: '01', title: '入职准备', hint: '建档 · 配发工牌' },
+  { id: 'testing', index: '02', title: '试岗培训', hint: '业务样例试跑' },
+  { id: 'acceptance', index: '03', title: '转正验收', hint: '主管验收确认' },
+  { id: 'delivered', index: '04', title: '正式上岗', hint: '独立值守岗位' },
+]
+const onboardingStatusText = {
+  production: '入职准备中',
+  testing: '试岗中',
+  rework: '暂缓入职',
+  acceptance: '待验收转正',
+  delivered: '已正式上岗',
+  partial: '部分上岗',
+}
+
+function avatarSrc(node) {
+  const id = String(node?.id || '').trim()
+  if (!id || brokenAvatars.value[id]) return ''
+  return employeeAvatarUrl(id) || ''
+}
+
+function markAvatarBroken(id) {
+  brokenAvatars.value = { ...brokenAvatars.value, [String(id || '').trim()]: true }
+}
+
+function employeeInitial(label) {
+  return String(label || '').trim().slice(0, 1) || '员'
+}
+
+function onboardingStatusLabel(status) {
+  const key = String(status || '').trim()
+  return onboardingStatusText[key] || defaultStageLabels[key] || key || '入职准备中'
+}
+
+function onboardingStepState(node, step) {
+  const cur = String(node?.status || 'production')
+  if (cur === 'rework') {
+    if (step === 'production') return 'done'
+    if (step === 'testing') return 'rework'
+    return 'todo'
+  }
+  if (cur === 'delivered') return 'done'
+  const curIdx = happyIndex(cur)
+  const stepIdx = happyPath.value.indexOf(step)
+  if (curIdx > stepIdx) return 'done'
+  if (curIdx === stepIdx) return 'active'
+  return 'todo'
+}
+
+function onboardingStepHint(node, step) {
+  const state = onboardingStepState(node, step.id)
+  if (state === 'rework') return '需整改后重新试岗'
+  if (state === 'done') return '已完成'
+  if (state === 'active') return `${step.hint}中`
+  return step.hint
+}
+
+function onboardingActionLabel(current, next) {
+  if (next === 'rework') return '退回整改'
+  if (current === 'rework' && next === 'testing') return '整改完成，重新试岗'
+  const labels = {
+    testing: '开始试岗',
+    acceptance: '提交转正验收',
+    delivered: '确认正式上岗',
+  }
+  return labels[next] || `推进到${onboardingStatusLabel(next)}`
+}
+
+function deliveredEmployees(project) {
+  return nodesOf(project, 'employees').filter((node) => node?.status === 'delivered').length
+}
+
+function toggleTimeline(nodeId) {
+  const id = String(nodeId || '')
+  expandedTimeline.value = expandedTimeline.value === id ? '' : id
+}
+
+function formatEventTime(raw) {
+  if (!raw) return ''
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return String(raw)
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
 
 function responseMessage(body, fallback) {
   return String(body?.detail || body?.message || body?.error || fallback).trim() || fallback
@@ -470,6 +562,8 @@ watch(() => [account.tenantId, account.marketUserId, account.localUserId, accoun
   requestReworkNotes.value = {}
   requestMainSource.value = {}
   reworkRequestId.value = 0
+  expandedTimeline.value = ''
+  brokenAvatars.value = {}
   closeReworkDialog()
   error.value = remoteError.value = requestError.value = ''
   if (account.marketUserId !== null) void loadDelivery()
