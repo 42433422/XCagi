@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -338,25 +338,11 @@ class TaskExecutionRepository(Protocol):
 
 
 def record_to_execution(record: Any) -> AgentTaskExecution:
-    return AgentTaskExecution(
-        run_id=str(record.run_id),
-        task_id=str(record.task_id),
-        user_id=str(record.user_id),
-        tenant_id=str(record.tenant_id or ""),
-        state=cast(ExecutionState, canonical_execution_state(str(record.state))),
-        priority=int(record.priority if record.priority is not None else 100),
-        available_at=str(record.available_at or ""),
-        lease_owner=str(record.lease_owner or ""),
-        lease_expires_at=str(record.lease_expires_at or ""),
-        heartbeat_at=str(record.heartbeat_at or ""),
-        execution_count=int(record.execution_count or 0),
-        recovery_count=int(record.recovery_count or 0),
-        requested_by=str(record.requested_by or ""),
-        last_error_code=str(record.last_error_code or ""),
-        created_at=str(record.created_at or ""),
-        updated_at=str(record.updated_at or ""),
-        finished_at=str(record.finished_at or ""),
-    )
+    return xcagi_core.queue_record_model(record, canonical_execution_state, AgentTaskExecution)
+
+
+def projected_execution_records(records: Iterable[Any]) -> dict[str, AgentTaskExecution]:
+    return xcagi_core.queue_record_models(records, canonical_execution_state, AgentTaskExecution)
 
 
 def _execution_schema_tables() -> tuple[Table, ...]:

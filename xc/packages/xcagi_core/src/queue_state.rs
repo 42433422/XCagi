@@ -80,7 +80,7 @@ mod python {
     use pyo3::{
         intern,
         prelude::*,
-        types::{PyDict, PyList},
+        types::{PyDict, PyInt, PyList, PyString, PyTuple},
     };
     type Value<'py> = Bound<'py, PyAny>;
 
@@ -192,7 +192,123 @@ mod python {
         )
     }
 
+    // This single layout serves ORM rows returned by fenced writes and
+    // projected rows returned by the existing read-only SQL session. No
+    // secondary database or queue is introduced; callers own all SQL fences.
+    const RECORD_FIELDS: [&str; 17] = [
+        "run_id",
+        "task_id",
+        "user_id",
+        "tenant_id",
+        "state",
+        "priority",
+        "available_at",
+        "lease_owner",
+        "lease_expires_at",
+        "heartbeat_at",
+        "execution_count",
+        "recovery_count",
+        "requested_by",
+        "last_error_code",
+        "created_at",
+        "updated_at",
+        "finished_at",
+    ];
+
+    fn record_args<'py>(
+        row: &Value<'py>,
+        canonical: &Value<'py>,
+        projected: bool,
+    ) -> PyResult<Vec<Value<'py>>> {
+        let py = row.py();
+        let mut args = Vec::with_capacity(RECORD_FIELDS.len());
+        static NAMES: pyo3::sync::PyOnceLock<Vec<Py<PyString>>> = pyo3::sync::PyOnceLock::new();
+        let names = NAMES.get_or_init(py, || {
+            RECORD_FIELDS
+                .iter()
+                .map(|name| PyString::intern(py, name).unbind())
+                .collect()
+        });
+        for (i, field) in names.iter().enumerate() {
+            let raw = if projected {
+                row.get_item(i)?
+            } else {
+                row.getattr(field.bind(py))?
+            };
+            let text = |value: Value<'py>| -> PyResult<Value<'py>> {
+                if value.is_exact_instance_of::<PyString>() {
+                    Ok(value)
+                } else {
+                    Ok(value.str()?.into_any())
+                }
+            };
+            let number = |value: Value<'py>| -> PyResult<Value<'py>> {
+                if value.is_exact_instance_of::<PyInt>() {
+                    Ok(value)
+                } else {
+                    py.get_type::<PyInt>().call1((value,))
+                }
+            };
+            let value = match i {
+                0..=2 => text(raw)?,
+                4 => canonical.call1((text(raw)?,))?,
+                5 => {
+                    if raw.is_none() {
+                        100i32.into_pyobject(py)?.into_any()
+                    } else {
+                        number(raw)?
+                    }
+                }
+                10 | 11 => {
+                    if raw.is_truthy()? {
+                        number(raw)?
+                    } else {
+                        0i32.into_pyobject(py)?.into_any()
+                    }
+                }
+                _ => {
+                    if raw.is_truthy()? {
+                        text(raw)?
+                    } else {
+                        intern!(py, "").clone().into_any()
+                    }
+                }
+            };
+            args.push(value);
+        }
+        Ok(args)
+    }
+
+    #[pyfunction]
+    fn queue_record_model<'py>(
+        row: &Value<'py>,
+        canonical: &Value<'py>,
+        model: &Value<'py>,
+    ) -> PyResult<Value<'py>> {
+        model.call1(PyTuple::new(row.py(), record_args(row, canonical, false)?)?)
+    }
+
+    #[pyfunction]
+    fn queue_record_models<'py>(
+        rows: &Value<'py>,
+        canonical: &Value<'py>,
+        model: &Value<'py>,
+    ) -> PyResult<Row<'py>> {
+        let py = rows.py();
+        let result = PyDict::new(py);
+        for row in rows.try_iter()? {
+            let row = row?;
+            let args = record_args(&row, canonical, true)?;
+            let id = args[0].clone();
+            result.set_item(id, model.call1(PyTuple::new(py, args)?)?)?;
+        }
+        Ok(result)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add("QUEUE_RECORD_FIELDS", PyTuple::new(m.py(), RECORD_FIELDS)?)?;
+        m.add_function(wrap_pyfunction!(queue_record_model, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_record_models, m)?)?;
         m.add_function(wrap_pyfunction!(queue_parent_status, m)?)?;
         m.add_function(wrap_pyfunction!(queue_initial, m)?)?;
         m.add_function(wrap_pyfunction!(queue_effects_open, m)?)?;
