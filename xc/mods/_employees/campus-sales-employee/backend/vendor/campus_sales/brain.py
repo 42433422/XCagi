@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import store
+from .roles import is_client_revision_request as _is_client_revision_request, parse_role_members
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +176,9 @@ def generate_deliverables_sync(user_id: int, note: str = "") -> dict[str, Any]:
             val = str(cov.get(key) or "").strip()
             if val:
                 cmd += [flag, val]
+        rm = parse_role_members(cov.get("group") or "")
+        if rm:
+            cmd += ["--members-json", json.dumps(rm, ensure_ascii=False)]
         t0 = time.time()
         proc = subprocess.run(cmd, cwd=str(bdir), capture_output=True, text=True, timeout=900)
         elapsed = round(time.time() - t0, 1)
@@ -266,32 +270,67 @@ def _initial_delivery(user_id: int) -> dict[str, Any] | None:
     return {"client_files": len(all_c), "boss_preview": bool(bfiles)}
 
 
-def _run_bg_deliver(user_id: int, to_client: bool, to_boss: bool, redeliver_cover: bool) -> None:
+def _deliver_revision(user_id: int, to_client: bool = True, to_boss: bool = True) -> dict[str, Any] | None:
+    """把修订包与分工清单表交付客户并汇报老板，按压缩包内容哈希去重。"""
+    st = store.load(user_id)
+    cat = store.file_catalog(user_id)
+    zp = (cat.get("zip") or {}).get("path")
+    if not zp or not Path(zp).is_file():
+        return None
+    nkey = "rev_delivered:" + hashlib.sha1(Path(zp).read_bytes()).hexdigest()[:14]
+    if store.get_notified(user_id, nkey) == True:
+        return None
+    client, boss = st["config"]["client_contact"], st["config"]["boss_contact"]
+    m = parse_role_members(st["cover"].get("group") or "")
+    who = f"（{'、'.join(m.values())}）" if len(m) == 5 else ""
+    miss = store.missing_cover_fields(user_id)
+    if to_client:
+        txt = (
+            f"按你们要求改好新版了：报告表1和附录A分工表已把岗位A到E对应到人{who}并写明各阶段分工，另做了《小组分工与原始资料清单.xlsx》，2张CAD图（.dxf）、计算底稿和复算脚本也都放进压缩包了。清单表格单独发你一份。"
+            + (f"封面还差{'、'.join(miss)}，我先留空，发来再补。" if miss else "")
+        )
+        store.enqueue_outbox(user_id, client, txt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_client")
+    if to_boss:
+        btxt = "老板，变树要的ABCDE分工、各阶段任务和原始资料清单表（含CAD图）已重出好" + ("并已发给变树，新包和清单表给您存档。" if to_client else "，文件已就绪。")
+        store.enqueue_outbox(user_id, boss, btxt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_boss")
+    store.mark_notified(user_id, nkey, True)
+    return {"delivered": bool(to_client), "boss_notified": bool(to_boss)}
+
+
+def _run_bg_deliver(user_id: int, to_client: bool, to_boss: bool, redeliver_cover: bool, revision: bool = False) -> None:
     res = generate_deliverables_sync(user_id)
-    if redeliver_cover:
+    if redeliver_cover and not revision:
         _redeliver_after_cover(user_id, res, to_client=to_client, to_boss=to_boss)
         return
-    st = store.load(user_id)
-    boss = st["config"]["boss_contact"]
+    boss = store.load(user_id)["config"]["boss_contact"]
     if res.get("ok"):
+        if revision:
+            _deliver_revision(user_id, to_client=to_client, to_boss=to_boss)
+            return
         delivered = _initial_delivery(user_id) if to_client else None
-        if not delivered:
-            bfiles = store.resolve_file_keys(user_id, ["report_pdf"]) or store.resolve_file_keys(user_id, ["zip"])
-            store.enqueue_outbox(user_id, boss, f"老板，实习资料生成完成（耗时 {res.get('elapsed_sec')}s，共 {res.get('file_count')} 类文件）。报告PDF发您一份备查，需要压缩包或调整哪部分直接跟我说。", bfiles, source="gen_done_boss")
+        if delivered:
+            return
+        if to_client:
+            _deliver_revision(user_id, to_client=True, to_boss=True)
+            return
+        bfiles = store.resolve_file_keys(user_id, ["report_pdf"]) or store.resolve_file_keys(user_id, ["zip"])
+        store.enqueue_outbox(user_id, boss, f"老板，实习资料生成完成（耗时 {res.get('elapsed_sec')}s，共 {res.get('file_count')} 类文件）。报告PDF发您一份备查，需要压缩包或调整哪部分直接跟我说。", bfiles, source="gen_done_boss")
     else:
         err = res.get("error") or res.get("log_tail") or "生成失败"
         store.enqueue_outbox(user_id, boss, f"老板，实习资料生成未成功：{str(err)[:140]}。我没有向客户发不存在的文件，正在排查。", [], source="gen_fail_boss")
 
 
-def kick_generate(user_id: int, to_client: bool = True, to_boss: bool = True, redeliver_cover: bool = False, background: bool = True) -> dict[str, Any]:
+def kick_generate(user_id: int, to_client: bool = True, to_boss: bool = True, redeliver_cover: bool = False, background: bool = True, revision: bool = False) -> dict[str, Any]:
     if (store.load(user_id).get("deliverables") or {}).get("running"):
         return {"ok": True, "already_running": True}
     if not background:
         res = generate_deliverables_sync(user_id)
-        if redeliver_cover:
+        if revision:
+            _deliver_revision(user_id, to_client=to_client, to_boss=to_boss)
+        elif redeliver_cover:
             _redeliver_after_cover(user_id, res, to_client=to_client, to_boss=to_boss)
         return res
-    th = threading.Thread(target=_run_bg_deliver, args=(int(user_id), to_client, to_boss, redeliver_cover), daemon=True, name="campus-sales-gen")
+    th = threading.Thread(target=_run_bg_deliver, args=(int(user_id), to_client, to_boss, redeliver_cover, revision), daemon=True, name="campus-sales-gen")
     th.start()
     return {"ok": True, "started": True, "background": True}
 
@@ -443,8 +482,10 @@ async def handle_wechat_turn(
             if rb.get("ok") and not rb.get("deduped"):
                 store.mark_notified(user_id, "last_client_boss_report", time.time())
         new_ck = _cover_key(store.load(user_id)["cover"])
-        # 客户补齐姓名学号班级 -> 自动重出并补发
-        if new_ck != prev_ck and not store.missing_cover_fields(user_id):
+        is_rev = _is_client_revision_request(message) or data.get("run_deliverables") is True
+        if is_rev:
+            kick_generate(user_id, to_client=True, to_boss=True, revision=True, background=True)
+        elif new_ck != prev_ck and not store.missing_cover_fields(user_id):
             stn = store.load(user_id)
             if new_ck != stn["deliverables"].get("cover_key"):
                 kick_generate(user_id, to_client=True, to_boss=True, redeliver_cover=True, background=True)

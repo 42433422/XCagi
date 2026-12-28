@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,32 @@ def status_snapshot(user_id: int) -> dict[str, Any]:
     return store.status_snapshot(int(user_id or 0))
 
 
+def recover_outbox(user_id: int) -> None:
+    """回收超时 sending 与已证实未发出的失败项（有次数和冷却上限，防止死循环或重复外发）。"""
+    uid = int(user_id or 0)
+
+    def _do(st: dict[str, Any]) -> None:
+        now = time.time()
+        for it in st.get("outbox") or []:
+            if it.get("target") == store.MOMENT_TARGET:
+                continue
+            stt = str(it.get("status") or "")
+            age = now - float(it.get("created_at") or now)
+            att = int(it.get("attempts") or 0)
+            upd = float(it.get("updated_at") or 0)
+            if stt == "sending" and now - upd > 150:
+                if age <= 3600 and att < 3:
+                    it.update(status="pending", next_try=0.0)
+                else:
+                    it.update(status="failed", done_at=now, next_try=0.0, error="超时未确认，已停自动重发")
+            elif stt == "failed" and "未发出" in str(it.get("error") or "") and att < 3 and age <= 3600 and now - upd > 20 and float(it.get("next_try") or 0) <= now:
+                it.update(status="pending", next_try=0.0)
+
+    store.update(uid, _do)
+
+
 def outbox_claim(user_id: int) -> dict[str, Any] | None:
+    recover_outbox(int(user_id or 0))
     return store.claim_outbox(int(user_id or 0))
 
 
