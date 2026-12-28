@@ -444,11 +444,12 @@ fn validate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PRIVATE_MARKER: &str = "must-not-leak";
     fn fresh() -> History {
         History::new("scope", "thread", "model", false).unwrap()
     }
     fn tools() -> Value {
-        json!([{"name":"task_evidence","description":"read","inputSchema":{"type":"object"},"_meta":{"token":"must-not-leak"}}])
+        json!([{"name":"task_evidence","description":"read","inputSchema":{"type":"object"},"_meta":{"token":PRIVATE_MARKER}}])
     }
     fn call() -> Value {
         json!({"type":"function_call","name":"mcp__xcmax__task_evidence","call_id":"one","arguments":"{}"})
@@ -459,7 +460,6 @@ mod tests {
     fn result() -> Value {
         json!({"type":"function_call_output","call_id":"one","output":"done"})
     }
-
     #[test]
     fn original_scope_and_live_policy_are_distinct() {
         let mut history = fresh();
@@ -471,7 +471,7 @@ mod tests {
         assert!(history.inject(&[call()]).is_err());
         assert!(history.inject(&[answer()]).is_err()); // only projected text crosses threads
         let mut injected = prior("assistant", "old");
-        injected["content"][0]["annotations"] = json!([{"token":"must-not-leak"}]);
+        injected["content"][0]["annotations"] = json!([{"token":PRIVATE_MARKER}]);
         assert!(history.inject(&[injected]).is_err());
         history
             .inject(&[prior("user", "old"), prior("assistant", "ok")])
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(body["text"]["format"]["schema"], schema);
         assert_eq!(body["tools"][0]["name"], "mcp__xcmax__task_evidence");
         assert_eq!(body["tools"][1]["name"], "update_plan");
-        assert!(!body.to_string().contains("must-not-leak"));
+        assert!(!body.to_string().contains(PRIVATE_MARKER));
         let saved = history.snapshot();
         assert!(!saved.to_string().contains("live instructions"));
         assert_eq!(saved["items"][0]["content"][0]["text"], "old");
