@@ -450,6 +450,7 @@ def test_employee_listing_preserves_price_across_sync_and_save(
     from modstore_server import employee_asset_pipeline, employee_bench, workbench_api
     from modstore_server.services import llm
 
+    monkeypatch.setenv("MODSTORE_SIGNING_PRIVATE_KEY_PATH", str(signing_key))
     monkeypatch.setenv("MODSTORE_CATALOG_DIR", str(tmp_path / "catalog"))
     monkeypatch.setenv("MODSTORE_SIGNING_PRIVATE_KEY_PATH", str(signing_key))
     monkeypatch.setattr(workbench_api, "modstore_library_path", lambda: tmp_path)

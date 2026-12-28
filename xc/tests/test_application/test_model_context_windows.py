@@ -10,7 +10,11 @@ import pytest
 
 from app.application.agent_orchestrator.context_window_manager import ContextWindowManager
 from app.application.market_llm.protocols import Connection, PreparedChatRoute
+from app.domain.shared_services.conversation.modstore_adapter import ModstoreOpenAICompatibleClient
 from app.infrastructure.llm import model_context_windows as windows
+from app.infrastructure.llm.client import llm_client_factory_scope, llm_client_scope
+from app.infrastructure.llm.providers.registry import LLMProviderRegistry
+from app.infrastructure.modstore_transport import MarketModelError
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +104,14 @@ def _platform(capabilities, route=("litellm", "xcmax-doubao-code")):
     ), adapter
 
 
+def _prepare_vision_route(adapter):
+    connection = Connection("https://model.example.invalid", "test-only", 7, 30.0)
+    adapter._connection = lambda: connection
+    prepared = PreparedChatRoute(connection, ("litellm", "vision-alias"), {})
+    adapter.prepare_chat_route = AsyncMock(return_value=prepared)
+    return prepared
+
+
 @pytest.mark.asyncio
 async def test_platform_alias_uses_current_account_limits_without_global_registration():
     first, adapter = _platform(
@@ -177,12 +189,6 @@ async def test_verified_underlying_name_can_resolve_catalog_without_changing_rou
 async def test_real_sdk_scopes_and_lazy_factories_use_route_capabilities(
     scope_kind, explicit_model
 ):
-    from app.domain.shared_services.conversation.modstore_adapter import (
-        ModstoreOpenAICompatibleClient,
-    )
-    from app.infrastructure.llm.client import llm_client_factory_scope, llm_client_scope
-    from app.infrastructure.llm.providers.registry import LLMProviderRegistry
-
     _, adapter = _platform({"max_input_tokens": 64000, "max_output_tokens": 4096})
     adapter.resolve_default_route = lambda: ("litellm", "xcmax-doubao-code")
     client = ModstoreOpenAICompatibleClient(adapter)
@@ -207,13 +213,6 @@ async def test_real_sdk_scopes_and_lazy_factories_use_route_capabilities(
 
 @pytest.mark.asyncio
 async def test_scoped_sdk_guard_allows_same_client_but_rejects_replaced_scope():
-    from app.domain.shared_services.conversation.modstore_adapter import (
-        ModstoreOpenAICompatibleClient,
-    )
-    from app.infrastructure.llm.client import llm_client_scope
-    from app.infrastructure.llm.providers.registry import LLMProviderRegistry
-    from app.infrastructure.modstore_transport import MarketModelError
-
     _, adapter = _platform({"context_window": 64000})
     adapter._connection = lambda: "account-a"
     client = ModstoreOpenAICompatibleClient(adapter)
@@ -232,10 +231,7 @@ async def test_scoped_sdk_guard_allows_same_client_but_rejects_replaced_scope():
 @pytest.mark.asyncio
 async def test_prepared_route_is_shared_by_capability_lookup_and_request_options():
     provider, adapter = _platform({"max_input_tokens": 48000})
-    connection = Connection("https://model.example.invalid", "test-only", 7, 30.0)
-    adapter._connection = lambda: connection
-    prepared = PreparedChatRoute(connection, ("litellm", "vision-alias"), {})
-    adapter.prepare_chat_route = AsyncMock(return_value=prepared)
+    prepared = _prepare_vision_route(adapter)
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]
     limits = await windows.resolve_model_limits(provider, messages=messages)
     adapter.prepare_chat_route.assert_awaited_once_with(messages, None, None)
@@ -255,17 +251,8 @@ async def test_prepared_route_is_shared_by_capability_lookup_and_request_options
 @pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_model", [None, "litellm/explicit-alias"])
 async def test_scoped_preparation_keeps_default_separate_from_explicit_model(explicit_model):
-    from app.domain.shared_services.conversation.modstore_adapter import (
-        ModstoreOpenAICompatibleClient,
-    )
-    from app.infrastructure.llm.client import llm_client_scope
-    from app.infrastructure.llm.providers.registry import LLMProviderRegistry
-
     _, adapter = _platform({"context_window": 32000})
-    connection = Connection("https://model.example.invalid", "test-only", 7, 30.0)
-    adapter._connection = lambda: connection
-    prepared = PreparedChatRoute(connection, ("litellm", "vision-alias"), {})
-    adapter.prepare_chat_route = AsyncMock(return_value=prepared)
+    _prepare_vision_route(adapter)
     model = "litellm/xcmax-doubao-code"
     messages = [{"role": "user", "content": "look at the attachment"}]
     with llm_client_scope(ModstoreOpenAICompatibleClient(adapter), model):
@@ -319,8 +306,6 @@ async def test_invalid_output_only_metadata_is_rejected():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["route", "capabilities"])
 async def test_account_switch_during_budget_resolution_rejects_stale_route(during):
-    from app.infrastructure.modstore_transport import MarketModelError
-
     provider, adapter = _platform({"context_window": 64000})
     current = ["account-a"]
     adapter._connection = lambda: current[0]
@@ -339,8 +324,6 @@ async def test_account_switch_during_budget_resolution_rejects_stale_route(durin
 
 @pytest.mark.asyncio
 async def test_resolved_limits_guard_rejects_account_switch_after_compression_await():
-    from app.infrastructure.modstore_transport import MarketModelError
-
     provider, adapter = _platform({"context_window": 64000})
     current = ["credential-a"]
     adapter._connection = lambda: current[0]
@@ -379,8 +362,6 @@ def test_zero_explicit_budget_remains_an_explicit_minimum():
 
 @pytest.mark.asyncio
 async def test_small_model_rejects_indivisible_input_before_provider_io(monkeypatch):
-    from unittest.mock import AsyncMock
-
     from app.application.agent_orchestrator.context_window_manager import ContextWindowExceeded
 
     monkeypatch.setattr(windows, "load_catalog", lambda: {"models": {"tiny": 100}})
@@ -395,9 +376,6 @@ async def test_small_model_rejects_indivisible_input_before_provider_io(monkeypa
 
 @pytest.mark.asyncio
 async def test_summary_uses_the_same_model_as_the_budget():
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
     provider = SimpleNamespace(
         provider_id="test",
         chat_completion=AsyncMock(

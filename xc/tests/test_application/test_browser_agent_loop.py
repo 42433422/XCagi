@@ -449,7 +449,11 @@ def test_write_fails_closed_when_original_page_evidence_no_longer_applies(harnes
     if change == "wrong_observation":
         params["verification"]["observation_call_id"] = "foreign-call"
     if change == "newer_observation":
-        h.invoke("browser_snapshot", {}, "latest-observation")
+        latest = h.invoke("browser_snapshot", {}, "latest-observation")
+        replay = h.invoke("browser_snapshot", {}, "latest-observation")
+        assert latest["call_id"] == replay["call_id"] == "latest-observation"
+        assert latest["run_id"] == replay["run_id"]
+        assert len(h.calls) == 2
     pending = h.invoke("browser_click", params, "click")
     child = h.approve(pending)
     assert child.status != "completed"

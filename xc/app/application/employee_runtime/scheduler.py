@@ -14,11 +14,19 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from xcagi_core import (
+    employee_cron_deadline,
+    employee_cron_state,
+    employee_cron_window,
+    employee_flag,
+)
 
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -29,12 +37,8 @@ AlertHook = Callable[[str, str, dict[str, Any]], None]
 
 
 def _truthy(raw: Any, *, default: bool) -> bool:
-    if raw is None:
-        return default
-    val = str(raw).strip().lower()
-    if not val:
-        return default
-    return val in {"1", "true", "yes", "y", "on", "enabled"}
+    val = "" if raw is None else str(raw).strip().lower()
+    return (employee_flag(val) or val in {"y", "enabled"}) if val else default
 
 
 def _auto_cron_enabled() -> bool:
@@ -62,69 +66,40 @@ def _timezone() -> ZoneInfo:
 DAILY_WEEKDAYS = (1, 2, 3, 4, 5, 6, 7)
 
 
-def _calendar_slots(
+def _calendar_slot(
     now: datetime,
     hour: int,
     minute: int,
-    weekdays: tuple[int, ...],
-    monthdays: tuple[int, ...],
-    direction: int = 1,
-) -> Iterator[datetime]:
-    # 31st to the next 31st is at most 61 days. Skip a missing local date
-    # (zone change) rather than moving an opt-in to a different day.
+    weekdays: tuple[int, ...] = DAILY_WEEKDAYS,
+    monthdays: tuple[int, ...] = (),
+    *,
+    direction: int,
+) -> datetime:
+    # A local date can disappear at a zone change. Skip it for monthly opt-ins.
+    # Initial recovery includes the elapsed slot today. Other queries use UTC
+    # for comparison so both sides of a repeated local hour stay distinct.
+    instant = now.astimezone(UTC)
     for offset in range(93 if monthdays else 8):
-        day = now + timedelta(days=direction * offset)
-        enabled = day.day in monthdays if monthdays else day.isoweekday() in weekdays
-        if enabled:
-            slot = _initial_daily_run(day, hour, minute)
-            if not monthdays or slot.date() == day.date():
-                yield slot
+        day = now + timedelta(days=(direction or 1) * offset)
+        if not (day.day in monthdays if monthdays else day.isoweekday() in weekdays):
+            continue
+        slot = _initial_daily_run(day, hour, minute)
+        if monthdays and slot.date() != day.date():
+            continue
+        if not direction or (slot.astimezone(UTC) > instant) == (direction > 0):
+            return slot
     raise ValueError("employee cron has no enabled calendar slot")
 
 
-def _initial_scheduled_run(
-    now: datetime,
-    hour: int,
-    minute: int,
-    weekdays: tuple[int, ...] = DAILY_WEEKDAYS,
-    monthdays: tuple[int, ...] = (),
-) -> datetime:
-    """Today's configured slot, or the next enabled local calendar day."""
-    return next(_calendar_slots(now, hour, minute, weekdays, monthdays))
-
-
-def _next_daily_run(
-    now: datetime,
-    hour: int,
-    minute: int,
-    weekdays: tuple[int, ...] = DAILY_WEEKDAYS,
-    monthdays: tuple[int, ...] = (),
-) -> datetime:
-    return next(
-        slot
-        for slot in _calendar_slots(now, hour, minute, weekdays, monthdays)
-        if slot.astimezone(UTC) > now.astimezone(UTC)
-    )
+_initial_scheduled_run = partial(_calendar_slot, direction=0)
+_next_daily_run = partial(_calendar_slot, direction=1)
+_latest_daily_run = partial(_calendar_slot, direction=-1)
 
 
 def _initial_daily_run(now: datetime, hour: int, minute: int) -> datetime:
     """Use the first occurrence of an ambiguous time and shift gaps forward."""
     local = now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
     return local.astimezone(UTC).astimezone(now.tzinfo)
-
-
-def _latest_daily_run(
-    now: datetime,
-    hour: int,
-    minute: int,
-    weekdays: tuple[int, ...] = DAILY_WEEKDAYS,
-    monthdays: tuple[int, ...] = (),
-) -> datetime:
-    return next(
-        slot
-        for slot in _calendar_slots(now, hour, minute, weekdays, monthdays, -1)
-        if slot.astimezone(UTC) <= now.astimezone(UTC)
-    )
 
 
 def _manual_daily_slot(job: EmployeeCronJob, now: datetime) -> datetime:
@@ -174,6 +149,9 @@ class EmployeeCronJob:
     # 失败重试
     max_retries: int = 0
     retry_count: int = 0
+    _utc_slot: tuple[datetime, datetime] | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
     next_retry_at: datetime | None = None
     pending_execution: dict[str, str] = field(default_factory=dict)
     # 来源标记（env / manifest）
@@ -187,40 +165,20 @@ class EmployeeCronJob:
     @property
     def schedule_rule(self) -> str:
         """Bind new enrollment to the current local calendar, never infer old consent."""
-        from app.utils.path_io.json_records import canonical_digest
-
-        return canonical_digest(
-            [
-                self.job_id,
-                self.employee_id,
-                self.task,
-                self.hour,
-                self.minute,
-                self.timezone,
-                list(self.weekdays),
-                list(self.monthdays),
-                self.schedule_depends_on,
-            ]
-        )
+        return self._calendar_digest(list(self.weekdays), list(self.monthdays))
 
     @property
     def monthly_rule(self) -> str | None:
-        if not self.monthdays:
-            return None
+        return self._calendar_digest(list(self.monthdays)) if self.monthdays else None
+
+    def _calendar_digest(self, *calendar: list[int]) -> str:
         from app.utils.path_io.json_records import canonical_digest
 
-        return canonical_digest(
-            [
-                self.job_id,
-                self.employee_id,
-                self.task,
-                self.hour,
-                self.minute,
-                self.timezone,
-                list(self.monthdays),
-                self.schedule_depends_on,
-            ]
-        )
+        # Legacy monthly registrations omit weekdays. Keep the exact input order.
+        return canonical_digest([
+            self.job_id, self.employee_id, self.task, self.hour, self.minute, self.timezone,
+            *calendar, self.schedule_depends_on,
+        ])
 
     def accepts_slot(self, slot: datetime) -> bool:
         local = slot.astimezone(ZoneInfo(self.timezone or "UTC"))
@@ -236,20 +194,10 @@ class EmployeeCronJob:
         last_run = self.last_run_at.isoformat() if self.last_run_at else None
         next_retry = self.next_retry_at.isoformat() if self.next_retry_at else None
         enabled = self.enabled and _auto_cron_enabled()
-        if not enabled:
-            state = "disabled"
-        elif self.running:
-            state = "running"
-        elif self.pending_execution:
-            state = self.last_status
-        elif self.last_status == "blocked_config":
-            state = "blocked_config"
-        elif self.next_retry_at is not None:
-            state = "retrying"
-        elif self.next_run_at:
-            state = "scheduled"
-        else:
-            state = "stopped"
+        state = employee_cron_state(
+            enabled, self.running, bool(self.pending_execution), self.last_status,
+            self.next_retry_at is not None, bool(self.next_run_at),
+        )
         return {
             "job_id": self.job_id,
             "id": self.job_id,
@@ -306,7 +254,9 @@ from app.application.employee_runtime.scheduler_discovery import (
 from app.application.employee_runtime.scheduler_discovery import (
     _discover_manifest_jobs as _discover_manifest_jobs,
 )
-from app.application.employee_runtime.scheduler_discovery import _employees_root as _employees_root
+from app.application.employee_runtime.scheduler_discovery import (
+    _employees_root as _employees_root,
+)
 from app.application.employee_runtime.scheduler_discovery import (
     _job_from_manifest as _job_from_manifest,
 )
@@ -322,10 +272,6 @@ from app.application.employee_runtime.scheduler_execution import (
 from app.application.employee_runtime.scheduler_execution import (
     run_employee_cron_job as run_employee_cron_job,
 )
-
-# ---------------------------------------------------------------------------
-# 调度状态管理
-# ---------------------------------------------------------------------------
 
 
 def refresh_employee_scheduler_jobs() -> dict[str, Any]:
@@ -344,18 +290,10 @@ def refresh_employee_scheduler_jobs() -> dict[str, Any]:
 
 def _inherit_job_state(job: EmployeeCronJob, previous: EmployeeCronJob) -> None:
     """Keep the frozen due time for an unchanged schedule, never account state."""
-    if (
-        job.enabled
-        and previous.enabled
-        and (job.hour, job.minute, job.timezone, job.weekdays, job.monthly_rule)
-        == (
-            previous.hour,
-            previous.minute,
-            previous.timezone,
-            previous.weekdays,
-            previous.monthly_rule,
-        )
-    ):
+    def calendar(item: EmployeeCronJob):
+        return item.hour, item.minute, item.timezone, item.weekdays, item.monthly_rule
+
+    if job.enabled and previous.enabled and calendar(job) == calendar(previous):
         job.next_run_at = previous.next_run_at or job.next_run_at
         job.next_retry_at = previous.next_retry_at
         job.retry_count = previous.retry_count
@@ -554,47 +492,24 @@ def get_employee_scheduler_status() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _job_next_due(job: EmployeeCronJob) -> datetime | None:
-    """Return the retry deadline or original scheduled slot."""
-    if job.pending_execution:
-        return None
-    # Retry admission of the frozen slot after backoff, never advance its identity.
-    return job.next_retry_at or job.next_run_at
+_job_next_due = employee_cron_deadline
+
+
+def _deadline_window(*, waiting: bool) -> tuple[float, list[str]]:
+    with _lock:
+        if not _auto_cron_enabled():
+            return 60.0, []
+        _ensure_jobs_locked()
+        jobs = (job for job in _jobs.values() if job.enabled and not job.running)
+        return employee_cron_window(jobs, UTC, ZoneInfo, datetime.now(UTC), waiting)
 
 
 def _seconds_until_next_due() -> float:
-    with _lock:
-        # A disabled scheduler retains its configured slots but stays idle.
-        if not _auto_cron_enabled():
-            return 60.0
-        _ensure_jobs_locked()
-        due_times: list[datetime] = []
-        for job in _jobs.values():
-            if not job.enabled or job.running:
-                continue
-            nxt = _job_next_due(job)
-            if nxt is not None:
-                due_times.append(nxt.astimezone(UTC))
-    if not due_times:
-        return 60.0
-    now = datetime.now(UTC)
-    return max(1.0, min(60.0, (min(due_times) - now).total_seconds()))
+    return _deadline_window(waiting=True)[0]
 
 
 def _due_job_ids() -> list[str]:
-    with _lock:
-        if not _auto_cron_enabled():
-            return []
-        _ensure_jobs_locked()
-        now = datetime.now(UTC)
-        due: list[str] = []
-        for job in _jobs.values():
-            if not job.enabled or job.running:
-                continue
-            nxt = _job_next_due(job)
-            if nxt is not None and nxt.astimezone(UTC) <= now:
-                due.append(job.job_id)
-        return due
+    return _deadline_window(waiting=False)[1]
 
 
 def _scheduler_loop() -> None:
@@ -610,7 +525,7 @@ def _scheduler_loop() -> None:
             due = _due_job_ids()
         except RECOVERABLE_ERRORS as exc:
             _last_error = f"scheduler discovery unavailable: {type(exc).__name__}"
-            logger.exception("employee scheduler tick unavailable")
+            logger.warning("employee scheduler tick unavailable (%s)", type(exc).__name__)
             if _stop_event.wait(30):
                 break
             continue
@@ -618,10 +533,8 @@ def _scheduler_loop() -> None:
         if len(due) > 1:
             try:
                 candidates = discover_due_candidates(due, get_agent_run_repository())
-            except RECOVERABLE_ERRORS:
-                logger.warning(
-                    "batch cron discovery unavailable; retrying individual jobs", exc_info=True
-                )
+            except RECOVERABLE_ERRORS as exc:
+                logger.warning("batch discovery unavailable (%s), checking jobs separately", type(exc).__name__)
         for job_id in due:
             if _stop_event.is_set():
                 break
@@ -638,23 +551,16 @@ def _scheduler_loop() -> None:
                     current = _jobs.get(job_id)
                     if current is not None and current.enabled:
                         current.next_retry_at = datetime.now(UTC) + timedelta(seconds=60)
-                logger.warning("employee cron job failed job_id=%s: %s", job_id, exc)
+                logger.warning("employee cron admission unavailable (%s)", type(exc).__name__)
     logger.info("employee scheduler loop stopped")
 
 
 def start_employee_scheduler() -> dict[str, Any]:
     global _started, _thread, _last_error
     # 桌面默认关掉 cron 风暴（可用 XCAGI_EMPLOYEE_SCHEDULER=1 显式打开）
-    import os
-
-    flag = (os.environ.get("XCAGI_EMPLOYEE_SCHEDULER") or "").strip().lower()
-    desktop = (os.environ.get("XCAGI_DESKTOP_MODE") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    if flag in {"0", "false", "no", "off"} or (desktop and flag not in {"1", "true", "yes", "on"}):
+    flag = os.environ.get("XCAGI_EMPLOYEE_SCHEDULER", "").strip().lower()
+    desktop = employee_flag(os.environ.get("XCAGI_DESKTOP_MODE", "").strip().lower())
+    if flag in {"0", "false", "no", "off"} or (desktop and not employee_flag(flag)):
         logger.info("employee scheduler skipped (desktop or XCAGI_EMPLOYEE_SCHEDULER off)")
         return {**stop_employee_scheduler(), "skipped": True}
     with _lock:

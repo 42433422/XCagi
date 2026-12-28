@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
+from xcagi_core import employee_handoff_actions, employee_handoff_pending
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -104,16 +105,7 @@ def commit_registered_handoff(
         if denied is not None:
             return denied
     scope, denial = _authorized_scope(
-        permissions,
-        _task_grant(parent, identity_ids["employee_id"]),
-        tool_id=tool_id,
-        action=action,
-        params=params,
-        tenant_id=identity_ids["tenant_id"],
-        user_id=identity_ids["user_id"],
-        task_id=identity_ids["task_id"],
-        employee_id=target,
-        bindings=bindings,
+        permissions, parent, identity_ids, target, delegated, bindings
     )
     if denial is not None:
         return denial
@@ -183,15 +175,15 @@ def _persistent_handoff(
         }
         claim_args = {"idempotency_key": key, "request": request}
         fingerprint = canonical_hash(request)
-        validation = validate_tool_call(tool_id, action, params)
-        if unavailable or not validation.ok:
+        checked = validate_tool_call(tool_id, action, params, require_exact_input=True)
+        if unavailable or not checked.ok:
             # Reconnects may read an existing operation without reserving a key or dispatching.
             address = idempotency_scope_key(identity, "employee_handoff", "commit", claim_args)
             prior = _reread_claim(address, durable_read_only=True)
             if prior is None or prior["fingerprint"] != _fingerprint(claim_args, identity):
-                if not unavailable:
-                    return _rejected("handoff_invalid_params", validation.message)
-                return _rejected(unavailable, "目标员工当前不可执行新的交接")
+                if unavailable:
+                    return _rejected(unavailable, "目标员工当前不可执行新的交接")
+                return _rejected(checked.error_code, checked.message)
             return _read_handoff(repository, run.run_id, request, fingerprint)
         claim, replay = begin_idempotent_replay(identity, "employee_handoff", "commit", claim_args)
         if not claim:
@@ -447,27 +439,17 @@ def _handoff_identity_ids(
     body: dict[str, Any], context: dict[str, Any]
 ) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     """Project only the four identity IDs; credentials stay outside the handoff metadata."""
-    tenant_id = str(context.get("tenant_id") or "").strip()
-    user_id = str(context.get("user_id") or "").strip()
-    employee_id = str(context.get("employee_id") or "").strip()
-    task_id = str(context.get("task_id") or "").strip()
-    if not tenant_id or not user_id or not employee_id or not task_id:
+    identity = {
+        key: str(context.get(key) or "").strip()
+        for key in ("tenant_id", "user_id", "employee_id", "task_id")
+    }
+    if not all(identity.values()):
         return None, _rejected("handoff_context_missing", "交接缺少可信运行上下文")
-    for key, expected_id in (
-        ("tenant_id", tenant_id),
-        ("user_id", user_id),
-        ("source", employee_id),
-        ("task_id", task_id),
-    ):
-        supplied = str(body.get(key) or "").strip()
+    for key, expected_id in identity.items():
+        supplied = str(body.get("source" if key == "employee_id" else key) or "").strip()
         if supplied and supplied != expected_id:
             return None, _rejected("handoff_unauthorized", "交接请求与可信上下文不一致")
-    return {
-        "tenant_id": tenant_id,
-        "user_id": user_id,
-        "employee_id": employee_id,
-        "task_id": task_id,
-    }, None
+    return identity, None
 
 
 def _parent_task(workspace: str | None, task_id: str) -> dict[str, Any] | None:
@@ -489,16 +471,6 @@ def _availability_error(card: dict[str, Any]) -> str:
     if any(card[flag] for flag in ("timeout", "crash", "unrecoverable")):
         return "employee_unavailable"
     return ""
-
-
-def _task_grant(task: dict[str, Any], employee_id: str) -> list[str]:
-    grants = task.get("grants")
-    if not isinstance(grants, dict):
-        return []
-    raw = grants.get(employee_id)
-    if not isinstance(raw, list):
-        return []
-    return [str(item) for item in raw]
 
 
 def _handoff_budget_fields(context: dict[str, Any]) -> dict[str, Any]:
@@ -523,12 +495,7 @@ def _handoff_scope_within_grants(
             not isinstance(item, str) for item in raw
         ):
             return False
-        allowed = set(raw)
-        return all(
-            token in allowed or token.partition(".")[0] in allowed
-            or (legacy and "*" in allowed)
-            for token in scope
-        )
+        return employee_handoff_actions(scope, list(raw), legacy) is not None
 
     frozen = parent.metadata.get("runtime_context") or {}
     for source in (frozen, context):
@@ -556,48 +523,29 @@ def _delegated_call(
 
 def _authorized_scope(
     permissions: list[Any],
-    grant: list[str],
-    *,
-    tool_id: str,
-    action: str,
-    tenant_id: str,
-    user_id: str,
-    task_id: str,
-    employee_id: str,
+    task: dict[str, Any],
+    identity: dict[str, str],
+    target: str,
+    delegated_call: tuple[str, str, dict[str, Any]],
     bindings: dict[str, Any],
-    params: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any] | None]:
-    if not grant:
+    grants = task.get("grants")
+    grant = grants.get(identity["employee_id"]) if isinstance(grants, dict) else None
+    if not isinstance(grant, list) or not grant:
         return [], _rejected("handoff_unauthorized", "父任务没有可委托的工具范围")
-    grant_set = set(grant)
-    wildcard = "*" in grant_set
+    tool_id, action, params = delegated_call
+    allowed = [str(raw or "").strip() for raw in permissions]
+    actions = employee_handoff_actions(allowed, list(map(str, grant)), True)
+    if actions is None:
+        return [], _rejected("handoff_unauthorized", "父员工不能委托该工具")
     delegated = f"{tool_id}.{action}"
-    allowed: list[str] = []
-    for raw in permissions:
-        token = str(raw or "").strip()
-        parsed = _split_tool(token)
-        if parsed is None or (
-            not wildcard and token not in grant_set and parsed[0] not in grant_set
-        ):
-            return [], _rejected("handoff_unauthorized", "父员工不能委托该工具")
-        allowed.append(token)
     if delegated not in allowed:
         return [], _rejected("handoff_unauthorized", "要执行的工具不在本次委托范围内")
-    context = {
-        **bindings,
-        "tenant_id": tenant_id,
-        "user_id": user_id,
-        "task_id": task_id,
-        "employee_id": employee_id,
-        "employee_tool_allowlist": list(allowed),
-    }
-    for token in allowed:
-        parsed = _split_tool(token)
-        if parsed is None:
-            return [], _rejected("handoff_unauthorized", "父员工不能委托该工具")
+    context = {**bindings, **identity, "employee_id": target, "employee_tool_allowlist": list(allowed)}
+    for token, (tool, operation) in zip(allowed, actions, strict=True):
         denial = actor_tool_denial(
-            parsed[0],
-            parsed[1],
+            tool,
+            operation,
             context,
             params=params if token == delegated else None,
         )
@@ -610,13 +558,6 @@ def _authorized_scope(
     if spec is None or spec.risk != "low" or not spec.idempotent:
         return [], _rejected("handoff_unauthorized", "委托任务不是可自动执行的低风险工具")
     return allowed, None
-
-
-def _split_tool(token: str) -> tuple[str, str] | None:
-    tool_id, separator, action = str(token).strip().partition(".")
-    if not separator or not tool_id or not action or "." in action:
-        return None
-    return tool_id, action
 
 
 def _plan(tool_id: str, action: str, params: dict[str, Any], task_id: str, goal: str) -> PlanGraph:
@@ -711,19 +652,7 @@ def _child_receipt(
     state = child_result_state(child)
     if state == "unknown" or execution_result_outcome_unknown(linked):
         return _unknown_handoff(task_id, parent.run_id, child.run_id)
-    if state in {
-        "queued",
-        "planning",
-        "running",
-        "retrying",
-        "pending",
-        "accepted",
-        "processing",
-        "waiting_input",
-        "waiting_approval",
-        "waiting_auth",
-        "paused",
-    }:
+    if employee_handoff_pending(state):
         return _rejected("handoff_pending", "原子任务仍在执行或等待，未重新派发") | {
             "parent_task_id": task_id,
             "child_task_id": child.run_id,

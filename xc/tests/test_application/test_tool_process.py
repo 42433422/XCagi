@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 
 import psutil
 import pytest
@@ -85,13 +86,28 @@ def _invoke(executor, step, *, timeout=5, **context):
     )
 
 
+def _cold_import(script, timeout):
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=timeout)
+
+
+def test_worker_discovery_defers_format_checkers_until_contract_validation():
+    _cold_import(
+        """
+import sys
+from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.domain.task_lifecycle.subtask_contract import _schema
+assert "jsonschema" not in sys.modules
+validator = _schema({"type": "string", "format": "date"})
+assert validator.is_valid("2024-02-29") and not validator.is_valid("2025-02-29")
+""",
+        timeout=20,
+    )
+
+
 def test_non_catalog_worker_handoff_does_not_import_business_runtime():
     # A fresh interpreter catches cold imports hidden by the rest of this suite.
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    _cold_import(
+        """
 import sys
 from types import SimpleNamespace
 from app.application.agent_orchestrator.catalog_product_worker import (
@@ -105,8 +121,6 @@ assert "app.mod_sdk.catalog_product_store" not in sys.modules
 assert "app.application.agent_orchestrator.run_sql_repository" not in sys.modules
 assert "app.db.models" not in sys.modules
 """,
-        ],
-        check=True,
         timeout=5,
     )
 
@@ -122,9 +136,7 @@ def test_spawn_restores_the_attempt_trace_without_leaking_into_caller():
         "trace_flags": "00",
         "trace_state": "vendor=opaque",
     }
-    result = execute_with_tool_deadline(
-        FixtureExecutor(), _step("trace_context"), runtime_context=context, timeout_seconds=10
-    )
+    result = _invoke(FixtureExecutor(), _step("trace_context"), timeout=10, **context)
     assert result["success"] is True
     assert result["pid"] != os.getpid()
     assert all(result[key] == value for key, value in context.items())
@@ -137,12 +149,8 @@ def test_real_adapter_reaps_hung_tool_and_child_then_reuses_executor(tmp_path, b
     children = {child.pid for child in multiprocessing.active_children()}
     late, receipt = tmp_path / "late", tmp_path / "receipt"
     start = time.monotonic()
-    result = execute_with_tool_deadline(
-        executor,
-        _step("hang", late=str(late), receipt=str(receipt), late_after=budget + 3),
-        runtime_context={"tenant_id": 7},
-        timeout_seconds=budget,
-    )
+    step = _step("hang", late=str(late), receipt=str(receipt), late_after=budget + 3)
+    result = _invoke(executor, step, timeout=budget, tenant_id=7)
     assert time.monotonic() - start < budget + 3
     if budget == 2 and not receipt.exists():
         code = result.get("reconciliation_evidence", result).get("error_code")
@@ -172,6 +180,11 @@ def test_child_unknown_io_cannot_be_hidden_by_successful_tool():
     assert result["io_reconciliation"] == [{"kind": "http_timeout", "method": "POST"}]
 
 
+def _customer_write(**payload):
+    params = {"entity": "customers", "operation": "create", "payload": payload}
+    return AgentStep(node_id="write", tool_id="business_db", action="write", params=params)
+
+
 def test_spawned_write_target_returns_to_owner_and_conversation(monkeypatch):
     from app.application.agent_task_context import scoped_conversation_user_id
     from app.services import tools_workflow_common as targets
@@ -184,15 +197,8 @@ def test_spawned_write_target_returns_to_owner_and_conversation(monkeypatch):
         "mod_id": "a",
         "session_id": "same",
     }
-    step = AgentStep(
-        node_id="write",
-        tool_id="business_db",
-        action="write",
-        params={"entity": "customers", "operation": "create", "payload": {}},
-    )
-    assert execute_with_tool_deadline(
-        FixtureExecutor(), step, runtime_context=context, timeout_seconds=5
-    )["success"]
+    step = _customer_write()
+    assert _invoke(FixtureExecutor(), step, **context)["success"]
     key = scoped_conversation_user_id("2", context)
     assert targets.get_recent_business_db_target(key) == {"entity": "customers", "id": 42}
     for field, value in [
@@ -225,12 +231,7 @@ def test_follow_up_memory_never_queries_database_or_infers_an_unverified_record(
     )
     result = {"success": True, "data": {"id": 9}, "business_verification": receipt}
     executor = SimpleNamespace(execute_with_deadline=lambda *_, **__: result)
-    step = AgentStep(
-        node_id="write",
-        tool_id="business_db",
-        action="write",
-        params={"entity": "customers", "operation": "create", "payload": {"id": 9}},
-    )
+    step = _customer_write(id=9)
     assert _invoke(executor, step, user_id="owner") is result
     assert targets.get_recent_business_db_target("owner") is None
 
@@ -301,18 +302,11 @@ def test_spawned_non_agent_model_call_keeps_each_requests_model_and_credentials(
         thread.start()
 
         def execute(owner):
-            from app.domain.shared_services.conversation.modstore_adapter import (
-                ModstoreOpenAICompatibleClient,
-                ModstorePlatformAdapter,
-            )
-
             base = f"http://127.0.0.1:{server.server_port}"
             client = (
                 OpenAI(api_key=f"fake-{owner}", base_url=f"{base}/v1")
                 if client_kind == "openai"
-                else ModstoreOpenAICompatibleClient(
-                    ModstorePlatformAdapter(platform_url=base, auth_token=f"fake-{owner}")
-                )
+                else _modstore_client(owner, base)
             )
             try:
                 with llm_client_scope(client, owner):
@@ -340,12 +334,7 @@ def test_default_adapter_refuses_unserializable_or_expired_start_without_dispatc
         ({"transaction": object()}, 1, {"tool_context_not_serializable"}),
         ({}, 0.001, {"tool_worker_not_started", "tool_timeout_unknown", "tool_deadline_expired"}),
     ):
-        result = execute_with_tool_deadline(
-            AgentToolExecutor(),
-            _step(),
-            runtime_context=context,
-            timeout_seconds=budget,
-        )
+        result = _invoke(AgentToolExecutor(), _step(), timeout=budget, **context)
         evidence = result.get("reconciliation_evidence", result)
         assert evidence["error_code"] in codes and result["success"] is False, result
         if result["error_code"] == "tool_deadline_expired":
@@ -411,15 +400,20 @@ def test_cleanup_races_preserve_results_and_unresolved_cleanup_blocks_reuse(
         assert again["error_code"] == "tool_cleanup_unresolved"
 
 
-def _route_receipt_client(owner="a", revision="r1"):
+def _modstore_client(owner, base):
     from app.domain.shared_services.conversation.modstore_adapter import (
         ModstoreOpenAICompatibleClient,
         ModstorePlatformAdapter,
     )
 
-    adapter = ModstorePlatformAdapter(
-        platform_url="https://fixture.invalid", auth_token=f"fake-{owner}"
+    return ModstoreOpenAICompatibleClient(
+        ModstorePlatformAdapter(platform_url=base, auth_token=f"fake-{owner}")
     )
+
+
+def _route_receipt_client(owner="a", revision="r1"):
+    client = _modstore_client(owner, "https://fixture.invalid")
+    adapter = client.adapter
     adapter.default_provider, adapter.default_model = "xiaomi", "flash"
     route = {
         "provider": "xiaomi",
@@ -430,7 +424,7 @@ def _route_receipt_client(owner="a", revision="r1"):
     }
     snapshot = {**route, "route_token": f"fake-route-token-{revision}", "route_state": "selected"}
     adapter._route_snapshots[(adapter._connection(), ("xiaomi", "flash"))] = snapshot
-    return ModstoreOpenAICompatibleClient(adapter), route, snapshot
+    return client, route, snapshot
 
 
 @pytest.mark.parametrize("invalid_result", [False, True])
@@ -476,8 +470,6 @@ def test_worker_metadata_cannot_attach_to_another_account_or_rotated_snapshot(fa
 
 
 def test_worker_metadata_inspection_never_instantiates_an_unused_client():
-    from unittest.mock import Mock
-
     from app.infrastructure.llm import client as routing
 
     factory = Mock(side_effect=AssertionError("must remain lazy"))
@@ -505,8 +497,6 @@ def test_worker_metadata_preserves_state_separately_from_snapshot_identity(state
 
 
 def _worker_envelope(folder, step, control, **options):
-    from unittest.mock import Mock
-
     from app.application.agent_orchestrator.tool_process import _worker
 
     payload = json.dumps({"step": step.to_dict(), "context": {}})
@@ -515,8 +505,6 @@ def _worker_envelope(folder, step, control, **options):
 
 
 def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
     from app.application.agent_orchestrator import tool_process
     from app.infrastructure.llm import client as routing
 
@@ -544,8 +532,6 @@ def test_worker_result_file_contains_only_public_route_identity(tmp_path, monkey
     [("raised_error", "tool_execution"), ("invalid_result", "result_encoding")],
 )
 def test_worker_failure_report_distinguishes_execute_from_encode(tmp_path, action, stage):
-    from unittest.mock import Mock
-
     control = Mock()
     encoded = _worker_envelope(tmp_path, _step(action), control, initialize=False)
     control.send_bytes.assert_called_with(b"d")

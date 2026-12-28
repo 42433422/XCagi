@@ -30,9 +30,10 @@ def test_catalog_listing_skips_per_tool_denial_audit(monkeypatch):
 
 
 def test_static_tool_catalog_avoids_authorization_and_is_cached(monkeypatch):
+    from xcagi_core import XIAOX_TOOL_NAMES
+
     from app.application.agent_orchestrator import tool_spec
     from app.infrastructure.xiaox import tools as xi
-    from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
     def forbidden(**_options):
         raise AssertionError("static protocol schemas must not compile business capabilities")

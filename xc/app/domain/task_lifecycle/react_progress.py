@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal, cast
 
+import xcagi_core as core
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
@@ -194,24 +195,26 @@ def input_revision(run: Any) -> str:
     return canonical_digest(revision)
 
 
-def requires_actions(state: dict[str, Any]) -> bool:
-    return any(
-        task["evidence"] == "host_receipt" and not task["completed"]
-        for task in (state.get("repair") or {}).get("tasks", [])
-    )
+requires_actions = core.requires_actions
+
+
+def _review_evidence(run: Any, rows: list[dict[str, Any]], output: str | None) -> tuple[str, str, list[str]]:
+    revision, facts = input_revision(run), receipt_facts(rows)
+    return canonical_digest({"input": revision, "facts": facts, "reply": output}), revision, facts
 
 
 def review_signature(run: Any, rows: list[dict[str, Any]], output: str) -> str:
-    # A genuinely revised reply may satisfy a reply goal without another tool.
-    # Only an identical candidate under the same original input/evidence is a
-    # duplicate review; new prose still consumes the existing verification budget.
-    return canonical_digest(
-        {
-            "input": input_revision(run),
-            "facts": receipt_facts(rows),
-            "reply": output,
-        }
-    )
+    return _review_evidence(run, rows, output)[0]
+
+
+def recovery_channel(
+    turn: core.AgentTurn, run: Any, rows: list[dict[str, Any]], output: str | None, *, business: bool, structured: bool
+) -> str | None:
+    """Use one snapshot for duplicate replies and unchanged business evidence."""
+    state = run.metadata["xiaox_runtime"][CONTROL_KEY]
+    actions = requires_actions(state)
+    channel = output_channel(output or "") if not structured and (business or actions) else "reply"
+    return turn.review_channel(state, channel, *_review_evidence(run, rows, output), actions)
 
 
 def ensure_control(metadata: dict[str, Any], max_calls: int) -> dict[str, Any]:
@@ -257,93 +260,38 @@ def bind_repair(
     # a changed output/version must be reviewed before it can authorize repair.
     evidence_rows = {str(row["child_run_id"]): row for row in rows if row.get("child_run_id")}
 
-    def diagnostics(goal: Any) -> dict[str, Any]:
-        linked = {key: evidence_rows[key] for key in goal.evidence_ids if key in evidence_rows}
-        missing = (
-            sorted(set(goal.evidence_ids) - linked.keys()) if goal.kind in {"read", "write"} else []
-        )
-        affected: set[str] = set()
-        conflicts = False
-        for row in linked.values():
-            manifest = (row.get("receipt") or {}).get("result_manifest") or {}
-            conflicts = conflicts or bool(manifest.get("conflicts"))
-            affected.update(
-                item for item in manifest.get("affected_run_ids", []) if isinstance(item, str)
-            )
-        return {
-            "evidence_ids": list(goal.evidence_ids),
-            "missing_evidence_ids": missing,
-            "evidence_versions": {
-                key: canonical_digest(goal_receipt_evidence(row)) for key, row in linked.items()
-            },
-            "affected_run_ids": sorted(affected),
-            "reason": goal.reason,
-            "failure_kind": (
-                "none"
-                if goal.status != "unmet"
-                else "source_conflict"
-                if conflicts
-                else "evidence_missing"
-                if goal.kind in {"read", "write"} and (not linked or missing)
-                else "business_requirement"
-            ),
-        }
-
-    tasks = [
-        RepairTask(
-            goal_id=goal.goal_id,
-            source_id=goal.source_id,
-            requirement=goal.source,
-            kind=goal.kind,
-            completed=goal.status != "unmet",
-            evidence="host_receipt" if goal.kind in {"read", "write"} else "reply",
-            **diagnostics(goal),
-            steps=(
-                [
-                    RepairStep(operation="discover_authorized_capability"),
-                    RepairStep(operation="execute_with_schema", depends_on=[0]),
-                ]
-                + [RepairStep(operation="independent_readback", depends_on=[1])]
-                if goal.kind in {"read", "write"}
-                else [RepairStep(operation="deliver_reply")]
-            ),
-        )
-        for goal in review.goals
-        if goal.status != "not_applicable"
-    ]
+    tasks, channel = core.repair_tasks(
+        review.goals,
+        evidence_rows,
+        lambda row: canonical_digest(goal_receipt_evidence(row)),
+        [
+            {"operation": "discover_authorized_capability"},
+            {"operation": "execute_with_schema", "depends_on": [0]},
+            {"operation": "independent_readback", "depends_on": [1]},
+        ],
+        [{"operation": "deliver_reply"}],
+    )
+    facts = receipt_facts(rows)
     contract = RepairContract(
         goal_digest=run.metadata["runtime_goal_digest"],
         original_request=run.metadata["runtime_goal_contract"]["request"]["text"],
         review_digest=report["report_digest"],
         tasks=tasks,
-        preserved_receipts=receipt_facts(rows),
+        preserved_receipts=facts,
         strategy=STRATEGIES[state["strategy"]],
-        required_channel="host_tools"
-        if any(task.evidence == "host_receipt" and not task.completed for task in tasks)
-        else "reply",
+        required_channel=channel,
     ).model_dump()
     state.update(
         repairing=True,
         repair=contract,
-        facts=receipt_facts(rows),
+        facts=facts,
         input_revision=input_revision(run),
     )
     return contract
 
 
 def admit_turn(metadata: dict[str, Any]) -> None:
-    state = metadata[CONTROL_KEY]
-    if state.get("blocked_reason"):
-        raise ValueError(state["blocked_reason"])
-    key = "repair_turns" if state.get("repairing") else "execution_turns"
-    budget = "repair" if state.get("repairing") else "execution"
-    if state[key] >= state["limits"][budget]:
-        raise ValueError(
-            "react_repair_budget_exhausted"
-            if state.get("repairing")
-            else "react_execution_budget_exhausted"
-        )
-    state[key] += 1
+    core.admit_react_turn(metadata[CONTROL_KEY])
 
 
 def note_no_progress(
@@ -351,12 +299,9 @@ def note_no_progress(
 ) -> str:
     """Each stalled attempt changes strategy once, using the original SQL CAS."""
     state = metadata[CONTROL_KEY]
-    facts = receipt_facts(rows)
-    if set(facts) - set(state["facts"]):
-        state.update(facts=facts, no_progress=0)
-        return "progress"
-    state["repairing"] = True
-    state["no_progress"] += 1
+    decision = core.react_progress(state, receipt_facts(rows))
+    if decision == "progress":
+        return decision
     run.add_event(
         "runtime.progress.stalled",
         "未获得新的已核验业务证据",
@@ -366,9 +311,7 @@ def note_no_progress(
             "strategy": STRATEGIES[state["strategy"]],
         },
     )
-    if state["no_progress"] >= state["limits"]["no_progress"] or (
-        state["strategy_switches"] >= state["limits"]["strategy_switches"]
-    ):
+    if decision == "blocked":
         state["blocked_reason"] = "react_no_progress_exhausted"
         return "blocked"
     state["strategy"] += 1

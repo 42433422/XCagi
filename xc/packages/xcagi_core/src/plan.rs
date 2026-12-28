@@ -79,14 +79,22 @@ impl PlanGraph {
         if activation == Some(true) || order.len() == self.edges.len() {
             Ok((order, layers))
         } else {
-            Err(cycle(&self.edges, self.discovery))
+            Err(walk(&self.edges, self.discovery, true, |_, _| {})
+                .expect("unfinished topological layer without cycle"))
         }
     }
 }
 
 /// Iterative DFS like CPython 3.12 graphlib. Start at the first *discovered* node,
 /// even if it was introduced as a predecessor before its own declaration.
-fn cycle(edges: &[Vec<usize>], discovery: Vec<usize>) -> Vec<usize> {
+/// Diagnostics stop on a back edge. Employee graphs also need postorder,
+/// including cyclic components, with the root of each traversal tree.
+pub(crate) fn walk(
+    edges: &[Vec<usize>],
+    discovery: impl IntoIterator<Item = usize>,
+    stop_on_cycle: bool,
+    mut finish: impl FnMut(usize, usize),
+) -> Option<Vec<usize>> {
     let mut seen = vec![false; edges.len()];
     let mut active = vec![false; edges.len()];
     let mut stack = Vec::new();
@@ -100,36 +108,40 @@ fn cycle(edges: &[Vec<usize>], discovery: Vec<usize>) -> Vec<usize> {
             seen[*v] = true;
             let Some(&next) = children.next() else {
                 active[*v] = false;
+                finish(root, *v);
                 stack.pop();
                 continue;
             };
-            if active[next] {
+            if stop_on_cycle && active[next] {
                 let mut path: Vec<_> = stack
                     .iter()
                     .map(|&(i, _)| i)
                     .skip_while(|&i| i != next)
                     .collect();
                 path.push(next);
-                return path;
+                return Some(path);
             }
             if !seen[next] {
                 stack.push((next, edges[next].iter()));
             }
         }
     }
-    unreachable!("unfinished topological layer without cycle")
+    None
 }
 
 #[cfg(feature = "python")]
 #[pyfunction]
 fn plan_order(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>)> {
-    let (order, error, _, _) = plan_profile(nodes)?;
+    let (order, error, _, _) = plan_profile(nodes, None)?;
     Ok((order, error))
 }
 
 #[cfg(feature = "python")]
-#[pyfunction]
-fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String>, usize, usize)> {
+#[pyfunction(signature = (nodes, parents=None))]
+fn plan_profile(
+    nodes: &Bound<'_, PyAny>,
+    parents: Option<&Bound<'_, PyDict>>,
+) -> PyResult<(Vec<usize>, Option<String>, usize, usize)> {
     let py = nodes.py();
     let nodes = nodes.try_iter()?.collect::<PyResult<Vec<_>>>()?;
     let ids = nodes
@@ -193,7 +205,7 @@ fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String
         }
     }
     let mut graph = PlanGraph::new(nodes.len());
-    for (i, parents) in incoming.into_iter().enumerate() {
+    for (i, parents) in incoming.iter().enumerate() {
         graph.discovery.push(i);
         for parent in parents.iter() {
             graph.depend(i, positions.as_any().get_item(parent)?.extract()?);
@@ -201,38 +213,109 @@ fn plan_profile(nodes: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Option<String
     }
     let edges = graph.waiting.iter().sum();
     let route = match graph.traverse(None) {
-        Ok((order, layers)) => return Ok((order, None, edges, layers)),
+        Ok((order, layers)) => {
+            // Publish only the validated graph, including conditional edges.
+            if let Some(out) = parents {
+                for (id, deps) in ids.iter().zip(incoming) {
+                    out.set_item(id, deps)?;
+                }
+            }
+            return Ok((order, None, edges, layers));
+        }
         Err(path) => path.iter().map(|&i| &ids[i]).collect::<Vec<_>>(),
     };
     let path = PyString::new(py, " -> ").call_method1("join", (route,))?;
     invalid(format!("计划依赖或条件边形成环: {path}"))
 }
 
-/// Plan identity and node ID are checked by the owning repository. Compare
-/// the four mutable call fields without JSON coercion or a second parameter copy.
+/// Persisted records are Python model attributes or fields of original JSON.
+/// Missing required attributes must never compare equal as two null values.
+pub trait Record: crate::context::View {
+    fn attribute(&self, key: &'static str) -> Result<Option<Self>, Self::Error>;
+    fn dictionary(&self) -> Result<bool, Self::Error> {
+        Ok(self.is_object())
+    }
+    fn different(&self, other: &Self) -> Result<bool, Self::Error> {
+        Ok(!self.same(other)?)
+    }
+    fn matches_id(&self, id: &str) -> Result<bool, Self::Error> {
+        Ok(self.string() == Some(id))
+    }
+    fn identical(&self, other: &Self) -> bool;
+}
+
+impl Record for &serde_json::Value {
+    fn attribute(&self, key: &'static str) -> Result<Option<Self>, Self::Error> {
+        crate::context::View::get(self, key)
+    }
+    fn identical(&self, other: &Self) -> bool {
+        std::ptr::eq(*self, *other)
+    }
+}
+
 #[cfg(feature = "python")]
-#[pyfunction]
-fn same_planned_call(node: &Bound<'_, PyAny>, step: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let py = node.py();
-    for key in [
-        intern!(py, "tool_id"),
-        intern!(py, "action"),
-        intern!(py, "params"),
-        intern!(py, "depends_on"),
-    ] {
-        let (a, b) = (node.getattr(key)?, step.getattr(key)?);
-        if !a.is(&b) && !a.eq(b)? {
+impl Record for Bound<'_, PyAny> {
+    #[inline(always)]
+    fn attribute(&self, key: &'static str) -> PyResult<Option<Self>> {
+        macro_rules! fields {
+            ($($name:ident)+) => { match key {
+                $(stringify!($name)=>self.getattr(intern!(self.py(),stringify!($name))),)+
+                _=>self.getattr(key)
+            }}
+        }
+        fields!(step_id node_id action tool_id params depends_on status output risk idempotent
+                read_only call_id metadata run_id employee_id message user_id event_type data event_id sequence)
+        .map(Some)
+    }
+    fn dictionary(&self) -> PyResult<bool> {
+        self.cast::<PyDict>()?;
+        Ok(true)
+    }
+    fn different(&self, other: &Self) -> PyResult<bool> {
+        self.ne(other)
+    }
+    fn matches_id(&self, id: &str) -> PyResult<bool> {
+        self.eq(id)
+    }
+    fn identical(&self, other: &Self) -> bool {
+        self.is(other)
+    }
+}
+
+macro_rules! required {
+    ($obj:expr,$key:expr) => {
+        match $obj.attribute($key)? {
+            Some(value) => value,
+            None => return Ok(false),
+        }
+    };
+}
+pub(crate) use required;
+
+pub fn same_call<R: Record>(node: &R, step: &R) -> Result<bool, R::Error> {
+    for key in ["tool_id", "action", "params", "depends_on"] {
+        let (a, b) = (required!(node, key), required!(step, key));
+        if !a.identical(&b) && !a.same(&b)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn same_planned_call<'py>(
+    node: &Bound<'py, PyAny>,
+    step: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    same_call(node, step)
+}
+
 /// Index once and require a one-to-one binding. A duplicate persisted step
 /// must not hide an earlier receipt when the plan is resumed.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn plan_bindings<'py>(
+pub(crate) fn plan_bindings<'py>(
     nodes: &Bound<'py, PyAny>,
     steps: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -258,10 +341,103 @@ fn plan_bindings<'py>(
     Ok((index.len() == keys.len()).then_some(index))
 }
 
+/// Rebuild per snapshot, as in Codex rollout reconstruction. Keep every
+/// attempt in ledger order: a later rejection cannot discharge a prior write.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn revision_calls<'py>(
+    calls: &Bound<'py, PyAny>,
+) -> PyResult<std::collections::HashMap<String, Vec<Bound<'py, PyAny>>>> {
+    let mut by_step = std::collections::HashMap::<_, Vec<_>>::new();
+    for call in calls.try_iter()? {
+        let call = call?;
+        let id: String = call.getattr(intern!(calls.py(), "step_id"))?.extract()?;
+        by_step.entry(id).or_default().push(call);
+    }
+    Ok(by_step)
+}
+
+pub fn replacement_safe<R: Record>(
+    step: &R,
+    attempts: &[R],
+    unknown: impl Fn(&R) -> Result<bool, R::Error>,
+    bound: impl Fn(&R, &R) -> Result<bool, R::Error>,
+    rejected: impl Fn(&R) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    if attempts.is_empty() {
+        return Ok(!required!(step, "attempt_count").truthy()?
+            && !required!(step, "started_at").truthy()?);
+    }
+    let id = required!(step, "step_id");
+    for call in attempts {
+        let state = required!(call, "status");
+        let output = required!(call, "output");
+        let contract = required!(call, "metadata").field("verification_contract")?;
+        if !id.same(&required!(call, "step_id"))?
+            || state.equals("running")?
+            || unknown(&output)?
+            || !contract.is_object()
+            || !bound(call, &contract)?
+            || !(contract.field("read_only")?.is_true()
+                || state.equals("failed")? && rejected(&output)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn revision_effects_safe<'py>(
+    step: &Bound<'py, PyAny>,
+    calls: Vec<Bound<'py, PyAny>>,
+    unknown: &Bound<'py, PyAny>,
+    bound: &Bound<'py, PyAny>,
+    rejected: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    replacement_safe(
+        step,
+        &calls,
+        |output| unknown.call1((output,))?.is_truthy(),
+        |call, contract| bound.call1((call, contract))?.is_truthy(),
+        |output| rejected.call1((output,))?.is_truthy(),
+    )
+}
+
+/// Resolve the audited node first. A legacy invocation without a matching
+/// ID may select only one unfinished call, never the first of several.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn plan_dispatch_step<'py>(
+    steps: &Bound<'py, PyDict>,
+    node_id: &str,
+    tool: &str,
+    action: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Some(bound) = steps.get_item(node_id)? {
+        return Ok(Some(bound));
+    }
+    let py = steps.py();
+    let mut candidate = None;
+    for (_, step) in steps.iter() {
+        if step.getattr(intern!(py, "tool_id"))?.eq(tool)?
+            && step.getattr(intern!(py, "action"))?.eq(action)?
+        {
+            let state = step.getattr(intern!(py, "status"))?;
+            if !state.eq("completed")? && !state.eq("skipped")? && candidate.replace(step).is_some()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(candidate)
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature=(metadata, steps=None))]
-fn plan_approvals<'py>(
+pub(crate) fn plan_approvals<'py>(
     metadata: &Bound<'py, PyDict>,
     steps: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Option<Bound<'py, PySet>>> {
@@ -284,60 +460,87 @@ fn plan_approvals<'py>(
     Ok(Some(ids))
 }
 
-#[cfg(feature = "python")]
-#[pyfunction]
-fn can_replay_interrupted_read(step: &Bound<'_, PyAny>, spec: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let py = step.py();
-    let safe = intern!(py, "idempotent");
-    let risk = intern!(py, "risk");
-    Ok(step.getattr(safe)?.is_truthy()?
-        && !spec.is_none()
-        && spec.getattr(safe)?.is_truthy()?
-        && spec.getattr(intern!(py, "read_only"))?.is_truthy()?
-        && step.getattr(risk)?.eq("low")?
-        && spec.getattr(risk)?.eq("low")?)
+pub fn can_replay<R: Record>(step: &R, spec: &R) -> Result<bool, R::Error> {
+    Ok(required!(step, "idempotent").truthy()?
+        && !spec.is_null()
+        && required!(spec, "idempotent").truthy()?
+        && required!(spec, "read_only").truthy()?
+        && required!(step, "risk").equals("low")?
+        && required!(spec, "risk").equals("low")?)
 }
 
-/// The Codex retry path reviews the actual retry authority. Here an untouched
-/// successor can only re-enter its own approval flow. It inherits no grant.
+/// A verified frontier admits untouched work to its own approval flow. It
+/// does not confer a previous step's permission on a retry.
+pub fn allowed<R: Record>(
+    node: &R,
+    step: &R,
+    spec: &R,
+    needs_approval: impl FnOnce(R) -> Result<bool, R::Error>,
+    frontier: bool,
+    approved: &str,
+    checkpoint: &str,
+) -> Result<bool, R::Error> {
+    if spec.is_null() {
+        return Ok(false);
+    }
+    let status = required!(step, "status");
+    let pending = status.equals("pending")?;
+    let grade = required!(step, "risk");
+    if frontier
+        && pending
+        && required!(node, "risk").same(&grade)?
+        && grade.same(&required!(spec, "risk"))?
+    {
+        let frozen = required!(step, "idempotent");
+        if required!(node, "idempotent").same(&frozen)?
+            && frozen.same(&required!(spec, "idempotent"))?
+        {
+            return Ok(true);
+        }
+    }
+    if grade.equals("high")? {
+        let id = required!(step, "step_id");
+        return Ok(
+            (!approved.is_empty() && pending && id.matches_id(approved)?)
+                || (!checkpoint.is_empty()
+                    && (pending || status.equals("running")?)
+                    && id.matches_id(checkpoint)?),
+        );
+    }
+    Ok(!needs_approval(required!(node, "node_id"))?
+        && (pending || status.equals("running")? || status.equals("failed")?)
+        && required!(node, "idempotent").truthy()?
+        && required!(node, "risk").same(&grade)?
+        && can_replay(step, spec)?)
+}
 #[cfg(feature = "python")]
 #[pyfunction]
-fn continuation_allowed(
-    node: &Bound<'_, PyAny>,
-    step: &Bound<'_, PyAny>,
-    spec: &Bound<'_, PyAny>,
-    approvals: &Bound<'_, PySet>,
+pub(crate) fn can_replay_interrupted_read<'py>(
+    step: &Bound<'py, PyAny>,
+    spec: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    can_replay(step, spec)
+}
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn continuation_allowed<'py>(
+    node: &Bound<'py, PyAny>,
+    step: &Bound<'py, PyAny>,
+    spec: &Bound<'py, PyAny>,
+    approvals: &Bound<'py, PySet>,
     frontier: bool,
     approved: &str,
     checkpoint: &str,
 ) -> PyResult<bool> {
-    if spec.is_none() {
-        return Ok(false);
-    }
-    let py = step.py();
-    let risk = intern!(py, "risk");
-    let idem = intern!(py, "idempotent");
-    let status = step.getattr(intern!(py, "status"))?;
-    let pending = status.eq("pending")?;
-    let grade = step.getattr(risk)?;
-    if frontier && pending && node.getattr(risk)?.eq(&grade)? && grade.eq(spec.getattr(risk)?)? {
-        let frozen = step.getattr(idem)?;
-        if node.getattr(idem)?.eq(&frozen)? && frozen.eq(spec.getattr(idem)?)? {
-            return Ok(true);
-        }
-    }
-    if grade.eq("high")? {
-        let id = step.getattr(intern!(py, "step_id"))?;
-        return Ok((!approved.is_empty() && pending && id.eq(approved)?)
-            || (!checkpoint.is_empty()
-                && (pending || status.eq("running")?)
-                && id.eq(checkpoint)?));
-    }
-    Ok(!approvals.contains(node.getattr(intern!(py, "node_id"))?)?
-        && (pending || status.eq("running")? || status.eq("failed")?)
-        && node.getattr(idem)?.is_truthy()?
-        && node.getattr(risk)?.eq(grade)?
-        && can_replay_interrupted_read(step, spec)?)
+    allowed(
+        node,
+        step,
+        spec,
+        |id| approvals.contains(id),
+        frontier,
+        approved,
+        checkpoint,
+    )
 }
 
 /// Compare frozen calls before live authorization. Compare policy only after
@@ -571,6 +774,9 @@ fn clarification_fields(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
     m.add_function(wrap_pyfunction!(plan_bindings, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_calls, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_effects_safe, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_dispatch_step, m)?)?;
     m.add_function(wrap_pyfunction!(plan_approvals, m)?)?;
     m.add_function(wrap_pyfunction!(can_replay_interrupted_read, m)?)?;
     m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;

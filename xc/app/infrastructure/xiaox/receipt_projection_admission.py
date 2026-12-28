@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
+from xcagi_core import settled_receipt
+
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES,
     WAITING_STATES,
     model_unsettled,
-    receipt_settled_failure,
     receipt_state,
     receipt_verified,
     verified_receipt_artifacts,
 )
+from app.domain.task_lifecycle.results import StepOutputs, execution_result_proven_not_executed
 from app.domain.task_lifecycle.verification_schedule import readable_review_source
 
 
@@ -34,28 +36,12 @@ def projection_allowed(run: AgentRun) -> bool:
     )
 
 
-def _settled_continuation_evidence(row: dict[str, Any]) -> bool:
-    """A finished contract-checked read is settled evidence, not a verified write."""
-    if receipt_verified(row) or receipt_settled_failure(row):
-        return True
-    from app.domain.task_lifecycle.results import verification_supports_business_completion
-
-    receipt = row.get("receipt") or {}
-    if row.get("read_only") is not True or receipt.get("reconciliation_required") is True:
-        return False
-    state = receipt_state(row)  # Includes nested execution uncertainty.
-    if state in {"cancelled", "rejected"}:
-        return receipt.get("success") is False
-    return (
-        state == "completed"
-        and receipt.get("success") is True
-        and verification_supports_business_completion(receipt.get("verification"))
-    )
-
-
 def _continuation_ready(run: AgentRun, rows: list[dict[str, Any]]) -> bool:
     """Resume once on new settled child evidence; never replay the child itself."""
-    if not rows or not all(_settled_continuation_evidence(row) for row in rows):
+    if not rows or not all(
+        receipt_verified(row) or settled_receipt(row, StepOutputs, execution_result_proven_not_executed, True)
+        for row in rows
+    ):
         return False
     previous = run.final_output.get("xiaox_result") or {}
     if previous.get("exit_status") == "continuation_pending":

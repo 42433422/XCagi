@@ -577,6 +577,9 @@ def test_real_sql_resume_failures_bound_parent_copy_work(monkeypatch, trusted_ac
     before = store.repository.get(parent.run_id).to_dict()
     _bound_parent_metadata_copies(monkeypatch, parent.run_id, len(calls))
     assert resume_error(store, store.get(parent.run_id), rows) == ""
+    monkeypatch.setattr(receipts.run_lifecycle, "safe_continuation_error", lambda child: "blocked")
+    drift = {**rows[0], "generation": -1}
+    assert resume_error(store, store.get(parent.run_id), [drift]) == "blocked"
     assert store.repository.get(parent.run_id).to_dict() == before
 
 

@@ -1,70 +1,19 @@
-"""conversation/helpers 测试 — 覆盖 DB 读令牌、Excel 路径提取、运行时上下文合并、错误映射等。"""
-
-from __future__ import annotations
-
-import os
-import re
-from unittest.mock import MagicMock, patch
+"""The conversation routes and chat application share authorization, timeouts and stream markers."""
 
 import pytest
-from fastapi import HTTPException, Request
 
 from app.application.ai_chat.compat import helpers as chat_helpers
 from app.fastapi_routes.domains.conversation import helpers
-
-# ---------------------------------------------------------------------------
-# _chat_request_subject
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _message_requires_db_read_token
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _chat_read_token_required_payload
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _ensure_chat_db_read_authorized
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _xcagi_chat_http_exc
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _xcagi_compat_reply_payload
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _extract_excel_paths_from_message
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _extract_excel_paths_from_context
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _merge_runtime_context_with_message_paths
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _xcagi_chat_timeout_seconds
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "name",
     [
+        "_ensure_chat_db_read_authorized",
+        "_chat_db_read_grace_seconds_left",
+        "_touch_chat_db_read_grace",
+        "_chat_db_read_grace_until",
+        "_chat_db_read_grace_lock",
         "_xcagi_chat_timeout_error_payload",
         "_xcagi_chat_timeout_seconds",
         "_xcagi_stream_first_token_timeout_seconds",
@@ -97,11 +46,6 @@ class TestXcagiChatTimeoutSeconds:
         assert helpers._xcagi_chat_timeout_seconds() == 120.0
 
 
-# ---------------------------------------------------------------------------
-# _xcagi_stream_first_token_timeout_seconds
-# ---------------------------------------------------------------------------
-
-
 class TestXcagiStreamFirstTokenTimeoutSeconds:
     def test_default(self, monkeypatch):
         monkeypatch.delenv("XCAGI_CHAT_STREAM_FIRST_TOKEN_TIMEOUT_SEC", raising=False)
@@ -116,11 +60,6 @@ class TestXcagiStreamFirstTokenTimeoutSeconds:
         assert helpers._xcagi_stream_first_token_timeout_seconds() == 20.0
 
 
-# ---------------------------------------------------------------------------
-# _xcagi_stream_idle_notice_seconds
-# ---------------------------------------------------------------------------
-
-
 class TestXcagiStreamIdleNoticeSeconds:
     def test_default(self, monkeypatch):
         monkeypatch.delenv("XCAGI_CHAT_STREAM_IDLE_NOTICE_SEC", raising=False)
@@ -129,11 +68,6 @@ class TestXcagiStreamIdleNoticeSeconds:
     def test_custom(self, monkeypatch):
         monkeypatch.setenv("XCAGI_CHAT_STREAM_IDLE_NOTICE_SEC", "15")
         assert helpers._xcagi_stream_idle_notice_seconds() == 15.0
-
-
-# ---------------------------------------------------------------------------
-# _xcagi_chat_timeout_error_payload
-# ---------------------------------------------------------------------------
 
 
 class TestXcagiChatTimeoutErrorPayload:
@@ -145,21 +79,6 @@ class TestXcagiChatTimeoutErrorPayload:
         assert payload["requires_reconciliation"] is True
         assert payload["message"] == payload["response"] == payload["data"]["text"]
         assert "勿重复提交" in payload["message"]
-
-
-# ---------------------------------------------------------------------------
-# _sse_event_line
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# _thinking_steps_from_planner_stream_text
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# strip_planner_stream_markers
-# ---------------------------------------------------------------------------
 
 
 class TestStripPlannerStreamMarkers:
@@ -180,15 +99,3 @@ class TestStripPlannerStreamMarkers:
         user_text, thinking = strip_planner_stream_markers("")
         assert user_text == ""
         assert thinking is None
-
-
-# ---------------------------------------------------------------------------
-# XcagiCompatChatBody
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# XcagiCompatChatBatchBody
-# ---------------------------------------------------------------------------
-
-

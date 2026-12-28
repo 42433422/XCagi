@@ -2,17 +2,9 @@
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable
 from typing import Any
 
-# Gates may additionally accept the trusted per-call runtime_context keyword.
-GateFn = Callable[..., dict[str, Any]]
-
-logger = logging.getLogger(__name__)
-
-READ_TOOLS = ("excel_analysis", "excel_join_compare")
-DOC_TOOLS = ("generate_office_document",)
+from xcagi_core import employee_default_tools, employee_tool_intersection
 
 
 def __getattr__(name: str):
@@ -27,44 +19,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-_EXCEL_KW = (
-    "excel",
-    "表格",
-    "spreadsheet",
-    "数据",
-    "data",
-    "sheet",
-    "csv",
-    "汇总",
-    "统计",
-    "analy",
-    "分析",
-    "报表",
-)
-_CHART_KW = ("chart", "图表", "可视", "viz", "plot", "看板", "dashboard")
-_DOC_KW = (
-    "文档",
-    "报告",
-    "报表",
-    "document",
-    "word",
-    "报价",
-    "单据",
-    "receipt",
-    "deliver",
-    "交付",
-    "generate",
-    "合同",
-    "contract",
-    "letter",
-    "函",
-    "ppt",
-    "幻灯",
-    "pdf",
-)
-_IMPORT_KW = ("导入", "入库", "import", "批量", "bulk", "录入", "ingest", "写库")
-
-
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -73,28 +27,14 @@ def _explicit_allowlist(config: dict[str, Any], manifest: dict[str, Any]) -> lis
     actions = _as_dict(config.get("actions"))
     agent = _as_dict(actions.get("agent"))
     v2 = _as_dict(manifest.get("employee_config_v2"))
-    allowed: list[str] | None = None
+    layers = []
     for layer in (config, actions, agent, v2, manifest):
-        if "tools" not in layer:
-            continue
-        candidate = layer["tools"]
-        if not isinstance(candidate, list):
-            return []
-        declared = list(
-            dict.fromkeys(x.strip() for x in candidate if isinstance(x, str) and x.strip())
-        )
-        if allowed is None:
-            allowed = declared
-            continue
-        narrowed: list[str] = []
-        for left in allowed:
-            for right in declared:
-                if left == right or ("." not in right and left.startswith(right + ".")):
-                    narrowed.append(left)
-                elif "." not in left and right.startswith(left + "."):
-                    narrowed.append(right)
-        allowed = list(dict.fromkeys(narrowed))
-    return allowed
+        if "tools" in layer:
+            tools = layer["tools"]
+            if not isinstance(tools, list):
+                return []
+            layers.append([name for name in tools if isinstance(name, str)])
+    return employee_tool_intersection(layers)
 
 
 def _capability_text(manifest: dict[str, Any], config: dict[str, Any]) -> str:
@@ -127,14 +67,7 @@ def is_read_only(manifest: dict[str, Any], config: dict[str, Any]) -> bool:
 def _employee_scope(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     allow = _explicit_allowlist(config, manifest)
     if allow is None:
-        text = _capability_text(manifest, config)
-        scopes = (
-            ((*_EXCEL_KW, *_CHART_KW), READ_TOOLS),
-            (_DOC_KW, DOC_TOOLS),
-            (_IMPORT_KW, ("elt_import", "excel_import")),
-        )
-        allow = [name for words, names in scopes if any(w in text for w in words) for name in names]
-        allow = allow or [*READ_TOOLS, *DOC_TOOLS]
+        allow = employee_default_tools(_capability_text(manifest, config))
     return {"allowed_tools": allow, "read_only": is_read_only(manifest, config), "exclude_tools": {"employee"}}
 
 

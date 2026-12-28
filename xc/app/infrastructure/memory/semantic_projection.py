@@ -8,6 +8,8 @@ import logging
 import math
 from typing import Any
 
+from xcagi_core import cosine_similarity
+
 from app.infrastructure.llm.embedding_service import get_default_embedding_service
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -26,20 +28,6 @@ def _vector(value: Any, dimension: int) -> list[float] | None:
     if not any(vector):
         return None
     return vector
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    # _vector has already required finite, nonzero vectors. Scaling each
-    # independently keeps at least one component at unit magnitude and
-    # prevents both underflow of the norm and overflow of the dot product.
-    scale_a = max(map(abs, a))
-    scale_b = max(map(abs, b))
-    scaled_a = [x / scale_a for x in a]
-    scaled_b = [y / scale_b for y in b]
-    score = math.fsum(x * y for x, y in zip(scaled_a, scaled_b)) / (
-        math.hypot(*scaled_a) * math.hypot(*scaled_b)
-    )
-    return max(-1.0, min(1.0, score))
 
 
 def query_semantic_projection(
@@ -119,7 +107,7 @@ def query_semantic_projection(
                 "chunk_id": row["chunk_id"],
                 "content": row["content"],
                 "metadata": row["metadata"],
-                "score": _cosine(query_vector, vectors[row["chunk_id"]]),
+                "score": cosine_similarity(query_vector, vectors[row["chunk_id"]]),
             }
             for row in rows
         ]

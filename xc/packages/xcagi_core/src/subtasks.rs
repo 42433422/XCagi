@@ -1,147 +1,542 @@
-//! Codex wait_agent observes terminal status. XCAGI additionally binds the
-//! original SQL call and its frozen evidence before accepting a child effect.
-use crate::verification::{flag, text, Row};
-use pyo3::{
-    intern,
-    prelude::*,
-    types::{PyDict, PyList},
-};
+//! Codex wait_agent observes a wakeup. Only the frozen parent and original
+//! SQL call can establish that the assigned employee performed this work.
+use crate::context::{Meter, View};
+use crate::cost::{remaining, Units};
+use crate::outcomes::Receipt;
+use crate::plan::{required, Record};
 
-type Value<'py> = Bound<'py, PyAny>;
-
-#[pyfunction]
-fn employee_call_matches(
-    saved_step: &Value<'_>,
-    saved_call: &Value<'_>,
-    step: &Value<'_>,
-    call: &Value<'_>,
-    output: &Value<'_>,
-    digest: &Value<'_>,
-) -> PyResult<bool> {
+pub fn call_matches<R: Record>(
+    saved_step: &R,
+    saved_call: &R,
+    step: &R,
+    call: &R,
+    output: &R,
+    digest: impl FnOnce(&R) -> Result<R, R::Error>,
+) -> Result<bool, R::Error> {
     for key in ["step_id", "node_id", "tool_id", "action", "params"] {
-        if saved_step.getattr(key)?.ne(step.getattr(key)?)?
-            || saved_call.getattr(key)?.ne(call.getattr(key)?)?
+        if required!(saved_step, key).different(&required!(step, key))?
+            || required!(saved_call, key).different(&required!(call, key))?
         {
             return Ok(false);
         }
     }
     for key in ["call_id", "status", "output"] {
-        if saved_call.getattr(key)?.ne(call.getattr(key)?)? {
+        if required!(saved_call, key).different(&required!(call, key))? {
             return Ok(false);
         }
     }
-    let stored = saved_call.getattr("metadata")?.cast_into::<PyDict>()?;
-    let live = call.getattr("metadata")?.cast_into::<PyDict>()?;
-    let contract = dict_field!(&stored, "verification_contract");
-    if !contract.is_truthy()?
-        || contract.ne(dict_field!(&live, "verification_contract"))?
-        || saved_step.getattr("output")?.ne(output)?
-        || saved_call.getattr("output")?.ne(output)?
+    let stored = required!(saved_call, "metadata");
+    if !stored.dictionary()? {
+        return Ok(false);
+    }
+    let live = required!(call, "metadata");
+    let contract = stored.field("verification_contract")?;
+    if !live.dictionary()?
+        || !contract.truthy()?
+        || contract.different(&live.field("verification_contract")?)?
+        || required!(saved_step, "output").different(output)?
+        || required!(saved_call, "output").different(output)?
     {
         return Ok(false);
     }
-    // Keep canonical bytes under the host serializer. Hash a matching result only once.
-    let expected = digest.call1((output,))?;
-    Ok(
-        dict_field!(&stored, "verification_output_sha256").eq(&expected)?
-            && dict_field!(&live, "verification_output_sha256").eq(expected)?,
-    )
+    let expected = digest(output)?;
+    Ok(stored
+        .field("verification_output_sha256")?
+        .same(&expected)?
+        && live.field("verification_output_sha256")?.same(&expected)?)
 }
 
-// Missing optional metadata historically compared like Python dict.get.
+// Optional metadata has dict.get semantics; never coerce actor identities.
 macro_rules! same {
-    ($a:expr, $b:expr, $($key:literal),+) => {
-        $(dict_field!($a, $key).eq(dict_field!($b, $key))?)&&+
+    ($a:expr,$b:expr; $($key:ident)+) => {
+        $($a.field(stringify!($key))?.same(&$b.field(stringify!($key))?)?)&&+
     };
 }
-
-#[pyfunction]
-fn employee_authority_matches(a: &Row<'_>, b: &Row<'_>, canonical: bool) -> PyResult<bool> {
-    let auth = same!(
-        a,
-        b,
-        "_actor_authorization",
-        "_mod_authorization",
-        "_credential_authorization"
-    );
-    Ok(auth
+pub fn authority<R: View>(a: &R, b: &R, canonical: bool) -> Result<bool, R::Error> {
+    Ok(a.is_object()
+        && b.is_object()
+        && same!(a,b; _actor_authorization _mod_authorization _credential_authorization)
         && (!canonical
-            || (same!(a, b, "user_id", "tenant_id", "mod_id", "active_mod_id")
-                && same!(a, b, "session_id", "conversation_id")
-                && same!(a, b, "_conversation_revision"))))
+            || same!(a,b; user_id tenant_id mod_id active_mod_id session_id conversation_id _conversation_revision)))
 }
 
-// Only the same assigned start may retain its earlier approval admission.
-#[pyfunction]
-fn employee_projection_matches(data: &Row<'_>, projected: &Row<'_>, start: bool) -> PyResult<bool> {
-    Ok(data.eq(projected)?
-        || (start
-            && text(data, "execution_state", "waiting_approval")?
-            && flag(data, "business_success", false)?
-            && same!(data, projected, "source", "employee_id")
-            && same!(data, projected, "task_id", "agent_run_id", "plan_id")))
+pub fn projection<R: Receipt>(data: &R, projected: &R, start: bool) -> Result<bool, R::Error> {
+    Ok(data.is_object()
+        && projected.is_object()
+        && (data.same(projected)?
+            || (start
+                && data.field("execution_state")?.string() == Some("waiting_approval")
+                && data.no("business_success")?
+                && same!(data,projected; source employee_id task_id agent_run_id plan_id))))
 }
 
-#[pyfunction]
-fn employee_plan_matches(
-    raw: &Value<'_>,
-    plan: &Value<'_>,
-    steps: &Bound<'_, PyList>,
-) -> PyResult<bool> {
-    let (Ok(raw), Ok(nodes)) = (raw.cast::<PyList>(), plan.cast::<PyList>()) else {
-        return Ok(false);
+type Match<R> = (Option<(R, R)>, &'static str);
+
+/// Consume every repository read before authorizing a unique assignment.
+pub fn child<R: Record>(
+    children: impl IntoIterator<Item = Result<R, R::Error>>,
+    parent: &R,
+    step: &R,
+    context: &R,
+    employee: &R,
+    validate: impl FnOnce(&R, &R) -> Result<R, R::Error>,
+) -> Result<Match<R>, R::Error> {
+    let changed = (None, "employee_native_scope_changed");
+    let Some(step_id) = step.attribute("step_id")? else {
+        return Ok(changed);
     };
-    if raw.is_empty() || raw.len() != nodes.len() || steps.len() != nodes.len() {
+    let Some(node_id) = step.attribute("node_id")? else {
+        return Ok(changed);
+    };
+    let (mut matched, mut ambiguous) = (None, false);
+    for item in children {
+        let child = item?;
+        if child.is_null() {
+            continue;
+        }
+        let Some(meta) = child.attribute("metadata")? else {
+            return Ok(changed);
+        };
+        if !meta.dictionary()? {
+            return Ok(changed);
+        }
+        if !meta.field("runtime_type")?.equals("xiaox")? {
+            continue;
+        }
+        let saved = meta.field("runtime_context")?;
+        let present = saved.truthy()?;
+        if present && !saved.dictionary()? {
+            return Ok(changed);
+        }
+        if saved.field("step_id")?.same(&step_id)? && saved.field("node_id")?.same(&node_id)? {
+            ambiguous |= matched.replace((child, saved)).is_some();
+        }
+    }
+    if ambiguous {
+        return Ok((None, "employee_native_child_ambiguous"));
+    }
+    let Some((child, saved)) = matched else {
+        return Ok((None, ""));
+    };
+    let contract = validate(&child, parent)?;
+    let Some(params) = step.attribute("params")? else {
+        return Ok(changed);
+    };
+    if !params.dictionary()?
+        || !within_scope(
+            &contract, employee, &saved, parent, &child, &params, context,
+        )?
+    {
+        return Ok(changed);
+    }
+    Ok((Some((child, contract)), ""))
+}
+
+fn within_scope<R: Record>(
+    contract: &R,
+    employee: &R,
+    saved: &R,
+    parent: &R,
+    child: &R,
+    params: &R,
+    context: &R,
+) -> Result<bool, R::Error> {
+    Ok(!required!(contract, "employee_id").different(employee)?
+        && !saved
+            .field("run_id")?
+            .different(&required!(parent, "run_id"))?
+        && !required!(child, "message").different(&params.field("task")?)?
+        && authority(saved, context, false)?)
+}
+
+/// Compare both the frozen graph and each actual step. Only missing fields
+/// have defaults: an explicit null must not silently acquire a predecessor.
+pub fn plan<R: Record>(
+    raw: impl ExactSizeIterator<Item = R>,
+    nodes: impl ExactSizeIterator<Item = R>,
+    steps: impl ExactSizeIterator<Item = R>,
+) -> Result<bool, R::Error> {
+    if raw.len() == 0 || raw.len() != nodes.len() || steps.len() != nodes.len() {
         return Ok(false);
     }
-    let py = raw.py();
-    let mut parent = PyList::empty(py);
-    for (i, ((item, node), step)) in raw.iter().zip(nodes.iter()).zip(steps.iter()).enumerate() {
-        let (Ok(item), Ok(node)) = (item.cast::<PyDict>(), node.cast::<PyDict>()) else {
+    let mut parent = None;
+    for (i, ((item, node), step)) in raw.zip(nodes).zip(steps).enumerate() {
+        if !item.is_object() || !node.is_object() {
             return Ok(false);
-        };
-        let mut tool = dict_field!(item, "tool_id");
-        let mut action = dict_field!(item, "action");
-        if !tool.is_truthy()? {
-            let path = dict_field!(item, "tool");
-            if let Some((name, op)) = path.extract::<&str>().ok().and_then(|s| s.rsplit_once('.')) {
-                tool = name.into_pyobject(py)?.into_any();
-                action = op.into_pyobject(py)?.into_any();
-            }
         }
-        let id = match item.get_item("step_id")? {
-            Some(id) => id,
-            None => format!("s{}", i + 1).into_pyobject(py)?.into_any(),
+        let tool = item.field("tool_id")?;
+        let action = item.field("action")?;
+        let path = if tool.truthy()? {
+            None
+        } else {
+            item.get("tool")?
         };
-        let params = item
-            .get_item("params")?
-            .unwrap_or_else(|| PyDict::new(py).into_any());
-        let deps = item
-            .get_item("depends_on")?
-            .unwrap_or_else(|| parent.into_any());
-        for (key, expected) in [
-            (intern!(py, "node_id"), &id),
-            (intern!(py, "tool_id"), &tool),
-            (intern!(py, "action"), &action),
-            (intern!(py, "params"), &params),
-            (intern!(py, "depends_on"), &deps),
-        ] {
-            if step.getattr(key)?.ne(expected)?
-                || node
-                    .get_item(key)?
-                    .map_or_else(|| Ok(!expected.is_none()), |v| v.ne(expected))?
-            {
+        let split = path
+            .as_ref()
+            .and_then(View::string)
+            .and_then(|s| s.rsplit_once('.'));
+        let id = item.get("step_id")?;
+        let default_id = id.is_none().then(|| format!("s{}", i + 1));
+        let params = item.get("params")?;
+        let deps = item.get("depends_on")?;
+        let mut next = None;
+        for key in ["node_id", "tool_id", "action", "params", "depends_on"] {
+            let value = required!(step, key);
+            let matches = |v: &R| -> Result<bool, R::Error> {
+                let expected = match key {
+                    "node_id" => match &id {
+                        Some(id) => id,
+                        None => return v.matches_id(default_id.as_deref().unwrap()),
+                    },
+                    "tool_id" => match split {
+                        Some((name, _)) => return v.matches_id(name),
+                        None => &tool,
+                    },
+                    "action" => match split {
+                        Some((_, op)) => return v.matches_id(op),
+                        None => &action,
+                    },
+                    "params" => match &params {
+                        Some(p) => p,
+                        None => return Ok(v.is_object() && !v.truthy()?),
+                    },
+                    _ => match &deps {
+                        Some(d) => d,
+                        None => {
+                            let mut ids = parent.iter();
+                            return Ok(v.is_list()
+                                && !v.any(|dep| match ids.next() {
+                                    None => Ok(true),
+                                    Some(id) => dep.different(id),
+                                })?
+                                && ids.next().is_none());
+                        }
+                    },
+                };
+                Ok(!v.different(expected)?)
+            };
+            if !matches(&value)? || !matches(&node.field(key)?)? {
                 return Ok(false);
             }
+            if key == "node_id" {
+                next = Some(value)
+            }
         }
-        parent = PyList::new(py, [id])?;
+        parent = next;
     }
     Ok(true)
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_authority_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_projection_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_plan_matches, m)?)
+/// A Codex wait notification only wakes the parent. Require the version,
+/// action and original child binding before promoting or replacing a goal.
+pub fn hierarchy_bound_receipt<R: Record + Receipt + Meter>(
+    call: &R,
+    capability: &R,
+    version: R,
+    repair: bool,
+) -> Result<bool, R::Error> {
+    use crate::runtime_receipts::{bound_ids, Binding};
+    let (Some(revision), Some(current)) = (
+        call.field("hierarchy_plan_version")?.count(1)?,
+        version.count(1)?,
+    ) else {
+        return Ok(false);
+    };
+    let receipt = call.field("receipt")?;
+    let expected = if repair { "failed" } else { "completed" };
+    if R::compare(&revision, &current)?.is_gt()
+        || !call.field("state")?.equals(expected)?
+        || !receipt.field("status")?.equals(expected)?
+        || !capability.field("tool_id")?.is_string()
+        || !capability.field("action")?.is_string()
+        || !same!(call, capability; tool_id action)
+        || !call.field("child_task_id")?.is_string()
+        || !call.field("child_run_id")?.is_string()
+        || !bound_ids(call, &receipt, Binding::Complete)?
+    {
+        return Ok(false);
+    }
+    if repair {
+        let fingerprint = call.field("fingerprint")?;
+        // Nested execution envelopes must still prove absence of effects.
+        Ok(fingerprint.is_string()
+            && fingerprint.truthy()?
+            && receipt.yes("definitive_failure")?
+            && !receipt.marked("artifacts")?)
+    } else {
+        Ok(receipt.yes("success")? && receipt.yes("verified")?)
+    }
+}
+
+pub fn child_settled<R: Record>(row: &R) -> Result<bool, R::Error> {
+    if !row.field("state")?.equals("completed")? {
+        return Ok(false);
+    }
+    let receipt = row.field("receipt")?;
+    Ok(receipt.truthy()? && receipt.dictionary()? && receipt.field("success")?.is_true())
+}
+
+/// A posted child receipt releases its ceiling, not its actual spend.
+/// Alias rows describe the same task: take the maximum of each ledger
+/// column independently. Subtract successively to avoid overflowing a sum.
+pub fn child_commitment<R, U: Units, I: Iterator<Item = R>>(
+    spent: U,
+    ceiling: Option<U>,
+    aliases: impl Fn() -> I,
+    settled: impl Fn(&R) -> Result<bool, U::Error>,
+    terminal: impl FnOnce() -> Result<bool, U::Error>,
+    bounded: impl FnOnce() -> Result<bool, U::Error>,
+    posted: impl Fn(&R, &'static str) -> Result<U, U::Error>,
+) -> Result<Option<U>, U::Error> {
+    let mut obligation = spent;
+    let mut released = false;
+    for row in aliases() {
+        if settled(&row)? {
+            released = true;
+            break;
+        }
+    }
+    if !released && !terminal()? {
+        match ceiling {
+            Some(limit) if obligation.below(&limit)? => obligation = limit,
+            None if bounded()? => return Ok(None),
+            _ => (),
+        }
+    }
+    for key in ["accounted_cost_units", "reservation_units"] {
+        let mut peak = obligation.zero();
+        for row in aliases() {
+            let amount = posted(&row, key)?;
+            if peak.below(&amount)? {
+                peak = amount;
+            }
+        }
+        obligation = remaining(&obligation, &peak)?;
+    }
+    Ok(Some(obligation))
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn subtask_stopped(status: &str, resuming: bool, state: Option<&str>) -> bool {
+    matches!(status, "cancelled" | "rejected")
+        || (status == "paused" && !resuming)
+        || matches!(
+            state,
+            Some("cancelled" | "cancel_requested" | "paused" | "pause_requested")
+        )
+}
+
+/// As in Codex child_config, start from current authority. Discovery and
+/// delegated recovery reads are ceilings, never implicit task requirements.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn subtask_actions(
+    catalogue: Vec<String>,
+    mut required: Vec<String>,
+    recovery: Vec<String>,
+    granted: Option<Vec<String>>,
+) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    use std::collections::BTreeSet;
+    let catalogue: BTreeSet<_> = catalogue.into_iter().collect();
+    if required.is_empty() {
+        required = granted.clone().unwrap_or_default();
+    }
+    let mut allowed = granted.map_or_else(|| catalogue.clone(), |v| v.into_iter().collect());
+    allowed.extend(recovery);
+    if !required.iter().all(|a| allowed.contains(a)) {
+        return None;
+    }
+    required.sort_unstable();
+    required.dedup();
+    let forbidden = catalogue.difference(&allowed).cloned().collect();
+    Some((allowed.into_iter().collect(), required, forbidden))
+}
+
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use crate::context::View;
+    use crate::verification::Row;
+    use pyo3::{prelude::*, types::PyList};
+    type Value<'py> = Bound<'py, PyAny>;
+
+    #[pyfunction]
+    fn hierarchy_bound_receipt<'py>(
+        call: &Value<'py>,
+        capability: &Value<'py>,
+        version: Value<'py>,
+        repair: bool,
+    ) -> PyResult<bool> {
+        super::hierarchy_bound_receipt(call, capability, version, repair)
+    }
+
+    #[pyfunction]
+    fn subtask_limit<'py>(
+        parent: Value<'py>,
+        allocated: &Value<'py>,
+        requested: Option<Value<'py>>,
+    ) -> PyResult<Option<Value<'py>>> {
+        let grant = requested.unwrap_or_else(|| parent.clone());
+        if parent.lt(&grant)? {
+            return Ok(None);
+        }
+        // Already reserved native claims need no second debit.
+        let used = allocated.call0()?;
+        if !used.is_none() {
+            let left = super::remaining(&parent, &used)?;
+            if left.lt(&grant)? {
+                return Ok(Some(left));
+            }
+        }
+        Ok(Some(grant))
+    }
+
+    #[pyfunction(signature=(child, spent, ceiling, aliases, reconcile, bounded, posted))]
+    fn child_commitment<'py>(
+        child: &Value<'py>,
+        spent: Value<'py>,
+        ceiling: Option<Value<'py>>,
+        aliases: &Bound<'py, PyList>,
+        reconcile: &Value<'py>,
+        bounded: &Value<'py>,
+        posted: &Value<'py>,
+    ) -> PyResult<Option<Value<'py>>> {
+        super::child_commitment(
+            spent,
+            ceiling,
+            || aliases.iter(),
+            super::child_settled,
+            || {
+                Ok(matches!(
+                    child.getattr("status")?.string(),
+                    Some("completed" | "cancelled" | "rejected" | "failed")
+                ) && !reconcile.call1((child,))?.is_truthy()?)
+            },
+            || bounded.call0()?.is_truthy(),
+            |row, key| posted.call1((row, key)),
+        )
+    }
+
+    #[pyfunction]
+    fn employee_call_matches<'py>(
+        saved_step: &Value<'py>,
+        saved_call: &Value<'py>,
+        step: &Value<'py>,
+        call: &Value<'py>,
+        output: &Value<'py>,
+        digest: &Value<'py>,
+    ) -> PyResult<bool> {
+        super::call_matches(saved_step, saved_call, step, call, output, |value| {
+            digest.call1((value,))
+        })
+    }
+    #[pyfunction]
+    fn employee_authority_matches<'py>(
+        a: &Row<'py>,
+        b: &Row<'py>,
+        canonical: bool,
+    ) -> PyResult<bool> {
+        super::authority(a.as_any(), b.as_any(), canonical)
+    }
+    #[pyfunction]
+    fn employee_projection_matches<'py>(
+        data: &Row<'py>,
+        projected: &Row<'py>,
+        start: bool,
+    ) -> PyResult<bool> {
+        super::projection(data.as_any(), projected.as_any(), start)
+    }
+    #[pyfunction]
+    fn native_employee_child<'py>(
+        children: &Value<'py>,
+        parent: &Value<'py>,
+        step: &Value<'py>,
+        context: &Row<'py>,
+        employee: &Value<'py>,
+        validate: &Value<'py>,
+    ) -> PyResult<super::Match<Value<'py>>> {
+        super::child(
+            children.try_iter()?,
+            parent,
+            step,
+            context.as_any(),
+            employee,
+            |c, p| validate.call1((c, p)),
+        )
+    }
+    #[pyfunction]
+    fn employee_plan_matches<'py>(
+        raw: &Value<'py>,
+        plan: &Value<'py>,
+        steps: &Bound<'py, PyList>,
+    ) -> PyResult<bool> {
+        let (Ok(raw), Ok(nodes)) = (raw.cast::<PyList>(), plan.cast::<PyList>()) else {
+            return Ok(false);
+        };
+        super::plan(raw.iter(), nodes.iter(), steps.iter())
+    }
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
+        m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
+        m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
+        m.add_function(wrap_pyfunction!(super::subtask_stopped, m)?)?;
+        m.add_function(wrap_pyfunction!(child_commitment, m)?)?;
+        m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_authority_matches, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_projection_matches, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_plan_matches, m)?)
+    }
+}
+#[test]
+fn alias_credits_do_not_overflow_or_release_unsettled_work() {
+    use serde_json::json;
+    let rows = [json!({"state":"completed","receipt":{"success":1}})];
+    let project = |ceiling, credit| {
+        child_commitment(
+            30_u128,
+            ceiling,
+            || rows.iter(),
+            |r| Ok(child_settled(r).unwrap()),
+            || Ok(false),
+            || Ok(true),
+            |_, _| Ok(credit),
+        )
+    };
+    assert_eq!(project(None, 0), Ok(None));
+    assert_eq!(project(Some(80), 10), Ok(Some(60)));
+    assert_eq!(project(Some(15), 0), Ok(Some(30)));
+    assert_eq!(project(Some(u128::MAX), u128::MAX), Ok(Some(0)));
+}
+
+#[test]
+fn two_matching_children_never_inherit_approval() {
+    use serde_json::json;
+    let step = &json!({"step_id":"s","node_id":"n"});
+    let worker = &json!({"metadata":{"runtime_type":"xiaox","runtime_context":step}});
+    let none = &serde_json::Value::Null;
+    assert_eq!(
+        child(
+            [Ok(worker), Ok(worker)],
+            &none,
+            &step,
+            &none,
+            &none,
+            |_, _| panic!()
+        )
+        .unwrap()
+        .1,
+        "employee_native_child_ambiguous"
+    );
+    let raw = [
+        json!({"tool":"sales.item.read"}),
+        json!({"tool_id":"next","action":"run"}),
+    ];
+    let nodes = [
+        json!({"node_id":"s1","tool_id":"sales.item","action":"read","params":{},"depends_on":[]}),
+        json!({"node_id":"s2","tool_id":"next","action":"run","params":{},"depends_on":["s1"]}),
+    ];
+    assert!(plan(raw.iter(), nodes.iter(), nodes.iter()).unwrap());
+    assert!(!authority(&&json!({"tenant_id":1}), &&json!({"tenant_id":"1"}), true).unwrap());
 }

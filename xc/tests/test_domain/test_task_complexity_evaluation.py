@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -68,8 +72,12 @@ def _fixture(count=300, scope="fixture_only"):
     return dataset, baseline, candidate
 
 
+def _digest(dataset):
+    return canonical_digest(ComplexityDataset.model_validate(dataset).model_dump(mode="json"))
+
+
 def _evaluate(dataset, baseline, candidate, **kwargs):
-    digest = canonical_digest(ComplexityDataset.model_validate(dataset).model_dump(mode="json"))
+    digest = _digest(dataset)
     return evaluate_complexity_regression(
         dataset, baseline, candidate, expected_dataset_digest=kwargs.get("digest", digest)
     )
@@ -236,12 +244,6 @@ def test_evaluation_does_not_modify_source_samples_or_trials():
     assert source == before
 
 
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-
 @pytest.mark.parametrize(
     "case,expected,code",
     [
@@ -257,10 +259,6 @@ from pathlib import Path
 def test_complexity_cli_reads_frozen_projections_and_returns_gate_exit_code(
     tmp_path, case, expected, code
 ):
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-    from app.domain.task_lifecycle.task_complexity_evaluation import ComplexityDataset
-    from tests.test_domain.test_task_complexity_evaluation import _fixture
-
     # Simulated receipt projections test CLI mechanics, never real semantic acceptance.
     dataset, baseline, candidate = _fixture(
         scope="fixture_only" if case.startswith("fixture") else "independent_live"
@@ -268,10 +266,9 @@ def test_complexity_cli_reads_frozen_projections_and_returns_gate_exit_code(
     if case in {"regression", "fixture_failed"}:
         for row in candidate[100:130]:
             row.update(level="C1", strategy="single_tool")
-    expected_digest = canonical_digest(
-        ComplexityDataset.model_validate(dataset).model_dump(mode="json")
-    )
-    paths = [tmp_path / name for name in ("dataset.json", "baseline.json", "candidate.json")]
+    expected_digest = _digest(dataset)
+    names = ("dataset", "baseline", "candidate")
+    paths = [tmp_path / f"{name}.json" for name in names]
     for path, document in zip(paths, (dataset, baseline, candidate), strict=True):
         path.write_text(json.dumps(document), encoding="utf-8")
     if case == "digest_mismatch":
@@ -287,12 +284,7 @@ def test_complexity_cli_reads_frozen_projections_and_returns_gate_exit_code(
             "-I",
             "scripts/dev/xiaoc_independent_eval.py",
             "complexity",
-            "--dataset",
-            str(paths[0]),
-            "--baseline",
-            str(paths[1]),
-            "--candidate",
-            str(paths[2]),
+            *(arg for name, path in zip(names, paths, strict=True) for arg in (f"--{name}", str(path))),
             "--expected-dataset-digest",
             expected_digest,
         ],

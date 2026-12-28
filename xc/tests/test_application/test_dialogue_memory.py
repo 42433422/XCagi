@@ -29,8 +29,6 @@ from app.application.ai_chat.dialogue_memory import (
 def memory_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dialogue_db) -> Path:
     monkeypatch.setenv("XCAGI_DIALOGUE_MEMORY_DIR", str(tmp_path))
     yield tmp_path
-    from app.application.ai_chat import dialogue_memory as memory
-
     for path, held in list(memory._INFLIGHT.items()):
         if Path(held.lock_file).parent == tmp_path:
             held.release()
@@ -74,6 +72,25 @@ def test_plan_mode_survives_completed_turn_and_fresh_request_context(memory_dir:
     second = _context("persist-plan", "2")
     assert prepare_chat_turn("继续细化", second) is None
     assert second[CONTEXT_KEY] == "plan"
+
+
+def test_sql_receipts_never_rebind_an_earlier_reply_to_a_late_input():
+    def row(role, text):
+        metadata = {
+            "business_harness": {"turn_id": "same", "recall_bound": True, "conversation_key": "s"},
+            "input_fingerprint": "fp",
+        }
+        return {"role": role, "content": text, "timestamp": None, "metadata": json.dumps(metadata)}
+
+    rows = [row("assistant", "first"), row("user", "late"), row("assistant", "last")]
+    restored = memory._restore_snapshot({"messages": rows}, key="s")
+    receipt = restored["receipts"]["same"]
+    assert receipt["message"] == ""
+    assert receipt["input_fingerprint"] is None
+    assert receipt["content"] == "last"
+    user, reply, admitted, stored = memory.dialogue_turn(restored, "same")
+    assert admitted and user["content"] == ""
+    assert reply is stored and reply["content"] == "first"
 
 
 def test_same_turn_replays_receipt_and_rejects_changed_message(memory_dir: Path) -> None:
@@ -143,8 +160,6 @@ def test_plan_mode_persists_across_new_turns_without_replaying_execution(memory_
 
 
 def test_settle_with_reused_turn_id_does_not_break_the_turn(memory_dir: Path) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("reuse", "1")
     assert prepare_chat_turn("真正的那条消息", context) is None
 
@@ -158,6 +173,23 @@ def test_settle_with_reused_turn_id_does_not_break_the_turn(memory_dir: Path) ->
     assert memory._turn_is_live(conversation_key(context), "1")
     settle_chat_turn("真正的那条消息", context, {"response": "原任务完成"}, "completed")
     assert prepare_chat_turn("真正的那条消息", context)["response"] == "原任务完成"
+
+
+def _retry_in_worker(message, context):
+    script = """
+import json, sys
+from app.application.ai_chat.dialogue_memory import prepare_chat_turn
+request = json.load(sys.stdin)
+print(json.dumps(prepare_chat_turn(request["message"], request["context"])))
+"""
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps({"message": message, "context": context}),
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
 
 
 def test_abandoned_turn_is_not_treated_as_completed(memory_dir: Path) -> None:
@@ -192,19 +224,7 @@ def test_unfinished_turn_replays_only_the_original_run(memory_dir: Path, status:
     }
     settle_chat_turn("删除旧记录", context, waiting, status)
 
-    process = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import json,sys; from app.application.ai_chat.dialogue_memory import prepare_chat_turn; "
-            "d=json.load(sys.stdin); print(json.dumps(prepare_chat_turn(d['message'],d['context'])))",
-        ],
-        input=json.dumps({"message": "删除旧记录", "context": context}),
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
+    process = _retry_in_worker("删除旧记录", context)
     replay = json.loads(process.stdout)
     assert replay["run_id"] == "run-original"
     assert replay["execution_state"] == status
@@ -274,7 +294,6 @@ def test_transcript_is_encrypted_and_legacy_plaintext_is_migrated(memory_dir: Pa
 def test_middle_facts_and_complete_messages_survive_without_a_summary_model(
     memory_dir: Path,
 ) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
     from app.application.ai_chat.dialogue_memory import enrich_model_messages
 
     for index in range(25):
@@ -301,8 +320,6 @@ def test_middle_facts_and_complete_messages_survive_without_a_summary_model(
 
 
 def test_legacy_excerpt_summary_cannot_hide_its_retained_source(memory_dir: Path) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
-
     data = {
         "turns": [
             {"role": "user", "content": f"FACT-{i}", "turn_id": str(i), "at": time.time()}
@@ -325,8 +342,6 @@ def test_history_budget_is_enforced_at_provider_without_silent_pretrimming(memor
         ContextWindowExceeded,
         ContextWindowManager,
     )
-    from app.application.ai_chat import dialogue_memory as memory
-
     contents = [f"fact-{i}:" + "中" * 100 for i in range(6)]
     data = {
         "turns": [
@@ -343,8 +358,6 @@ def test_history_budget_is_enforced_at_provider_without_silent_pretrimming(memor
 
 
 def test_oversized_message_is_stored_whole_and_never_partially_claimed_as_history(memory_dir):
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("large", "1")
     text = "完整原文" * 13000 + "TAIL-MARKER"
     prepare_chat_turn(text, context)
@@ -363,8 +376,6 @@ def test_oversized_message_is_stored_whole_and_never_partially_claimed_as_histor
 
 
 def test_summary_is_cleared_when_transcript_is_too_short(memory_dir: Path) -> None:
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("short", "1")
     prepare_chat_turn("只有一条", context)
     settle_chat_turn("只有一条", context, {"response": "收到"}, "completed")
@@ -375,8 +386,6 @@ def test_summary_is_cleared_when_transcript_is_too_short(memory_dir: Path) -> No
 def test_failed_transcript_write_does_not_leave_turn_in_flight(
     memory_dir, monkeypatch, error_number
 ):
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("write-failure", "first")
     key = conversation_key(context)
     write_bytes = Path.write_bytes
@@ -403,16 +412,38 @@ def test_failed_transcript_write_does_not_leave_turn_in_flight(
     assert prepare_chat_turn("private message", context) is None
 
 
+def _settlement_failure(monkeypatch, error, operation="_write"):
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(memory, operation, fail)
+
+
+def _block_sql_recovery(monkeypatch):
+    import sqlite3
+
+    snapshot = memory.task_conversation_store.memory_snapshot
+
+    def unavailable(**kwargs):
+        if kwargs.get("include_messages"):
+            raise sqlite3.OperationalError("database is locked")
+        return snapshot(**kwargs)
+
+    monkeypatch.setattr(memory.task_conversation_store, "memory_snapshot", unavailable)
+
+
+def _status_payload():
+    return {"success": True, "run_id": "status-original-run", "response": "已保存原结果"}
+
+
 def test_failed_settlement_releases_execution_but_retains_durable_replay_fence(
     memory_dir, monkeypatch
 ):
-    from app.application.ai_chat import dialogue_memory as memory
-
     context = _context("settle-failure", "first")
     key = conversation_key(context)
     assert prepare_chat_turn("task", context) is None
     with monkeypatch.context() as patch:
-        patch.setattr(memory, "_write", lambda *_: (_ for _ in ()).throw(OSError("disk")))
+        _settlement_failure(patch, OSError("disk"))
         with pytest.raises(OSError):
             settle_chat_turn("task", context, {"response": "done"}, "completed")
     assert not memory._turn_is_live(key, "first")
@@ -447,11 +478,7 @@ def test_turn_status_restores_only_the_original_durable_result(
 ):
     context = _context("status-settlement-" + str(sql_saved), "original")
     message = "原任务"
-    payload = {
-        "success": True,
-        "run_id": "status-original-run",
-        "response": "已保存原结果",
-    }
+    payload = _status_payload()
     assert prepare_chat_turn(message, context) is None
     if sql_saved:
         assert (
@@ -460,11 +487,7 @@ def test_turn_status_restores_only_the_original_durable_result(
         )
     key = conversation_key(context)
     with monkeypatch.context() as patch:
-        patch.setattr(
-            memory,
-            "_write",
-            lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
-        )
+        _settlement_failure(patch, OSError(errno.ENOSPC, "full"))
         with pytest.raises(OSError):
             settle_chat_turn(message, context, payload, "completed")
     assert not memory._turn_is_live(key, "original")
@@ -481,15 +504,9 @@ def test_turn_status_restores_only_the_original_durable_result(
 def test_turn_status_defers_original_sql_recovery_while_storage_is_unavailable(
     memory_dir, monkeypatch
 ):
-    import sqlite3
-
     context = _context("status-unavailable", "original")
     message = "原任务"
-    payload = {
-        "success": True,
-        "run_id": "status-original-run",
-        "response": "已保存原结果",
-    }
+    payload = _status_payload()
     assert prepare_chat_turn(message, context) is None
     assert (
         _persist_original_result(monkeypatch, context, message, payload)["status"]
@@ -497,22 +514,13 @@ def test_turn_status_defers_original_sql_recovery_while_storage_is_unavailable(
     )
     key = conversation_key(context)
     with monkeypatch.context() as patch:
-        patch.setattr(
-            memory, "_write", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "io"))
-        )
+        _settlement_failure(patch, OSError(errno.EIO, "io"))
         with pytest.raises(OSError):
             settle_chat_turn(message, context, payload, "completed")
     projection = memory._path(key)
     original_bytes = projection.read_bytes()
-    snapshot = memory.task_conversation_store.memory_snapshot
-
-    def unavailable(**kwargs):
-        if kwargs.get("include_messages"):
-            raise sqlite3.OperationalError("database is locked")
-        return snapshot(**kwargs)
-
     with monkeypatch.context() as patch:
-        patch.setattr(memory.task_conversation_store, "memory_snapshot", unavailable)
+        _block_sql_recovery(patch)
         for _ in range(2):
             assert turn_status(key, "original") == "unknown"
         assert projection.read_bytes() == original_bytes
@@ -527,11 +535,7 @@ def test_turn_status_keeps_a_live_admission_processing(memory_dir, monkeypatch):
     context = _context("status-live", "original")
     message = "原任务"
     assert prepare_chat_turn(message, context) is None
-    payload = {
-        "success": True,
-        "run_id": "status-original-run",
-        "response": "已保存原结果",
-    }
+    payload = _status_payload()
     assert (
         _persist_original_result(monkeypatch, context, message, payload)["status"]
         == "saved"
@@ -576,20 +580,7 @@ def test_failed_settlement_recovers_only_original_sql_receipt(memory_dir, monkey
     with FileLock(memory._turn_lock(key, "original").lock_file).acquire(timeout=0):
         pass
     if failure == "enospc":
-        fresh = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import json,sys; from app.application.ai_chat.dialogue_memory import prepare_chat_turn; "
-                "print(json.dumps(prepare_chat_turn(sys.argv[1],json.loads(sys.argv[2]))))",
-                message,
-                json.dumps(context),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
+        fresh = _retry_in_worker(message, context)
         assert json.loads(fresh.stdout)["run_id"] == "original-run"
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(prepare_chat_turn, message, dict(context))
@@ -605,25 +596,36 @@ def test_failed_settlement_recovers_only_original_sql_receipt(memory_dir, monkey
     assert turn_status(key, "original") == "completed"
 
 
-def test_failed_settlement_recovery_remains_unknown_while_sql_unavailable(memory_dir, monkeypatch):
-    import sqlite3
+def test_previous_execution_identity_recovers_original_sql_receipt(memory_dir, monkeypatch):
+    context = _context("identity-settlement", "original", _execution_identity="old")
+    message = "处理原任务"
+    assert prepare_chat_turn(message, context) is None
+    payload = {"success": True, "run_id": "identity-original-run", "response": "原结果已完成"}
+    assert _persist_original_result(monkeypatch, context, message, payload)["status"] == "saved"
 
+    with monkeypatch.context() as patch:
+        _settlement_failure(patch, OSError(errno.EIO, "injected"))
+        with pytest.raises(OSError):
+            settle_chat_turn(message, context, payload, "completed")
+
+    retry = dict(context, _execution_identity="new")
+    replay = prepare_chat_turn(message, retry, previous_execution_identity="old")
+    assert replay["data"]["replay"] is True
+    assert replay["execution_state"] == "completed"
+    assert replay["run_id"] == "identity-original-run"
+    assert replay["response"] == "原结果已完成"
+
+
+def test_failed_settlement_recovery_remains_unknown_while_sql_unavailable(memory_dir, monkeypatch):
     context = _context("settle-unavailable", "original")
     message = "原任务"
     assert prepare_chat_turn(message, context) is None
     with monkeypatch.context() as patch:
-        patch.setattr(memory, "_write", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "io")))
+        _settlement_failure(patch, OSError(errno.EIO, "io"))
         with pytest.raises(OSError):
             settle_chat_turn(message, context, {"response": "done"}, "completed")
-    snapshot = memory.task_conversation_store.memory_snapshot
-
-    def unavailable(**kwargs):
-        if kwargs.get("include_messages"):
-            raise sqlite3.OperationalError("database is locked")
-        return snapshot(**kwargs)
-
     with monkeypatch.context() as patch:
-        patch.setattr(memory.task_conversation_store, "memory_snapshot", unavailable)
+        _block_sql_recovery(patch)
         for _ in range(3):
             replay = prepare_chat_turn(message, dict(context))
             assert replay["execution_state"] == "unknown"
@@ -636,7 +638,7 @@ def test_other_input_cannot_release_original_lease_during_read_failure(memory_di
     context = _context("settle-other", "original")
     assert prepare_chat_turn("原消息", context) is None
     with monkeypatch.context() as patch:
-        patch.setattr(memory, "_read", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "io")))
+        _settlement_failure(patch, OSError(errno.EIO, "io"), operation="_read")
         with pytest.raises(OSError):
             settle_chat_turn("其他消息", context, {"response": "wrong"}, "completed")
     assert memory._turn_is_live(conversation_key(context), "original")
@@ -653,7 +655,7 @@ def test_sql_settlement_recovery_does_not_cross_scope(memory_dir, monkeypatch, c
         monkeypatch, other, message, {"success": True, "response": "其他作用域"}
     )
     with monkeypatch.context() as patch:
-        patch.setattr(memory, "_write", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "io")))
+        _settlement_failure(patch, OSError(errno.EIO, "io"))
         with pytest.raises(OSError):
             settle_chat_turn(message, context, {"response": "原结果"}, "completed")
     replay = prepare_chat_turn(message, context)
@@ -670,7 +672,7 @@ def test_deleted_conversation_cannot_restore_failed_settlement(memory_dir, monke
         monkeypatch, context, "原消息", {"success": True, "response": "旧结果"}
     )
     with monkeypatch.context() as patch:
-        patch.setattr(memory, "_write", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "io")))
+        _settlement_failure(patch, OSError(errno.EIO, "io"))
         with pytest.raises(OSError):
             settle_chat_turn("原消息", context, {"response": "旧结果"}, "completed")
     assert memory.task_conversation_store.delete_session(session_id="settle-deleted", user_id=1)
@@ -702,29 +704,12 @@ settle_chat_turn('task',c,{'run_id':'real-run','response':'finished'},'completed
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert pool.submit(owner.stdout.readline).result(timeout=30).strip() == "null"
-        retry_script = """
-import json,sys
-from app.application.ai_chat.dialogue_memory import prepare_chat_turn
-print(json.dumps(prepare_chat_turn('task',json.loads(sys.argv[1]))))
-"""
-        retry = subprocess.run(
-            [sys.executable, "-c", retry_script, json.dumps(context)],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
+        retry = _retry_in_worker("task", context)
         assert owner.poll() is None
         assert json.loads(retry.stdout)["data"]["status"] == "processing"
         owner.communicate("settle\n", timeout=30)
         assert owner.returncode == 0
-        replay = subprocess.run(
-            [sys.executable, "-c", retry_script, json.dumps(context)],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
+        replay = _retry_in_worker("task", context)
         receipt = json.loads(replay.stdout)
         assert receipt["run_id"] == "real-run"
         assert receipt["execution_state"] == "completed"
@@ -741,14 +726,10 @@ def test_prepare_and_settle_can_use_different_threads(memory_dir):
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(settle_chat_turn, "task", context, {"response": "done"}, "completed").result()
     assert turn_status(conversation_key(context), "one") == "completed"
-    from app.application.ai_chat import dialogue_memory as memory
-
     assert not memory._turn_is_live(conversation_key(context), "one")
 
 
 def test_concurrent_process_writes_preserve_both_workers_messages(memory_dir, monkeypatch):
-    from app.application.ai_chat import dialogue_memory as memory
-
     monkeypatch.delenv("SECRET_KEY", raising=False)
     monkeypatch.delenv("XCAGI_SECRET_KEY", raising=False)
     script = """

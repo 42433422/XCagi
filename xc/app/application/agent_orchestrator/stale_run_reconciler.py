@@ -22,7 +22,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable
 
-from sqlalchemy.sql.elements import ColumnElement
+from xcagi_core import queue_release, stale_checkpoint, stale_handoff, stale_interruption
 
 from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict, utc_now_iso
 from app.application.agent_orchestrator.stale_handoff_authority import (
@@ -77,21 +77,11 @@ def _desktop_single_process() -> bool:
 
 
 def _remember_queue_recovery(db: Any, execution: Any, target: str, now: str) -> None:
-    from app.domain.task_lifecycle.control import SessionBook, remember
+    from app.domain.task_lifecycle.control import SessionBook, record_queue_event
 
-    book = SessionBook(db)
-    tenant = str(execution.tenant_id or "")
-    body = book.get("agent", tenant, execution.run_id)
-    remember(
-        body,
-        at=now,
-        source=str(execution.state),
-        target=target,
-        code=INTERRUPTED_ERROR_CODE,
-        actor="startup",
+    record_queue_event(
+        SessionBook(db), execution, now, str(execution.state), target, INTERRUPTED_ERROR_CODE, "startup"
     )
-    body["history"][-1]["execution_count"] = int(execution.execution_count or 0)
-    book.put("agent", tenant, execution.run_id, body)
 
 
 def _awaiting_employee_receipt(payload: dict, now: datetime) -> bool:
@@ -248,21 +238,7 @@ def _owns_current_task(
             and all(step.status in {"completed", "skipped"} for step in child.steps)
             and not unresolved_effects(db, child)
         )
-        if (
-            child.run_id in seen
-            or (child.status not in live_states and not completed_ancestor)
-            or child.metadata.get("non_retryable")
-            or (child.metadata.get("control") or {}).get("state") in {"paused", "cancelled"}
-            or (child.metadata.get("xiaox_runtime") or {}).get("close_reason")
-            in {"paused", "cancelled"}
-            or (child.metadata.get("recovery") or {}).get("state")
-            == "manual_reconciliation_required"
-            or (
-                command is not None
-                and command.status in {"requested", "applied"}
-                and command.action in {"pause", "cancel"}
-            )
-        ):
+        if child.run_id in seen or not stale_handoff(child, command, live_states, completed_ancestor):
             return False
         seen.add(child.run_id)
         if child.run_id == target:
@@ -389,9 +365,8 @@ def _park_checkpoint_readback(
     repository.save_in_session(db, run)
     _remember_queue_recovery(db, execution, "blocked", now)
     execution.recovery_count = int(execution.recovery_count or 0) + 1
-    execution.state, execution.last_error_code = "blocked", "needs_verification"
-    execution.lease_owner = execution.lease_expires_at = execution.heartbeat_at = None
-    execution.finished_at, execution.updated_at = None, now
+    for field, value in queue_release("blocked", "needs_verification", now).items():
+        setattr(execution, field, value)
     return True
 
 
@@ -410,12 +385,23 @@ def _fence_recovery(db: Any, run_id: str, execution: Any, now: str, *, desktop: 
     return fence.update({Row.updated_at: execution.updated_at}, synchronize_session=False) == 1
 
 
+def _resume_checkpoint(run: AgentRun, proof: tuple[str, str]) -> None:
+    from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
+
+    prepare_safe_continuation(
+        run,
+        requested_by="startup",
+        reason="process_restart",
+        approved_unsubmitted_step_id=proof[0],
+        elt_checkpoint_step_id=proof[1],
+    )
+
+
 def validate_checkpoint_recovery(
     db: Any, candidate: AgentRun, previous: AgentRun | None, *, now: str
 ) -> None:
     """Validate the original expired checkpoint before the run or queue is rewritten."""
     from app.application.agent_orchestrator.resume_transaction import unresolved_effects
-    from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.task_models import task_from_run
     from app.db.models.agent import AgentTaskExecutionRecord
@@ -454,13 +440,7 @@ def validate_checkpoint_recovery(
     if proof is None:
         raise ValueError("启动检查点恢复缺少原任务的安全续跑证据")
     expected = copy.deepcopy(previous)
-    prepare_safe_continuation(
-        expected,
-        requested_by="startup",
-        reason="process_restart",
-        approved_unsubmitted_step_id=proof[0],
-        elt_checkpoint_step_id=proof[1],
-    )
+    _resume_checkpoint(expected, proof)
     # Only timestamps and the new event ID are generated on each preparation.
     # Every original identity, approval, receipt, budget and completed step must match.
     expected.updated_at = candidate.updated_at
@@ -563,7 +543,6 @@ def reconcile_stale_running_runs(
         startup_effects,
         unresolved_effects,
     )
-    from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import (
         SQLAlchemyAgentRunRepository,
@@ -573,17 +552,9 @@ def reconcile_stale_running_runs(
     )
     from app.application.agent_runtime.goal_admission import INVENTORY_KEY
     from app.application.agent_runtime.verification_budget import JOB_KEY
+    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.queued_runtime import recover_abandoned_goal_verification
-
-    def active_checkpoint(metadata: dict[str, Any]) -> dict[str, Any] | None:
-        # Use the same precedence for direct recovery and generic restart fencing.
-        review = metadata.get(JOB_KEY)
-        if review:
-            states = {"running", "pending", "needs_work", "verified", "blocked"}
-            return review if review.get("state") in states else None
-        inventory = metadata.get(INVENTORY_KEY) or {}
-        return inventory if inventory.get("state") in {"running", "frozen"} else None
 
     repository = repository if repository is not None else get_agent_run_repository()
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
@@ -594,24 +565,21 @@ def reconcile_stale_running_runs(
     current = str(now or utc_now_iso())
     current_time = _parse_timestamp(current) or datetime.now(UTC)
     desktop = _desktop_single_process()
+    filters = [AgentRunRecord.status.in_(IN_FLIGHT_RUN_STATUSES)]
+    if not desktop:
+        filters.append(AgentRunRecord.updated_at <= _stale_cutoff(current, stale_after_seconds))
+    if retry_handoff is not None:
+        filters.append(AgentRunRecord.run_id == retry_handoff[0])
     reconciled = 0
     if retry_handoff is not None and stopped is not None and stopped():
         return 0
     # Check expired synchronous grants outside the reconciliation write transaction.
     with repository.transaction(read_only=True) as db:
-        from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
-
-        direct_query = db.query(AgentRunRecord).filter(
-            AgentRunRecord.status.in_(IN_FLIGHT_RUN_STATUSES),
-            AgentRunRecord.intent == "xiaox.runtime",
-        )
-        if not desktop:
-            direct_query = direct_query.filter(
-                AgentRunRecord.updated_at <= _stale_cutoff(current, stale_after_seconds)
-            )
         direct_ids = []
         # A live retry only owns the exact handoff snapshot captured at startup.
-        direct_records = direct_query.all() if retry_handoff is None else ()
+        direct_records = () if retry_handoff is not None else db.query(AgentRunRecord).filter(
+            *filters, AgentRunRecord.intent == "xiaox.runtime"
+        ).all()
         for record in direct_records:
             if db.get(AgentTaskExecutionRecord, record.run_id) is not None:
                 continue
@@ -620,7 +588,7 @@ def reconcile_stale_running_runs(
                 metadata = {}
             if invalid_startup_checkpoint(metadata, JOB_KEY, INVENTORY_KEY):
                 continue
-            if active_checkpoint(metadata) is not None:
+            if stale_checkpoint(metadata, JOB_KEY, INVENTORY_KEY):
                 direct_ids.append(record.run_id)
         probe = _handoff_probe_candidate(db, repository, retry_handoff) if retry_handoff else None
     # An external authority pool can remain unavailable while unrelated tasks need
@@ -634,22 +602,12 @@ def reconcile_stale_running_runs(
             if recover_abandoned_goal_verification(
                 XiaoxBindingStore(repository),
                 run_id,
-                now=(_parse_timestamp(current) or datetime.now(UTC)).timestamp(),
+                now=current_time.timestamp(),
             ):
                 reconciled += 1
         except XiaoxBindingError:
             pass  # The original control, authorization and uncertain-effect guards remain closed.
     with repository.transaction() as db:
-        from app.db.models.agent import (
-            AgentRunRecord,
-            AgentTaskExecutionRecord,
-        )
-
-        filters: list[ColumnElement[bool]] = [AgentRunRecord.status.in_(IN_FLIGHT_RUN_STATUSES)]
-        if not desktop:
-            filters.append(AgentRunRecord.updated_at <= _stale_cutoff(current, stale_after_seconds))
-        if retry_handoff is not None:
-            filters.append(AgentRunRecord.run_id == retry_handoff[0])
         records = db.query(AgentRunRecord).filter(*filters).all()
         for record in records:
             if stopped is not None and stopped():
@@ -687,31 +645,14 @@ def reconcile_stale_running_runs(
                 # A second process can start while the original caller or child
                 # still owns its delivery. No background execution was published.
                 continue
-            checkpoint = active_checkpoint(metadata)
-            runtime = metadata.get("xiaox_runtime") or {}
-            if (
-                metadata.get("runtime_type") == "xiaox"
-                and checkpoint is not None
-                and checkpoint.get("generation") == runtime.get("generation")
-                and runtime.get("coordinator_active")
-                and (
-                    (execution is not None and execution.state in _DISPATCHABLE_STATES)
-                    or (
-                        execution is None
-                        and float(runtime.get("expires_at") or 0)
-                        > (_parse_timestamp(current) or datetime.now(UTC)).timestamp()
-                    )
-                )
+            dispatchable = execution is not None and execution.state in _DISPATCHABLE_STATES
+            if stale_checkpoint(
+                metadata, JOB_KEY, INVENTORY_KEY, now=current_time.timestamp(),
+                dispatchable=dispatchable if execution is not None else None,
             ):
-                # The original queue must fence/reclaim this owner before its
-                # settled review can resume. Generic plan recovery cannot judge
-                # an SDK request or erase its independent verification checkpoint.
-                continue
-            if (
-                execution is not None and execution.state in _DISPATCHABLE_STATES
-                and not _fence_recovery(
-                    db, record.run_id, execution, current, desktop=desktop and retry_handoff is None
-                )
+                continue  # Only the original coordinator may reclaim this checkpoint.
+            if dispatchable and not _fence_recovery(
+                db, record.run_id, execution, current, desktop=desktop and retry_handoff is None
             ):
                 continue
             if (
@@ -754,13 +695,7 @@ def reconcile_stale_running_runs(
                 break
             if proof is not None and grant:
                 unresolved_effects(db, interrupted, clear_confirmed=True)
-                prepare_safe_continuation(
-                    interrupted,
-                    requested_by="startup",
-                    reason="process_restart",
-                    approved_unsubmitted_step_id=proof[0],
-                    elt_checkpoint_step_id=proof[1],
-                )
+                _resume_checkpoint(interrupted, proof)
                 repository.save_in_session(db, interrupted, checkpoint_recovery_at=current)
                 if execution is not None:
                     _remember_queue_recovery(db, execution, "queued", current)
@@ -784,9 +719,8 @@ def reconcile_stale_running_runs(
             ):
                 reconciled += 1
                 continue
-            payload["updated_at"] = current
-            metadata = payload.get("metadata")
-            metadata = dict(metadata) if isinstance(metadata, dict) else {}
+            interrupted.updated_at = current
+            metadata = interrupted.metadata
             metadata["interrupted"] = {
                 "error_code": INTERRUPTED_ERROR_CODE,
                 "reconciled_at": current,
@@ -796,40 +730,24 @@ def reconcile_stale_running_runs(
                 metadata["interrupted"]["reason"] = "task_ownership_or_control_changed"
             elif not grant:
                 metadata["interrupted"]["reason"] = "handoff_authorization_denied"
-            interrupted = agent_run_from_dict(payload)
-            uncertain_steps = []
-            for step in interrupted.steps:
-                if step.status != "running":
-                    continue
-                spec = get_tool_action_spec(step.tool_id, step.action)
-                if not (step.idempotent and spec is not None and spec.idempotent):
-                    uncertain_steps.append(step.step_id)
-            if (
-                unknown_effects
-                or uncertain_steps
-                or metadata.get("trace_mode")
-                in {
-                    "legacy_planner_run",
-                    "legacy_planner_run_with_tools",
-                }
-            ):
+            status, uncertain = stale_interruption(
+                metadata, interrupted.steps, unknown_effects, get_tool_action_spec
+            )
+            if uncertain is not None:
                 metadata["non_retryable"] = True
                 recovery = metadata.get("recovery")
                 metadata["recovery"] = {
                     **(recovery if isinstance(recovery, dict) else {}),
                     "state": "manual_reconciliation_required",
                     "error_code": INTERRUPTED_ERROR_CODE,
-                    "step_ids": sorted(set(uncertain_steps) | set(unknown_effects)),
+                    "step_ids": uncertain,
                 }
-            payload["metadata"] = metadata
-            status = "unknown" if metadata.get("non_retryable") else "failed"
-            payload["status"] = status
-            payload["error"] = str(payload.get("error") or "") or (
+            interrupted.status = status
+            interrupted.error = str(interrupted.error or "") or (
                 "运行被中断：执行结果未知，已保留原任务待核对，禁止自动重放"
                 if status == "unknown"
                 else INTERRUPTED_MESSAGE
             )
-            interrupted = agent_run_from_dict(payload)
             interrupted.add_event(
                 "run.interrupted",
                 interrupted.error,
@@ -838,18 +756,12 @@ def reconcile_stale_running_runs(
             # The ordinary repository locks the shared Task and retains its
             # newest attempt. A stale run must not rewrite a newer Task view.
             repository.save_in_session(db, interrupted)
-            if (
-                (desktop or not owns_current_task)
-                and execution is not None
-                and str(execution.state or "") in _DISPATCHABLE_STATES
-            ):
+            if (desktop or not owns_current_task) and dispatchable:
                 # Park dead desktop claims, obsolete attempts and stopped
                 # descendants before the dispatcher can reclaim them.
                 _remember_queue_recovery(db, execution, status, current)
-                from app.application.agent_orchestrator.task_execution_models import parked_fields
-
                 code = "needs_verification" if status == "unknown" else INTERRUPTED_ERROR_CODE
-                for field, value in parked_fields(status, code, current).items():
+                for field, value in queue_release(status, code, current).items():
                     setattr(execution, field, value)
             reconciled += 1
     if reconciled:

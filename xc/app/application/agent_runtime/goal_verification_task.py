@@ -11,7 +11,16 @@ import math
 import time
 from typing import Any
 
-from xcagi_core import execution_scope_matches, review_outcome, review_recovery
+from xcagi_core import (
+    REVIEW_ATTEMPT_LIMIT,
+    goal_recovery,
+    goal_report_intact,
+    goal_report_matches,
+    goal_review_active,
+    response_terminal_status,
+    review_outcome,
+    verified_goal_receipt,
+)
 
 from app.application.agent_runtime.conversation_attachments import live_goal_file_evidence
 from app.application.agent_runtime.goal_admission import (
@@ -26,7 +35,6 @@ from app.application.agent_runtime.verification_budget import (
     verification_reserve,
 )
 from app.application.agent_runtime.verification_schedule import due_checkpoint, readable_clock
-from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     REPAIRABLE_GOAL_REVIEW_ERRORS,
@@ -56,9 +64,7 @@ def _review_policy():
 
 
 def report_intact(report: dict) -> bool:
-    payload = report.copy()
-    expected = payload.pop("report_digest", None)
-    return expected == canonical_digest(payload)
+    return goal_report_intact(report, canonical_digest)
 
 
 def terminal_stream_response(stream: Any) -> dict[str, Any]:
@@ -77,25 +83,28 @@ def terminal_stream_response(stream: Any) -> dict[str, Any]:
         timeouts += (httpx2.TimeoutException,)
         errors += (httpx2.HTTPError,)
 
+    # Drain through close before accepting a single model terminal, even on long reviews.
+    terminal = None
+    conflicting = False
     try:
         with stream:
-            events = list(stream)
+            for event in stream:
+                if expected := response_terminal_status(event.type):
+                    response = event.response
+                    if terminal is not None or response is None or response.status != expected:
+                        conflicting = True
+                    terminal = response
     except timeouts as exc:
         raise APITimeoutError(request=stream.response.request) from exc
     except errors as exc:
         raise APIError(
             "Verification stream interrupted", request=stream.response.request, body=None
         ) from exc
-    for event in reversed(events):
-        if event.type.startswith("response.") and event.type.endswith(
-            (".completed", ".incomplete", ".failed")
-        ):
-            if event.response is None:
-                break
-            payload: dict[str, Any] = event.response.model_dump()
-            return payload
+    if terminal is not None and not conflicting:
+        payload: dict[str, Any] = terminal.model_dump()
+        return payload
     raise APIError(
-        "Verification stream ended without a terminal response",
+        "Verification stream ended without a unique matching terminal response",
         request=stream.response.request,
         body=None,
     )
@@ -291,16 +300,9 @@ def restore_review_repair(
 
 def verified_goal_checkpoint(run: Any, metadata: dict, report: dict, output: str) -> bool:
     """Match the saved verification job to the current goal, route, reply and receipts."""
-    job = run.metadata.get(JOB_KEY)
-    return (
-        isinstance(job, dict)
-        and job.get("state") == "verified"
-        and isinstance(output, str)
-        and job.get("output") == output
-        and report.get("verifier_version") == VERIFIER_VERSION
-        and job.get("report_digest") == report.get("report_digest")
-        and isinstance(metadata.get("calls", {}), dict)
-        and execution_scope_matches(job, _identity(run, _current_rows(metadata), output))
+    return verified_goal_receipt(
+        run.metadata.get(JOB_KEY), metadata, report, output, VERIFIER_VERSION,
+        lambda: _identity(run, _current_rows(metadata), output),
     )
 
 
@@ -390,54 +392,29 @@ def resumable_verification(
     respect_backoff: bool = True,
 ) -> bool:
     """A settled checkpoint can resume; unknown metering never authorizes a retry."""
-    job = run.metadata.get(JOB_KEY) or {}
-    metadata = run.metadata.get("xiaox_runtime") or {}
     current_time = time.time() if now is None else now
-    if not review_recovery(
-        job, run.metadata, metadata, run.status, _review_policy(), False,
-        current_time if respect_backoff else None,
-    ):
-        return False
-    try:
-        job_id = job.get("job_id")
-        return isinstance(job_id, str) and job_id == _identity(run, rows, job["output"])["job_id"]
-    except (KeyError, TypeError, ValueError):
-        return False
+    return goal_recovery(
+        run, rows, JOB_KEY, _review_policy(), _review_snapshot,
+        current_time if respect_backoff else None, None,
+    )
+
+
+def _review_gap(run, job, report, snapshot):
+    contract = run.metadata["runtime_goal_contract"]
+    file_evidence, _ = live_goal_file_evidence(
+        run, copy.deepcopy(run.metadata.get("runtime_context") or {}), contract, snapshot
+    )
+    return valid_compensation_review(
+        report["review"], contract, snapshot, job["output"], file_evidence=file_evidence
+    )
 
 
 def compensable_verification(run: Any, rows: list[dict]) -> bool:
     """Only the original current gap report may request a budgeted continuation."""
-    job = run.metadata.get(JOB_KEY) or {}
-    metadata = run.metadata.get("xiaox_runtime") or {}
-    report = run.metadata.get("runtime_goal_verification") or {}
-    if not review_recovery(
-        job, run.metadata, metadata, run.status, _review_policy(), True, None
-    ) or any(
-        receipt_state(row) not in {"missing", "skipped"}
-        and not (receipt_verified(row) or receipt_settled_failure(row))
-        for row in rows
-    ):
-        return False
-    try:
-        identity, snapshot = _review_snapshot(run, rows, job["output"])
-        if not (
-            job.get("job_id") == identity["job_id"]
-            and job.get("report_digest") == report.get("report_digest")
-            and report_intact(report)
-            and review_input_identity(report)
-            == review_input_identity(job)
-            == review_input_identity(identity)
-        ):
-            return False
-        contract = run.metadata["runtime_goal_contract"]
-        file_evidence, _ = live_goal_file_evidence(
-            run, copy.deepcopy(run.metadata.get("runtime_context") or {}), contract, snapshot
-        )
-        return valid_compensation_review(
-            report["review"], contract, snapshot, job["output"], file_evidence=file_evidence
-        )
-    except (KeyError, TypeError, ValueError):
-        return False
+    return goal_recovery(
+        run, rows, JOB_KEY, _review_policy(), _review_snapshot, None,
+        (receipt_state, receipt_verified, receipt_settled_failure, _review_gap),
+    )
 
 
 def begin_verification(
@@ -460,7 +437,7 @@ def begin_verification(
         previous = run.metadata.get(JOB_KEY) or {}
         same = previous.get("job_id") == identity["job_id"]
         attempts = int(previous.get("attempts") or 0) if same else 0
-        if attempts >= 3:
+        if attempts >= REVIEW_ATTEMPT_LIMIT:
             raise XiaoxBindingError("goal_verification_budget_exhausted", "独立核验恢复次数已耗尽")
         job = {
             **identity,
@@ -518,10 +495,7 @@ def save_verification_progress(
         job = run.metadata.get(JOB_KEY) or {}
         if (
             metadata.get("generation") != generation
-            or job.get("job_id") != job_id
-            or job.get("generation") != generation
-            or job.get("state") != "running"
-            or run.status in AGENT_TERMINAL_STATES | {"paused"}
+            or not goal_review_active(job, job_id, generation, run.status)
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验执行权或控制状态已变化")
         if progress.get("state") == "requesting":
@@ -562,26 +536,24 @@ def finish_verification(
     def finish(run: Any, metadata: dict[str, Any]) -> None:
         store._validate_current(run, metadata, generation)
         job = run.metadata.get(JOB_KEY) or {}
+        output = job.get("output", "")
         if (
-            job.get("job_id") != job_id
-            or job.get("generation") != generation
-            or job.get("state") != "running"
-            or _identity(run, rows, job.get("output", ""))["job_id"] != job_id
-            or _identity(run, _current_rows(metadata), job.get("output", ""))["job_id"] != job_id
+            not goal_review_active(job, job_id, generation, None)
+            or _identity(run, rows, output)["job_id"] != job_id
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验输入或版本已变化")
-        if (
-            review.get("verifier_version") != VERIFIER_VERSION
-            or not report_intact(review)
-            or review.get("accepted") is not (review.get("status") == "verified")
-        ):
+        current = _current_rows(metadata)
+        identity, snapshot = _review_snapshot(run, current, output)
+        if identity["job_id"] != job_id:
+            raise XiaoxBindingError("goal_verification_changed", "核验输入或版本已变化")
+        matches = goal_report_matches(job, review, VERIFIER_VERSION, canonical_digest)
+        if matches is None:
             raise XiaoxBindingError("goal_verification_report_invalid", "核验报告摘要或状态无效")
-        if review_input_identity(review) != review_input_identity(job):
+        if not matches:
             raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
         if review.get("accepted"):
             from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
 
-            current = _current_rows(metadata)
             if not hierarchy_report_verified(run.metadata, current, review):
                 raise XiaoxBindingError("goal_verification_changed", "层级任务尚未全部核验或计划已变化")
             contract = run.metadata["runtime_goal_contract"]
@@ -592,7 +564,6 @@ def finish_verification(
                 raise XiaoxBindingError(
                     "goal_verification_report_invalid", "核验报告遗漏了选优前冻结的原始义务"
                 )
-            snapshot = goal_evidence_snapshot(contract, current, job["output"], answers)
             file_evidence, _ = live_goal_file_evidence(
                 run, copy.deepcopy(run.metadata.get("runtime_context") or {}), contract, snapshot
             )

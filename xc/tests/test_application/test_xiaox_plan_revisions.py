@@ -17,6 +17,8 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_goal_review import goal, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.test_application.test_xiaox_tools import (
+    _action_args,
+    _execute,
     _invoke,
     bind_official_customers,
     official_customers_output,
@@ -24,13 +26,39 @@ from tests.test_application.test_xiaox_tools import (
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 
 
-def _failed_native_child(setup, monkeypatch):
+def _reopen_repository(setup):
+    return SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
+
+
+def _orchestrator(setup, repository):
+    return AgentOrchestrator(
+        repository=repository, tool_executor=setup.bridge.orchestrator._tool_executor
+    )
+
+
+def _failed_native_child(setup, monkeypatch, *, lost_ack=False):
+    token = setup.grant.mcp_token
+
+    def capability():
+        return setup.bridge.invoke(
+            token, "capability_describe", {"tool_id": "customers", "action": "query"}
+        )["capability"]
+
+    if lost_ack:
+        # Once an effect is uncertain even capability reads require reconciliation.
+        spec = capability()
     dispatched = []
 
     def dispatch(tool, action, params):
         keyword = params.get("keyword", "")
         dispatched.append(keyword)
         if keyword == "unavailable":
+            if lost_ack:
+                return {
+                    "success": False,
+                    "error_code": "external_ack_lost",
+                    "outcome_unknown": True,
+                }
             return {
                 "success": False,
                 "error_code": "business_rule",
@@ -47,35 +75,32 @@ def _failed_native_child(setup, monkeypatch):
         "app.application.agent_orchestrator.task_dispatcher.get_agent_task_dispatcher",
         lambda: SimpleNamespace(notify=lambda: notifications.append(True)),
     )
-    result = _invoke(
-        setup.bridge,
-        setup.grant.mcp_token,
-        "execute_action",
-        {
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "unavailable"},
-            "call_id": "original",
-        },
+    result = _execute(
+        setup, _action_args("customers", "query", {"keyword": "unavailable"}, call_id="original")
     )
-    assert result["status"] == "failed", result
-    context = setup.bridge.invoke(
-        setup.grant.mcp_token, "task_recovery_context", {"call_id": "original"}
-    )
-    spec = setup.bridge.invoke(
-        setup.grant.mcp_token,
-        "capability_describe",
-        {
-            "tool_id": "customers",
-            "action": "query",
-        },
-    )["capability"]
     child = setup.store.repository.get(result["run_id"])
+
+    def recovery():
+        return setup.bridge.invoke(token, "task_recovery_context", {"call_id": "original"})
+
+    if lost_ack:
+        from app.application.agent_orchestrator.plan_revision import goal_digest
+
+        assert result["status"] == "unknown"
+        with pytest.raises(XiaoxBindingError) as error:
+            recovery()
+        assert error.value.code == "reconciliation_required"
+        digest, reason = goal_digest(child), "Alternative must not replay an unknown effect"
+    else:
+        assert result["status"] == "failed", result
+        digest = recovery()["recovery"]["goal_digest"]
+        spec = capability()
+        reason = "Use two independently verifiable available queries for the remaining goal"
     contract = child.metadata["plan"]["metadata"]["node_contracts"]["action"]
     revision = {
         "base_version": 0,
-        "goal_digest": context["recovery"]["goal_digest"],
-        "reason": "Use two independently verifiable available queries for the remaining goal",
+        "goal_digest": digest,
+        "reason": reason,
         "replacements": {"action": ["lookup", "refine"]},
         "output_sources": {"action": "refine"},
         "nodes": [
@@ -114,16 +139,14 @@ def test_native_failure_is_replaced_under_original_run_and_reopened_sql(bridge_s
     assert result["run_id"] == child.run_id
     assert result["receipt"]["status"] == "queued"
     assert dispatched == ["unavailable"] and notifications == [True]
-    fresh = SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
+    fresh = _reopen_repository(setup)
     restored = fresh.get(child.run_id)
     assert restored.metadata["runtime_context"]["parent_run_id"] == setup.run.run_id
     assert restored.tool_calls[0].to_dict() == original_call
     assert [step.node_id for step in active_plan_steps(restored)] == ["lookup", "refine"]
     assert restored.metadata["plan_revision"]["version"] == 1
     # Execute via the original public dispatch boundary after storage reopen.
-    continued = AgentOrchestrator(
-        repository=fresh, tool_executor=setup.bridge.orchestrator._tool_executor
-    ).execute_dispatched_run(child.run_id)
+    continued = _orchestrator(setup, fresh).execute_dispatched_run(child.run_id)
     assert continued.status == "completed", continued.to_dict()
     assert dispatched == ["unavailable", "lookup", "refine"]
     bridge = XiaoxToolBridge(XiaoxBindingStore(fresh), AgentOrchestrator(repository=fresh))
@@ -153,15 +176,12 @@ def test_revised_success_is_usable_by_original_goal_verifier(bridge_setup, monke
     assert len(setup.store.repository.get(child.run_id).tool_calls) == 3
 
 
-def test_recursive_replacement_reuses_settled_prefix_and_original_parent(bridge_setup, monkeypatch):
-    from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
-
-    setup = bridge_setup
-    child, args, dispatched, _notifications = _failed_native_child(setup, monkeypatch)
-
+def _fail_refinement(setup, monkeypatch, dispatched, *, clock=None):
     def dispatch(tool, action, params):
         keyword = params["keyword"]
         dispatched.append(keyword)
+        if clock is not None:
+            clock[0] += {"lookup": 5.0, "refine": 7.0, "finish": 4.0, "later": 6.0}[keyword]
         if keyword == "refine":
             return {
                 "success": False,
@@ -173,6 +193,30 @@ def test_recursive_replacement_reuses_settled_prefix_and_original_parent(bridge_
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
+
+
+def _replace_refinement(setup, args, attempt_id):
+    next_args = copy.deepcopy(args)
+    next_args["attempt_id"] = attempt_id
+    proposal = next_args["revision"]
+    proposal.update(
+        base_version=1, replacements={"refine": ["finish"]}, output_sources={"refine": "finish"}
+    )
+    proposal["nodes"] = [
+        {**proposal["nodes"][1], "node_id": "finish", "params": {"keyword": "finish"}}
+    ]
+    proposal["contracts"] = {"finish": proposal["contracts"]["refine"]}
+    next_args["schema_digests"] = {"finish": args["schema_digests"]["refine"]}
+    setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", next_args)
+
+
+def test_recursive_replacement_reuses_settled_prefix_and_original_parent(bridge_setup, monkeypatch):
+    from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
+
+    setup = bridge_setup
+    child, args, dispatched, _notifications = _failed_native_child(setup, monkeypatch)
+
+    _fail_refinement(setup, monkeypatch, dispatched)
     setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
     first = setup.bridge.orchestrator.execute_dispatched_run(child.run_id)
     assert first.status == "failed"
@@ -188,22 +232,9 @@ def test_recursive_replacement_reuses_settled_prefix_and_original_parent(bridge_
     assert frozen["metadata"]["verification"]["code"] == "result_verified"
     assert context["recovery"]["verified_results"]
     assert all(row.get("node_id") == "lookup" for row in context["recovery"]["verified_results"])
-    next_args = copy.deepcopy(args)
-    next_args["attempt_id"] = "alternative-2"
-    proposal = next_args["revision"]
-    proposal.update(
-        base_version=1, replacements={"refine": ["finish"]}, output_sources={"refine": "finish"}
-    )
-    proposal["nodes"] = [
-        {**proposal["nodes"][1], "node_id": "finish", "params": {"keyword": "finish"}}
-    ]
-    proposal["contracts"] = {"finish": proposal["contracts"]["refine"]}
-    next_args["schema_digests"] = {"finish": args["schema_digests"]["refine"]}
-    setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", next_args)
-    fresh = SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
-    resumed = AgentOrchestrator(
-        repository=fresh, tool_executor=setup.bridge.orchestrator._tool_executor
-    ).execute_dispatched_run(child.run_id)
+    _replace_refinement(setup, args, "alternative-2")
+    fresh = _reopen_repository(setup)
+    resumed = _orchestrator(setup, fresh).execute_dispatched_run(child.run_id)
     assert resumed.status == "completed", resumed.error
     assert dispatched == ["unavailable", "lookup", "refine", "finish"]
     assert next(call.to_dict() for call in resumed.tool_calls if call.node_id == "lookup") == frozen
@@ -405,21 +436,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     original_limit = setup.store.get(setup.run.run_id).metadata["runtime_config"]
     queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
 
-    def dispatch(tool, action, params):
-        keyword = params["keyword"]
-        dispatched.append(keyword)
-        clock[0] += {"lookup": 5.0, "refine": 7.0, "finish": 4.0, "later": 6.0}[keyword]
-        if keyword == "refine":
-            return {
-                "success": False,
-                "error_code": "business_rule",
-                "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
-            }
-        return official_customers_output(setup.actor, keyword)
-
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
-    )
+    _fail_refinement(setup, monkeypatch, dispatched, clock=clock)
 
     def execute_claim(repository):
         claim = queue.claim("time-worker", lease_seconds=120.0, run_id=child.run_id)
@@ -427,9 +444,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
         AgentTaskDispatcher(
             execution_repository=queue,
             run_repository=repository,
-            orchestrator_factory=lambda repo: AgentOrchestrator(
-                repository=repo, tool_executor=setup.bridge.orchestrator._tool_executor
-            ),
+            orchestrator_factory=lambda repo: _orchestrator(setup, repo),
         )._execute_claim(claim, "time-worker")
         return repository.get(child.run_id)
 
@@ -442,22 +457,11 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     assert used.metadata["active_reserved_seconds"] == 0.0
     assert runtime_time_remaining(used.run, used.metadata) == 16.0
 
-    next_args = copy.deepcopy(args)
-    next_args["attempt_id"] = "time-alternative-2"
-    revision = next_args["revision"]
-    revision.update(
-        base_version=1, replacements={"refine": ["finish"]}, output_sources={"refine": "finish"}
-    )
-    revision["nodes"] = [
-        {**revision["nodes"][1], "node_id": "finish", "params": {"keyword": "finish"}}
-    ]
-    revision["contracts"] = {"finish": revision["contracts"]["refine"]}
-    next_args["schema_digests"] = {"finish": args["schema_digests"]["refine"]}
-    setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", next_args)
+    _replace_refinement(setup, args, "time-alternative-2")
     queued = queue.get(child.run_id)
     assert queued is not None
     assert datetime.fromisoformat(queued.available_at).timestamp() == clock[0]
-    reopened = SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
+    reopened = _reopen_repository(setup)
     resumed = execute_claim(reopened)
     assert resumed.status == "completed", resumed.to_dict()
     assert resumed.tool_calls[0].to_dict() == original_call
@@ -467,21 +471,16 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     store = XiaoxBindingStore(reopened)
     bridge = XiaoxToolBridge(
         store,
-        AgentOrchestrator(
-            repository=reopened, tool_executor=setup.bridge.orchestrator._tool_executor
-        ),
+        _orchestrator(setup, reopened),
     )
     receipt = bridge.invoke(setup.grant.mcp_token, "task_evidence", {"call_id": "original"})
     assert receipt["verified"] is True
     assert store.get(setup.run.run_id).metadata["active_seconds"] == 18.0
     first_cost = reopened.get(child.run_id).metadata.get("ai_cost_units_total", 0)
 
-    later_args = {
-        "tool_id": "customers",
-        "action": "query",
-        "params": {"keyword": "later"},
-        "call_id": "later-original-child",
-    }
+    later_args = _action_args(
+        "customers", "query", {"keyword": "later"}, call_id="later-original-child"
+    )
     later = _invoke(bridge, setup.grant.mcp_token, "execute_action", later_args)
     assert later["verified"] is True and later["run_id"] != child.run_id
     settled = store.reconcile_active_time(setup.run.run_id)
@@ -550,16 +549,8 @@ def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch,
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
-    receipt = _invoke(
-        setup.bridge,
-        setup.grant.mcp_token,
-        "execute_action",
-        {
-            "tool_id": "customers",
-            "action": "query",
-            "params": {"keyword": "overlap"},
-            "call_id": "one",
-        },
+    receipt = _execute(
+        setup, _action_args("customers", "query", {"keyword": "overlap"}, call_id="one")
     )
     assert receipt["verified"] is True
     current = setup.store.get(setup.run.run_id)
@@ -591,25 +582,21 @@ def test_unstarted_approval_wait_does_not_consume_original_active_time(
 
     clock = _controlled_runtime_clock(monkeypatch)
     setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
-    waiting = _invoke(
-        setup.bridge,
-        setup.grant.mcp_token,
-        "execute_action",
-        {
-            "tool_id": "customers",
-            "action": "create",
-            "params": {"unit_name": "waiting for original approval"},
-            "call_id": "approval",
-        },
+    waiting = _execute(
+        setup,
+        _action_args(
+            "customers",
+            "create",
+            {"unit_name": "waiting for original approval"},
+            call_id="approval",
+        ),
     )
     assert waiting["pending_approval"] is True and waiting["verified"] is False
     child = setup.store.repository.get(waiting["run_id"])
     assert child.status == "waiting_user" and child.tool_calls == []
     assert not ((child.metadata.get("execution") or {}).get("active_time") or {}).get("segments")
     clock[0] += 600.0
-    reopened = XiaoxBindingStore(
-        SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
-    )
+    reopened = XiaoxBindingStore(_reopen_repository(setup))
     binding = reopened.check_current(
         setup.run.run_id, generation=setup.grant.binding.metadata["generation"]
     )

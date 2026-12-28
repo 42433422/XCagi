@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from xcagi_core import memory_candidate_conflict
+
 from app.application.user_memory.preferences import sync_preference_projection
 from app.application.user_memory.projections import (
     employee_observation_metadata,
@@ -91,32 +93,20 @@ class CandidateMemory:
         if invalid is not None:
             return invalid
         governance = self.ports.govern(source=source, confidence=confidence, evidence=evidence)
-        personal_capture = (
-            user_id.startswith("personal-memory:v1:")
-            and governance["source"] == "chat_trace"
-            and governance["source_policy"] == "observed_pending"
-            and bool(governance["evidence"])
-        )
-        expected_scope = (
-            "user"
-            if user_id.startswith("personal-memory:v1:")
-            else "tenant"
-            if user_id.startswith("enterprise-memory:v1:")
-            else ""
-        )
-        reviewed_capture = (
-            auto_review_capture
-            and bool(expected_scope)
-            and governance["source"] == "chat_trace"
-            and governance["source_policy"] == "observed_pending"
-            and any(
-                item.get("kind") == "conversation_turn"
+        personal = user_id.startswith("personal-memory:v1:")
+        expected_scope = "user" if personal else "tenant" if user_id.startswith("enterprise-memory:v1:") else ""
+        observed = governance["source"] == "chat_trace" and governance["source_policy"] == "observed_pending"
+        evidence = governance["evidence"]
+        personal_capture = personal and observed and bool(evidence)
+        reviewed_capture = False
+        if auto_review_capture and expected_scope and observed:
+            turns = [
+                item for item in evidence
+                if item.get("kind") == "conversation_turn"
                 and item.get("scope") == expected_scope
-                and item.get("user_excerpt")
                 and item.get("tenant_id")
-                for item in governance["evidence"]
-            )
-        )
+            ]
+            reviewed_capture = any(item.get("user_excerpt") for item in turns)
         if reviewed_capture:
             from app.application.persy_memory_utils import review_explicit_capture
 
@@ -132,35 +122,24 @@ class CandidateMemory:
                     proposed, str(item.get("user_excerpt") or ""), expected_scope
                 )
                 == {**proposed, "confidence": governance["confidence"]}
-                for item in governance["evidence"]
-                if item.get("kind") == "conversation_turn"
-                and item.get("scope") == expected_scope
-                and item.get("tenant_id")
+                for item in turns
             )
         activate = (activate_personal_capture and personal_capture) or reviewed_capture
         memory = self.access.get_memory(user_id) or self.access.new_memory(user_id)
         fingerprint = self.ports.fingerprint(normalized_type, normalized_key, value)
-        for record in memory.memory_v2_records:
-            if record.get("fingerprint") == fingerprint and record.get("status") in {
-                "pending",
-                "active",
-                "rejected",
-            }:
-                return {"success": True, "created": False, "candidate": dict(record)}
-            # Scoped owner revocations and superseded revisions survive repeated capture.
-            if (is_scoped_memory_owner(user_id) or is_employee_memory_owner(user_id)) and (
-                (record.get("fingerprint") == fingerprint and record.get("status") == "deleted")
-                or any(
-                    (revision.get("previous") or {}).get("fingerprint") == fingerprint
-                    for revision in record.get("history") or []
-                    if revision.get("action") in {"correct", "confirm"}
-                    and record.get("fingerprint") != fingerprint
-                )
-            ):
-                return {"success": True, "created": False}
+        employee = is_employee_memory_owner(user_id)
+        conflict = memory_candidate_conflict(
+            memory.memory_v2_records, fingerprint, is_scoped_memory_owner(user_id) or employee
+        )
+        if conflict:
+            index, reason = conflict
+            result = {"success": True, "created": False}
+            if reason == "existing":
+                result["candidate"] = dict(memory.memory_v2_records[index])
+            return result
         now = self.access.now()
         retired_ids = []
-        if is_employee_memory_owner(user_id):
+        if employee:
             # Retire only expired, provenance-bound employee observations under
             # the same authority transaction as admission; preserve tombstones.
             for index, record in enumerate(memory.memory_v2_records):
@@ -286,28 +265,7 @@ class CandidateMemory:
             if "confidence" in patch:
                 updated["confidence"] = max(0.0, min(1.0, float(patch["confidence"])))
             updated["correction_count"] = int(updated.get("correction_count") or 0) + 1
-        if not str(updated.get("key") or "").strip():
-            return {"success": False, "message": "缺少 memory key"}
-        invalid = validate_relation_value(updated.get("value"))
-        if invalid is not None:
-            return invalid
-        conflicts = relation_write_conflicts(memory.memory_v2_records, updated)
-        if conflicts:
-            return _conflict_response(conflicts)
-        updated.pop("conflict_review", None)
-        now = self.access.now()
-        updated["status"] = "active"
-        updated["confirmed_at"] = now
-        updated["updated_at"] = now
-        updated["eligible_for_planner"] = True
-        updated["fingerprint"] = self.ports.fingerprint(
-            str(updated["memory_type"]), str(updated["key"]), updated.get("value")
-        )
-        _advance_revision(record, updated, action="confirm", at=now)
-        memory.memory_v2_records[idx] = updated
-        sync_preference_projection(memory, record, updated, now)
-        self.access.save_memory(user_id, memory)
-        return {"success": True, "memory": dict(updated)}
+        return self._edit(user_id, memory, idx, updated, confirm=True)
 
     @project_after_commit
     @memory_transaction
@@ -379,25 +337,11 @@ class CandidateMemory:
         fingerprint = self.ports.fingerprint(
             reviewed["memory_type"], reviewed["key"], reviewed["value"]
         )
-        for other in memory.memory_v2_records:
-            if other.get("memory_id") == memory_id:
-                continue
-            # Canonicalization must not revive rejected or deleted values,
-            # including historical revisions of a different memory ID.
-            if other.get("fingerprint") == fingerprint and other.get("status") in {
-                "active",
-                "deleted",
-                "rejected",
-            }:
-                return pending("duplicate_or_revoked")
-            if any(
-                (entry.get("previous") or {}).get("fingerprint") == fingerprint
-                for entry in other.get("history") or []
-                if entry.get("action") in {"correct", "confirm"}
-            ):
-                return pending("superseded")
-            if other.get("status") == "active" and other.get("key") == reviewed["key"]:
-                return pending("conflicting_active_key")
+        conflict = memory_candidate_conflict(
+            memory.memory_v2_records, fingerprint, True, review=(memory_id, reviewed["key"])
+        )
+        if conflict:
+            return pending(conflict[1])
         updated = {**record, **reviewed, "fingerprint": fingerprint}
         invalid = validate_relation_value(updated["value"])
         if invalid is not None:
@@ -426,11 +370,8 @@ class CandidateMemory:
                 "reviewed_at": now,
             },
         )
-        _advance_revision(record, updated, action="confirm", at=now)
-        memory.memory_v2_records[idx] = updated
-        sync_preference_projection(memory, record, updated, now)
-        self.access.save_memory(user_id, memory)
-        return {"success": True, "review_status": "active", "memory": dict(updated)}
+        result = self._commit(user_id, memory, idx, updated, "confirm")
+        return {"success": True, "review_status": "active", "memory": result["memory"]}
 
     def reject(self, user_id: str, memory_id: str, *, reason: str = "") -> dict[str, Any]:
         return self.ports.set_status(user_id, memory_id, "rejected", reason=reason)
@@ -461,16 +402,9 @@ class CandidateMemory:
         updated["updated_at"] = now
         if reason:
             updated[f"{normalized_status}_reason"] = reason
-        if normalized_status == "deleted":
-            updated["deleted_at"] = now
-        if normalized_status == "rejected":
-            updated["rejected_at"] = now
-        _advance_revision(record, updated, action=normalized_status, at=now)
-        memory.memory_v2_records[idx] = updated
         if normalized_status in {"deleted", "rejected"}:
-            sync_preference_projection(memory, record, updated, now)
-        self.access.save_memory(user_id, memory)
-        return {"success": True, "memory": dict(updated)}
+            updated[f"{normalized_status}_at"] = now
+        return self._commit(user_id, memory, idx, updated, normalized_status)
 
     @project_after_commit
     @memory_transaction
@@ -499,28 +433,40 @@ class CandidateMemory:
             updated["key"] = str(key or "").strip()
         if value is not None:
             updated["value"] = value
+        return self._edit(user_id, memory, idx, updated, confirm=False, reason=reason)
+
+    def _edit(self, user_id: str, memory: UserMemory, idx: int, updated: JsonObject,
+              *, confirm: bool, reason: str = "") -> JsonObject:
         if not str(updated.get("key") or "").strip():
             return {"success": False, "message": "缺少 memory key"}
         invalid = validate_relation_value(updated.get("value"))
         if invalid is not None:
             return invalid
         conflicts = relation_write_conflicts(memory.memory_v2_records, updated)
-        if updated["status"] == "active" and conflicts:
+        if conflicts and (confirm or updated["status"] == "active"):
             return _conflict_response(conflicts)
         if conflicts:
             updated["conflict_review"] = conflicts
         else:
             updated.pop("conflict_review", None)
         now = self.access.now()
-        updated["updated_at"] = now
-        updated["last_correction_reason"] = reason
-        updated["correction_count"] = int(updated.get("correction_count") or 0) + 1
+        if confirm:
+            updated.update(status="active", confirmed_at=now, updated_at=now, eligible_for_planner=True)
+        else:
+            updated["updated_at"] = now
+            updated["last_correction_reason"] = reason
+            updated["correction_count"] = int(updated.get("correction_count") or 0) + 1
         updated["fingerprint"] = self.ports.fingerprint(
             str(updated["memory_type"]), str(updated["key"]), updated.get("value")
         )
-        _advance_revision(record, updated, action="correct", at=now)
+        return self._commit(user_id, memory, idx, updated, "confirm" if confirm else "correct")
+
+    def _commit(self, user_id: str, memory: UserMemory, idx: int, updated: JsonObject, action: str) -> JsonObject:
+        record = memory.memory_v2_records[idx]
+        now = updated["updated_at"]
+        _advance_revision(record, updated, action=action, at=now)
         memory.memory_v2_records[idx] = updated
-        if updated.get("status") == "active":
+        if action in {"deleted", "rejected", "confirm"} or action == "correct" and updated["status"] == "active":
             sync_preference_projection(memory, record, updated, now)
         self.access.save_memory(user_id, memory)
         return {"success": True, "memory": dict(updated)}

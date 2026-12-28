@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -28,14 +29,11 @@ from langchain_core.messages import (
 from langchain_core.messages.utils import get_buffer_string
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field, TypeAdapter
+from xcagi_core import HistoryCuts
 
 from app.application.agent_orchestrator.run_models import LLMCall
 from app.di.registry import get_service_registry
 from app.infrastructure.chat_stream_lifetime import StreamStopped
-from app.infrastructure.llm._vendor.openhands_condenser import (
-    get_shortest_prefix_above_token_count,
-    tool_call_manipulation_indices,
-)
 from app.infrastructure.llm.model_context_windows import resolve_token_budget
 from app.infrastructure.llm.response_completion import normal_finish_reason
 from app.infrastructure.llm.token_estimator import (
@@ -126,15 +124,6 @@ def summary_fingerprint(messages: list[dict[str, str]]) -> str:
     return hashlib.sha256(
         json.dumps(messages, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
-
-
-def _turns(messages):
-    boundaries = sorted(
-        tool_call_manipulation_indices(messages)
-        & {i for i, message in enumerate(messages) if message.get("role") == "user"}
-        | {0, len(messages)}
-    )
-    return [messages[start:end] for start, end in zip(boundaries, boundaries[1:])]
 
 
 class _SummaryProviderModel(BaseChatModel):
@@ -245,36 +234,22 @@ class ContextWindowManager:
         external_tokens: int = 0,
     ) -> ContextCompressionResult:
         try:
-            if context is not None:
-                lock = getattr(context, "_compression_lock", None)
-                if lock is None:
-                    lock = asyncio.Lock()
-                    context._compression_lock = lock
-                async with lock:
-                    return await self._compress(
-                        messages or [],
-                        user_id,
-                        trace_id,
-                        provider,
-                        context,
-                        reserved_tokens,
-                        model,
-                        model_limits,
-                        output_tokens,
-                        external_tokens,
-                    )
-            return await self._compress(
-                messages or [],
-                user_id,
-                trace_id,
-                provider,
-                None,
-                reserved_tokens,
-                model,
-                model_limits,
-                output_tokens,
-                external_tokens,
-            )
+            lock = getattr(context, "_compression_lock", None)
+            if context is not None and lock is None:
+                lock = context._compression_lock = asyncio.Lock()
+            async with lock if lock is not None else nullcontext():
+                return await self._compress(
+                    messages or [],
+                    user_id,
+                    trace_id,
+                    provider,
+                    context,
+                    reserved_tokens,
+                    model,
+                    model_limits,
+                    output_tokens,
+                    external_tokens,
+                )
         except ContextWindowExceeded:
             _observe_overflow("compress")
             raise
@@ -305,9 +280,10 @@ class ContextWindowManager:
         _observe_context("budget", budget)
         system = [m for m in messages if m.get("role") in {"system", "developer"}]
         history = [m for m in messages if m.get("role") not in {"system", "developer"}]
-        groups = _turns(history)
-        required = [*system, *(groups[-1] if groups else [])]
-        required_tokens = estimate_messages_tokens(required)
+        cuts = HistoryCuts(history)
+        latest = history[cuts.latest :]
+        required = [*system, *latest]
+        required_tokens = pre_tokens if required == messages else estimate_messages_tokens(required)
         if messages and required_tokens > budget:
             raise ContextWindowExceeded(
                 "当前模型的输入预算不足以容纳系统指令、工具定义和本轮完整输入。",
@@ -315,7 +291,7 @@ class ContextWindowManager:
                 budget_tokens=budget,
                 required_tokens=required_tokens,
                 system_tokens=estimate_messages_tokens(system),
-                latest_turn_tokens=estimate_messages_tokens(groups[-1] if groups else []),
+                latest_turn_tokens=estimate_messages_tokens(latest),
                 output_tokens=output_tokens,
                 external_tokens=external_tokens,
                 capability_source=getattr(model_limits, "source", "legacy_budget"),
@@ -328,8 +304,8 @@ class ContextWindowManager:
         if cache_valid and context.summary:
             candidate = context.summary_covered_until + 1
             if (
-                0 < candidate <= len(history) - len(groups[-1] if groups else [])
-                and candidate in tool_call_manipulation_indices(history)
+                0 < candidate <= len(history)
+                and cuts.can_resume(candidate)
                 and context.summary_fingerprint == summary_fingerprint(history[:candidate])
             ):
                 covered, summary_text = candidate, context.summary
@@ -340,24 +316,19 @@ class ContextWindowManager:
         )
         compressed = [*system, *cached, *history[covered:]]
         strategy = "summarize" if cached else "noop"
-        if messages and estimate_messages_tokens(compressed) > budget:
+        post_tokens = pre_tokens if compressed == messages else estimate_messages_tokens(compressed)
+        if messages and post_tokens > budget:
             if not self._enabled:
                 raise ContextWindowExceeded("上下文超过预算且压缩已关闭，原文未被裁剪。")
-            tail = history[covered:]
-            recent_groups = _turns(tail)
-            recent: list[dict[str, Any]] = []
-            for group in reversed(recent_groups):
-                recent = [*group, *recent]
-                if len(recent) >= max(1, self._recent_keep):
-                    break
-            while (
-                len(_turns(recent)) > 1
-                and estimate_messages_tokens([*system, *recent]) + self._summarize_max_tokens
-                > budget
-            ):
-                recent = [m for group in _turns(recent)[1:] for m in group]
-            old = tail[: len(tail) - len(recent)]
-            summary_room = budget - estimate_messages_tokens([*system, *recent]) - 32
+            costs = {cuts.latest: required_tokens}
+
+            def fits(start):
+                costs[start] = estimate_messages_tokens([*system, *history[start:]])
+                return costs[start] + self._summarize_max_tokens <= budget
+
+            start = cuts.recent(covered, min(len(history), self._recent_keep), fits)
+            old, recent = history[covered:start], history[start:]
+            summary_room = budget - costs[start] - 32
             if not old or summary_room <= 0:
                 raise ContextWindowExceeded("上下文无法完整保留最新输入与历史摘要，原文未被裁剪。")
             summary_text, summary_call = await self._summarize_messages(
@@ -381,7 +352,8 @@ class ContextWindowManager:
                 {"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text},
                 *recent,
             ]
-            if estimate_messages_tokens(compressed) > budget:
+            post_tokens = estimate_messages_tokens(compressed)
+            if post_tokens > budget:
                 raise ContextWindowExceeded("摘要模型输出超过上下文预算，原文未被裁剪。")
             covered += len(old)
             strategy = "summarize"
@@ -391,9 +363,6 @@ class ContextWindowManager:
                 context.summary = summary_text
                 context.summary_covered_until = covered - 1
                 context.summary_fingerprint = summary_fingerprint(history[:covered])
-        post_tokens = estimate_messages_tokens(compressed)
-        if messages and post_tokens > budget:
-            raise ContextWindowExceeded("上下文超过预算，原文未被裁剪。")
         _observe_context("post", post_tokens)
         _observe_compression(strategy)
         if model_limits is not None:
@@ -533,23 +502,17 @@ class ContextWindowManager:
         while pending:
             self._validate_context(context)
 
-            def request_size(rows):
-                text = get_buffer_string([*summary, *rows], format="xml")
-                return estimate_messages_tokens(
-                    [{"role": "user", "content": _SUMMARY_PROMPT.format(messages=text).rstrip()}]
+            def fits_batch(count):
+                text = get_buffer_string([*summary, *pending[:count]], format="xml")
+                prompt = _SUMMARY_PROMPT.format(messages=text).rstrip()
+                return (
+                    estimate_messages_tokens([{"role": "user", "content": prompt}])
+                    <= summary_budget
                 )
 
-            count = len(pending)
-            if request_size(pending) > summary_budget:
-                count = (
-                    get_shortest_prefix_above_token_count(pending, request_size, summary_budget) - 1
-                )
-            protocol = convert_to_openai_messages(pending)
-            boundaries = tool_call_manipulation_indices(protocol) & (
-                {0, len(pending)}
-                | {i for i, row in enumerate(protocol) if row.get("role") == "user"}
+            count = HistoryCuts(convert_to_openai_messages(pending)).prefix(
+                len(pending), fits_batch
             )
-            count = max((boundary for boundary in boundaries if boundary <= count), default=0)
             if not count:
                 return "", calls[-1] if calls else None
             batch_count = len(summary) + count

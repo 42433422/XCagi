@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from app.application.agent_orchestrator import InMemoryAgentRunRepository
+from app.application.agent_orchestrator import AgentOrchestrator, InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     AgentStep,
@@ -14,10 +14,6 @@ from app.application.agent_orchestrator.run_models import (
 )
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _make_run(user_id: str = "u1", message: str = "hello") -> AgentRun:
@@ -49,6 +45,30 @@ def _make_step(
     return step
 
 
+def test_raw_approval_cannot_reuse_coerced_action():
+    from app.application.agent_orchestrator.orchestrator import _authorized_step_matches_plan
+
+    run, step = _make_run(), _make_step(action="1")
+    node: dict = {"node_id": step.node_id, "tool_id": step.tool_id, "action": "1"}
+    run.metadata["plan"] = {"nodes": [node]}
+    assert _authorized_step_matches_plan(run, step)
+    node["action"] = 1
+    assert not _authorized_step_matches_plan(run, step)
+
+
+def test_dispatch_binding_requires_unique_unfinished_call():
+    from xcagi_core import plan_dispatch_step
+
+    first, second = _make_step("n1"), _make_step("n2")
+    index = {"n1": first, "n2": second}
+    assert plan_dispatch_step(index, "", "tool_a", "run") is None
+    assert plan_dispatch_step(index, "n2", "tool_a", "run") is second
+    first.status = "completed"
+    assert plan_dispatch_step(index, "", "tool_a", "run") is second
+    second.status = "skipped"
+    assert plan_dispatch_step(index, "", "tool_a", "run") is None
+
+
 def _make_plan(nodes: list[WorkflowNode] | None = None, plan_id: str = "p1") -> PlanGraph:
     return PlanGraph(
         plan_id=plan_id,
@@ -59,27 +79,14 @@ def _make_plan(nodes: list[WorkflowNode] | None = None, plan_id: str = "p1") -> 
 
 
 def _make_orchestrator(repo: MagicMock | None = None, executor: MagicMock | None = None):
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
     repo = repo or MagicMock(spec=InMemoryAgentRunRepository)
     executor = executor or MagicMock()
     repo.save.side_effect = lambda run: run  # return the run unchanged
     return AgentOrchestrator(repository=repo, tool_executor=executor), repo, executor
 
 
-# ---------------------------------------------------------------------------
-# Line 65: start_run with auto_execute=False skips _execute_ready_steps
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Line 100: start_run_from_plan with auto_execute=False
-# ---------------------------------------------------------------------------
-
-
 @patch("app.application.agent_orchestrator.orchestrator.apply_ai_budget_metadata")
 def test_start_run_from_plan_auto_execute_false(mock_budget):
-    """auto_execute=False in start_run_from_plan skips _execute_ready_steps (line 100)."""
     orch, repo, executor = _make_orchestrator()
     plan = _make_plan()
     with (
@@ -90,13 +97,7 @@ def test_start_run_from_plan_auto_execute_false(mock_budget):
         mock_exec_steps.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# Line 121-122: continue_run when run is None
-# ---------------------------------------------------------------------------
-
-
 def test_continue_run_run_not_found_returns_none():
-    """continue_run returns None when run not found (lines 121-122)."""
     orch, repo, _ = _make_orchestrator()
     repo.get.return_value = None
 
@@ -104,14 +105,8 @@ def test_continue_run_run_not_found_returns_none():
     assert result is None
 
 
-# ---------------------------------------------------------------------------
-# Line 125-126: continue_run when no waiting step found
-# ---------------------------------------------------------------------------
-
-
 @patch("app.application.agent_orchestrator.orchestrator.apply_ai_budget_metadata")
 def test_continue_run_no_waiting_step(mock_budget):
-    """continue_run emits run.continue_ignored when no waiting step (lines 125-126)."""
     orch, repo, _ = _make_orchestrator()
     run = _make_run()
     run.steps = [_make_step(status="completed")]
@@ -123,13 +118,7 @@ def test_continue_run_no_waiting_step(mock_budget):
     assert "run.continue_ignored" in event_types
 
 
-# ---------------------------------------------------------------------------
-# Line 222-223: _apply_plan when run.steps is empty → "blocked"
-# ---------------------------------------------------------------------------
-
-
 def test_apply_plan_empty_nodes_sets_blocked():
-    """_apply_plan with no nodes sets status=blocked and adds planner.blocked event (lines 222-223)."""
     orch, _, _ = _make_orchestrator()
     run = _make_run()
     plan = _make_plan(nodes=[])
@@ -146,52 +135,38 @@ def test_apply_plan_empty_nodes_sets_blocked():
     assert "planner.blocked" in event_types
 
 
-# ---------------------------------------------------------------------------
-# Lines 247-253: _find_waiting_step — status != "waiting_user" (248-249)
-#                and wanted but not matched (250-251)
-# ---------------------------------------------------------------------------
-
-
-def test_find_waiting_step_status_not_waiting_user_skipped():
-    """Steps with status != 'waiting_user' are skipped (lines 248-249)."""
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
+@pytest.mark.parametrize(
+    "status,approved,matched",
+    [("pending", "", False), ("waiting_user", "no_such_id", False), ("waiting_user", "n1", True)],
+)
+def test_find_waiting_step_matches_pending_approval(status, approved, matched):
     run = _make_run()
-    step = _make_step(node_id="n1", status="pending")
+    step = _make_step(node_id="n1", status=status)
     run.steps = [step]
-
-    result = AgentOrchestrator._find_waiting_step(run, approved_step_id="")
-    assert result is None
-
-
-def test_find_waiting_step_wanted_not_matched():
-    """When wanted is set but doesn't match step_id or node_id, skip (lines 250-251)."""
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
-    run = _make_run()
-    step = _make_step(node_id="n1", status="waiting_user")
-    run.steps = [step]
-
-    # Request a specific step_id that doesn't match anything
-    result = AgentOrchestrator._find_waiting_step(run, approved_step_id="no_such_id")
-    assert result is None
+    result = AgentOrchestrator._find_waiting_step(run, approved_step_id=approved)
+    assert result is (step if matched else None)
 
 
-def test_find_waiting_step_wanted_matches_node_id():
-    """When wanted matches node_id, returns the step (line 252)."""
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
-    run = _make_run()
-    step = _make_step(node_id="n1", status="waiting_user")
-    run.steps = [step]
-
-    result = AgentOrchestrator._find_waiting_step(run, approved_step_id="n1")
-    assert result is step
-
-
-# ---------------------------------------------------------------------------
-# Line 273-274: _execute_ready_steps skips already completed steps
-# ---------------------------------------------------------------------------
+def _customer_plan(run, plan_id, **metadata):
+    return plan_to_dict(
+        PlanGraph(
+            plan_id=plan_id,
+            intent="read customers",
+            nodes=[
+                WorkflowNode(
+                    node_id=step.node_id,
+                    tool_id=step.tool_id,
+                    action=step.action,
+                    params=step.params,
+                    risk=step.risk,
+                    idempotent=step.idempotent,
+                    depends_on=step.depends_on,
+                )
+                for step in run.steps
+            ],
+            metadata=metadata,
+        )
+    )
 
 
 @pytest.mark.parametrize("has_receipt", [True, False], ids=["bound-read", "missing-receipt"])
@@ -230,33 +205,13 @@ def test_execute_ready_steps_skips_completed_step(trusted_actor, has_receipt, mo
         report = verify_step_result(run=run, step=step, call=call, context=context)
         assert report["status"] == "verified", report
     run.plan_id = "completed-read"
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id=run.plan_id,
-            intent="read customers",
-            nodes=[
-                WorkflowNode(
-                    node_id=step.node_id,
-                    tool_id=step.tool_id,
-                    action=step.action,
-                    params=step.params,
-                    risk=step.risk,
-                    idempotent=step.idempotent,
-                )
-            ],
-        )
-    )
+    run.metadata["plan"] = _customer_plan(run, run.plan_id)
     orch._execute_ready_steps(run, runtime_context=actor.context)
     assert run.status == ("completed" if has_receipt else "blocked"), run.error
     assert run.final_output["verification"]["accepted"] is has_receipt
     assert step.status == "completed"
     executor.execute.assert_not_called()
     executor.execute_with_deadline.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Line 275-276: step blocked due to unsatisfied dependencies
-# ---------------------------------------------------------------------------
 
 
 def test_execute_ready_steps_blocks_on_unmet_dependency(trusted_actor):
@@ -266,23 +221,7 @@ def test_execute_ready_steps_blocks_on_unmet_dependency(trusted_actor):
     run = _make_run(user_id=actor.user_id)
     step = _make_step(node_id="n2", tool_id="customers", action="query", depends_on=["n1"])
     run.steps = [step]
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id="missing-prerequisite",
-            intent="read customers",
-            nodes=[
-                WorkflowNode(
-                    node_id=step.node_id,
-                    tool_id=step.tool_id,
-                    action=step.action,
-                    params=step.params,
-                    risk=step.risk,
-                    idempotent=step.idempotent,
-                    depends_on=step.depends_on,
-                )
-            ],
-        )
-    )
+    run.metadata["plan"] = _customer_plan(run, "missing-prerequisite")
     orch._execute_ready_steps(run, runtime_context=actor.context)
     assert run.status == "blocked"
     assert "依赖" in run.error
@@ -298,25 +237,7 @@ def test_valid_dependency_waits_for_predecessor_approval(trusted_actor):
     upstream = _make_step(node_id="n1", tool_id="customers", action="query", risk="high")
     downstream = _make_step(node_id="n2", tool_id="customers", action="query", depends_on=["n1"])
     run.steps = [upstream, downstream]
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id="approved-prerequisite",
-            intent="read customers",
-            nodes=[
-                WorkflowNode(
-                    node_id=step.node_id,
-                    tool_id=step.tool_id,
-                    action=step.action,
-                    params=step.params,
-                    risk=step.risk,
-                    idempotent=step.idempotent,
-                    depends_on=step.depends_on,
-                )
-                for step in run.steps
-            ],
-            metadata={"approval_required_node_ids": ["n1"]},
-        )
-    )
+    run.metadata["plan"] = _customer_plan(run, "approved-prerequisite", approval_required_node_ids=["n1"])
     orch._execute_ready_steps(run, runtime_context=actor.context)
     assert run.status == "waiting_user", run.error
     assert upstream.status == "waiting_user"
@@ -325,24 +246,13 @@ def test_valid_dependency_waits_for_predecessor_approval(trusted_actor):
     executor.execute_with_deadline.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# Line 500-501: _record_tool_usage_entry when cost_units <= 0
-# ---------------------------------------------------------------------------
-
-
 def test_record_tool_usage_entry_zero_cost_units_skips_billing():
-    """cost_units<=0 sets usage_ledger to 'not_required' and returns True (lines 500-501)."""
     orch, _, _ = _make_orchestrator()
     run = _make_run()
     tool_call = ToolCall(step_id="s1", node_id="n1", tool_id="tool_a", action="run", cost_units=0)
     result = orch._record_tool_usage_entry(run, tool_call)
     assert result is True
     assert tool_call.metadata["usage_ledger"]["status"] == "not_required"
-
-
-# ---------------------------------------------------------------------------
-# Line 503-504: _record_tool_usage_entry when usage_ledger already set
-# ---------------------------------------------------------------------------
 
 
 def test_record_tool_usage_entry_already_set_rechecks_original_receipt():
@@ -367,118 +277,65 @@ def test_record_tool_usage_entry_already_set_rechecks_original_receipt():
 
 @pytest.mark.parametrize(
     "billing_status",
-    ["insufficient_balance", "market_debit_failed", "market_debit_pending"],
+    ["insufficient_balance", "market_debit_failed", "market_debit_pending", None],
+    ids=lambda status: status or "storage_failure",
 )
 def test_record_tool_usage_entry_denial_survives_reentry(billing_status):
     orch, _, _ = _make_orchestrator()
     run = _make_run()
     tool_call = ToolCall(step_id="s1", node_id="n1", tool_id="tool_a", action="run", cost_units=5)
+    key = f"{run.run_id}:{tool_call.call_id}:tool_call"
+    billing_mod = MagicMock()
+    record = billing_mod.record_tool_usage
+    if billing_status is None:
+        record.side_effect = sqlite3.OperationalError("database is locked")
+    else:
+        record.return_value = {
+            "usage_id": "uid_1", "usage_key": key, "entry_type": "tool_call",
+            "billing_status": billing_status, "billing_source": "market_wallet",
+            "cost_units": 5, "wallet_debit": {"status": billing_status},
+        }
+    with patch.dict("sys.modules", {"app.infrastructure.billing.model_usage": billing_mod}):
+        for _ in range(2):
+            assert orch._record_tool_usage_entry(run, tool_call) is False
+            assert run.status == "failed"
+            if billing_status is None:
+                assert tool_call.metadata["usage_ledger"]["status"] == "failed"
+                assert run.metadata["tool_usage_ledger_status"] == "failed"
+            else:
+                assert tool_call.metadata["billing_status"] == billing_status
+            run.status = "running"
+    assert [call.kwargs["usage_key"] for call in record.call_args_list] == [key, key]
+    if billing_status is not None:
+        assert run.metadata["tool_usage_entry_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "status,cost,debit",
+    [("debited", 3, {"amount": 3, "status": "debited"}), ("insufficient_balance", 5, {})],
+)
+def test_record_tool_usage_entry_wallet_status(status, cost, debit):
+    orch, _, _ = _make_orchestrator()
+    run = _make_run()
+    tool_call = ToolCall(step_id="s1", node_id="n1", tool_id="tool_a", action="run", cost_units=cost)
     billing_mod = MagicMock()
     billing_mod.record_tool_usage.return_value = {
         "usage_id": "uid_1",
-        "usage_key": f"{run.run_id}:{tool_call.call_id}:tool_call",
-        "entry_type": "tool_call",
-        "billing_status": billing_status,
-        "billing_source": "market_wallet",
-        "cost_units": 5,
-        "wallet_debit": {"status": billing_status},
-    }
-    with patch.dict("sys.modules", {"app.infrastructure.billing.model_usage": billing_mod}):
-        assert orch._record_tool_usage_entry(run, tool_call) is False
-        assert run.status == "failed"
-        assert tool_call.metadata["billing_status"] == billing_status
-        run.status = "running"
-        assert orch._record_tool_usage_entry(run, tool_call) is False
-        assert run.status == "failed"
-    assert billing_mod.record_tool_usage.call_count == 2
-    assert all(
-        call.kwargs["usage_key"] == f"{run.run_id}:{tool_call.call_id}:tool_call"
-        for call in billing_mod.record_tool_usage.call_args_list
-    )
-    assert run.metadata["tool_usage_entry_count"] == 1
-
-
-def test_record_tool_usage_entry_storage_failure_blocks_reentry():
-    orch, _, _ = _make_orchestrator()
-    run = _make_run()
-    tool_call = ToolCall(step_id="s1", node_id="n1", tool_id="tool_a", action="run", cost_units=5)
-    billing_mod = MagicMock()
-    billing_mod.record_tool_usage.side_effect = sqlite3.OperationalError("database is locked")
-    with patch.dict("sys.modules", {"app.infrastructure.billing.model_usage": billing_mod}):
-        assert orch._record_tool_usage_entry(run, tool_call) is False
-        assert run.status == "failed"
-        assert tool_call.metadata["usage_ledger"]["status"] == "failed"
-        assert run.metadata["tool_usage_ledger_status"] == "failed"
-        run.status = "running"
-        assert orch._record_tool_usage_entry(run, tool_call) is False
-        assert run.status == "failed"
-    assert billing_mod.record_tool_usage.call_count == 2
-    assert all(
-        call.kwargs["usage_key"] == f"{run.run_id}:{tool_call.call_id}:tool_call"
-        for call in billing_mod.record_tool_usage.call_args_list
-    )
-
-
-# ---------------------------------------------------------------------------
-# Lines 552-554: wallet_debit is truthy → set metadata
-# ---------------------------------------------------------------------------
-
-
-def test_record_tool_usage_entry_wallet_debit_set_in_metadata():
-    """When wallet_debit is truthy dict, it is stored in tool_call.metadata (lines 552-554)."""
-    orch, _, _ = _make_orchestrator()
-    run = _make_run()
-    tool_call = ToolCall(step_id="s1", node_id="n1", tool_id="tool_a", action="run", cost_units=3)
-    wallet_debit_data = {"amount": 3, "status": "debited"}
-    fake_entry = {
-        "usage_id": "uid_1",
         "usage_key": "key_1",
         "entry_type": "tool_call",
-        "billing_status": "debited",
+        "billing_status": status,
         "billing_source": "wallet",
-        "cost_units": 3,
-        "wallet_debit": wallet_debit_data,
+        "cost_units": cost,
+        "wallet_debit": debit,
     }
-    billing_mod = MagicMock()
-    billing_mod.record_tool_usage = MagicMock(return_value=fake_entry)
     with patch.dict("sys.modules", {"app.infrastructure.billing.model_usage": billing_mod}):
         result = orch._record_tool_usage_entry(run, tool_call)
-
-    assert result is True
-    assert tool_call.metadata.get("wallet_debit") == wallet_debit_data
-
-
-# ---------------------------------------------------------------------------
-# Line 580-581: billing_status == "insufficient_balance"
-# ---------------------------------------------------------------------------
-
-
-def test_record_tool_usage_entry_insufficient_balance_returns_false():
-    """insufficient_balance billing_status marks run failed and returns False (lines 580-581)."""
-    orch, _, _ = _make_orchestrator()
-    run = _make_run()
-    tool_call = ToolCall(step_id="s1", node_id="n1", tool_id="tool_a", action="run", cost_units=5)
-    fake_entry = {
-        "usage_id": "uid_1",
-        "usage_key": "key_1",
-        "entry_type": "tool_call",
-        "billing_status": "insufficient_balance",
-        "billing_source": "wallet",
-        "cost_units": 5,
-        "wallet_debit": {},
-    }
-    billing_mod = MagicMock()
-    billing_mod.record_tool_usage = MagicMock(return_value=fake_entry)
-    with patch.dict("sys.modules", {"app.infrastructure.billing.model_usage": billing_mod}):
-        result = orch._record_tool_usage_entry(run, tool_call)
-
-    assert result is False
-    assert run.status == "failed"
-
-
-# ---------------------------------------------------------------------------
-# Line 626-627: refund dict is empty → early return
-# ---------------------------------------------------------------------------
+    if status == "debited":
+        assert result is True
+        assert tool_call.metadata.get("wallet_debit") == debit
+    else:
+        assert result is False
+        assert run.status == "failed"
 
 
 def test_record_tool_usage_refund_empty_refund_retains_failed_intent():
@@ -496,65 +353,27 @@ def test_record_tool_usage_refund_empty_refund_retains_failed_intent():
     assert tool_call.metadata["wallet_refund"]["status"] == "failed"
 
 
-# ---------------------------------------------------------------------------
-# Lines 837-841: _params_patch_from_repair picks first matching key
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "override,expected",
+    [
+        ({"params": {"x": 1}, "set_params": {"y": 2}}, {"x": 1}),
+        ({"patch_params": {"z": 3}}, {"z": 3}),
+        ({"retry": True}, {}),
+    ],
+)
+def test_params_patch_from_repair(override, expected):
+    assert AgentOrchestrator._params_patch_from_repair(override) == expected
 
 
-def test_params_patch_from_repair_uses_params_key():
-    """'params' key is tried first and returned (lines 837-841)."""
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
-    override = {"params": {"x": 1}, "set_params": {"y": 2}}
-    result = AgentOrchestrator._params_patch_from_repair(override)
-    assert result == {"x": 1}
-
-
-def test_params_patch_from_repair_falls_back_to_patch_params():
-    """Falls back to 'patch_params' when 'params'/'set_params' absent (lines 839-841)."""
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
-    override = {"patch_params": {"z": 3}}
-    result = AgentOrchestrator._params_patch_from_repair(override)
-    assert result == {"z": 3}
-
-
-def test_params_patch_from_repair_returns_empty_when_no_key():
-    """Returns empty dict when no recognized key found (line 841)."""
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
-    result = AgentOrchestrator._params_patch_from_repair({"retry": True})
-    assert result == {}
-
-
-# ---------------------------------------------------------------------------
-# Line 857-858: _prepare_repair_or_retry when billing_blocked
-# ---------------------------------------------------------------------------
-
-
-def test_prepare_repair_or_retry_billing_blocked_returns_false():
-    """error_code=='tool_billing_blocked' causes immediate False return (lines 857-858)."""
+@pytest.mark.parametrize(
+    "risk,idempotent,code",
+    [("low", True, "tool_billing_blocked"), ("high", False, "some_error")],
+)
+def test_repair_denied_for_billing_or_manual_execution(risk, idempotent, code):
     orch, _, _ = _make_orchestrator()
-    run = _make_run()
-    step = _make_step(risk="low", idempotent=True)
-    step.output = {"error_code": "tool_billing_blocked"}
-    result = orch._prepare_repair_or_retry(run, step, runtime_context={})
-    assert result is False
-
-
-# ---------------------------------------------------------------------------
-# Line 864-865: _prepare_repair_or_retry when not can_auto_execute
-# ---------------------------------------------------------------------------
-
-
-def test_prepare_repair_or_retry_not_auto_executable_returns_false():
-    """Non-auto-executable step returns False (lines 864-865)."""
-    orch, _, _ = _make_orchestrator()
-    run = _make_run()
-    step = _make_step(risk="high", idempotent=False)
-    step.output = {"error_code": "some_error"}
-    result = orch._prepare_repair_or_retry(run, step, runtime_context={})
-    assert result is False
+    step = _make_step(risk=risk, idempotent=idempotent)
+    step.output = {"error_code": code}
+    assert orch._prepare_repair_or_retry(_make_run(), step, runtime_context={}) is False
 
 
 @pytest.mark.parametrize(
@@ -609,13 +428,7 @@ def test_auto_execution_rejects_an_unregistered_action():
     assert RunRepair.can_auto_execute(step, {"chat_approval_mode": "auto"}) is False
 
 
-# ---------------------------------------------------------------------------
-# Line 871-872: repair limit exceeded
-# ---------------------------------------------------------------------------
-
-
 def test_prepare_repair_or_retry_limit_exceeded_returns_false():
-    """Repair limit exceeded → returns False (lines 871-872)."""
     orch, _, _ = _make_orchestrator()
     run = _make_run()
     run.metadata["plan"] = {
@@ -632,7 +445,6 @@ def test_prepare_repair_or_retry_limit_exceeded_returns_false():
 
 
 def test_refresh_llm_metadata_with_llm_calls():
-    """_refresh_llm_metadata populates llm_provider and llm_model when calls exist (lines 1170-1174)."""
     orch, _, _ = _make_orchestrator()
     run = _make_run()
     run.metadata["cost_units_total"] = 0
@@ -663,47 +475,19 @@ def test_refresh_llm_metadata_with_llm_calls():
     assert run.metadata["llm_cost_units_total"] == 3
 
 
-# ---------------------------------------------------------------------------
-# Line 1225-1226: _attach_artifacts_from_payload when artifacts is a dict
-# ---------------------------------------------------------------------------
-
-
-def test_attach_artifacts_from_payload_dict_artifact():
-    """A dict 'artifacts' value is treated as a single artifact (lines 1225-1226)."""
+@pytest.mark.parametrize(
+    "artifacts,expected",
+    [
+        ({"artifact_type": "image", "name": "photo.png", "uri": "s3://bucket/photo"}, "image"),
+        ([{"artifact_type": "", "name": "empty.txt"},
+          {"artifact_type": "document", "name": "valid.pdf"}], "document"),
+    ],
+)
+def test_attach_artifacts_from_payload_keeps_only_typed_records(artifacts, expected):
     orch, _, _ = _make_orchestrator()
     run = _make_run()
-
-    payload = {
-        "artifacts": {"artifact_type": "image", "name": "photo.png", "uri": "s3://bucket/photo"}
-    }
-
-    orch._attach_artifacts_from_payload(run, payload, source="test")
-
-    assert len(run.artifacts) == 1
-    assert run.artifacts[0].artifact_type == "image"
-
-
-# ---------------------------------------------------------------------------
-# Line 1234-1235: artifact.artifact_type is empty → skip
-# ---------------------------------------------------------------------------
-
-
-def test_attach_artifacts_from_payload_empty_artifact_type_skipped():
-    """Artifacts without artifact_type are skipped (lines 1234-1235)."""
-    orch, _, _ = _make_orchestrator()
-    run = _make_run()
-
-    payload = {
-        "artifacts": [
-            {"artifact_type": "", "name": "empty.txt"},
-            {"artifact_type": "document", "name": "valid.pdf"},
-        ]
-    }
-
-    orch._attach_artifacts_from_payload(run, payload, source="test")
-
-    assert len(run.artifacts) == 1
-    assert run.artifacts[0].artifact_type == "document"
+    orch._attach_artifacts_from_payload(run, {"artifacts": artifacts}, source="test")
+    assert [a.artifact_type for a in run.artifacts] == [expected]
 
 
 def test_artifact_attachment_does_not_call_unavailable_dataset_service():

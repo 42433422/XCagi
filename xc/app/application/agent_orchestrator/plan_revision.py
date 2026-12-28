@@ -8,15 +8,26 @@ from __future__ import annotations
 
 import copy
 import re
-from collections import deque
 from dataclasses import replace
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field
+from xcagi_core import (
+    reference_sites,
+    revision_calls,
+    revision_coverage,
+    revision_dependencies,
+    revision_effects_safe,
+    revision_recovery,
+    revision_roots,
+)
 
-from app.application.agent_orchestrator.param_references import validate_plan_references
+from app.application.agent_orchestrator.param_references import (
+    apply_reference_values,
+    validate_plan_references,
+)
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, active_plan_steps
 from app.application.workflow.workflow_types import (
     Branch,
@@ -136,74 +147,23 @@ def _contracts(plan: PlanGraph) -> dict[str, dict[str, Any]]:
 
 
 def _references(value: Any) -> list[tuple[str, str]]:
-    if isinstance(value, dict):
-        return [item for child in value.values() for item in _references(child)]
-    if isinstance(value, list):
-        return [item for child in value for item in _references(child)]
-    if not isinstance(value, str):
-        return []
-    return [(match[2], match[3]) for match in _REFERENCE.finditer(value)]
+    return [
+        (match[2], match[3])
+        for _, text in reference_sites(value, False)
+        for match in _REFERENCE.finditer(text)
+    ]
 
 
 def _map_references(value: Any, sources: dict[str, str], *, semantic: bool = False) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _map_references(child, sources, semantic=semantic) for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [_map_references(child, sources, semantic=semantic) for child in value]
-    if isinstance(value, str):
-        return _REFERENCE.sub(
-            lambda match: (
-                "{{"
-                + ("" if semantic else match[1])
-                + sources.get(match[2], match[2])
-                + match[3].strip()
-                + "}}"
-            ),
-            value,
-        )
-    return copy.deepcopy(value)
+    def remap(match):
+        prefix = "" if semantic else match[1]
+        source = sources.get(match[2], match[2])
+        return "{{" + prefix + source + match[3].strip() + "}}"
 
-
-def _implicit_edges(plan: PlanGraph, identities: set[str]) -> list[tuple[str, str]]:
-    implicit: set[tuple[str, str]] = set()
-    for node in plan.nodes:
-        for source, _path in _references(node.params):
-            if source not in identities:
-                raise PlanRevisionError("invalid_reference", f"Unknown input source: {source}")
-            if source not in node.depends_on:
-                implicit.add((source, node.node_id))
-    contracts = _contracts(plan)
-    if not contracts:
-        return sorted(implicit)
-    for source in identities:
-        left = contracts.get(source) or {}
-        for target in identities:
-            if source == target:
-                continue
-            right = contracts.get(target) or {}
-            same_group = bool(left.get("consistency_group")) and left.get(
-                "consistency_group"
-            ) == right.get("consistency_group")
-            data_dependency = set(left.get("writes") or []) & set(right.get("reads") or [])
-            resource_conflict = set(left.get("exclusive_resources") or []) & set(
-                right.get("exclusive_resources") or []
-            )
-            competing_writes = set(left.get("writes") or []) & set(right.get("writes") or [])
-            if same_group or data_dependency or resource_conflict or competing_writes:
-                implicit.add((source, target))
-    return sorted(implicit)
-
-
-def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
-    seen = set(roots)
-    pending = deque(roots)
-    while pending:
-        for target in edges.get(pending.popleft(), set()) - seen:
-            seen.add(target)
-            pending.append(target)
-    return seen
+    updates = (
+        (path, _REFERENCE.sub(remap, text)) for path, text in reference_sites(value, False)
+    )
+    return apply_reference_values(copy.deepcopy(value), updates)
 
 
 def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> FailureImpact:
@@ -216,9 +176,23 @@ def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> Failure
         raise PlanRevisionError(
             "unknown_failure_node", "Failure nodes must belong to the active plan"
         )
-    implicit = _implicit_edges(plan, identities)
-    roots, affected = workflow_schedule(plan, order, implicit=implicit).impact(failures)
+    references = []
+    for node in plan.nodes:
+        for source, _path in _references(node.params):
+            if source not in identities:
+                raise PlanRevisionError("invalid_reference", f"Unknown input source: {source}")
+            if source not in node.depends_on:
+                references.append((source, node.node_id))
     contracts = _contracts(plan)
+    implicit = revision_dependencies(
+        [
+            (key, row.get("reads") or [], row.get("writes") or [],
+             row.get("exclusive_resources") or [], row.get("consistency_group") or "")
+            for key, row in contracts.items() if key in identities
+        ],
+        references,
+    )
+    roots, affected = workflow_schedule(plan, order, implicit=implicit).impact(failures)
     return FailureImpact(
         root_node_ids=sorted(roots),
         affected_node_ids=sorted(affected),
@@ -232,18 +206,15 @@ def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> Failure
 
 
 def frozen_verified_results(run: AgentRun) -> list[dict[str, Any]]:
-    from app.application.agent_orchestrator.result_verification import (
-        latest_step_call,
-        verified_effect_receipt,
-    )
+    from app.application.agent_orchestrator.result_verification import _verified_effect_for_call
 
     result = []
     compensated = set(run.metadata.get("compensated_node_ids") or [])
+    latest = {call.step_id: call for call in run.tool_calls}
     for step in run.steps:
-        if step.node_id in compensated or not verified_effect_receipt(run, step):
+        call = latest.get(step.step_id)
+        if step.node_id in compensated or call is None or not _verified_effect_for_call(run, step, call):
             continue
-        call = latest_step_call(run, step)
-        assert call is not None  # verified_effect_receipt requires this bound call.
         result.append(
             {
                 "node_id": step.node_id,
@@ -263,154 +234,78 @@ def frozen_verified_results(run: AgentRun) -> list[dict[str, Any]]:
     return result
 
 
-def replacement_effects_safe(run: AgentRun, step: AgentStep) -> bool:
-    """Idempotence is not evidence of absence when a different action will run."""
+def _unknown(output):
+    return execution_result_outcome_unknown(output, include_execution=True)
+
+
+def _effects_safe(run, step, attempts):
     from app.application.agent_orchestrator.result_verification import _binding_valid
 
-    calls = [call for call in run.tool_calls if call.step_id == step.step_id]
-    if not calls:
-        return not step.attempt_count and not step.started_at
-    for call in calls:
-        if call.status == "running" or execution_result_outcome_unknown(
-            call.output, include_execution=True
-        ):
-            return False
-        contract = call.metadata.get("verification_contract")
-        if not isinstance(contract, dict):
-            return False
-        original = replace(
-            step, params=copy.deepcopy(call.params), output=copy.deepcopy(call.output)
-        )
+    def bound(call, contract):
+        original = replace(step, params=copy.deepcopy(call.params), output=copy.deepcopy(call.output))
         try:
-            valid = _binding_valid(
-                run, original, call, run.metadata.get("runtime_context") or {}, contract
-            )
+            return _binding_valid(run, original, call, run.metadata.get("runtime_context") or {}, contract)
         except (KeyError, TypeError, ValueError, OverflowError):
             return False
-        if not valid or (
-            contract.get("read_only") is not True
-            and not (call.status == "failed" and execution_result_proven_not_executed(call.output))
-        ):
-            return False
-    return True
+
+    return revision_effects_safe(step, attempts, _unknown, bound, execution_result_proven_not_executed)
+
+
+def replacement_effects_safe(run: AgentRun, step: AgentStep) -> bool:
+    """Idempotence cannot prove absence when a different action will run."""
+    return _effects_safe(run, step, [call for call in run.tool_calls if call.step_id == step.step_id])
 
 
 def effect_safe_completion_steps(run: AgentRun) -> list[AgentStep]:
     """Select the active graph only when every removed step has settled effects."""
     planned = active_plan_steps(run, include_compensations=True)
     active_ids = {step.step_id for step in planned}
-    if any(
-        not replacement_effects_safe(run, step)
-        for step in run.steps
-        if step.step_id not in active_ids
-    ):
-        return []
+    removed = [step for step in run.steps if step.step_id not in active_ids]
+    if removed:
+        index = revision_calls(run.tool_calls)
+        if any(not _effects_safe(run, step, index.get(step.step_id, [])) for step in removed):
+            return []
     return planned
 
 
 def classify_local_failure(run: AgentRun, step: AgentStep) -> FailureResult:
-    if step.status not in {"failed", "running", "retrying", "waiting_user"}:
-        raise PlanRevisionError(
-            "not_failed", "Only a failed or unresolved execution can be classified"
-        )
-    rows = execution_result_envelopes(step.output, include_execution=True)
-    codes = [str(row.get("error_code") or "").lower() for row in rows]
-    code = next((value for value in codes if value), "unclassified_failure")
-    calls = [call for call in run.tool_calls if call.step_id == step.step_id]
-    uncertain = execution_result_outcome_unknown(step.output, include_execution=True) or any(
-        call.status == "running"
-        or execution_result_outcome_unknown(call.output, include_execution=True)
-        for call in calls
-    )
-    if not replacement_effects_safe(run, step):
-        uncertain = True
-    permission = {
-        "permission_denied",
-        "forbidden",
-        "unauthorized",
-        "approval_required",
-        "access_revoked",
-    }
-    parameters = {
-        "invalid_params",
-        "validation_error",
-        "invalid_arguments",
-        "unresolved_param_reference",
-        "schema_validation_failed",
-        "tool_bad_request",
-    }
-    resources = {
-        "budget_exceeded",
-        "quota_exceeded",
-        "resource_exhausted",
-        "tool_billing_blocked",
-        "rate_limited",
-        "tool_rate_limited",
-        "tool_concurrency_limited",
-        "tool_circuit_open",
-    }
-    transient = {
-        "temporarily_unavailable",
-        "connection_refused",
-        "service_unavailable",
-        "timeout",
-        "timed_out",
-        "transport_error",
-        "upstream_unavailable",
-        "tool_unavailable",
-        "tool_rate_limit_backend_unavailable",
-    }
-    permanent = {
-        "not_found",
-        "unsupported_operation",
-        "capability_unavailable",
-        "method_not_supported",
-        "permanent_failure",
-        "tool_not_found",
-        "business_rule",
-    }
-    kind: Any = "unknown"
-    strategy: Any = "wait"
-    if uncertain:
-        strategy = "reconcile"
-    else:
-        for known, category, recovery in (
-            (permission, "permission", "wait"),
-            (parameters, "parameter", "repair"),
-            (resources, "resource", "wait"),
-            (transient, "transient", "retry"),
-            (permanent, "permanent", "redecompose"),
-        ):
-            matched = next((value for value in codes if value in known), None)
-            if matched is not None:
-                kind, strategy = category, recovery
-                # Report the same concrete code that determined the recovery strategy.
-                code = matched
-                break
-    completed = [row["node_id"] for row in frozen_verified_results(run)]
-    # Superseded failures remain in the immutable ledger, not in the current graph.
+    return classify_failures(run, [step])[0][0]
+
+
+def classify_failures(
+    run: AgentRun, failures: list[AgentStep]
+) -> tuple[list[FailureResult], list[dict[str, Any]]]:
+    """Capture shared evidence once. Never retain an index across run snapshots."""
+    if any(step.status not in {"failed", "running", "retrying", "waiting_user"} for step in failures):
+        raise PlanRevisionError("not_failed", "Only a failed or unresolved execution can be classified")
+    preserved = frozen_verified_results(run)
+    completed = [row["node_id"] for row in preserved]
     active_steps = active_plan_steps(run)
-    failed = {item.node_id for item in active_steps if item.status == "failed"}
-    successors: dict[str, set[str]] = {item.node_id: set() for item in active_steps}
-    for item in active_steps:
-        for source in item.depends_on:
-            successors.setdefault(source, set()).add(item.node_id)
-    roots = sorted(
-        identity
-        for identity in failed
-        if not any(identity in _reachable(successors, {source}) for source in failed - {identity})
+    roots = revision_roots(
+        [(item.node_id, item.depends_on, item.status == "failed") for item in active_steps]
     )
-    return FailureResult(
-        node_id=step.node_id,
-        step_id=step.step_id,
-        kind=kind,
-        strategy=strategy,
-        outcome="unknown" if uncertain else "partial" if completed else "failed",
-        root_node_ids=(roots or [step.node_id]) if step in active_steps else [step.node_id],
-        completed_node_ids=completed,
-        evidence_call_ids=[call.call_id for call in calls],
-        error_code=code,
-    )
+    active_objects = {id(item) for item in active_steps}
+    index = revision_calls(run.tool_calls)
+    results = []
+    for step in failures:
+        calls = index.get(step.step_id, [])
+        rows = execution_result_envelopes(step.output, include_execution=True)
+        codes = [str(row.get("error_code") or "").lower() for row in rows]
+        uncertain = _unknown(step.output) or not _effects_safe(run, step, calls)
+        kind, strategy, code = revision_recovery(codes, uncertain)
+        active = id(step) in active_objects or step in active_steps
+        results.append(FailureResult(
+            node_id=step.node_id,
+            step_id=step.step_id,
+            kind=kind,
+            strategy=strategy,
+            outcome="unknown" if uncertain else "partial" if completed else "failed",
+            root_node_ids=(roots or [step.node_id]) if active else [step.node_id],
+            completed_node_ids=completed,
+            evidence_call_ids=[call.call_id for call in calls],
+            error_code=code,
+        ))
+    return results, preserved
 
 
 def plan_fingerprint(plan: PlanGraph) -> str:
@@ -525,15 +420,14 @@ def validate_and_apply_revision(
         )
     steps = {step.node_id: step for step in run.steps}
     impact = failure_impact(plan, replaced)
+    index = revision_calls(run.tool_calls)
     for identity in replaced:
         step = steps.get(identity)
         if step is None or step.status not in {"failed", "pending", "skipped"}:
             raise PlanRevisionError(
                 "active_or_completed_step", "Running or completed work cannot be replaced"
             )
-        if execution_result_outcome_unknown(
-            step.output, include_execution=True
-        ) or not replacement_effects_safe(run, step):
+        if _unknown(step.output) or not _effects_safe(run, step, index.get(step.step_id, [])):
             raise PlanRevisionError(
                 "reconciliation_required", "Original effects must be reconciled before replacement"
             )
@@ -613,14 +507,13 @@ def validate_and_apply_revision(
                     "Replacement cannot override original branch routing",
                 )
             sink.next, sink.branches = original.next, copy.deepcopy(original.branches)
-        predecessors = {node: set(new_nodes[node].depends_on) & set(group) for node in group}
-        if _reachable(predecessors, {source}) != set(group):
+        if not revision_coverage(source, {node: new_nodes[node].depends_on for node in group}):
             raise PlanRevisionError(
                 "uncovered_replacement_output",
                 "Output source must depend on every replacement task",
             )
     candidate = copy.deepcopy(plan)
-    candidate.nodes = [copy.deepcopy(node) for node in plan.nodes if node.node_id not in replaced]
+    candidate.nodes = [node for node in candidate.nodes if node.node_id not in replaced]
     candidate.nodes.extend(new_nodes.values())
     for node in candidate.nodes:
         node.depends_on = list(

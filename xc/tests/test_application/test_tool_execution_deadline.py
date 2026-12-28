@@ -31,9 +31,10 @@ def _step():
     return AgentStep(node_id="read", tool_id="business_db", action="read")
 
 
-def _invoke(execute, *, timeout=30, **context):
+def _invoke(execute, *, timeout=30, bounded=False, step=None, **context):
+    executor = SimpleNamespace(execute_with_deadline=execute) if bounded else SimpleNamespace(execute=execute)
     return execute_with_tool_deadline(
-        SimpleNamespace(execute=execute), _step(), runtime_context=context, timeout_seconds=timeout
+        executor, _step() if step is None else step, runtime_context=context, timeout_seconds=timeout
     )
 
 
@@ -91,12 +92,7 @@ def test_existing_parent_budget_bounds_isolated_deadline_not_caller_fields():
 
     ceiling = time.monotonic() + 0.5
     with invocation_deadline(ceiling):
-        result = execute_with_tool_deadline(
-            SimpleNamespace(execute_with_deadline=bounded),
-            _step(),
-            runtime_context={"deadline_monotonic": 1e20, "timeout_seconds": 1000},
-            timeout_seconds=60,
-        )
+        result = _invoke(bounded, bounded=True, timeout=60, deadline_monotonic=1e20, timeout_seconds=1000)
     assert result["success"] is True
     assert len(seen) == 1 and seen[0][0] == seen[0][1] <= ceiling
 
@@ -109,14 +105,14 @@ def test_expired_trusted_budget_is_not_started_and_never_dispatches():
     assert result["retryable"] is False and calls == []
 
 
-@pytest.mark.parametrize(
-    "pending",
-    [
-        {"execution_state": "queued"},
-        {"execution_accepted": True},
-        {"result": {"status": "blocked"}},
-    ],
-)
+_PENDING_RECEIPTS = [
+    {"execution_state": "queued"},
+    {"execution_accepted": True},
+    {"result": {"status": "blocked"}},
+]
+
+
+@pytest.mark.parametrize("pending", _PENDING_RECEIPTS)
 @pytest.mark.parametrize("uncertainty", ["none", "receipt", "truthy_receipt", "io"])
 def test_timely_pending_receipt_keeps_state_without_hiding_unknown_effect(
     monkeypatch, pending, uncertainty
@@ -148,9 +144,7 @@ def test_timely_pending_receipt_keeps_state_without_hiding_unknown_effect(
 @pytest.mark.parametrize(
     "receipt",
     [
-        {"execution_state": "queued"},
-        {"execution_accepted": True},
-        {"result": {"status": "blocked"}},
+        *_PENDING_RECEIPTS,
         {"pending_approval": True},
         {"requires_token": True},
         {"needs_user_input": True},
@@ -207,12 +201,7 @@ def test_stale_dispatch_owner_remains_fenced_with_inherited_unknown_io(monkeypat
         with invocation_deadline(time.monotonic() + 10) as budget:
             budget.uncertain.append({"kind": "http_timeout", "method": "POST"})
             with pytest.raises(WorkerLeaseLost):
-                execute_with_tool_deadline(
-                    SimpleNamespace(execute=lambda *a, **kw: calls.append(kw)),
-                    step,
-                    runtime_context={"run_id": run.run_id},
-                    timeout_seconds=10,
-                )
+                _invoke(lambda *a, **kw: calls.append(kw), step=step, timeout=10, run_id=run.run_id)
     finally:
         task_dispatcher._open_effect.reset(token)
     assert calls == []
@@ -419,6 +408,11 @@ def test_employee_async_bridge_preserves_invocation_budget(bridge):
         tenant.reset(token)
 
 
+def _disable_http_proxy(monkeypatch):
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(trust_env=False, **kw))
+
+
 @pytest.mark.parametrize("failure", ["read_error", "protocol_error", "cancelled", 429, 503])
 def test_remote_write_failure_cannot_be_hidden_by_employee_success(monkeypatch, failure):
     monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
@@ -435,11 +429,7 @@ def test_remote_write_failure_cannot_be_hidden_by_employee_success(monkeypatch, 
         return httpx.Response(failure, json={"message": "result unavailable"})
 
     monkeypatch.setattr(httpx.AsyncClient, "request", request)
-    # Keep this stubbed transport independent of the host's proxy environment.
-    client_type = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **kwargs: client_type(trust_env=False, **kwargs)
-    )
+    _disable_http_proxy(monkeypatch)
 
     def execute(*args, **kwargs):
         _, post = build_http_helpers()
@@ -491,8 +481,7 @@ def test_committed_http_write_with_invalid_encoded_receipt_remains_unknown(monke
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    client_type = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(trust_env=False, **kw))
+    _disable_http_proxy(monkeypatch)
 
     def execute(*_args, **_kwargs):
         _, post = build_http_helpers()
@@ -615,12 +604,7 @@ def test_reconciliation_receipt_preserves_evidence_and_only_exposes_timely_artif
                 budget.uncertain.append({"kind": "http_timeout", "method": "POST"})
         return receipt
 
-    result = execute_with_tool_deadline(
-        SimpleNamespace(execute_with_deadline=execute),
-        _step(),
-        runtime_context={},
-        timeout_seconds=1,
-    )
+    result = _invoke(execute, bounded=True, timeout=1)
     assert calls == [11.0]
     assert result["success"] is False and result["outcome"] == "unknown"
     assert result["retryable"] is False and result["reconciliation_required"] is True

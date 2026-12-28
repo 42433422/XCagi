@@ -9,10 +9,9 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import WorkflowSchedule, plan_profile
+from xcagi_core import WorkflowSchedule, plan_profile, type_matches
 
 from app.application.agent_orchestrator.run_model_support import record_layout
-from app.domain.task_lifecycle.tool_schema_values import type_matches
 
 RiskLevel = Literal["low", "medium", "high"]
 
@@ -302,14 +301,16 @@ def database_restore_error(plan: PlanGraph) -> str | None:
     return None
 
 
-def plan_graph_profile(plan: PlanGraph) -> tuple[list[int], str | None, int, int]:
+def plan_graph_profile(
+    plan: PlanGraph, *, parents: dict[str, set[str]] | None = None
+) -> tuple[list[int], str | None, int, int]:
     """Validate once and report order, error, distinct edges and critical path length."""
     for field_name in ("plan_id", "intent", "nodes"):
         if not getattr(plan, field_name):
             return [], f"{field_name} 不能为空", 0, 0
     if error := database_restore_error(plan):
         return [], error, 0, 0
-    return plan_profile(plan.nodes)
+    return plan_profile(plan.nodes, parents)
 
 
 def _plan_order(plan: PlanGraph) -> tuple[list[int], str | None]:

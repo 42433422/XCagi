@@ -12,9 +12,8 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
-from jsonschema import Draft202012Validator, FormatChecker, SchemaError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from referencing import Registry, Resource
 from referencing.exceptions import CannotDetermineSpecification, Unresolvable
@@ -22,6 +21,9 @@ from referencing.jsonschema import DRAFT202012
 from xcagi_core import dependency_order, unique_json_object
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+if TYPE_CHECKING:
+    from jsonschema import Draft202012Validator
 
 SUBTASK_PROTOCOL: Literal["xcmax.subtask.v1"] = "xcmax.subtask.v1"
 _MAX_JSON_BYTES = 1_048_576
@@ -108,6 +110,10 @@ def _bounded_json(value: Any) -> bytes:
 
 
 def _schema(schema: dict[str, Any]) -> Draft202012Validator:
+    # Spawned tools import EmployeeAssignment for discovery. Compile the
+    # format checkers only when the first actual contract is validated.
+    from jsonschema import Draft202012Validator, FormatChecker, SchemaError
+
     if type(schema) is dict and not schema:
         return Draft202012Validator(schema, registry=Registry(), format_checker=FormatChecker())
     encoded = _bounded_json(schema)

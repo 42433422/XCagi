@@ -5,19 +5,32 @@ Only a host-owned running verification task may spend the SQL ledger reserve.
 
 from __future__ import annotations
 
+import copy
+import json
+import math
+import sys
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
 
-from app.application.agent_runtime.verification_budget_init import (  # noqa: F401
-    INTERACTIVE_ACTIVE_SECONDS,
-    INTERACTIVE_BUDGET_KEY,
-    INTERACTIVE_CONTEXT_COST_MULTIPLIER,
-    INTERACTIVE_MODEL_CALLS,
-    INTERACTIVE_TOOL_CALLS,
-    JOB_HEADER,
-    JOB_KEY,
-    initialize_verification_budget,
-    interactive_query_budget,
+from xcagi_core import (
+    active_time_remaining,
+    parent_headroom,
+    review_envelope,
+    review_reserve,
     verification_time_seconds,
+    verification_window,
+)
+
+from app.domain.task_lifecycle.budget import (  # noqa: F401
+    AI_COST_BUDGET_KEYS,
+    apply_ai_budget_metadata,
+    budget_exceeded_payload,
+    extract_ai_cost_budget_units,
+    refresh_ai_budget_metadata,
 )
 from app.domain.task_lifecycle.goal_review_models import VERIFIER_VERSION as VERIFIER_VERSION
 from app.domain.task_lifecycle.queue_time_records import (
@@ -27,37 +40,101 @@ from app.domain.task_lifecycle.queue_time_records import (
 )
 from app.domain.task_lifecycle.queue_time_records import time_seconds as _seconds
 
+JOB_KEY = "runtime_goal_verification_task"
+JOB_HEADER = "x-xcagi-verification-job"
+
+# Host-owned interactive admission policy, frozen with the original SQL run.
+INTERACTIVE_BUDGET_KEY = "runtime_interactive_budget"
+INTERACTIVE_TOOL_CALLS = 12
+INTERACTIVE_MODEL_CALLS = 12
+INTERACTIVE_ACTIVE_SECONDS = 120
+INTERACTIVE_CONTEXT_COST_MULTIPLIER = 6
+
+
+def interactive_query_budget(context_window: int) -> dict[str, int]:
+    """Use the same conservative cost units as model_gateway reservations."""
+    from app.infrastructure.billing.model_usage import estimate_llm_cost_units
+
+    return {
+        "tool_calls": INTERACTIVE_TOOL_CALLS,
+        "model_calls": INTERACTIVE_MODEL_CALLS,
+        "active_seconds": INTERACTIVE_ACTIVE_SECONDS,
+        "cost_units": INTERACTIVE_CONTEXT_COST_MULTIPLIER
+        * estimate_llm_cost_units(total_tokens=context_window),
+    }
+
+
+def initialize_verification_budget(
+    run: Any,
+    metadata: dict[str, Any],
+    *,
+    context_window: int,
+    max_model_calls: int,
+    total_seconds: float,
+) -> dict[str, Any]:
+    """Freeze an envelope once; a retry cannot replenish it or raise total limits."""
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, goal_answers
+    from app.domain.task_lifecycle.goal_review_models import (
+        GOAL_REVIEW_BATCH_SIZE,
+        goal_review_spans,
+    )
+    from app.infrastructure.billing.model_usage import estimate_llm_cost_units
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    if "verification_budget" in metadata:
+        return dict(metadata["verification_budget"])
+    insufficient = partial(XiaoxBindingError, "verification_budget_insufficient")
+    if (
+        type(max_model_calls) is not int or max_model_calls < 2
+        or type(context_window) is not int or context_window <= 0
+        or not math.isfinite(total_seconds) or total_seconds <= 0
+    ):
+        raise insufficient("原任务预算不足以同时执行和独立核验")
+    remaining = max_model_calls - len(metadata.get("model_requests") or {})
+    if remaining < 2:
+        raise insufficient("原任务剩余调用次数不足以同时执行和独立核验")
+    contract = run.metadata.get("runtime_goal_contract") or build_goal_contract(run)
+    spans = goal_review_spans(contract, goal_answers(run))
+    batches = (len(spans) + GOAL_REVIEW_BATCH_SIZE - 1) // GOAL_REVIEW_BATCH_SIZE
+    per_call = estimate_llm_cost_units(total_tokens=context_window)
+    # Only the number of addressable calls is bounded. Subtract all posted
+    # and held amounts before dividing, including balances wider than u64.
+    affordable = sys.maxsize
+    if (cost_limit := run.metadata.get("ai_cost_budget_units")) is not None:
+        funds = int(cost_limit) - int(run.metadata.get("ai_cost_units_total") or 0)
+        funds -= int(run.metadata.get("reserved_cost_units") or 0)
+        affordable = min(affordable, max(0, funds // per_call))
+    envelope = review_envelope(
+        min(affordable, max_model_calls), min(affordable, remaining), batches, float(total_seconds)
+    )
+    if envelope is None:
+        if remaining <= batches:
+            raise insufficient("原任务调用预算不足以覆盖全部核验批次和执行")
+        if affordable < 2:
+            raise insufficient("原任务剩余费用不足以同时执行和独立核验")
+        raise insufficient("原任务费用预算不足以覆盖全部核验批次和执行")
+    calls, call_limit, seconds = envelope
+    frozen = (metadata.get("active_budget") or {}).get("verification_seconds")
+    metadata["verification_budget"] = budget = {
+        "version": 1,
+        "model_calls": calls,
+        "max_model_calls": call_limit,
+        "per_call_cost_units": per_call,
+        "cost_units": calls * per_call,
+        "seconds": seconds if frozen is None else float(frozen),
+    }
+    if batches > 1:
+        budget["source_batches"] = batches
+    return dict(budget)
+
 
 def parent_model_step_headroom(metadata: dict[str, Any]) -> int:
-    """Keep enough parent budget for the model to read a child receipt and reply.
-
-    An exclusive tool child may hold the parent's remaining budget while it waits
-    for approval. Without headroom the parent's next model call is rejected with
-    402 and the turn dies before it can report or continue the task.
-    """
-    from app.domain.task_lifecycle.budget import parse_cost_units
-
-    budget = metadata.get("verification_budget")
-    per_call = (
-        parse_cost_units(budget.get("per_call_cost_units"))
-        if isinstance(budget, dict)
-        else None
-    )
-    if not per_call:
-        interactive = metadata.get(INTERACTIVE_BUDGET_KEY)
-        total = (
-            parse_cost_units(interactive.get("cost_units"))
-            if isinstance(interactive, dict)
-            else None
-        )
-        if total:
-            per_call = total // INTERACTIVE_CONTEXT_COST_MULTIPLIER
-    return 2 * per_call if per_call else 0
+    """Leave the parent two calls to read the original receipt and respond."""
+    return parent_headroom(metadata, INTERACTIVE_BUDGET_KEY, INTERACTIVE_CONTEXT_COST_MULTIPLIER)
 
 
 def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
     """Protect minimum review slots within the frozen lifetime request ceiling."""
-    from app.domain.task_lifecycle.budget import parse_cost_units
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
     budget = metadata.get("verification_budget", {})
@@ -65,65 +142,28 @@ def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
         return 0, 0  # Existing in-flight runs have no retroactive budget promise.
     if not isinstance(budget, dict):
         raise XiaoxBindingError("verification_budget_invalid", "原核验预算格式无效，需核对")
-    calls = parse_cost_units(budget.get("model_calls"))
-    ceiling = parse_cost_units(budget.get("max_model_calls", calls))
-    per_call = parse_cost_units(budget.get("per_call_cost_units"))
-    if calls is None or ceiling is None or per_call is None:
+    if (reserve := review_reserve(metadata, budget)) is None:
         raise XiaoxBindingError("verification_budget_invalid", "原核验预算次数或费用无效，需核对")
-    requests = metadata.get("model_requests") or {}
-    used = sum(row.get("purpose") == "verification" for row in requests.values())
-    # Existing envelopes retain their original call ceiling.
-    calls = min(calls, max(0, ceiling - used))
-    return calls, calls * per_call
+    return reserve
+
+
+def review_window(run: Any, metadata: dict[str, Any]) -> tuple[str, float]:
+    """Bind the grant and phase deadline to the same host observation."""
+    grant, deadline = verification_window(run.metadata.get(JOB_KEY), metadata)
+    return grant or "", deadline
 
 
 def active_verification_job_id(run: Any, metadata: dict[str, Any]) -> str:
-    """A client payload cannot grant access to the host-reserved review resources."""
-    job = run.metadata.get(JOB_KEY) or {}
-    identity = job.get("job_id")
-    if (
-        metadata.get("active_phase") == "verification"
-        and job.get("state") == "running"
-        and isinstance(identity, str)
-        and 0 < len(identity) <= 160
-        and type(job.get("generation")) is int
-        and job["generation"] == metadata.get("generation")
-    ):
-        return identity
-    return ""
+    return review_window(run, metadata)[0]
 
 
 def phase_deadline(run: Any, metadata: dict[str, Any]) -> float:
-    """The execution phase must leave the reserved review time unused."""
-    deadline = metadata.get("deadline_at")
-    if not active_verification_job_id(run, metadata):
-        deadline = metadata.get("execution_deadline_at", deadline)
-    try:
-        return _seconds(deadline)
-    except ValueError:
-        return 0.0
+    return review_window(run, metadata)[1]
 
-
-import copy
-import json
-import time
-from contextlib import contextmanager
-from contextvars import ContextVar
-from datetime import datetime
-from functools import lru_cache, partial
-
-from app.domain.task_lifecycle.budget import (  # noqa: F401
-    AI_COST_BUDGET_KEYS,
-    apply_ai_budget_metadata,
-    budget_exceeded_payload,
-    extract_ai_cost_budget_units,
-    refresh_ai_budget_metadata,
-)
 
 if TYPE_CHECKING:
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
 
-_TIME_WRITERS: ContextVar[frozenset[str]] = ContextVar("agent_time_budget_writers", default=frozenset())
 _TIME_READS: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar("agent_time_budget_reads", default=None)
 _TIME_DECODE: ContextVar[Any] = ContextVar("agent_time_decode", default=None)
 
@@ -232,7 +272,7 @@ def fence_time_observations(db, run) -> bool:
 
 @contextmanager
 def time_budget_write(run_id: str):
-    token = _TIME_WRITERS.set(_TIME_WRITERS.get() | {run_id})
+    # The transaction holding the read fences also owns the write.
     observed = _TIME_READS.set(
         {**(_TIME_READS.get() or {}), run_id: {"queues": {}, "children": {}, "claims": set()}}
     )
@@ -240,7 +280,6 @@ def time_budget_write(run_id: str):
         yield
     finally:
         _TIME_READS.reset(observed)
-        _TIME_WRITERS.reset(token)
 
 
 def _stamp(value: Any) -> float:
@@ -249,15 +288,13 @@ def _stamp(value: Any) -> float:
 
 def _time_state(metadata):
     if "active_budget" not in metadata:
-        limit = _seconds((metadata.get("runtime_config") or {}).get("max_active_seconds", 0))
+        config = metadata.get("runtime_config") or {}
+        limit = _seconds(config.get("max_active_seconds", 0))
         metadata["active_budget"] = {
             "version": 1,
             "initial_seconds": _seconds(metadata.get("active_seconds", 0)),
             "limit": limit,
-            "verification_seconds": (
-                0.0 if (metadata.get("runtime_config") or {}).get("completion_basis") == "receipts"
-                else verification_time_seconds(limit)
-            ),
+            "verification_seconds": 0.0 if config.get("completion_basis") == "receipts" else verification_time_seconds(limit),
             "measured": [],
             "unconfirmed": {},
             "legacy_unresolved": {},
@@ -292,25 +329,19 @@ def record_runtime_time(metadata, start: float, stop: float) -> None:
 
 def runtime_time_remaining(run, metadata, *, now=None, verification=False) -> float:
     current = time.time() if now is None else _seconds(now)
-    state = _time_state(dict(metadata))
     extra = []
     if metadata.get("active_started_at") is not None:
         start = _seconds(metadata["active_started_at"])
         extra.append((start, max(start, current)))
-    _, elapsed, reserved = active_time_totals(state, extra)
-    limit = _seconds(
-        (metadata.get("runtime_config") or {}).get("max_active_seconds", state["limit"])
-    )
-    reserve = (
-        0.0
-        if verification
-        else max(
-            _seconds(state["verification_seconds"]),
-            _seconds((metadata.get("verification_budget") or {}).get("seconds", 0)),
-        )
-    )
-    remaining = limit - _seconds(elapsed) - _seconds(reserved) - reserve
-    return min(0.0, remaining) if state.get("legacy_unresolved") and not verification else remaining
+    return ledger_time_remaining(metadata, extra=extra, verification=verification)
+
+
+def ledger_time_remaining(metadata, *, extra=(), verification=False) -> float:
+    """Recovery uses only the original ledger. Live callers add the open interval."""
+    state = _time_state(dict(metadata))
+    limit = (metadata.get("runtime_config") or {}).get("max_active_seconds", state["limit"])
+    promised = 0 if verification else (metadata.get("verification_budget") or {}).get("seconds", 0)
+    return active_time_remaining(state, extra, limit, promised, verification)
 
 
 _OBSERVING_RUN: ContextVar[str | None] = ContextVar("observing_read_run", default=None)
@@ -345,12 +376,12 @@ def _settled_read(run, metadata) -> bool:
 def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
     current = time.time() if now is None else _seconds(now)
     unresolved = (metadata.get("active_budget") or {}).get("legacy_unresolved")
-    if unresolved and not active_verification_job_id(run, metadata):
+    grant, deadline = review_window(run, metadata)
+    if unresolved and not grant:
         from app.infrastructure.xiaox.binding import XiaoxBindingError
 
         raise XiaoxBindingError("time_reconciliation_required", "原任务活动时间待原事实对账")
     # Only draining settled reads can share the remaining review time.
-    deadline = phase_deadline(run, metadata)
     observing = current >= deadline and _settled_read(run, metadata)
     if observing:
         deadline = _seconds(metadata.get("deadline_at", 0))
@@ -358,7 +389,7 @@ def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
         return True
     if not metadata.get("active_budget") and "max_active_seconds" not in (metadata.get("runtime_config") or {}):
         return False
-    review = observing or bool(active_verification_job_id(run, metadata))
+    review = observing or bool(grant)
     return runtime_time_remaining(run, metadata, now=current, verification=review) <= 0
 
 
@@ -754,7 +785,7 @@ def preserve_time_budget(run, previous) -> None:
     new_child = (run.metadata.get("execution") or {}).get("active_time")
     old_child = (old_metadata.get("execution") or {}).get("active_time")
     changed = new_child != old_child or _differs(new_runtime, old_runtime, _HOST_TIME_FIELDS)
-    if changed and run.run_id not in _TIME_WRITERS.get():
+    if changed and _time_reads(run.run_id) is None:
         raise ValueError("active time accounting requires the original host transaction")
     if previous:
         if "active_seconds" in old_runtime and (
@@ -781,14 +812,8 @@ def preserve_time_budget(run, previous) -> None:
         current_calls = new_runtime.get("calls") or {}
         for call_id, original in (old_runtime.get("calls") or {}).items():
             current_call = current_calls.get(call_id)
-            if (
-                not isinstance(current_call, dict)
-                or current_call.get("child_task_id") != original.get("child_task_id")
-                or (
-                    original.get("child_run_id")
-                    and current_call.get("child_run_id") != original["child_run_id"]
-                )
-            ):
+            identity = ("child_task_id", "child_run_id") if original.get("child_run_id") else ("child_task_id",)
+            if not isinstance(current_call, dict) or _differs(current_call, original, identity):
                 raise ValueError("original time budget child binding cannot change or disappear")
     if old_runtime.get("active_budget"):
         old, new = old_runtime["active_budget"], new_runtime.get("active_budget")

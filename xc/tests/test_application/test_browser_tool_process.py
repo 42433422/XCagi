@@ -25,7 +25,10 @@ from app.application.tool_execution_deadline import invocation_deadline
 from app.application.tools.mcp import registry
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_goal_review import freeze_inventory
-from tests.test_application.test_tool_process_cleanup import assert_owner_exit_reaps_workers
+from tests.test_application.test_tool_process_cleanup import (
+    _pipe_end,
+    assert_owner_exit_reaps_workers,
+)
 from tests.test_infrastructure.test_mcp_persistent_sessions import _SERVER
 
 
@@ -109,6 +112,27 @@ def call(browser, action, params=None, *, timeout=25, context=None):
     return output
 
 
+def _open_worker(browser):
+    first = call(browser, "browser_snapshot")
+    snapshot = state(first)
+    scope = registry.mcp_session_scope(browser[1])
+    return first, snapshot, workers._WORKERS[(first["server"], scope)]
+
+
+def _observe_commands(worker, monkeypatch, observe):
+    send = worker.commands.send_bytes
+
+    def observe_send(payload):
+        observe(payload)
+        return send(payload)
+
+    monkeypatch.setattr(worker.commands, "send_bytes", observe_send)
+
+
+def _padded_context(browser):
+    return dict(deepcopy(browser[1]), fixture_padding="x" * (2 * 1024 * 1024))
+
+
 def state(result):
     assert result.get("success") is True, result
     return result.get("structured_content") or json.loads(result["content"])
@@ -180,10 +204,8 @@ def test_actual_executor_keeps_browser_across_steps_and_reaps_entire_tree(browse
 
 @pytest.mark.parametrize("error", [PermissionError, OSError])
 def test_result_cleanup_error_retires_worker_and_releases_action_lock(browser, monkeypatch, error):
-    first = call(browser, "browser_snapshot")
-    pid = state(first)["pid"]
-    scope = registry.mcp_session_scope(browser[1])
-    worker = workers._WORKERS[(first["server"], scope)]
+    _, snapshot, worker = _open_worker(browser)
+    pid = snapshot["pid"]
     receipt = Path(worker.folder, "result")
     assert not receipt.exists()
     unlink = Path.unlink
@@ -379,23 +401,19 @@ def test_actual_worker_timeout_reaps_delayed_side_effect_and_never_replays(brows
 def test_real_worker_keeps_captured_model_credentials_off_disk(browser, monkeypatch):
     from app.infrastructure.llm.client import llm_client_scope
 
-    first = call(browser, "browser_snapshot")
-    state(first)
-    worker = workers._WORKERS[(first["server"], registry.mcp_session_scope(browser[1]))]
+    first, _, worker = _open_worker(browser)
     consumer_pid = worker.consumer_pid
     assert consumer_pid is not None and consumer_pid != worker.process.pid
     process = psutil.Process(consumer_pid)
     sent = threading.Event()
     frames = []
-    send = worker.commands.send_bytes
     secret = f"fixture-credential-{time.monotonic_ns()}"
 
     def observe_send(payload):
         frames.append(payload)
         sent.set()
-        return send(payload)
 
-    monkeypatch.setattr(worker.commands, "send_bytes", observe_send)
+    _observe_commands(worker, monkeypatch, observe_send)
     process.suspend()
     with ThreadPoolExecutor(max_workers=1) as executor:
         with llm_client_scope(
@@ -420,23 +438,19 @@ def test_real_worker_keeps_captured_model_credentials_off_disk(browser, monkeypa
 
 
 def test_backpressured_request_deadline_reaps_worker_and_sender_thread(browser, monkeypatch):
-    first = call(browser, "browser_snapshot")
-    browser_pid = state(first)["pid"]
-    worker = workers._WORKERS[(first["server"], registry.mcp_session_scope(browser[1]))]
+    _, snapshot, worker = _open_worker(browser)
+    browser_pid = snapshot["pid"]
     supervisor_pid = worker.process.pid
     worker_pid = worker.consumer_pid
     assert worker_pid is not None and worker_pid != supervisor_pid
     sender_threads = []
-    send = worker.commands.send_bytes
 
     def observe_send(payload):
         assert 64 * 1024 < len(payload) <= workers._PAYLOAD_LIMIT
         sender_threads.append(threading.current_thread())
-        return send(payload)
 
-    monkeypatch.setattr(worker.commands, "send_bytes", observe_send)
-    context = deepcopy(browser[1])
-    context["fixture_padding"] = "x" * (2 * 1024 * 1024)
+    _observe_commands(worker, monkeypatch, observe_send)
+    context = _padded_context(browser)
     psutil.Process(worker_pid).suspend()
     began = time.monotonic()
     result = call(browser, "browser_snapshot", context=context, timeout=0.5)
@@ -454,13 +468,8 @@ def test_busy_browser_lock_respects_deadline_without_dispatch_or_session_loss(br
     browser_pid = state(first)["pid"]
     worker = next(iter(workers._WORKERS.values()))
     frames = []
-    send = worker.commands.send_bytes
 
-    def observe_send(payload):
-        frames.append(payload)
-        return send(payload)
-
-    monkeypatch.setattr(worker.commands, "send_bytes", observe_send)
+    _observe_commands(worker, monkeypatch, frames.append)
     with worker.lock:
         started = time.monotonic()
         denied = call(browser, "browser_snapshot", timeout=0.2)
@@ -493,19 +502,11 @@ def test_large_request_and_oversize_rejection_keep_worker_usable(
     )
     if retained_foreign_worker:
         monkeypatch.setitem(workers._WORKERS, foreign_key, foreign)
-    first = call(browser, "browser_snapshot")
-    state(first)
-    worker = workers._WORKERS[(first["server"], registry.mcp_session_scope(browser[1]))]
+    first, _, worker = _open_worker(browser)
     sends = []
-    send = worker.commands.send_bytes
 
-    def observe_send(payload):
-        sends.append((len(payload), threading.current_thread()))
-        return send(payload)
-
-    monkeypatch.setattr(worker.commands, "send_bytes", observe_send)
-    context = deepcopy(browser[1])
-    context["fixture_padding"] = "x" * (2 * 1024 * 1024)
+    _observe_commands(worker, monkeypatch, lambda data: sends.append((len(data), threading.current_thread())))
+    context = _padded_context(browser)
     result = call(browser, "browser_snapshot", context=context)
     assert result["session_id"] == first["session_id"] and state(result)["clicks"] == 0
     assert len(sends) == 1 and 2 * 1024 * 1024 < sends[0][0] <= workers._PAYLOAD_LIMIT
@@ -533,9 +534,8 @@ def test_actor_binding_change_cannot_reuse_previous_browser_process(browser):
 
 
 def test_parked_browser_rss_watchdog_reaps_before_next_action(browser):
-    first = call(browser, "browser_snapshot")
-    pid = state(first)["pid"]
-    worker = workers._WORKERS[(first["server"], registry.mcp_session_scope(browser[1]))]
+    _, snapshot, worker = _open_worker(browser)
+    pid = snapshot["pid"]
     # Lower the physical watchdog budget after the real worker is parked.
     worker.memory_limit = 1
     deadline = time.monotonic() + 4
@@ -548,15 +548,11 @@ def test_parked_browser_rss_watchdog_reaps_before_next_action(browser):
 
 
 def test_browser_address_limit_does_not_change_regular_tool_limits(monkeypatch):
-    import resource
+    from tests.test_application.test_tool_process_sandbox import _apply_limits
 
-    applied = {}
-    monkeypatch.setattr(resource, "getrlimit", lambda kind: (resource.RLIM_INFINITY,) * 2)
-    monkeypatch.setattr(resource, "setrlimit", lambda kind, pair: applied.update({kind: pair}))
-    monkeypatch.delenv("XCAGI_TOOL_SANDBOX", raising=False)
-    monkeypatch.delenv("XCAGI_BROWSER_ADDRESS_MB", raising=False)
-    monkeypatch.delenv("XCAGI_TOOL_MEMORY_MB", raising=False)
-    workers.boundary._apply_resource_limits(browser=True)
+    for name in ("XCAGI_TOOL_SANDBOX", "XCAGI_BROWSER_ADDRESS_MB", "XCAGI_TOOL_MEMORY_MB"):
+        monkeypatch.delenv(name, raising=False)
+    resource, applied = _apply_limits(monkeypatch, browser=True)
     assert applied[resource.RLIMIT_AS][0] == 1572864 * 1024 * 1024
     assert applied[resource.RLIMIT_CPU][0] == 60
     assert applied[resource.RLIMIT_NOFILE][0] == 256
@@ -672,15 +668,11 @@ def test_pipe_close_preserves_cleanup_boundary(tmp_path, failed_index, owned_cle
     worker.sender.start()
     worker.sender.join()
     pipes = [multiprocessing.Pipe(duplex=False) for _ in range(3)]
-    wrappers = []
     try:
-        for index, (reader, _) in enumerate(pipes):
-            close = Mock(
-                side_effect=OSError("injected close failure")
-                if index == failed_index
-                else reader.close
-            )
-            wrappers.append(SimpleNamespace(close=close))
+        wrappers = [
+            _pipe_end(reader, OSError if index == failed_index else None, "browser")
+            for index, (reader, _) in enumerate(pipes)
+        ]
         worker.commands, worker.control, worker.stream = wrappers
         expected = owned_clean and failed_index is None
         assert worker.close() is expected

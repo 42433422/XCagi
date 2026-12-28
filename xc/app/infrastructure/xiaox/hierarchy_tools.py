@@ -11,6 +11,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import execution_scope_matches
+
 from app.application.agent_orchestrator.run_model_support import readable_plan_history
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
 
@@ -281,6 +283,29 @@ def _replanning_advice(bridge: XiaoxToolBridge, binding: XiaoxBinding) -> dict[s
     }
 
 
+def _step_matches(node, step):
+    return all(node.get(key) == getattr(step, key) for key in ("node_id", "tool_id", "action", "params"))
+
+
+def _hierarchy_delegation(goal, call, aliases, node, step, digest):
+    capability = goal.get("capability") or {}
+    keys = ("goal_node_id", "child_task_id", "fingerprint", "narrowed_allowed_actions", "context_keys")
+    if not (
+        goal.get("kind") == "atomic"
+        and goal.get("allowed_actions") == call.get("narrowed_allowed_actions")
+        and goal.get("context_keys") == call.get("context_keys")
+        and capability.get("tool_id") == call.get("tool_id")
+        and capability.get("action") == call.get("action")
+        and digest({k: node.get(k) for k in ("tool_id", "action", "params")}) == call.get("fingerprint")
+        and _step_matches(node, step)
+    ):
+        return False
+    if len(aliases) == 1:
+        return True
+    scope = {key: call.get(key) for key in keys}
+    return all(execution_scope_matches(alias, scope) for alias in aliases)
+
+
 def _task_workspace_parent_context(
     child: Any, parent: Any, context: dict[str, Any]
 ) -> dict[str, Any]:
@@ -375,10 +400,7 @@ def _task_workspace_parent_context(
         or policy != (step.risk, step.idempotent)
         or policy != (nodes[0].get("risk"), nodes[0].get("idempotent"))
         or step.tool_id == "conversation_history"
-        or any(
-            nodes[0].get(key) != getattr(step, key)
-            for key in ("node_id", "tool_id", "action", "params")
-        )
+        or not _step_matches(nodes[0], step)
         or child.metadata.get("task_request_fingerprint")
         != _request_fingerprint(step.tool_id, step.action, step.params)
     ):
@@ -469,29 +491,8 @@ def narrow_hierarchy_actions(
                 plan.get("owner_run_id") != parent.run_id
                 or call.get("child_task_id") != task_id
                 or not task_id
-                or goal_node.get("kind") != "atomic"
-                or goal_node.get("allowed_actions") != frozen_scope
-                or goal_node.get("context_keys") != call.get("context_keys")
-                or (goal_node.get("capability") or {}).get("tool_id") != call.get("tool_id")
-                or (goal_node.get("capability") or {}).get("action") != call.get("action")
-                or canonical_digest(
-                    {key: action_node.get(key) for key in ("tool_id", "action", "params")}
-                )
-                != call.get("fingerprint")
-                or (step.node_id, step.tool_id, step.action, step.params)
-                != tuple(action_node.get(key) for key in ("node_id", "tool_id", "action", "params"))
-                or any(
-                    any(
-                        match.get(key) != call.get(key)
-                        for key in (
-                            "goal_node_id",
-                            "child_task_id",
-                            "fingerprint",
-                            "narrowed_allowed_actions",
-                            "context_keys",
-                        )
-                    )
-                    for match in matches
+                or not _hierarchy_delegation(
+                    goal_node, call, matches, action_node, step, canonical_digest
                 )
             ):
                 raise XiaoxBindingError("hierarchy_authority_changed", "原层级业务授权关联已改变")

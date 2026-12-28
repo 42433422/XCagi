@@ -1,0 +1,342 @@
+//! Codex validates a live child's parent before returning its status. XCAGI
+//! additionally checks the persisted owner, tenant, Mod and original evidence.
+use crate::plan::Record;
+
+pub type Scope<R> = (R, R, R);
+
+/// Native records use text identifiers. Only the original host can normalize
+/// historical object identities, using its own exact string conversion.
+pub fn scope(run: &serde_json::Value, require_tenant: bool) -> Option<Scope<&str>> {
+    static BLANK: serde_json::Value = serde_json::Value::String(String::new());
+    let (owner, tenant, module) = resolve_scope(&run, require_tenant, &BLANK, Ok).unwrap()?;
+    Some((owner.as_str()?, tenant.as_str()?, module.as_str()?))
+}
+
+#[inline]
+fn resolve_scope<R: Record>(
+    run: &R,
+    require_tenant: bool,
+    blank: R,
+    text: impl Fn(R) -> Result<R, R::Error>,
+) -> Result<Option<Scope<R>>, R::Error> {
+    let Some(metadata) = run.attribute("metadata")? else {
+        return Ok(None);
+    };
+    if !metadata.dictionary()? {
+        return Ok(None);
+    }
+    let context = metadata.field("runtime_context")?;
+    let context = if context.truthy()? {
+        if !context.is_object() {
+            return Ok(None);
+        }
+        context
+    } else {
+        context.null()
+    };
+    let binding = context.field("_mod_authorization")?;
+    let mut module = None;
+    if binding.truthy()? {
+        if !binding.is_object() {
+            return Ok(None);
+        }
+        let id = binding.field("mod_id")?;
+        if id.truthy()? {
+            module = Some(text(id)?);
+        }
+    }
+    for id in [context.field("mod_id")?, context.field("active_mod_id")?] {
+        if id.truthy()? {
+            let id = text(id)?;
+            if !module.get_or_insert_with(|| id.clone()).same(&id)? {
+                return Ok(None);
+            }
+        }
+    }
+    let normalize = |v: R| {
+        if v.truthy()? {
+            text(v)
+        } else {
+            Ok(blank.clone())
+        }
+    };
+    let Some(user) = run.attribute("user_id")? else {
+        return Ok(None);
+    };
+    let owner = normalize(user)?;
+    let tenant = normalize(context.field("tenant_id")?)?;
+    let module = module.unwrap_or(blank);
+    Ok((owner.truthy()? && (!require_tenant || tenant.truthy()?))
+        .then_some((owner, tenant, module)))
+}
+
+pub struct Binding<R> {
+    pub parent_id: R,
+    pub task: R,
+    pub employee: R,
+    pub contracted: bool,
+}
+
+/// A live run identifier alone cannot grant access to an archived child.
+pub fn binding<R: Record>(
+    parent: &R,
+    meta: &R,
+    child: &R,
+    key: &R,
+    strict: bool,
+    authorized: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<Option<Binding<R>>, R::Error> {
+    let Some(metadata) = child.attribute("metadata")? else {
+        return Ok(None);
+    };
+    if !metadata.dictionary()? {
+        return Ok(None);
+    }
+    let context = metadata.field("runtime_context")?;
+    let allowed = authorized()?;
+    let contracted = metadata.get("subtask_contract")?.is_some();
+    let Some(child_id) = child.attribute("run_id")? else {
+        return Ok(None);
+    };
+    if child_id.different(key)? || !allowed || !context.is_object() {
+        return Ok(None);
+    }
+    let Some(parent_id) = parent.attribute("run_id")? else {
+        return Ok(None);
+    };
+    let task = context.field("parent_task_id")?;
+    let employee = context.field("employee_id")?;
+    if context.field("parent_run_id")?.different(&parent_id)? {
+        return Ok(None);
+    }
+    if strict && !contracted {
+        let saved = meta.field("task_context")?;
+        let task_id = if saved.truthy()? {
+            if !saved.dictionary()? {
+                return Ok(None);
+            }
+            saved.field("task_id")?
+        } else {
+            saved.null()
+        };
+        if task.different(&task_id)? || employee.different(&meta.field("admin_employee_id")?)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Binding {
+        parent_id,
+        task,
+        employee,
+        contracted,
+    }))
+}
+
+pub fn evidence<R: Record>(
+    active: Option<(R, bool)>,
+    id: &R,
+    settled: bool,
+    supports: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<(bool, &'static str), R::Error> {
+    let inactive = (false, "unverified");
+    let Some((latest, verified)) = active.filter(|(call, _)| !call.is_null()) else {
+        return Ok(inactive);
+    };
+    let Some(current) = latest.attribute("call_id")? else {
+        return Ok(inactive);
+    };
+    if !current.same(id)? {
+        return Ok(inactive);
+    }
+    let proof = if verified && supports()? {
+        "verified"
+    } else if settled {
+        "contract_checked"
+    } else {
+        "unverified"
+    };
+    Ok((true, proof))
+}
+
+pub const MAX_INLINE: usize = 16_384;
+
+#[cfg(feature = "python")]
+pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use crate::memory_graph::object;
+    use crate::verification::{verification_supports_business_completion, Row};
+    use pyo3::{
+        intern,
+        prelude::*,
+        types::{PyDict, PyList},
+    };
+    type Value<'py> = Bound<'py, PyAny>;
+    macro_rules! attr {
+        ($obj:expr, $key:literal) => {
+            $obj.getattr(intern!($obj.py(), $key))?
+        };
+    }
+
+    #[pyfunction(signature=(run, *, require_tenant=true))]
+    fn result_scope<'py>(
+        run: &Value<'py>,
+        require_tenant: bool,
+    ) -> PyResult<Option<super::Scope<Value<'py>>>> {
+        super::resolve_scope(
+            run,
+            require_tenant,
+            intern!(run.py(), "").clone().into_any(),
+            |id| Ok(id.str()?.into_any()),
+        )
+    }
+    #[pyfunction]
+    fn project_children<'py>(
+        parent: &Value<'py>,
+        read: &Value<'py>,
+        scope_of: &Value<'py>,
+        resolve: &Value<'py>,
+        strict: bool,
+        recoverable: &Value<'py>,
+    ) -> PyResult<Row<'py>> {
+        let py = parent.py();
+        let result = PyDict::new(py);
+        let meta = attr!(parent, "metadata").cast_into::<PyDict>()?;
+        let Ok(children) = dict_field!(&meta, "child_results").cast_into::<PyDict>() else {
+            return Ok(result);
+        };
+        let project = |key: &Value<'py>| -> PyResult<Option<Row<'py>>> {
+            let child = read.call1((key.str()?,))?;
+            if child.is_none() {
+                return Ok(None);
+            }
+            let mut scope = py.None().into_bound(py);
+            let Some(super::Binding {
+                parent_id,
+                task,
+                employee,
+                contracted,
+            }) = super::binding(parent, meta.as_any(), &child, key, strict, || {
+                scope = scope_of.call1((parent, &child))?;
+                Ok(!scope.is_none())
+            })?
+            else {
+                return Ok(None);
+            };
+            let receipt = resolve.call1((&child, contracted, &children, key))?;
+            if receipt.is_none() {
+                return Ok(None);
+            }
+            let (state, contract, work, verified): (Value<'_>, Value<'_>, bool, bool) =
+                receipt.extract()?;
+            let complete = state.eq(intern!(py, "completed"))?;
+            let row = object!(py;
+                status: &state, execution_state: &state, success: complete && (verified || !work),
+                final_output: attr!(child,"final_output"), source: intern!(py,"child_run"),
+                run_id: attr!(child,"run_id"), parent_run_id: parent_id, parent_task_id: task,
+                tenant_id: scope.get_item(1)?, employee_id: employee,
+            );
+            if complete {
+                row.set_item(intern!(py, "execution_receipt_verified"), true)?;
+                row.set_item(intern!(py, "business_effect_verified"), verified)?;
+            }
+            if !contract.is_none() {
+                row.set_item(intern!(py, "task_id"), attr!(contract, "task_id"))?;
+                row.set_item(intern!(py, "contract_digest"), attr!(contract, "digest"))?;
+            }
+            if state.eq(intern!(py, "unknown"))? {
+                row.set_item(intern!(py, "requires_reconciliation"), true)?;
+                row.set_item(intern!(py, "retryable"), false)?;
+            }
+            Ok(Some(row))
+        };
+        // Do not allocate a denial for every valid child. Denials must never
+        // expose a foreign identity, even if a historical snapshot contained it.
+        for key in children.as_any().try_iter()? {
+            let key = key?;
+            let row = match project(&key) {
+                Ok(Some(row)) => row,
+                Err(e) if !e.is_instance(py, recoverable) => return Err(e),
+                _ => object!(py;
+                    status: intern!(py,"unknown"), execution_state: intern!(py,"unknown"),
+                    success: false, final_output: PyDict::new(py), source: intern!(py,"child_run_unavailable"),
+                    retryable: false, requires_reconciliation: true, parent_run_id: attr!(parent,"run_id"),
+                ),
+            };
+            result.set_item(key, row)?;
+        }
+        Ok(result)
+    }
+
+    #[pyfunction]
+    fn audit_evidence<'py>(
+        run: &Value<'py>,
+        active: &Row<'py>,
+        settled: bool,
+        encode: &Value<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = run.py();
+        let rows = PyList::empty(py);
+        for call in attr!(run, "tool_calls").try_iter()? {
+            let call = call?;
+            let step = attr!(call, "step_id");
+            let id = attr!(call, "call_id");
+            let latest = active
+                .get_item(&step)?
+                .map(|pair| pair.extract())
+                .transpose()?;
+            let (current, proof) = super::evidence(latest, &id, settled, || {
+                verification_supports_business_completion(&dict_field!(
+                    attr!(call, "metadata").cast_into::<PyDict>()?,
+                    "verification"
+                ))
+            })?;
+            let (payload, raw, display, size): (Value<'_>, Value<'_>, Value<'_>, usize) =
+                encode.call1((attr!(call, "output"),))?.extract()?;
+            let inline = size <= super::MAX_INLINE;
+            let row = object!(py;
+                source: intern!(py,"agent_runs.tool_calls"), run_id: attr!(run,"run_id"),
+                step_id: step, call_id: id, tool_id: attr!(call,"tool_id"), action: attr!(call,"action"),
+                current_attempt: current, execution_status: attr!(call,"status"), verification_status: proof,
+                output_sha256: raw, display_sha256: display, serialized_bytes: size, inline_complete: inline,
+            );
+            if inline {
+                row.set_item(intern!(py, "output"), payload)?;
+            }
+            rows.append(row)?;
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(result_scope, m)?)?;
+        m.add_function(wrap_pyfunction!(project_children, m)?)?;
+        m.add_function(wrap_pyfunction!(audit_evidence, m)?)
+    }
+}
+
+#[test]
+fn foreign_binding_and_stale_attempt_are_denied() {
+    use serde_json::json;
+    let run = json!({"user_id":"u","metadata":{"runtime_context":{"tenant_id":"org","_mod_authorization":{"mod_id":"m"},"active_mod_id":"other"}}});
+    assert!(scope(&run, true).is_none());
+    let valid =
+        json!({"user_id":"u","metadata":{"runtime_context":{"tenant_id":"org","mod_id":"m"}}});
+    assert_eq!(scope(&valid, true), Some(("u", "org", "m")));
+    let legacy = json!({"user_id":"u","metadata":{}});
+    assert_eq!(scope(&legacy, false), Some(("u", "", "")));
+    assert!(scope(&legacy, true).is_none());
+    let parent = json!({"run_id":"p"});
+    let child = json!({"run_id":"c","metadata":{"runtime_context":{"parent_run_id":"foreign"}}});
+    assert!(
+        binding(&&parent, &&json!({}), &&child, &&json!("c"), false, || Ok(
+            true
+        ))
+        .unwrap()
+        .is_none()
+    );
+    let latest = json!({"call_id":"new"});
+    assert_eq!(
+        evidence(Some((&latest, true)), &&json!("old"), true, || panic!()).unwrap(),
+        (false, "unverified")
+    );
+}

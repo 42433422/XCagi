@@ -1,16 +1,19 @@
 //! MemoryV2 evidence traversal. Preserve first discovery, as Codex memory
 //! citations do for rollout IDs. No name or recorded ID may cross a scope.
+#[cfg(feature = "python")]
 use pyo3::{
     prelude::*,
     pybacked::{PyBackedBytes, PyBackedStr},
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-type Entity = (PyBackedBytes, PyBackedStr, PyBackedBytes);
-type Hit = (usize, Option<usize>, String, bool, Vec<u8>);
+use std::hash::Hash;
 
-#[pyfunction]
-fn relation_mentions(query: &[u8], name: &[u8]) -> bool {
+pub type Entities<B, S> = BTreeMap<(B, S, B), B>;
+pub type Hit = (usize, Option<usize>, String, bool, Vec<u8>);
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn relation_mentions(query: &[u8], name: &[u8]) -> bool {
     if name.is_empty() {
         return true;
     }
@@ -32,10 +35,9 @@ fn relation_mentions(query: &[u8], name: &[u8]) -> bool {
 
 /// Ordered entity keys and ordered records make equal-length paths deterministic.
 /// Return parent record indices so the host projects original evidence only.
-#[pyfunction]
-fn relation_walk(
+pub fn relation_walk<B: AsRef<[u8]> + Hash + Ord, S: AsRef<str> + Hash + Ord>(
     query: &[u8],
-    rows: Vec<BTreeMap<Entity, PyBackedBytes>>,
+    rows: &[Entities<B, S>],
     hops: u8,
 ) -> (Vec<Hit>, bool) {
     let mut graph = HashMap::<_, (bool, Vec<usize>)>::with_capacity(rows.len());
@@ -43,7 +45,7 @@ fn relation_walk(
     for (i, entities) in rows.iter().enumerate() {
         for (key, name) in entities {
             let (seed, links) = graph.entry(key).or_default();
-            if !*seed && relation_mentions(query, name) {
+            if !*seed && relation_mentions(query, name.as_ref()) {
                 *seed = true;
                 queue.push_back((key, None, 1));
             }
@@ -67,16 +69,42 @@ fn relation_walk(
             if hits.len() == 160 {
                 return (hits, true);
             }
-            let recorded = key.2.starts_with(b"id:");
-            let name = rows[i][key].to_vec();
-            hits.push((i, parent, key.1.to_string(), recorded, name));
+            let recorded = key.2.as_ref().starts_with(b"id:");
+            let name = rows[i][key].as_ref().to_vec();
+            hits.push((i, parent, key.1.as_ref().to_owned(), recorded, name));
             queue.extend(rows[i].keys().map(|k| (k, Some(i), depth + 1)));
         }
     }
     (hits, false)
 }
 
+#[cfg(feature = "python")]
+#[pyfunction(name = "relation_walk")]
+fn py_walk(
+    query: &[u8],
+    rows: Vec<Entities<PyBackedBytes, PyBackedStr>>,
+    hops: u8,
+) -> (Vec<Hit>, bool) {
+    relation_walk(query, &rows, hops)
+}
+
+#[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(relation_walk, m)?)?;
+    m.add_function(wrap_pyfunction!(py_walk, m)?)?;
     m.add_function(wrap_pyfunction!(relation_mentions, m)?)
+}
+
+#[test]
+fn evidence_stays_in_scope() {
+    let a = ("one", "person", "id:a");
+    let b = ("one", "person", "id:b");
+    let rows = [
+        BTreeMap::from([(a, "alice"), (b, "bob")]),
+        BTreeMap::from([(("two", "person", "id:b"), "bob")]),
+        BTreeMap::from([(b, "bob")]),
+    ];
+    let (hits, truncated) = relation_walk(b"alice", &rows, 3);
+    assert!(!truncated);
+    assert_eq!(hits.len(), 2);
+    assert_eq!((hits[1].0, hits[1].1), (2, Some(0)));
 }

@@ -15,6 +15,18 @@ import pytest
 
 
 @pytest.fixture
+def isolated_model_routing(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from app.infrastructure.llm.model_router import reset_model_router
+
+    monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "1")
+    monkeypatch.delenv("FHD_MODEL_SMALL", raising=False)
+    monkeypatch.delenv("FHD_MODEL_LARGE", raising=False)
+    reset_model_router()
+    yield
+    reset_model_router()
+
+
+@pytest.fixture
 def mock_external_service() -> Iterator[None]:
     """Disable outbound network calls across httpx, requests, urllib."""
     with (

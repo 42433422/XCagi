@@ -120,14 +120,24 @@ def review(*goals, violations=None, feedback="", feedback_disposition="none"):
     }
 
 
+def add_answer_goal(report, goal_id, source_id, answer):
+    """Match a clarification to the same evidence as the original reviewed goal."""
+    goal = {**report["goals"][0], "goal_id": goal_id, "source_id": source_id, "source": answer}
+    report["goals"].append(goal)
+
+
+def matching_sources(item, source_batch):
+    return [
+        span
+        for span in source_batch
+        if span["source_id"] == item["source_id"] and item["source"] in span["text"]
+    ]
+
+
 def cite_review_sources(report, source_batch):
     """Bind each synthetic judgement to its unique original excerpt in the verifier request."""
     for item in report["goals"]:
-        matches = [
-            span
-            for span in source_batch
-            if span["source_id"] == item["source_id"] and item["source"] in span["text"]
-        ]
+        matches = matching_sources(item, source_batch)
         assert len(matches) == 1, f"Expected a unique source excerpt for {item['goal_id']}"
         item["source_span_ids"] = [matches[0]["span_id"]]
     return report
@@ -303,6 +313,47 @@ def freeze_inventory(run, requirements):
     return require_goal_inventory(run)
 
 
+def customer_write_controls(actor, monkeypatch):
+    """Bind the approval store, dispatch window and actual customer readback to one actor."""
+    from sqlalchemy import select
+
+    from app.application.agent_orchestrator.approval_consumption_repository import (
+        SQLAlchemyApprovalConsumptionRepository,
+    )
+    from app.db.models.purchase_unit import PurchaseUnit
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.utils.resilience import rate_limiter
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.approval_grant._consumption_repository",
+        lambda: SQLAlchemyApprovalConsumptionRepository(actor.factory),
+    )
+    endpoint = "agent-tool:customers.create"
+
+    def window(*, exhausted=False):
+        limiter = rate_limiter._InMemoryRateLimiter(max_requests=120)
+        monkeypatch.setitem(rate_limiter._rate_limiters, endpoint, limiter)
+        for _ in range(120 if exhausted else 0):
+            assert rate_limiter.check_rate_limit(str(actor.tenant_id), endpoint)["allowed"]
+
+    def names():
+        with tenant_scope(actor.tenant_id), actor.factory() as db:
+            query = select(PurchaseUnit.unit_name).where(PurchaseUnit.tenant_id == actor.tenant_id)
+            return list(db.scalars(query))
+
+    return window, names
+
+
+def _review_response(result, stream):
+    if stream is not True:
+        return httpx.Response(200, json=result)
+    event = "response.completed" if result.get("status") == "completed" else "response.incomplete"
+    data = json.dumps({"type": event, "sequence_number": 1, "response": result})
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=f"event: {event}\ndata: {data}\n\n"
+    )
+
+
 @pytest.fixture
 def verifier(monkeypatch):
     from app.application.agent_orchestrator.task_context import apply_task_context
@@ -374,21 +425,7 @@ def verifier(monkeypatch):
             return httpx.Response(
                 200, headers={"content-type": "text/event-stream"}, content=result
             )
-        if json.loads(request.content).get("stream") is True:
-            event = (
-                "response.completed"
-                if result.get("status") == "completed"
-                else "response.incomplete"
-            )
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=(
-                    f"event: {event}\n"
-                    f"data: {json.dumps({'type': event, 'sequence_number': 1, 'response': result})}\n\n"
-                ),
-            )
-        return httpx.Response(200, json=result)
+        return _review_response(result, json.loads(request.content).get("stream"))
 
     def client(**kwargs):
         original = kwargs.pop("http_client")
@@ -506,18 +543,7 @@ def complete_original_goal(state, monkeypatch, *, output, reviewer):
         assert prompt["original_request"]["text"] == original.message
         requests.append(request)
         prompts.append(prompt)
-        raw = response(reviewer(prompt))
-        if body.get("stream") is True:
-            event = "response.completed" if raw["status"] == "completed" else "response.incomplete"
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=(
-                    f"event: {event}\n"
-                    f"data: {json.dumps({'type': event, 'sequence_number': 1, 'response': raw})}\n\n"
-                ),
-            )
-        return httpx.Response(200, json=raw)
+        return _review_response(response(reviewer(prompt)), body.get("stream"))
 
     def client(**kwargs):
         original_client = kwargs.pop("http_client")

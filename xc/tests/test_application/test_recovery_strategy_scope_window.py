@@ -46,12 +46,11 @@ def _insert_recovery_window_noise(factory, count, *, mod_id="other"):
 
 @pytest.mark.parametrize("signal", ["history", "evaluation", "promotion", "adoption", "escaped", "duplicate"])
 def test_ordinary_completion_observes_prior_recovery_evidence(recovery_facts, signal):
-    facts = recovery_facts
     current = AgentRun("9", "ordinary", metadata={"recovery_learning": {}})
     current.metadata["runtime_goal_contract"] = build_goal_contract(current)
     current.metadata["unrelated"] = {"plan_revision": 1, "evaluation": {}}
-    facts.repository.save(current)
-    assert _observations(facts.reopen(), current) == ([], {})
+    recovery_facts.repository.save(current)
+    assert _observations(recovery_facts.reopen(), current) == ([], {})
     source = AgentRun("9", "source")
     if signal in {"history", "escaped", "duplicate"}:
         source.metadata["plan_revision"] = {"history": [{}]}
@@ -60,15 +59,15 @@ def test_ordinary_completion_observes_prior_recovery_evidence(recovery_facts, si
     else:
         event = "promoted" if signal == "promotion" else "adopted"
         source.add_event(f"recovery.strategy_{event}", "receipt")
-    facts.repository.save(source)
+    recovery_facts.repository.save(source)
     if signal in {"escaped", "duplicate"}:
-        with facts.factory.begin() as db:
+        with recovery_facts.factory.begin() as db:
             row = db.get(AgentRunRecord, source.run_id)
             if signal == "escaped":
                 row.payload_json = row.payload_json.replace('"history"', r'"\u0068istory"')
             else:
                 row.payload_json = '{"metadata": {},' + row.payload_json[1:]
-    rows, _ = _observations(facts.reopen(), current)
+    rows, _ = _observations(recovery_facts.reopen(), current)
     assert {row.run_id for row in rows} == {current.run_id, source.run_id}
 
 
@@ -79,26 +78,24 @@ def test_ordinary_completion_observes_prior_recovery_evidence(recovery_facts, si
     {},
 ])
 def test_recovery_window_filters_original_scope_before_limit(recovery_facts, context):
-    facts = recovery_facts
     expected = set()
     for index in range(3):
         run = AgentRun(user_id="9", message=f"evidence {index}")
         run.metadata["runtime_context"] = {"tenant_id": "7", **context}
-        facts.repository.save(run)
+        recovery_facts.repository.save(run)
         expected.add(run.run_id)
-    _insert_recovery_window_noise(facts.factory, 501)
-    fresh = facts.reopen()
+    _insert_recovery_window_noise(recovery_facts.factory, 501)
+    fresh = recovery_facts.reopen()
     current = fresh.get(run.run_id)
     assert {row.run_id for row in _rows(fresh, current)} == expected
 
 
 def test_other_mod_activity_cannot_withdraw_qualified_recovery_advice(recovery_facts):
-    facts = recovery_facts
-    _, target, advice = _qualify(facts, mod_id="alpha")
+    _, target, advice = _qualify(recovery_facts, mod_id="alpha")
     source_id = advice["source_run_id"]
-    _insert_recovery_window_noise(facts.factory, 501)
+    _insert_recovery_window_noise(recovery_facts.factory, 501)
     for _ in range(2):
-        after = effective_recovery_strategy(facts.reopen(), target)
+        after = effective_recovery_strategy(recovery_facts.reopen(), target)
         assert after["candidate_id"] == advice["candidate_id"]
         assert after["independent_sample_count"] == advice["independent_sample_count"]
-        assert _events(facts.reopen(), source_id, "recovery.strategy_withdrawn") == []
+        assert _events(recovery_facts.reopen(), source_id, "recovery.strategy_withdrawn") == []

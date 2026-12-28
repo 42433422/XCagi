@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from xcagi_core import refresh_ai_cost
+
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from .run_model_support import (
     merge_llm_call,
     normalize_call_status,
+    project_llm_totals,
     recorded_llm_usage,
     refresh_llm_totals,
 )
@@ -18,9 +21,14 @@ from .run_models import AgentRun, LLMCall
 from .trace_payloads import (
     _coerce_trace_float,
     _coerce_trace_int,
+    _event_fields,
     _iter_payload_dicts,
     _trace_safe_value,
 )
+
+_ATTEMPT_FIELDS = ("request_group", "attempt", "trace_id", "span_id")
+_RESULT_FIELDS = ("error_code", "provider_response_id", "started_at", "finished_at")
+_TRACE_METADATA = _ATTEMPT_FIELDS + _RESULT_FIELDS
 
 
 def _iter_llm_trace_payloads(
@@ -51,29 +59,12 @@ def _iter_llm_trace_payloads(
                 "total_tokens": usage.get("total_tokens"),
             }
             for key in (
-                "call_id",
-                "callId",
-                "request_id",
-                "requestId",
-                "request_group",
-                "attempt",
-                "trace_id",
-                "span_id",
-                "status",
-                "state",
-                "error",
-                "error_code",
-                "provider_response_id",
-                "started_at",
-                "finished_at",
+                "call_id", "callId", "request_id", "requestId", *_ATTEMPT_FIELDS,
+                "status", "state", "error", *_RESULT_FIELDS,
             ):
                 if key in item:
                     trace[key] = item[key]
             yield trace
-
-
-def _llm_call_signature(call: LLMCall) -> tuple[Any, ...]:
-    return (call.call_id,)
 
 
 def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
@@ -124,22 +115,8 @@ def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
     )
     request_id = str(trace.get("request_id") or trace.get("requestId") or "").strip()
     call_id = str(trace.get("call_id") or trace.get("callId") or request_id or "").strip()
-    if not any(
-        (
-            provider_id,
-            provider,
-            model,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            error,
-            call_id,
-        )
-    ):
+    if not any((provider_id, provider, model, prompt_tokens, completion_tokens, total_tokens, error, call_id)):
         return None
-    kwargs: dict[str, Any] = {}
-    if call_id:
-        kwargs["call_id"] = call_id
     return LLMCall(
         provider_id=provider_id,
         provider=provider,
@@ -158,30 +135,21 @@ def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
             **({"request_id": request_id} if request_id else {}),
             **{
                 key: _trace_safe_value(trace[key])
-                for key in (
-                    "request_group",
-                    "attempt",
-                    "trace_id",
-                    "span_id",
-                    "error_code",
-                    "provider_response_id",
-                    "started_at",
-                    "finished_at",
-                )
+                for key in _TRACE_METADATA
                 if key in trace
             },
         },
-        **kwargs,
+        **({"call_id": call_id} if call_id else {}),
     )
 
 
 def _extract_llm_calls(payload: dict[str, Any]) -> list[LLMCall]:
-    calls: dict[tuple[Any, ...], LLMCall] = {}
+    calls: dict[str, LLMCall] = {}
     for trace in _iter_llm_trace_payloads(payload):
         call = _llm_call_from_trace(trace)
         if call is None:
             continue
-        signature = _llm_call_signature(call)
+        signature = call.call_id
         previous = calls.get(signature)
         calls[signature] = merge_llm_call(previous, call) if previous is not None else call
     return list(calls.values())
@@ -243,13 +211,9 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
     )
     if wallet_debit:
         call.metadata["wallet_debit"] = wallet_debit
-    run.metadata["model_usage_ledger_status"] = "recorded"
-    run.metadata["model_usage_entry_count"] = (
-        int(run.metadata.get("model_usage_entry_count") or 0) + 1
-    )
-    run.metadata["model_usage_cost_units_total"] = int(
-        run.metadata.get("model_usage_cost_units_total") or 0
-    ) + int(entry.get("cost_units") or 0)
+    from .run_usage import RunUsageLedger
+
+    RunUsageLedger.refresh_model_usage_metadata(run, entry)
     event_payload = {
         "usage_id": entry.get("usage_id"),
         "call_id": call.call_id,
@@ -295,9 +259,7 @@ class ModelUsageRecorder:
         self.refresh_budget = refresh_budget
 
     def refresh_cost(self, run: AgentRun) -> None:
-        run.metadata["ai_cost_units_total"] = int(run.metadata.get("cost_units_total") or 0) + int(
-            run.metadata.get("llm_cost_units_total") or 0
-        )
+        refresh_ai_cost(run.metadata)
         self.refresh_budget(run)
 
     def refresh(self, run: AgentRun) -> None:
@@ -305,9 +267,9 @@ class ModelUsageRecorder:
         self.refresh_budget(run)
 
     def append(self, run: AgentRun, calls: list[LLMCall]) -> None:
-        existing = {_llm_call_signature(call): index for index, call in enumerate(run.llm_calls)}
+        existing = {call.call_id: index for index, call in enumerate(run.llm_calls)}
         for call in calls:
-            signature = _llm_call_signature(call)
+            signature = call.call_id
             if signature in existing:
                 index = existing[signature]
                 previous = run.llm_calls[index]
@@ -323,19 +285,11 @@ class ModelUsageRecorder:
             run.add_event(
                 f"llm.{call.status}",
                 f"记录 LLM 调用 {call.provider or call.provider_id}/{call.model}".rstrip("/"),
-                {
-                    "call_id": call.call_id,
-                    "provider_id": call.provider_id,
-                    "provider": call.provider,
-                    "model": call.model,
-                    "prompt_tokens": call.prompt_tokens,
-                    "completion_tokens": call.completion_tokens,
-                    "total_tokens": call.total_tokens,
-                    "latency_ms": call.latency_ms,
-                    "cost_units": call.cost_units,
-                    "billing_status": call.billing_status,
-                    "billing_source": call.billing_source,
-                },
+                _event_fields(
+                    call, "call_id", "provider_id", "provider", "model", "prompt_tokens",
+                    "completion_tokens", "total_tokens", "latency_ms", "cost_units",
+                    "billing_status", "billing_source",
+                ),
             )
             if call.status == "completed" and recorded_llm_usage(call) is None:
                 self.record_usage(run, call)
@@ -347,8 +301,5 @@ class ModelUsageRecorder:
             return
         final_output = dict(run.final_output or {})
         self.refresh_cost(run)
-        final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
-        final_output["llm_token_total"] = run.metadata.get("llm_token_total", 0)
-        final_output["llm_cost_units_total"] = run.metadata.get("llm_cost_units_total", 0)
-        final_output["ai_cost_units_total"] = run.metadata.get("ai_cost_units_total", 0)
+        project_llm_totals(run, final_output)
         run.final_output = final_output

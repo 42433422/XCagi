@@ -15,6 +15,8 @@ pub fn persy_strength(kind: &str, active: bool, confidence: f64, days: f64, hits
 }
 
 #[cfg(feature = "python")]
+pub(crate) use python::{key, object};
+#[cfg(feature = "python")]
 pub use python::{memory_graph, merge_memory_graph};
 
 #[cfg(feature = "python")]
@@ -28,9 +30,10 @@ mod python {
     type Dict<'py> = Bound<'py, PyDict>;
 
     macro_rules! object {
-        ($py:expr, $row:expr; $($key:ident),*) => {{
+        ($py:expr, $row:expr; $($key:ident),* $(; $($extra:ident : $value:expr),* $(,)?)?) => {{
             let obj = PyDict::new($py);
             $(let key = intern!($py, stringify!($key)); obj.set_item(key, $row.get_item(key)?)?;)*
+            $($(obj.set_item(intern!($py, stringify!($extra)), $value)?;)*)?
             obj
         }};
         ($py:expr; $($key:ident : $value:expr),* $(,)?) => {{
@@ -39,6 +42,8 @@ mod python {
             obj
         }}
     }
+
+    pub(crate) use object;
 
     /// The host supplies only authorized records and scoped, case-folded IDs.
     #[pyfunction]
@@ -125,7 +130,10 @@ mod python {
         Ok(object!(py;success:true, nodes:nodes, edges:edges, stats:stats))
     }
 
-    fn key<'py>(row: &Dict<'py>, field: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyString>> {
+    pub(crate) fn key<'py>(
+        row: &Dict<'py>,
+        field: &Bound<'py, PyString>,
+    ) -> PyResult<Bound<'py, PyString>> {
         match row.get_item(field)? {
             Some(v) if v.is_instance_of::<PyString>() => Ok(v.cast_into::<PyString>()?),
             Some(v) if v.is_truthy()? => v.str(),

@@ -12,6 +12,8 @@ import logging
 import os
 from typing import Any
 
+from xcagi_core import complexity_receipts
+
 from app.application.desktop_consent import local_input_session
 from app.domain.autonomy.computer_use_policy import desktop_progress
 from app.domain.office_draft import OFFICE_ACTION
@@ -284,23 +286,9 @@ def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
         reserve = float((metadata.get("verification_budget") or {}).get("seconds") or 0)
         remaining_seconds = max(0.0, float(active_limit) - active - reserve)
 
-    # Count a group once by its first call, but require every receipt to verify.
-    groups: dict[tuple[Any, ...], bool] = {}
-    observed, unknown, waiting = 0, False, False
-    for key, call in (metadata.get("calls") or {}).items():
-        row = {"call_id": key, **call}
-        identity = (row.get("child_run_id"), row.get("child_task_id"), row.get("fingerprint"))
-        group = identity if all(identity) else (row["call_id"],)
-        if group not in groups and row.get("state") not in {"failed", "skipped"}:
-            observed += 1
-        state, verified = receipt_state(row), receipt_verified(row)
-        groups[group] = groups.get(group, True) and verified
-        unknown |= state == "unknown" or (
-            row.get("read_only") is not True and state == "completed" and not verified
-        )
-        waiting |= (row.get("receipt") or {}).get("status") in {
-            "waiting_user", "waiting_approval", "running", "queued",
-        }
+    observed, completed, unknown, waiting = complexity_receipts(
+        metadata.get("calls") or {}, receipt_state, receipt_verified
+    )
     plan = plan_from_dict(run.get("plan"))
     nodes, error, edges, critical_path = (
         plan_graph_profile(plan) if plan and plan.nodes else ([], None, 0, 0)
@@ -329,7 +317,7 @@ def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
         "plan_edges": edges,
         "critical_path": critical_path,
         "observed_tool_calls": observed,
-        "completed_tool_calls": sum(groups.values()),
+        "completed_tool_calls": completed,
         "unknown_effects": unknown,
         "external_wait": waiting,
         "can_delegate": "employee.execute" in tools

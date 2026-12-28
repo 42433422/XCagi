@@ -77,11 +77,14 @@ class HierarchyRevision(_Contract):
     benefit_reason: str = Field(default="", max_length=4000)
     alternatives: list[HierarchyAlternative] = Field(default_factory=list, max_length=4)
     selected_candidate_id: NodeId | None = None
+    append_employees: bool = False
     replacements: dict[NodeId, NodeId] = Field(default_factory=dict, max_length=MAX_CHILDREN)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
+        if not self.append_employees:
+            data.pop("append_employees", None)
         if not self.replacements:
             data.pop("replacements", None)
         return data

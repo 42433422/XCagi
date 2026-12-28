@@ -5,7 +5,6 @@ import pytest
 from tests.fixtures.solution_catalog import CUSTOMER_QUESTION as CUSTOMER_QUESTION
 from tests.fixtures.solution_catalog import _semantic_fixture as _semantic_fixture
 from tests.fixtures.solution_catalog import catalogue as catalogue
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 def test_semantic_plan_accepts_requirement_id_and_numbered_summary_text():

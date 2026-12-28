@@ -9,8 +9,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
+from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
 from app.application.agent_orchestrator.resume_transaction import unresolved_effects
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_repository import (
     InMemoryTaskExecutionRepository,
     SQLAlchemyTaskExecutionRepository,
@@ -19,9 +21,10 @@ from app.domain.task_lifecycle.control import SessionBook
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
+from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
 
 
-@pytest.fixture(params=["memory", "sql"])
+@pytest.fixture(params=["memory", "sql"], name="queue")
 def lifecycle_queue(request, tmp_path):
     if request.param == "memory":
         yield InMemoryTaskExecutionRepository(approval_timeout_seconds=1)
@@ -34,12 +37,24 @@ def lifecycle_queue(request, tmp_path):
     engine.dispose()
 
 
-def _claimed(queue, message, owner="worker"):
+def _claimed(queue, message, owner="worker", *, lease_seconds=30, **enqueue):
     run = AgentRun(user_id="owner", message=message, status="queued")
-    queue.enqueue(run)
-    claim = queue.claim(owner, lease_seconds=30)
+    queue.enqueue(run, **enqueue)
+    claim = queue.claim(owner, lease_seconds=lease_seconds)
     assert claim is not None
     return run, claim
+
+
+def _finish(queue, run, claim, owner, state, *, error_code=""):
+    return queue.finish(
+        run.run_id, owner, state, execution_count=claim.execution_count, error_code=error_code
+    )
+
+
+def _mark_effect(queue, run, claim, owner, effect):
+    return queue.mark_open_effect(
+        run.run_id, effect, owner_id=owner, execution_count=claim.execution_count
+    )
 
 
 @pytest.mark.parametrize(
@@ -60,26 +75,14 @@ def _claimed(queue, message, owner="worker"):
     ],
 )
 def test_repeated_queue_state_preserves_lease_receipts_and_history(
-    lifecycle_queue, state, repeated
+    queue, state, repeated
 ):
-    queue = lifecycle_queue
     run, claimed = _claimed(queue, "repeat the original observation")
     if state in {"running", "unknown"}:
-        assert queue.mark_open_effect(
-            run.run_id,
-            "original-effect",
-            owner_id="worker",
-            execution_count=claimed.execution_count,
-        )
+        assert _mark_effect(queue, run, claimed, "worker", "original-effect")
     if state != "running":
         assert (
-            queue.finish(
-                run.run_id,
-                "worker",
-                state,
-                execution_count=claimed.execution_count,
-                error_code="permission_denied",
-            )
+            _finish(queue, run, claimed, "worker", state, error_code="permission_denied")
             is not None
         )
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
@@ -92,17 +95,10 @@ def test_repeated_queue_state_preserves_lease_receipts_and_history(
         )
 
 
-def test_normalized_retry_waits_for_its_persisted_deadline(lifecycle_queue):
-    queue = lifecycle_queue
+def test_normalized_retry_waits_for_its_persisted_deadline(queue):
     run, first = _claimed(queue, "retry temporary failure")
 
-    retry = queue.finish(
-        run.run_id,
-        "worker",
-        " FAILED ",
-        execution_count=first.execution_count,
-        error_code="timeout",
-    )
+    retry = _finish(queue, run, first, "worker", " FAILED ", error_code="timeout")
     assert retry is not None and retry.state == "queued"
     stored = queue.get(run.run_id)
     assert stored is not None and stored.available_at == retry.available_at
@@ -120,32 +116,21 @@ def _freeze_lease_clock(monkeypatch, at):
         monkeypatch.setattr(module, "utc_now_iso", lambda: at)
 
 
-def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queue, monkeypatch):
-    queue = lifecycle_queue
+def test_same_state_finish_still_requires_current_unexpired_owner(queue, monkeypatch):
     run, claimed = _claimed(queue, "no-op cannot bypass worker authority")
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
     for owner, generation in [("stale-worker", claimed.execution_count), ("worker", 99)]:
         assert queue.finish(run.run_id, owner, "claimed", execution_count=generation) is None
-    unchanged = queue.finish(
-        run.run_id,
-        "worker",
-        "claimed",
-        execution_count=claimed.execution_count,
-        error_code="timeout",
-    )
+    unchanged = _finish(queue, run, claimed, "worker", "claimed", error_code="timeout")
     assert unchanged is not None and unchanged.to_dict() == before
     expired = (datetime.fromisoformat(claimed.lease_expires_at) + timedelta(seconds=1)).isoformat()
     _freeze_lease_clock(monkeypatch, expired)
-    assert (
-        queue.finish(run.run_id, "worker", "running", execution_count=claimed.execution_count)
-        is None
-    )
+    assert _finish(queue, run, claimed, "worker", "running") is None
     assert queue.get(run.run_id).to_dict() == before
     assert queue.lifecycle(run.run_id) == history
 
 
-def test_repeated_approval_request_keeps_original_approver_and_deadline(lifecycle_queue):
-    queue = lifecycle_queue
+def test_repeated_approval_request_keeps_original_approver_and_deadline(queue):
     run = AgentRun(user_id="owner", message="one approval request", status="queued")
     queue.enqueue(run)
     assert queue.request_approval(run.run_id, "original-approver") is not None
@@ -156,81 +141,56 @@ def test_repeated_approval_request_keeps_original_approver_and_deadline(lifecycl
 
 
 @pytest.mark.parametrize("state", ["paused", "blocked", "waiting_input", "waiting_auth"])
-def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(lifecycle_queue, state):
-    repo = lifecycle_queue
-    run, claimed = _claimed(repo, "original task")
-    waiting = repo.finish(run.run_id, "worker", state, execution_count=claimed.execution_count)
+def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(queue, state):
+    run, claimed = _claimed(queue, "original task")
+    waiting = _finish(queue, run, claimed, "worker", state)
     assert waiting is not None and waiting.state == state
     assert not waiting.finished_at
-    assert repo.resolve_approval(run.run_id, "approve", "owner") is None
+    assert queue.resolve_approval(run.run_id, "approve", "owner") is None
     future = (datetime.fromisoformat(waiting.updated_at) + timedelta(days=2)).isoformat()
-    assert repo.claim("another-worker", lease_seconds=30, now=future) is None
-    assert repo.get(run.run_id).state == state
-    assert not repo.lifecycle(run.run_id)["approval_requested_at"]
+    assert queue.claim("another-worker", lease_seconds=30, now=future) is None
+    assert queue.get(run.run_id).state == state
+    assert not queue.lifecycle(run.run_id)["approval_requested_at"]
 
 
 @pytest.mark.parametrize("run_state", ["failed", "blocked"])
-def test_lost_completion_is_unknown_and_cannot_be_approved_or_requeued(lifecycle_queue, run_state):
+def test_lost_completion_is_unknown_and_cannot_be_approved_or_requeued(queue, run_state):
     from app.application.agent_orchestrator.task_execution_models import dispatched_run_state
 
-    repo = lifecycle_queue
-    run, claim = _claimed(repo, "write once")
-    repo.mark_open_effect(
-        run.run_id, "original-write", execution_count=claim.execution_count, owner_id="worker"
-    )
+    run, claim = _claimed(queue, "write once")
+    _mark_effect(queue, run, claim, "worker", "original-write")
     run.status = run_state
     state, code = dispatched_run_state(run)
-    uncertain = repo.finish(
-        run.run_id,
-        "worker",
-        state,
-        error_code=code or "timeout",
-        execution_count=claim.execution_count,
-    )
+    uncertain = _finish(queue, run, claim, "worker", state, error_code=code or "timeout")
     assert uncertain is not None and uncertain.state == "unknown"
     assert uncertain.last_error_code == "needs_verification"
     assert not uncertain.finished_at
-    assert repo.lifecycle(run.run_id)["effects"] == ["original-write"]
-    assert repo.enqueue(run).state == "unknown"
-    assert repo.resolve_approval(run.run_id, "approve", "owner") is None
-    assert repo.transition(run.run_id, "completed") is None
-    assert repo.claim("another-worker", lease_seconds=30) is None
+    assert queue.lifecycle(run.run_id)["effects"] == ["original-write"]
+    assert queue.enqueue(run).state == "unknown"
+    assert queue.resolve_approval(run.run_id, "approve", "owner") is None
+    assert queue.transition(run.run_id, "completed") is None
+    assert queue.claim("another-worker", lease_seconds=30) is None
 
 
 @pytest.mark.parametrize(
     "interrupted_state",
     ["timed_out", "cancelled", "paused", "waiting_input", "waiting_auth", "waiting_approval"],
 )
-def test_unconfirmed_effect_stays_unknown_on_interruption(lifecycle_queue, interrupted_state):
-    repo = lifecycle_queue
-    run, claim = _claimed(repo, "external write with missing receipt", "original-worker")
-    assert repo.mark_open_effect(
-        run.run_id,
-        "external-write",
-        owner_id="original-worker",
-        execution_count=claim.execution_count,
-    )
+def test_unconfirmed_effect_stays_unknown_on_interruption(queue, interrupted_state):
+    run, claim = _claimed(queue, "external write with missing receipt", "original-worker")
+    assert _mark_effect(queue, run, claim, "original-worker", "external-write")
 
-    interrupted = repo.finish(
-        run.run_id,
-        "original-worker",
-        interrupted_state,
-        error_code="timeout",
-        execution_count=claim.execution_count,
+    interrupted = _finish(
+        queue, run, claim, "original-worker", interrupted_state, error_code="timeout"
     )
     assert interrupted is not None
     assert (interrupted.state, interrupted.last_error_code) == ("unknown", "needs_verification")
     assert not interrupted.lease_owner and not interrupted.finished_at
-    assert repo.lifecycle(run.run_id)["effects"] == ["external-write"]
-    assert repo.enqueue(run).state == "unknown"
-    assert repo.claim("replacement-worker", lease_seconds=30) is None
-    assert (
-        repo.finish(
-            run.run_id, "original-worker", "completed", execution_count=claim.execution_count
-        )
-        is None
-    )
-    assert repo.transition(run.run_id, "completed") is None
+    assert queue.lifecycle(run.run_id)["effects"] == ["external-write"]
+    assert queue.enqueue(run).state == "unknown"
+    assert queue.claim("replacement-worker", lease_seconds=30) is None
+    assert _finish(queue, run, claim, "original-worker", "completed") is None
+    assert queue.transition(run.run_id, "completed") is None
 
 
 def test_missing_receipt_survives_sql_restart_and_duplicate_submission(tmp_path):
@@ -240,16 +200,10 @@ def test_missing_receipt_survives_sql_restart_and_duplicate_submission(tmp_path)
     run = AgentRun(user_id="owner", message="external write", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "tenant-a"}
     original.enqueue(run, idempotency_key="request-1", fingerprint="same-body")
-    assert (claim := original.claim("first-worker", lease_seconds=30)) is not None
-    assert original.mark_open_effect(
-        run.run_id, "business-write", owner_id="first-worker", execution_count=claim.execution_count
-    )
-    assert (
-        original.finish(
-            run.run_id, "first-worker", "timed_out", execution_count=claim.execution_count
-        ).state
-        == "unknown"
-    )
+    claim = original.claim("first-worker", lease_seconds=30)
+    assert claim is not None
+    assert _mark_effect(original, run, claim, "first-worker", "business-write")
+    assert _finish(original, run, claim, "first-worker", "timed_out").state == "unknown"
     engine.dispose()
 
     recovered_engine = create_engine(f"sqlite:///{db_path}")
@@ -262,21 +216,22 @@ def test_missing_receipt_survives_sql_restart_and_duplicate_submission(tmp_path)
     assert (result.run_id, result.state) == (run.run_id, "unknown")
     assert recovered.lifecycle(run.run_id)["effects"] == ["business-write"]
     assert recovered.claim("second-worker", lease_seconds=30) is None
-    assert (
-        recovered.finish(
-            run.run_id, "first-worker", "completed", execution_count=claim.execution_count
-        )
-        is None
-    )
+    assert _finish(recovered, run, claim, "first-worker", "completed") is None
     recovered_engine.dispose()
+
+
+@pytest.fixture
+def sqlite_sessions(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'queue.db'}")
+    yield sessionmaker(bind=engine)
+    engine.dispose()
 
 
 @pytest.mark.parametrize("receipt_variant", ["pending", "legacy", "missing", "contradictory"])
 def test_raw_success_without_independent_receipt_never_clears_open_effect(
-    tmp_path, receipt_variant
+    sqlite_sessions, receipt_variant
 ):
-    engine = create_engine(f"sqlite:///{tmp_path / 'unverified-receipt.db'}")
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=sessionmaker(bind=engine))
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=sqlite_sessions)
     run = AgentRun(user_id="owner", message="write completed before verification")
     run.metadata["runtime_context"] = {"tenant_id": "tenant-a"}
     step = AgentStep(
@@ -313,25 +268,15 @@ def test_raw_success_without_independent_receipt_never_clears_open_effect(
     with queue.transaction() as db:
         assert unresolved_effects(db, run, clear_confirmed=True) == [step.step_id]
         assert SessionBook(db).get("agent", "tenant-a", run.run_id)["effects"] == [step.step_id]
-    engine.dispose()
 
 
-def test_stale_worker_cannot_clear_effects_or_append_lifecycle_history(lifecycle_queue):
-    repo = lifecycle_queue
-    run, claim = _claimed(repo, "late receipt", "current-worker")
-    repo.mark_open_effect(
-        run.run_id,
-        "original-write",
-        execution_count=claim.execution_count,
-        owner_id="current-worker",
-    )
-    before = repo.lifecycle(run.run_id)
-    assert (
-        repo.finish(run.run_id, "stale-worker", "completed", execution_count=claim.execution_count)
-        is None
-    )
-    assert repo.lifecycle(run.run_id) == before
-    assert repo.get(run.run_id).lease_owner == "current-worker"
+def test_stale_worker_cannot_clear_effects_or_append_lifecycle_history(queue):
+    run, claim = _claimed(queue, "late receipt", "current-worker")
+    _mark_effect(queue, run, claim, "current-worker", "original-write")
+    before = queue.lifecycle(run.run_id)
+    assert _finish(queue, run, claim, "stale-worker", "completed") is None
+    assert queue.lifecycle(run.run_id) == before
+    assert queue.get(run.run_id).lease_owner == "current-worker"
 
 
 def _assert_stale_effect(queue, run, owner, claim, effect):
@@ -346,26 +291,16 @@ def _assert_stale_effect(queue, run, owner, claim, effect):
         task_dispatcher._open_effect.reset(token)
 
 
-def test_stale_worker_cannot_open_effect_or_poison_current_claim(lifecycle_queue):
-    repo = lifecycle_queue
-    run, claim = _claimed(repo, "late dispatch", "current-worker")
-    before = repo.lifecycle(run.run_id)
-    _assert_stale_effect(repo, run, "stale-worker", claim, "must-not-write")
-    assert repo.lifecycle(run.run_id) == before
-    assert (
-        repo.mark_open_effect(
-            run.run_id,
-            "owned-write",
-            owner_id="current-worker",
-            execution_count=claim.execution_count,
-        )
-        is True
-    )
-    assert repo.lifecycle(run.run_id)["effects"] == ["owned-write"]
+def test_stale_worker_cannot_open_effect_or_poison_current_claim(queue):
+    run, claim = _claimed(queue, "late dispatch", "current-worker")
+    before = queue.lifecycle(run.run_id)
+    _assert_stale_effect(queue, run, "stale-worker", claim, "must-not-write")
+    assert queue.lifecycle(run.run_id) == before
+    assert _mark_effect(queue, run, claim, "current-worker", "owned-write") is True
+    assert queue.lifecycle(run.run_id)["effects"] == ["owned-write"]
 
 
-def test_reused_owner_cannot_publish_from_an_older_claim(lifecycle_queue, monkeypatch):
-    queue = lifecycle_queue
+def test_reused_owner_cannot_publish_from_an_older_claim(queue, monkeypatch):
     run = AgentRun(user_id="owner", message="same worker name after restart")
     queued = queue.enqueue(run)
     first = queue.claim("same-owner", lease_seconds=5, now=queued.available_at)
@@ -385,36 +320,20 @@ def test_reused_owner_cannot_publish_from_an_older_claim(lifecycle_queue, monkey
     assert not queue.heartbeat(
         run.run_id, first.lease_owner, execution_count=first.execution_count, lease_seconds=600
     )
-    assert not queue.mark_open_effect(
-        run.run_id, "old-effect", owner_id=first.lease_owner, execution_count=first.execution_count
-    )
-    assert (
-        queue.finish(
-            run.run_id, first.lease_owner, "succeeded", execution_count=first.execution_count
-        )
-        is None
-    )
+    assert not _mark_effect(queue, run, first, first.lease_owner, "old-effect")
+    assert _finish(queue, run, first, first.lease_owner, "succeeded") is None
     _assert_stale_effect(queue, run, first.lease_owner, first, "old-tool-dispatch")
     assert queue.get(run.run_id).to_dict() == before
     assert queue.lifecycle(run.run_id) == history
     assert queue.heartbeat(
         run.run_id, second.lease_owner, execution_count=second.execution_count, lease_seconds=600
     )
-    assert (
-        queue.finish(
-            run.run_id, second.lease_owner, "succeeded", execution_count=second.execution_count
-        ).state
-        == "succeeded"
-    )
+    assert _finish(queue, run, second, second.lease_owner, "succeeded").state == "succeeded"
 
 
 @pytest.mark.parametrize("generation", [None, 0, -1, True, "1"])
-def test_invalid_claim_generation_cannot_mutate_queue(lifecycle_queue, generation):
-    queue = lifecycle_queue
-    run = AgentRun(user_id="owner", message="authority is mandatory")
-    queue.enqueue(run)
-    claim = queue.claim("worker", lease_seconds=60)
-    assert claim is not None
+def test_invalid_claim_generation_cannot_mutate_queue(queue, generation):
+    run, claim = _claimed(queue, "authority is mandatory", lease_seconds=60)
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
     assert not queue.heartbeat(run.run_id, "worker", execution_count=generation, lease_seconds=60)
     assert not queue.mark_open_effect(run.run_id, owner_id="worker", execution_count=generation)
@@ -432,11 +351,9 @@ def test_invalid_claim_generation_cannot_mutate_queue(lifecycle_queue, generatio
     assert queue.lifecycle(run.run_id) == history
 
 
-def test_sql_queue_claim_is_atomic_renewable_and_recoverable(tmp_path) -> None:
-    engine = create_engine(f"sqlite:///{tmp_path / 'task-execution.db'}")
-    session_factory = sessionmaker(bind=engine)
-    first = SQLAlchemyTaskExecutionRepository(session_factory=session_factory)
-    second = SQLAlchemyTaskExecutionRepository(session_factory=session_factory)
+def test_sql_queue_claim_is_atomic_renewable_and_recoverable(sqlite_sessions) -> None:
+    first = SQLAlchemyTaskExecutionRepository(session_factory=sqlite_sessions)
+    second = SQLAlchemyTaskExecutionRepository(session_factory=sqlite_sessions)
     run = AgentRun(user_id="owner", message="并发任务", status="queued")
     run.metadata["runtime_context"] = {"tenant_id": "tenant-a"}
     run.metadata["task_context"] = {"task_id": "task-atomic"}
@@ -463,12 +380,7 @@ def test_sql_queue_claim_is_atomic_renewable_and_recoverable(tmp_path) -> None:
         )
         is True
     )
-    assert (
-        second.finish(
-            run.run_id, "wrong-worker", "completed", execution_count=claimed.execution_count
-        )
-        is None
-    )
+    assert _finish(second, run, claimed, "wrong-worker", "completed") is None
 
     recovered = second.claim(
         "worker-2",
@@ -480,9 +392,7 @@ def test_sql_queue_claim_is_atomic_renewable_and_recoverable(tmp_path) -> None:
     assert recovered.execution_count == 2
     assert recovered.recovery_count == 1
 
-    completed = first.finish(
-        run.run_id, "worker-2", "completed", execution_count=recovered.execution_count
-    )
+    completed = _finish(first, run, recovered, "worker-2", "completed")
     assert completed is not None
     assert completed.state == "succeeded"
     assert completed.tenant_id == "tenant-a"
@@ -687,17 +597,20 @@ def test_failed_queue_insert_rolls_back_idempotency_claim(admission_sessions, mo
     assert accepted.run_id == run.run_id and accepted.state == "queued"
 
 
-def test_plan_revision_cas_has_one_winner_on_admission_backend(admission_sessions):
+@pytest.fixture
+def revision_stores(admission_sessions):
+    return (
+        admission_sessions,
+        SQLAlchemyAgentRunRepository(session_factory=admission_sessions),
+        SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions),
+    )
+
+
+def test_plan_revision_cas_has_one_winner_on_admission_backend(revision_stores):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
-
-    factory = admission_sessions
-    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    factory, repository, queue = revision_stores
     original = _failed_run(repository, new_ids=("new_0", "new_1"))
     queue._ensure_schema()
     candidates = [
@@ -723,14 +636,8 @@ def test_plan_revision_cas_has_one_winner_on_admission_backend(admission_session
     assert queue.claim("duplicate-worker", run_id=original.run_id, lease_seconds=60) is None
 
 
-def test_plan_revision_commit_failure_restores_admission_backend(admission_sessions, monkeypatch):
-    from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
-
-    factory = admission_sessions
-    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+def test_plan_revision_commit_failure_restores_admission_backend(revision_stores, monkeypatch):
+    factory, repository, queue = revision_stores
     original = _failed_run(repository)
     queue.enqueue(original)
     queue.transition(original.run_id, "failed", error_code="permanent_failure")
@@ -755,77 +662,56 @@ def test_plan_revision_commit_failure_restores_admission_backend(admission_sessi
     assert queue.get(original.run_id).state == "queued"
 
 
-def test_expired_owner_cannot_renew_or_finish_before_replacement(tmp_path, monkeypatch):
+@pytest.fixture
+def expired_claim(sqlite_sessions, monkeypatch):
     from app.application.agent_orchestrator import task_execution_sql_repository as sql_repo
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'expired.db'}")
-    repository = SQLAlchemyTaskExecutionRepository(session_factory=sessionmaker(bind=engine))
-    run = AgentRun(user_id="owner", message="expired", status="queued")
-    queued = repository.enqueue(run)
-    now = datetime.fromisoformat(queued.available_at.replace("Z", "+00:00"))
-    claimed = repository.claim("old", lease_seconds=10, now=now.isoformat())
-    assert claimed is not None
-    expired = (now + timedelta(seconds=10)).isoformat()
-    monkeypatch.setattr(sql_repo, "utc_now_iso", lambda: expired)
+    repository = SQLAlchemyTaskExecutionRepository(session_factory=sqlite_sessions)
+
+    def expire(message, *, persist=False):
+        run = AgentRun(user_id="owner", message=message, status="queued")
+        if persist:
+            SQLAlchemyAgentRunRepository(session_factory=sqlite_sessions).save(run)
+        queued = repository.enqueue(run)
+        now = datetime.fromisoformat(queued.available_at.replace("Z", "+00:00"))
+        claim = repository.claim("old", lease_seconds=10, now=now.isoformat())
+        assert claim is not None
+        expired = (now + timedelta(seconds=10)).isoformat()
+        monkeypatch.setattr(sql_repo, "utc_now_iso", lambda: expired)
+        return repository, run, claim, now
+
+    return expire
+
+
+def test_expired_owner_cannot_renew_or_finish_before_replacement(expired_claim):
+    repository, run, claimed, _ = expired_claim("expired")
     assert not repository.heartbeat(
         run.run_id, "old", lease_seconds=60, execution_count=claimed.execution_count
     )
-    assert (
-        repository.finish(run.run_id, "old", "completed", execution_count=claimed.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claimed, "old", "completed") is None
     assert repository.get(run.run_id).state == "running"
     replacement = repository.claim("new", lease_seconds=60)
     assert replacement and replacement.lease_owner == "new"
-    assert (
-        repository.finish(run.run_id, "old", "failed", execution_count=claimed.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claimed, "old", "failed") is None
     assert repository.get(run.run_id).lease_owner == "new"
-    assert (
-        repository.finish(
-            run.run_id, "new", "completed", execution_count=replacement.execution_count
-        ).state
-        == "succeeded"
-    )
-    engine.dispose()
+    assert _finish(repository, run, replacement, "new", "completed").state == "succeeded"
 
 
-def test_rejected_worker_finish_preserves_recovery_evidence(tmp_path, monkeypatch):
+def test_rejected_worker_finish_preserves_recovery_evidence(expired_claim, monkeypatch):
     from app.application.agent_orchestrator import task_execution_sql_repository as sql_repo
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'receipt-fence.db'}")
-    factory = sessionmaker(bind=engine)
-    repository = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    run = AgentRun(user_id="owner", message="receipt fence", status="queued")
-    SQLAlchemyAgentRunRepository(session_factory=factory).save(run)
-    queued = repository.enqueue(run)
-    now = datetime.fromisoformat(queued.available_at.replace("Z", "+00:00"))
-    assert (claim := repository.claim("old", lease_seconds=10, now=now.isoformat())) is not None
-    expired = (now + timedelta(seconds=10)).isoformat()
-    monkeypatch.setattr(sql_repo, "utc_now_iso", lambda: expired)
+    repository, run, claim, now = expired_claim("receipt fence", persist=True)
 
     # An expired callback must not publish a transition even before replacement.
     before = repository.lifecycle(run.run_id)
-    assert (
-        repository.finish(run.run_id, "old", "completed", execution_count=claim.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claim, "old", "completed") is None
     assert repository.lifecycle(run.run_id) == before
 
-    assert (replacement_claim := repository.claim("replacement", lease_seconds=60)) is not None
-    repository.mark_open_effect(
-        run.run_id,
-        "unconfirmed-business-write",
-        execution_count=replacement_claim.execution_count,
-        owner_id="replacement",
-    )
+    replacement_claim = repository.claim("replacement", lease_seconds=60)
+    assert replacement_claim is not None
+    _mark_effect(repository, run, replacement_claim, "replacement", "unconfirmed-business-write")
     before = repository.lifecycle(run.run_id)
-    assert (
-        repository.finish(run.run_id, "old", "completed", execution_count=claim.execution_count)
-        is None
-    )
+    assert _finish(repository, run, claim, "old", "completed") is None
     assert repository.lifecycle(run.run_id) == before
     assert repository.get(run.run_id).lease_owner == "replacement"
     # Losing the new worker must still require reconciliation, never a new call.
@@ -833,12 +719,18 @@ def test_rejected_worker_finish_preserves_recovery_evidence(tmp_path, monkeypatc
     assert repository.claim("third", lease_seconds=60) is None
     assert repository.get(run.run_id).last_error_code == "needs_verification"
     assert repository.lifecycle(run.run_id)["effects"] == ["unconfirmed-business-write"]
-    engine.dispose()
+
+
+def _break_storage(monkeypatch, runs, queue, message):
+    class BrokenStore:
+        def __init__(self):
+            raise OSError(message)
+
+    monkeypatch.setattr(runs, "SQLAlchemyAgentRunRepository", BrokenStore)
+    monkeypatch.setattr(queue, "SQLAlchemyTaskExecutionRepository", BrokenStore)
 
 
 def test_repository_initialization_failure_never_silently_accepts_volatile_runs(monkeypatch):
-    import pytest
-
     from app.application.agent_orchestrator import run_repository as runs
     from app.application.agent_orchestrator import task_execution_repository as queue
 
@@ -847,12 +739,7 @@ def test_repository_initialization_failure_never_silently_accepts_volatile_runs(
     monkeypatch.setattr(runs, "_agent_run_repository", None)
     monkeypatch.setattr(queue, "_task_execution_repository", None)
 
-    class BrokenStore:
-        def __init__(self):
-            raise OSError("database unavailable")
-
-    monkeypatch.setattr(runs, "SQLAlchemyAgentRunRepository", BrokenStore)
-    monkeypatch.setattr(queue, "SQLAlchemyTaskExecutionRepository", BrokenStore)
+    _break_storage(monkeypatch, runs, queue, "database unavailable")
     for _ in range(2):
         with pytest.raises(RuntimeError, match="durable AgentRun"):
             runs.get_agent_run_repository()
@@ -887,19 +774,12 @@ def test_explicit_rebinding_retires_disposed_queue_retained_by_failed_test(monke
 
 
 def test_memory_mode_is_explicit_development_only_and_shared_by_run_and_queue(monkeypatch):
-    import pytest
-
     from app.application.agent_orchestrator import run_repository as runs
     from app.application.agent_orchestrator import task_execution_repository as queue
 
     monkeypatch.setenv("XCAGI_AGENT_RUN_REQUIRE_DURABLE", "false")
 
-    class UnexpectedSQL:
-        def __init__(self):
-            raise OSError("offline development mode")
-
-    monkeypatch.setattr(runs, "SQLAlchemyAgentRunRepository", UnexpectedSQL)
-    monkeypatch.setattr(queue, "SQLAlchemyTaskExecutionRepository", UnexpectedSQL)
+    _break_storage(monkeypatch, runs, queue, "offline development mode")
     for environment in ("", "production", "prod", "staging", "development", "dev", "test"):
         monkeypatch.setenv("FHD_ENV", environment)
         monkeypatch.setattr(runs, "_agent_run_repository", None)
@@ -921,15 +801,11 @@ def test_memory_mode_is_explicit_development_only_and_shared_by_run_and_queue(mo
 
 
 @pytest.mark.parametrize("requested_by,priority", [("replacement", 1), ("", 999)])
-def test_duplicate_enqueue_preserves_live_claim(lifecycle_queue, requested_by, priority):
-    queue = lifecycle_queue
-    run = AgentRun(user_id="owner", message="original claimed work", status="queued")
-    queue.enqueue(run, requested_by="original", priority=100)
-    claim = queue.claim("worker", lease_seconds=60)
-    assert claim is not None
-    assert queue.mark_open_effect(
-        run.run_id, "original-effect", owner_id="worker", execution_count=claim.execution_count
+def test_duplicate_enqueue_preserves_live_claim(queue, requested_by, priority):
+    run, claim = _claimed(
+        queue, "original claimed work", lease_seconds=60, requested_by="original", priority=100
     )
+    assert _mark_effect(queue, run, claim, "worker", "original-effect")
     before = queue.get(run.run_id).to_dict()
     history = queue.lifecycle(run.run_id)
     assert queue.enqueue(run, requested_by=requested_by, priority=priority).to_dict() == before
@@ -957,24 +833,19 @@ def test_terminal_control_preserves_uncertainty_but_not_historical_wait(state):
             "unknown", "needs_verification"
         )
 
-def test_stale_sql_enqueue_cannot_overwrite_a_concurrent_worker_claim(tmp_path):
+def test_stale_sql_enqueue_cannot_overwrite_a_concurrent_worker_claim(sqlite_sessions):
     from app.db.models.agent import AgentTaskExecutionRecord
     from app.domain.task_lifecycle.control import TaskLifecycleError
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'enqueue-race.db'}")
-    factory = sessionmaker(bind=engine)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=sqlite_sessions)
     run = AgentRun(user_id="owner", message="original admission", status="queued")
     queue.enqueue(run, requested_by="original", priority=100)
-    try:
-        with factory() as stale:
-            observed = stale.get(AgentTaskExecutionRecord, run.run_id)
-            assert observed.state == "queued"
-            assert queue.claim("worker", lease_seconds=60) is not None
-            before = queue.get(run.run_id).to_dict()
-            with pytest.raises(TaskLifecycleError, match="执行队列已变化"):
-                queue.enqueue_in_session(stale, run, requested_by="other", priority=1)
-            stale.rollback()
-            assert queue.get(run.run_id).to_dict() == before
-    finally:
-        engine.dispose()
+    with sqlite_sessions() as stale:
+        observed = stale.get(AgentTaskExecutionRecord, run.run_id)
+        assert observed.state == "queued"
+        assert queue.claim("worker", lease_seconds=60) is not None
+        before = queue.get(run.run_id).to_dict()
+        with pytest.raises(TaskLifecycleError, match="执行队列已变化"):
+            queue.enqueue_in_session(stale, run, requested_by="other", priority=1)
+        stale.rollback()
+        assert queue.get(run.run_id).to_dict() == before

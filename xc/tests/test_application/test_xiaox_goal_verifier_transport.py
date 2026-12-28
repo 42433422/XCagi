@@ -35,14 +35,16 @@ def test_verification_collects_terminal_stream_without_replaying_request(verifie
     assert report["review"]["goals"][0]["status"] == "satisfied"
 
 
-def test_verification_truncated_stream_is_transport_error_not_acceptance(verifier):
+@pytest.mark.parametrize(
+    "kind", ["response.created", "response.search.completed", "response.failed", "response.completed"]
+)
+def test_verification_requires_matching_response_terminal(verifier, kind):
     complete = response(review(goal(), goal("再查询second", goal_id="second")))
-    started = {
-        "type": "response.created",
-        "sequence_number": 0,
-        "response": {**complete, "status": "in_progress"},
-    }
-    verifier.replies = [f"data: {json.dumps(started)}\n\n"]
+    if kind == "response.created":
+        complete["status"] = "in_progress"
+    event = {"type": kind, "sequence_number": 0, "response": complete}
+    frame = f"data: {json.dumps(event)}\n\n"
+    verifier.replies = [frame * 2 if kind == "response.completed" else frame]
     report = verifier.verify()
     assert not report["accepted"] and len(verifier.requests) == 1
     assert report["error_code"] == "goal_verification_transport_error"
@@ -422,7 +424,9 @@ def test_whole_batch_verdict_reuse_preserves_cost_and_goal_coverage(
             assert payload["source_batch"]  # A miss cannot widen into a single request.
 
 
-@pytest.mark.parametrize("change", ["unchanged", "version", "pending", "removed", "late_version"])
+@pytest.mark.parametrize(
+    "change", ["unchanged", "version", "pending", "removed", "late_version", "wrong_acceptance"]
+)
 def test_batched_goal_review_retains_exact_hierarchy_through_final_merge(verifier, change):
     from app.application.agent_runtime.verification_budget import JOB_KEY
     from app.domain.task_lifecycle.hierarchy import revise_hierarchy
@@ -499,6 +503,11 @@ def test_batched_goal_review_retains_exact_hierarchy_through_final_merge(verifie
         update_tree(pending=change == "pending")
     elif change == "removed":
         verifier.run.metadata.pop("runtime_hierarchy")
+    elif change == "wrong_acceptance":
+        partial = saved[-1]["reports"][0]["report"]
+        partial["accepted"] = not partial["accepted"]
+        partial.pop("report_digest")
+        partial["report_digest"] = canonical_digest(partial)
     restored = verifier.verify()
     assert len(verifier.requests) == 2, (
         "Completed batches cannot spend again or cover a different tree"

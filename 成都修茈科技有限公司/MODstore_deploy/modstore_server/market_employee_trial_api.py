@@ -165,7 +165,7 @@ async def employee_trial_chat(
     if not isinstance(pack, dict):
         raise HTTPException(404, "未找到可在线体验的 AI 员工")
 
-    manifest = pack["manifest"] if isinstance(pack.get("manifest"), dict) else {}
+    manifest = raw if isinstance(raw := pack.get("manifest"), dict) else {}
     name = str(row.name or pack.get("name") or pid).strip() or pid
     description = str(row.description or manifest.get("description") or "").strip()
     system_prompt = _trial_system_prompt(manifest, name, description)

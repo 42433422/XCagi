@@ -94,9 +94,16 @@ def finish_output_file(
     deadline = time.monotonic() + 2
     while not cancelled():
         try:
-            content = _read_artifact(path, max_bytes=condition["size_bytes"])
+            try:
+                content = _read_artifact(path, max_bytes=condition["size_bytes"])
+            except OSError as exc:
+                # Save As can hold the new file open exclusively. Only re-read the
+                # approved slot, never retry publication or issue another Enter.
+                if not isinstance(exc, FileNotFoundError) and getattr(exc, "winerror", None) not in (32, 33):
+                    raise
+                content = None
             if (
-                len(content) == condition["size_bytes"]
+                content is not None and len(content) == condition["size_bytes"]
                 and hashlib.sha256(content).hexdigest() == condition["sha256"]
             ):
                 artifact = store_scoped_run_file(content, name=condition["name"], context=context)
@@ -114,8 +121,6 @@ def finish_output_file(
                         "business_effect_verified": False,
                     },
                 }
-        except FileNotFoundError:
-            pass  # The native application may still be saving.
         except (PermissionError,) + RECOVERABLE_ERRORS:
             break
         remaining = deadline - time.monotonic()

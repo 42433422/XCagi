@@ -183,21 +183,21 @@ def local_dependency_block(
 def record_local_failures(run: AgentRun, plan: PlanGraph) -> set[str]:
     """Save failure facts for the same native decision owner, never start a model."""
     from app.application.agent_orchestrator.plan_revision import (
-        classify_local_failure,
+        classify_failures,
         failure_impact,
-        frozen_verified_results,
     )
 
     failures = [step for step in active_plan_steps(run) if step.status == "failed"]
     if not failures:
         return set()
     impact = failure_impact(plan, [step.node_id for step in failures])
+    results, preserved = classify_failures(run, failures)
     run.metadata["local_failure"] = {
         "protocol": "local_failure.v1",
         "plan_version": (run.metadata.get("plan_revision") or {}).get("version", 0),
-        "failures": [classify_local_failure(run, step).model_dump() for step in failures],
+        "failures": [result.model_dump() for result in results],
         "impact": impact.model_dump(),
-        "preserved_results": frozen_verified_results(run),
+        "preserved_results": preserved,
     }
     run.add_event(
         "plan.local_failure",

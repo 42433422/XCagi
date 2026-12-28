@@ -1079,16 +1079,22 @@ def test_memory_write_rejects_forged_owner_before_execution():
     assert client.post("/memory/v2/candidates", json=body).status_code == 401
 
 
-def test_numeric_username_cannot_select_another_canonical_owner(trusted_actor):
+@pytest.mark.parametrize("username", ["8", "８", "٨"])
+def test_numeric_username_cannot_select_another_canonical_owner(trusted_actor, username):
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.db.models.user import User
 
     actor = trusted_actor(user_id=7)
     with actor.factory.begin() as db:
-        db.get(User, 7).username = "8"
+        db.get(User, 7).username = username
     client = _client()
     client.headers.update(actor.headers)
-    assert client.get("/memory/v2", params={"user_id": "8"}).status_code == 403
-    assert client.get("/memory/v2", params={"user_id": "7"}).status_code == 200
+    assert client.get("/memory/v2", params={"user_id": username}).status_code == 403
+    for owner in ("7", " 7 "):
+        assert client.get("/memory/v2", params={"user_id": owner}).status_code == 200
+    for target in (username, " 7 "):
+        denied = actor_tool_denial("memory_v2", "propose_candidate", actor.context, {"userId": target})
+        assert denied["reason"] == "memory_owner_mismatch"
 
 
 @pytest.mark.parametrize("role", ["user", "admin"])

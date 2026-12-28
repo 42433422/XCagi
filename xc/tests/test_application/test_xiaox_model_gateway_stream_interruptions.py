@@ -76,7 +76,7 @@ def test_interrupted_stream_preserves_one_original_request(
     assert diagnostic["retryable"] is False
     if ending == "read_timeout":
         assert diagnostic["request_phase"] == "read"
-    assert post(client, stream=True).status_code == 409 and len(calls) == 1
+    provider.assert_replay_blocked(gateway, stream=True)
     assert not store.run.llm_calls and ledger.get_model_wallet("71")["balance_units"] == 68
 
 
@@ -115,7 +115,7 @@ def test_sse_heartbeat_after_event_id_preserves_terminal_receipt(
     if expected is None:
         assert frames[-1]["error"]["code"] == "model_event_sequence_invalid"
         assert row["state"] == "unknown" and not store.run.llm_calls
-        assert post(client, stream=True).status_code == 409 and len(calls) == 1
+        provider.assert_replay_blocked(gateway, stream=True)
         return
     assert [e["type"] for e in frames] == [e["type"] for e in events]
     assert [e.get("sequence_number") for e in frames] == expected
@@ -187,5 +187,5 @@ def test_json_read_timeout_after_accepted_headers_records_original_failure(gatew
     assert diagnostic["stream_end_reason"] == "read_timeout" and diagnostic["retryable"] is False
     assert diagnostic["request_phase"] == "read"
     assert diagnostic["recovery_action"] == "reconcile" and row["state"] == "unknown"
-    assert post(client).status_code == 409 and len(calls) == 1
+    provider.assert_replay_blocked(gateway)
     assert not store.run.llm_calls and ledger.get_model_wallet("71")["balance_units"] == 68

@@ -227,13 +227,7 @@ def execution_result_envelopes(
     Ordinary control replies may embed a separate unfinished workflow summary.
     Business rows in items/sheets are never interpreted as run states.
     """
-    rows = ResultEnvelopes(data, StepOutputs, bool(include_execution))
-    yield from rows
-    if rows.read_only_verdict and not include_execution:
-        # A parent's or child's explicit execution summary still owns any
-        # uncertain effects, even when the report itself claims a safe verdict.
-        if execution_result_outcome_unknown(data, include_execution=True):
-            yield {"requires_reconciliation": True}
+    yield from ResultEnvelopes(data, StepOutputs, bool(include_execution), reconcile=True)
 
 
 def execution_result_facts(

@@ -619,24 +619,6 @@ def _candidate_rows(rows: list[Any], projections: list[Any] | None = None) -> li
     return candidates
 
 
-def _ambiguous_field(params: Any, path: str) -> list[str | int]:
-    token = "{{" + path + "}}"
-
-    def walk(value: Any, destination: list[str | int]) -> list[str | int]:
-        if isinstance(value, dict):
-            children = ((str(k), v) for k, v in value.items())
-        elif isinstance(value, (list, tuple)):
-            children = enumerate(value)
-        else:
-            return destination if isinstance(value, str) and token in value else []
-        for key, child in children:
-            if found := walk(child, [*destination, key]):
-                return found
-        return []
-
-    return walk(params, [])
-
-
 def pause_for_ambiguous_target(
     run: AgentRun,
     step: AgentStep,

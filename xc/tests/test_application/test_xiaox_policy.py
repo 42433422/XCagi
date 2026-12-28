@@ -50,15 +50,20 @@ def test_unconfigured_fixed_executor_blocks_instead_of_selecting_retired_native(
         settings.require_qualified()
 
 
+def _deployment(tmp_path, monkeypatch, **options):
+    config = tmp_path / "runtime.json"
+    config.write_text(json.dumps(options))
+    monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
+    return config
+
+
 @pytest.mark.parametrize(
     "override", [{"engine": "native"}, {"surfaces": ["chat"]}, {"surfaces": []}]
 )
 def test_deployment_cannot_reenable_retired_loops_or_split_entrypoints(
     tmp_path, monkeypatch, override
 ):
-    config = tmp_path / "runtime.json"
-    config.write_text(json.dumps(override))
-    monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
+    _deployment(tmp_path, monkeypatch, **override)
     with pytest.raises(RuntimePolicyError):
         runtime_settings()
 
@@ -307,27 +312,12 @@ def test_host_configuration_binds_request_alias_to_one_qualified_model(
     route = _route(response_model="model-snapshot", gateway_kind=gateway_kind)
     certificate = tmp_path / "qualification.json"
     certificate.write_text(json.dumps(synthetic_qualification(route, tmp_path)))
-    config = tmp_path / "runtime.json"
-    config.write_text(
-        json.dumps(
-            {
-                "route": {
-                    "base_url": route.base_url,
-                    "model": route.model,
-                    "response_model": route.response_model,
-                    "failover_policy": "disabled",
-                    "gateway_kind": gateway_kind,
-                    "provider_id": route.provider_id,
-                    "upstream_vendor": route.upstream_vendor,
-                    "context_window": route.context_window,
-                    "max_output_tokens": route.max_output_tokens,
-                },
-                "runtime_root": str(tmp_path),
-                "qualification_file": str(certificate),
-            }
-        )
-    )
-    monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
+    keys = ("base_url", "model", "response_model", "provider_id", "upstream_vendor",
+            "context_window", "max_output_tokens")
+    binding = {key: getattr(route, key) for key in keys}
+    binding.update(failover_policy="disabled", gateway_kind=gateway_kind)
+    _deployment(tmp_path, monkeypatch, runtime_root=str(tmp_path),
+                qualification_file=str(certificate), route=binding)
     assert runtime_settings().require_qualified() == route
     for changed in (
         replace(route, response_model="another-snapshot"),
@@ -403,23 +393,17 @@ def test_account_route_requires_request_scoped_credentials(override):
 def test_legacy_deployment_label_selects_same_executor_without_rewriting(
     tmp_path, monkeypatch, engine
 ):
-    from dataclasses import asdict
-
     root = tmp_path / "codex-runtime"
     root.mkdir()
-    config = tmp_path / "runtime.json"
-    config.write_text(
-        json.dumps(
-            {
-                "engine": engine,
-                "route": asdict(_route()),
-                "runtime_root": str(root),
-                "qualification_file": str(root / "qualification.json"),
-            }
-        )
+    config = _deployment(
+        tmp_path,
+        monkeypatch,
+        engine=engine,
+        route=asdict(_route()),
+        runtime_root=str(root),
+        qualification_file=str(root / "qualification.json"),
     )
     original = config.read_bytes()
-    monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
     settings = runtime_settings()
     assert settings.engine == "xiaox"
     assert settings.route == _route()
@@ -441,24 +425,17 @@ def test_explicit_fallback_config_binds_order_and_checks_every_route(tmp_path, m
     primary, first, second = (
         _qualified_settings(tmp_path, model) for model in ("primary", "first", "second")
     )
-    config = tmp_path / "runtime.json"
-    config.write_text(
-        json.dumps(
-            {
-                "runtime_root": str(tmp_path),
-                "route": asdict(primary.route),
-                "qualification_file": str(primary.qualification_file),
-                "authorized_fallbacks": [
-                    {
-                        "route": asdict(item.route),
-                        "qualification_file": str(item.qualification_file),
-                    }
-                    for item in (first, second)
-                ],
-            }
-        )
+
+    def entry(item):
+        return {"route": asdict(item.route), "qualification_file": str(item.qualification_file)}
+
+    _deployment(
+        tmp_path,
+        monkeypatch,
+        runtime_root=str(tmp_path),
+        **entry(primary),
+        authorized_fallbacks=[entry(first), entry(second)],
     )
-    monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
     settings = runtime_settings()
     assert settings.qualified_routes() == (primary.route, first.route, second.route)
     assert settings.authorized_route_identities() == [
@@ -561,16 +538,27 @@ def test_deployment_fallbacks_must_be_explicit_bounded_certificates(tmp_path, mo
         candidate.pop("qualification_file")
     else:
         candidate["qualification_file"] = str(tmp_path.parent / "outside.json")
-    config = tmp_path / "runtime.json"
-    config.write_text(
-        json.dumps(
-            {
-                "route": asdict(_route()),
-                "runtime_root": str(tmp_path),
-                "authorized_fallbacks": fallbacks,
-            }
-        )
+    _deployment(
+        tmp_path,
+        monkeypatch,
+        route=asdict(_route()),
+        runtime_root=str(tmp_path),
+        authorized_fallbacks=fallbacks,
     )
-    monkeypatch.setenv("XCAGI_AGENT_RUNTIME_CONFIG", str(config))
     with pytest.raises(RuntimePolicyError):
         runtime_settings()
+
+
+def test_qualification_cannot_cross_executors_or_relabel_its_evidence(tmp_path):
+    route = _route()
+    path = tmp_path / "qualification.json"
+    settings = RuntimeSettings(route=route, qualification_file=path)
+    cli = replace(settings, codex_bin="/managed/cli")
+    receipt = synthetic_qualification(route, tmp_path, native=False)
+    path.write_text(json.dumps(receipt))
+    assert cli.require_qualified() == route
+    with pytest.raises(RuntimePolicyError):
+        settings.require_qualified()
+    path.write_text(json.dumps({**receipt, "runtime_transport": settings.runtime_transport}))
+    with pytest.raises(RuntimePolicyError, match="evidence binding"):
+        settings.require_qualified()

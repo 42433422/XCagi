@@ -21,7 +21,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.table import Table, TableColumn, TableFormula
 
-from app.application.agent_orchestrator import workbook_recalculation as recalc
+import app.application.agent_orchestrator.workbook_recalculation as recalc
 
 _REAL_ENGINE = recalc._engine_path()
 _REQUIRES_ENGINE = pytest.mark.skipif(
@@ -232,7 +232,7 @@ def test_lowercase_expectation_reaches_engine_without_rewriting_frozen_plan(tmp_
 
 
 def test_unavailable_resource_limits_never_launch_engine(tmp_path, monkeypatch):
-    from app.application.employee_runtime import continuity_tool_wait as process_runtime
+    import app.application.employee_runtime.continuity_tool_wait as process_runtime
 
     monkeypatch.setattr(recalc, "_engine_path", lambda: sys.executable)
     monkeypatch.setattr(process_runtime.shutil, "which", lambda _: None)

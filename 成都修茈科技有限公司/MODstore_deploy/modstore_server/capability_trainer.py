@@ -32,7 +32,8 @@ from modstore_server.retort_experiment_surfaces import (
 
 DEFAULT_MIN_COUNT = 2
 DEFAULT_DAYS = 14
-PROMPTFOO_VERSION = "0.126.0"
+# The server image has no Node workspace. CI checks this pin against the trainer lock.
+PROMPTFOO_VERSION = "0.128.0"
 _CORPUS_SCHEMA = "xcagi.capability-training.corpus.encrypted/v1"
 STRUCTURED_SURFACES = {"workflow_nl_prompt", "rag_context_prompt"}
 _RUBRIC = (

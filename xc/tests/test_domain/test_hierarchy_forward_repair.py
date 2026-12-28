@@ -125,6 +125,10 @@ def rejects(code, operation):
     assert error.value.code == code
 
 
+def reject_call(code, plan, calls, node_id):
+    rejects(code, lambda: validate_hierarchy_call(plan, calls, node_id=node_id, **CAPABILITY))
+
+
 def test_v1_proposal_omits_empty_extension_and_old_nodes_remain_byte_equivalent():
     previous = original()
     proposal = copy.deepcopy(previous["revisions"][0]["proposal"])
@@ -160,14 +164,8 @@ def test_repair_redirects_dependencies_without_changing_failed_source_fact():
     assert snapshot["active_leaf_node_ids"] == ["readback", "repair"]
     assert snapshot["completed"] is False
     assert snapshot["original_goal_verification_required"] is True
-    rejects(
-        "hierarchy_replaced_node",
-        lambda: validate_hierarchy_call(current, calls, node_id="write", **CAPABILITY),
-    )
-    rejects(
-        "hierarchy_dependency_pending",
-        lambda: validate_hierarchy_call(current, calls, node_id="readback", **CAPABILITY),
-    )
+    reject_call("hierarchy_replaced_node", current, calls, "write")
+    reject_call("hierarchy_dependency_pending", current, calls, "readback")
 
 
 def test_verified_replacement_unlocks_consumer_but_never_forges_old_success():
@@ -271,6 +269,16 @@ def test_no_effect_proof_must_be_definitive_consistent_and_bound(change):
     rejects("hierarchy_replacement_unsafe", lambda: repair(original(), {"original_call": call}))
 
 
+def test_equal_aliases_cannot_hide_numeric_substitutions_in_no_effect_proof():
+    first = failed_call()
+    flag, execution = failed_call(), failed_call()
+    flag["receipt"]["definitive_failure"] = 1
+    execution["receipt"]["execution"]["committed"] = 0
+    for alias in (failed_call(version=True), flag, execution):
+        assert first == alias
+        rejects("hierarchy_replacement_unsafe", lambda alias=alias: repair(original(), {"a": first, "b": alias}))
+
+
 def test_missing_or_conflicting_alias_evidence_cannot_authorize_repair():
     previous, first = original(), failed_call()
     rejects("hierarchy_replacement_unsafe", lambda: repair(previous, {}))
@@ -335,10 +343,7 @@ def test_source_unknown_after_repair_fails_closed_in_snapshot_and_new_admission(
     current = repair(original(), calls)
     calls["original_call"]["receipt"]["reconciliation_required"] = True
     rejects("hierarchy_replacement_unsafe", lambda: hierarchy_snapshot(current, calls))
-    rejects(
-        "hierarchy_replacement_unsafe",
-        lambda: validate_hierarchy_call(current, calls, node_id="repair", **CAPABILITY),
-    )
+    reject_call("hierarchy_replacement_unsafe", current, calls, "repair")
 
 
 def test_persisted_replacement_cycle_is_rejected_before_snapshot_resolution():

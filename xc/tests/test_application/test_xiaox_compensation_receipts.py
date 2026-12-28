@@ -12,11 +12,23 @@ from app.infrastructure.xiaox.receipts import read_call_receipt
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_plan_revisions import _failed_native_child
 from tests.test_application.test_xiaox_tools import (
-    _invoke,
+    _action_args,
+    _execute,
     bind_official_customers,
     official_customers_output,
 )
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
+
+
+def _compensate(setup, child, keyword="readback"):
+    return execute_authorized_compensation(
+        setup.bridge.orchestrator,
+        child,
+        "customers",
+        "query",
+        {"keyword": keyword},
+        runtime_context=child.metadata["runtime_context"],
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -51,14 +63,7 @@ def test_registered_compensation_step_does_not_invalidate_original_call_shape(
     original_calls = [call.to_dict() for call in child.tool_calls]
     # Exercise the real host compensation admission/StepExecution/SQL boundary
     # with a safe readback action. This does not claim a business undo occurred.
-    execute_authorized_compensation(
-        setup.bridge.orchestrator,
-        child,
-        "customers",
-        "query",
-        {"keyword": "compensation-readback"},
-        runtime_context=child.metadata["runtime_context"],
-    )
+    _compensate(setup, child, "compensation-readback")
     stored = setup.store.repository.get(child.run_id)
     assert len(stored.tool_calls) == len(original_calls) + 1
     assert [call.to_dict() for call in stored.tool_calls[:-1]] == original_calls
@@ -76,14 +81,7 @@ def test_forged_or_unbound_compensation_cannot_be_removed_from_original_plan_sha
 ):
     setup = bridge_setup
     child, _, _, _ = _failed_native_child(setup, monkeypatch)
-    execute_authorized_compensation(
-        setup.bridge.orchestrator,
-        child,
-        "customers",
-        "query",
-        {"keyword": "readback"},
-        runtime_context=child.metadata["runtime_context"],
-    )
+    _compensate(setup, child)
     observed = setup.store.repository.get(child.run_id)
     compensation = observed.steps[-1]
     if defect in {"prefix", "model_metadata"}:
@@ -121,26 +119,14 @@ def test_unverified_host_compensation_cannot_complete_the_original_goal(
             setup.actor, params.get("keyword", "")
         ),
     )
-    original = _invoke(
-        setup.bridge,
-        setup.grant.mcp_token,
-        "execute_action",
-        {"call_id": "original", "tool_id": "customers", "action": "query", "params": {}},
-    )
+    original = _execute(setup, _action_args("customers", "query", {}), call_id="original")
     assert original["verified"] is True
     child = setup.store.repository.get(original["run_id"])
     if pending:
         monkeypatch.setattr(
             setup.bridge.orchestrator, "_execute_step", lambda *args, **kwargs: None
         )
-    result = execute_authorized_compensation(
-        setup.bridge.orchestrator,
-        child,
-        "customers",
-        "query",
-        {"keyword": "readback"},
-        runtime_context=child.metadata["runtime_context"],
-    )
+    result = _compensate(setup, child)
     # A non-failed original task cannot admit a new undo, so the completed
     # receipt keeps its original independently verified status.
     assert result["success"] is False
@@ -156,14 +142,7 @@ def test_admitted_compensation_survives_revision_and_original_dispatcher_resume(
 ):
     setup = bridge_setup
     child, arguments, dispatched, _ = _failed_native_child(setup, monkeypatch)
-    execute_authorized_compensation(
-        setup.bridge.orchestrator,
-        child,
-        "customers",
-        "query",
-        {"keyword": "readback"},
-        runtime_context=child.metadata["runtime_context"],
-    )
+    _compensate(setup, child)
     original_calls = [
         call.to_dict() for call in setup.store.repository.get(child.run_id).tool_calls
     ]

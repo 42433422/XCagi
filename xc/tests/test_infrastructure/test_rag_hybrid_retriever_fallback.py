@@ -9,15 +9,11 @@ Covers:
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
-import pytest
-
 from app.infrastructure.rag.hybrid_retriever import (
     BM25,
     RetrievedChunk,
 )
-from app.utils.operational_errors import BOUNDARY_ERRORS
+from app.infrastructure.rag.rag_service import RagService
 
 
 class TestBM25:
@@ -58,14 +54,6 @@ class TestHybridRetriever:
         retriever.index([RetrievedChunk(text="宗南产品蓝色油漆", score=0)])
         assert retriever.retrieve("xyz123") == []
 
-    def test_hybrid_retriever_importable(self) -> None:
-        try:
-            from app.infrastructure.rag.hybrid_retriever import HybridRetriever
-
-            assert HybridRetriever is not None
-        except ImportError:
-            pytest.skip("HybridRetriever not importable in this env")
-
     def test_retrieved_chunk_dataclass(self) -> None:
         chunk = RetrievedChunk(text="hello", score=0.5)
         assert chunk.text == "hello"
@@ -73,26 +61,13 @@ class TestHybridRetriever:
         assert chunk.source == "hybrid"
 
     def test_citation_tracker_importable(self) -> None:
-        try:
-            from app.infrastructure.rag.citation_tracker import CitationTracker
+        from app.infrastructure.rag.citation_tracker import CitationTracker
 
-            t = CitationTracker(retrieved_chunks=[])
-            assert t is not None
-        except ImportError:
-            pytest.skip("CitationTracker not importable")
+        assert CitationTracker(retrieved_chunks=[]) is not None
 
 
-class TestRagServiceFallback:
-    def test_query_returns_empty_on_unavailable(self) -> None:
-        try:
-            from app.infrastructure.rag.rag_service import RAGService
-        except ImportError:
-            pytest.skip("RAGService not importable")
-        svc = RAGService()
-        with patch.object(svc, "_vector_store", None), patch.object(svc, "_bm25", None):
-            # Should not raise; returns empty context or similar
-            try:
-                out = svc.query("hello")
-                assert out is not None
-            except BOUNDARY_ERRORS:
-                pass  # acceptable: missing backend
+def test_empty_retrieval_never_supplies_unrelated_context():
+    reply = RagService(embedder=None).answer(
+        user_message="xyz123", knowledge_text="退款政策", llm_call=lambda question, context: (question, context)
+    )
+    assert reply == {"answer": ("xyz123", ""), "citations": [], "chunks": [], "raw": ""}

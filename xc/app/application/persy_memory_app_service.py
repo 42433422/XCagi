@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
-from xcagi_core import rank_recall
+from xcagi_core import persy_projection, rank_recall
 
 from app.application.dataset_rag_app_service import (
     DATASET_READ_PERMISSION,
@@ -20,6 +20,8 @@ from app.application.dataset_rag_app_service import (
 from app.application.persy_memory_graph import PersyMemoryGraphMixin
 from app.application.persy_memory_utils import (
     AUTO_REVIEW_SCOPES,
+    PERSY_MEMORY_ACTIVE,
+    PERSY_MEMORY_PENDING,
     _memory_access,
     _memory_owner_id,
     _memory_owners,
@@ -28,16 +30,8 @@ from app.application.persy_memory_utils import (
     _scope_denied,
     _utc_now_iso,
     extract_explicit_memories,
-    review_explicit_capture,
-)
-from app.application.persy_memory_utils import (
-    PERSY_MEMORY_ACTIVE as PERSY_MEMORY_ACTIVE,
-)
-from app.application.persy_memory_utils import (
-    PERSY_MEMORY_PENDING as PERSY_MEMORY_PENDING,
-)
-from app.application.persy_memory_utils import (
     merge_memory_graph as merge_memory_graph,
+    review_explicit_capture,
 )
 from app.application.user_memory.relation_retrieval import (
     memory_bytes,
@@ -57,10 +51,24 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
+_LISTABLE_STATUSES = {PERSY_MEMORY_PENDING, PERSY_MEMORY_ACTIVE, "rejected", "deleted"}
 _SENSITIVE_PATTERN = re.compile(
     r"(?:password|passcode|api[_ -]?key|access[_ -]?token|secret|验证码|密码|密钥)",
     re.I,
 )
+
+
+def _enabled(name: str) -> bool:
+    return (os.environ.get(name) or "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _listed_rows(result: dict[str, Any]) -> list:
+    rows = result.get("memories")
+    return rows if isinstance(rows, list) else []
+
+
+def _invalid_query(code: str, message: str) -> dict[str, Any]:
+    return {"success": False, "message": message, "error_code": code, "memories": [], "chunks": []}
 
 
 class PersyMemoryApplicationService(PersyMemoryGraphMixin):
@@ -194,12 +202,9 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             tenant_id=str(context.get("tenant_id") or ""),
             mod_id=str(context.get("mod_id") or context.get("active_mod_id") or ""),
         )
-        scope = (
-            "global_preference"
-            if context.get("persy_memory_scope") == "global_preference"
-            else "user"
-        )
-        if scope == "global_preference":
+        scope = "user"
+        if context.get("persy_memory_scope") == "global_preference":
+            scope = "global_preference"
             owner_id = _memory_owner_id(access, scope)
         return self._capture_for_owner(
             owner_id=owner_id,
@@ -210,15 +215,6 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             session_id=str(context.get("session_id") or context.get("conversation_id") or ""),
             source=source,
         )
-
-    @staticmethod
-    def _auto_review_enabled() -> bool:
-        return (os.environ.get("XCAGI_MEMORY_AUTO_REVIEW") or "1").strip().lower() not in {
-            "0",
-            "false",
-            "off",
-            "no",
-        }
 
     def _historical_proof(
         self,
@@ -244,14 +240,13 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             excerpt = str(evidence.get("user_excerpt") or "")
             if not session or review_explicit_capture(record, excerpt, scope) is None:
                 continue
-            key = conversation_key(
-                {
-                    "actor_id": access.actor_id,
-                    "tenant_id": access.tenant_id,
-                    "mod_id": access.mod_id,
-                    "session_id": session,
-                }
-            )
+            origin = {
+                "actor_id": access.actor_id,
+                "tenant_id": access.tenant_id,
+                "mod_id": access.mod_id,
+                "session_id": session,
+            }
+            key = conversation_key(origin)
             if not key:
                 continue
             if session not in sessions:
@@ -276,10 +271,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                     continue
                 return {
                     "scope": scope,
-                    "actor_id": access.actor_id,
-                    "tenant_id": access.tenant_id,
-                    "mod_id": access.mod_id,
-                    "session_id": session,
+                    **origin,
                     "user_excerpt": excerpt,
                     "message_id": str(row[0]),
                     "conversation_key": key,
@@ -297,7 +289,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         owner = _memory_owner_id(access, scope)
         if not owner:
             return _scope_denied()
-        if scope not in AUTO_REVIEW_SCOPES or not self._auto_review_enabled():
+        if scope not in AUTO_REVIEW_SCOPES or not _enabled("XCAGI_MEMORY_AUTO_REVIEW"):
             return {"success": True, "enabled": False, "examined": 0, "activated": 0}
         rows = sorted(
             (
@@ -314,35 +306,25 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         activated = 0
         for row in selected:
             memory_id = str(row["memory_id"])
+            outcome: dict[str, Any] = {
+                "memory_id": memory_id, "status": "pending", "reason": "source_not_verified"
+            }
             try:
                 proof = self._historical_proof(access, scope, row, sessions)
-                if proof is None:
-                    results.append(
-                        {
-                            "memory_id": memory_id,
-                            "status": "pending",
-                            "reason": "source_not_verified",
-                        }
+                if proof is not None:
+                    result = self.memory_service.auto_review_pending_memory(
+                        owner, memory_id, expected_revision=int(row.get("revision") or 1), proof=proof
                     )
-                    continue
-                result = self.memory_service.auto_review_pending_memory(
-                    owner, memory_id, expected_revision=int(row.get("revision") or 1), proof=proof
-                )
-                state = str(result.get("review_status") or "pending")
-                activated += int(state == "active")
-                results.append(
-                    {
-                        "memory_id": memory_id,
-                        "status": state,
-                        "reason": result.get("reason"),
-                        "projection": result.get("projection"),
-                    }
-                )
+                    outcome.update(
+                        status=str(result.get("review_status") or "pending"),
+                        reason=result.get("reason"),
+                        projection=result.get("projection"),
+                    )
+                    activated += int(outcome["status"] == "active")
             except RECOVERABLE_ERRORS:
                 logger.warning("Historical memory review requires retry", exc_info=True)
-                results.append(
-                    {"memory_id": memory_id, "status": "pending", "reason": "retry_required"}
-                )
+                outcome["reason"] = "retry_required"
+            results.append(outcome)
         return {
             "success": True,
             "enabled": True,
@@ -396,16 +378,12 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         source: str,
     ) -> dict[str, Any]:
         message = str(user_message or "").strip()
-        if (os.environ.get("XCAGI_MEMORY_CAPTURE") or "1").strip().lower() in {
-            "0",
-            "false",
-            "off",
-            "no",
-        }:
-            return {"success": True, "created_count": 0, "candidates": []}
-        auto_review = normalized_scope in AUTO_REVIEW_SCOPES and self._auto_review_enabled()
-        if not message or _SENSITIVE_PATTERN.search(message) or redact_text(message) != message:
-            return {"success": True, "created_count": 0, "candidates": []}
+        empty = {"success": True, "created_count": 0, "candidates": []}
+        if not _enabled("XCAGI_MEMORY_CAPTURE") or not message:
+            return empty
+        auto_review = normalized_scope in AUTO_REVIEW_SCOPES and _enabled("XCAGI_MEMORY_AUTO_REVIEW")
+        if _SENSITIVE_PATTERN.search(message) or redact_text(message) != message:
+            return empty
         candidates = None
         from app.infrastructure.memory.mem0_backend import get_long_term_memory
 
@@ -440,12 +418,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 logger.warning("Historical memory review deferred", exc_info=True)
                 history_review = {"status": "retry_required"}
         if not candidates:
-            return {
-                "success": True,
-                "created_count": 0,
-                "candidates": [],
-                "history_review": history_review,
-            }
+            return {**empty, "history_review": history_review}
 
         captured: list[dict[str, Any]] = []
         failures: list[str] = []
@@ -508,12 +481,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         if isinstance(access, dict):
             return access
         requested_status = str(status or "").strip().lower()
-        if requested_status and requested_status not in {
-            "pending",
-            "active",
-            "rejected",
-            "deleted",
-        }:
+        if requested_status and requested_status not in _LISTABLE_STATUSES:
             return {
                 "success": False,
                 "message": f"unsupported memory status: {requested_status}",
@@ -587,11 +555,8 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             listed = self.list_memories(access_context=list_access, status=status, limit=1000)
             if not listed.get("success"):
                 return {**listed, "deleted_memories": 0}
-            listed_memories = listed.get("memories")
             rows.extend(
-                row
-                for row in (listed_memories if isinstance(listed_memories, list) else [])
-                if isinstance(row, dict) and row.get("status") == status
+                row for row in _listed_rows(listed) if isinstance(row, dict) and row.get("status") == status
             )
         deleted = 0
         for row in rows:
@@ -629,13 +594,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             return {**access, "memories": [], "chunks": []}
         query_text = str(query or "").strip()
         if not query_text:
-            return {
-                "success": False,
-                "message": "query is required",
-                "error_code": "persy_memory_query_required",
-                "memories": [],
-                "chunks": [],
-            }
+            return _invalid_query("persy_memory_query_required", "query is required")
         instant = None
         if as_of is not None:
             try:
@@ -643,25 +602,17 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 if instant > datetime.now(UTC):
                     raise ValueError("future as_of")
             except ValueError:
-                return {
-                    "success": False,
-                    "error_code": "persy_memory_invalid_as_of",
-                    "message": "as_of requires a non-future ISO timestamp with UTC offset",
-                    "memories": [],
-                    "chunks": [],
-                }
+                return _invalid_query(
+                    "persy_memory_invalid_as_of", "as_of requires a non-future ISO timestamp with UTC offset"
+                )
         business_time = None
         if effective_at is not None:
             try:
                 business_time = parse_as_of(effective_at)
             except ValueError:
-                return {
-                    "success": False,
-                    "error_code": "persy_memory_invalid_effective_at",
-                    "message": "effective_at requires an ISO timestamp with UTC offset",
-                    "memories": [],
-                    "chunks": [],
-                }
+                return _invalid_query(
+                    "persy_memory_invalid_effective_at", "effective_at requires an ISO timestamp with UTC offset"
+                )
         review_only = instant is not None or business_time is not None
         # Pending, revoked and blocked records never supply recall facts.
         listed = self.list_memories(
@@ -669,12 +620,8 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         )
         if not listed.get("success"):
             return {**listed, "memories": [], "chunks": []}
-        listed_memories = listed.get("memories")
-        rows = [
-            row
-            for row in (listed_memories if isinstance(listed_memories, list) else [])
-            if is_recallable_memory(row)
-        ]
+        listed_memories = _listed_rows(listed)
+        rows = [row for row in listed_memories if is_recallable_memory(row)]
         original_revisions = {record_key(row): row.get("revision") for row in rows}
         unavailable = 0
         if instant is not None:
@@ -730,14 +677,10 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             latest = {record_key(row): row.get("revision") for row in fresh_rows}
 
             def unchanged(row: dict[str, Any]) -> bool:
-                keys = [record_key(row)]
-                keys.extend(
-                    (str(step["scope"]), str(step["memory_id"]))
-                    for step in paths.get(record_key(row), [])
-                )
-                return all(
-                    key in latest and latest[key] == original_revisions.get(key) for key in keys
-                )
+                key = record_key(row)
+                chain = [key]
+                chain.extend((str(s["scope"]), str(s["memory_id"])) for s in paths.get(key, ()))
+                return all(k in latest and latest[k] == original_revisions.get(k) for k in chain)
 
             checked = [(score, row) for score, row in selected if unchanged(row)]
             dropped = len(selected) - len(checked)
@@ -766,57 +709,21 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 if safe_row is not None:
                     verified.append((score, safe_row))
             selected = verified
-        if not review_only and reinforce and selected:
-            with self._lock:
-                for _score, row in selected:
-                    owner_id = _memory_owner_id(access, str(row.get("scope") or "user"))
-                    self.memory_service.record_memory_recall(
-                        owner_id,
-                        str(row.get("memory_id") or ""),
-                    )
-
-        memories: list[dict[str, Any]] = []
-        chunks: list[dict[str, Any]] = []
+        # Resolve each owner once, after the revision and ERP fences. A historical
+        # view neither reinforces the current record nor emits planner evidence.
+        owners: dict[str, str] = {}
+        hits = []
         for score, row in selected:
-            public = dict(row)
-            public["score"] = score
-            if paths.get(record_key(row)):
-                public["relation_path"] = paths[record_key(row)]
-            if review_only:
-                # Historical or business-time views are for explicit review, not tool authority.
-                public["eligible_for_planner"] = False
-                public["historical"] = True
-            memories.append(public)
-            if review_only:
-                continue
-            chunks.append(
-                {
-                    "text": str(public.get("statement") or ""),
-                    "source": "对话记忆",
-                    "score": score,
-                    "metadata": {
-                        "memory_id": public.get("memory_id"),
-                        "memory_type": public.get("memory_type"),
-                        "scope": public.get("scope"),
-                        "status": public.get("status"),
-                        "eligible_for_planner": public.get("eligible_for_planner"),
-                        "source_policy": public.get("source_policy"),
-                        "source_memory_id": public.get("memory_id"),
-                        "source_revision": public.get("revision"),
-                        "source_owner_id": _memory_owner_id(
-                            access, str(public.get("scope") or "user")
-                        ),
-                        "source": "对话记忆",
-                        "updated_at": public.get("updated_at"),
-                        "relation_path": public.get("relation_path", []),
-                        **(
-                            {"erp_fact_verification": public["erp_fact_verification"]}
-                            if public.get("erp_fact_verification")
-                            else {}
-                        ),
-                    },
-                }
-            )
+            scope = str(row.get("scope") or "user")
+            if not review_only and scope not in owners:
+                owners[scope] = _memory_owner_id(access, scope)
+            owner = "" if review_only else owners[scope]
+            hits.append((score, row, paths.get(record_key(row)), owner))
+        if not review_only and reinforce and hits:
+            with self._lock:
+                for _, row, _, owner in hits:
+                    self.memory_service.record_memory_recall(owner, str(row.get("memory_id") or ""))
+        memories, chunks = persy_projection(hits, review_only) if hits else ([], [])
         return {
             "success": True,
             "query": query_text,
@@ -839,7 +746,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 and dropped == 0
                 and erp_revalidation_dropped == 0
                 and int((listed.get("summary") or {}).get("total") or 0)
-                <= len(listed_memories or [])
+                <= len(listed.get("memories") or [])
             ),
             "relation_traversal_truncated": traversal_truncated,
         }

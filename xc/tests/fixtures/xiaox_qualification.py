@@ -8,7 +8,9 @@ import uuid
 from pathlib import Path
 
 from app.infrastructure.xiaox.policy import (
+    CLI_TRANSPORT,
     CODEX_VERSION,
+    NATIVE_TRANSPORT,
     QUALIFICATION_CHECKS,
     ModelRoute,
     qualification_host_identity,
@@ -16,11 +18,12 @@ from app.infrastructure.xiaox.policy import (
 
 
 def synthetic_qualification(
-    route: ModelRoute, directory: Path, *, checks: dict | None = None
+    route: ModelRoute, directory: Path, *, checks: dict | None = None, native: bool = True
 ) -> dict:
     binding = {
         "route_identity": route.identity,
         "codex_version": CODEX_VERSION,
+        "runtime_transport": NATIVE_TRANSPORT if native else CLI_TRANSPORT,
         "host_identity": qualification_host_identity(),
         "checks": dict.fromkeys(QUALIFICATION_CHECKS, "PASS") if checks is None else dict(checks),
     }

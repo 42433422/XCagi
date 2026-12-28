@@ -13,7 +13,13 @@ import re
 from dataclasses import replace
 from typing import Any, TypeGuard
 
-from xcagi_core import recovery_baseline, recovery_lineage, recovery_rank
+from xcagi_core import (
+    recovery_baseline,
+    recovery_decision,
+    recovery_evidence,
+    recovery_lineage,
+    recovery_rank,
+)
 
 from app.application.agent_orchestrator.redecomposition import (
     RedecompositionBlocked,
@@ -50,6 +56,7 @@ _ADOPTION = ("candidate_id", "policy_version", "source_run_id", "strategy_digest
 _WITHDRAWAL = (*_ADOPTION, "basis_digest")
 _PROMOTION = (*_WITHDRAWAL, "evaluation_digest")
 _FAILED = {"failed", "timed_out", "rejected", "cancelled"}
+_SETTLED = _FAILED | {"completed", "blocked", "unknown"}
 
 
 def _scope(run: AgentRun) -> tuple[str, str, str]:
@@ -523,102 +530,54 @@ def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
     return False
 
 
-def _adverse(
-    source: AgentRun,
-    sample: dict[str, Any],
-    rows: list[AgentRun],
-    samples: dict[str, dict[str, Any]],
-    repository: AgentRunRepository | None = None,
-) -> str:
-    from app.infrastructure.xiaox.receipts import _pending_step
+def _adverse(adopted, strategy_digest, samples, repository) -> str:
+    for run, version in adopted:
+        history = next((row for row in _history(run) if row.get("version") == version), None)
+        # A changed plan or missing proof cannot erase the original adoption.
+        if (
+            history is None
+            or (actual := _method_at(run, history)) is None
+            or canonical_hash(actual) != strategy_digest
+            or _uncertain(run)
+            or _stopped_unknown_result(repository, run)
+            or _adopted_outcome_unverified(run, history)
+        ):
+            return run.run_id
+        observed = samples.get(run.run_id)
+        if run.status not in _SETTLED or (observed is not None and observed["success"] is True):
+            continue
+        if run.status == "blocked":
+            from app.infrastructure.xiaox.receipts import _pending_step
 
-    candidate_id = sample["candidate"]["candidate_id"]
-    promotion = _promotion(source, candidate_id)
-    if not promotion:
-        return ""
-    for run in rows:
-        adopted = [
-            event.data
-            for event in run.events
-            if event.event_type == "recovery.strategy_adopted"
-            and event.data.get("source_run_id") == source.run_id
-            and event.data.get("candidate_id") == candidate_id
-            and event.data.get("policy_version") == promotion.get("policy_version")
-            and event.data.get("strategy_digest") == sample["strategy_digest"]
-        ]
-        for event in adopted:
-            history = next(
-                (row for row in _history(run) if row.get("version") == event.get("plan_version")),
-                None,
-            )
-            if history is None:
-                return run.run_id
-            actual = _method_at(run, history)
-            if actual is None or canonical_hash(actual) != sample["strategy_digest"]:
-                # This original adoption was already matched to the policy.
-                # Missing or changed subsequent evidence is uncertainty, never
-                # permission to pretend the adopted execution did not happen.
-                return run.run_id
-            observed = samples.get(run.run_id)
-            if (
-                _uncertain(run)
-                or _stopped_unknown_result(repository, run)
-                or _adopted_outcome_unverified(run, history)
+            # A bound pending receipt is neither a failed nor a successful sample.
+            identities = _replacement_ids(history)
+            if any(
+                _pending_step(run, step, latest_step_call(run, step))
+                for step in run.steps if step.node_id in identities
             ):
-                return run.run_id
-            if run.status in _FAILED | {"completed", "blocked", "unknown"} and (
-                observed is None or observed["success"] is not True
-            ):
-                identities = _replacement_ids(history)
-                if run.status == "blocked" and any(
-                    _pending_step(run, step, latest_step_call(run, step))
-                    for step in run.steps
-                    if step.node_id in identities
-                ):
-                    # The original receipt gate independently binds this parked
-                    # readback. It is neither a failed nor a successful sample.
-                    continue
-                return run.run_id
+                continue
+        return run.run_id
     return ""
-
-
-def _invalidated(sample: dict[str, Any], rows: list[AgentRun]) -> bool:
-    return any(
-        event.event_type == "recovery.strategy_withdrawn"
-        and event.data.get("strategy_digest") == sample["strategy_digest"]
-        and event.data.get("basis_digest") == sample["basis_digest"]
-        and event.created_at >= sample["finished_at"]
-        for run in rows
-        for event in run.events
-    )
 
 
 def _successful(sample: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
     return sample is not None and sample["success"] is True and bool(sample["candidate"])
 
 
-def _qualified(
-    run: AgentRun,
-    rows: list[AgentRun],
-    samples: dict[str, dict[str, Any]],
-    repository: AgentRunRepository | None = None,
-) -> dict[str, Any]:
+def _qualified(run, state, rows, samples, repository) -> dict[str, Any]:
     sample = samples.get(run.run_id)
-    state = _evaluation(run)
     if not _successful(sample) or state.get("status") != "active" or state.get("withdrawn") is True:
         return {}
     promotion = _promotion(run, sample["candidate"]["candidate_id"])
-    if (not promotion or not recovery_lineage(state, promotion, sample)
-            or _invalidated(sample, rows) or _adverse(run, sample, rows, samples, repository)):
+    if not promotion or not recovery_lineage(state, promotion, sample):
+        return {}
+    invalid, adopted = recovery_evidence(rows, sample, promotion)
+    if invalid or _adverse(adopted, sample["strategy_digest"], samples, repository):
         return {}
     score = _score(sample, samples)
     if not score["qualified"]:
         return {}
-    return {
-        key: copy.deepcopy(value)
-        for key, value in {**state, **score, "strategy": sample["strategy"]}.items()
-        if key not in {"holdout_families", "qualified", "status", "withdrawn"}
-    }
+    return {**state, **score, "strategy": sample["strategy"]}
 
 
 def _advice_rank(advice: dict[str, Any]) -> tuple[float, str, str]:
@@ -629,11 +588,16 @@ def _advice_rank(advice: dict[str, Any]) -> tuple[float, str, str]:
 
 def _best_advice(repository, rows, samples, basis, *, exclude=None):
     available = (
-        advice for row in rows if row.run_id != exclude
-        and (advice := _qualified(row, rows, samples, repository))
-        and advice.get("basis_digest") == basis
+        advice for row in rows
+        if row.run_id != exclude and (state := _evaluation(row)).get("basis_digest") == basis
+        and (advice := _qualified(row, state, rows, samples, repository))
     )
-    return max(available, key=_advice_rank, default={})
+    best = max(available, key=_advice_rank, default={})
+    return {
+        key: copy.deepcopy(value)
+        for key, value in best.items()
+        if key not in {"holdout_families", "qualified", "status", "withdrawn"}
+    }
 
 
 def _reconcile_source(
@@ -659,81 +623,49 @@ def _reconcile_source(
             return
         missing_qualification = not previous and bool(promotion)
         if missing_qualification:
-            # Preserve the original promotion's identity when its current
-            # evidence can no longer be reconstructed. A generic reflection
-            # ledger has no such original run event and grants no authority.
+            # Restore identity only from the original promotion event.
             previous = {key: promotion.get(key) for key in (*_PROMOTION, "promoted_at")}
             previous.update(advisory_only=True, previous_candidate_id="")
-        reason = "source_qualification_missing" if missing_qualification else ""
-        score: dict[str, Any] = {}
-        if not _successful(sample):
-            if not promotion:
-                return
-            reason = "source_evidence_invalid"
-        else:
+        if _successful(sample):
             samples = {**samples, source_id: sample}
             score = _score(sample, samples)
-            if promotion and not recovery_lineage(previous, promotion, sample):
-                reason = "source_lineage_changed"
-            elif promotion and _adverse(source, sample, rows, samples, repository):
-                reason = "adopted_outcome_unverified"
-            elif promotion and (not score["qualified"] or _invalidated(sample, rows)):
-                reason = "holdout_evidence_no_longer_qualifies"
+            invalid, adopted = recovery_evidence(rows, sample, promotion)
+        elif promotion:
+            sample, score, invalid, adopted = {}, {}, False, []
+        else:
+            return
+        evaluation, action = recovery_decision(
+            previous, promotion, sample, score, invalid,
+            (lambda: _adverse(adopted, sample["strategy_digest"], samples, repository))
+            if adopted else None,
+            missing_qualification,
+        )
+        if action != "withdraw" and not evaluation["previous_candidate_id"]:
+            prior = _best_advice(repository, rows, samples, sample["basis_digest"], exclude=source_id)
+            evaluation["previous_candidate_id"] = prior.get("candidate_id", "")
+        if not action and evaluation == previous:
+            return
         candidate = copy.deepcopy(source)
-        if reason:
-            evaluation = {
-                **previous,
-                "status": "withdrawn",
-                "withdrawn": True,
-                "withdrawal_reason": reason,
-            }
+        if action == "withdraw":
             candidate.add_event(
                 "recovery.strategy_withdrawn",
                 "原 SQL 证据撤回恢复建议；业务成果和原授权边界保持不变",
                 {key: evaluation.get(key) for key in _WITHDRAWAL} | {
-                    "reason": reason,
+                    "reason": evaluation["withdrawal_reason"],
                     "previous_candidate_id": evaluation.get("previous_candidate_id", ""),
                 },
             )
-        else:
-            assert sample is not None
-            qualified = bool(score["qualified"] and not _invalidated(sample, rows))
-            active = previous.get("status") == "active" and bool(promotion)
-            previous_advice = _best_advice(
-                repository, rows, samples, sample["basis_digest"], exclude=source_id
+        elif action == "promote":
+            identity = [evaluation["candidate_id"], evaluation["strategy_digest"]]
+            evaluation["policy_version"] = "recovery-" + canonical_hash(identity)[:24]
+            event = candidate.add_event(
+                "recovery.strategy_promoted",
+                "独立原任务留出回执已通过，向原 Codex 决策线程提供建议",
+                {key: evaluation[key] for key in _PROMOTION},
             )
-            evaluation = {
-                "protocol": "xcagi.recovery-advice.v1",
-                "candidate_id": sample["candidate"]["candidate_id"],
-                "source_run_id": source_id,
-                "strategy_digest": sample["strategy_digest"],
-                "basis_digest": sample["basis_digest"],
-                "advisory_only": True,
-                "decision_owner": "original_native_runtime",
-                "status": "active" if qualified else "shadow",
-                "withdrawn": False,
-                "policy_version": previous.get("policy_version", ""),
-                "previous_candidate_id": previous.get("previous_candidate_id")
-                or previous_advice.get("candidate_id", ""),
-                **score,
-            }
-            if active:
-                evaluation["promoted_at"] = previous.get("promoted_at", "")
-            if qualified and not active:
-                identity = [evaluation["candidate_id"], evaluation["strategy_digest"]]
-                evaluation["policy_version"] = "recovery-" + canonical_hash(identity)[:24]
-                event = candidate.add_event(
-                    "recovery.strategy_promoted",
-                    "独立原任务留出回执已通过，向原 Codex 决策线程提供建议",
-                    {key: evaluation[key] for key in _PROMOTION},
-                )
-                evaluation["promoted_at"] = event.created_at
-        if evaluation == previous:
-            return
-        candidate.metadata["recovery_learning"] = {
-            **copy.deepcopy(source.metadata.get("recovery_learning") or {}),
-            "evaluation": evaluation,
-        }
+            evaluation["promoted_at"] = event.created_at
+        learning = candidate.metadata.get("recovery_learning") or {}
+        candidate.metadata["recovery_learning"] = {**learning, "evaluation": evaluation}
         if repository.save_if_unchanged(candidate, source):
             return
     # A losing CAS publishes neither qualification nor an audit event. The next
@@ -824,7 +756,7 @@ def effective_recovery_strategy(
         if (
             promotion
             and not _withdrawal_recorded(source, str(promotion["candidate_id"]))
-            and not _qualified(source, rows, samples, repository)
+            and not _qualified(source, state, rows, samples, repository)
         ):
             # Lookup never promotes a shadow candidate. It only fences an
             # already-published recommendation through the original bounded CAS,

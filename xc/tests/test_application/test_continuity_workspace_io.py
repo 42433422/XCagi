@@ -1,6 +1,5 @@
 """Filesystem boundary regression tests; no provider or production side effects."""
 
-import errno
 import json
 import os
 
@@ -19,14 +18,14 @@ def runtime(root):
     return TaskContinuityRuntime(ledger_path(root), workspace=root)
 
 
-def test_tool_claim_rejects_unavailable_platform_lock_before_touching_state(monkeypatch):
-    from app.application.employee_runtime import continuity_tool_wait
-
-    monkeypatch.setattr(continuity_tool_wait, "fcntl", None)
-    with pytest.raises(OSError, match="Windows workspace ledger writes are unavailable") as error:
-        with continuity_tool_wait.unlocked_claim(None, None, None, None, None):
-            pytest.fail("unsupported platform must not release a claim without a lock")
-    assert error.value.errno == errno.ENOTSUP
+@pytest.mark.parametrize("operation", ["resume", "retry_step", "start", "claim"])
+def test_old_claim_rejected_before_reading_state(tmp_path, monkeypatch, operation):
+    r = runtime(tmp_path)
+    monkeypatch.setattr(r, "_read", lambda: pytest.fail("retired claim touched the ledger"))
+    result = r.dispatch("clerk", "", {"op": operation, "task_id": "legacy-task"})
+    assert result["error_code"] == "legacy_continuity_reconciliation_required"
+    assert result["requires_reconciliation"] and not result["retryable"]
+    assert not ledger_path(tmp_path).parent.exists()
 
 
 def test_legacy_ledger_read_preserves_business_state(tmp_path):
@@ -280,21 +279,13 @@ def windows_continuity_wait(monkeypatch):
 
 
 def test_windows_continuity_wait_imports_without_fcntl(windows_continuity_wait):
-    assert windows_continuity_wait.fcntl is None
-    assert windows_continuity_wait.ContinuityRequestContext().state == {}
+    assert callable(windows_continuity_wait.run_process)
+    assert not hasattr(windows_continuity_wait, "fcntl")
 
 
 def test_windows_claim_rejects_before_ledger_or_lock_access(windows_continuity_wait):
-    import errno
-
-    class NoAccess:
-        def __getattribute__(self, name):
-            pytest.fail(f"Windows claim must reject before accessing {name}")
-
-    with pytest.raises(OSError) as rejected:
-        with windows_continuity_wait.unlocked_claim(NoAccess(), {}, {}, {}, NoAccess()):
-            pytest.fail("Windows claim must not enter the unlocked body")
-    assert rejected.value.errno == errno.ENOTSUP
+    for name in ("unlocked_claim", "has_running_claim", "ContinuityRequestContext"):
+        assert not hasattr(windows_continuity_wait, name)
 
 
 def test_untrusted_body_cannot_create_continuity_ledger(tmp_path):

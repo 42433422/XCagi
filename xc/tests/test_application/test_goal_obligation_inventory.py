@@ -142,7 +142,7 @@ def test_old_execution_cannot_be_backfilled_or_replayed(inventory_run, verifier)
 
 
 @pytest.mark.parametrize(
-    "mutation", ["drop_goal", "source_response", "settlement", "model_identity", "scope"]
+    "mutation", ["drop_goal", "source_response", "settlement", "model_identity", "sql", "scope"]
 )
 def test_rehashed_metadata_cannot_replace_original_model_proof(inventory_run, mutation):
     run = inventory_run
@@ -165,6 +165,8 @@ def test_rehashed_metadata_cannot_replace_original_model_proof(inventory_run, mu
         source["state"] = "unknown"
     elif mutation == "model_identity":
         source["model_identity_verified"] = False
+    elif mutation == "sql":
+        run.llm_calls.pop(0)
     else:
         run.metadata["runtime_context"]["tenant_id"] = "other"
     with pytest.raises(AgentRuntimeContractError):
@@ -233,6 +235,7 @@ def test_settled_response_is_consumed_once_without_another_model_request(invento
 @pytest.mark.parametrize(
     "field,value",
     [
+        ("tools", None),
         ("instructions", "omit second"),
         ("prompt", {"id": "alternate"}),
         ("text", {"format": {"type": "json_object"}}),
@@ -317,7 +320,7 @@ def test_frozen_inventory_reopens_from_original_sql(trusted_actor):
     assert require_goal_inventory(reopened) == expected
 
 
-@pytest.mark.parametrize("exhausted", ["calls", "cost", "active"])
+@pytest.mark.parametrize("exhausted", ["calls", "cost", "active", "pending"])
 def test_recovery_does_not_queue_a_known_unfunded_new_phase(inventory_run, exhausted):
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
 
@@ -357,6 +360,13 @@ def test_recovery_does_not_queue_a_known_unfunded_new_phase(inventory_run, exhau
         metadata["runtime_config"]["max_model_calls"] = 2
     elif exhausted == "cost":
         run.metadata["ai_cost_budget_units"] = per_call
+    elif exhausted == "pending":
+        from app.application.agent_runtime.verification_budget import record_runtime_time
+
+        record_runtime_time(metadata, 0, 80)
+        metadata["active_budget"]["unconfirmed"]["child"] = {"start": 75, "end": 90}
+        record_runtime_time(metadata, 0, 80)
+        assert metadata["active_reserved_seconds"] == 10
     else:
         metadata["active_seconds"] = 91
     assert inventory_recovery_ready(run), "A settled original may still be consumed"

@@ -16,9 +16,10 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun, RunEvent
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
 
-PROTOCOL = "xiaox.lifecycle.v1"
-METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
+PROTOCOL = core.LIFECYCLE_PROTOCOL
+METHODS = core.LIFECYCLE_METHODS
 _MAX_EXECUTED_CALLS = 256
 MAX_PARALLEL_READ_CEILING = 32
 
@@ -67,18 +68,6 @@ def parallel_read_capacity(metadata: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def _native_status(kind: str, native: dict[str, Any], started: bool = False) -> str | None:
-    status = native.get("status")
-    if "status" in native and not isinstance(status, str):
-        return None  # An explicit null is not an absent field.
-    return core.observation_status(kind, started, status)
-
-
-def native_snapshot_item_terminal(item: dict[str, Any]) -> bool:
-    kind = item.get("type")
-    return isinstance(kind, str) and _native_status(kind, item) is not None
-
-
 class RuntimeEventUnchanged(Exception):
     """An existing observation needs no SQL write or repeated public notification."""
 
@@ -90,7 +79,7 @@ def _conflict(message: str) -> NoReturn:
 
 
 def _identity(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+    if not isinstance(value, str) or not core.valid_native_identity(value):
         _conflict("运行事件缺少有效的原生身份")
     return value
 
@@ -152,47 +141,14 @@ def _native_gateway_rejection(message: Any) -> dict[str, Any]:
 
 
 def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    method = event.get("method")
-    if method not in METHODS:
-        _conflict("不支持的运行生命周期事件")
-    thread, turn = _identity(event.get("thread_id")), _identity(event.get("turn_id"))
-    payload = event.get("payload", {})
-    if not isinstance(payload, dict):
-        _conflict("运行事件内容无效")
-    if payload.get("threadId", thread) != thread or payload.get("turnId", turn) != turn:
-        _conflict("运行事件的内外身份不一致")
-    item_event = method.startswith("item/")
-    native = payload.get("item" if item_event else "turn", {})
-    if not isinstance(native, dict):
-        _conflict("运行事件的原生记录无效")
-    native = copy.deepcopy(native)
-    item_id = _identity(event.get("item_id") or native.get("id")) if item_event else ""
-    if item_event and payload.get("itemId", item_id) != item_id:
-        _conflict("运行事件的条目标识不一致")
-    if native.get("id", item_id if item_event else turn) != (item_id if item_event else turn):
-        _conflict("运行事件的原生记录身份不一致")
-    kind = _identity(native.get("type")) if item_event else "turn"
-    native_status = _native_status(kind, native, method.endswith("/started"))
-    if native_status is None:
-        _conflict("运行事件状态与生命周期不一致")
-    # Hash the complete original body; a second completion with changed text,
-    # arguments or output conflicts even if status is unchanged. Private bodies stay unstored.
-    native.update(id=item_id if item_event else turn, status=native_status)
-    fact = {
-        "protocol": PROTOCOL,
-        "method": method,
-        "thread_id": thread,
-        "turn_id": turn,
-        "item_id": item_id or None,
-        "item_type": kind if item_event else None,
-        "status": native_status,
-        "receipt_digest": canonical_digest(native),
-    }
-    if method == "turn/completed" and native_status == "failed":
+    try:
+        fact, native = core.lifecycle_fact(event, copy.deepcopy)
+    except ValueError as exc:
+        _conflict(str(exc))
+    fact["receipt_digest"] = canonical_digest(native)
+    if fact["method"] == "turn/completed" and fact["status"] == "failed":
         fact.update(_native_error_facts(native.get("error")))
-    if event.get("observation_source") == "native_snapshot":
-        fact["observation_source"] = "native_snapshot"
-    if kind == "mcpToolCall":
+    if fact["item_type"] == "mcpToolCall":
         fact.update(
             tool_id=str(native.get("server") or "")[:128],
             action=str(native.get("tool") or "")[:128],
@@ -200,31 +156,9 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return fact, native
 
 
-def _current_turn(metadata: dict[str, Any]) -> dict[str, Any]:
-    prior = metadata.get("runtime_attempt") or {}
-    turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id")) or {}
-    if prior and all(turn.get(key) == prior.get(key) for key in ("generation", "host_attempt")):
-        return turn
-    return {}
-
-
-def native_terminal_observed(metadata: dict[str, Any]) -> bool:
-    return _current_turn(metadata).get("native_status") in core.TURN_ENDS
-
-
-def native_attempt_unsettled(metadata: dict[str, Any]) -> bool:
-    """Host termination is not proof of native completion or safe replay."""
-    return bool(metadata.get("runtime_attempt")) and (
-        not native_terminal_observed(metadata) or native_item_completion_missing(metadata)
-    )
-
-
-def native_item_completion_missing(metadata: dict[str, Any]) -> bool:
-    """Identify unfinished items on the authenticated completed native turn."""
-    turn = _current_turn(metadata)
-    return turn.get("native_status") == "completed" and any(
-        item.get("native_status") not in core.ITEM_ENDS for item in (turn.get("items") or {}).values()
-    )
+native_terminal_observed = core.native_terminal_observed
+native_attempt_unsettled = core.native_attempt_unsettled
+native_item_completion_missing = core.native_item_completion_missing
 
 
 def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:
@@ -281,19 +215,8 @@ def begin_runtime_attempt(
 
 def _admit_runtime_attempt(metadata: dict[str, Any], *, generation: int, host_attempt: int) -> None:
     """Share dispatch-intent admission with the original SQL history replay."""
-    if (
-        type(generation) is not int
-        or generation < 1
-        or metadata.get("generation") != generation
-        or type(host_attempt) is not int
-        or host_attempt < 1
-    ):
-        _conflict("宿主轮次意图与原运行授权不一致")
-    prior = metadata.get("runtime_attempt") or {}
-    if prior:
-        require_settled_runtime_attempt(metadata)
-        if prior.get("generation") == generation and host_attempt <= prior["host_attempt"]:
-            _conflict("原宿主轮次已经派发，不能重复启动")
+    if error := core.admit_lifecycle_attempt(metadata, generation, host_attempt, require_settled_runtime_attempt):
+        _conflict(error)
     metadata["runtime_attempt"] = {
         "generation": generation,
         "host_attempt": host_attempt,
@@ -325,30 +248,14 @@ def _advance_lifecycle(
     metadata: dict[str, Any], fact: dict[str, Any], *, generation: int, host_attempt: int
 ) -> dict[str, Any]:
     """One reducer serves live observation and the SQL append-only contract."""
-    if type(generation) is not int or generation < 1 or metadata.get("generation") != generation:
-        _conflict("原运行授权代次已变化")
-    if metadata.get("thread_id") != fact["thread_id"]:
-        _conflict("运行事件不属于原任务会话")
-    if type(host_attempt) is not int or host_attempt < 1:
-        _conflict("宿主补偿次数无效")
+    if error := core.lifecycle_refusal(metadata, fact, generation, host_attempt):
+        _conflict(error)
     attempt = metadata.get("runtime_attempt") or {}
-    if attempt and (attempt.get("generation"), attempt.get("host_attempt")) != (
-        generation,
-        host_attempt,
-    ):
-        _conflict("运行事件与当前宿主派发意图不一致")
-    if attempt.get("turn_id") not in (None, "", fact["turn_id"]):
-        _conflict("同一宿主派发意图不能绑定另一个原生轮次")
     ledger = metadata.setdefault("lifecycle", {"version": 1, "sequence": 0, "turns": {}})
-    if not isinstance(ledger, dict) or ledger.get("version") != 1:
-        _conflict("原运行事件协议版本不受支持")
     turns = ledger["turns"]
     turn_id, item_id = fact["turn_id"], fact["item_id"]
     turn = turns.get(turn_id)
     if turn is None:
-        active = turns.get(metadata.get("turn_id")) or {}
-        if active.get("state") == "running" and active.get("generation") == generation:
-            _conflict("原生轮次尚未结束，不能绑定另一轮次")
         turn = turns[turn_id] = {
             "thread_id": fact["thread_id"],
             "generation": generation,
@@ -358,75 +265,20 @@ def _advance_lifecycle(
             "seen": {},
         }
         metadata["turn_id"] = turn_id
-    elif (turn["thread_id"], turn["generation"], turn["host_attempt"]) != (
-        fact["thread_id"],
-        generation,
-        host_attempt,
-    ):
-        _conflict("原生轮次不能改变会话、授权代次或宿主补偿身份")
     target: dict[str, Any] = turn
     if item_id is not None:
         target = turn["items"].setdefault(
             item_id, {"type": fact["item_type"], "state": "unknown", "seen": {}}
         )
-        if target["type"] != fact["item_type"]:
-            _conflict("原生条目身份不能改变类型")
-    phase = fact["method"].split("/")[1]
-    previous = target["state"]
-    state = core.receipt_transition(
-        phase == "started", fact["item_type"], turn["state"], previous,
-        fact["status"], fact["receipt_digest"], target["seen"].get(phase),
-    )
+    state = core.project_native_receipt(fact, turn, target, ledger, attempt, metadata)
     if state == "conflict":
         _conflict("相同运行事件身份出现不同的原始回执")
     if state == "unchanged":
         raise RuntimeEventUnchanged
-    if attempt:
-        attempt["turn_id"] = turn_id
-        for call in metadata.get("calls", {}).values():
-            if (call.get("generation"), call.get("host_attempt"), call.get("thread_id")) == (
-                generation,
-                host_attempt,
-                fact["thread_id"],
-            ) and not call.get("turn_id"):
-                call["turn_id"] = turn_id
-    target.update(state=state, native_status=fact["status"])
-    target["seen"][phase] = fact["receipt_digest"]
-    if item_id is None and fact["status"] in {"interrupted", "failed"}:
-        # The native turn itself reported interruption. This is a derived item
-        # state, not an invented item/completed event or successful receipt.
-        for child in turn["items"].values():
-            if child["state"] == "running":
-                child["state"] = "interrupted"
-    if item_id is not None and turn["state"] == "unknown":
-        turn["state"] = "running"
-    ledger["sequence"] += 1
-    fact.update(
-        sequence=ledger["sequence"],
-        previous_status=previous,
-        next_status=target["state"],
-        generation=generation,
-        host_attempt=host_attempt,
-    )
     return target
 
 
-def _stage_summary(fact: dict[str, Any], target: dict[str, Any]) -> str:
-    """Summarize committed native observations, never private drafts or business success."""
-    if fact["method"] != "turn/completed":
-        return ""
-    tools = [item for item in target.get("items", {}).values() if item["type"] == "mcpToolCall"]
-    completed = sum(item.get("native_status") == "completed" for item in tools)
-    status = {
-        "completed": "已结束",
-        "failed": "执行失败",
-        "interrupted": "已中断",
-    }[fact["status"]]
-    return (
-        f"阶段性总结：本轮模型{status}。截至本轮回执，已观察到 "
-        f"{len(tools)} 项工具调用，其中 {completed} 项报告完成。"
-        "工具报告不代表业务成功，最终结果仍须依据原任务回执核对。"
-    )
+_stage_summary = core.lifecycle_summary
 
 
 def _matches_action(fact: dict, call: dict, server: Any, tool: Any) -> bool:
@@ -531,17 +383,10 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         method = fact.get("method")
         if method not in METHODS or event.event_type != "runtime.xiaox." + method.replace("/", "."):
             _conflict("新增运行事件没有绑定原任务和原生生命周期")
-        native = {"id": fact.get("item_id") or fact.get("turn_id"), "status": fact.get("status")}
-        if method.startswith("item/"):
-            native["type"] = fact.get("item_type")
-        _event_fact({**fact, "payload": {"item" if method.startswith("item/") else "turn": native}})
-        digest = fact.get("receipt_digest")
-        if (
-            not isinstance(digest, str)
-            or len(digest) != 64
-            or any(char not in "0123456789abcdef" for char in digest)
-        ):
-            _conflict("新增运行事件缺少原始回执摘要")
+        try:
+            core.validate_lifecycle_fact(fact)
+        except ValueError as exc:
+            _conflict(str(exc))
         try:
             target = _advance_lifecycle(
                 expected,
@@ -581,12 +426,12 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
 def publication_error_in_session(
     store: Any,
     db: Any,
-    run: Any,
+    run: AgentRun,
     metadata: dict[str, Any],
     *,
     generation: int | None = None,
     credential_current: bool | None = None,
-) -> Any:
+) -> XiaoxBindingError | None:
     """Fence success publication without denying evidence or shutdown writes."""
     from app.application.agent_orchestrator.subtask_contract_sql import (
         _parent_reconciliation_required,

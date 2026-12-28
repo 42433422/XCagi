@@ -11,7 +11,7 @@ import unicodedata
 from typing import Any, NoReturn
 
 from pydantic import ValidationError
-from xcagi_core import GoalTree, dependency_order
+from xcagi_core import GoalTree, dependency_order, hierarchy_bound_receipt
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.hierarchy_models import (  # noqa: F401 - public proposal types
@@ -87,39 +87,27 @@ def hierarchy_repair_sources(plan: dict[str, Any], node_id: str) -> list[str]:
     return _tree(plan).sources.get(node_id, [])
 
 
-def _bound(call, receipt, capability, version):
-    return (
-        bool(call.get("child_task_id")) and bool(call.get("child_run_id"))
-        and receipt.get("task_id") == call["child_task_id"]
-        and receipt.get("run_id") == call["child_run_id"]
-        and type(call.get("hierarchy_plan_version")) is int
-        and 1 <= call["hierarchy_plan_version"] <= version
-        and bool(capability)
-        and (call.get("tool_id"), call.get("action")) == (capability["tool_id"], capability["action"])
-    )
+def _calls_by_goal(calls):
+    by_goal: dict[str, dict[str, dict[str, Any]]] = {}
+    for call_id, call in calls.items():
+        if node_id := call.get("goal_node_id"):
+            by_goal.setdefault(node_id, {})[call_id] = call
+    return by_goal
 
 
-def _validate_replacement_receipts(plan, calls) -> None:
+def _validate_replacement_receipts(plan, by_goal) -> None:
     for source in plan.get("replacements", {}):
-        aliases = [call for call in calls.values() if call.get("goal_node_id") == source]
+        aliases = by_goal.get(source)
         if not aliases:
             _reject("hierarchy_replacement_unsafe", "替代缺少原调用的确定未执行回执")
-        call = aliases[0]
-        receipt = call.get("receipt") or {}
+        original = next(iter(aliases.values()))
         capability = plan["nodes"][source]["capability"]
-        if not (
-            all(alias == call for alias in aliases)
-            and call.get("state") == "failed"
-            and isinstance(receipt, dict)
-            and receipt.get("status") == "failed"
-            and receipt.get("definitive_failure") is True
-            and execution_result_proven_not_executed(receipt)
-            and not receipt.get("artifacts")
-            and isinstance(call.get("fingerprint"), str)
-            and bool(call["fingerprint"])
-            and isinstance(call.get("child_task_id"), str)
-            and isinstance(call.get("child_run_id"), str)
-            and _bound(call, receipt, capability, plan["version"])
+        # Equality alone accepts numeric stand-ins for boolean receipt fields.
+        if not all(
+            call == original
+            and hierarchy_bound_receipt(call, capability, plan["version"], True)
+            and execution_result_proven_not_executed(call["receipt"])
+            for call in aliases.values()
         ):
             _reject("hierarchy_replacement_unsafe", "仅确定未产生效果的原失败调用可以前向修复")
 
@@ -207,24 +195,11 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
     order = dependency_order(dependencies)
     if order is None:
         raise HierarchyError("hierarchy_dependency_cycle", "执行依赖形成循环")
-    # All users of a resource must form one chain. In topological order
-    # checking the previous user suffices by transitivity.
-    predecessors: dict[str, set[str]] = {}
-    last_user: dict[str, str] = {}
-    for key in order:
-        predecessors[key] = set(dependencies[key])
-        for parent in dependencies[key]:
-            predecessors[key].update(predecessors[parent])
-        if key in replacements:
-            continue
-        resources = set(nodes[key]["exclusive_resources"])
-        for ancestor in parents[key]:
-            resources.update(nodes[ancestor]["exclusive_resources"])
-        for resource in resources:
-            if resource in last_user and last_user[resource] not in predecessors[key]:
-                _reject("hierarchy_resource_conflict", "独占资源冲突的原子目标必须有明确执行依赖")
-            last_user[resource] = key
-    return {key: sorted(value) for key, value in dependencies.items()}, predecessors, children, parents
+    try:
+        schedule = tree.schedule(order, dependencies, nodes)
+    except ValueError as exc:
+        raise HierarchyError(*exc.args) from exc
+    return {key: sorted(value) for key, value in dependencies.items()}, schedule, children
 
 
 def revise_hierarchy(
@@ -333,11 +308,20 @@ def revise_hierarchy(
         _reject("hierarchy_replacement_invalid", "只能为未替代的原同层目标增加唯一新目标")
     if ROOT_NODE_ID in incoming or any(key in nodes and key not in old_direct for key in incoming):
         _reject("hierarchy_identity_conflict", "不能移动已有目标、引用父目标或重用其他分支标识")
-    direct, parents = old_direct - incoming.keys(), tree.ancestors
+    # An append keeps every existing node, even those without a call yet.
+    if revision.append_employees:
+        if not old_direct or revision.replacements or incoming.keys() & nodes.keys() or any(
+            node.kind != "atomic" or not node.capability
+            or (node.capability.tool_id, node.capability.action) != ("employee", "execute")
+            for node in revision.nodes
+        ):
+            _reject("hierarchy_append_invalid", "仅可向已有分解追加新的员工执行节点")
+    direct = set() if revision.append_employees else old_direct - incoming.keys()
+    parents = tree.ancestors
     removed = direct | {k for k in nodes if direct.intersection(parents[k])}
-    protected = set()
-    for call in calls.values():
-        bound_node = call.get("goal_node_id")
+    protected = set(nodes) if revision.append_employees else set()
+    by_goal = _calls_by_goal(calls)
+    for bound_node in by_goal:
         if isinstance(bound_node, str) and bound_node in nodes:
             protected.update({bound_node, *parents[bound_node]})
     if protected & removed:
@@ -363,7 +347,7 @@ def revise_hierarchy(
         replacements.update(revision.replacements)
         plan["replacements"] = replacements
     tree = _tree(plan)
-    _validate_replacement_receipts(plan, calls)
+    _validate_replacement_receipts(plan, by_goal)
     if previous and nodes == previous["nodes"]:
         _reject("hierarchy_no_progress", "计划没有结构变化，不能以重复分解代替执行")
     dependencies, *_ = _validate_tree(plan, tree)
@@ -435,17 +419,14 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
     if plan.get("protocol") != PROTOCOL:
         _reject("hierarchy_invalid", "层级任务协议无效")
     nodes = plan["nodes"]
-    dependencies, predecessors, children, ancestors = _validate_tree(plan, tree)
-    _validate_replacement_receipts(plan, calls)
+    dependencies, schedule, children = _validate_tree(plan, tree)
+    by_goal = _calls_by_goal(calls)
+    _validate_replacement_receipts(plan, by_goal)
     if dependencies != plan.get("execution_dependencies"):
         _reject("hierarchy_dependency_invalid", "持久计划的执行依赖与目标树不一致")
-    by_goal: dict[str, dict[str, dict[str, Any]]] = {}
-    for call_id, call in calls.items():
-        node_id = call.get("goal_node_id")
-        if node_id and (node_id not in nodes or nodes[node_id]["kind"] != "atomic"):
+    for node_id in by_goal:
+        if node_id not in nodes or nodes[node_id]["kind"] != "atomic":
             _reject("hierarchy_evidence_mismatch", "业务回执关联的原子目标不存在")
-        if node_id:
-            by_goal.setdefault(node_id, {})[call_id] = call
     facts, rows = [], {}
     # Dispatch without any bound calls has no receipt that can verify a prerequisite.
     for key, node in nodes.items() if preview or by_goal else ():
@@ -459,23 +440,22 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
             call = next(iter(associated.values()))
             receipt = call.get("receipt") or {}
             fields = ("state", "child_run_id", "tool_id", "action", "hierarchy_plan_version")
-            consistent = all(
-                item.get("receipt") == receipt
-                and all(item.get(k) == call.get(k) for k in fields)
-                and type(item.get("hierarchy_plan_version")) is int
-                and all(
-                    (item.get("receipt") or {}).get(k) is receipt.get(k) for k in ("success", "verified")
+            if len(aliases) == 1 and type(call.get("receipt")) is dict:
+                consistent = type(call.get("hierarchy_plan_version")) is int
+            else:
+                consistent = all(
+                    item.get("receipt") == receipt
+                    and all(item.get(k) == call.get(k) for k in fields)
+                    and type(item.get("hierarchy_plan_version")) is int
+                    and all(
+                        (item.get("receipt") or {}).get(k) is receipt.get(k) for k in ("success", "verified")
+                    )
+                    for item in aliases.values()
                 )
-                for item in aliases.values()
-            )
             valid = (
                 len(associated) == 1
                 and consistent
-                and call.get("state") == "completed"
-                and receipt.get("status") == "completed"
-                and receipt.get("success") is True
-                and receipt.get("verified") is True
-                and _bound(call, receipt, node["capability"], plan["version"])
+                and hierarchy_bound_receipt(call, node["capability"], plan["version"], False)
             )
             state = call.get("state") if isinstance(call.get("state"), str) else ""
         shape = bool(node["blocked_on"]), node["kind"] == "composite", bool(node["capability"])
@@ -485,13 +465,8 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
                 "child_node_ids": children[key], "call_ids": sorted(aliases),
                 "task_ids": sorted(str(identity[0]) for identity in associated),
             }
-    states = dict(tree.project(facts)) if facts else {}
-    # A verified descendant cannot stand in for an upstream receipt that has
-    # become unknown. Reuse the full predecessor sets from resource validation.
-    unblocked = {k for k in predecessors if not any(nodes[p]["blocked_on"] for p in ancestors[k])}
-    verified = {k for k in unblocked if states.get(k) == "verified"}
-    eligible = {k for k in unblocked if predecessors[k] <= verified}
-    return eligible, {k: {"state": v, **rows[k]} for k, v in states.items()} if preview else {}
+    eligible, states = schedule.evaluate(tree, facts)
+    return eligible, {k: {"state": v, **rows[k]} for k, v in states} if preview else {}
 
 
 def hierarchy_snapshot(

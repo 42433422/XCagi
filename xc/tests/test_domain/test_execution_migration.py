@@ -41,22 +41,26 @@ def revision(nodes, previous=None, **extra):
     return proposal, plan
 
 
-def prepare(previous=None, *, calls=None, generation=3, constraints=None):
+def _contract(proposal, target, previous=None, **options):
+    params = {
+        "run_id": RUN,
+        "proposal": proposal,
+        "previous_plan": previous,
+        "next_plan": target,
+        "generation": 3,
+        "calls": {},
+        "identity_digest": "a" * 64,
+        "goal_digest": "b" * 64,
+    }
+    return prepare_plan_migration(**{**params, **options})
+
+
+def prepare(previous=None, **options):
     proposal, plan = revision(
         [node("a", goal="Inspect the current inventory."), node("b"), node("c", depends_on=["a"])],
         previous,
     )
-    return prepare_plan_migration(
-        run_id=RUN,
-        proposal=proposal,
-        previous_plan=previous,
-        next_plan=plan,
-        generation=generation,
-        calls=calls or {},
-        identity_digest="a" * 64,
-        goal_digest="b" * 64,
-        constraints=constraints,
-    )
+    return _contract(proposal, plan, previous, **options)
 
 
 def original():
@@ -125,16 +129,7 @@ def test_local_revision_freezes_changed_evidence_and_consumers_but_keeps_sibling
 def test_removed_nodes_and_added_nodes_keep_explicit_original_mapping():
     previous = revision([node("a"), node("b")])[1]
     proposal, target = revision([node("replacement"), node("b")], previous)
-    entry = prepare_plan_migration(
-        run_id=RUN,
-        proposal=proposal,
-        previous_plan=previous,
-        next_plan=target,
-        generation=3,
-        calls={},
-        identity_digest="a" * 64,
-        goal_digest="b" * 64,
-    )
+    entry = _contract(proposal, target, previous)
     assert entry["node_mapping"]["a"] is None
     assert "replacement" in entry["affected_node_ids"]
     assert entry["inherited_node_ids"] == ["b"]
@@ -145,16 +140,7 @@ def test_changed_composite_scope_freezes_descendants_without_freezing_siblings()
     first = revision([parent, node("b")])[1]
     previous = revision([node("leaf")], first, parent_node_id="group")[1]
     proposal, target = revision([{**parent, "budget_units": 40}, node("b")], previous)
-    entry = prepare_plan_migration(
-        run_id=RUN,
-        proposal=proposal,
-        previous_plan=previous,
-        next_plan=target,
-        generation=3,
-        calls={},
-        identity_digest="a" * 64,
-        goal_digest="b" * 64,
-    )
+    entry = _contract(proposal, target, previous)
     assert entry["affected_node_ids"] == ["group", "leaf", "root"]
     assert entry["inherited_node_ids"] == ["b"]
 
@@ -290,49 +276,14 @@ def test_prepare_does_not_mutate_source_plan_proposal_calls_or_constraints():
 )
 def test_prepare_rejects_invalid_source_envelope(change):
     proposal, target = revision([node("a")])
-    params = {
-        "run_id": RUN,
-        "proposal": proposal,
-        "previous_plan": None,
-        "next_plan": target,
-        "generation": 3,
-        "calls": {},
-        "identity_digest": "a" * 64,
-        "goal_digest": "b" * 64,
-        **change,
-    }
-    assert_error("migration_invalid", lambda: prepare_plan_migration(**params))
+    assert_error("migration_invalid", lambda: _contract(proposal, target, **change))
 
 
 def test_prepare_rejects_stale_plan_version_and_foreign_owner():
     proposal, target = revision([node("a")])
-    params = {
-        "run_id": RUN,
-        "proposal": proposal,
-        "previous_plan": None,
-        "next_plan": target,
-        "generation": 3,
-        "calls": {},
-        "identity_digest": "a" * 64,
-        "goal_digest": "b" * 64,
-    }
+    assert_error("migration_version_conflict", lambda: _contract(proposal, {**target, "version": 2}))
     assert_error(
-        "migration_version_conflict",
-        lambda: prepare_plan_migration(
-            **{
-                **params,
-                "next_plan": {**target, "version": 2},
-            }
-        ),
-    )
-    assert_error(
-        "migration_invalid",
-        lambda: prepare_plan_migration(
-            **{
-                **params,
-                "next_plan": {**target, "owner_run_id": "foreign_run"},
-            }
-        ),
+        "migration_invalid", lambda: _contract(proposal, {**target, "owner_run_id": "foreign_run"})
     )
 
 
@@ -369,16 +320,4 @@ def test_prepare_rejects_malformed_node_identity_as_contract_error():
         previous,
     )
     previous["nodes"][0] = {"node_id": 0}
-    assert_error(
-        "migration_invalid",
-        lambda: prepare_plan_migration(
-            run_id=RUN,
-            proposal=proposal,
-            previous_plan=previous,
-            next_plan=target,
-            generation=3,
-            calls={},
-            identity_digest="a" * 64,
-            goal_digest="b" * 64,
-        ),
-    )
+    assert_error("migration_invalid", lambda: _contract(proposal, target, previous))

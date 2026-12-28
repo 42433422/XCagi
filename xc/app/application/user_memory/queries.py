@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -38,32 +38,24 @@ class MemoryQueries:
             return []
         normalized_status = self.ports.normalize_status(status) if status else None
         normalized_type = self.ports.normalize_type(memory_type) if memory_type else None
-        records = []
-        for record in memory.memory_v2_records:
-            if normalized_status and record.get("status") != normalized_status:
-                continue
-            if normalized_type and record.get("memory_type") != normalized_type:
-                continue
-            records.append(dict(record))
-        return records
+        return [
+            dict(row) for row in memory.memory_v2_records
+            if (not normalized_status or row.get("status") == normalized_status)
+            and (not normalized_type or row.get("memory_type") == normalized_type)
+        ]
 
     def get_memory_v2_summary(self, user_id: str) -> dict[str, Any]:
         memory = self.access.get_memory(user_id)
         if memory is None:
             return {"total": 0, "by_status": {}, "by_type": {}}
-        by_status: dict[str, int] = defaultdict(int)
-        by_type: dict[str, int] = defaultdict(int)
-        by_source_policy: dict[str, int] = defaultdict(int)
-        for record in memory.memory_v2_records:
-            by_status[str(record.get("status") or "unknown")] += 1
-            by_type[str(record.get("memory_type") or "unknown")] += 1
-            by_source_policy[str(record.get("source_policy") or "unknown")] += 1
-        return {
-            "total": len(memory.memory_v2_records),
-            "by_status": dict(by_status),
-            "by_type": dict(by_type),
-            "by_source_policy": dict(by_source_policy),
+        records = memory.memory_v2_records
+        counts = {
+            key: dict(Counter(str(row.get(field) or "unknown") for row in records))
+            for key, field in (
+                ("by_status", "status"), ("by_type", "memory_type"), ("by_source_policy", "source_policy")
+            )
         }
+        return {"total": len(records), **counts}
 
     def format_memory_v2_for_prompt(
         self, user_id: str, *, max_items: int = 6, memory_type: str | None = None
@@ -106,13 +98,10 @@ class MemoryQueries:
         memory = self.access.get_memory(user_id)
         if not memory:
             return {"has_memory": False}
+        counts = Counter(row.get("status") for row in memory.memory_v2_records if row.get("status") in ("pending", "active"))
         return {
             **memory_summary(memory),
             "memory_v2_count": len(memory.memory_v2_records),
-            "memory_v2_pending_count": len(
-                [m for m in memory.memory_v2_records if m.get("status") == "pending"]
-            ),
-            "memory_v2_active_count": len(
-                [m for m in memory.memory_v2_records if m.get("status") == "active"]
-            ),
+            "memory_v2_pending_count": counts["pending"],
+            "memory_v2_active_count": counts["active"],
         }

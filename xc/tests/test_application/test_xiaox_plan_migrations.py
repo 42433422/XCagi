@@ -26,6 +26,27 @@ from tests.test_application.test_xiaox_hierarchy_tools import _proposal as _brid
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 
 
+def _prepared(hierarchy_actor, *, change_budget=False):
+    store, run, grant = make_binding(hierarchy_actor)
+    generation = grant.binding.metadata["generation"]
+    if change_budget:
+        store.update(run.run_id, lambda run, _meta: run.metadata.update(ai_cost_budget_units=10))
+    proposal = revision(node(budget_units=5) if change_budget else node())
+    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
+    contract = copy.deepcopy(_record(prepared))
+    if change_budget:
+        store.update(run.run_id, lambda run, _meta: run.metadata.update(ai_cost_budget_units=12))
+    return store, run, SimpleNamespace(
+        grant=grant, generation=generation, proposal=proposal, binding=prepared, contract=contract
+    )
+
+
+def _commit_failure(store, run, pending):
+    with pytest.raises(XiaoxBindingError) as error:
+        commit_plan_revision(store, run.run_id, pending.proposal, generation=pending.generation)
+    return error.value.code
+
+
 def _record(binding, version=1):
     matches = [
         row
@@ -49,26 +70,22 @@ def _events(binding):
 
 
 def test_prepared_handoff_survives_reopen_without_activating_or_dispatching(hierarchy_actor):
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    proposal = revision(node())
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
-    contract = copy.deepcopy(_record(prepared))
+    store, run, pending = _prepared(hierarchy_actor)
 
-    assert contract["state"] == "prepared"
-    assert "runtime_hierarchy" not in prepared.run.metadata
-    assert prepared.metadata["calls"] == {}
+    assert pending.contract["state"] == "prepared"
+    assert "runtime_hierarchy" not in pending.binding.run.metadata
+    assert pending.binding.metadata["calls"] == {}
     with pytest.raises(XiaoxBindingError) as error:
-        claim(store, run, grant, goal_node_id="")
+        claim(store, run, pending.grant, goal_node_id="")
     assert error.value.code == "migration_in_progress"
 
     reopened = _reopen(hierarchy_actor)
-    replay = prepare_plan_revision(reopened, run.run_id, proposal, generation=generation)
-    assert replay.run.to_dict() == prepared.run.to_dict()
-    committed = commit_plan_revision(reopened, run.run_id, proposal, generation=generation)
+    replay = prepare_plan_revision(reopened, run.run_id, pending.proposal, generation=pending.generation)
+    assert replay.run.to_dict() == pending.binding.run.to_dict()
+    committed = commit_plan_revision(reopened, run.run_id, pending.proposal, generation=pending.generation)
 
-    assert _record(committed)["migration_id"] == contract["migration_id"]
-    assert _record(committed)["contract_digest"] == contract["contract_digest"]
+    assert _record(committed)["migration_id"] == pending.contract["migration_id"]
+    assert _record(committed)["contract_digest"] == pending.contract["contract_digest"]
     assert _record(committed)["state"] == "committed"
     assert committed.run.metadata["runtime_hierarchy"]["version"] == 1
     assert committed.metadata["calls"] == {}
@@ -82,10 +99,7 @@ def test_prepared_handoff_survives_reopen_without_activating_or_dispatching(hier
 def test_lost_commit_ack_replays_original_revision_without_another_write(
     hierarchy_actor, monkeypatch
 ):
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    proposal = revision(node())
-    prepare_plan_revision(store, run.run_id, proposal, generation=generation)
+    store, run, pending = _prepared(hierarchy_actor)
     original_update = store.update
 
     def lose_ack(*args, **kwargs):
@@ -95,11 +109,11 @@ def test_lost_commit_ack_replays_original_revision_without_another_write(
     with monkeypatch.context() as patch:
         patch.setattr(store, "update", lose_ack)
         with pytest.raises(TimeoutError, match="after original SQL commit"):
-            commit_plan_revision(store, run.run_id, proposal, generation=generation)
+            commit_plan_revision(store, run.run_id, pending.proposal, generation=pending.generation)
     before = store.get(run.run_id)
     assert _record(before)["state"] == "committed"
 
-    replay = revise(_reopen(hierarchy_actor), run, grant, proposal)
+    replay = revise(_reopen(hierarchy_actor), run, pending.grant, pending.proposal)
 
     assert replay.run.to_dict() == before.run.to_dict()
     assert len(replay.run.metadata["runtime_hierarchy"]["revisions"]) == 1
@@ -107,70 +121,58 @@ def test_lost_commit_ack_replays_original_revision_without_another_write(
 
 
 def test_only_new_grant_can_adopt_the_original_prepared_handoff(hierarchy_actor):
-    store, run, original_grant = make_binding(hierarchy_actor)
-    original_generation = original_grant.binding.metadata["generation"]
-    proposal = revision(node())
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=original_generation)
-    original_contract = copy.deepcopy(_record(prepared))
-    store.close(run.run_id, "interrupted", generation=original_generation)
+    store, run, pending = _prepared(hierarchy_actor)
+    store.close(run.run_id, "interrupted", generation=pending.generation)
     replacement = store.create(run.run_id)
 
     for operation in (prepare_plan_revision, commit_plan_revision):
         with pytest.raises(XiaoxBindingError) as error:
-            operation(store, run.run_id, proposal, generation=original_generation)
+            operation(store, run.run_id, pending.proposal, generation=pending.generation)
         assert error.value.code == "token_invalid"
-    assert _record(store.get(run.run_id)) == original_contract
+    assert _record(store.get(run.run_id)) == pending.contract
     with pytest.raises(XiaoxBindingError):
-        store.authenticate(original_grant.mcp_token)
+        store.authenticate(pending.grant.mcp_token)
 
     committed = commit_plan_revision(
         _reopen(hierarchy_actor),
         run.run_id,
-        proposal,
+        pending.proposal,
         generation=replacement.binding.metadata["generation"],
     )
 
     assert _record(committed)["state"] == "committed"
-    assert _record(committed)["generation"] == original_generation
+    assert _record(committed)["generation"] == pending.generation
     assert _record(committed)["committed_generation"] == replacement.binding.metadata["generation"]
-    assert _record(committed)["contract_digest"] == original_contract["contract_digest"]
+    assert _record(committed)["contract_digest"] == pending.contract["contract_digest"]
     assert store.authenticate(replacement.mcp_token).run_id == run.run_id
 
 
 @pytest.mark.parametrize("control", ["pause", "cancel", "pause_resume"])
 def test_native_control_changes_cannot_activate_a_prepared_proposal(hierarchy_actor, control):
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    proposal = revision(node())
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
-    original_contract = copy.deepcopy(_record(prepared))
+    store, run, pending = _prepared(hierarchy_actor)
     store.repository.request_task_control(
         run.run_id, "cancel" if control == "cancel" else "pause", requested_by=run.user_id
     )
     if control == "pause_resume":
         store.repository.request_task_control(run.run_id, "resume", requested_by=run.user_id)
 
-    with pytest.raises(XiaoxBindingError) as error:
-        commit_plan_revision(store, run.run_id, proposal, generation=generation)
+    error = _commit_failure(store, run, pending)
 
     current = store.get(run.run_id)
     assert "runtime_hierarchy" not in current.run.metadata
     if control == "pause_resume":
-        assert error.value.code == "migration_source_changed"
+        assert error == "migration_source_changed"
         assert _record(current)["state"] == "aborted"
-        assert _record(current)["contract_digest"] == original_contract["contract_digest"]
+        assert _record(current)["contract_digest"] == pending.contract["contract_digest"]
     else:
-        assert error.value.code == ("cancelled" if control == "cancel" else "paused")
-        assert _record(current) == original_contract
+        assert error == ("cancelled" if control == "cancel" else "paused")
+        assert _record(current) == pending.contract
 
 
 def test_original_sql_session_revocation_blocks_activation(hierarchy_actor):
     from app.db.models.user import Session as UserSession
 
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    proposal = revision(node())
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
+    store, run, pending = _prepared(hierarchy_actor)
     with hierarchy_actor.factory.begin() as db:
         removed = (
             db.query(UserSession)
@@ -179,48 +181,28 @@ def test_original_sql_session_revocation_blocks_activation(hierarchy_actor):
         )
         assert removed == 1
 
-    with pytest.raises(XiaoxBindingError) as error:
-        commit_plan_revision(store, run.run_id, proposal, generation=generation)
-
-    assert error.value.code == "owner_changed"
-    assert store.get(run.run_id).run.to_dict() == prepared.run.to_dict()
+    assert _commit_failure(store, run, pending) == "owner_changed"
+    assert store.get(run.run_id).run.to_dict() == pending.binding.run.to_dict()
 
 
 def test_changed_budget_aborts_original_contract_without_activating_plan(hierarchy_actor):
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    store.update(run.run_id, lambda run, _meta: run.metadata.update(ai_cost_budget_units=10))
-    proposal = revision(node(budget_units=5))
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
-    original_contract = copy.deepcopy(_record(prepared))
-    store.update(run.run_id, lambda run, _meta: run.metadata.update(ai_cost_budget_units=12))
+    store, run, pending = _prepared(hierarchy_actor, change_budget=True)
 
-    with pytest.raises(XiaoxBindingError) as error:
-        commit_plan_revision(store, run.run_id, proposal, generation=generation)
-
-    assert error.value.code == "migration_source_changed"
+    assert _commit_failure(store, run, pending) == "migration_source_changed"
     aborted = store.get(run.run_id)
     assert _record(aborted)["state"] == "aborted"
     assert _record(aborted)["reason_code"] == "migration_source_changed"
-    assert _record(aborted)["contract_digest"] == original_contract["contract_digest"]
+    assert _record(aborted)["contract_digest"] == pending.contract["contract_digest"]
     assert "runtime_hierarchy" not in aborted.run.metadata
     assert aborted.run.metadata["ai_cost_budget_units"] == 12
-    with pytest.raises(XiaoxBindingError) as replay_error:
-        commit_plan_revision(store, run.run_id, proposal, generation=generation)
-    assert replay_error.value.code == "migration_aborted"
+    assert _commit_failure(store, run, pending) == "migration_aborted"
     assert store.get(run.run_id).run.to_dict() == aborted.run.to_dict()
 
 
 def test_replaced_generation_cannot_abort_a_new_owners_prepared_handoff(
     hierarchy_actor, monkeypatch
 ):
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    store.update(run.run_id, lambda run, _meta: run.metadata.update(ai_cost_budget_units=10))
-    proposal = revision(node(budget_units=5))
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
-    original_contract = copy.deepcopy(_record(prepared))
-    store.update(run.run_id, lambda run, _meta: run.metadata.update(ai_cost_budget_units=12))
+    store, run, pending = _prepared(hierarchy_actor, change_budget=True)
     successor = _reopen(hierarchy_actor)
     original_update = store.update
     updates, replacements = [], []
@@ -230,26 +212,25 @@ def test_replaced_generation_cannot_abort_a_new_owners_prepared_handoff(
         # A real fresh grant wins before the old worker's abort transaction.
         if updates:
             assert len(updates) == 1
-            successor.close(run_id, "interrupted", generation=generation)
+            successor.close(run_id, "interrupted", generation=pending.generation)
             replacements.append(successor.create(run_id))
         updates.append(mutation)
         return original_update(run_id, mutation, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "update", handoff_before_second_update)
-        with pytest.raises(XiaoxBindingError) as error:
-            commit_plan_revision(store, run.run_id, proposal, generation=generation)
+        error = _commit_failure(store, run, pending)
 
-    assert error.value.code in {"token_invalid", "migration_source_changed"}
+    assert error in {"token_invalid", "migration_source_changed"}
     assert len(updates) == 2 and len(replacements) == 1
     replacement = replacements[0]
     current = successor.get(run.run_id)
-    assert _record(current) == original_contract
-    assert _events(current) == _events(prepared)
+    assert _record(current) == pending.contract
+    assert _events(current) == _events(pending.binding)
     assert current.metadata["generation"] == replacement.binding.metadata["generation"]
     assert successor.authenticate(replacement.mcp_token).run_id == run.run_id
     with pytest.raises(XiaoxBindingError):
-        successor.authenticate(grant.mcp_token)
+        successor.authenticate(pending.grant.mcp_token)
 
     # The new owner may retire the outdated budget contract after its own
     # validation. The stale worker cannot perform that transition for it.
@@ -257,13 +238,13 @@ def test_replaced_generation_cannot_abort_a_new_owners_prepared_handoff(
         commit_plan_revision(
             successor,
             run.run_id,
-            proposal,
+            pending.proposal,
             generation=replacement.binding.metadata["generation"],
         )
     assert successor_error.value.code == "migration_source_changed"
     settled = successor.get(run.run_id)
     assert _record(settled)["state"] == "aborted"
-    assert _record(settled)["contract_digest"] == original_contract["contract_digest"]
+    assert _record(settled)["contract_digest"] == pending.contract["contract_digest"]
     assert "runtime_hierarchy" not in settled.run.metadata
 
 
@@ -348,10 +329,7 @@ def test_new_original_call_identity_requires_replanning_before_commit(hierarchy_
 def test_commit_failure_rolls_back_plan_activation_and_migration_together(
     hierarchy_actor, monkeypatch
 ):
-    store, run, grant = make_binding(hierarchy_actor)
-    generation = grant.binding.metadata["generation"]
-    proposal = revision(node())
-    prepared = prepare_plan_revision(store, run.run_id, proposal, generation=generation)
+    store, run, pending = _prepared(hierarchy_actor)
     original_save = store.repository.save_if_unchanged_in_session
 
     def fail_after_save(*args, **kwargs):
@@ -361,11 +339,11 @@ def test_commit_failure_rolls_back_plan_activation_and_migration_together(
     with monkeypatch.context() as patch:
         patch.setattr(store.repository, "save_if_unchanged_in_session", fail_after_save)
         with pytest.raises(RuntimeError, match="before original SQL transaction commits"):
-            commit_plan_revision(store, run.run_id, proposal, generation=generation)
+            commit_plan_revision(store, run.run_id, pending.proposal, generation=pending.generation)
 
     reopened = _reopen(hierarchy_actor)
-    assert reopened.get(run.run_id).run.to_dict() == prepared.run.to_dict()
-    committed = commit_plan_revision(reopened, run.run_id, proposal, generation=generation)
+    assert reopened.get(run.run_id).run.to_dict() == pending.binding.run.to_dict()
+    committed = commit_plan_revision(reopened, run.run_id, pending.proposal, generation=pending.generation)
     assert _record(committed)["state"] == "committed"
     assert committed.run.metadata["runtime_hierarchy"]["version"] == 1
     assert len(_events(committed)) == 2

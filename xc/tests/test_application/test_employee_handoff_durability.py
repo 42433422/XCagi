@@ -9,31 +9,46 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from app.application.agent_orchestrator import AgentRun
+from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+from app.application.agent_orchestrator.run_audit_scope import (
+    attach_child_result,
+    child_result_state,
+)
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_permission import drop_process_idempotency_memory
 from app.application.employee_runtime.handoff_commit import commit_registered_handoff
+from app.application.employee_runtime.task_continuity import (
+    TaskContinuityRuntime,
+    ledger_path,
+    load_employee_task_ledger,
+)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
 
-from .test_employee_handoff_e25 import _card, _start
+from .test_employee_handoff_e25 import _card, _seed_ledger
 from .test_employee_handoff_e25 import customers_db as customers_db
 
 
-@pytest.mark.parametrize("drift", [None, "owner", "tenant", "mod", "parent", "unbound", "self"])
-def test_child_attachment_requires_same_owner_tenant_and_mod(drift):
-    from app.application.agent_orchestrator import AgentRun
-    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
-
-    context = {"tenant_id": "1", "mod_id": "mod-a", "_mod_authorization": {"mod_id": "mod-a"}}
+def _child_pair(*, mod=True, parent_status="queued", **child_fields):
+    context = {"tenant_id": "1"}
+    if mod:
+        context.update(mod_id="mod-a", _mod_authorization={"mod_id": "mod-a"})
     parent = AgentRun(
-        user_id="owner", message="parent", metadata={"runtime_context": copy.deepcopy(context)}
+        user_id="owner", message="parent", status=parent_status, metadata={"runtime_context": context}
     )
     child = AgentRun(
         user_id="owner",
         message="child",
         metadata={"runtime_context": {**copy.deepcopy(context), "parent_run_id": parent.run_id}},
+        **child_fields,
     )
+    return parent, child
+
+
+def _change_child_scope(parent, child, drift, foreign_parent):
     if drift == "owner":
         child.user_id = "other"
     elif drift == "tenant":
@@ -43,29 +58,24 @@ def test_child_attachment_requires_same_owner_tenant_and_mod(drift):
             mod_id="mod-b", _mod_authorization={"mod_id": "mod-b"}
         )
     elif drift == "parent":
-        child.metadata["runtime_context"]["parent_run_id"] = "different-parent"
+        child.metadata["runtime_context"]["parent_run_id"] = foreign_parent
     elif drift == "unbound":
         child.metadata["runtime_context"].pop("parent_run_id")
     elif drift == "self":
         child.run_id = parent.run_id
+
+
+@pytest.mark.parametrize("drift", [None, "owner", "tenant", "mod", "parent", "unbound", "self"])
+def test_child_attachment_requires_same_owner_tenant_and_mod(drift):
+    parent, child = _child_pair()
+    _change_child_scope(parent, child, drift, "different-parent")
     assert attach_child_result(parent, child) is (drift is None)
     if drift:
         assert not parent.metadata.get("child_results")
 
 
 def test_child_attachment_snapshot_cannot_change_with_a_live_child_result():
-    from app.application.agent_orchestrator import AgentRun
-    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
-
-    parent = AgentRun(
-        user_id="owner", message="parent", metadata={"runtime_context": {"tenant_id": "1"}}
-    )
-    child = AgentRun(
-        user_id="owner",
-        message="child",
-        metadata={"runtime_context": {"tenant_id": "1", "parent_run_id": parent.run_id}},
-        final_output={"nested": {"value": "original"}},
-    )
+    parent, child = _child_pair(mod=False, final_output={"nested": {"value": "original"}})
     assert attach_child_result(parent, child)
     child.final_output["nested"]["value"] = "later-mutation"
     assert parent.metadata["child_results"][child.run_id]["final_output"] == {
@@ -75,9 +85,6 @@ def test_child_attachment_snapshot_cannot_change_with_a_live_child_result():
 
 @pytest.mark.parametrize("control", ["cancelled", "rejected", "paused"])
 def test_child_projection_keeps_latest_control_over_a_pending_response(control):
-    from app.application.agent_orchestrator import AgentRun
-    from app.application.agent_orchestrator.run_audit_scope import child_result_state
-
     child = AgentRun(
         user_id="owner",
         message="child",
@@ -95,36 +102,14 @@ def test_child_projection_keeps_latest_control_over_a_pending_response(control):
 def test_parent_public_view_refreshes_bound_child_without_writing_or_replaying(drift):
     from unittest.mock import Mock
 
-    from app.application.agent_orchestrator import AgentRun
     from app.fastapi_routes.domains.agent.route_support import public_run_dict
 
-    context = {"tenant_id": "1", "mod_id": "mod-a", "_mod_authorization": {"mod_id": "mod-a"}}
-    parent = AgentRun(
-        user_id="owner",
-        message="parent",
-        status="completed",
-        metadata={"runtime_context": copy.deepcopy(context)},
-    )
-    child = AgentRun(
-        user_id="owner",
-        message="child",
-        status="running",
-        metadata={"runtime_context": {**copy.deepcopy(context), "parent_run_id": parent.run_id}},
-    )
+    parent, child = _child_pair(parent_status="completed", status="running")
     parent.metadata["child_results"] = {
         child.run_id: {"status": "completed", "final_output": {"secret": "stale-result"}}
     }
     original = copy.deepcopy(parent.to_dict())
-    if drift == "owner":
-        child.user_id = "other"
-    elif drift == "tenant":
-        child.metadata["runtime_context"]["tenant_id"] = "2"
-    elif drift == "mod":
-        child.metadata["runtime_context"].update(
-            mod_id="mod-b", _mod_authorization={"mod_id": "mod-b"}
-        )
-    elif drift == "parent":
-        child.metadata["runtime_context"]["parent_run_id"] = "other-parent"
+    _change_child_scope(parent, child, drift, "other-parent")
     read = Mock(return_value=None if drift == "missing" else child)
     if drift == "read_error":
         read.side_effect = OSError("storage unavailable")
@@ -149,6 +134,10 @@ def test_parent_public_view_refreshes_bound_child_without_writing_or_replaying(d
 
 @pytest.fixture
 def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
+    return _handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor, 1)
+
+
+def _handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor, count):
     # Keep the real registered read and SQL repositories; isolate the tool deadline
     # boundary so these tests cannot stand in for the separate E25 process checks.
     monkeypatch.setattr(
@@ -164,10 +153,12 @@ def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
     workspace.mkdir()
     for employee in ("employee-a", "employee-b", "employee-c"):
         _card(workspace, employee)
-    task_id = _start(workspace)["task_id"]
+    seed = _seed_ledger(workspace, count)
+    task_id = next(iter(seed["tasks"]))
     factory = sessionmaker(bind=customers_db, expire_on_commit=False)
     return SimpleNamespace(
         workspace=workspace,
+        seed=seed,
         factory=factory,
         repository=lambda: SQLAlchemyAgentRunRepository(session_factory=factory),
         body={
@@ -188,8 +179,35 @@ def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
     )
 
 
+def _save_seed(env):
+    path = ledger_path(env.workspace)
+    path.write_text(json.dumps(env.seed), encoding="utf-8")
+    return path
+
+
+def _seed_target_grant(env, grant, *, authorize=False):
+    task = env.seed["tasks"][env.context["task_id"]]
+    if authorize:
+        task["authorized_employees"].append("employee-b")
+    task["grants"]["employee-b"] = grant
+    return _save_seed(env)
+
+
 def _commit(env, *, body=None, context=None):
     return commit_registered_handoff(body or env.body, str(env.workspace), context or env.context)
+
+
+def _task_runs(env):
+    return env.repository().list_task_runs(user_id="11", task_id=env.context["task_id"])
+
+
+def _existing_parent(env, message="original execution", **overrides):
+    context = {**env.context, "workspace_path": str(env.workspace), **overrides}
+    parent = AgentRun(user_id=str(context["user_id"]), message=message, status="running")
+    parent.metadata["runtime_context"] = context
+    apply_task_context(parent, context)
+    env.repository().save(parent)
+    return parent
 
 
 def test_parent_child_and_receipt_survive_repository_and_claim_memory_reentry(handoff_env):
@@ -214,7 +232,6 @@ def test_reconnect_reads_original_handoff_after_target_goes_offline(handoff_env,
         Unavailable,
         _original_handoff,
     )
-    from app.application.employee_runtime.task_continuity import load_employee_task_ledger
     from app.application.tools.workflow import execute_workflow_tool
 
     env = handoff_env
@@ -354,16 +371,7 @@ def _exercise_startup_handoff(
     monkeypatch.setattr(AgentToolExecutor, "execute", capture)
     ancestor_id = None
     if control.startswith("startup_db_second_hop"):
-        from app.application.employee_runtime.task_continuity import (
-            ledger_path,
-            load_employee_task_ledger,
-        )
-
-        ledger = load_employee_task_ledger(handoff_env.workspace)
-        task = ledger["tasks"][handoff_env.context["task_id"]]
-        task["authorized_employees"].append("employee-b")
-        task["grants"]["employee-b"] = ["business_db.read"]
-        ledger_path(handoff_env.workspace).write_text(json.dumps(ledger))
+        _seed_target_grant(handoff_env, ["business_db.read"], authorize=True)
         previous = _commit(handoff_env)
         assert previous["success"], previous
         ancestor_id = previous["parent_run_id"]
@@ -373,16 +381,7 @@ def _exercise_startup_handoff(
             context={**handoff_env.context, "employee_id": "employee-b", "run_id": previous["child_run_id"]},
         )
     elif control.startswith("startup_db_explicit") or control == "normal_explicit":
-        from app.application.agent_orchestrator.run_models import AgentRun
-        from app.application.agent_orchestrator.task_context import apply_task_context
-
-        parent = AgentRun(user_id="11", message="original execution", status="running")
-        parent.metadata["runtime_context"] = {
-            **handoff_env.context,
-            "workspace_path": str(handoff_env.workspace),
-        }
-        apply_task_context(parent, parent.metadata["runtime_context"])
-        handoff_env.repository().save(parent)
+        parent = _existing_parent(handoff_env)
         first = _commit(handoff_env, context={**handoff_env.context, "run_id": parent.run_id})
     else:
         first = _commit(handoff_env)
@@ -503,7 +502,6 @@ def _exercise_startup_handoff(
             from sqlalchemy.exc import TimeoutError as PoolTimeout
 
             from app.application.agent_orchestrator import task_dispatcher
-            from app.application.agent_orchestrator.run_models import AgentRun
             from app.application.agent_orchestrator.task_execution_sql_repository import (
                 SQLAlchemyTaskExecutionRepository,
             )
@@ -756,14 +754,7 @@ def test_same_operation_cannot_change_arguments_target_or_delegated_scope(handof
     assert first["success"], first
     conflict = _commit(handoff_env, body={**handoff_env.body, **change})
     assert conflict["error_code"] == "idempotency_conflict"
-    assert (
-        len(
-            handoff_env.repository().list_task_runs(
-                user_id="11", task_id=handoff_env.context["task_id"]
-            )
-        )
-        == 2
-    )
+    assert len(_task_runs(handoff_env)) == 2
 
 
 def test_distinct_operations_with_equal_arguments_have_independent_receipts(handoff_env):
@@ -789,7 +780,6 @@ def test_parallel_employees_retain_each_original_result_and_isolate_failure(
 
     from sqlalchemy import create_engine
 
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
     first = _commit(handoff_env)
     assert first["success"], first
@@ -859,30 +849,14 @@ def test_parallel_employees_retain_each_original_result_and_isolate_failure(
     ],
 )
 def test_explicit_parent_run_must_match_every_trusted_identity(handoff_env, field, value):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_orchestrator.task_context import apply_task_context
-
-    context = {**handoff_env.context, "workspace_path": str(handoff_env.workspace), field: value}
-    parent = AgentRun(user_id=str(context["user_id"]), message="existing parent", status="running")
-    parent.metadata["runtime_context"] = context
-    apply_task_context(parent, context)
-    handoff_env.repository().save(parent)
+    parent = _existing_parent(handoff_env, "existing parent", **{field: value})
     denied = _commit(handoff_env, context={**handoff_env.context, "run_id": parent.run_id})
     assert denied["error_code"] == "handoff_unauthorized"
     assert len(handoff_env.repository().list_recent(user_id=parent.user_id)) == 1
 
 
 def test_explicit_parent_run_is_reused_and_credentials_are_not_persisted(handoff_env):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_orchestrator.task_context import apply_task_context
-
-    parent = AgentRun(user_id="11", message="original execution", status="running")
-    parent.metadata["runtime_context"] = {
-        **handoff_env.context,
-        "workspace_path": str(handoff_env.workspace),
-    }
-    apply_task_context(parent, parent.metadata["runtime_context"])
-    handoff_env.repository().save(parent)
+    parent = _existing_parent(handoff_env)
     result = _commit(
         handoff_env,
         context={
@@ -899,19 +873,9 @@ def test_explicit_parent_run_is_reused_and_credentials_are_not_persisted(handoff
 
 
 def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
-    from app.application.employee_runtime.task_continuity import (
-        ledger_path,
-        load_employee_task_ledger,
-    )
-
     # Seed the historical grant before either canonical call. The retired JSON
     # handoff controller no longer writes permissions or chooses the next parent.
-    historical = load_employee_task_ledger(handoff_env.workspace)
-    task = historical["tasks"][handoff_env.context["task_id"]]
-    task["authorized_employees"].append("employee-b")
-    task["grants"]["employee-b"] = ["business_db.read"]
-    ledger_path(handoff_env.workspace).write_text(json.dumps(historical))
-    original = ledger_path(handoff_env.workspace).read_bytes()
+    original = _seed_target_grant(handoff_env, ["business_db.read"], authorize=True).read_bytes()
     first_receipt = _commit(handoff_env)
     assert first_receipt["success"], first_receipt
     receipt = _commit(
@@ -959,7 +923,6 @@ def test_known_failed_child_remains_failed_without_another_dispatch(handoff_env,
 def test_inflight_handoff_reads_original_child_then_accepts_its_late_receipt(
     handoff_env, monkeypatch
 ):
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
     original = AgentOrchestrator.start_run_from_plan
 
@@ -1036,12 +999,6 @@ def test_handoff_readback_cannot_clear_an_unknown_parent_snapshot(handoff_env, s
 def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state(
     handoff_env, monkeypatch, outcome
 ):
-    from app.application.employee_runtime.task_continuity import (
-        TaskContinuityRuntime,
-        ledger_path,
-        load_employee_task_ledger,
-    )
-
     receipt = {
         "success": False,
         "parent_run_id": "original-parent",
@@ -1059,10 +1016,8 @@ def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state
         "app.application.employee_runtime.handoff_commit.commit_registered_handoff",
         lambda *_args, **_kwargs: pytest.fail("legacy request dispatched another handoff"),
     )
-    path = ledger_path(handoff_env.workspace)
-    ledger = load_employee_task_ledger(handoff_env.workspace)
-    ledger["handoffs"]["original-handoff"] = {"result_payload": receipt, "status": outcome}
-    path.write_text(json.dumps(ledger))
+    handoff_env.seed["handoffs"]["original-handoff"] = {"result_payload": receipt, "status": outcome}
+    path = _save_seed(handoff_env)
     original = path.read_bytes()
     result = TaskContinuityRuntime(
         path, workspace=handoff_env.workspace, runtime_context=handoff_env.context
@@ -1082,7 +1037,8 @@ def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state
     )
     assert result["error_code"] == "legacy_continuity_reconciliation_required"
     assert path.read_bytes() == original
-    assert load_employee_task_ledger(handoff_env.workspace)["handoffs"]["original-handoff"] == {
+    ledger = load_employee_task_ledger(handoff_env.workspace)
+    assert ledger["handoffs"]["original-handoff"] == {
         "result_payload": receipt,
         "status": outcome,
     }
@@ -1092,12 +1048,6 @@ def test_retired_continuity_preserves_original_handoff_receipt_and_waiting_state
 
 @pytest.mark.parametrize("unknown", [{"outcome": "unknown"}, {"reconciliation_required": True}])
 def test_legacy_handoff_step_preserves_unknown_and_cannot_retry(handoff_env, monkeypatch, unknown):
-    from app.application.employee_runtime.task_continuity import (
-        TaskContinuityRuntime,
-        ledger_path,
-        load_employee_task_ledger,
-    )
-
     calls = []
 
     def unknown_handoff(*_args, **_kwargs):
@@ -1113,13 +1063,12 @@ def test_legacy_handoff_step_preserves_unknown_and_cannot_retry(handoff_env, mon
         "app.application.employee_runtime.handoff_commit.commit_registered_handoff", unknown_handoff
     )
 
-    path = ledger_path(handoff_env.workspace)
-    ledger = load_employee_task_ledger(handoff_env.workspace)
     task_id = handoff_env.context["task_id"]
-    step = ledger["tasks"][task_id]["steps"][0]
+    task = handoff_env.seed["tasks"][task_id]
+    step = task["steps"][0]
     step.update(status="recovering", result_payload={"child_run_id": "original-child", **unknown})
-    ledger["tasks"][task_id]["status"] = "recovering"
-    path.write_text(json.dumps(ledger))
+    task["status"] = "recovering"
+    path = _save_seed(handoff_env)
     original = path.read_bytes()
 
     def dispatch(action):
@@ -1144,7 +1093,6 @@ def test_inflight_duplicate_never_dispatches_a_second_child(handoff_env, monkeyp
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
     entered, release = threading.Event(), threading.Event()
     original = AgentOrchestrator.start_employee_handoff
@@ -1167,53 +1115,62 @@ def test_inflight_duplicate_never_dispatches_a_second_child(handoff_env, monkeyp
         first = execution.result(timeout=20)
     assert first["success"], first
     assert _commit(handoff_env) == first
-    assert (
-        len(
-            handoff_env.repository().list_task_runs(
-                user_id="11", task_id=handoff_env.context["task_id"]
-            )
-        )
-        == 2
-    )
+    assert len(_task_runs(handoff_env)) == 2
 
 
-def test_sealed_actor_mod_scope_is_preserved_and_revocation_rechecked(
-    handoff_env, customers_db, monkeypatch
-):
+def _handoff_session(env, customers_db, monkeypatch, *, role, username, session_id, tier=None, **mods):
     from datetime import timedelta
 
     from app.db.db_base import Base
-    from app.db.models.permission import Permission, Role
     from app.db.models.user import Session as UserSession
     from app.db.models.user import User
-    from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope, bind_agent_mod_scope
     from app.utils.time import utc_now_naive
 
     Base.metadata.create_all(customers_db)
-    monkeypatch.setattr("app.db.HostSessionLocal", handoff_env.factory)
-    with handoff_env.factory.begin() as db:
-        role = Role(name="admin")
-        role.permissions.append(Permission(code="customer.view", name="查看客户"))
+    monkeypatch.setattr("app.db.HostSessionLocal", env.factory)
+    with env.factory.begin() as db:
         db.add(role)
+        if tier is not None:
+            db.flush()
         db.add(
             User(
                 id=11,
-                username="handoff-owner",
+                username=username,
                 password="unused",
                 tenant_id=11,
-                role="admin",
+                role=role.name,
                 is_active=True,
+                **({"tier": tier} if tier is not None else {}),
             )
         )
         db.flush()
         db.add(
             UserSession(
-                session_id="test-private-session",
+                session_id=session_id,
                 user_id=11,
                 expires_at=utc_now_naive() + timedelta(hours=1),
-                entitled_mod_ids_json='["mod-a", "mod-b"]',
+                **mods,
             )
         )
+        return role.id
+
+
+def test_sealed_actor_mod_scope_is_preserved_and_revocation_rechecked(
+    handoff_env, customers_db, monkeypatch
+):
+    from app.db.models.permission import Permission, Role
+    from app.db.models.user import Session as UserSession
+    from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope, bind_agent_mod_scope
+
+    role = Role(name="admin")
+    role.permissions.append(Permission(code="customer.view", name="查看客户"))
+    _handoff_session(
+        handoff_env, customers_db, monkeypatch,
+        role=role,
+        username="handoff-owner",
+        session_id="test-private-session",
+        entitled_mod_ids_json='["mod-a", "mod-b"]',
+    )
 
     def context(mod):
         return {
@@ -1275,7 +1232,6 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
     import sys
     from pathlib import Path
 
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from tests.fixtures.employee_execution_faults import HANDOFF_CRASH_PROGRAM
 
     env = {
@@ -1363,18 +1319,10 @@ def test_new_operation_cannot_move_the_same_task_to_another_workspace(handoff_en
         handoff_env.context,
     )
     assert denied["error_code"] == "handoff_unauthorized"
-    assert (
-        len(
-            handoff_env.repository().list_task_runs(
-                user_id="11", task_id=handoff_env.context["task_id"]
-            )
-        )
-        == 2
-    )
+    assert len(_task_runs(handoff_env)) == 2
 
 
 def test_missing_task_root_requires_reconciliation_without_a_replacement(handoff_env, monkeypatch):
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.db.models.agent import AgentRunRecord
 
     first = _commit(handoff_env)
@@ -1391,9 +1339,7 @@ def test_missing_task_root_requires_reconciliation_without_a_replacement(handoff
     )
     assert result["reconciliation_required"] is True
     assert result["parent_run_id"] == first["parent_run_id"]
-    runs = handoff_env.repository().list_task_runs(
-        user_id="11", task_id=handoff_env.context["task_id"]
-    )
+    runs = _task_runs(handoff_env)
     assert [run.run_id for run in runs] == [first["child_run_id"]]
 
 
@@ -1418,12 +1364,7 @@ def test_unavailable_handoff_target_cannot_start_a_child(handoff_env, flags, cod
 
     assert result["success"] is False
     assert result["error_code"] == code
-    assert (
-        handoff_env.repository().list_task_runs(
-            user_id="11", task_id=handoff_env.context["task_id"]
-        )
-        == []
-    )
+    assert _task_runs(handoff_env) == []
 
 
 @pytest.mark.parametrize("interruption", ["role_revoke", "disable_account"])
@@ -1433,11 +1374,8 @@ def test_inflight_handoff_rechecks_original_session_after_role_revocation(
     """A revoked role cannot use a tool after an already admitted handoff."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    from datetime import timedelta
 
-    import app.db
     from app.application.rbac_app_service import RbacAppService
-    from app.db.db_base import Base
     from app.db.models.permission import Permission, Role
     from app.db.models.user import Session as UserSession
     from app.db.models.user import User
@@ -1445,38 +1383,18 @@ def test_inflight_handoff_rechecks_original_session_after_role_revocation(
         AgentModAuthorizationError,
         bind_agent_actor_scope,
     )
-    from app.utils.time import utc_now_naive
 
-    Base.metadata.create_all(customers_db)
-    monkeypatch.setattr(app.db, "HostSessionLocal", handoff_env.factory)
-    with handoff_env.factory.begin() as db:
-        role = Role(
+    role_id = _handoff_session(
+        handoff_env, customers_db, monkeypatch,
+        role=Role(
             name="tenant:11:handoff-reviewer",
             is_system=False,
             permissions=[Permission(code="customer.view", name="Read customer")],
-        )
-        db.add(role)
-        db.flush()
-        role_id = role.id
-        db.add(
-            User(
-                id=11,
-                username="handoff-revoke-owner",
-                password="unused",
-                tenant_id=11,
-                role=role.name,
-                tier="enterprise",
-                is_active=True,
-            )
-        )
-        db.flush()
-        db.add(
-            UserSession(
-                user_id=11,
-                session_id="handoff-revoke-original",
-                expires_at=utc_now_naive() + timedelta(hours=1),
-            )
-        )
+        ),
+        username="handoff-revoke-owner",
+        session_id="handoff-revoke-original",
+        tier="enterprise",
+    )
     ctx = {
         **handoff_env.context,
         "_actor_authorization": bind_agent_actor_scope(
@@ -1518,22 +1436,11 @@ def test_inflight_handoff_rechecks_original_session_after_role_revocation(
         assert db.get(User, 11).is_active is (interruption != "disable_account")
     with pytest.raises(AgentModAuthorizationError):
         bind_agent_actor_scope(session_id="handoff-revoke-original", user_id="11")
-    before = len(
-        handoff_env.repository().list_task_runs(
-            user_id="11", task_id=handoff_env.context["task_id"]
-        )
-    )
+    before = len(_task_runs(handoff_env))
     repeated = _commit(handoff_env, context=ctx)
     assert repeated.get("success") is not True, repeated
     assert len(attempts) == 1
-    assert (
-        len(
-            handoff_env.repository().list_task_runs(
-                user_id="11", task_id=handoff_env.context["task_id"]
-            )
-        )
-        == before
-    )
+    assert len(_task_runs(handoff_env)) == before
 
 
 @pytest.mark.parametrize("allowlist", [[], ["sales.query"], ["handoff_commit.execute"]])
@@ -1548,17 +1455,7 @@ def test_handoff_cannot_expand_live_employee_scope(handoff_env, allowlist):
 
 
 def test_handoff_cannot_replace_frozen_employee_scope(handoff_env):
-    from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_orchestrator.task_context import apply_task_context
-
-    parent = AgentRun(user_id="11", message="original execution", status="running")
-    parent.metadata["runtime_context"] = {
-        **handoff_env.context,
-        "workspace_path": str(handoff_env.workspace),
-        "employee_tool_allowlist": ["sales.query"],
-    }
-    apply_task_context(parent, parent.metadata["runtime_context"])
-    handoff_env.repository().save(parent)
+    parent = _existing_parent(handoff_env, employee_tool_allowlist=["sales.query"])
     result = _commit(
         handoff_env,
         context={
@@ -1576,14 +1473,7 @@ def test_handoff_cannot_replace_frozen_employee_scope(handoff_env):
 
 @pytest.mark.parametrize("target_grant", [[], ["sales.query"], "business_db.read"])
 def test_handoff_cannot_expand_registered_target_grant(handoff_env, target_grant):
-    from app.application.employee_runtime.task_continuity import (
-        ledger_path,
-        load_employee_task_ledger,
-    )
-
-    ledger = load_employee_task_ledger(handoff_env.workspace)
-    ledger["tasks"][handoff_env.context["task_id"]]["grants"]["employee-b"] = target_grant
-    ledger_path(handoff_env.workspace).write_text(json.dumps(ledger))
+    _seed_target_grant(handoff_env, target_grant)
     result = _commit(handoff_env)
     assert result["success"] is False
     assert result["error_code"] == "handoff_unauthorized"

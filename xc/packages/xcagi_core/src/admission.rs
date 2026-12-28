@@ -8,6 +8,7 @@ use pyo3::{
     types::{PyBool, PyDict, PySet, PyString},
 };
 use std::collections::{HashMap, HashSet};
+pub mod publication;
 
 /// Adapted from codex-core tools/parallel.rs. A SQL claim rechecks the newest
 /// snapshot after each wait and retry. Borrow ids and their cached hashes, and
@@ -197,6 +198,12 @@ pub fn native_error_kind(variant: &str, structured: bool) -> Option<&'static str
 
 #[cfg(feature = "python")]
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    use publication::host::*;
+    m.add_class::<ReadWindow>()?;
+    m.add_function(wrap_pyfunction!(host_read_eligible, m)?)?;
+    m.add_function(wrap_pyfunction!(parallel_read_eligible, m)?)?;
+    m.add_function(wrap_pyfunction!(published_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(publish_contracts, m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_window, m)?)?;
     m.add_function(wrap_pyfunction!(remaining_scope_budget, m)?)?;
     m.add_function(wrap_pyfunction!(child_budget, m)?)?;

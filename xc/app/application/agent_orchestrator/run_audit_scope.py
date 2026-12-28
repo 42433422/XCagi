@@ -12,12 +12,15 @@ from xcagi_core import (
     artifact_conflict_owners,
     artifact_dependencies,
     artifact_proofs,
+    audit_evidence,
     child_execution_state,
     manifest_outcome,
+    project_children,
     registered_children,
 )
 from xcagi_core import clarification_wait as _clarification_wait  # noqa: F401
 from xcagi_core import manual_reconciliation as _manual_reconciliation  # noqa: F401
+from xcagi_core import result_scope as _result_scope
 
 from app.application.agent_orchestrator.run_model_support import read_result_history
 from app.domain.task_lifecycle.results import verification_supports_business_completion
@@ -37,24 +40,11 @@ def contracted_child_identity(
 ) -> SubtaskContract:
     """Validate the frozen host contract against both current SQL run identities."""
     from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
-    from app.application.agent_orchestrator.task_context import task_context_of
 
+    # The contract validator owns task, parent, root and goal identity. Audit
+    # additionally rejects ambiguous Mod aliases and changes to a saved digest.
     contract = validate_subtask_binding(child, parent, current_goal=check_goal)
-    parent_task = task_context_of(parent)
-    child_task = task_context_of(child)
-    context = child.metadata.get("runtime_context") or {}
-    scope = _child_result_scope(parent, child)
-    if (
-        scope is None
-        or (contract.owner_id, contract.tenant_id, contract.mod_id) != scope
-        or contract.task_id != child_task.get("task_id")
-        or (context.get("task_id") and context["task_id"] != contract.task_id)
-        or context.get("parent_run_id") != parent.run_id
-        or contract.parent_task_id != parent_task.get("task_id")
-        or context.get("parent_task_id") != contract.parent_task_id
-        or contract.root_run_id != str(parent_task.get("root_run_id") or parent.run_id)
-        or child_task.get("root_run_id") != contract.root_run_id
-    ):
+    if (contract.owner_id, contract.tenant_id, contract.mod_id) != _child_result_scope(parent, child):
         raise ValueError("subtask_contract_identity_changed")
     snapshots = parent.metadata.get("child_results") or {}
     snapshot = snapshots.get(child.run_id) if isinstance(snapshots, dict) else None
@@ -66,35 +56,15 @@ def contracted_child_identity(
     return contract
 
 
-def _result_scope(run: Any, *, require_tenant: bool = True) -> tuple[str, str, str] | None:
-    context = run.metadata.get("runtime_context") or {}
-    if not isinstance(context, dict):
-        return None
-    binding = context.get("_mod_authorization") or {}
-    if not isinstance(binding, dict):
-        return None
-    owner, tenant = str(run.user_id or ""), str(context.get("tenant_id") or "")
-    mods = {
-        str(value)
-        for value in (binding.get("mod_id"), context.get("mod_id"), context.get("active_mod_id"))
-        if value
-    }
-    if len(mods) > 1:
-        return None
-    mod = next(iter(mods), "")
-    return (owner, tenant, mod) if owner and (tenant or not require_tenant) else None
-
-
 def _child_result_scope(parent: Any, child: Any) -> tuple[str, str, str] | None:
-    from app.application.agent_orchestrator.subtask_contracts import platform_management_child
-
     scope = _result_scope(parent, require_tenant=False)
     if scope is None or scope != _result_scope(child, require_tenant=False):
         return None
-    if not scope[1] and not (
-        child.metadata.get("subtask_contract") and platform_management_child(child, parent)
-    ):
-        return None
+    if not scope[1]:
+        from app.application.agent_orchestrator.subtask_contracts import platform_management_child
+
+        if not (child.metadata.get("subtask_contract") and platform_management_child(child, parent)):
+            return None
     return scope
 
 
@@ -187,105 +157,41 @@ def project_child_results(
     require_verified_completion: bool = False,
 ) -> dict[str, Any]:
     """Refresh only already bound children; missing or out-of-scope receipts stay unknown."""
-    children = parent.metadata.get("child_results") or {}
-    projected: dict[str, Any] = {}
-    for run_id in children if isinstance(children, dict) else ():
-        unknown = {
-            "status": "unknown",
-            "execution_state": "unknown",
-            "success": False,
-            "final_output": {},
-            "source": "child_run_unavailable",
-            "retryable": False,
-            "requires_reconciliation": True,
-            "parent_run_id": parent.run_id,
-        }
-        projected[run_id] = unknown
-        try:
-            child = read_run(str(run_id))
-            context = child.metadata.get("runtime_context") or {} if child is not None else {}
-            child_scope = _child_result_scope(parent, child) if child is not None else None
-            contracted = child is not None and "subtask_contract" in child.metadata
-            if (
-                child is None
-                or child.run_id != run_id
-                or child_scope is None
-                or context.get("parent_run_id") != parent.run_id
-                or (
-                    require_verified_completion
-                    and not contracted
-                    and (
-                        context.get("parent_task_id")
-                        != (parent.metadata.get("task_context") or {}).get("task_id")
-                        or context.get("employee_id") != parent.metadata.get("admin_employee_id")
-                    )
-                )
-            ):
-                continue
-            contract = contracted_child_identity(parent, child) if contracted else None
-            if contract is not None and (
-                not isinstance(children.get(run_id), dict)
-                or children[run_id].get("contract_digest") != contract.digest
-            ):
-                continue
-            state = child_result_state(child)
-            if state == "unknown" and read_result_history(child) is None:
-                continue
-            business_verified = False
-            # A bound child with no tools has no business effect to read back;
-            # the public view still refreshes its current completion message.
-            has_business_work = bool(child.steps or child.tool_calls or contracted)
-            if state == "completed":
-                if contract is not None:
-                    from app.application.agent_orchestrator.subtask_contracts import (
-                        validate_run_contract_output,
-                    )
 
-                    validate_run_contract_output(child)
-                if has_business_work and not _independently_verified_child(
-                    child, read_run, contracted=contracted, require_business_completion=False
-                ):
-                    continue
-                from app.application.agent_orchestrator.result_verification import (
-                    summarize_verification,
+    def resolve(child, contracted, children, run_id):
+        contract = contracted_child_identity(parent, child) if contracted else None
+        if contract is not None:
+            snapshot = children.get(run_id)
+            if not isinstance(snapshot, dict) or snapshot.get("contract_digest") != contract.digest:
+                return None
+        state = child_result_state(child)
+        if state == "unknown" and read_result_history(child) is None:
+            return None
+        work = bool(child.steps or child.tool_calls or contracted)
+        verified = False
+        if state == "completed":
+            if contracted:
+                from app.application.agent_orchestrator.subtask_contracts import (
+                    validate_run_contract_output,
                 )
 
-                business_verified = (
-                    isinstance(child.metadata.get("xiaox_runtime"), dict) and contracted
-                ) or verification_supports_business_completion(summarize_verification(child))
-            projected[run_id] = {
-                "status": state,
-                "execution_state": state,
-                "success": state == "completed" and (business_verified or not has_business_work),
-                "final_output": child.final_output,
-                "source": "child_run",
-                "run_id": child.run_id,
-                "parent_run_id": parent.run_id,
-                "parent_task_id": context.get("parent_task_id"),
-                "tenant_id": child_scope[1],
-                "employee_id": context.get("employee_id"),
-                **(
-                    {
-                        "execution_receipt_verified": True,
-                        "business_effect_verified": business_verified,
-                    }
-                    if state == "completed"
-                    else {}
-                ),
-                **(
-                    {"task_id": contract.task_id, "contract_digest": contract.digest}
-                    if contract is not None
-                    else {}
-                ),
-                **(
-                    {"requires_reconciliation": True, "retryable": False}
-                    if state == "unknown"
-                    else {}
-                ),
-            }
-        except RECOVERABLE_ERRORS:
-            continue
-    return projected
+                validate_run_contract_output(child)
+            if work and not _independently_verified_child(
+                child, read_run, contracted=contracted, require_business_completion=False
+            ):
+                return None
+            from app.application.agent_orchestrator.result_verification import (
+                summarize_verification,
+            )
+
+            verified = (
+                isinstance(child.metadata.get("xiaox_runtime"), dict) and contracted
+            ) or verification_supports_business_completion(summarize_verification(child))
+        return state, contract, work, verified
+
+    return project_children(
+        parent, read_run, _child_result_scope, resolve, require_verified_completion, RECOVERABLE_ERRORS
+    )
 
 
 def _independently_verified_child(
@@ -663,44 +569,15 @@ def _result_source(run: Any) -> dict[str, Any]:
     if type(generation) is not int or generation < 0:
         raise ValueError("result generation is invalid")
     dependencies = artifact_dependencies(step.params for step, _ in steps)
-    evidence = []
-    # Preserve the first active step and the last attempt, even when a retry failed.
-    by_step = {step.step_id: (step, call) for step, call in reversed(steps)}
-    for call in run.tool_calls:
-        step, latest = by_step.get(call.step_id, (None, None))
-        current = latest is not None and latest.call_id == call.call_id
-        # A transport, admission or surface receipt can settle its own operation
-        # without supplying independent business facts to the goal reviewer.
-        fact_verified = (
-            step is not None
-            and current
-            and id(step) in verified
-            and verification_supports_business_completion(call.metadata.get("verification"))
-        )
-        payload = redact(copy.deepcopy(call.output))
+
+    def encode(output):
+        payload = redact(copy.deepcopy(output))
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
-        evidence.append(
-            {
-                "source": "agent_runs.tool_calls",
-                "run_id": run.run_id,
-                "step_id": call.step_id,
-                "call_id": call.call_id,
-                "tool_id": call.tool_id,
-                "action": call.action,
-                "current_attempt": current,
-                "execution_status": call.status,
-                "verification_status": "verified"
-                if fact_verified
-                else "contract_checked"
-                if current and settled
-                else "unverified",
-                "output_sha256": canonical_hash(call.output),
-                "display_sha256": canonical_hash(payload),
-                "serialized_bytes": len(encoded),
-                "inline_complete": len(encoded) <= 16384,
-                **({"output": payload} if len(encoded) <= 16384 else {}),
-            }
-        )
+        return payload, canonical_hash(output), canonical_hash(payload), len(encoded)
+
+    # Bind only the first active step's last attempt, including a failed retry.
+    active = {step.step_id: (call, id(step) in verified) for step, call in reversed(steps)}
+    evidence = audit_evidence(run, active, settled, encode)
     execution_state = child_result_state(run)
     if (
         not native

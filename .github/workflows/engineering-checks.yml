@@ -439,6 +439,10 @@ jobs:
             tests/test_application/test_admin_duty_dispatch.py::test_solution_reception_reads_scoped_original_employee_calls \
             tests/test_routes/test_enterprise_solution_handoff.py \
             tests/integration/test_enterprise_solution_chain.py
+      - name: Install the distribution sandbox for native workspace tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
       - name: Verify standalone Rust kernel and host turn receipts
         run: |
           cargo test --locked --manifest-path packages/xcagi_core/Cargo.toml

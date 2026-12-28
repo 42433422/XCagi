@@ -8,7 +8,6 @@ from modstore_server.agent_butler_api import ButlerMessageDTO, CorpChatDTO, butl
 from modstore_server.solution_advisor_catalog import build_solution_manifest
 from tests.fixtures.solution_catalog import _semantic_fixture as _semantic_fixture
 from tests.fixtures.solution_catalog import catalogue as catalogue
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 @pytest.mark.asyncio

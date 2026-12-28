@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from itertools import chain
 from typing import Any
+
+from xcagi_core import trace_additions
 
 from .run_models import AgentArtifact, AgentRun, artifact_from_dict
 from .trace_payloads import (
@@ -269,62 +272,29 @@ def _artifact_from_excel_analysis_payload(
 def _iter_inferred_artifacts(
     payload: dict[str, Any],
 ) -> Iterator[AgentArtifact]:
+    decoders = (
+        (_artifact_from_ocr_payload, ("ocr_result", "ocr", "recognized_text")),
+        (_artifact_from_file_analysis_payload, ("file_analysis", "analysis_result")),
+        (_artifact_from_generated_document_payload, ("document", "generated_document", "office_document")),
+        (_artifact_from_excel_analysis_payload, ("excel_analysis",)),
+    )
     for item in _iter_payload_dicts(payload):
-        for key in ("ocr_result", "ocr", "recognized_text"):
-            nested = item.get(key)
-            if isinstance(nested, dict):
-                artifact = _artifact_from_ocr_payload(nested)
-                if artifact is not None:
-                    yield artifact
-        for key in ("file_analysis", "analysis_result"):
-            nested = item.get(key)
-            if isinstance(nested, dict):
-                artifact = _artifact_from_file_analysis_payload(nested)
-                if artifact is not None:
-                    yield artifact
-        for key in ("document", "generated_document", "office_document"):
-            nested = item.get(key)
-            if isinstance(nested, dict):
-                artifact = _artifact_from_generated_document_payload({"document": nested})
-                if artifact is not None:
-                    yield artifact
-        excel_analysis = item.get("excel_analysis")
-        if isinstance(excel_analysis, dict):
-            artifact = _artifact_from_excel_analysis_payload(excel_analysis)
-            if artifact is not None:
-                yield artifact
-        for factory in (
-            _artifact_from_ocr_payload,
-            _artifact_from_file_analysis_payload,
-            _artifact_from_generated_document_payload,
-            _artifact_from_excel_analysis_payload,
-        ):
-            artifact = factory(item)
-            if artifact is not None:
+        for factory, keys in decoders:
+            for key in keys:
+                nested = item.get(key)
+                if isinstance(nested, dict):
+                    source = {"document": nested} if factory is _artifact_from_generated_document_payload else nested
+                    if artifact := factory(source):
+                        yield artifact
+        for factory, _ in decoders:
+            if artifact := factory(item):
                 yield artifact
 
 
 def _extract_artifacts(payload: dict[str, Any]) -> list[AgentArtifact]:
-    artifacts: list[AgentArtifact] = []
-    seen: set[tuple[str, str, str, str, str]] = set()
-    for explicit in _iter_explicit_artifact_payloads(payload):
-        artifact = artifact_from_dict(explicit)
-        if not artifact.artifact_type:
-            continue
-        signature = _artifact_signature(artifact)
-        if signature in seen:
-            continue
-        seen.add(signature)
-        artifacts.append(artifact)
-    for artifact in _iter_inferred_artifacts(payload):
-        if not artifact.artifact_type:
-            continue
-        signature = _artifact_signature(artifact)
-        if signature in seen:
-            continue
-        seen.add(signature)
-        artifacts.append(artifact)
-    return artifacts
+    explicit = map(artifact_from_dict, _iter_explicit_artifact_payloads(payload))
+    rows = [a for a in chain(explicit, _iter_inferred_artifacts(payload)) if a.artifact_type]
+    return trace_additions([], rows, _artifact_signature)
 
 
 def _refresh_artifact_metadata(run: AgentRun) -> None:

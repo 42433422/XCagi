@@ -12,7 +12,6 @@ from pathlib import Path
 import yaml
 
 from tests.test_catalog_auto_publish import _package
-from tests.test_catalog_auto_publish import signing_key as signing_key
 
 
 def test_market_image_sdk_loads_without_host_checkout(tmp_path, signing_key):

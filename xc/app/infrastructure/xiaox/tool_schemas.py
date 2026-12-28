@@ -2,33 +2,28 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import mcp_schemas
+from xcagi_core import EXCEL_EXPORT_HINT as EXCEL_EXPORT_HINT
+from xcagi_core import WORD_DRAFT_HINT as WORD_DRAFT_HINT
+from xcagi_core import (
+    XIAOX_INLINE_LIMIT,
+    XIAOX_TOOL_NAMES,
+    clone_contract,
+    inline_schema,
+    mcp_schemas,
+    task_projection,
+)
+from xcagi_core import host_read_eligible as host_read_eligible
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 from app.domain.office_draft import OFFICE_ACTION
-from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
 if TYPE_CHECKING:
     from jsonschema import ValidationError
     from mcp.types import Tool
-
-
-EXCEL_EXPORT_HINT = (
-    '用 execute_action 提交 {"tool_id":"excel_analysis","action":"export",'
-    '"params":{"file_path":"示例.xlsx","rows":[{"品名":"示例","数量":1}]}}。'
-    '按原请求填写文件名和数据。单次直接导出无需 assess_task，等真实回执，禁止编造下载链接或审批。'
-)
-WORD_DRAFT_HINT = (
-    '生成 Word 报告用 generate_office_document.execute。经营分析先用 execute_read 查授权的市场和交付总览，区分快照与当日增量。'
-    '直接把写好的正文按此结构传入 params，首次用 {"output_format":"docx","draft_publication":'
-    '{"title":"报告标题","paragraphs":["完整正文第一段","第二段"],"previous_version":null}}。'
-    '不传 prompt、request、文件名或路径，不另调 assess_task。等待原审批及制品回执。'
-)
 
 
 def schema_violation(error: ValidationError) -> dict[str, str | int | float | list[str]]:
@@ -151,18 +146,9 @@ def mcp_tool_definitions() -> list[Tool]:
     return [Tool(name=name, **definitions[name]) for name in (*core, *plans)]
 
 
-def host_read_eligible(spec: ToolActionSpecV2) -> bool:
-    """Only unconditional, idempotent, low-risk reads may omit model control fields."""
-    return bool(spec.read_only and spec.idempotent and not spec.approval_required and spec.risk == "low")
-
-
 def inline_contract_supported(spec: ToolActionSpecV2) -> bool:
     """Bound first-layer prompt size; complex refs remain available through search."""
-    encoded = json.dumps(spec.input_schema, ensure_ascii=False)
-    # Local references refer to the original schema root, not the MCP envelope.
-    return len(encoded.encode("utf-8")) <= 8000 and not any(
-        token in encoded for token in ('"$ref"', '"$dynamicRef"', '"$id"', '"$anchor"', '"$dynamicAnchor"')
-    )
+    return inline_schema(json.dumps(spec.input_schema, ensure_ascii=False))
 
 
 def read_batches(spec, batches):
@@ -175,74 +161,43 @@ def read_batches(spec, batches):
 
 
 def project_task_tool_definitions(
-    definitions: Iterable[Tool], specs: Iterable[ToolActionSpecV2], *, batches=None,
+    definitions: Iterable[Tool], specs: Iterable[ToolActionSpecV2], *, batches=None, publish=None,
 ) -> list[Tool]:
-    """Render a small live task projection of the existing authority, never a new catalog."""
-    selected = [spec for spec in specs if inline_contract_supported(spec)][:8]
-    reads = [spec for spec in selected if host_read_eligible(spec)]
+    """Render and publish the same bounded, authorized snapshot."""
+    offers, contracts = [], []
+    for spec in specs:
+        encoded = json.dumps(spec.input_schema, ensure_ascii=False)
+        if not inline_schema(encoded):
+            continue
+        digest = spec.schema_digest
+        read = host_read_eligible(spec)
+        pages = len(read_batches(spec, batches)) if read else 0
+        offers.append((spec.tool_id, spec.action, spec.description, digest, encoded, read, pages))
+        contracts.append((spec, digest))
+        if len(offers) == XIAOX_INLINE_LIMIT:
+            break
 
-    def pair(spec: ToolActionSpecV2) -> dict[str, Any]:
-        return {"tool_id": {"const": spec.tool_id}, "action": {"const": spec.action}}
-
-    def read_params(spec):
-        raw = copy.deepcopy(spec.input_schema)
-        pages = read_batches(spec, batches)
-        if not pages:
-            return raw
-        return {"oneOf": [
-            {"allOf": [raw, {"not": {"required": ["original_batch"]}}]},
-            {"type": "object", "required": ["original_batch"], "additionalProperties": False,
-             "properties": {"original_batch": {"type": "integer", "minimum": 1, "maximum": len(pages),
-                                                "description": "原名单每 100 项一批，按原顺序从 1 开始"}}},
-        ]}
-
+    actions, hint, reads, label = json.loads(task_projection(offers, OFFICE_ACTION))
     projected = []
-    for original in definitions:
-        tool = copy.deepcopy(original)
+    for source in definitions:
+        if source.name == "execute_read" and not reads:
+            continue
+        if source.model_fields_set <= {"name", "description", "input_schema"}:
+            tool = source.model_copy(update={"input_schema": clone_contract(source.input_schema)})
+        else:
+            tool = source.model_copy(deep=True)
         if tool.name in {"execute_action", "capability_describe"}:
-            # Never publish the whole static registry (or the Cartesian product
-            # of its tool/action enums). Search remains the full-catalog path.
+            properties = tool.input_schema["properties"]
             for field in ("tool_id", "action"):
-                tool.input_schema["properties"][field] = {"type": "string"}
+                properties[field] = {"type": "string"}
             tool.input_schema.pop("allOf", None)
-            if tool.name == "execute_action" and selected:
-                if any((spec.tool_id, spec.action) == OFFICE_ACTION for spec in selected):
-                    tool.description += " " + WORD_DRAFT_HINT
-                if any((spec.tool_id, spec.action) == ("excel_analysis", "export") for spec in selected):
-                    tool.description += " " + EXCEL_EXPORT_HINT
-                if any((spec.tool_id, spec.action) == ("desktop_automation", "computer_observe") for spec in selected):
-                    tool.description += (
-                        " 仅当任务确实需要查看桌面应用或网页界面（如当前窗口、界面操作）时才观察界面，"
-                        "不要用于文件读写、数据查询、账号密码或系统隐私权限设置；没有对应能力时如实说明。"
-                        'tool_id="desktop_automation",action="computer_observe",params={"include_controls":true}。'
-                        "操作仅在授权内按当前界面进行，操作后重新观察。"
-                    )
-                tool.input_schema["allOf"] = [
-                    {
-                        "if": {"required": ["tool_id", "action"], "properties": pair(spec)},
-                        "then": {"properties": {
-                            "params": copy.deepcopy(spec.input_schema),
-                            "schema_digest": {
-                                "type": "string",
-                                "description": f"{spec.description[:300]} 当前契约摘要：{spec.schema_digest}",
-                            },
-                        }},
-                    }
-                    for spec in selected
-                ]
-        elif tool.name == "execute_read":
-            if not reads:
-                continue
-            tool.input_schema["oneOf"] = [
-                {
-                    "description": spec.description[:300],
-                    "required": ["tool_id", "action", "params"],
-                    "properties": {**pair(spec), "params": read_params(spec)},
-                }
-                for spec in reads
-            ]
-            tool.description += " 当前可直接读取：" + "、".join(
-                f"tool_id={spec.tool_id}, action={spec.action}（{spec.description[:100]}）" for spec in reads
-            )
+            if tool.name == "execute_action" and actions:
+                tool.input_schema["allOf"] = actions
+                tool.description += hint
+        if tool.name == "execute_read":
+            tool.input_schema["oneOf"] = reads
+            tool.description += label
         projected.append(tool)
+    if publish is not None:
+        publish(contracts)
     return sorted(projected, key=lambda tool: tool.name != "execute_read")

@@ -243,13 +243,8 @@ def _wholesale_source_totals(conn: sqlite3.Connection, source_ref: str, receiver
     return [totals[unit] for unit in sorted(totals)]
 
 
-def register_handover(app, mod_id: str, manifest_path: Path):
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest["id"] != mod_id:
-        raise ValueError("industry handover identity mismatch")
-    settings = manifest["quantity_handover"]
-    router = APIRouter(prefix=f"/api/mod/{mod_id}/handovers", tags=[mod_id])
-
+def handover_storage(mod_id: str):
+    """Bind the registered Mod first, then resolve its owner on every request."""
     def storage(request: Request) -> Path:
         if get_mod_context(request).mod_id != mod_id:
             raise HTTPException(403, "扩展上下文不匹配")
@@ -257,6 +252,18 @@ def register_handover(app, mod_id: str, manifest_path: Path):
         if not scope or not scope[1]:
             raise HTTPException(403, "须由企业主账号办理")
         return owner_workspace(mod_id, owner_id=scope[0]).file_path("handovers.db")
+
+    return storage
+
+
+def register_handover(app, mod_id: str, manifest_path: Path):
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest["id"] != mod_id:
+        raise ValueError("industry handover identity mismatch")
+    settings = manifest["quantity_handover"]
+    router = APIRouter(prefix=f"/api/mod/{mod_id}/handovers", tags=[mod_id])
+
+    storage = handover_storage(mod_id)
 
     @router.get("")
     def listing(after: str = Query("", max_length=64),

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -96,20 +98,29 @@ def setup_factory(trusted_actor, monkeypatch, tmp_path):
             repository=repository,
             tool_executor=SimpleNamespace(execute=AgentToolExecutor().execute),
         )
+        bridge = XiaoxToolBridge(store, orchestrator)
         return SimpleNamespace(
             actor=actor,
             run=run,
             repository=repository,
             store=store,
             grant=grant,
-            bridge=XiaoxToolBridge(store, orchestrator),
+            bridge=bridge,
+            invoke=partial(bridge.invoke, grant.mcp_token) if grant else None,
+            current=partial(repository.get, run.run_id),
+            binding=partial(store.get, run.run_id),
         )
 
     return create
 
 
+@pytest.fixture
+def setup(setup_factory):
+    return setup_factory()
+
+
 def _arguments(setup, report):
-    current = complexity_view(setup.store.get(setup.run.run_id).run)
+    current = complexity_view(setup.binding().run)
     return {
         "assessment": report,
         "expected_revision": current["revision"],
@@ -118,24 +129,27 @@ def _arguments(setup, report):
 
 
 def _assess(setup, report):
-    return setup.bridge.invoke(setup.grant.mcp_token, "assess_task", _arguments(setup, report))
+    return setup.invoke("assess_task", _arguments(setup, report))
 
 
-def _action(setup, action, *, call_id="call", params=None):
-    description = setup.bridge.invoke(
-        setup.grant.mcp_token, "capability_describe", {"tool_id": "customers", "action": action}
-    )
-    return setup.bridge.invoke(
-        setup.grant.mcp_token,
-        "execute_action",
-        {
-            "tool_id": "customers",
-            "action": action,
-            "call_id": call_id,
-            "params": params or {},
-            "schema_digest": description["capability"]["schema_digest"],
-        },
-    )
+def _customer_arguments(setup, action, *, call_id="call", params=None):
+    target = {"tool_id": "customers", "action": action}
+    description = setup.invoke("capability_describe", target)
+    return {
+        **target,
+        "call_id": call_id,
+        "params": params or {},
+        "schema_digest": description["capability"]["schema_digest"],
+    }
+
+
+def _action(setup, action, **kwargs):
+    return setup.invoke("execute_action", _customer_arguments(setup, action, **kwargs))
+
+
+def _answer(setup, run, **data):
+    run.events.append(RunEvent(run_id=run.run_id, event_type="runtime.input_answered", data=data))
+    setup.repository.save(run)
 
 
 def _protected(run):
@@ -166,17 +180,10 @@ def _assessment_events(run):
 def _record_unknown_write(setup):
     """Use the original SQL claim/receipt APIs for an unsettled business effect."""
     _assess(setup, _report(tools=["customers.create"]))
-    description = setup.bridge.invoke(
-        setup.grant.mcp_token, "capability_describe", {"tool_id": "customers", "action": "create"}
+    arguments = _customer_arguments(
+        setup, "create", params={"unit_name": "unsettled-original-effect"}, call_id="original-write"
     )
-    binding = setup.store.get(setup.run.run_id)
-    arguments = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "unsettled-original-effect"},
-        "call_id": "original-write",
-        "schema_digest": description["capability"]["schema_digest"],
-    }
+    binding = setup.binding()
     claim, created = setup.store.claim_call(
         setup.run.run_id,
         **{key: value for key, value in arguments.items() if key != "schema_digest"},
@@ -198,27 +205,26 @@ def _record_unknown_write(setup):
     return binding, receipt, arguments
 
 
-def test_default_activation_and_mcp_discovery_use_existing_authority(setup_factory):
-    setup = setup_factory()
-    result = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", {})
+def test_default_activation_and_mcp_discovery_use_existing_authority(setup):
+    result = setup.invoke("assess_task", {})
     assert result["success"] is True
     assert result["complexity"]["enabled"] is True
     assert result["complexity"]["level"] is None
     assert result["complexity"]["minimum_level"] == "C2"
     assert result["host_facts"]["available_tool_count"] == 2
     assert "available_tools" not in result["host_facts"]
-    catalogue = setup.bridge.invoke(setup.grant.mcp_token, "capability_search", {})
+    catalogue = setup.invoke("capability_search", {})
     assert {f"{row['tool_id']}.{row['action']}" for row in catalogue["capabilities"]} == {
         "customers.create",
         "customers.query",
     }
     assert result["host_facts"]["can_delegate"] is False
-    assert "assess_task" in recognition_instructions(setup.store.get(setup.run.run_id).run)
+    assert "assess_task" in recognition_instructions(setup.binding().run)
     assert any(
         tool.name == "assess_task"
         for tool in setup.bridge.list_tool_definitions(setup.grant.mcp_token)
     )
-    assert setup.store.get(setup.run.run_id).metadata["calls"] == {}
+    assert setup.binding().metadata["calls"] == {}
     assert len(setup.repository.list_recent()) == 1
 
 
@@ -246,7 +252,7 @@ def test_resource_advice_uses_original_sql_budget_and_review_reserve(
             },
         ),
     )
-    before = setup.repository.get(setup.run.run_id)
+    before = setup.current()
     report = _report()
     report["resources"] = {
         "cost_units": remaining + 1 if remaining is not None else 1,
@@ -264,7 +270,7 @@ def test_resource_advice_uses_original_sql_budget_and_review_reserve(
     assert advice["resources"]["budget_status"] == ("unknown" if remaining is None else "exceeded")
     assert advice["strategy"] == ("single_tool" if remaining is None else "safe_pause")
     assert advice["risks"]["host_authorization"] == "required"
-    saved = setup.repository.get(setup.run.run_id)
+    saved = setup.current()
     assert {key: saved.metadata[key] for key in original} == original
     assert _protected(saved) == _protected(before)
     assert saved.metadata["xiaox_runtime"]["verification_budget"] == reserve
@@ -309,7 +315,7 @@ def test_real_sql_runtime_freezes_sdk_model_capacities_once(
         )
     )
     assert result["ok"] is True, result
-    saved = setup.repository.get(setup.run.run_id)
+    saved = setup.current()
     expected = {"context_window": 32000}
     if compact_limit is not None:
         expected["max_output_tokens"] = 8000
@@ -336,10 +342,9 @@ def test_real_sql_runtime_freezes_sdk_model_capacities_once(
     ],
 )
 def test_host_tool_reversibility_requires_explicit_boolean_policy(
-    setup_factory, monkeypatch, policy, idempotent, irreversible, unknown
+    setup, monkeypatch, policy, idempotent, irreversible, unknown
 ):
-    setup = setup_factory()
-    specs = list(setup.bridge.visible_actions(setup.store.get(setup.run.run_id), []))
+    specs = list(setup.bridge.visible_actions(setup.binding(), []))
     specs = [
         replace(spec, policy=policy, idempotent=idempotent) if spec.action == "create" else spec
         for spec in specs
@@ -355,7 +360,7 @@ def test_host_tool_reversibility_requires_explicit_boolean_policy(
     assert risks["minimum_score"] == (5 if irreversible else 1)
     assert risks["unknown"] is unknown
     assert risks["host_authorization"] == "required"
-    assert setup.repository.get(setup.run.run_id).metadata[KEY]["risks"] == risks
+    assert setup.current().metadata[KEY]["risks"] == risks
 
 
 def test_truthy_malformed_persistent_goal_context_does_not_enable_c5(setup_factory):
@@ -363,30 +368,29 @@ def test_truthy_malformed_persistent_goal_context_does_not_enable_c5(setup_facto
     report = _report()
     report["intent"] = "persistent_goal"
     report["persistent_goal"] = {"requested": True, "evidence": [setup.run.message]}
-    original = _protected(setup.repository.get(setup.run.run_id))
+    original = _protected(setup.current())
     result = _assess(setup, report)
     assert result["host_facts"]["can_persist_goal"] is False
     assert result["complexity"]["level"] == "C5"
     assert result["complexity"]["status"] == "blocked"
     assert result["complexity"]["strategy"] == "safe_pause"
-    assert _protected(setup.repository.get(setup.run.run_id)) == original
+    assert _protected(setup.current()) == original
 
 
 @pytest.mark.parametrize("tool_name", ["execute_action", "task_evidence"])
 def test_unknown_receipt_observation_uses_metadata_cas_without_reopening_execution(
-    setup_factory, tool_name
+    setup, tool_name
 ):
-    setup = setup_factory()
     binding, receipt, arguments = _record_unknown_write(setup)
     original = copy.deepcopy(receipt)
-    before = setup.repository.get(setup.run.run_id)
+    before = setup.current()
     assert before.metadata["non_retryable"] is True
     assert before.metadata["xiaox_runtime"]["calls"]["original-write"]["state"] == "unknown"
     observed = observe_complexity(setup.bridge, binding, tool_name, receipt)
     assert {key: value for key, value in observed.items() if key != "complexity"} == original
     assert receipt == original
     assert observed["complexity"]["reassessment_required"] is True
-    after = setup.repository.get(setup.run.run_id)
+    after = setup.current()
     assert after.status == before.status == "unknown"
     assert after.metadata == {
         **before.metadata,
@@ -398,26 +402,25 @@ def test_unknown_receipt_observation_uses_metadata_cas_without_reopening_executi
     assert after.final_output == before.final_output
     assert _assessment_events(after) == _assessment_events(before)
     with pytest.raises(XiaoxBindingError) as exc:
-        setup.bridge.invoke(setup.grant.mcp_token, "execute_action", arguments)
+        setup.invoke("execute_action", arguments)
     assert exc.value.code == "reconciliation_required"
-    assert setup.repository.get(setup.run.run_id).metadata == after.metadata
+    assert setup.current().metadata == after.metadata
     assert len(setup.repository.list_recent()) == 1
 
 
-def test_stale_generation_cannot_mark_new_generation_for_reassessment(setup_factory):
-    setup = setup_factory()
-    binding = setup.store.get(setup.run.run_id)
+def test_stale_generation_cannot_mark_new_generation_for_reassessment(setup):
+    binding = setup.binding()
     setup.store.close(setup.run.run_id, generation=binding.metadata["generation"])
     fresh = setup.store.create(
         setup.run.run_id,
         allowed_actions=binding.metadata["allowed_actions"],
         runtime_config=binding.metadata["runtime_config"],
     )
-    before = setup.repository.get(setup.run.run_id)
+    before = setup.current()
     assert fresh.binding.metadata["generation"] == binding.metadata["generation"] + 1
     receipt = {"success": False, "status": "failed", "error_code": "original_tool_failed"}
     result = observe_complexity(setup.bridge, binding, "execute_action", receipt)
-    after = setup.repository.get(setup.run.run_id)
+    after = setup.current()
     assert after.metadata == before.metadata
     assert "task_complexity_reassessment" not in after.metadata
     assert after.status == before.status
@@ -426,11 +429,10 @@ def test_stale_generation_cannot_mark_new_generation_for_reassessment(setup_fact
 
 @pytest.mark.parametrize("failure_site", ["read", "cas"])
 def test_observation_failure_cannot_replace_committed_unknown_receipt(
-    setup_factory, monkeypatch, failure_site
+    setup, monkeypatch, failure_site
 ):
-    setup = setup_factory()
     binding, receipt, arguments = _record_unknown_write(setup)
-    before = setup.repository.get(setup.run.run_id)
+    before = setup.current()
 
     def unavailable(*_args, **_kwargs):
         raise OSError("derived observation unavailable")
@@ -441,10 +443,10 @@ def test_observation_failure_cannot_replace_committed_unknown_receipt(
         else:
             patch.setattr(setup.repository, "save_if_unchanged", unavailable)
         assert observe_complexity(setup.bridge, binding, "execute_action", receipt) is receipt
-    after = setup.repository.get(setup.run.run_id)
+    after = setup.current()
     assert after.to_dict() == before.to_dict()
     with pytest.raises(XiaoxBindingError) as exc:
-        setup.bridge.invoke(setup.grant.mcp_token, "execute_action", arguments)
+        setup.invoke("execute_action", arguments)
     assert exc.value.code == "reconciliation_required"
 
 
@@ -489,7 +491,7 @@ def test_complexity_switch_keeps_frozen_and_live_semantics(
     else:
         monkeypatch.setenv("FHD_TASK_COMPLEXITY_ENABLED", value)
     setup = setup_factory(create_binding=False)
-    run = setup.repository.get(setup.run.run_id)
+    run = setup.current()
     before = copy.deepcopy(run.metadata)
     assert before[CONFIG_KEY]["enabled"] is enabled
     assert (KEY in before) is enabled
@@ -503,16 +505,15 @@ def test_complexity_switch_keeps_frozen_and_live_semantics(
     assert run.metadata == before
 
 
-def test_sql_reopen_reuses_goal_thread_calls_budget_and_assessment(setup_factory):
-    setup = setup_factory()
+def test_sql_reopen_reuses_goal_thread_calls_budget_and_assessment(setup):
     setup.store.record_thread(
         setup.run.run_id,
         "sdk-original-thread",
         generation=setup.grant.binding.metadata["generation"],
     )
-    before = _protected(setup.store.get(setup.run.run_id).run)
+    before = _protected(setup.binding().run)
     assert _assess(setup, _report())["complexity"]["level"] == "C1"
-    stored = setup.repository.get(setup.run.run_id)
+    stored = setup.current()
     saved = copy.deepcopy(stored.metadata[KEY])
     assert _protected(stored) == before
     assert stored.metadata["xiaox_runtime"]["tool_invocation_count"] == 1
@@ -527,14 +528,13 @@ def test_sql_reopen_reuses_goal_thread_calls_budget_and_assessment(setup_factory
     assert len(setup.repository.list_recent()) == 1
 
 
-def test_repeated_report_is_idempotent_but_each_mcp_call_uses_original_allowance(setup_factory):
-    setup = setup_factory()
+def test_repeated_report_is_idempotent_but_each_mcp_call_uses_original_allowance(setup):
     arguments = _arguments(setup, _report())
-    first = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", arguments)
-    stored = setup.repository.get(setup.run.run_id)
+    first = setup.invoke("assess_task", arguments)
+    stored = setup.current()
     original, events = copy.deepcopy(stored.metadata[KEY]), _assessment_events(stored)
-    again = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", arguments)
-    stored = setup.repository.get(setup.run.run_id)
+    again = setup.invoke("assess_task", arguments)
+    stored = setup.current()
     assert first["complexity"] == again["complexity"]
     assert stored.metadata[KEY] == original
     assert _assessment_events(stored) == events
@@ -542,31 +542,23 @@ def test_repeated_report_is_idempotent_but_each_mcp_call_uses_original_allowance
     assert stored.metadata["xiaox_runtime"]["runtime_config"]["max_model_calls"] == 12
 
 
-def test_stale_revision_and_new_answer_cannot_overwrite_original_assessment(setup_factory):
-    setup = setup_factory()
+def test_stale_revision_and_new_answer_cannot_overwrite_original_assessment(setup):
     arguments = _arguments(setup, _report())
-    setup.bridge.invoke(setup.grant.mcp_token, "assess_task", arguments)
-    original = setup.repository.get(setup.run.run_id)
+    setup.invoke("assess_task", arguments)
+    original = setup.current()
     stale = copy.deepcopy(arguments)
     stale["assessment"]["dimensions"]["planning"]["score"] = 2
     with pytest.raises(XiaoxBindingError) as error:
-        setup.bridge.invoke(setup.grant.mcp_token, "assess_task", stale)
+        setup.invoke("assess_task", stale)
     assert error.value.code == "complexity_revision_conflict"
-    assert setup.repository.get(setup.run.run_id).metadata[KEY] == original.metadata[KEY]
+    assert setup.current().metadata[KEY] == original.metadata[KEY]
     current_args = _arguments(setup, _report())
-    current = setup.repository.get(setup.run.run_id)
-    current.events.append(
-        RunEvent(
-            run_id=current.run_id,
-            event_type="runtime.input_answered",
-            data={"question": "时间要求？", "answer": "明天完成"},
-        )
-    )
-    setup.repository.save(current)
-    result = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", current_args)
+    current = setup.current()
+    _answer(setup, current, question="时间要求？", answer="明天完成")
+    result = setup.invoke("assess_task", current_args)
     assert result["error_code"] == "complexity_observation_changed"
-    assert setup.repository.get(setup.run.run_id).metadata[KEY] == original.metadata[KEY]
-    assert len(_assessment_events(setup.repository.get(setup.run.run_id))) == 1
+    assert setup.current().metadata[KEY] == original.metadata[KEY]
+    assert len(_assessment_events(setup.current())) == 1
 
 
 @pytest.mark.parametrize(
@@ -578,15 +570,12 @@ def test_stale_revision_and_new_answer_cannot_overwrite_original_assessment(setu
         {"budget": "unlimited"},
     ],
 )
-def test_mcp_cannot_supply_host_facts_authorization_or_identity(setup_factory, injected):
-    setup = setup_factory()
-    original = setup.repository.get(setup.run.run_id)
+def test_mcp_cannot_supply_host_facts_authorization_or_identity(setup, injected):
+    original = setup.current()
     with pytest.raises(XiaoxBindingError) as error:
-        setup.bridge.invoke(
-            setup.grant.mcp_token, "assess_task", {**_arguments(setup, _report()), **injected}
-        )
+        setup.invoke("assess_task", {**_arguments(setup, _report()), **injected})
     assert error.value.code == "invalid_arguments"
-    saved = setup.repository.get(setup.run.run_id)
+    saved = setup.current()
     assert saved.metadata[KEY] == original.metadata[KEY]
     assert _protected(saved) == _protected(original)
 
@@ -603,7 +592,7 @@ def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_ev
     written = _action(setup, "create", params={"unit_name": "must-not-exist"})
     assert written["error_code"] == "complexity_assessment_required"
     assert written["status"] == "not_started"
-    assert setup.store.get(setup.run.run_id).metadata["calls"] == {}
+    assert setup.binding().metadata["calls"] == {}
     assert len(setup.repository.list_recent()) == 1
     seen = []
 
@@ -617,18 +606,11 @@ def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_ev
     )
     result = _action(setup, "query", call_id="inspect", params={"keyword": "authorized-read"})
     assert result["verified"] is True, result
-    assert seen == [
-        (
-            "customers",
-            "query",
-            "authorized-read",
-            str(setup.actor.user_id),
-            str(setup.actor.tenant_id),
-        )
-    ]
+    actor = (str(setup.actor.user_id), str(setup.actor.tenant_id))
+    assert seen == [("customers", "query", "authorized-read", *actor)]
     assert result["complexity"]["level"] is None
     assert len(setup.repository.list_recent()) == 2
-    protected = _protected(setup.store.get(setup.run.run_id).run)
+    protected = _protected(setup.binding().run)
     child = setup.repository.get(result["run_id"]).to_dict()
     recognized = _assess(setup, _report(tools=["customers.query"]))
     assert recognized["complexity"]["level"] == "C1"
@@ -652,10 +634,10 @@ def test_assess_feedback_and_delegation_gate(setup_factory):
     mixed = _report(tools=["execute_action", "capability_search", "customers.query"])
     accepted = _assess(setup, mixed)["complexity"]
     assert accepted["status"] == "assessed", accepted["reasons"]
-    md = setup.store.get(setup.run.run_id).run.metadata
+    md = setup.binding().run.metadata
     assert md[KEY]["assessment"]["required_tools"] == ["customers.query"]
 
-    binding = SimpleNamespace(run=setup.store.get(setup.run.run_id).run, context={}, metadata={})
+    binding = SimpleNamespace(run=setup.binding().run, context={}, metadata={})
     mk = SimpleNamespace
     spec = mk(tool_id="employee", action="execute", risk="medium", is_read_only_call=lambda p: False)
     params = {"employee_id": "acc", "task": "税率"}
@@ -693,17 +675,15 @@ def test_host_discovery_accepts_original_plan_graph_next_none_or_node_id(setup_f
     nodes = [WorkflowNode("start", "customers", "query", next="a-long-next-id" if linked else None)]
     if linked:
         nodes.append(WorkflowNode("a-long-next-id", "customers", "query"))
-    setup = setup_factory(plan=PlanGraph("original-plan", "查询", nodes=nodes))
-    result = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", {})
+    plan = PlanGraph("original-plan", "查询", nodes=nodes)
+    setup = setup_factory(plan=plan)
+    result = setup.invoke("assess_task", {})
     assert result["host_facts"]["plan_nodes"] == len(nodes)
     assert result["host_facts"]["plan_edges"] == int(linked)
-    assert setup.store.get(setup.run.run_id).run.metadata["plan"] == plan_to_dict(
-        PlanGraph("original-plan", "查询", nodes=nodes)
-    )
+    assert setup.binding().run.metadata["plan"] == plan_to_dict(plan)
 
 
-def test_racing_answer_is_rechecked_inside_the_original_sql_cas(setup_factory, monkeypatch):
-    setup = setup_factory()
+def test_racing_answer_is_rechecked_inside_the_original_sql_cas(setup, monkeypatch):
     arguments = _arguments(setup, _report())
     update = setup.store.update
     injected = []
@@ -711,32 +691,23 @@ def test_racing_answer_is_rechecked_inside_the_original_sql_cas(setup_factory, m
     def race(run_id, mutation, **kwargs):
         if mutation.__name__ == "persist" and not injected:
             injected.append(True)
-            current = setup.repository.get(run_id)
-            current.events.append(
-                RunEvent(
-                    run_id=run_id,
-                    event_type="runtime.input_answered",
-                    data={"answer": "新增格式条件"},
-                )
-            )
-            setup.repository.save(current)
+            _answer(setup, setup.repository.get(run_id), answer="新增格式条件")
         return update(run_id, mutation, **kwargs)
 
     monkeypatch.setattr(setup.store, "update", race)
     with pytest.raises(XiaoxBindingError) as error:
-        setup.bridge.invoke(setup.grant.mcp_token, "assess_task", arguments)
+        setup.invoke("assess_task", arguments)
     assert error.value.code == "complexity_observation_changed"
-    saved = setup.repository.get(setup.run.run_id)
+    saved = setup.current()
     assert saved.metadata[KEY]["revision"] == 0
     assert _assessment_events(saved) == []
     assert len(setup.repository.list_recent()) == 1
 
 
-def test_reused_assessment_clears_pending_reassessment_without_mutating_old_event(setup_factory):
-    setup = setup_factory()
+def test_reused_assessment_clears_pending_reassessment_without_mutating_old_event(setup):
     arguments = _arguments(setup, _report())
-    setup.bridge.invoke(setup.grant.mcp_token, "assess_task", arguments)
-    stored = setup.repository.get(setup.run.run_id)
+    setup.invoke("assess_task", arguments)
+    stored = setup.current()
     decision, events = copy.deepcopy(stored.metadata[KEY]), _assessment_events(stored)
     setup.store.update(
         setup.run.run_id,
@@ -744,9 +715,9 @@ def test_reused_assessment_clears_pending_reassessment_without_mutating_old_even
             task_complexity_reassessment={"reason": "execution_environment_changed"},
         ),
     )
-    assert complexity_view(setup.repository.get(setup.run.run_id))["reassessment_required"] is True
-    reused = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", arguments)
-    restored = setup.repository.get(setup.run.run_id)
+    assert complexity_view(setup.current())["reassessment_required"] is True
+    reused = setup.invoke("assess_task", arguments)
+    restored = setup.current()
     assert reused["success"] is True and reused["complexity"]["reassessment_required"] is False
     assert "task_complexity_reassessment" not in restored.metadata
     assert restored.metadata[KEY] == decision
@@ -761,25 +732,20 @@ def test_otel_failure_after_commit_cannot_report_failed_recognition(
 
     setup = setup_factory()
 
-    class BrokenSpan:
-        def __enter__(self):
-            return self
-
-        def set_attribute(self, *_args):
-            return None
-
-        def __exit__(self, *_args):
-            raise RuntimeError("controlled exporter failure")
+    @contextmanager
+    def broken_span(_name):
+        yield SimpleNamespace(set_attribute=lambda *_args: None)
+        raise RuntimeError("controlled exporter failure")
 
     def tracer(_name):
         if failure == "get_tracer":
             raise RuntimeError("controlled tracer failure")
-        return SimpleNamespace(start_as_current_span=lambda _name: BrokenSpan())
+        return SimpleNamespace(start_as_current_span=broken_span)
 
     monkeypatch.setattr(trace, "get_tracer", tracer)
     result = _assess(setup, _report())
     assert result["success"] is True
-    saved = setup.repository.get(setup.run.run_id)
+    saved = setup.current()
     assert saved.metadata[KEY]["level"] == "C1"
     assert saved.metadata[KEY]["revision"] == 1
     assert len(_assessment_events(saved)) == 1
@@ -797,9 +763,7 @@ def test_legacy_attachment_scale_is_read_only_owner_tenant_and_hash_bound(setup_
         "metadata": {"upload_id": "old-frozen-upload", "sha256": "a" * 64},
     }
     setup = setup_factory(attachments=[attachment])
-    original = copy.deepcopy(
-        setup.repository.get(setup.run.run_id).metadata["runtime_goal_contract"]
-    )
+    original = copy.deepcopy(setup.current().metadata["runtime_goal_contract"])
     with setup.actor.factory.begin() as db:
         db.add(
             EltUpload(
@@ -826,7 +790,7 @@ def test_legacy_attachment_scale_is_read_only_owner_tenant_and_hash_bound(setup_
             }
 
     frozen_upload = upload_snapshot()
-    observed = setup.bridge.invoke(setup.grant.mcp_token, "assess_task", {})
+    observed = setup.invoke("assess_task", {})
     facts = observed["host_facts"]
     recognized = _assess(setup, _report())
     if mismatch == "none":
@@ -839,30 +803,19 @@ def test_legacy_attachment_scale_is_read_only_owner_tenant_and_hash_bound(setup_
         assert recognized["complexity"]["level"] is None
         assert recognized["complexity"]["status"] == "unknown"
     assert upload_snapshot() == frozen_upload
-    assert setup.repository.get(setup.run.run_id).metadata["runtime_goal_contract"] == original
+    assert setup.current().metadata["runtime_goal_contract"] == original
     assert "size_bytes" not in original["request"]["attachments"][0]["metadata"]
 
 
-def test_new_user_answer_invalidates_old_assessment_before_any_new_write(setup_factory):
-    setup = setup_factory()
+def test_new_user_answer_invalidates_old_assessment_before_any_new_write(setup):
     _assess(setup, _report(tools=["customers.create"]))
-    saved = setup.repository.get(setup.run.run_id)
+    saved = setup.current()
     original = copy.deepcopy(saved.metadata[KEY])
-    saved.events.append(
-        RunEvent(
-            run_id=saved.run_id,
-            event_type="runtime.input_answered",
-            data={
-                "question": "还有哪些约束？",
-                "answer": "现在先只读查询，不要创建客户",
-            },
-        )
-    )
-    setup.repository.save(saved)
+    _answer(setup, saved, question="还有哪些约束？", answer="现在先只读查询，不要创建客户")
     result = _action(setup, "create", params={"unit_name": "must-not-be-created"})
     assert result["error_code"] == "complexity_assessment_required"
     assert result["status"] == "not_started"
-    persisted = setup.repository.get(setup.run.run_id)
+    persisted = setup.current()
     assert persisted.metadata[KEY] == original
     assert persisted.metadata["xiaox_runtime"]["calls"] == {}
     assert len(setup.repository.list_recent()) == 1
@@ -913,7 +866,7 @@ def test_only_initial_table_export_can_skip_assessment(setup_factory):
     from app.application.agent_runtime.task_complexity import execution_advice
 
     setup = setup_factory()
-    binding = SimpleNamespace(run=setup.store.get(setup.run.run_id).run, context={})
+    binding = SimpleNamespace(run=setup.binding().run, context={})
     spec = SimpleNamespace(tool_id="excel_analysis", action="export", is_read_only_call=lambda p: False)
     params = {"file_path": "Full1934.xlsx", "rows": [{"Pen": 3}]}
     assert execution_advice(binding, spec, params) is None

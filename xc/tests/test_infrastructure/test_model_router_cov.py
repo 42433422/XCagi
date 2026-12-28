@@ -34,21 +34,7 @@ from app.infrastructure.llm.model_router import (
     reset_model_router,
 )
 
-
-@pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """每个用例独立的环境变量上下文。
-
-    - 默认开启路由（``FHD_MODEL_ROUTING_ENABLED=1``），多数用例需要 enabled=True
-    - 清空 FHD_MODEL_SMALL / FHD_MODEL_LARGE，让用例显式设置或退回 config 文件默认
-    - 重置单例，避免上一个用例的实例泄漏
-    """
-    monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "1")
-    monkeypatch.delenv("FHD_MODEL_SMALL", raising=False)
-    monkeypatch.delenv("FHD_MODEL_LARGE", raising=False)
-    reset_model_router()
-    yield
-    reset_model_router()
+pytestmark = pytest.mark.usefixtures("isolated_model_routing")
 
 
 # ---------------- _coerce_bool ----------------
@@ -315,37 +301,30 @@ class TestEstimateTokensEdgeCases:
 
     def test_single_ascii_returns_zero(self) -> None:
         # 1 / 4 = 0.25 → round → 0
-        router = ModelRouter()
-        assert router.estimate_tokens("a") == 0
+        assert ModelRouter().estimate_tokens("a") == 0
 
     def test_four_ascii_returns_one(self) -> None:
-        router = ModelRouter()
-        assert router.estimate_tokens("abcd") == 1
+        assert ModelRouter().estimate_tokens("abcd") == 1
 
     def test_single_chinese_returns_one(self) -> None:
         # 1 / 1.5 = 0.667 → round → 1
-        router = ModelRouter()
-        assert router.estimate_tokens("你") == 1
+        assert ModelRouter().estimate_tokens("你") == 1
 
     def test_two_chinese_returns_one(self) -> None:
         # 2 / 1.5 = 1.333 → round → 1
-        router = ModelRouter()
-        assert router.estimate_tokens("你好") == 1
+        assert ModelRouter().estimate_tokens("你好") == 1
 
     def test_three_chinese_returns_two(self) -> None:
         # 3 / 1.5 = 2.0 → round → 2
-        router = ModelRouter()
-        assert router.estimate_tokens("你好世") == 2
+        assert ModelRouter().estimate_tokens("你好世") == 2
 
     def test_estimate_tokens_non_string_coerced(self) -> None:
-        router = ModelRouter()
         # 12345 → 5 ASCII digits → 5/4 = 1.25 → round → 1
-        assert router.estimate_tokens(12345) == 1  # type: ignore[arg-type]
+        assert ModelRouter().estimate_tokens(12345) == 1  # type: ignore[arg-type]
 
     def test_estimate_tokens_zero_returns_zero(self) -> None:
-        router = ModelRouter()
         # not 0 → True → early return 0
-        assert router.estimate_tokens(0) == 0  # type: ignore[arg-type]
+        assert ModelRouter().estimate_tokens(0) == 0  # type: ignore[arg-type]
 
 
 # ---------------- _match_large_keyword ----------------
@@ -355,52 +334,53 @@ class TestMatchLargeKeyword:
     """_match_large_keyword 内部方法测试。"""
 
     def test_intent_contains_keyword_returns_kw(self) -> None:
-        router = ModelRouter()
-        result = router._match_large_keyword("workflow_planner", "")
+        result = ModelRouter()._match_large_keyword("workflow_planner", "")
         assert result == "workflow"
 
     def test_intent_case_insensitive(self) -> None:
-        router = ModelRouter()
-        result = router._match_large_keyword("WORKFLOW_x", "")
+        result = ModelRouter()._match_large_keyword("WORKFLOW_x", "")
         assert result == "workflow"
 
     def test_message_contains_chinese_keyword(self) -> None:
-        router = ModelRouter()
-        result = router._match_large_keyword(None, "请帮我分析数据")
+        result = ModelRouter()._match_large_keyword(None, "请帮我分析数据")
         assert result == "分析"
 
     def test_no_match_returns_none(self) -> None:
-        router = ModelRouter()
-        result = router._match_large_keyword("greeting", "你好")
+        result = ModelRouter()._match_large_keyword("greeting", "你好")
         assert result is None
 
     def test_both_none_returns_none(self) -> None:
-        router = ModelRouter()
-        result = router._match_large_keyword(None, "")
+        result = ModelRouter()._match_large_keyword(None, "")
         assert result is None
 
     def test_intent_match_takes_precedence_over_message(self) -> None:
         # Both could match; intent is checked first
-        router = ModelRouter()
         # intent "workflow_x" matches "workflow"
         # message "请帮我分析" matches "分析"
         # Expect intent match → returns "workflow"
-        result = router._match_large_keyword("workflow_x", "请帮我分析")
+        result = ModelRouter()._match_large_keyword("workflow_x", "请帮我分析")
         assert result == "workflow"
 
     def test_intent_none_message_match(self) -> None:
-        router = ModelRouter()
-        result = router._match_large_keyword(None, "multi_step procedure")
+        result = ModelRouter()._match_large_keyword(None, "multi_step procedure")
         assert result == "multi_step"
 
     def test_intent_empty_string_falls_back_to_message(self) -> None:
-        router = ModelRouter()
         # Empty intent string is falsy → fall back to message
-        result = router._match_large_keyword("", "请帮我做月度报表")
+        result = ModelRouter()._match_large_keyword("", "请帮我做月度报表")
         assert result == "报表"
 
 
 # ---------------- _read_json_config / _load_config ----------------
+
+
+_JSON_MODELS = {"small_model": "json-small", "large_model": "json-large"}
+
+
+def _configured_router(tmp_path: Path, **settings: object) -> ModelRouter:
+    path = tmp_path / "routing.json"
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    return ModelRouter(config_path=str(path))
 
 
 class TestLoadConfig:
@@ -422,12 +402,7 @@ class TestLoadConfig:
         assert router._read_json_config() is None
 
     def test_read_json_config_valid_returns_dict(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"default_tier": "large"}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, default_tier="large")
         data = router._read_json_config()
         assert isinstance(data, dict)
         assert data["default_tier"] == "large"
@@ -443,24 +418,17 @@ class TestLoadConfig:
         assert cfg.default_tier == "small"
 
     def test_load_config_with_valid_json_overrides_defaults(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps(
-                {
-                    "default_tier": "large",
-                    "small_model": "json-small",
-                    "large_model": "json-large",
-                    "rules": {
-                        "large_intent_keywords": ["custom_kw"],
-                        "large_message_length": 500,
-                        "large_tool_count": 5,
-                        "large_history_turns": 20,
-                    },
-                }
-            ),
-            encoding="utf-8",
+        router = _configured_router(
+            tmp_path,
+            default_tier="large",
+            **_JSON_MODELS,
+            rules={
+                "large_intent_keywords": ["custom_kw"],
+                "large_message_length": 500,
+                "large_tool_count": 5,
+                "large_history_turns": 20,
+            },
         )
-        router = ModelRouter(config_path=str(cfg_file))
         cfg = router.config
         assert cfg.default_tier == "large"
         assert cfg.small_model == "json-small"
@@ -471,65 +439,39 @@ class TestLoadConfig:
         assert cfg.large_history_turns == 20
 
     def test_load_config_invalid_tier_falls_back(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"default_tier": "medium"}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, default_tier="medium")
         # "medium" not in {small, large} → default fallback "small"
         assert router.config.default_tier == "small"
 
     def test_load_config_non_string_model_ignored(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"small_model": 123, "large_model": None}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, small_model=123, large_model=None)
         # Non-string values fall back to defaults
         assert router.config.small_model == _DEFAULT_SMALL_MODEL
         assert router.config.large_model == _DEFAULT_LARGE_MODEL
 
     def test_load_config_empty_string_model_ignored(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"small_model": "", "large_model": ""}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, small_model="", large_model="")
         # Empty strings fall back to defaults
         assert router.config.small_model == _DEFAULT_SMALL_MODEL
         assert router.config.large_model == _DEFAULT_LARGE_MODEL
 
     def test_load_config_rules_not_dict_ignored(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"rules": "not-a-dict"}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, rules="not-a-dict")
         cfg = router.config
         # Non-dict rules → all rule fields retain defaults
         assert cfg.large_intent_keywords == _DEFAULT_LARGE_INTENT_KEYWORDS
         assert cfg.large_message_length == _DEFAULT_LARGE_MESSAGE_LENGTH
 
     def test_load_config_invalid_rule_values_use_defaults(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps(
-                {
-                    "rules": {
-                        "large_intent_keywords": "not-a-list",
-                        "large_message_length": "not-a-number",
-                        "large_tool_count": None,
-                        "large_history_turns": "bad",
-                    }
-                }
-            ),
-            encoding="utf-8",
+        router = _configured_router(
+            tmp_path,
+            rules={
+                "large_intent_keywords": "not-a-list",
+                "large_message_length": "not-a-number",
+                "large_tool_count": None,
+                "large_history_turns": "bad",
+            },
         )
-        router = ModelRouter(config_path=str(cfg_file))
         cfg = router.config
         # All invalid → all defaults
         assert cfg.large_intent_keywords == _DEFAULT_LARGE_INTENT_KEYWORDS
@@ -538,20 +480,14 @@ class TestLoadConfig:
         assert cfg.large_history_turns == _DEFAULT_LARGE_HISTORY_TURNS
 
     def test_load_config_rule_below_minimum_clamped(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps(
-                {
-                    "rules": {
-                        "large_message_length": -100,
-                        "large_tool_count": 0,
-                        "large_history_turns": -5,
-                    }
-                }
-            ),
-            encoding="utf-8",
+        router = _configured_router(
+            tmp_path,
+            rules={
+                "large_message_length": -100,
+                "large_tool_count": 0,
+                "large_history_turns": -5,
+            },
         )
-        router = ModelRouter(config_path=str(cfg_file))
         cfg = router.config
         # Below minimum=1 → clamped to 1
         assert cfg.large_message_length == 1
@@ -561,12 +497,7 @@ class TestLoadConfig:
     def test_env_overrides_json(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FHD_MODEL_SMALL", "env-small")
         monkeypatch.setenv("FHD_MODEL_LARGE", "env-large")
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"small_model": "json-small", "large_model": "json-large"}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, **_JSON_MODELS)
         cfg = router.config
         assert cfg.small_model == "env-small"
         assert cfg.large_model == "env-large"
@@ -576,12 +507,7 @@ class TestLoadConfig:
     ) -> None:
         monkeypatch.setenv("FHD_MODEL_SMALL", "   ")
         monkeypatch.setenv("FHD_MODEL_LARGE", "   ")
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"small_model": "json-small", "large_model": "json-large"}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, **_JSON_MODELS)
         # Whitespace-only env → fall back to JSON config
         assert router.config.small_model == "json-small"
         assert router.config.large_model == "json-large"
@@ -590,44 +516,31 @@ class TestLoadConfig:
 # ---------------- ModelRouter.route 边界 ----------------
 
 
+def _route_default(message: str = "hi", intent: str = "greeting", **options) -> RoutingDecision:
+    return ModelRouter().route(RoutingRequest(message=message, intent=intent, **options))
+
+
 class TestRouteBoundaryConditions:
     """route() 阈值边界条件测试。"""
 
     def test_message_length_equal_threshold_routes_small(self) -> None:
         # len == threshold → NOT > threshold → small
-        router = ModelRouter()
-        msg = "a" * _DEFAULT_LARGE_MESSAGE_LENGTH
-        decision = router.route(RoutingRequest(message=msg, intent="greeting"))
+        decision = _route_default(message="a" * _DEFAULT_LARGE_MESSAGE_LENGTH)
         assert decision.model_tier == "small"
 
     def test_tool_count_equal_threshold_routes_small(self) -> None:
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(message="hi", intent="greeting", tool_count=_DEFAULT_LARGE_TOOL_COUNT)
-        )
+        decision = _route_default(tool_count=_DEFAULT_LARGE_TOOL_COUNT)
         assert decision.model_tier == "small"
 
     def test_history_len_equal_threshold_routes_small(self) -> None:
-        router = ModelRouter()
-        decision = router.route(
-            RoutingRequest(
-                message="hi",
-                intent="greeting",
-                conversation_history_len=_DEFAULT_LARGE_HISTORY_TURNS,
-            )
-        )
+        decision = _route_default(conversation_history_len=_DEFAULT_LARGE_HISTORY_TURNS)
         assert decision.model_tier == "small"
 
     def test_disabled_with_default_large_returns_large_model_name(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "0")
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"default_tier": "large"}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, default_tier="large")
         assert router.enabled is False
         decision = router.route(
             RoutingRequest(message="hi", intent="greeting", profile="reasoning")
@@ -652,49 +565,33 @@ class TestRouteBoundaryConditions:
 
     def test_profile_invalid_falls_through_to_rules(self) -> None:
         # profile="balanced" → not "reasoning" / "fast" → falls through
-        router = ModelRouter()
-        decision = router.route(RoutingRequest(message="hi", intent="greeting", profile="balanced"))
+        decision = _route_default(profile="balanced")
         assert decision.model_tier == "small"
 
     def test_profile_none_falls_through_to_rules(self) -> None:
-        router = ModelRouter()
-        decision = router.route(RoutingRequest(message="hi", intent="greeting", profile=None))
+        decision = _route_default(profile=None)
         assert decision.model_tier == "small"
 
     def test_message_keyword_priority_over_length(self) -> None:
         # Long message AND keyword match — keyword reason returned (checked first)
-        router = ModelRouter()
-        long_msg = "a" * 3000 + " 分析"
-        decision = router.route(RoutingRequest(message=long_msg, intent="greeting"))
+        decision = _route_default(message="a" * 3000 + " 分析")
         assert decision.model_tier == "large"
         assert "large keyword" in decision.reason
 
     def test_intent_match_priority_over_length(self) -> None:
-        router = ModelRouter()
-        long_msg = "a" * 3000
-        decision = router.route(RoutingRequest(message=long_msg, intent="workflow_x"))
+        decision = _route_default(message="a" * 3000, intent="workflow_x")
         assert decision.model_tier == "large"
         assert "large keyword" in decision.reason
 
     def test_route_with_custom_keywords_from_config(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"rules": {"large_intent_keywords": ["budget_analysis"]}}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, rules={"large_intent_keywords": ["budget_analysis"]})
         # Custom keyword matches via intent
         decision = router.route(RoutingRequest(message="hi", intent="budget_analysis_q1"))
         assert decision.model_tier == "large"
         assert "budget_analysis" in decision.reason
 
     def test_route_with_custom_thresholds_from_config(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "routing.json"
-        cfg_file.write_text(
-            json.dumps({"rules": {"large_message_length": 50}}),
-            encoding="utf-8",
-        )
-        router = ModelRouter(config_path=str(cfg_file))
+        router = _configured_router(tmp_path, rules={"large_message_length": 50})
         # 100 chars > custom threshold 50 → large
         decision = router.route(RoutingRequest(message="a" * 100, intent="greeting"))
         assert decision.model_tier == "large"

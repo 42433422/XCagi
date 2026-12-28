@@ -49,6 +49,12 @@ class TestExplicitAllowlist:
             ({"tools": ["customers.query"]}, {"tools": ["customers"]}, ["customers.query"]),
             ({"tools": ["customers.query"]}, {"tools": ["customers.export"]}, []),
             ({"tools": ["customers"]}, {"tools": []}, []),
+            (
+                {"tools": [" customers ", "team.read", "customers.list", "team"]},
+                {"tools": ["team.read.more", "customers.list", "customers.query", "team.read"]},
+                ["customers.list", "customers.query", "team.read", "team.read.more"],
+            ),
+            ({"tools": ["team.read"]}, {"tools": ["team.read.more"]}, []),
             ({"tools": ["customers"]}, {"tools": "customers"}, []),
             (
                 {"tools": ["customers"], "actions": {"agent": {"tools": ["customers.query"]}}},

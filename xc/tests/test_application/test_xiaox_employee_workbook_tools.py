@@ -154,7 +154,7 @@ def test_native_read_pages_use_registered_snapshot_and_bind_source(owned_workboo
 
 
 def test_native_paging_fields_are_discoverable_on_original_read_contract():
-    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
+    from app.application.agent_orchestrator.tool_spec_data import (
         workbook_input_schemas,
     )
 
@@ -164,7 +164,7 @@ def test_native_paging_fields_are_discoverable_on_original_read_contract():
 
 
 def test_public_workbook_actions_share_their_contract_but_not_mutable_inputs(monkeypatch):
-    from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
+    from app.application.agent_orchestrator.tool_spec_data import (
         workbook_input_schemas,
     )
     from app.domain.excel import EXCEL_HEADER_ROW

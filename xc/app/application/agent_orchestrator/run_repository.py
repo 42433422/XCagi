@@ -17,6 +17,10 @@ from app.application.agent_orchestrator.run_models import (
 )
 from app.application.agent_orchestrator.run_sql_repository import (
     SQLAlchemyAgentRunRepository,
+    preserve_run_evidence,
+    validate_preserved_result,
+    valid_stream_interruption_update,
+    valid_stream_tool_audit_update,
 )
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import (
@@ -34,7 +38,6 @@ from app.application.agent_orchestrator.task_models import (
 from app.domain.task_lifecycle.adapters import (
     AGENT_TERMINAL_STATES,
     LegacyTransitionError,
-    assert_legacy_transition,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -239,12 +242,6 @@ class InMemoryAgentRunRepository:
         require_requested_status: bool = False,
         allow_plan_revision: bool = False,
     ) -> AgentRun:
-        from app.application.agent_orchestrator.business_harness import (
-            ensure_terminal_business_result,
-        )
-        from app.application.agent_orchestrator.run_sql_repository import preserve_run_evidence
-        from app.application.agent_orchestrator.run_state_dimensions import assert_no_active_success
-
         with self._lock:
             previous = self._runs.get(run.run_id)
             requested_status = run.status
@@ -255,13 +252,7 @@ class InMemoryAgentRunRepository:
                 allow_planning_replacement=allow_planning_replacement,
                 allow_plan_revision=allow_plan_revision,
             )
-            preserved_status = run.status
-            ensure_terminal_business_result(run)
-            assert_no_active_success(run)
-            if previous is not None and run.status != preserved_status:
-                assert_legacy_transition("agent", previous.status, run.status)
-            if require_requested_status and run.status != requested_status:
-                raise LegacyTransitionError("权威回执未接受请求的任务状态")
+            validate_preserved_result(run, previous, requested_status, require_requested_status)
             from app.application.agent_orchestrator.run_terminal_metrics import (
                 record_state_transition,
                 record_terminal_transition,
@@ -281,13 +272,9 @@ class InMemoryAgentRunRepository:
             return copy.deepcopy(run)
 
     def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
-        from app.application.agent_orchestrator.run_sql_repository import (
-            valid_stream_interruption_update,
-        )
-
         if not valid_stream_interruption_update(run, previous):
             return False
-        return self._save_if_unchanged(run, previous)
+        return self.save_if_unchanged(run, previous)
 
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         from app.application.agent_orchestrator.run_state_dimensions import (
@@ -304,7 +291,7 @@ class InMemoryAgentRunRepository:
             command = self.latest_task_control(run.run_id)
             if not control_command_matches(run, previous, command):
                 return False
-            saved = self._save_if_unchanged(run, previous, queue=queue)
+            saved = self.save_if_unchanged(run, previous, queue=queue)
             if saved and command is not None and command.status == "requested":
                 command.status = "applied"
                 command.applied_at = utc_now_iso()
@@ -312,15 +299,11 @@ class InMemoryAgentRunRepository:
             return saved
 
     def save_stream_tool_audit_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
-        from app.application.agent_orchestrator.run_sql_repository import (
-            valid_stream_tool_audit_update,
-        )
-
-        return valid_stream_tool_audit_update(run, previous) and self._save_if_unchanged(
+        return valid_stream_tool_audit_update(run, previous) and self.save_if_unchanged(
             run, previous
         )
 
-    def _save_if_unchanged(
+    def save_if_unchanged(
         self,
         run: AgentRun,
         previous: AgentRun,
@@ -372,23 +355,6 @@ class InMemoryAgentRunRepository:
                     )
                 self._commands[resume_command.command_id] = resume_command
             return True
-
-    def save_if_unchanged(
-        self,
-        run: AgentRun,
-        previous: AgentRun,
-        *,
-        queue: Any = None,
-        resume_command: TaskControlCommand | None = None,
-        require_uncontrolled: bool = False,
-    ) -> bool:
-        return self._save_if_unchanged(
-            run,
-            previous,
-            queue=queue,
-            resume_command=resume_command,
-            require_uncontrolled=require_uncontrolled,
-        )
 
     def commit_plan_revision(
         self,

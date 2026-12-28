@@ -3,8 +3,7 @@
 import json
 
 import pytest
-
-from app.domain.task_lifecycle.native_context import frozen_context_fields, request_context_capacity
+from xcagi_core import frozen_context_fields, request_context_capacity
 
 ROUTE = "a" * 64
 GATEWAYS = [("responses", False), ("market", True), ("litellm", True)]

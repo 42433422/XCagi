@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from typing import Any, Literal
 
 from app.application.agent_orchestrator.run_models import (
@@ -44,7 +45,7 @@ def _safe_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, dict):
         return {
             str(key)[:160]: _safe_value(child, depth=depth + 1)
-            for key, child in list(value.items())[:_MAX_ITEMS]
+            for key, child in islice(value.items(), _MAX_ITEMS)
         }
     return str(value)[:_MAX_TEXT]
 
@@ -61,12 +62,10 @@ def _task_runtime_context(
         if source.get(key)
     }
     context.update(
-        {
-            "local_user_id": user_id,
-            "actor_id": user_id,
-            "trace_mode": "desktop_observed_tool",
-            "observation_trust": "authenticated_client",
-        }
+        local_user_id=user_id,
+        actor_id=user_id,
+        trace_mode="desktop_observed_tool",
+        observation_trust="authenticated_client",
     )
     return context
 
@@ -83,6 +82,7 @@ def create_observed_tool_trace_run(
     source: str = "desktop_fast_path",
 ) -> AgentRun:
     """Record one already-completed tool call; this function never executes a tool."""
+    from app.application.agent_orchestrator.step_execution import step_identity
     from app.application.network_stability import emit_current_lane
 
     emit_current_lane("tool")
@@ -98,6 +98,7 @@ def create_observed_tool_trace_run(
     if requires_reconciliation:
         safe_output.update(outcome="unknown", retryable=False, reconciliation_required=True)
     run_status: Literal["completed", "failed"] = "completed" if succeeded else "failed"
+    cost = int(spec.cost_units or 0)
     finished_at = utc_now_iso()
     runtime = _task_runtime_context(runtime_context, user_id=user_id)
     run = AgentRun(
@@ -111,7 +112,7 @@ def create_observed_tool_trace_run(
             "trace_mode": "desktop_observed_tool",
             "runtime_context": runtime,
             "tool_call_count": 1,
-            "cost_units_total": int(spec.cost_units or 0),
+            "cost_units_total": cost,
             "non_retryable": True,
         },
     )
@@ -129,15 +130,12 @@ def create_observed_tool_trace_run(
         finished_at=finished_at,
     )
     call = ToolCall(
-        step_id=step.step_id,
-        node_id=step.node_id,
-        tool_id=step.tool_id,
-        action=step.action,
+        **step_identity(step),
         params=safe_params,
         status=run_status,
         output=safe_output,
         error="" if succeeded else "observed tool reported failure",
-        cost_units=int(spec.cost_units or 0),
+        cost_units=cost,
         permission=spec.receipt_permission,
         finished_at=finished_at,
         metadata={"observed": True, "risk": spec.risk, "idempotent": spec.idempotent},
@@ -160,7 +158,7 @@ def create_observed_tool_trace_run(
         "response": str(response or "")[:_MAX_TEXT] if succeeded else run.error,
         "node_outputs": {step.node_id: safe_output},
         "tool_calls": [call.to_dict()],
-        "cost_units_total": int(spec.cost_units or 0),
+        "cost_units_total": cost,
     }
     run.add_event(
         "run.created",
