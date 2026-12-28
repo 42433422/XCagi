@@ -143,6 +143,128 @@ use {
     },
 };
 
+/// Codex state/src/runtime/reclamation.rs::visit measures the next pass
+/// from completion. An overdue observer still owns its thread and SQL token.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn observer_due(
+    stopped: bool,
+    live: bool,
+    elapsed: f64,
+    progressed: bool,
+    handoff: Option<f64>,
+) -> bool {
+    !stopped && !live && elapsed >= handoff.unwrap_or(if progressed { 1.0 } else { 30.0 })
+}
+
+#[cfg_attr(
+    feature = "python",
+    pyclass(module = "xcagi_core", subclass, get_all, set_all)
+)]
+pub struct RecoveryScan {
+    pub started_at: f64,
+    pub finished_at: f64,
+    pub outcome: String,
+    pub error_type: String,
+}
+
+impl Default for RecoveryScan {
+    fn default() -> Self {
+        Self {
+            started_at: 0.0,
+            finished_at: f64::NEG_INFINITY,
+            outcome: "pending".into(),
+            error_type: String::new(),
+        }
+    }
+}
+
+#[cfg_attr(feature = "python", pymethods)]
+impl RecoveryScan {
+    #[cfg(feature = "python")]
+    #[new]
+    #[pyo3(signature=(finished_at=None))]
+    fn new(finished_at: Option<f64>) -> Self {
+        Self {
+            finished_at: finished_at.unwrap_or(f64::NEG_INFINITY),
+            ..Self::default()
+        }
+    }
+
+    pub fn begin(&mut self, now: f64, stopped: bool, live: bool, handoff: Option<f64>) -> bool {
+        if !observer_due(stopped, live, now - self.finished_at, false, handoff) {
+            return false;
+        }
+        self.started_at = now;
+        self.outcome = "running".into();
+        self.error_type.clear();
+        true
+    }
+
+    pub fn finish(
+        &mut self,
+        now: f64,
+        deadline: f64,
+        stopped: bool,
+        completed: bool,
+        error: Option<String>,
+    ) {
+        self.finished_at = now;
+        self.outcome = match () {
+            _ if error.is_some() => "error",
+            _ if !stopped && now >= deadline => "timeout",
+            _ if completed => "ok",
+            _ => "stopped",
+        }
+        .into();
+        self.error_type = error.unwrap_or_default();
+    }
+
+    pub fn health(&self, now: f64, live: bool, timeout: f64) -> (bool, f64) {
+        let end = if self.outcome == "running" {
+            now
+        } else {
+            self.finished_at
+        };
+        (
+            live && now - self.started_at >= timeout,
+            (end - self.started_at).max(0.0),
+        )
+    }
+
+    #[cfg(feature = "python")]
+    fn snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        now: f64,
+        live: bool,
+        timeout: f64,
+    ) -> PyResult<Row<'py>> {
+        let (overdue, elapsed) = self.health(now, live, timeout);
+        let row = PyDict::new(py);
+        row.set_item(pyo3::intern!(py, "running"), live)?;
+        row.set_item(pyo3::intern!(py, "outcome"), &self.outcome)?;
+        row.set_item(pyo3::intern!(py, "deadline_exceeded"), overdue)?;
+        row.set_item(pyo3::intern!(py, "error_type"), &self.error_type)?;
+        row.set_item(pyo3::intern!(py, "elapsed_seconds"), elapsed)?;
+        Ok(row)
+    }
+}
+
+#[test]
+fn scan_waits_for_release_and_preserves_errors() {
+    let mut scan = RecoveryScan::default();
+    assert!(scan.begin(10.0, false, false, None));
+    assert_eq!(scan.health(41.0, true, 30.0), (true, 31.0));
+    assert!(!scan.begin(42.0, false, true, None));
+    scan.finish(42.0, 40.0, false, true, None);
+    assert_eq!(scan.outcome, "timeout");
+    assert!(!scan.begin(71.9, false, false, None));
+    assert!(scan.begin(72.0, false, false, None));
+    scan.finish(104.0, 102.0, true, false, Some("RuntimeError".into()));
+    assert_eq!(scan.outcome, "error");
+    assert!(!scan.begin(105.0, true, false, Some(0.05)));
+}
+
 /// Like Codex stage-one jobs, occupied slots remain charged until released.
 /// The dispatcher holds its lock across admission and thread registration.
 #[cfg(feature = "python")]
@@ -234,6 +356,8 @@ fn learning_snapshot<'py>(learning: &Row<'py>) -> PyResult<Row<'py>> {
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RecoveryScan>()?;
+    m.add_function(wrap_pyfunction!(observer_due, m)?)?;
     m.add_function(wrap_pyfunction!(dispatched_state, m)?)?;
     m.add_function(wrap_pyfunction!(xiaox_outcome, m)?)?;
     m.add_function(wrap_pyfunction!(cross_module_outcome, m)?)?;

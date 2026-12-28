@@ -367,6 +367,159 @@ fn only_the_bound_attempt_can_advance_or_claim_a_tool() {
     );
 }
 
+/// Terminal retries can reopen work, never another run or a delivered step.
+/// The host revalidates both plans against today's tool and approval registry.
+pub fn retry_error<R: crate::dimensions::RunData, I: crate::history::Index<R, R, R::Error>>(
+    run: &R,
+    previous: &R,
+    index: impl Fn() -> I,
+    check: impl Fn(&R) -> Result<String, R::Error>,
+    snapshot: impl Fn(&R) -> Result<R, R::Error>,
+) -> Result<String, R::Error> {
+    const CHANGED: &str = "续跑不能更改原任务或计划";
+    const RESET: &str = "续跑不能重置已完成步骤的回执";
+    let status = previous.attr("status")?;
+    status.hash_check()?;
+    if !matches!(status.string(), Some("failed" | "blocked"))
+        || !run.attr("status")?.equals("queued")?
+    {
+        return Ok("任务状态不允许安全续跑".into());
+    }
+    for original in [previous, run] {
+        let error = check(original)?;
+        if !error.is_empty() {
+            return Ok(error);
+        }
+    }
+    for field in ["run_id", "user_id", "created_at"] {
+        if run.attr(field)?.different(&previous.attr(field)?)? {
+            return Ok(CHANGED.into());
+        }
+    }
+    if run
+        .attr("metadata")?
+        .field("plan")?
+        .different(&previous.attr("metadata")?.field("plan")?)?
+    {
+        return Ok(CHANGED.into());
+    }
+    let mut candidates = index();
+    let mut originals = index();
+    for (steps, table) in [(run, &mut candidates), (previous, &mut originals)] {
+        for step in steps.attr("steps")?.entries()? {
+            let step = step?;
+            let id = step.attr("step_id")?;
+            if table.has(&id)? {
+                return Ok(RESET.into());
+            }
+            table.put(id, step)?;
+        }
+    }
+    if candidates.size() != originals.size() {
+        return Ok(RESET.into());
+    }
+    for step in previous.attr("steps")?.entries()? {
+        let step = step?;
+        let Some(current) = candidates.lookup(&step.attr("step_id")?)? else {
+            return Ok(RESET.into());
+        };
+        if !crate::plan::same_call(&step, &current)? {
+            return Ok(RESET.into());
+        }
+        for field in ["node_id", "risk", "idempotent"] {
+            if step.attr(field)?.different(&current.attr(field)?)? {
+                return Ok(RESET.into());
+            }
+        }
+        let status = step.attr("status")?;
+        status.hash_check()?;
+        if matches!(status.string(), Some("completed" | "skipped"))
+            && snapshot(&current)?.different(&snapshot(&step)?)?
+        {
+            return Ok(RESET.into());
+        }
+    }
+    Ok(String::new())
+}
+
+pub type CancelPath = Vec<(String, String)>;
+
+/// Codex agent/control/runtime_context.rs walks the live descendant stack.
+/// Recheck saved edges on restart, as in agent/control/resume.rs. Children are
+/// read from the original bound links and cancelled before saving the cursor.
+pub fn cancel_path<R, E>(
+    mut stack: CancelPath,
+    limits: (usize, usize),
+    current: impl Fn() -> Result<bool, E>,
+    get: impl Fn(&str) -> Result<R, E>,
+    children: impl Fn(&R) -> Result<Vec<String>, E>,
+    bound: impl Fn(&R, &R) -> Result<bool, E>,
+    cancel: impl Fn(&str) -> Result<(), E>,
+) -> Result<Option<CancelPath>, E>
+where
+    E: From<CancelDepth>,
+{
+    for i in 1..stack.len() {
+        if !bound(&get(&stack[i - 1].0)?, &get(&stack[i].0)?)? {
+            stack.truncate(i);
+            break;
+        }
+    }
+    for _ in 0..limits.0 {
+        let Some((id, after)) = stack.last_mut() else {
+            break;
+        };
+        if !current()? {
+            return Ok(None);
+        }
+        let parent = get(id)?;
+        let Some(next) = children(&parent)?
+            .into_iter()
+            .filter(|x| x.as_str() > after.as_str())
+            .min()
+        else {
+            stack.pop();
+            continue;
+        };
+        *after = next.clone();
+        let child = get(&next)?;
+        if stack.iter().any(|(id, _)| id == &next) || !bound(&parent, &child)? {
+            continue;
+        }
+        if stack.len() >= limits.1 {
+            return Err(CancelDepth.into());
+        }
+        cancel(&next)?;
+        stack.push((next, String::new()));
+    }
+    Ok(Some(stack))
+}
+
+#[derive(Debug)]
+pub struct CancelDepth;
+
+#[test]
+fn retry_preserves_completed_receipts() {
+    use serde_json::json;
+    let prior = json!({"status":"blocked","steps":[{"step_id":"s","node_id":"n","status":"completed",
+        "tool_id":"db","action":"read","params":{},"depends_on":[],"risk":"low","idempotent":true,"output":1}]});
+    let mut next = prior.clone();
+    next["status"] = json!("queued");
+    let check = |next: &serde_json::Value| {
+        retry_error(
+            &next,
+            &&prior,
+            indexmap::IndexMap::new,
+            |_| Ok(String::new()),
+            |v| Ok(*v),
+        )
+        .unwrap()
+    };
+    assert!(check(&next).is_empty());
+    next["steps"][0]["output"] = json!(2);
+    assert!(!check(&next).is_empty());
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 
@@ -376,6 +529,55 @@ mod python {
     use crate::verification::Row;
     use pyo3::{intern, prelude::*, types::PyDict};
 
+    type Obj<'py> = Bound<'py, PyAny>;
+    #[pyfunction]
+    fn safe_retry_error<'py>(
+        run: &Obj<'py>,
+        previous: &Obj<'py>,
+        check: &Obj<'py>,
+    ) -> PyResult<String> {
+        super::retry_error(
+            run,
+            previous,
+            || PyDict::new(run.py()),
+            |r| check.call1((r,))?.extract(),
+            |s| s.call_method0(intern!(s.py(), "to_dict")),
+        )
+    }
+
+    impl From<CancelDepth> for PyErr {
+        fn from(_: CancelDepth) -> Self {
+            pyo3::exceptions::PyValueError::new_err(
+                "subtask_cancel_ancestry_limit; ancestor control remains active",
+            )
+        }
+    }
+    #[pyfunction]
+    fn cancellation_cursor<'py>(
+        stack: CancelPath,
+        limits: (usize, usize),
+        current: &Obj<'py>,
+        get: &Obj<'py>,
+        children: &Obj<'py>,
+        bound: &Obj<'py>,
+        cancel: &Obj<'py>,
+    ) -> PyResult<Option<CancelPath>> {
+        cancel_path(
+            stack,
+            limits,
+            || current.call0()?.is_truthy(),
+            |id| get.call1((id,)),
+            |parent| {
+                if parent.is_none() {
+                    Ok(vec![])
+                } else {
+                    children.call1((parent,))?.extract()
+                }
+            },
+            |p, c| bound.call1((p, c))?.is_truthy(),
+            |id| cancel.call1((id,)).map(drop),
+        )
+    }
     #[pyfunction]
     fn lifecycle_fact<'py>(
         event: &Row<'py>,
@@ -523,6 +725,8 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(safe_retry_error, m)?)?;
+        m.add_function(wrap_pyfunction!(cancellation_cursor, m)?)?;
         m.add_function(wrap_pyfunction!(valid_identity, m)?)?;
         m.add("LIFECYCLE_PROTOCOL", PROTOCOL)?;
         m.add(

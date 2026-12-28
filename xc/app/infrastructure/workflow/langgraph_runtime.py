@@ -20,15 +20,14 @@ and parameter validation.
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import logging
 import os
-import threading
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 from langgraph.graph.state import END, START, StateGraph
+from xcagi_core import WorkflowGate
 
 from app.application.workflow.ports import StateEventPublisher, WorkflowRuntime
 from app.application.workflow.workflow_types import (
@@ -103,10 +102,7 @@ class _ReadersWriterGate:
             except ValueError:
                 max_readers = 4
         self._max_readers = max(1, min(32, int(max_readers)))
-        self._cond = threading.Condition()
-        self._readers = 0
-        self._writer = False
-        self._writers_waiting = 0
+        self._gate = WorkflowGate(self._max_readers)
 
     @staticmethod
     def is_reader(node: WorkflowNode) -> bool:
@@ -125,51 +121,8 @@ class _ReadersWriterGate:
             )
         return idempotent is True and risk == "low" and spec.is_read_only_call(node.params)
 
-    def _is_exclusive(self, node: WorkflowNode) -> bool:
-        if not self._parallel:
-            return True
-        return not self.is_reader(node)
-
-    @contextlib.contextmanager
-    def execution(self, node: WorkflowNode) -> Iterator[None]:
-        exclusive = self._is_exclusive(node)
-        if exclusive:
-            self._acquire_writer()
-        else:
-            self._acquire_reader()
-        try:
-            yield
-        finally:
-            if exclusive:
-                self._release_writer()
-            else:
-                self._release_reader()
-
-    def _acquire_reader(self) -> None:
-        with self._cond:
-            while self._writer or self._writers_waiting or self._readers >= self._max_readers:
-                self._cond.wait()
-            self._readers += 1
-
-    def _release_reader(self) -> None:
-        with self._cond:
-            self._readers -= 1
-            self._cond.notify_all()
-
-    def _acquire_writer(self) -> None:
-        with self._cond:
-            self._writers_waiting += 1
-            try:
-                while self._writer or self._readers:
-                    self._cond.wait()
-                self._writer = True
-            finally:
-                self._writers_waiting -= 1
-
-    def _release_writer(self) -> None:
-        with self._cond:
-            self._writer = False
-            self._cond.notify_all()
+    def execute(self, node: WorkflowNode, dispatch: Any, *args: Any) -> Any:
+        return self._gate.invoke(self._parallel and self.is_reader(node), dispatch, node, *args)
 
 
 _construction_module = importlib.import_module("app.infrastructure.workflow.langgraph_construction")

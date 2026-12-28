@@ -86,28 +86,28 @@ def _invoke(executor, step, *, timeout=5, **context):
     )
 
 
+def _cold_import(script, timeout):
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=timeout)
+
+
 def test_worker_discovery_defers_format_checkers_until_contract_validation():
-    subprocess.run(
-        [sys.executable, "-c", """
+    _cold_import(
+        """
 import sys
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.domain.task_lifecycle.subtask_contract import _schema
 assert "jsonschema" not in sys.modules
 validator = _schema({"type": "string", "format": "date"})
 assert validator.is_valid("2024-02-29") and not validator.is_valid("2025-02-29")
-"""],
-        check=True,
+""",
         timeout=20,
     )
 
 
 def test_non_catalog_worker_handoff_does_not_import_business_runtime():
     # A fresh interpreter catches cold imports hidden by the rest of this suite.
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    _cold_import(
+        """
 import sys
 from types import SimpleNamespace
 from app.application.agent_orchestrator.catalog_product_worker import (
@@ -121,8 +121,6 @@ assert "app.mod_sdk.catalog_product_store" not in sys.modules
 assert "app.application.agent_orchestrator.run_sql_repository" not in sys.modules
 assert "app.db.models" not in sys.modules
 """,
-        ],
-        check=True,
         timeout=5,
     )
 
@@ -138,9 +136,7 @@ def test_spawn_restores_the_attempt_trace_without_leaking_into_caller():
         "trace_flags": "00",
         "trace_state": "vendor=opaque",
     }
-    result = execute_with_tool_deadline(
-        FixtureExecutor(), _step("trace_context"), runtime_context=context, timeout_seconds=10
-    )
+    result = _invoke(FixtureExecutor(), _step("trace_context"), timeout=10, **context)
     assert result["success"] is True
     assert result["pid"] != os.getpid()
     assert all(result[key] == value for key, value in context.items())
@@ -153,12 +149,8 @@ def test_real_adapter_reaps_hung_tool_and_child_then_reuses_executor(tmp_path, b
     children = {child.pid for child in multiprocessing.active_children()}
     late, receipt = tmp_path / "late", tmp_path / "receipt"
     start = time.monotonic()
-    result = execute_with_tool_deadline(
-        executor,
-        _step("hang", late=str(late), receipt=str(receipt), late_after=budget + 3),
-        runtime_context={"tenant_id": 7},
-        timeout_seconds=budget,
-    )
+    step = _step("hang", late=str(late), receipt=str(receipt), late_after=budget + 3)
+    result = _invoke(executor, step, timeout=budget, tenant_id=7)
     assert time.monotonic() - start < budget + 3
     if budget == 2 and not receipt.exists():
         code = result.get("reconciliation_evidence", result).get("error_code")
@@ -206,9 +198,7 @@ def test_spawned_write_target_returns_to_owner_and_conversation(monkeypatch):
         "session_id": "same",
     }
     step = _customer_write()
-    assert execute_with_tool_deadline(
-        FixtureExecutor(), step, runtime_context=context, timeout_seconds=5
-    )["success"]
+    assert _invoke(FixtureExecutor(), step, **context)["success"]
     key = scoped_conversation_user_id("2", context)
     assert targets.get_recent_business_db_target(key) == {"entity": "customers", "id": 42}
     for field, value in [

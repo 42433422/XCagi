@@ -8,10 +8,11 @@ from xcagi_core import (
     can_replay_interrupted_read as can_replay_interrupted_read,
 )
 from xcagi_core import (
+    cancellation_cursor,
     continuation_blocked,
     continuation_steps,
     control_transition,
-    same_planned_call,
+    safe_retry_error,
 )
 from xcagi_core import resumed_run_status as resumed_run_status
 
@@ -381,29 +382,8 @@ def prepare_safe_continuation(
 
 def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
     """Dedicated terminal-to-queued transition; ordinary saves remain monotonic."""
-    if previous.status not in {"failed", "blocked"} or run.status != "queued":
-        raise ValueError("任务状态不允许安全续跑")
-    for snapshot in (previous, run):
-        if error := safe_continuation_error(snapshot):
-            raise ValueError(error)
-    if (run.run_id, run.user_id, run.created_at, run.metadata.get("plan")) != (
-        previous.run_id,
-        previous.user_id,
-        previous.created_at,
-        previous.metadata.get("plan"),
-    ):
-        raise ValueError("续跑不能更改原任务或计划")
-    candidate = {s.step_id: s for s in run.steps}
-    if not (
-        len(candidate) == len(run.steps) == len(previous.steps)
-        and candidate.keys() == {step.step_id for step in previous.steps}
-    ) or any(
-        not same_planned_call(step, current := candidate[step.step_id])
-        or (step.node_id, step.risk, step.idempotent) != (current.node_id, current.risk, current.idempotent)
-        or (step.status in {"completed", "skipped"} and current.to_dict() != step.to_dict())
-        for step in previous.steps
-    ):
-        raise ValueError("续跑不能重置已完成步骤的回执")
+    if error := safe_retry_error(run, previous, safe_continuation_error):
+        raise ValueError(error)
 
 
 def _matches_control(command: Any, action: str, command_id: str | None = None) -> bool:
@@ -514,7 +494,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                 or not isinstance(progress.get("stack"), list)
             ):
                 raise ValueError("subtask_cancel_progress_invalid")
-            stack = copy.deepcopy(progress["stack"])
+            stack = progress["stack"]
             if (
                 len(stack) > _CANCEL_PROPAGATION_DEPTH
                 or any(
@@ -554,44 +534,31 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                     return False
             return True
 
-        # Revalidate the saved path, including parents already visited before a
-        # restart; a later scope/backlink change cannot borrow the old cursor.
-        for index in range(1, len(stack)):
-            if not bound(
-                self._repo.get(stack[index - 1]["run_id"]), self._repo.get(stack[index]["run_id"])
-            ):
-                del stack[index:]
-                break
-        durable = isinstance(self._repo, SQLAlchemyAgentRunRepository)
-        batch = _CANCEL_PROPAGATION_BATCH if durable else 4096
-        for _ in range(batch):
-            if not stack:
-                break
+        def current():
             latest = control_reader(run_id)
-            if (
-                latest is None
-                or latest.command_id != command.command_id
-                or latest.status not in {"requested", "applied"}
-            ):
-                return
-            frame = stack[-1]
-            parent = self._repo.get(frame["run_id"])
-            children = sorted(bound_child_run_ids(parent)) if parent is not None else []
-            child_id = next((identity for identity in children if identity > frame["after"]), "")
-            if not child_id:
-                stack.pop()
-                continue
-            frame["after"] = child_id
-            child = self._repo.get(child_id)
-            if child_id in {item["run_id"] for item in stack} or not bound(parent, child):
-                continue
-            if len(stack) >= _CANCEL_PROPAGATION_DEPTH:
-                raise ValueError("subtask_cancel_ancestry_limit; ancestor control remains active")
-            self._cancel_run_only(child_id, requested_by=requested_by)
-            stack.append({"run_id": child_id, "after": ""})
+            return (
+                latest is not None
+                and latest.command_id == command.command_id
+                and latest.status in {"requested", "applied"}
+            )
+
+        durable = isinstance(self._repo, SQLAlchemyAgentRunRepository)
+        cursor = cancellation_cursor(
+            [(frame["run_id"], frame["after"]) for frame in stack],
+            (_CANCEL_PROPAGATION_BATCH if durable else 4096, _CANCEL_PROPAGATION_DEPTH),
+            current,
+            self._repo.get,
+            bound_child_run_ids,
+            bound,
+            lambda child_id: self._cancel_run_only(child_id, requested_by=requested_by),
+        )
+        if cursor is None:
+            return
         if durable:
-            self._save_cancel_progress(command, stack)
-        elif stack:
+            self._save_cancel_progress(
+                command, [{"run_id": identity, "after": after} for identity, after in cursor]
+            )
+        elif cursor:
             raise ValueError("subtask_cancel_traversal_limit; ancestor control remains active")
 
     def _save_cancel_progress(self, command: Any, stack: list[dict[str, str]]) -> bool:

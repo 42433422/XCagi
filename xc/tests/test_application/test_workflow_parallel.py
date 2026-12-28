@@ -329,3 +329,23 @@ def test_independent_signed_employee_assignments_run_concurrently(monkeypatch):
     second.params["employee_id"] = "untrusted"
     assert not _ReadersWriterGate.is_reader(first)
     assert not _ReadersWriterGate.is_reader(second)
+
+
+@pytest.mark.parametrize("failed_read", [True, False])
+def test_workflow_gate_releases_failed_call_without_losing_tenant(failed_read):
+    from app.infrastructure.workflow.langgraph_runtime import _ReadersWriterGate
+
+    gate = _ReadersWriterGate(parallel=True, max_readers=1)
+    reader, writer = _read_node("read"), _artifact_write("write", "result.json")
+
+    def fail(node):
+        assert current_tenant_id() == 41
+        raise ValueError(node.node_id)
+
+    done = threading.Event()
+    with tenant_scope(41), pytest.raises(ValueError, match="read" if failed_read else "write"):
+        gate.execute(reader if failed_read else writer, fail)
+    worker = threading.Thread(target=gate.execute, args=(writer, lambda _: done.set()), daemon=True)
+    worker.start()
+    worker.join(timeout=3)
+    assert done.is_set() and not worker.is_alive()

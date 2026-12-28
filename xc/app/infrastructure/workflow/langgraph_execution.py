@@ -7,22 +7,23 @@ import time
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import workflow_interaction, workflow_rejection
+
 from app.application.workflow.ports import CheckpointStore, StateEventPublisher, StateUpdateEvent
 from app.application.workflow.workflow_types import (
     NodeExecutionResult,
     PlanGraph,
     WorkflowNode,
     WorkflowRunResult,
+    workflow_schedule,
 )
 from app.domain.task_lifecycle.control import RETRYABLE_CODES
 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
-    execution_result_error,
     execution_result_pending_state,
     execution_result_proven_not_executed,
     execution_result_requires_reconciliation,
-    execution_result_states,
     normalize_execution_result,
 )
 from app.infrastructure.workflow.langgraph_runtime import (
@@ -57,13 +58,7 @@ _LOCAL_FAILURE_CODES = (
 
 
 def _interaction_wait_state(output: dict[str, Any]) -> str | None:
-    state = None
-    for row in execution_result_envelopes(output, include_execution=True):
-        if row.get("requires_approval"):
-            return "waiting_approval"
-        if row.get("requires_confirmation") or row.get("requires_user_decision"):
-            state = "waiting_user"
-    return state
+    return workflow_interaction(execution_result_envelopes(output, include_execution=True))
 
 
 def _publish_tool_event(record: dict[str, Any]) -> None:
@@ -102,32 +97,10 @@ class LangGraphExecutionMixin:
         output = result.output
         if output.get("success") is not False or execution_result_pending_state(output):
             return False
-        for row in execution_result_envelopes(output, include_execution=True):
-            error_code = row.get("error_code")
-            if (
-                execution_result_states(row) - {"failed", "not_started", "not_executed"}
-                or any(
-                    execution_result_error({key: row[key]})
-                    for key in ("verification", "artifact_postcondition")
-                    if key in row
-                )
-                or any(
-                    row.get(key)
-                    for key in (
-                        "requires_confirmation",
-                        "requires_approval",
-                        "requires_user_decision",
-                    )
-                )
-                or (
-                    error_code is not None
-                    and (
-                        not isinstance(error_code, str)
-                        or bool(error_code and error_code not in _LOCAL_FAILURE_CODES)
-                    )
-                )
-            ):
-                return False
+        if not workflow_rejection(
+            execution_result_envelopes(output, include_execution=True), _LOCAL_FAILURE_CODES
+        ):
+            return False
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
         spec = get_tool_action_spec(node.tool_id, node.action)
@@ -424,20 +397,8 @@ class LangGraphExecutionMixin:
 
         executed = {str(node_id) for node_id in (state.get("executed") or [])}
         blocked = {str(node_id) for node_id in (state.get("blocked") or [])}
-        node_ids = {node.node_id for node in plan.nodes}
-
-        # A blocked prerequisite makes every dependent node unreachable. Record
-        # that fact explicitly so a partially scheduled graph cannot be mistaken
-        # for a successful completion.
-        changed = True
-        while changed:
-            changed = False
-            for node in plan.nodes:
-                if node.node_id in executed or node.node_id in blocked:
-                    continue
-                if any(dependency in blocked for dependency in node.depends_on):
-                    blocked.add(node.node_id)
-                    changed = True
+        topology = workflow_schedule(plan, list(range(len(plan.nodes))))
+        blocked, unresolved = topology.unfinished(executed, blocked)
         state["executed"] = sorted(executed)
         state["blocked"] = sorted(blocked)
 
@@ -458,16 +419,14 @@ class LangGraphExecutionMixin:
         if waiting_approval or waiting_user:
             status = "waiting_approval" if waiting_approval else "waiting_user"
             waiting_ids = sorted(waiting_approval or waiting_user)
-            pending = sorted(node_ids - executed - blocked)
             state["workflow_status"] = {
                 "state": status,
                 "waiting_node_ids": waiting_ids,
-                "pending_nodes": pending,
+                "pending_nodes": unresolved,
                 "message": "工作流等待审批" if waiting_approval else "工作流等待用户确认",
             }
             return finish(False, state["workflow_status"]["message"])
 
-        unresolved = sorted(node_ids - executed - blocked)
         if unresolved:
             message = f"工作流执行进入死端，未完成节点：{', '.join(unresolved)}"
             state["blocked"] = sorted(blocked | set(unresolved))

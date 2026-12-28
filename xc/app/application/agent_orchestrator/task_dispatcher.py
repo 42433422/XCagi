@@ -10,13 +10,13 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import islice
 from typing import Callable
 
+import xcagi_core as core
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from xcagi_core import dispatch_intervals, learning_snapshot, recovery_read_available, renewal_delay
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
@@ -95,16 +95,13 @@ class _ActiveWorker:
     next_heartbeat_at: float
 
 
-@dataclass
-class _RecoveryObserver:
-    """Process-local scan health; business recovery stays in the SQL ledger."""
+class _RecoveryObserver(core.RecoveryScan):
+    """Host handles belong to this dispatcher. Business receipts remain in SQL."""
 
     thread: threading.Thread | None = None
-    started_at: float = 0.0
-    finished_at: float = float("-inf")
-    outcome: str = "pending"
-    error_type: str = ""
-    cursor: dict[str, str] = field(default_factory=dict)
+
+    def __init__(self, **_):
+        self.cursor: dict[str, str] = {}
 
 
 def _configured_worker_count() -> int:
@@ -181,7 +178,7 @@ class AgentTaskDispatcher:
             self._lease_seconds,
             self._heartbeat_seconds,
             self._recovery_timeout_seconds,
-        ) = dispatch_intervals(
+        ) = core.dispatch_intervals(
             float(poll_seconds), float(lease_seconds), float(heartbeat_seconds), float(recovery_timeout_seconds)
         )
         self._orchestrator_factory = orchestrator_factory or (
@@ -266,22 +263,11 @@ class AgentTaskDispatcher:
                 }
                 for item in (*self._active.values(), *self._retired.values())
             ]
+            now = time.monotonic()
             recovery = {
-                name: {
-                    "running": bool(item.thread and item.thread.is_alive()),
-                    "outcome": item.outcome,
-                    "deadline_exceeded": bool(
-                        item.thread
-                        and item.thread.is_alive()
-                        and time.monotonic() - item.started_at >= self._recovery_timeout_seconds
-                    ),
-                    "error_type": item.error_type,
-                    "elapsed_seconds": max(
-                        0.0,
-                        (time.monotonic() if item.outcome == "running" else item.finished_at)
-                        - item.started_at,
-                    ),
-                }
+                name: item.snapshot(
+                    now, item.thread is not None and item.thread.is_alive(), self._recovery_timeout_seconds
+                )
                 for name, item in self._outcome_workers.items()
             }
         return {
@@ -337,7 +323,7 @@ class AgentTaskDispatcher:
         with self._active_lock:
             due = min((worker.next_heartbeat_at for worker in self._active.values()), default=None)
         remaining = None if due is None else due - time.monotonic()
-        return renewal_delay(self._poll_seconds, failed, remaining)
+        return core.renewal_delay(self._poll_seconds, failed, remaining)
 
     def _dispatch_available(self) -> None:
         assert_shared_task_storage(self._run_repo, self._execution_repo)
@@ -401,10 +387,12 @@ class AgentTaskDispatcher:
     def _diagnose_runs(self) -> None:
         """Observe independently; a slow support service cannot delay heartbeats or QC."""
         now = time.monotonic()
-        if (
-            self._stop.is_set()
-            or (self._diagnostic_worker is not None and self._diagnostic_worker.is_alive())
-            or now - self._last_diagnostic_scan < (1.0 if self._diagnostic_continue else 30.0)
+        if not core.observer_due(
+            self._stop.is_set(),
+            self._diagnostic_worker is not None and self._diagnostic_worker.is_alive(),
+            now - self._last_diagnostic_scan,
+            self._diagnostic_continue,
+            None,
         ):
             return
         self._last_diagnostic_scan = now
@@ -487,17 +475,14 @@ class AgentTaskDispatcher:
                 observer = self._outcome_workers.get(kind)
                 if observer is None:
                     observer = self._outcome_workers[kind] = _RecoveryObserver()
-                if (
-                    self._stop.is_set()
-                    or observer.thread is not None
-                    and observer.thread.is_alive()
-                    or time.monotonic() - observer.finished_at
-                    < (_HANDOFF_RETRY_SECONDS if kind == "handoff" else 30.0)
+                if not observer.begin(
+                    time.monotonic(),
+                    self._stop.is_set(),
+                    observer.thread is not None and observer.thread.is_alive(),
+                    _HANDOFF_RETRY_SECONDS if kind == "handoff" else None,
                 ):
                     continue
                 cursor = observer.cursor if has_cursor else None
-                observer.started_at = time.monotonic()
-                observer.outcome, observer.error_type = "running", ""
                 observer.thread = threading.Thread(
                     target=self._recover_outcome,
                     args=(kind, module, function, cursor, observer, self._stop),
@@ -508,8 +493,8 @@ class AgentTaskDispatcher:
                     observer.thread.start()
                 except BOUNDARY_ERRORS as exc:
                     observer.thread = None
-                    observer.finished_at = time.monotonic()
-                    observer.outcome, observer.error_type = "error", type(exc).__name__
+                    deadline = observer.started_at + self._recovery_timeout_seconds
+                    observer.finish(time.monotonic(), deadline, self._stop.is_set(), False, type(exc).__name__)
                     logger.warning(
                         "agent recovery observer %s could not start (%s)", kind, type(exc).__name__
                     )
@@ -576,7 +561,7 @@ class AgentTaskDispatcher:
         observer: _RecoveryObserver,
         stopped: threading.Event,
     ) -> None:
-        outcome, error_type = "stopped", ""
+        completed, error_type = False, None
         deadline = observer.started_at + self._recovery_timeout_seconds
 
         def cancelled() -> bool:
@@ -602,24 +587,21 @@ class AgentTaskDispatcher:
                     callback(stopped=cancelled)
                 else:
                     callback(repository=self._run_repo, stopped=cancelled, **kwargs)
-                outcome = "stopped" if stopped.is_set() else "ok"
+                completed = not stopped.is_set()
         except BOUNDARY_ERRORS as exc:
             # Observer isolation only: do not classify a programming defect as
             # permission to retry a model/tool or change a business task state.
-            outcome, error_type = "error", type(exc).__name__
+            error_type = type(exc).__name__
             logger.warning("agent recovery observer %s remains pending (%s)", kind, error_type)
         finally:
             with self._active_lock:
-                observer.finished_at = time.monotonic()
-                if not stopped.is_set() and observer.finished_at >= deadline and outcome != "error":
-                    outcome = "timeout"
-                observer.outcome, observer.error_type = outcome, error_type
+                observer.finish(time.monotonic(), deadline, stopped.is_set(), completed, error_type)
             try:
                 from app.infrastructure.observability.metrics import observe_recovery_scan
 
                 observe_recovery_scan(
                     kind=kind,
-                    outcome=outcome,
+                    outcome=observer.outcome,
                     duration_ms=(observer.finished_at - observer.started_at) * 1000,
                 )
             except BOUNDARY_ERRORS:
@@ -655,7 +637,7 @@ class AgentTaskDispatcher:
                 self._wake.set()
 
         with self._active_lock:
-            if stopped.is_set() or not recovery_read_available(
+            if stopped.is_set() or not core.recovery_read_available(
                 self._recovery_reads, kind, run_id, self._max_workers
             ):
                 return False
@@ -697,7 +679,7 @@ class AgentTaskDispatcher:
                     consume(repository=self._run_repo, stopped=stopped)
                     if name == "observations" else consume()
                 )
-                status[name] = learning_snapshot(result) if name == "learning" else result
+                status[name] = core.learning_snapshot(result) if name == "learning" else result
             except RECOVERABLE_ERRORS as exc:
                 status[name] = {"status": "error", "error": type(exc).__name__}
                 logger.warning("agent %s feedback remains pending (%s)", name, type(exc).__name__)

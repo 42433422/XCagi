@@ -521,9 +521,8 @@ class LangGraphConstructionMixin:
         def fn(state: dict[str, Any]) -> dict[str, Any]:
             if nid in (state.get("blocked") or []) or nid in (state.get("executed") or []):
                 return {}
-            with gate.execution(node):
-                node_state = {**state, "_langgraph_node_id": nid}
-                result = self._execute_node(node, node_state, max_retries)
+            node_state = {**state, "_langgraph_node_id": nid}
+            result = gate.execute(node, self._execute_node, node_state, max_retries)
             update: dict[str, Any] = {
                 "executed": [nid],
                 "results": [self._result_dict(result)],

@@ -25,6 +25,7 @@ from xcagi_core import worker_disposition
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
+    _descendants_stopped,
     supervise_worker,
 )
 from app.application.agent_orchestrator.worker_process_lifecycle import (
@@ -34,6 +35,10 @@ from app.utils.deployment import env_flag
 
 _STREAM_FRAME_LIMIT = 256 * 1024
 _RESOURCE_POLL_SECONDS = 0.1
+
+
+def _worker_failure(code: str, **details: Any) -> dict[str, Any]:
+    return {"success": False, "error_code": code, "retryable": False, **details}
 
 
 class _WorkerResourceError(RuntimeError):
@@ -460,10 +465,7 @@ def _worker(
     failure_stage = "worker_setup"
 
     def send_unknown(code, **details):
-        output = {
-            "success": False, "error_code": code, "outcome": "unknown", "retryable": False,
-            "reconciliation_required": True, **details,
-        }
+        output = _worker_failure(code, outcome="unknown", reconciliation_required=True, **details)
         envelope = {"output": output, "uncertain": [], "llm_route_metadata": route_metadata}
         Path(folder, "result").write_text(json.dumps(envelope), encoding="utf-8")
         control.send_bytes(b"d")
@@ -654,17 +656,7 @@ def _reap(process, *, observed=(), allow_exited_root: bool = False) -> bool:
             process.kill()
             clean = False
         process.join(timeout=1)
-    try:
-        _, alive = psutil.wait_procs(children, timeout=1)
-        for child in alive:
-            try:
-                if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
-                    return False
-            except psutil.NoSuchProcess:
-                pass
-    except psutil.Error:
-        return False
-    return clean and tree_collected and not process.is_alive()
+    return _descendants_stopped(children) and clean and tree_collected and not process.is_alive()
 
 
 def _supervise_worker(target, executor, args, connections, lifecycle):
@@ -814,7 +806,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         try:
             revision = capture_revision(step, context)
         except (PermissionError, HTTPException, ValueError):
-            return {"success": False, "error_code": "mod_unavailable", "retryable": False}
+            return _worker_failure("mod_unavailable")
     try:
         payload = json.dumps(
             {
@@ -826,19 +818,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             allow_nan=False,
         )
     except (ValueError, TypeError):
-        return {
-            "success": False,
-            "error_code": "tool_context_not_serializable",
-            "retryable": False,
-        }
+        return _worker_failure("tool_context_not_serializable")
     if getattr(executor, "_tool_cleanup_failed", False):
-        return {"success": False, "error_code": "tool_cleanup_unresolved", "retryable": False}
+        return _worker_failure("tool_cleanup_unresolved")
     if not _process_namespace_matches():
-        return {
-            "success": False,
-            "error_code": "tool_process_namespace_unverified",
-            "retryable": False,
-        }
+        return _worker_failure("tool_process_namespace_unverified")
     from app.application.agent_orchestrator.business_write_guard import (
         capture_elt_worker_claim,
         capture_subtask_write_scope,
@@ -976,16 +960,15 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
                     }
                 supervisor.check()
     except _WorkerResourceError as exc:
-        resource_error = {
-            "success": False,
-            "error_code": exc.code,
-            "outcome": "unknown" if armed else "not_started",
-            "execution_status": "unknown" if armed else "not_started",
-            "retryable": False,
-            "reconciliation_required": armed,
-            "memory_limit_bytes": exc.limit_bytes,
-            "observed_rss_bytes": exc.rss_bytes,
-        }
+        outcome = "unknown" if armed else "not_started"
+        resource_error = _worker_failure(
+            exc.code,
+            outcome=outcome,
+            execution_status=outcome,
+            reconciliation_required=armed,
+            memory_limit_bytes=exc.limit_bytes,
+            observed_rss_bytes=exc.rss_bytes,
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).warning("tool worker boundary failed: %s", type(exc).__name__)
     finally:
@@ -1017,7 +1000,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             budget.uncertain.extend(result["uncertain"])
         return cast(dict[str, Any], result["output"])
     if status == "tool_worker_not_started":
-        return {"success": False, "error_code": status, "retryable": False}
+        return _worker_failure(status)
     failure = {"outcome": "unknown", "error_code": status, "retryable": False}
     if status != "tool_worker_exited":
         return failure
