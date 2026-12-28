@@ -1,5 +1,5 @@
 <template>
-  <div class="sidebar">
+  <div class="sidebar" :class="{ 'sidebar-arrive': sidebarArriveActive }">
     <div class="sidebar-header">
       <div class="sidebar-brand" aria-label="品牌与标题">
         <img class="sidebar-brand-logo" :src="sidebarLogoSrc" height="40" alt="XC" decoding="async" @error="onSidebarLogoError" />
@@ -370,7 +370,22 @@ function onMenuItemKeydown(event) {
   buttons[next[event.key]].focus()
 }
 
+const sidebarArriveActive = ref(false)
+let sidebarArriveTimer = null
+
 onMounted(async () => {
+  try {
+    if (sessionStorage.getItem('xc_onboarding_workspace_arrive')) {
+      sessionStorage.removeItem('xc_onboarding_workspace_arrive')
+      sidebarArriveActive.value = true
+      sidebarArriveTimer = setTimeout(() => {
+        sidebarArriveActive.value = false
+        sidebarArriveTimer = null
+      }, 900)
+    }
+  } catch {
+    // 存储不可用时忽略入场动画
+  }
   const root = document.getElementById('app')
   // Prefetch steals the six HTTP/1 connections from the page that is still starting.
   // Sidebar can be mounted without a router (component tests, embedded shells).
@@ -397,6 +412,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  if (sidebarArriveTimer) clearTimeout(sidebarArriveTimer)
   stopHealthPolling()
   clearReorderGesture()
   stopAdminDeployStatusPolling()
@@ -407,3 +423,39 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped src="./Sidebar.css"></style>
+<style scoped>
+@keyframes sidebar-arrive-item {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+.sidebar-arrive :deep(.sidebar-menu .menu-item) {
+  animation: sidebar-arrive-item 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(2)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(2)) { animation-delay: 25ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(3)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(3)) { animation-delay: 50ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(4)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(4)) { animation-delay: 75ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(5)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(5)) { animation-delay: 100ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(6)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(6)) { animation-delay: 125ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(7)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(7)) { animation-delay: 150ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(8)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(8)) { animation-delay: 175ms; }
+.sidebar-arrive :deep(.sidebar-menu > .menu-item:nth-child(n+9)),
+.sidebar-arrive :deep(.sidebar-menu .sidebar-menu-shift-wrap > *:nth-child(n+9)) { animation-delay: 200ms; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-arrive :deep(.sidebar-menu .menu-item) {
+    animation: none;
+  }
+}
+</style>
