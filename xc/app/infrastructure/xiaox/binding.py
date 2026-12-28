@@ -594,7 +594,7 @@ class XiaoxBindingStore:
         self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int
     ) -> XiaoxBinding:
         """Charge every MCP operation to the original SQL task, including discovery."""
-        from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
+        from xcagi_core import XIAOX_TOOL_NAMES
 
         if name not in XIAOX_TOOL_NAMES or not isinstance(arguments, dict):
             raise XiaoxBindingError("invalid_arguments", "运行工具或参数无效")

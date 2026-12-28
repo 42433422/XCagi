@@ -37,12 +37,14 @@ def _install_contract(monkeypatch, schema, *, dispatch=None, read_only=False):
 def test_tool_schema_uses_domain_value_predicates():
     from importlib.util import find_spec
 
-    from app.application.agent_orchestrator import tool_schema
-    from app.domain.task_lifecycle import tool_schema_values
+    import xcagi_core
 
-    assert tool_schema.allows_empty_value is tool_schema_values.allows_empty_value
-    assert tool_schema._type_matches is tool_schema_values.type_matches
+    from app.application.agent_orchestrator import tool_schema
+
+    assert tool_schema.allows_empty_value is xcagi_core.allows_empty_value
+    assert tool_schema._type_matches is xcagi_core.type_matches
     assert find_spec("app.application.agent_orchestrator.tool_schema_values") is None
+    assert find_spec("app.domain.task_lifecycle.tool_schema_values") is None
 
     assert tool_schema._type_matches(None, ["string", "null"])
     assert not tool_schema._type_matches(True, "integer")

@@ -27,8 +27,6 @@ CUSTOMER_QUERY = {
     "entity": "customers",
     "keyword": CUSTOMER,
     "id": 42,
-    "date_from": "2026-11-01",
-    "date_to": "2026-11-30",
 }
 
 
@@ -213,6 +211,16 @@ def _assert_handoff_denied(workspace, task_id, actor, code, **request):
     assert result["error_code"] == code
     assert not result.get("child_task_id") and not result.get("child_run_id")
     assert _children(workspace, task_id) == []
+
+
+def test_invalid_selectors_do_not_consume_the_handoff(employee_workspace, signed_handoff_actor):
+    task_id = _start(employee_workspace)["task_id"]
+    unsupported = dict(CUSTOMER_QUERY, date_from="2026-11-01", date_to="2026-11-30")
+    _assert_handoff_denied(
+        employee_workspace, task_id, signed_handoff_actor, "schema_validation_failed", delegated_params=unsupported
+    )
+    assert _handoff(employee_workspace, task_id, runtime_context=signed_handoff_actor)["success"]
+    assert len(_children(employee_workspace, task_id)) == 1
 
 
 @pytest.fixture

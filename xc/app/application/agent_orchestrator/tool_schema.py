@@ -8,13 +8,12 @@ from copy import deepcopy
 from functools import cache, lru_cache
 from typing import Any
 
-from xcagi_core import normalize_field, reference_sites
+from xcagi_core import allows_empty_value, normalize_field, reference_sites
 from xcagi_core import numeric_bound_error as _numeric_bound_error
 from xcagi_core import string_constraint_error as _string_constraint_error
+from xcagi_core import type_matches as _type_matches
 
 from app.application.agent_orchestrator.param_references import validate_plan_references
-from app.domain.task_lifecycle.tool_schema_values import allows_empty_value
-from app.domain.task_lifecycle.tool_schema_values import type_matches as _type_matches
 
 
 def _is_empty(value: Any) -> bool:

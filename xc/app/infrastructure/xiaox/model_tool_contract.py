@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Any, get_args
 
-from xcagi_core import ModelToolContract
+from xcagi_core import XIAOX_TOOL_NAMES, ModelToolContract
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.response_completion import strict_json_loads
-from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
 MODEL_TOOLS = ModelToolContract(XIAOX_TOOL_NAMES)
 _WORKSPACE_TOOLS = ModelToolContract(XIAOX_TOOL_NAMES, workspace=True)

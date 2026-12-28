@@ -1,37 +1,20 @@
-from __future__ import annotations
+"""Host overlays for the embedded tool contracts."""
+import json
 
-from app.application.agent_orchestrator.tool_spec_data.constants import (
-    AIOPEN_LOW_RISK_ACTIONS,
-    DEFAULT_COST,
-    DEFAULT_LOW_RISK_COST,
-    DEFAULT_RETRY,
-    DEFAULT_TIMEOUT_SECONDS,
-    PERMISSION_OVERRIDES,
-    TOOL_ACTION_COST_OVERRIDES,
-)
-from app.application.agent_orchestrator.tool_spec_data.input_schemas import (
-    _BUSINESS_ENTITIES,
-    _SPECIAL_INPUT_SCHEMAS,
-)
-from app.application.agent_orchestrator.tool_spec_data.output_schemas import (
-    _DEFAULT_OUTPUT_SCHEMA,
-    _SPECIAL_OUTPUT_SCHEMAS,
-)
-from app.application.agent_orchestrator.tool_spec_data.special_tool_contracts import (
-    _SPECIAL_TOOL_CONTRACTS,
-)
+from xcagi_core import contract_samples, output_schemas
 
-__all__ = [
-    "_DEFAULT_OUTPUT_SCHEMA",
-    "_SPECIAL_OUTPUT_SCHEMAS",
-    "_BUSINESS_ENTITIES",
-    "_SPECIAL_INPUT_SCHEMAS",
-    "_SPECIAL_TOOL_CONTRACTS",
-    "AIOPEN_LOW_RISK_ACTIONS",
-    "DEFAULT_COST",
-    "DEFAULT_LOW_RISK_COST",
-    "DEFAULT_RETRY",
-    "DEFAULT_TIMEOUT_SECONDS",
-    "PERMISSION_OVERRIDES",
-    "TOOL_ACTION_COST_OVERRIDES",
-]
+from .input_schemas import _SPECIAL_INPUT_SCHEMAS as _SPECIAL_INPUT_SCHEMAS
+
+DEFAULT_TIMEOUT_SECONDS = 60
+DEFAULT_RETRY = {"max_attempts": 0}
+_catalog = json.loads(output_schemas())
+_DEFAULT_OUTPUT_SCHEMA = _catalog["default"]
+_SPECIAL_OUTPUT_SCHEMAS = {
+    (tool, action): schema
+    for tool, actions in _catalog["tools"].items()
+    for action, schema in actions.items()
+}
+del _catalog
+_SPECIAL_TOOL_CONTRACTS = {
+    (tool, action): samples for tool, action, samples in json.loads(contract_samples())
+}

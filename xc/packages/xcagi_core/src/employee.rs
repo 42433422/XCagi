@@ -3,7 +3,7 @@
 use pyo3::{
     intern,
     prelude::*,
-    types::{PyBool, PyDict, PyInt, PyString, PyTuple},
+    types::{PyBool, PyDict, PyInt, PyList, PySet, PyString, PyTuple},
 };
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -264,8 +264,176 @@ fn employee_payload<'py>(params: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyD
     Ok(payload)
 }
 
+// Codex core/src/agent/control/spawn.rs compares the recorded parent
+// before resume. Historical links here are evidence only, never a grant.
+pub fn historical_link<R: crate::context::View>(parent: &R, child: &R) -> Result<bool, R::Error> {
+    if !parent.is_object()
+        || !child.is_object()
+        || !parent
+            .field("task_id")?
+            .same(&child.field("parent_task_id")?)?
+    {
+        return Ok(false);
+    }
+    for key in ["user_id", "tenant_id", "root_task_id"] {
+        if !parent.field(key)?.same(&child.field(key)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn continuity_scope<R: crate::context::View>(
+    saved: &R,
+    current: &R,
+    plan: &R,
+) -> Result<bool, R::Error> {
+    if !crate::subtasks::authority(saved, current, true)? {
+        return Ok(false);
+    }
+    for key in [
+        "employee_id",
+        "employee_tool_allowlist",
+        "_employee_gate_contract",
+        "workspace_root",
+        "workspace_path",
+    ] {
+        if !saved.field(key)?.same(&current.field(key)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(plan
+        .field("employee_gate_contract")?
+        .same(&current.field("_employee_gate_contract")?)?
+        && plan
+            .field("runtime_allowed_actions")?
+            .same(&current.field("employee_tool_allowlist")?)?)
+}
+
+pub fn continuity_wait(status: &str) -> bool {
+    status == "waiting_user"
+        || (crate::task::WAITING.contains(&status) && !matches!(status, "paused" | "blocked"))
+}
+
+// Completion requires a non-empty active graph and independently scoped evidence.
+// The host already removed only those replaced steps whose effects are settled.
+pub fn continuity_receipt<R: crate::verification::Report>(
+    status: &str,
+    planned: &R,
+    verified: &R,
+    business: &R,
+) -> Result<(bool, bool, bool), R::Error> {
+    let completed = status == "completed"
+        && planned.every(|step| {
+            Ok(step
+                .attribute("status")?
+                .is_some_and(|v| matches!(v.string(), Some("completed" | "skipped"))))
+        })?
+        && verified.yes("accepted")?
+        && crate::verification::business_completion(verified)?
+        && business.yes("success")?;
+    let independent = completed
+        && verified
+            .field("independently_verified_steps")?
+            .index(planned.observed_size()?)?;
+    let accepted =
+        completed || matches!(status, "running" | "queued" | "paused") || continuity_wait(status);
+    Ok((accepted, completed, independent))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_continuity_scope<'py>(
+    saved: &Bound<'py, PyAny>,
+    current: &Bound<'py, PyAny>,
+    plan: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    continuity_scope(saved, current, plan)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_continuity_receipt<'py>(
+    status: &str,
+    planned: &Bound<'py, PyAny>,
+    verified: &Bound<'py, PyAny>,
+    business: &Bound<'py, PyAny>,
+) -> PyResult<(bool, bool, bool)> {
+    continuity_receipt(status, planned, verified, business)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn bound_task_parent<'py>(
+    state: &Bound<'py, PyAny>,
+    child: &Bound<'py, PyDict>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let tasks = state.get_item("tasks")?.cast_into::<PyDict>()?;
+    let Some(parent) = tasks.get_item(dict_field!(child, "parent_task_id"))? else {
+        return Ok(None);
+    };
+    if !historical_link(&parent, child.as_any())? {
+        return Ok(None);
+    }
+    let ids = dict_field!(parent.cast::<PyDict>()?, "child_task_ids");
+    Ok((ids.is_truthy()? && ids.contains(dict_field!(child, "task_id"))?).then_some(parent))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn bound_task_children<'py>(
+    state: &Bound<'py, PyAny>,
+    parent: &Bound<'py, PyDict>,
+) -> PyResult<(Vec<Bound<'py, PyAny>>, usize)> {
+    let Ok(ids) = dict_field!(parent, "child_task_ids").cast_into::<PyList>() else {
+        return Ok((vec![], 1));
+    };
+    let tasks = state.get_item("tasks")?.cast_into::<PyDict>()?;
+    let seen = PySet::empty(state.py())?;
+    let mut children = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if !id.is_instance_of::<PyString>() || !id.is_truthy()? || seen.contains(&id)? {
+            continue;
+        }
+        seen.add(&id)?;
+        if let Some(child) = tasks.get_item(&id)? {
+            if historical_link(parent.as_any(), &child)?
+                && dict_field!(child.cast::<PyDict>()?, "task_id").eq(id)?
+            {
+                children.push(child);
+            }
+        }
+    }
+    let unavailable = ids.len() - children.len();
+    Ok((children, unavailable))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_historical_task<'py>(task: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
+    Ok(crate::memory_graph::object!(task.py(),task;
+        task_id,parent_task_id,child_task_ids,root_task_id,conversation_id,tenant_id,user_id,
+        owner_employee,holder_employee,goal,conditions,constraints,business_data,requirements,
+        status,error_code,error_message,retry_count,context_version,context_snapshot,completed_steps,
+        remaining_steps,confirmed_facts,speculative,rejected_claims,prior_results,result_payload,
+        aggregate,completion_condition,handoff_ids,steps,compression_strategy,compression_count,compressed_summary))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(employee_continuity_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_continuity_receipt, m)?)?;
+    m.add_function(wrap_pyfunction!(bound_task_parent, m)?)?;
+    m.add_function(wrap_pyfunction!(bound_task_children, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_historical_task, m)?)?;
+    let waits = crate::task::WAITING
+        .into_iter()
+        .chain(["waiting_user"])
+        .filter(|state| continuity_wait(state));
+    m.add(
+        "EMPLOYEE_CONTINUITY_WAITING",
+        pyo3::types::PyFrozenSet::new(m.py(), waits)?,
+    )?;
     m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
     m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;

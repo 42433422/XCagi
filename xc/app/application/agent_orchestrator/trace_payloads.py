@@ -8,10 +8,14 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
-from xcagi_core import native_compaction_counts, tool_receipt_state, trace_status
+from xcagi_core import (
+    native_compaction_counts,
+    request_context_capacity,
+    tool_receipt_state,
+    trace_status,
+)
 
 from app.application.agent_orchestrator.run_model_support import normalize_call_status
-from app.domain.task_lifecycle.native_context import request_context_capacity
 from app.domain.task_lifecycle.results import (
     STATE_DIMENSION_FIELDS,
     STATE_DIMENSION_PROTOCOL,

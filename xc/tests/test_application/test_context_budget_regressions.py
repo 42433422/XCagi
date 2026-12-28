@@ -148,7 +148,7 @@ async def test_provider_oversized_summary_cannot_escape_postcondition():
 
 @pytest.mark.asyncio
 async def test_shared_budget_rejects_schema_plus_output_before_provider_io():
-    from app.domain.neuro.cognition.token_estimator import estimate_tokens
+    from xcagi_core import estimate_tokens
 
     model = provider()
     schemas = json.dumps({"tools": [{"function": {"name": "read", "description": "1" * 1000}}]})

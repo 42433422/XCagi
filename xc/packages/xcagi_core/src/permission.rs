@@ -583,6 +583,100 @@ pub fn tool_cost_units(tool_id: &str, action: &str, risk: &str) -> u8 {
         .map_or(if risk == LOW { LOW_COST } else { COST }, |&(_, v)| v)
 }
 
+// Codex core/src/tools/parallel.rs takes the concurrency decision from the
+// registry. XCAGI binds that decision to the same action as cost and approval.
+#[cfg(any(feature = "python", test))]
+fn declared_access(tool: &str, action: &str, risk: &str, read: bool) -> (&'static str, u8, bool) {
+    let risk = match risk.trim().to_ascii_lowercase().as_str() {
+        "low" => LOW,
+        "high" => "high",
+        _ => DEFAULT_RISK,
+    };
+    (
+        risk,
+        tool_cost_units(tool, action, risk),
+        read || (tool == "dataset_rag" && READ.contains(&action)),
+    )
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_action_policy<'py>(
+    tool: &str,
+    action: &str,
+    meta: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let py = meta.py();
+    let granted = pyo3::types::PyBool::new(py, true);
+    let risk = dict_field!(meta, "risk");
+    let raw = if risk.is_truthy()? {
+        risk.str()?
+    } else {
+        PyString::new(py, DEFAULT_RISK)
+    };
+    let (risk, cost, read) = declared_access(
+        tool,
+        action,
+        raw.to_str()?,
+        dict_field!(meta, "read_only").is(granted),
+    );
+    let fields = PyDict::new(py);
+    fields.set_item("risk", risk)?;
+    fields.set_item("cost_units", cost)?;
+    let permission = dict_field!(meta, "permission");
+    if permission.is_truthy()? {
+        fields.set_item("permission", permission.str()?)?;
+    } else {
+        fields.set_item("permission", tool_permission(tool, action))?;
+    }
+    fields.set_item("read_only", read)?;
+    fields.set_item("idempotent", dict_field!(meta, "idempotent").is(granted))?;
+    let keys = dict_field!(meta, "read_only_if_unset");
+    let mut valid = PyList::empty(py);
+    if let Ok(keys) = keys.cast::<PyList>() {
+        for key in keys.iter() {
+            if !key.is_instance_of::<PyString>() || !key.is_truthy()? {
+                valid = PyList::empty(py);
+                break;
+            }
+            valid.append(key)?;
+        }
+    }
+    fields.set_item("read_only_if_unset", valid)?;
+    let policy = PyDict::new(py);
+    for key in [
+        "approval",
+        "compensate",
+        "required_any",
+        "action_class",
+        "requires_write_approval",
+        "provider_scope",
+        "data_scope",
+        "result_semantics",
+        "execution_alias",
+    ] {
+        if let Some(value) = meta.get_item(key)? {
+            policy.set_item(key, value)?;
+        }
+    }
+    fields.set_item("policy", policy)?;
+    Ok(fields)
+}
+
+#[test]
+fn access_uses_registry_identity_and_default_risk() {
+    assert_eq!(
+        declared_access("example", "list", " Low ", false),
+        (LOW, LOW_COST, false)
+    );
+    assert_eq!(
+        declared_access("example", "get", "unknown", false),
+        (DEFAULT_RISK, COST, false)
+    );
+    assert!(declared_access("dataset_rag", "multi_query", "high", false).2);
+    assert!(!declared_access("mod__dataset_rag", "query", "low", false).2);
+}
+
 // A reviewed read is an explicit route. A generic read-only declaration
 // cannot select it. Business DB and native actions share the same grants.
 fn owned_query(tool: &str, action: &str) -> Option<&'static str> {
@@ -726,6 +820,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(replay_scope_fields, m)?)?;
     m.add_function(wrap_pyfunction!(tool_http_error, m)?)?;
     m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_action_policy, m)?)?;
     m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
     m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;
     m.add_function(wrap_pyfunction!(tool_approval_review, m)?)?;

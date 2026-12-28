@@ -554,7 +554,7 @@ def test_live_candidate_list_cannot_expand_the_tasks_bound_authorization(gateway
 @pytest.mark.parametrize("vendor", ["xiaomi", "local"])
 def test_text_budget_keeps_original_opaque_request_separate_from_wire(gateway, vendor, mocker):
     route = replace(gateway[-1].state.xiaox_model_route, upstream_vendor=vendor)
-    estimate = mocker.patch("app.domain.neuro.cognition.token_estimator.estimate_tokens", return_value=1)
+    estimate = mocker.patch("xcagi_core.estimate_tokens", return_value=1)
     history = [
         {"type": "reasoning", "encrypted_content": "provider-record"},
         {"type": "compaction", "encrypted_content": "provider-summary"},

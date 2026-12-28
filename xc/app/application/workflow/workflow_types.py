@@ -9,10 +9,9 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import WorkflowSchedule, plan_profile
+from xcagi_core import WorkflowSchedule, plan_profile, type_matches
 
 from app.application.agent_orchestrator.run_model_support import record_layout
-from app.domain.task_lifecycle.tool_schema_values import type_matches
 
 RiskLevel = Literal["low", "medium", "high"]
 

@@ -16,8 +16,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import XIAOX_TOOL_NAMES, parallel_read_eligible, publish_contracts, published_digest
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
-from xcagi_core import parallel_read_eligible, publish_contracts, published_digest
 
 from app.application.agent_orchestrator import tool_spec
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -44,7 +44,6 @@ from app.infrastructure.xiaox.binding import (
     canonical_digest,
 )
 from app.infrastructure.xiaox.receipts import read_call_receipt
-from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 from app.infrastructure.xiaox.tool_schemas import (
     WORD_DRAFT_HINT,
     action_schema_violation,

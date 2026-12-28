@@ -13,14 +13,27 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import (
+    EMPLOYEE_CONTINUITY_WAITING as _WAIT_STATES,
+)
+from xcagi_core import (
+    bound_task_children as bound_task_children,
+)
+from xcagi_core import (
+    bound_task_parent as bound_task_parent,
+)
+from xcagi_core import (
+    employee_continuity_receipt,
+    employee_continuity_scope,
+    employee_historical_task,
+)
+
 from app.application.employee_runtime.workspace_io import workspace_directory, workspace_file
-from app.domain.task_lifecycle.adapters import WAITING_STATES
 
 SOURCE = "employee_runtime.task_continuity"
 CONTINUE_TEXT = "继续执行剩余任务"
 CANONICAL_PROTOCOL = "employee.continuity.plan.v1"
 _CANONICAL_ACTIONS = frozenset({"start", "read", "pause", "resume", "retry_step", "cancel"})
-_WAIT_STATES = (WAITING_STATES - {"paused", "blocked"}) | {"waiting_user"}
 Gate = Callable[[str, str, dict[str, Any]], dict[str, Any]]
 
 
@@ -62,48 +75,6 @@ def named_tool_timeout_seconds(name: str) -> float | None:
     return 8.0
 
 
-def bound_task_parent(state: dict[str, Any], child: dict[str, Any]) -> dict[str, Any] | None:
-    parent = state["tasks"].get(child.get("parent_task_id"))
-    if (
-        not isinstance(parent, dict)
-        or parent.get("task_id") != child.get("parent_task_id")
-        or child.get("task_id") not in (parent.get("child_task_ids") or [])
-        or any(
-            parent.get(key) != child.get(key) for key in ("user_id", "tenant_id", "root_task_id")
-        )
-    ):
-        return None
-    return parent
-
-
-def bound_task_children(
-    state: dict[str, Any], parent: dict[str, Any]
-) -> tuple[list[dict[str, Any]], int]:
-    """Read the complete required child set; a missing/foreign row is never omitted."""
-    ids = parent.get("child_task_ids")
-    if not isinstance(ids, list):
-        return [], 1
-    children = []
-    seen: set[str] = set()
-    unavailable = 0
-    for child_id in ids:
-        if not isinstance(child_id, str) or not child_id or child_id in seen:
-            unavailable += 1
-            continue
-        seen.add(child_id)
-        child = state["tasks"].get(child_id)
-        if not isinstance(child, dict) or (
-            child.get("task_id") != child_id
-            or child.get("parent_task_id") != parent.get("task_id")
-            or child.get("root_task_id") != parent.get("root_task_id")
-            or any(child.get(key) != parent.get(key) for key in ("user_id", "tenant_id"))
-        ):
-            unavailable += 1
-        else:
-            children.append(child)
-    return children, unavailable
-
-
 def _step_from(task_id: str, raw: dict[str, Any], index: int) -> dict[str, Any]:
     step_id = str(raw.get("step_id") or f"s{index + 1}")
     return {
@@ -124,43 +95,7 @@ def _step_from(task_id: str, raw: dict[str, Any], index: int) -> dict[str, Any]:
 
 
 def _public_task(task: dict[str, Any]) -> dict[str, Any]:
-    keys = (
-        "task_id",
-        "parent_task_id",
-        "child_task_ids",
-        "root_task_id",
-        "conversation_id",
-        "tenant_id",
-        "user_id",
-        "owner_employee",
-        "holder_employee",
-        "goal",
-        "conditions",
-        "constraints",
-        "business_data",
-        "requirements",
-        "status",
-        "error_code",
-        "error_message",
-        "retry_count",
-        "context_version",
-        "context_snapshot",
-        "completed_steps",
-        "remaining_steps",
-        "confirmed_facts",
-        "speculative",
-        "rejected_claims",
-        "prior_results",
-        "result_payload",
-        "aggregate",
-        "completion_condition",
-        "handoff_ids",
-        "steps",
-        "compression_strategy",
-        "compression_count",
-        "compressed_summary",
-    )
-    return {key: _clone(task.get(key)) for key in keys}
+    return _clone(employee_historical_task(task))
 
 
 def _blank_evidence() -> dict[str, Any]:
@@ -607,30 +542,9 @@ class TaskContinuityRuntime:
             and metadata.get("source") == SOURCE
             and run.metadata.get("plan_sha256") == canonical_hash(plan)
             and metadata.get("employee_id") == employee_id
-            and metadata.get("employee_gate_contract") == context.get("_employee_gate_contract")
-            and metadata.get("runtime_allowed_actions") == context.get("employee_tool_allowlist")
             and metadata.get("workspace_sha256")
             == task_admission_origin({}, self.workspace)["workspace_sha256"]
-            and all(
-                saved.get(key) == context.get(key)
-                for key in (
-                    "user_id",
-                    "tenant_id",
-                    "mod_id",
-                    "active_mod_id",
-                    "_actor_authorization",
-                    "_mod_authorization",
-                    "_credential_authorization",
-                    "session_id",
-                    "conversation_id",
-                    "_conversation_revision",
-                    "employee_id",
-                    "employee_tool_allowlist",
-                    "_employee_gate_contract",
-                    "workspace_root",
-                    "workspace_path",
-                )
-            )
+            and employee_continuity_scope(saved, context, metadata)
         )
 
 
@@ -639,20 +553,13 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
-    from app.domain.task_lifecycle.results import verification_supports_business_completion
 
     if run is None:
         return _failure("continuity_run_unavailable", "原任务已不可用")
     verified = summarize_verification(run)
     business = (run.final_output or {}).get("business_result") or {}
-    planned = effect_safe_completion_steps(run)
-    completed = (
-        run.status == "completed"
-        and bool(planned)
-        and all(step.status in {"completed", "skipped"} for step in planned)
-        and verified.get("accepted") is True
-        and verification_supports_business_completion(verified)
-        and business.get("success") is True
+    accepted, completed, independent = employee_continuity_receipt(
+        run.status, effect_safe_completion_steps(run), verified, business
     )
     state = child_result_state(run)
     return {
@@ -665,12 +572,11 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
         "state_dimensions": run_state_dimensions(run),
         "execution_state": state,
         "pending_approval": state == "waiting_approval",
-        "success": completed or run.status in {"running", "queued", "paused"} | _WAIT_STATES,
+        "success": accepted,
         "business_success": completed,
         "result_payload": _clone(run.final_output),
         "validation_scope": "canonical_agent_run",
-        "independent_verified": completed
-        and verified.get("independently_verified_steps") == len(planned),
+        "independent_verified": independent,
         "verification": verified,
         "error_code": run.error,
         "steps": [

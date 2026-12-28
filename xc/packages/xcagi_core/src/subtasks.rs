@@ -275,6 +275,41 @@ pub fn child_commitment<R, U: Units, I: Iterator<Item = R>>(
     Ok(Some(obligation))
 }
 
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn subtask_stopped(status: &str, resuming: bool, state: Option<&str>) -> bool {
+    matches!(status, "cancelled" | "rejected")
+        || (status == "paused" && !resuming)
+        || matches!(
+            state,
+            Some("cancelled" | "cancel_requested" | "paused" | "pause_requested")
+        )
+}
+
+/// As in Codex child_config, start from current authority. Discovery and
+/// delegated recovery reads are ceilings, never implicit task requirements.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn subtask_actions(
+    catalogue: Vec<String>,
+    mut required: Vec<String>,
+    recovery: Vec<String>,
+    granted: Option<Vec<String>>,
+) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    use std::collections::BTreeSet;
+    let catalogue: BTreeSet<_> = catalogue.into_iter().collect();
+    if required.is_empty() {
+        required = granted.clone().unwrap_or_default();
+    }
+    let mut allowed = granted.map_or_else(|| catalogue.clone(), |v| v.into_iter().collect());
+    allowed.extend(recovery);
+    if !required.iter().all(|a| allowed.contains(a)) {
+        return None;
+    }
+    required.sort_unstable();
+    required.dedup();
+    let forbidden = catalogue.difference(&allowed).cloned().collect();
+    Some((allowed.into_iter().collect(), required, forbidden))
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -283,6 +318,27 @@ mod python {
     use crate::verification::Row;
     use pyo3::{prelude::*, types::PyList};
     type Value<'py> = Bound<'py, PyAny>;
+
+    #[pyfunction]
+    fn subtask_limit<'py>(
+        parent: Value<'py>,
+        allocated: &Value<'py>,
+        requested: Option<Value<'py>>,
+    ) -> PyResult<Option<Value<'py>>> {
+        let grant = requested.unwrap_or_else(|| parent.clone());
+        if parent.lt(&grant)? {
+            return Ok(None);
+        }
+        // Already reserved native claims need no second debit.
+        let used = allocated.call0()?;
+        if !used.is_none() {
+            let left = super::remaining(&parent, &used)?;
+            if left.lt(&grant)? {
+                return Ok(Some(left));
+            }
+        }
+        Ok(Some(grant))
+    }
 
     #[pyfunction(signature=(child, spent, ceiling, aliases, reconcile, bounded, posted))]
     fn child_commitment<'py>(
@@ -370,6 +426,9 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
+        m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
+        m.add_function(wrap_pyfunction!(super::subtask_stopped, m)?)?;
         m.add_function(wrap_pyfunction!(child_commitment, m)?)?;
         m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
         m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;

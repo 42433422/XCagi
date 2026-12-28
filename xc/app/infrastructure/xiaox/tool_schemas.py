@@ -7,12 +7,11 @@ import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import XIAOX_TOOL_NAMES, mcp_schemas
 from xcagi_core import host_read_eligible as host_read_eligible
-from xcagi_core import mcp_schemas
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 from app.domain.office_draft import OFFICE_ACTION
-from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
 if TYPE_CHECKING:
     from jsonschema import ValidationError

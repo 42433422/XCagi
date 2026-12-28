@@ -27,7 +27,7 @@ from app.application.agent_orchestrator.tool_permission import (
     finish_idempotent_replay,
     idempotency_scope_key,
 )
-from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
 from app.application.employee_runtime.handoff_identity import load_identity_card
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
@@ -183,12 +183,15 @@ def _persistent_handoff(
         }
         claim_args = {"idempotency_key": key, "request": request}
         fingerprint = canonical_hash(request)
-        if unavailable:
+        checked = validate_tool_call(tool_id, action, params, require_exact_input=True)
+        if unavailable or not checked.ok:
             # Reconnects may read an existing operation without reserving a key or dispatching.
             address = idempotency_scope_key(identity, "employee_handoff", "commit", claim_args)
             prior = _reread_claim(address, durable_read_only=True)
             if prior is None or prior["fingerprint"] != _fingerprint(claim_args, identity):
-                return _rejected(unavailable, "目标员工当前不可执行新的交接")
+                if unavailable:
+                    return _rejected(unavailable, "目标员工当前不可执行新的交接")
+                return _rejected(checked.error_code, checked.message)
             return _read_handoff(repository, run.run_id, request, fingerprint)
         claim, replay = begin_idempotent_replay(identity, "employee_handoff", "commit", claim_args)
         if not claim:

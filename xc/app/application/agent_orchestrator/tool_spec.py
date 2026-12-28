@@ -4,40 +4,25 @@ import json
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
-from xcagi_core import AIOPEN_OUTPUT
+from xcagi_core import AIOPEN_OUTPUT, tool_action_policy
 from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
 from xcagi_core import default_fixture as _default_fixture
 from xcagi_core import receipt_permission as _receipt_permission
 from xcagi_core import tool_cost_units as _cost_units
 from xcagi_core import tool_permission as _special_permission
 
-# Preserve the existing schema adapter entry points for callers.
-from app.application.agent_orchestrator.tool_schema import (  # noqa: F401
-    _deferred_input_error,
-    _is_empty,
-    _nonempty_required,
-    _numeric_bound_error,
-    _reference_paths,
-    _string_constraint_error,
-    _supported_format,
-    _type_matches,
+from app.application.agent_orchestrator.tool_schema import (
     _validate_input_payload,
     _validate_schema_payload,
     validate_schema_object,
 )
-
-# Re-export tool data for existing callers.
-from app.application.agent_orchestrator.tool_spec_data import (  # noqa: F401
-    _BUSINESS_ENTITIES,
+from app.application.agent_orchestrator.tool_spec_data import (
     _DEFAULT_OUTPUT_SCHEMA,
     _SPECIAL_INPUT_SCHEMAS,
     _SPECIAL_OUTPUT_SCHEMAS,
     _SPECIAL_TOOL_CONTRACTS,
-)
-from app.application.agent_orchestrator.tool_spec_data.constants import (
-    DATASET_RAG_READ_ACTIONS,
     DEFAULT_RETRY,
     DEFAULT_TIMEOUT_SECONDS,
 )
@@ -162,13 +147,6 @@ def _unknown_action(tool_id: str, action: str) -> ToolValidationResult:
         error_code="unknown_tool_action",
         message=f"未注册的工具动作: {tool_id}.{action}",
     )
-
-
-def _risk_value(value: Any) -> RiskLevel:
-    text = str(value or "medium").strip().lower()
-    if text in {"low", "medium", "high"}:
-        return cast(RiskLevel, text)
-    return "medium"
 
 
 def _schema_from_required(required_params: list[str]) -> dict[str, Any]:
@@ -359,7 +337,6 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 raise ValueError(f"Duplicate capability identity: {tool_id}.{normalized_action}")
             required = action_meta.get("required_params")
             required_params = [str(x) for x in required] if isinstance(required, list) else []
-            risk = _risk_value(action_meta.get("risk"))
             declared_input = action_meta.get("input_schema")
             declared_output = action_meta.get("output_schema")
             input_schema = input_schemas.get(identity, declared_input)
@@ -378,7 +355,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 or action_meta.get("contract_samples")
                 or _default_fixture(tool_id, normalized_action, input_schema, output_schema)
             )
-            conditional_reads = action_meta.get("read_only_if_unset")
+            access = tool_action_policy(tool_id, normalized_action, action_meta)
             description = str(action_meta.get("description") or tool_description)
             if tool_id in {"excel_analysis", "excel_join_compare"}:
                 description += (
@@ -407,22 +384,8 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 description=description,
                 input_schema=input_schema,
                 output_schema=deepcopy(output_schema),
-                risk=risk,
-                permission=str(action_meta.get("permission") or _special_permission(*identity)),
-                cost_units=_cost_units(tool_id, normalized_action, risk),
                 timeout_seconds=int(action_meta.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS),
                 retry=dict(action_meta.get("retry") or DEFAULT_RETRY),
-                idempotent=action_meta.get("idempotent") is True,
-                read_only=(
-                    action_meta.get("read_only") is True
-                    or (tool_id == "dataset_rag" and normalized_action in DATASET_RAG_READ_ACTIONS)
-                ),
-                read_only_if_unset=(
-                    list(conditional_reads)
-                    if isinstance(conditional_reads, list)
-                    and all(isinstance(key, str) and key for key in conditional_reads)
-                    else []
-                ),
                 required_params=required_params,
                 availability=str(
                     action_meta.get("availability") or tool_meta.get("availability") or "shared"
@@ -432,21 +395,8 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 owner_mod_id=str(
                     action_meta.get("owner_mod_id") or tool_meta.get("owner_mod_id") or ""
                 ),
-                policy={
-                    key: deepcopy(action_meta[key])
-                    for key in (
-                        "approval",
-                        "compensate",
-                        "required_any",
-                        "action_class",
-                        "requires_write_approval",
-                        "provider_scope",
-                        "data_scope",
-                        "result_semantics",
-                        "execution_alias",
-                    )
-                    if key in action_meta
-                },
+                policy=deepcopy(access.pop("policy")),
+                **access,
             )
             specs[identity] = spec
     return specs

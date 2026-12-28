@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 from xcagi_core import (
     CODEX_PROTOCOL_VERSION,
+    XIAOX_TOOL_NAMES,
     Compaction,
     RuntimeRouter,
     Sampling,
@@ -43,7 +44,6 @@ from app.infrastructure.xiaox.launcher import (
     runtime_environment,
     stop_owned_posix_group,
 )
-from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 CODEX_SDK_VERSION = CODEX_PROTOCOL_VERSION  # Persisted receipt field for pre-migration tasks.

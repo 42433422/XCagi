@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from app.domain.neuro.cognition.token_estimator import estimate_messages_tokens, estimate_tokens
+from xcagi_core import estimate_messages_tokens, estimate_tokens
 
 __all__ = ["estimate_tokens", "estimate_messages_tokens", "estimate_context_tokens"]
 

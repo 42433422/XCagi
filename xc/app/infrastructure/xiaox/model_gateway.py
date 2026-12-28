@@ -178,8 +178,8 @@ _encode_schema = partial(json.dumps, ensure_ascii=False, separators=(",", ":"))
 
 def _prepare_body(body: Any, route: ModelRoute, tools=MODEL_TOOLS) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
+    from xcagi_core import estimate_tokens
 
-    from app.domain.neuro.cognition.token_estimator import estimate_tokens
     from app.infrastructure.llm.model_context_windows import ModelLimits
 
     prepared, budget = prepare_provider_request(
@@ -263,9 +263,10 @@ def _claim(
     inventory_job: str = "",
     prepared_body: dict[str, Any] | None = None,
 ) -> tuple[Any, int]:
+    from xcagi_core import frozen_context_fields
+
     from app.application.agent_orchestrator.task_context import ensure_run_trace
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
-    from app.domain.task_lifecycle.native_context import frozen_context_fields
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
     from app.infrastructure.llm.model_admission import admit_model_call
 
