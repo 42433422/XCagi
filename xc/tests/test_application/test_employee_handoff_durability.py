@@ -22,15 +22,13 @@ from app.application.agent_orchestrator.tool_permission import drop_process_idem
 from app.application.employee_runtime.handoff_commit import commit_registered_handoff
 from app.application.employee_runtime.task_continuity import (
     TaskContinuityRuntime,
-    _empty_state,
     ledger_path,
     load_employee_task_ledger,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
 
-from . import test_employee_handoff_e25 as e25
-from .test_employee_handoff_e25 import _card
+from .test_employee_handoff_e25 import _card, _seed_ledger
 from .test_employee_handoff_e25 import customers_db as customers_db
 
 
@@ -136,6 +134,10 @@ def test_parent_public_view_refreshes_bound_child_without_writing_or_replaying(d
 
 @pytest.fixture
 def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
+    return _handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor, 1)
+
+
+def _handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor, count):
     # Keep the real registered read and SQL repositories; isolate the tool deadline
     # boundary so these tests cannot stand in for the separate E25 process checks.
     monkeypatch.setattr(
@@ -151,11 +153,8 @@ def handoff_env(customers_db, tmp_path, monkeypatch, trusted_actor):
     workspace.mkdir()
     for employee in ("employee-a", "employee-b", "employee-c"):
         _card(workspace, employee)
-    # Only E25's seed builder gets synthetic state. All subsequent reads use the real loader.
-    seed = _empty_state()
-    with monkeypatch.context() as builder:
-        builder.setattr(e25, "load_employee_task_ledger", lambda _: seed)
-        task_id = e25._start(workspace)["task_id"]
+    seed = _seed_ledger(workspace, count)
+    task_id = next(iter(seed["tasks"]))
     factory = sessionmaker(bind=customers_db, expire_on_commit=False)
     return SimpleNamespace(
         workspace=workspace,

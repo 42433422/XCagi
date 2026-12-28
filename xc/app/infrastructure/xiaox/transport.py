@@ -127,7 +127,8 @@ class XiaoxTransportConfig:
         policy = wire_config(
             self.model, self.context_window, self.auto_compact_token_limit,
             _endpoint(self.provider_url, loopback_only=True),
-            _endpoint(self.mcp_url, loopback_only=False), self.mcp_tools, self.native_workspace,
+            _endpoint(self.mcp_url, loopback_only=False), self.mcp_tools,
+            None if self.sampling_limits and not self.native_workspace else self.native_workspace,
         )
         object.__setattr__(self, "_policy", policy)
         for value in (self.timeout_seconds, self.turn_timeout_seconds):
@@ -231,6 +232,8 @@ class XiaoxTransport:
                     "xiaox_scope_invalid", "Runtime directory is not isolated"
                 )
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self.config._policy:
+            return self.runtime_dir / "launch.json"
         policy = self.config._policy
         if self.config.native_workspace:
             if sys.platform == "darwin":
@@ -272,7 +275,7 @@ class XiaoxTransport:
             if self.config.sampling_limits:
                 from xcagi_core import WorkspaceSession
 
-                self._workspace = WorkspaceSession(binary_path, self.runtime_dir)
+                self._workspace = WorkspaceSession(binary_path, self.runtime_dir, self._scope_hash)
                 self._sampling_open = True
                 return self
             if sys.platform == "win32":
@@ -426,10 +429,9 @@ class XiaoxTransport:
         options = {"items": wire_history(thread, history)["items"] if history else [],
                    "workspace": self._workspace is not None}
         try:
-            if resume:
-                options["snapshot"] = json.loads(path.read_text(encoding="utf-8"))
+            snapshot = path.read_text(encoding="utf-8") if resume else None
             options["tools"] = await list_tools(self.config)
-            sampler = Sampling(self._scope_hash, thread, self.config.model, instructions or "", json.dumps(options))
+            sampler = Sampling(self._scope_hash, thread, self.config.model, instructions or "", json.dumps(options), snapshot)
             if not resume:
                 self._checkpoint(sampler.snapshot())
         except (ValueError, OSError) as exc:
@@ -437,63 +439,101 @@ class XiaoxTransport:
         self._sampler, self.thread_id = sampler, thread
         return thread
 
-    async def _sample(self, text, feedback, schema):
-        from .sampling_io import call_tools, model_lines
+    def _check_turn(self, deadline):
+        if not self._sampling_open:
+            raise XiaoxTransportError("xiaox_interrupted", "Sampling was interrupted", outcome_unknown=True)
+        # timeout_at only cancels on a loop tick. A buffered stream can remain synchronous.
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
 
+    async def _native_turn(self, inputs=None):
+        """Keep a single deadline, including tool waits, without cancelling the event consumer."""
         sampler = self._sampler
         if sampler is None or self._streaming or not self._sampling_open:
             raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
         self._streaming = True
         self.turn_id = secrets.token_hex(16)
-        project = partial(project_notice, self.thread_id, self.turn_id, TurnItems())
-        payload = {"threadId": self.thread_id, "turn": {"id": self.turn_id, "status": "inProgress"}}
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.turn_timeout_seconds
+        committed = False
+        observations = TurnItems()
         try:
-            inputs = json.dumps({"text": text, "feedback": feedback, "schema": schema})
-            sampler.start(self.turn_id, *self.config.sampling_limits, inputs)
-            yield self._event("turn/started", payload)
-            window = ()
-            while self._sampling_open:
-                kind, data = sampler.poll(*window)
-                if kind == "sample":
-                    async with aclosing(model_lines(self.config, data)) as lines:
-                        async for line in lines:
-                            for notice in sampler.push(line):
-                                if event := self._project(project, json.loads(notice)):
-                                    yield event
-                    window = ()
-                    if sampler.eof() and self.config.read_window:
-                        window = await asyncio.to_thread(self.config.read_window, self.config.mcp_token)
-                elif kind == "notify":
-                    if event := self._project(project, json.loads(data)):
-                        yield event
-                elif kind in {"mcp", "mcp_batch"}:
-                    commands = json.loads(data)
-                    await call_tools(self.config, [commands] if kind == "mcp" else commands, sampler)
-                elif kind == "workspace" and self._workspace is not None:
-                    action = json.loads(data)
-                    loop = asyncio.get_running_loop()
-                    start = loop.time()
-                    receipt = await asyncio.to_thread(
-                        self._workspace.execute, action["name"], json.dumps(action["arguments"]),
-                        max(1, int(self.config.turn_timeout_seconds * 1000)),
-                    )
-                    sampler.settle(action["callId"], receipt, int((loop.time() - start) * 1000))
-                elif kind == "checkpoint":
-                    self._checkpoint(data)
-                    terminal = {"id": self.turn_id, "status": "completed", "items": []}
-                    yield project("turn/completed", {"threadId": self.thread_id, "turn": terminal})
-                    return
-                else:
-                    raise XiaoxTransportError("xiaox_session_invalid", "Unexpected sampling operation")
-            raise XiaoxTransportError("xiaox_interrupted", "Sampling was interrupted", outcome_unknown=True)
+            async with aclosing(self._exchange(sampler, inputs, deadline, observations)) as events:
+                while True:
+                    self._check_turn(deadline)
+                    async with asyncio.timeout_at(deadline):
+                        event = await anext(events)
+                    self._check_turn(deadline)
+                    if isinstance(event, str):
+                        self._checkpoint(event)
+                        committed = True
+                        break
+                    yield event
+            if inputs is None:
+                yield {"thread_id": self.thread_id, "turn_id": self.turn_id}
+            else:
+                terminal = {"id": self.turn_id, "status": "completed", "items": []}
+                yield project_notice(self.thread_id, self.turn_id, observations,
+                                     "turn/completed", {"threadId": self.thread_id, "turn": terminal})
+        except TimeoutError as exc:
+            raise XiaoxTransportError("xiaox_timeout", "Native turn timed out", outcome_unknown=True) from exc
         except (ValueError, OSError) as exc:
             code = str(exc)
-            if not code.isascii() or not code.isidentifier() or len(code) > 96:
+            if inputs is None:
+                code = "xiaox_compaction_failed"
+            elif not code.isascii() or not code.isidentifier() or len(code) > 96:
                 code = "xiaox_request_failed"
             raise XiaoxTransportError(code, "Native sampling failed", outcome_unknown=True) from exc
         finally:
             self.turn_id = ""
             self._streaming = False
+            if not committed:
+                await self.close()
+
+    async def _exchange(self, sampler, inputs, deadline, observations):
+        from .sampling_io import call_tools, model_lines
+
+        if inputs is None:
+            body = sampler.compact_request(self.turn_id, self.config.sampling_limits[0])
+            async with aclosing(model_lines(self.config, body)) as lines:
+                async for line in lines:
+                    sampler.push(line)
+            yield sampler.compact_result()
+            return
+        project = partial(project_notice, self.thread_id, self.turn_id, observations)
+        sampler.start(self.turn_id, *self.config.sampling_limits, *inputs)
+        yield self._event("turn/started", {"threadId": self.thread_id,
+                                           "turn": {"id": self.turn_id, "status": "inProgress"}})
+        window = ()
+        while True:
+            self._check_turn(deadline)
+            kind, data = sampler.poll(*window)
+            if kind == "sample":
+                async with aclosing(model_lines(self.config, data)) as lines:
+                    async for line in lines:
+                        self._check_turn(deadline)
+                        for notice in sampler.push(line):
+                            if event := self._project(project, json.loads(notice)):
+                                yield event
+                window = ()
+                if sampler.eof() and self.config.read_window:
+                    window = await asyncio.to_thread(self.config.read_window, self.config.mcp_token)
+            elif kind == "notify":
+                if event := self._project(project, json.loads(data)):
+                    yield event
+            elif kind in {"mcp", "mcp_batch"}:
+                commands = json.loads(data)
+                await call_tools(self.config, [commands] if kind == "mcp" else commands, sampler)
+            elif kind == "workspace" and self._workspace is not None:
+                remaining = int((deadline - asyncio.get_running_loop().time()) * 1000)
+                if remaining < 1:
+                    raise TimeoutError
+                await asyncio.to_thread(self._workspace.execute, sampler, remaining)
+            elif kind == "checkpoint":
+                yield data
+                return
+            else:
+                raise XiaoxTransportError("xiaox_session_invalid", "Unexpected sampling operation")
 
     async def _read_terminal_turn(self, turn_id: str) -> dict[str, Any] | None:
         """Read the original scoped turn, never start a second execution."""
@@ -542,12 +582,13 @@ class XiaoxTransport:
         goal_feedback: str | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        params = wire_turn(self.thread_id, text, goal_feedback, output_schema)
         if self.config.sampling_limits:
-            async with aclosing(self._sample(text, goal_feedback, output_schema)) as stream:
+            inputs = (text, goal_feedback, json.dumps(output_schema) if output_schema is not None else None)
+            async with aclosing(self._native_turn(inputs)) as stream:
                 async for event in stream:
                     yield event
             return
+        params = wire_turn(self.thread_id, text, goal_feedback, output_schema)
         client, subscription = self._subscribe()
         completed = False
         observations = TurnItems()
@@ -649,35 +690,8 @@ class XiaoxTransport:
     async def compact_thread(self) -> dict[str, str]:
         """Force compaction and observe completion, not merely its ACK."""
         if self.config.sampling_limits:
-            from .sampling_io import model_lines
-
-            if not self._sampling_open or self._streaming or self._sampler is None:
-                raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
-            self._streaming = True
-            self.turn_id = secrets.token_hex(16)
-            sampler = self._sampler
-            completed = False
-            try:
-                body = sampler.compact_request(self.turn_id, self.config.sampling_limits[0])
-                async with asyncio.timeout(self.config.turn_timeout_seconds), aclosing(
-                    model_lines(self.config, body)
-                ) as lines:
-                    async for line in lines:
-                        sampler.push(line)
-                if not self._sampling_open:
-                    raise XiaoxTransportError("xiaox_interrupted", "Interrupted compaction")
-                self._checkpoint(sampler.compact_result())
-                completed = True
-                return {"thread_id": self.thread_id, "turn_id": self.turn_id}
-            except TimeoutError as exc:
-                raise XiaoxTransportError("xiaox_timeout", "Compaction timed out", outcome_unknown=True) from exc
-            except (ValueError, OSError) as exc:
-                raise XiaoxTransportError("xiaox_compaction_failed", "Compaction failed", outcome_unknown=True) from exc
-            finally:
-                self.turn_id = ""
-                self._streaming = False
-                if not completed:
-                    await self.close()
+            async with aclosing(self._native_turn()) as stream:
+                return await anext(stream)
         client, subscription = self._subscribe()
         project = Compaction(self.thread_id).notice
         completed = False

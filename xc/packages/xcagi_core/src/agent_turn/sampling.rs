@@ -257,13 +257,53 @@ impl Sampling {
         std::mem::replace(&mut self.phase, Phase::Failed)
     }
 
+    // A workspace call never crosses the MCP receipt interface. Consume its
+    // validated invocation once, even if execution fails before an exit code.
+    pub fn execute_workspace(
+        &mut self,
+        scope: &str,
+        run: impl FnOnce(&str, &Value) -> std::io::Result<Value>,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let invalid = || Error::new(ErrorKind::InvalidData, ORDER);
+        if !self.history.owns_workspace(scope) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let Phase::Await(mut group) = self.take() else {
+            return Err(invalid());
+        };
+        let Some(slot) = group
+            .pop()
+            .filter(|s| group.is_empty() && s.call.kind == ToolKind::Workspace)
+        else {
+            return Err(invalid());
+        };
+        let started = std::time::Instant::now();
+        let result = run(&slot.call.name, &slot.call.parsed)?;
+        let (params, reply) = slot
+            .call
+            .completed(&result, started.elapsed().as_millis() as u64)
+            .map_err(|_| invalid())?;
+        self.publish(params, reply);
+        self.phase = Phase::Dispatch;
+        Ok(())
+    }
+
+    fn publish(&mut self, params: Value, reply: Value) {
+        self.replies.push(reply);
+        self.notices
+            .push_back(json!({"method":"item/completed","params":params}));
+    }
+
     pub fn receipt(&mut self, call_id: &str, result: &Value, duration_ms: u64) -> Result<()> {
         let Phase::Await(mut group) = self.take() else {
             return Err(ORDER.into());
         };
         let slot = group
             .iter_mut()
-            .find(|s| s.call.call_id == call_id && s.completion.is_none())
+            .find(|s| {
+                s.call.kind == ToolKind::Mcp && s.call.call_id == call_id && s.completion.is_none()
+            })
             .ok_or(TOOL)?;
         slot.completion = Some(slot.call.completed(result, duration_ms).map_err(|_| TOOL)?);
         if group.iter().any(|s| s.completion.is_none()) {
@@ -274,9 +314,7 @@ impl Sampling {
         // order even if a later read returned first.
         for slot in group {
             let (params, reply) = slot.completion.ok_or(ORDER)?;
-            self.replies.push(reply);
-            self.notices
-                .push_back(json!({"method":"item/completed","params":params}));
+            self.publish(params, reply);
         }
         self.phase = Phase::Dispatch;
         Ok(())
@@ -375,22 +413,19 @@ impl Sampling {
                     let mut commands = Vec::with_capacity(group.len());
                     let mut pending = Vec::with_capacity(group.len());
                     for call in group {
-                        commands.push(if workspace {
-                            json!({"name":call.name,"arguments":call.parsed,"callId":call.call_id})
-                        } else {
-                            json!({"name":call.name,"arguments":call.parsed,"meta":call.metadata()})
-                        });
+                        if !workspace {
+                            commands.push(json!({"name":call.name,"arguments":call.parsed,"meta":call.metadata()}));
+                        }
                         pending.push(Invocation {
                             call,
                             completion: None,
                         });
                     }
                     self.phase = Phase::Await(pending);
-                    return if commands.len() == 1 {
-                        Ok((
-                            if workspace { "workspace" } else { "mcp" },
-                            commands.pop().ok_or(ORDER)?,
-                        ))
+                    return if workspace {
+                        Ok(("workspace", Value::Null))
+                    } else if commands.len() == 1 {
+                        Ok(("mcp", commands.pop().ok_or(ORDER)?))
                     } else {
                         Ok(("mcp_batch", Value::Array(commands)))
                     };
@@ -417,9 +452,10 @@ mod host {
             model: &str,
             instructions: &str,
             options: &str,
+            snapshot: Option<&str>,
         ) -> PyResult<Self> {
             let mut args = parse(options)?;
-            let saved = args.get_mut("snapshot").map(Value::take);
+            let saved = snapshot.map(parse).transpose()?;
             let workspace = match args.get("workspace") {
                 None => false,
                 Some(Value::Bool(enabled)) => *enabled,
@@ -461,18 +497,15 @@ mod host {
             turn: &str,
             max_bytes: usize,
             budget: usize,
-            input: &str,
+            text: Option<&str>,
+            feedback: Option<&str>,
+            schema: Option<&str>,
         ) -> PyResult<()> {
-            let mut args = parse(input)?;
-            let schema = args
-                .get_mut("schema")
-                .filter(|v| !v.is_null())
-                .map(Value::take);
             self.begin(
                 turn,
-                args["text"].as_str(),
-                args["feedback"].as_str(),
-                schema,
+                text,
+                feedback,
+                schema.map(parse).transpose()?,
                 max_bytes,
                 budget,
             )
@@ -576,8 +609,16 @@ fn workspace_is_bound_exclusive_and_receipted_once() {
         assert_eq!(start["params"]["item"]["type"], "commandExecution");
         let (kind, command) = s.advance().unwrap();
         assert_eq!(kind, "workspace");
-        assert_eq!(command["callId"], id);
-        s.receipt(id,&json!({"status":"completed","cwd":".","processId":null,"exitCode":0,"output":"verified"}),1).unwrap();
+        assert!(command.is_null());
+        assert!(s.execute_workspace("foreign", |_, _| panic!()).is_err());
+        s.execute_workspace("s", |name, args| {
+            if id == "a" {
+                assert_eq!((name, &args["cmd"]), ("exec_command", &json!("pwd")));
+            } else {
+                assert_eq!((name, &args["session_id"]), ("write_stdin", &json!(1)));
+            }
+            Ok(json!({"status":"completed","cwd":".","processId":null,"exitCode":0,"output":"verified"}))
+        }).unwrap();
         let (_, end) = s.advance().unwrap();
         assert_eq!(end["method"], "item/completed");
         assert_eq!(end["params"]["item"]["id"], id);

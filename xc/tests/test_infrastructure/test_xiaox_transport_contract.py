@@ -855,3 +855,51 @@ async def test_linux_workspace_reexec_reads_only_the_resolved_binary(config, fak
         runtime._prepare(wildcard)
     with pytest.raises(ValueError, match="exact runtime executable"):
         runtime._prepare(wildcard.parent)
+
+
+@pytest.mark.parametrize("stop", ["abandon", "deadline", "idle", "interrupt", "persist"])
+async def test_native_stream_only_commits_a_delivered_turn(config, monkeypatch, stop):
+    from app.infrastructure.xiaox import sampling_io
+
+    async def catalog(_):
+        return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
+
+    attempted = []
+    async def response(_, body):
+        attempted.append(body)
+        if stop == "deadline":
+            await asyncio.sleep(0.25)
+        if stop == "interrupt":
+            await runtime.interrupt()
+        message = {"type": "message", "role": "assistant", "id": "reply",
+                   "content": [{"type": "output_text", "text": "ready"}]}
+        yield "data: " + json.dumps({"type": "response.completed", "response": {
+            "model": config.model, "status": "completed", "output": [message],
+            "usage": {"input_tokens": 3, "output_tokens": 1}}})
+        yield ""
+
+    monkeypatch.setattr(sampling_io, "list_tools", catalog)
+    monkeypatch.setattr(sampling_io, "model_lines", response)
+    options = replace(config, sampling_limits=(65536, 2), turn_timeout_seconds=0.05 if stop in ("deadline", "idle") else 5)
+    async with XiaoxTransport(options) as runtime:
+        thread = await runtime.start_thread()
+        path = runtime.runtime_dir / "binding.json"
+        saved = path.read_bytes()
+        if stop == "persist":
+            monkeypatch.setattr(runtime, "_checkpoint", Mock(side_effect=OSError))
+        async with aclosing(runtime.stream_turn("one")) as stream:
+            assert (await anext(stream))["method"] == "turn/started"
+            if stop != "abandon":
+                if stop == "idle":
+                    await asyncio.sleep(0.08)
+                code = {"idle": "xiaox_timeout", "deadline": "xiaox_timeout", "interrupt": "xiaox_interrupted",
+                        "persist": "xiaox_request_failed"}[stop]
+                with _unknown(code):
+                    async for event in stream:
+                        assert event["method"] != "turn/completed"
+        assert len(attempted) == int(stop not in ("abandon", "idle"))
+        assert runtime._sampler is None and not runtime._sampling_open and not runtime.turn_id
+        assert path.read_bytes() == saved
+        assert not (runtime.runtime_dir / "config.toml").exists()
+    async with XiaoxTransport(options) as resumed:
+        assert await resumed.resume_thread(thread) == thread

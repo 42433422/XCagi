@@ -78,20 +78,22 @@ pub fn patch(args: &Value) -> Option<&str> {
     .then_some(body)
 }
 
-#[cfg(all(unix, feature = "python"))]
-mod host {
+#[cfg(unix)]
+pub mod host {
     use super::*;
+    #[cfg(feature = "python")]
     use pyo3::{exceptions::PyValueError, prelude::*};
     use std::{io, path::PathBuf, process::Command};
 
-    #[pyclass(frozen, module = "xcagi_core")]
+    #[cfg_attr(feature = "python", pyclass(frozen, module = "xcagi_core"))]
     pub struct WorkspaceSession {
         binary: PathBuf,
         home: PathBuf,
+        scope: String,
         sessions: process::Sessions,
     }
     impl WorkspaceSession {
-        fn run(&self, name: &str, args: &Value, timeout: u64) -> io::Result<String> {
+        fn run(&self, name: &str, args: &Value, timeout: u64) -> io::Result<Value> {
             let root = self.home.join("workspace");
             let dir = args["workdir"].as_str().unwrap_or(".");
             let wait = args["yield_time_ms"]
@@ -180,36 +182,47 @@ mod host {
             } else {
                 ""
             };
-            Ok(json!({"status":if failed{"failed"}else{"completed"},"cwd":dir,"exitCode":result.exit_code,
+            Ok(
+                json!({"status":if failed{"failed"}else{"completed"},"cwd":dir,"exitCode":result.exit_code,
                 "processId":result.session_id.map(|id|id.to_string()),
-                "output":format!("{summary}\nOutput:\n{}{suffix}",result.output)}).to_string())
+                "output":format!("{summary}\nOutput:\n{}{suffix}",result.output)}),
+            )
         }
-    }
-    #[pymethods]
-    impl WorkspaceSession {
-        #[new]
-        fn new(binary: PathBuf, home: PathBuf) -> PyResult<Self> {
+
+        pub fn open(binary: PathBuf, home: PathBuf, scope: String) -> io::Result<Self> {
             let home = home.canonicalize()?;
             if !binary.is_absolute() || !binary.is_file() || binary.starts_with(&home) {
-                return Err(PyValueError::new_err(INVALID));
+                return Err(io::ErrorKind::InvalidInput.into());
             }
             Ok(Self {
                 binary,
                 home,
+                scope,
                 sessions: Default::default(),
             })
+        }
+        pub fn dispatch(
+            &self,
+            turn: &mut crate::agent_turn::sampling::Sampling,
+            timeout: u64,
+        ) -> io::Result<()> {
+            turn.execute_workspace(&self.scope, |name, args| self.run(name, args, timeout))
+        }
+    }
+    #[cfg(feature = "python")]
+    #[pymethods]
+    impl WorkspaceSession {
+        #[new]
+        fn new(binary: PathBuf, home: PathBuf, scope: String) -> PyResult<Self> {
+            Self::open(binary, home, scope).map_err(|_| PyValueError::new_err(INVALID))
         }
         fn execute(
             &self,
             py: Python<'_>,
-            name: &str,
-            arguments: &str,
+            turn: &mut crate::agent_turn::sampling::Sampling,
             timeout: u64,
-        ) -> PyResult<String> {
-            let args: Value =
-                serde_json::from_str(arguments).map_err(|_| PyValueError::new_err(INVALID))?;
-            validate(name, &args).map_err(PyValueError::new_err)?;
-            Ok(py.detach(|| self.run(name, &args, timeout))?)
+        ) -> PyResult<()> {
+            Ok(py.detach(|| self.dispatch(turn, timeout))?)
         }
         fn close(&self, py: Python<'_>) {
             py.detach(|| self.sessions.cancel_all());

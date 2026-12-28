@@ -324,6 +324,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     projection::register(m)?;
     record::register(m)?;
     subtasks::register(m)?;
+    execution::register(m)?;
     m.add_function(wrap_pyfunction!(execution::step_disposition, m)?)?;
     m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
     m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;

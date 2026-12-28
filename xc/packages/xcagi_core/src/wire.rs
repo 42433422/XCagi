@@ -411,16 +411,7 @@ fn py_linux_reexec(binary: &str) -> PyResult<String> {
 
 /// Codex ModelProviderInfo and McpServerConfig. Credentials stay in launcher
 /// environment variables. Tool approval only admits the request to the host.
-pub fn wire_config(
-    model: &str,
-    window: u64,
-    limit: Option<u64>,
-    provider: &str,
-    mcp: &str,
-    tools: Vec<String>,
-    workspace: bool,
-) -> Result<String, &'static str> {
-    use std::fmt::Write;
+fn validate_catalog(window: u64, limit: Option<u64>, tools: &[String]) -> Result<(), &'static str> {
     if window == 0 {
         return Err("Xiaox context capacity must be supplied by the model route");
     }
@@ -435,6 +426,20 @@ pub fn wire_config(
     {
         return Err("Xiaox may only expose the controlled business bridge tools");
     }
+    Ok(())
+}
+
+pub fn wire_config(
+    model: &str,
+    window: u64,
+    limit: Option<u64>,
+    provider: &str,
+    mcp: &str,
+    tools: Vec<String>,
+    workspace: bool,
+) -> Result<String, &'static str> {
+    use std::fmt::Write;
+    validate_catalog(window, limit, &tools)?;
     // JSON strings are TOML basic strings except for the unescaped DEL byte.
     let sandbox = if workspace {
         ISOLATED
@@ -537,8 +542,13 @@ fn py_wire_config(
     provider: &str,
     mcp: &str,
     tools: Vec<String>,
-    workspace: bool,
+    workspace: Option<bool>,
 ) -> PyResult<String> {
+    // Ordinary native turns use the same admission checks but need no CLI configuration.
+    let Some(workspace) = workspace else {
+        validate_catalog(window, limit, &tools).map_err(PyValueError::new_err)?;
+        return Ok(String::new());
+    };
     wire_config(model, window, limit, provider, mcp, tools, workspace)
         .map_err(PyValueError::new_err)
 }

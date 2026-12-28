@@ -6,6 +6,91 @@ use pyo3::{
     types::{PyBool, PyDict, PyInt, PyList, PySet, PyString, PyTuple},
 };
 
+// Codex agent/control/spawn.rs intersects inherited authority with the
+// worker profile. XCAGI accepts both whole tools and exact tool.action names.
+// Preserve manifest order and distinguish absence from an explicit denial.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_tool_intersection(layers: Vec<Vec<String>>) -> Option<Vec<String>> {
+    use indexmap::{IndexMap, IndexSet};
+    let mut allowed: Option<IndexSet<&str>> = None;
+    for layer in &layers {
+        let declared: IndexSet<_> = layer
+            .iter()
+            .map(|s| crate::runtime_receipts::trim(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some(previous) = allowed else {
+            allowed = Some(declared);
+            continue;
+        };
+        let mut by_tool = IndexMap::<_, Vec<_>>::new();
+        for &name in &declared {
+            by_tool
+                .entry(name.split('.').next().unwrap())
+                .or_default()
+                .push(name);
+        }
+        let mut next = IndexSet::new();
+        for name in previous {
+            if let Some((tool, _)) = name.split_once('.') {
+                if declared.contains(name) || declared.contains(tool) {
+                    next.insert(name);
+                }
+            } else if let Some(names) = by_tool.get(name) {
+                next.extend(names.iter().copied());
+            }
+        }
+        allowed = Some(next);
+    }
+    allowed.map(|names| names.into_iter().map(str::to_owned).collect())
+}
+
+// Existing hints only select from the actor's visible registry, and only
+// when no layer declared tools. Interactive chat never consults these hints.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_default_tools(text: &str) -> Vec<&'static str> {
+    let matches = |words: &str| words.split_whitespace().any(|word| text.contains(word));
+    let mut names = Vec::new();
+    if matches("excel 表格 spreadsheet 数据 data sheet csv 汇总 统计 analy 分析 报表 chart 图表 可视 viz plot 看板 dashboard") {
+        names.extend(["excel_analysis", "excel_join_compare"]);
+    }
+    if matches("文档 报告 报表 document word 报价 单据 receipt deliver 交付 generate 合同 contract letter 函 ppt 幻灯 pdf") {
+        names.push("generate_office_document");
+    }
+    if matches("导入 入库 import 批量 bulk 录入 ingest 写库") {
+        names.extend(["elt_import", "excel_import"]);
+    }
+    if names.is_empty() {
+        names.extend([
+            "excel_analysis",
+            "excel_join_compare",
+            "generate_office_document",
+        ]);
+    }
+    names
+}
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_conversation(mode: &str, source: &str, surface: &str) -> (bool, bool) {
+    use crate::runtime_receipts::trim;
+    let mode = trim(mode).to_ascii_lowercase();
+    let source = trim(source).to_ascii_lowercase();
+    // The delegated IM surface is a literal claim from the trusted dispatcher.
+    let client = if source == "xiaox_runtime" {
+        surface
+    } else {
+        &source
+    };
+    let chat = matches!(mode.as_str(), "interactive_chat" | "chat" | "dialog")
+        && matches!(
+            client,
+            "admin_im" | "mobile_im" | "employee_im" | "admin_console" | "mobile_app"
+        );
+    let context = matches!(mode.as_str(), "collaboration_context" | "upstream_context")
+        || matches!(source.as_str(), "employee_collaboration" | "collaboration");
+    (chat, context)
+}
+
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn employee_flag(value: &str) -> bool {
     matches!(value, "1" | "true" | "yes" | "on")
@@ -443,6 +528,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_memory_owner, m)?)?;
     m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;
     m.add_function(wrap_pyfunction!(employee_memory_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_tool_intersection, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_default_tools, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_conversation, m)?)?;
     m.add_function(wrap_pyfunction!(employee_flag, m)?)?;
     m.add_function(wrap_pyfunction!(memory_options, m)?)?;
     m.add_function(wrap_pyfunction!(perception_options, m)?)

@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from xcagi_core import AgentTurn, project_runtime_stop, reserve_turn_retry
+from xcagi_core import AgentTurn, reserve_turn_retry, settle_runtime_exit
 
 from app.application.agent_orchestrator import run_events, run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
@@ -43,8 +43,11 @@ from app.application.agent_runtime.instructions import (
 from app.application.agent_runtime.instructions import _input_text, _split_conversation_history
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
+    fold_runtime_time,
     initialize_verification_budget,
     observe_read_completion,
+    record_runtime_time,
+    runtime_time_remaining,
 )
 from app.application.agent_runtime.xiaox_runtime_hierarchy import (
     _compensation_feedback,
@@ -482,130 +485,37 @@ async def run_xiaox_agent(
                 and not transport_outcome_unknown
                 and not native.get("model_reconciliation_required")
             )
-            if native_items_missing:
-                withhold_runtime_output(
-                    result,
-                    status="blocked",
-                    error="原生条目完成回执缺失，已保留原任务及业务回执；不得重复执行未知效果。",
-                )
-                result.update(
-                    native_item_completion_missing=True,
-                    error_code="runtime_event_reconciliation_required",
-                )
-            if native_end_missing and (
-                transport_outcome_unknown or runtime_status not in {"cancelled", "paused"}
-            ):
-                original_error = result.get("error_code") or "xiaox_native_stream_incomplete"
-                withhold_runtime_output(
-                    result,
-                    status="blocked",
-                    error="原生轮次终态缺失，原任务与回执已保留；不得重复执行未知效果。",
-                    preserve_artifacts=bool(budget_stop),
-                )
-                result.update(
-                    native_failure_code=original_error,
-                    error_code="runtime_event_reconciliation_required",
-                )
-            if result.get("error_code") == "runtime_event_reconciliation_required":
-                # HTTP settlement leaves native termination unknown. Preserve dispatch and receipts.
-                status = "blocked"
-                result.update(
-                    ok=False,
-                    business_completed=False,
-                    reply_completed=False,
-                    runtime_completed=False,
-                    execution_state="unknown",
-                    exit_status="unknown",
-                    reconciliation_required=True,
-                    retryable=False,
-                )
-            if (
-                verification_interrupted
-                and result.get("exit_status") == "goal_verification_required"
-            ):
-                result.update(
-                    retryable=True,
-                    verification_state="pending",
-                    error_code="goal_verification_interrupted",
-                    error="独立核验中断，原执行结果与核验检查点已保留",
-                )
-            if (
-                cancelled is None
-                and fatal_error is None
-                and runtime_status in {"failed", "interrupted"}
-                and not result.get("reconciliation_required")
-            ):
-                from app.application.agent_runtime.goal_admission import (
-                    INVENTORY_KEY,
-                    inventory_recovery_ready,
-                )
-
-                inventory_ready = inventory_recovery_ready(binding.run)
-                if inventory_ready or str(result.get("error_code") or "").startswith(
-                    "goal_inventory_"
-                ):
-                    status = "blocked"
-                    result.update(
-                        ok=False,
-                        business_completed=False,
-                        reply_completed=False,
-                        runtime_completed=False,
-                        execution_state="blocked",
-                        exit_status="goal_inventory_required",
-                        retryable=inventory_ready,
-                        resume_required=inventory_ready,
-                        inventory_state=(binding.run.metadata.get(INVENTORY_KEY) or {}).get(
-                            "state", "blocked"
-                        ),
-                    )
-                    if inventory_ready:
-                        result.update(
-                            error_code="goal_inventory_interrupted",
-                            error="执行前目标核验中断，原任务和已结算响应已保留",
-                        )
-            # Only an isolated model request can await its exact platform response.
+            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+            from app.application.agent_runtime.goal_admission import (
+                INVENTORY_KEY,
+                inventory_recovery_ready,
+            )
             from app.infrastructure.xiaox.model_checkpoint import (
                 checkpoint_recovery_exhausted,
                 pending_model_checkpoint,
             )
 
-            pending_model = ""
-            if (
-                result.get("reconciliation_required")
-                and not native_items_missing
-                and not native_end_missing
-                and cancelled is None
-                and fatal_error is None
-                and runtime_status in {"interrupted", "failed", "completed"}
-                and result.get("error_code") != "runtime_event_reconciliation_required"
-            ):
-                pending_model = pending_model_checkpoint(binding.run, rows)
-            if pending_model and checkpoint_recovery_exhausted(binding.run, pending_model):
-                pending_model = ""
-                result.update(
-                    error_code="model_checkpoint_retries_exhausted",
-                    error="原任务已达到核验恢复次数上限，原模型计量仍需核对。",
-                    output="原任务已达到核验恢复次数上限，原模型计量仍需核对。",
-                )
-            status = project_runtime_stop(
-                result, status, runtime_status, budget_stop, pending_model, discovery_stopped
+            def inventory():
+                return inventory_recovery_ready(binding.run), binding.run.metadata.get(INVENTORY_KEY) or {}
+
+            def checkpoint():
+                request = pending_model_checkpoint(binding.run, rows)
+                return request, bool(request and checkpoint_recovery_exhausted(binding.run, request))
+
+            status, pending_model = settle_runtime_exit(
+                result, status, runtime_status, budget_stop,
+                missing_items=native_items_missing, missing_end=native_end_missing,
+                unknown=transport_outcome_unknown, review_interrupted=verification_interrupted,
+                recoverable=cancelled is None and fatal_error is None, discovery_stopped=discovery_stopped,
+                evidence=(withhold_runtime_output, inventory, checkpoint),
             )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
                 nonlocal status
-                from app.application.agent_runtime.verification_budget import (
-                    fold_runtime_time,
-                    record_runtime_time,
-                )
-
                 fold_runtime_time(store.repository, run, metadata)
                 if started_at := metadata.pop("active_started_at", None):
                     record_runtime_time(metadata, float(started_at), time.time())
                 if result.get("error_code") == "goal_inventory_interrupted":
-                    from app.application.agent_runtime.goal_admission import (
-                        inventory_recovery_ready,
-                    )
-
                     result["retryable"] = result["resume_required"] = float(
                         metadata.get("active_seconds") or 0
                     ) < float(config.turn_timeout_seconds) and inventory_recovery_ready(run)
@@ -761,9 +671,6 @@ async def run_xiaox_agent(
 
                 finish_reply_recognition(run, metadata)
                 metadata["runtime_status"] = runtime_status
-                from app.application.agent_orchestrator.run_state_dimensions import (
-                    run_state_dimensions,
-                )
 
                 # Derive state from the receipt of this turn.
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
@@ -873,8 +780,6 @@ async def run_xiaox_agent(
             # Repository-level Business Harness may further reject a purported success.
             if result["ok"] and saved.run.status != "completed":
                 withhold_runtime_output(result, status=saved.run.status, error="业务结果未通过核验")
-            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
-
             result["state_dimensions"] = run_state_dimensions(saved.run)
         except asyncio.CancelledError as exc:
             # A disconnect can arrive during browser disposal after the business
@@ -954,11 +859,6 @@ async def run_xiaox_agent(
         limit = float(config.turn_timeout_seconds)
         if not math.isfinite(limit) or not 0 < limit <= 3570:
             raise XiaoxBindingError("invalid_timeout", "运行时限必须大于零且不超过 3570 秒")
-        from app.application.agent_runtime.verification_budget import (
-            fold_runtime_time,
-            runtime_time_remaining,
-        )
-
         if previous is not None:
             previous = store.reconcile_active_time(run_id)
         timing = previous.run.metadata["xiaox_runtime"] if previous else {}

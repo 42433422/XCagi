@@ -146,10 +146,13 @@ def test_completed_turn_cannot_publish_delta_without_item_completion(setup_runti
     assert exit_event.data["native_item_completion_missing"] is True
 
 
-def test_missing_native_end_never_publishes_partial_message(setup_runtime):
+def test_missing_native_end_never_publishes_partial_message(setup_runtime, mocker):
+    # An incomplete native dispatch must not be downgraded to a recoverable model-only wait.
+    checkpoint = mocker.patch("app.infrastructure.xiaox.model_checkpoint.pending_model_checkpoint")
     delta = event("item/agentMessage/delta", {"delta": "未核验的部分答复"}, item_id="message-one")
     store, transport, result = _reply(setup_runtime, [completed()[0], started_message(), delta], timeout=5)
     _assert_missing_end(store, transport, result)
+    checkpoint.assert_not_called()
     assert store.run.metadata["xiaox_runtime"]["revoked"] is True
     assert "exit" in store.log
     assert "未核验的部分答复" not in result["output"]

@@ -73,6 +73,10 @@ impl History {
         Ok(history)
     }
 
+    pub(crate) fn owns_workspace(&self, scope: &str) -> bool {
+        self.binding["permissions"] == super::WORKSPACE && self.binding["scope"] == scope
+    }
+
     pub(crate) fn contract(&self) -> Result<&ModelToolContract> {
         self.offered.as_ref().ok_or(TOOL)
     }

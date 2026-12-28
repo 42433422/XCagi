@@ -7,7 +7,12 @@ import time
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import workflow_interaction, workflow_rejection
+from xcagi_core import (
+    WORKFLOW_LOCAL_FAILURES,
+    workflow_attempts,
+    workflow_interaction,
+    workflow_rejection,
+)
 
 from app.application.workflow.ports import CheckpointStore, StateEventPublisher, StateUpdateEvent
 from app.application.workflow.workflow_types import (
@@ -17,7 +22,6 @@ from app.application.workflow.workflow_types import (
     WorkflowRunResult,
     workflow_schedule,
 )
-from app.domain.task_lifecycle.control import RETRYABLE_CODES
 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
@@ -34,27 +38,6 @@ from app.infrastructure.workflow.langgraph_runtime import (
     logger,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
-
-_DEFERRED_RETRY_CODES = frozenset(
-    {
-        "tool_rate_limited",
-        "tool_rate_limit_backend_unavailable",
-        "tool_concurrency_limited",
-        "tool_circuit_open",
-    }
-)
-_LOCAL_FAILURE_CODES = (
-    RETRYABLE_CODES
-    | _DEFERRED_RETRY_CODES
-    | {
-        "invalid_params",
-        "business_rule",
-        "dependency_failed",
-        "tool_bad_request",
-        "tool_not_found",
-        "tool_unavailable",
-    }
-)
 
 
 def _interaction_wait_state(output: dict[str, Any]) -> str | None:
@@ -98,7 +81,7 @@ class LangGraphExecutionMixin:
         if output.get("success") is not False or execution_result_pending_state(output):
             return False
         if not workflow_rejection(
-            execution_result_envelopes(output, include_execution=True), _LOCAL_FAILURE_CODES
+            execution_result_envelopes(output, include_execution=True), WORKFLOW_LOCAL_FAILURES
         ):
             return False
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -114,124 +97,56 @@ class LangGraphExecutionMixin:
     ) -> NodeExecutionResult:
         if node.tool_id == "clarify":
             return self._run_clarify(node, state)
-        # Risk level is an approval boundary, not a replay guarantee. A low-risk
-        # write can still duplicate an effect after a timeout; retries require an
-        # explicit server-owned idempotency contract.
-        retryable = bool(node.idempotent)
-        attempts_quota = min(max_retries, DEFAULT_MAX_ATTEMPTS - 1) if retryable else 0
-        attempts: list[dict[str, Any]] = []
-        last_error = ""
-        last_output: dict[str, Any] = {}
-        unknown_outcome = False
-        retries = 0
         started = _now_iso()
         begin = time.perf_counter()
+        identity = {"node_id": node.node_id, "tool_id": node.tool_id, "action": node.action}
+        _publish_tool_event({"phase": "started", **identity, "params": dict(node.params or {})})
 
-        def _emit(phase: str, **extra: Any) -> None:
-            _publish_tool_event(
-                {
-                    "phase": phase,
-                    "node_id": node.node_id,
-                    "tool_id": node.tool_id,
-                    "action": node.action,
-                    **extra,
-                }
-            )
-
-        _emit("started", params=dict(node.params or {}))
-        while retries <= attempts_quota:
+        def dispatch():
             params = dict(node.params or {})
             params["_runtime_context"] = state
             try:
                 raw = self._dispatch(node.tool_id, node.action, params)
             except RECOVERABLE_ERRORS as exc:
-                last_error = str(exc)
-                attempts.append({"error": last_error, "recoverable": True})
-                retries += 1
-                if not isinstance(exc, (TimeoutError, ConnectionError)):
-                    retryable = False
-                    break
-                continue
-            output = normalize_execution_result(raw) if isinstance(raw, dict) else {"output": raw}
-            last_output = output
-            unknown_outcome = execution_result_requires_reconciliation(output)
-            if output.get("retryable") is False or unknown_outcome:
-                retryable = False
-            if output.get("success") is True:
-                duration_ms = int((time.perf_counter() - begin) * 1000)
-                _emit(
-                    "finished",
-                    success=True,
-                    duration_ms=duration_ms,
-                    output_preview=_summarize_output(output),
-                    retries=retries,
-                )
-                return NodeExecutionResult(
-                    node_id=node.node_id,
-                    success=True,
-                    tool_id=node.tool_id,
-                    action=node.action,
-                    params=dict(node.params or {}),
-                    output=output,
-                    retries=retries,
-                    retryable=retryable,
-                    started_at=started,
-                    finished_at=_now_iso(),
-                    duration_ms=duration_ms,
-                    attempts=attempts,
-                )
-            last_error = str(output.get("message") or output.get("error") or "未知错误")
-            attempts.append({"error": last_error, "recoverable": True})
-            retries += 1
-            code = str(output.get("error_code") or "")
-            if code in _DEFERRED_RETRY_CODES and not unknown_outcome:
-                # Admission failures happen before tool dispatch. Preserve the
-                # safe retry signal for a later request, but do not hammer the
-                # same quota, Redis backend, exhausted capacity, or open circuit
-                # in this synchronous workflow turn.
-                retryable = output.get("retryable") is True
-                break
-            # An unknown side effect must be reconciled, never retried automatically;
-            # otherwise a timeout after a successful write could duplicate it.
-            if code not in RETRYABLE_CODES or unknown_outcome:
-                retryable = False
-            if not retryable:
-                break
-        recovery_hint = self._recovery_hint(
-            node,
-            retryable=retryable,
-            failure_output=last_output,
+                return exc
+            return normalize_execution_result(raw) if isinstance(raw, dict) else {"output": raw}
+
+        output, errors, retryable, deferred, unknown = workflow_attempts(
+            node.idempotent is True, min(max_retries, DEFAULT_MAX_ATTEMPTS - 1),
+            dispatch, execution_result_envelopes,
         )
+        success = output.get("success") is True
+        error = "" if success or not errors else errors[-1]
+        retries = max(0, len(errors) - int(not success))
+        hint = "" if success else self._recovery_hint(node, retryable, deferred, output)
         duration_ms = int((time.perf_counter() - begin) * 1000)
-        receipt = {key: True for key in ("committed", "deferred") if last_output.get(key) is True}
-        if unknown_outcome:
-            receipt["requires_reconciliation"] = True
-        receipt_preview = {"output_preview": last_error} if receipt else {}
-        _emit(
-            "finished",
-            success=False,
-            duration_ms=duration_ms,
-            error=last_error,
-            retries=max(0, retries - 1),
-            recovery_hint=recovery_hint,
-            **receipt,
-            **receipt_preview,
-        )
+        event: dict[str, Any] = {
+            "phase": "finished", **identity, "success": success,
+            "duration_ms": duration_ms, "retries": retries,
+        }
+        if success:
+            event["output_preview"] = _summarize_output(output)
+        else:
+            event.update(error=error, recovery_hint=hint)
+            receipt = {key: True for key in ("committed", "deferred") if output.get(key) is True}
+            if unknown:
+                receipt["requires_reconciliation"] = True
+            if receipt:
+                event.update(receipt, output_preview=error)
+        _publish_tool_event(event)
         return NodeExecutionResult(
-            node_id=node.node_id,
-            success=False,
-            tool_id=node.tool_id,
-            action=node.action,
+            **identity,
+            success=success,
             params=dict(node.params or {}),
-            output=last_output,
-            error=last_error,
-            retries=max(0, retries - 1),
+            output=output,
+            error=error,
+            retries=retries,
             retryable=retryable,
-            recovery_hint=recovery_hint,
+            recovery_hint=hint,
             started_at=started,
             finished_at=_now_iso(),
             duration_ms=duration_ms,
-            attempts=attempts,
+            attempts=[{"error": message, "recoverable": True} for message in errors],
         )
 
     def _run_clarify(self, node: WorkflowNode, state: dict[str, Any]) -> NodeExecutionResult:
@@ -241,31 +156,13 @@ class LangGraphExecutionMixin:
         target_node_id = str(params.get("target_node_id") or "").strip()
 
         answers = state.get("_clarify_answers") or {}
-        if not isinstance(answers, dict):
-            answers = {}
-        raw_node_answers = answers.get(node.node_id)
-        node_answers: dict[str, Any] = (
-            dict(raw_node_answers) if isinstance(raw_node_answers, dict) else {}
-        )
-        has_answer = node_answers.get(answer_key) is not None
-        confirmed = bool(node_answers.get(answer_key)) if has_answer else False
-
-        if has_answer:
-            output: dict[str, Any] = {
-                "success": True,
-                "answer_confirmed": confirmed,
-                "answer_key": answer_key,
-            }
+        node_answers = answers.get(node.node_id) if isinstance(answers, dict) else None
+        answer = node_answers.get(answer_key) if isinstance(node_answers, dict) else None
+        output: dict[str, Any] = {"success": True, "answer_key": answer_key}
+        if answer is not None:
+            output["answer_confirmed"] = bool(answer)
         else:
-            # No answer: pause and route nowhere — the target/business node stays
-            # un-dispatched (branch condition answer_confirmed == True never matches).
-            output = {
-                "success": True,
-                "requires_confirmation": True,
-                "answer_key": answer_key,
-                "question": question,
-                "target_node_id": target_node_id,
-            }
+            output.update(requires_confirmation=True, question=question, target_node_id=target_node_id)
         return NodeExecutionResult(
             node_id=node.node_id,
             success=True,
@@ -307,14 +204,9 @@ class LangGraphExecutionMixin:
 
     @staticmethod
     def _recovery_hint(
-        node: WorkflowNode,
-        *,
-        retryable: bool | None = None,
-        failure_output: dict[str, Any] | None = None,
+        node: WorkflowNode, retryable: bool, deferred: bool, failure_output: dict[str, Any]
     ) -> str:
-        failure_output = failure_output or {}
-        code = str(failure_output.get("error_code") or "")
-        if code in _DEFERRED_RETRY_CODES:
+        if deferred:
             retry_after = failure_output.get("retry_after")
             if isinstance(retry_after, int) and retry_after > 0:
                 return f"本次工具尚未执行，请等待约 {retry_after} 秒后重试。"
@@ -331,15 +223,8 @@ class LangGraphExecutionMixin:
 
     @staticmethod
     def _trace_entry(result: NodeExecutionResult) -> dict[str, Any]:
-        return {
-            "node_id": result.node_id,
-            "tool_id": result.tool_id,
-            "action": result.action,
-            "success": result.success,
-            "error": result.error,
-            "retryable": result.retryable,
-            "recovery_hint": result.recovery_hint,
-        }
+        keys = ("node_id", "tool_id", "action", "success", "error", "retryable", "recovery_hint")
+        return {key: getattr(result, key) for key in keys}
 
     @staticmethod
     def _result_dict(result: NodeExecutionResult) -> dict[str, Any]:
@@ -545,29 +430,17 @@ class LangGraphExecutionMixin:
                         for result in (chunk.get("results") or [])
                         if isinstance(result, dict) and result.get("node_id")
                     }
-                    successful = [
-                        dict(result)
-                        for result in latest.values()
+                    successful_ids = checkpointed_nodes | {
+                        key for key, result in latest.items()
                         if isinstance(result.get("output"), dict)
-                        and self._settled_node_success(
-                            result.get("success") is True, result["output"]
-                        )
-                    ]
-                    successful_ids = {str(result.get("node_id") or "") for result in successful}
-                    newly_completed = successful_ids - checkpointed_nodes
-                    successful_ids.update(checkpointed_nodes)
-                    if newly_completed:
+                        and self._settled_node_success(result.get("success") is True, result["output"])
+                    }
+                    if successful_ids != checkpointed_nodes:
                         partial = copy.deepcopy(chunk)
                         partial["executed"] = sorted(successful_ids)
-                        partial["results"] = [
-                            dict(result) for result in (chunk.get("results") or [])
-                        ]
-                        partial["workflow_trace"] = [
-                            dict(entry) for entry in (chunk.get("workflow_trace") or [])
-                        ]
                         partial["node_outputs"] = {
                             node_id: value
-                            for node_id, value in (chunk.get("node_outputs") or {}).items()
+                            for node_id, value in (partial.get("node_outputs") or {}).items()
                             if node_id in successful_ids
                         }
                         partial["blocked"] = []

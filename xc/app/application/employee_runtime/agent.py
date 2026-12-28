@@ -7,15 +7,13 @@ import time
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import partialmethod
 from pathlib import Path
 from typing import Any
 
 from app.application.agent_runtime.pipeline import memory_capture_enabled
 from app.application.employee_runtime import executor as _ex
-from app.application.employee_runtime.chat_results import (
-    is_collaboration_context_payload,
-    is_interactive_chat_payload,
-)
+from app.application.employee_runtime.chat_results import conversation_flags
 from app.application.employee_runtime.loader import (
     available_pack_summaries,
     build_employee_context,
@@ -63,42 +61,29 @@ class EmployeeAgent:
     def __init__(self, employee_id: str) -> None:
         self.employee_id = str(employee_id or "").strip()
 
-    # ---- 钩子：子阶段在后续 Phase 增强（P1 tool_scope/guard、P2 perception） ----
-    def _build_agent_tools(
+    def _build_tools(
         self,
         manifest: dict[str, Any],
         config: dict[str, Any],
         runtime_context: dict[str, Any] | None = None,
+        *,
+        chat: bool,
     ) -> list[dict[str, Any]]:
-        """工具解析失败时拒绝全部工具。"""
-        try:
-            from app.application.employee_runtime.tool_scope import (
-                resolve_employee_tools,
-            )
-
-            return resolve_employee_tools(self.employee_id, manifest, config, runtime_context)
-        except RECOVERABLE_ERRORS:
-            logger.debug("build agent tools denied", exc_info=True)
-            return []
-
-    def _build_chat_tools(
-        self,
-        manifest: dict[str, Any],
-        config: dict[str, Any],
-        runtime_context: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Interactive chat only receives explicitly declared read-only tools."""
+        """Only explicitly declared read tools can enter chat. Fail closed for either profile."""
         try:
             from app.application.employee_runtime.tool_scope import (
                 resolve_employee_chat_tools,
+                resolve_employee_tools,
             )
 
-            return resolve_employee_chat_tools(
-                self.employee_id, manifest, config, runtime_context
-            )
+            resolve = resolve_employee_chat_tools if chat else resolve_employee_tools
+            return resolve(self.employee_id, manifest, config, runtime_context)
         except RECOVERABLE_ERRORS:
-            logger.debug("build chat tools denied", exc_info=True)
+            logger.debug("build employee tools denied", exc_info=True)
             return []
+
+    _build_agent_tools = partialmethod(_build_tools, chat=False)
+    _build_chat_tools = partialmethod(_build_tools, chat=True)
 
     def _build_agent_gate(
         self,
@@ -190,8 +175,6 @@ class EmployeeAgent:
             from app.application.employee_runtime.perception import PerceptionPipeline
 
             return PerceptionPipeline(config).process(payload)
-        except ImportError:
-            return _ex._perception_real(config, payload)
         except RECOVERABLE_ERRORS:
             logger.debug("perception fallback", exc_info=True)
             return _ex._perception_real(config, payload)
@@ -201,9 +184,7 @@ class EmployeeAgent:
     def _append_system_suffix(config: dict[str, Any], suffix: str) -> dict[str, Any]:
         if not suffix:
             return config
-        import copy
-
-        new_cfg = copy.deepcopy(config)
+        new_cfg = deepcopy(config)
         cog = new_cfg.get("cognition")
         if not isinstance(cog, dict):
             cog = {}
@@ -257,9 +238,7 @@ class EmployeeAgent:
             return config
         return cls._append_system_suffix(config, "对当前用户的沟通风格：" + style)
 
-    @staticmethod
-    def _summarize(result: dict[str, Any]) -> str:
-        return summarize_employee_result(result)
+    _summarize = staticmethod(summarize_employee_result)
 
     # ---- 主入口 ----
     def run(
@@ -500,6 +479,7 @@ class EmployeeAgent:
             )
             from app.domain.employee.trigger_binding import event_repair_limits
 
+            chat, context_reply = conversation_flags(payload)
             patch_tokens, patch_steps, _escalate = event_repair_limits(trusted_context)
             if patch_tokens or patch_steps:
                 from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
@@ -530,8 +510,8 @@ class EmployeeAgent:
                 if (
                     not isinstance(payload["assignments"], list)
                     or scoped_workbook
-                    or is_interactive_chat_payload(payload)
-                    or is_collaboration_context_payload(payload)
+                    or chat
+                    or context_reply
                     or trusted_context.get("_employee_assignment_plan") is True
                     or continuity_requested(task, payload)
                 ):
@@ -556,8 +536,7 @@ class EmployeeAgent:
 
                 continuity_tools = (
                     []
-                    if is_interactive_chat_payload(payload)
-                    or is_collaboration_context_payload(payload)
+                    if chat or context_reply
                     else self._build_agent_tools(manifest, declared_config, trusted_context)
                 )
                 continuity_gate = self._build_agent_gate(
@@ -618,8 +597,7 @@ class EmployeeAgent:
                 not pack_entry
                 and not scoped_workbook
                 and not solution_task
-                and not is_interactive_chat_payload(payload)
-                and not is_collaboration_context_payload(payload)
+                and not (chat or context_reply)
             ):
                 upstream = self._run_upstream_collaboration(
                     task,
@@ -704,14 +682,13 @@ class EmployeeAgent:
             build_employee_context(employee_id, payload)
             perceived = self._perceive(config, payload)
 
-            context_reply = is_collaboration_context_payload(payload)
             explicit_skill_tool = (
                 bool(skill_id) and payload.get("handler") == "specialized" and not context_reply
             )
             reply_only = context_reply or (
                 not explicit_skill_tool
                 and (
-                    is_interactive_chat_payload(payload)
+                    chat
                     or bool(handler_list)
                     and set(handler_list) <= {"echo", "llm_md"}
                 )
@@ -823,6 +800,7 @@ class EmployeeAgent:
             duration_ms = round((time.perf_counter() - t0) * 1000, 3)
             ok = _ex._handlers_execution_ok(result)
             pending = pending_employee_result(result)
+            summary = self._summarize(result)
 
             from app.application.employee_runtime.metrics import record_employee_run
 
@@ -830,7 +808,7 @@ class EmployeeAgent:
                 employee_id,
                 success=ok,
                 task=task,
-                summary=self._summarize(result),
+                summary=summary,
                 execution_state=str(pending.get("execution_state") or ""),
             )
             if not ok and not pending:
@@ -842,7 +820,7 @@ class EmployeeAgent:
                     publish_employee_task_failed(
                         employee_id,
                         task=task,
-                        message=self._summarize(result),
+                        message=summary,
                         extra={
                             "duration_ms": duration_ms,
                             # A failed remediation is evidence for escalation, not
@@ -858,7 +836,7 @@ class EmployeeAgent:
             if not pending and not context_reply and memory_capture_enabled(trusted_context):
                 memory_mgr.remember(
                     task,
-                    self._summarize(result),
+                    summary,
                     user_id=user_id,
                     session_id=session_id,
                     success=ok,

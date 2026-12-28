@@ -349,3 +349,23 @@ def test_workflow_gate_releases_failed_call_without_losing_tenant(failed_read):
     worker.start()
     worker.join(timeout=3)
     assert done.is_set() and not worker.is_alive()
+
+
+@pytest.mark.parametrize("unknown", [True, False])
+def test_deferred_admission_never_overrides_uncertain_effects(unknown):
+    calls = []
+
+    def dispatch(*args):
+        calls.append(args)
+        return {
+            "success": False, "error_code": "tool_rate_limited", "retryable": True,
+            "retry_after": 7, "requires_reconciliation": unknown,
+        }
+
+    run = _engine_with_dispatch(dispatch).run(_plan([_read_node("read")]), max_retries=7)
+    result = run.node_results[0]
+    assert len(calls) == 1 and not result.success and result.retries == 0
+    assert result.retryable is not unknown
+    assert ("尚未执行" in result.recovery_hint) is not unknown
+    if not unknown:
+        assert "7 秒" in result.recovery_hint

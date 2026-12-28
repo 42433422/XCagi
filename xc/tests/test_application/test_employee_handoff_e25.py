@@ -118,6 +118,10 @@ def employee_workspace(tmp_path: Path) -> Path:
 
 
 def _seed_parents(workspace: Path, count: int = 1, *, grant: str = "*") -> list[str]:
+    return list(_seed_ledger(workspace, count, grant=grant)["tasks"])
+
+
+def _seed_ledger(workspace: Path, count: int, *, grant: str = "*") -> dict:
     """Create synthetic legacy admissions without loading or rewriting a workspace archive."""
     state = _empty_state()
     for _ in range(count):
@@ -136,7 +140,7 @@ def _seed_parents(workspace: Path, count: int = 1, *, grant: str = "*") -> list[
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as archive:
         json.dump(state, archive, ensure_ascii=False)
-    return list(state["tasks"])
+    return state
 
 
 def _handoff(workspace: Path, task_id: str, *, runtime_context, **extra) -> dict:

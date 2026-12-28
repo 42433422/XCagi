@@ -273,6 +273,90 @@ pub(crate) fn runtime_budget_stop_reason(metadata: Option<&Row<'_>>) -> PyResult
     Ok(String::new())
 }
 
+/// A missing native terminal fences recovery before any host checkpoint lookup.
+/// As in Codex session/mod.rs, a terminal error belongs to its original turn.
+#[pyfunction(signature=(result,status,runtime,budget,*,missing_items,missing_end,unknown,review_interrupted,recoverable,discovery_stopped,evidence))]
+#[allow(clippy::too_many_arguments)]
+fn settle_runtime_exit<'a, 'py>(
+    result: &Row<'py>,
+    mut status: &'a str,
+    runtime: &'a str,
+    budget: &str,
+    missing_items: bool,
+    missing_end: bool,
+    unknown: bool,
+    review_interrupted: bool,
+    recoverable: bool,
+    discovery_stopped: bool,
+    evidence: (Value<'py>, Value<'py>, Value<'py>),
+) -> PyResult<(&'a str, String)> {
+    let (withhold, inventory, checkpoint) = evidence;
+    let retract = |error: &str, preserve: bool| -> PyResult<()> {
+        let args = PyDict::new(result.py());
+        publish!(args, status: "blocked", error: error, preserve_artifacts: preserve);
+        withhold.call((result,), Some(&args))?;
+        Ok(())
+    };
+    const FENCE: &str = "runtime_event_reconciliation_required";
+    if missing_items {
+        retract(
+            "原生条目完成回执缺失，已保留原任务及业务回执；不得重复执行未知效果。",
+            false,
+        )?;
+        publish!(result, native_item_completion_missing: true, error_code: FENCE);
+    }
+    if missing_end && (unknown || !matches!(runtime, "cancelled" | "paused")) {
+        let code = default_text(result, "error_code", "xiaox_native_stream_incomplete")?;
+        retract(
+            "原生轮次终态缺失，原任务与回执已保留；不得重复执行未知效果。",
+            !budget.is_empty(),
+        )?;
+        publish!(result, native_failure_code: code, error_code: FENCE);
+    }
+    let mut pending = String::new();
+    if text(result, "error_code", FENCE)? {
+        status = "blocked";
+        publish!(result, ok:false, business_completed:false, reply_completed:false, runtime_completed:false,
+            execution_state:"unknown", exit_status:"unknown", reconciliation_required:true, retryable:false);
+    } else if review_interrupted && text(result, "exit_status", "goal_verification_required")? {
+        publish!(result, retryable:true, verification_state:"pending", error_code:"goal_verification_interrupted",
+            error:"独立核验中断，原执行结果与核验检查点已保留");
+    }
+    let unresolved = dict_field!(result, "reconciliation_required").is_truthy()?;
+    if recoverable && !unresolved && matches!(runtime, "failed" | "interrupted") {
+        let (ready, job): (bool, Value<'_>) = inventory.call0()?.extract()?;
+        if ready
+            || default_text(result, "error_code", "")?
+                .to_string_lossy()
+                .starts_with("goal_inventory_")
+        {
+            status = "blocked";
+            publish!(result, ok:false, business_completed:false, reply_completed:false, runtime_completed:false,
+                execution_state: status, exit_status:"goal_inventory_required", retryable:ready,
+                resume_required:ready, inventory_state:job.call_method1("get", ("state", "blocked"))?);
+            if ready {
+                publish!(result, error_code:"goal_inventory_interrupted", error:"执行前目标核验中断，原任务和已结算响应已保留");
+            }
+        }
+    } else if recoverable
+        && unresolved
+        && !missing_items
+        && !missing_end
+        && matches!(runtime, "interrupted" | "failed" | "completed")
+        && !text(result, "error_code", FENCE)?
+    {
+        let (request, exhausted): (String, bool) = checkpoint.call0()?.extract()?;
+        if exhausted {
+            let message = "原任务已达到核验恢复次数上限，原模型计量仍需核对。";
+            publish!(result, error_code:"model_checkpoint_retries_exhausted", error:message, output:message);
+        } else {
+            pending = request;
+        }
+    }
+    status = project_runtime_stop(result, status, runtime, budget, &pending, discovery_stopped)?;
+    Ok((status, pending))
+}
+
 #[pyfunction]
 fn project_runtime_stop<'a>(
     result: &Row<'_>,
@@ -325,6 +409,7 @@ fn project_runtime_stop<'a>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(runtime_budget_stop_reason, m)?)?;
     m.add_function(wrap_pyfunction!(project_runtime_stop, m)?)?;
+    m.add_function(wrap_pyfunction!(settle_runtime_exit, m)?)?;
     m.add_function(wrap_pyfunction!(project_runtime_receipts, m)?)?;
     m.add_function(wrap_pyfunction!(publish_runtime_goal, m)?)
 }
