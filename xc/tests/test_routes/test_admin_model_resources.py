@@ -121,3 +121,32 @@ def test_desktop_console_whitelists_only_exact_read():
     request.method = "GET"
     request.url.path = path + "/other"
     assert not console_read(request)
+
+
+def test_existing_mimo_quota_projection_uses_only_exact_current_window():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    sample = now.isoformat()
+    future = int((now + timedelta(hours=1)).timestamp() * 1000)
+    row = {
+        "provider": "xiaomi", "configured": True,
+        "visibility": "exact", "source": "xiaomi_token_plan_api", "remaining_percent": 75,
+        "resources": [{"resource": "general", "total_credits": 100, "used_credits": 25,
+                       "interval_reset_at_ms": future}],
+    }
+    snapshot = {"ok": True, "scope": "platform_ai_employees", "live_probe": False,
+                "checked_at": sample, "providers": [row]}
+    result = project_model_resources({}, snapshot)
+    assert result["providers"][1]["quota_status"] == "verified"
+    assert result["providers"][1]["quota_windows"][0]["remaining"] == 75
+    assert result["providers"][0]["quota_windows"] == []
+    for change in (
+        {**snapshot, "live_probe": True},
+        {**snapshot, "scope": "customer_byok"},
+        {**snapshot, "checked_at": (now - timedelta(minutes=6)).isoformat()},
+        {**snapshot, "providers": [{**row, "visibility": "inferred"}]},
+    ):
+        assert project_model_resources({}, change)["providers"][1]["quota_windows"] == []
+    row.update(remaining_percent=0, resources=[{"resource": "general", "total_credits": 100,
+        "used_credits": 105, "interval_reset_at_ms": future}])
+    assert project_model_resources({}, snapshot)["providers"][1]["quota_windows"][0]["remaining"] == 0

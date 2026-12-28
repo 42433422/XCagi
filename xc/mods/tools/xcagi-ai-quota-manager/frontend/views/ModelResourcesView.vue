@@ -21,7 +21,7 @@
           <p class="muted">本地样本 Token：{{ fmt(provider.sample_tokens) }}；不是供应商余额。</p>
           <div v-if="!provider.quota_windows?.length" class="quota-ring-row">
             <div class="quota-ring unknown" aria-label="余额未知">未知</div>
-            <p>暂无可信的供应商额度窗口。刷新时间、余额和预计工作时长均未知。</p>
+            <p>{{ provider.quota_status === 'stale' ? '额度采样已过期，请刷新。' : '暂无可信的供应商额度窗口。' }} 刷新时间、余额和预计工作时长均未知。</p>
           </div>
           <div v-for="(window, index) in provider.quota_windows" :key="index" class="quota-ring-row">
             <svg viewBox="0 0 100 100" class="quota-ring-svg" role="img" :aria-label="quotaRingModel(window).label">
@@ -53,7 +53,7 @@ type Resources = {
   success: boolean; scope: 'platform_admin' | 'customer_byok'; sampled_at: string | null
   ledger?: { total_tokens: NumberValue; prompt_tokens: NumberValue; completion_tokens: NumberValue }
   task_budget?: { remaining_cost_units: NumberValue }
-  providers: { provider: string; sample_tokens: NumberValue; quota_windows: ProviderQuotaWindow[]; estimated_work_seconds: NumberValue }[]
+  providers: { provider: string; sample_tokens: NumberValue; quota_status?: string; quota_windows: ProviderQuotaWindow[]; estimated_work_seconds: NumberValue }[]
 }
 defineProps<{ data: Resources | null; loading: boolean; error: string }>()
 defineEmits<{ refresh: [] }>()

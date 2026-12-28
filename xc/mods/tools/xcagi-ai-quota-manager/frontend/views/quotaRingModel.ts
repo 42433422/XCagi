@@ -16,8 +16,8 @@ export function quotaRingModel(window: ProviderQuotaWindow) {
     && typeof window.unit === 'string' && !!window.unit.trim()
     && amount(window.remaining) && amount(window.limit) && window.limit > 0
     && window.remaining <= window.limit
-    && (window.used === null || (amount(window.used) && window.used <= window.limit
-      && Math.abs(window.used + window.remaining - window.limit) <= 1e-8 * Math.max(1, window.limit)))
+    && (window.used === null || (amount(window.used)
+      && Math.abs(window.remaining - Math.max(0, window.limit - window.used)) <= 1e-8 * Math.max(1, window.limit)))
   if (!valid || window.remaining === null || window.limit === null) {
     return { percent: null, color: 'var(--admin-text-faint,var(--xc-color-text-secondary))', label: '余额未知' }
   }

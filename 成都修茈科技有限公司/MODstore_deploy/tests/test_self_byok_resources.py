@@ -52,3 +52,69 @@ def test_self_byok_resources_reads_provider_column_only(monkeypatch):
     assert len(observed) == 2
     assert all("provider" in select and "api_key_encrypted" not in select for select in observed)
     engine.dispose()
+
+
+def test_customer_mimo_quota_reuses_owner_only_resolution_and_official_monitor(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    UserLlmCredential.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+    with factory.begin() as db:
+        db.add_all([
+            UserLlmCredential(user_id=1, provider="moonshot", api_key_encrypted="fixture-a"),
+            UserLlmCredential(user_id=2, provider="xiaomi", api_key_encrypted="fixture-b"),
+        ])
+    monkeypatch.setattr("modstore_server.models.get_session_factory", lambda: factory)
+    resolved = Mock(return_value=("fixture-tp-key", "https://token-plan-cn.xiaomimimo.com/v1", "user_override"))
+    fetch = AsyncMock(return_value={
+        "source": "xiaomi_token_plan_api", "visibility": "exact", "remaining_percent": 50,
+        "resources": [{"resource": "general", "total_credits": 100, "used_credits": 50,
+                       "interval_reset_at_ms": 1800000000000}],
+    })
+    monkeypatch.setattr("modstore_server.llm_key_resolver.resolve_credentials", resolved)
+    monkeypatch.setattr("modstore_server.llm_quota_monitor.fetch_xiaomi_token_plan_quota", fetch)
+    app = FastAPI()
+    app.include_router(llm_api.router)
+    app.dependency_overrides[llm_api._get_current_user] = lambda: SimpleNamespace(id=1)
+    client = TestClient(app)
+    path = "/api/llm/self/byok-resources?include_quota=true"
+    assert client.get(path).json()["providers"][0]["provider"] == "moonshot"
+    resolved.assert_not_called()
+    fetch.assert_not_called()
+    app.dependency_overrides[llm_api._get_current_user] = lambda: SimpleNamespace(id=2)
+    data = client.get(path).json()
+    assert data["providers"][0]["quota"]["remaining_percent"] == 50
+    assert "fixture-tp-key" not in str(data)
+    assert resolved.call_args.args[1:] == (2, "xiaomi")
+    assert resolved.call_args.kwargs == {"user_only": True}
+    fetch.assert_awaited_once()
+    resolved.return_value = ("fixture-platform-key", "https://token-plan-cn.xiaomimimo.com/v1", "platform")
+    assert "quota" not in client.get(path).json()["providers"][0]
+    fetch.assert_awaited_once()
+    engine.dispose()
+
+
+def test_kimi_open_api_money_balance_has_no_membership_percent():
+    import pytest
+    from modstore_server.llm_quota_monitor import parse_moonshot_prepaid_balance
+
+    result = parse_moonshot_prepaid_balance({
+        "code": 0, "status": True,
+        "data": {"available_balance": 12.5, "voucher_balance": 9.25, "cash_balance": 3.25},
+    })
+    assert result["unit"] == "CNY"
+    assert result["amounts"]["available_balance"] == "12.5"
+    assert result["remaining_percent"] is None
+    assert result["resources"] == []
+    assert parse_moonshot_prepaid_balance({
+        "code": 0, "status": True,
+        "data": {"available_balance": 0, "voucher_balance": 0, "cash_balance": -1},
+    })["amounts"]["cash_balance"] == "-1"
+    for payload in (
+        {"code": 401, "status": False, "data": {"available_balance": 999}},
+        {"code": 0, "status": True, "data": {"available_balance": True, "voucher_balance": 0, "cash_balance": 0}},
+        {"code": 0, "status": True, "data": {"available_balance": 1, "voucher_balance": -1, "cash_balance": 2}},
+    ):
+        with pytest.raises(ValueError):
+            parse_moonshot_prepaid_balance(payload)

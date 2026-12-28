@@ -142,9 +142,23 @@ async def test_desktop_own_provider_bridge_never_falls_back_to_request_token(mon
     proxy.assert_not_called()
     own_session.return_value = "fixture-session"
     await market_account.owned_byok_resource_status(request, owner_id=1, market_owner_id=101)
-    proxy.assert_awaited_once_with("GET", "/api/llm/self/byok-resources",
+    proxy.assert_awaited_once_with("GET", "/api/llm/self/byok-resources?include_quota=true",
         authorization="Bearer fixture-bound-session-token", return_error_payload=True)
     old_fallback.assert_not_called()
     proxy.return_value = {"success": True, "scope": "customer_byok", "account_owner_id": 102, "providers": []}
     with pytest.raises(PermissionError):
         await market_account.owned_byok_resource_status(request, owner_id=1, market_owner_id=101)
+
+
+def test_customer_only_projects_current_exact_mimo_monitor_facts():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    data = project_customer_resources({
+        "success": True, "scope": "customer_byok", "providers": [{
+            "provider": "xiaomi", "quota_checked_at": now.isoformat(),
+            "quota": {"source": "xiaomi_token_plan_api", "visibility": "exact", "remaining_percent": 40,
+                "resources": [{"resource": "general", "total_credits": 100, "used_credits": 60,
+                               "interval_reset_at_ms": int((now + timedelta(hours=1)).timestamp() * 1000)}]},
+        }],
+    })
+    assert data["providers"][0]["quota_windows"][0]["remaining"] == 40

@@ -568,7 +568,7 @@ async def owned_byok_resource_status(
     if not auth:
         raise PermissionError("当前登录的市场账号授权已失效")
     result = await _proxy_json(
-        "GET", "/api/llm/self/byok-resources",
+        "GET", "/api/llm/self/byok-resources?include_quota=true",
         authorization=identity.auth_header(auth), return_error_payload=True,
     )
     if not isinstance(result, dict) or result.get("scope") != "customer_byok" or result.get("success") is not True:
@@ -577,6 +577,38 @@ async def owned_byok_resource_status(
         raise PermissionError("绑定的市场账号已变化，请重新登录")
     return result
 
+
+
+async def owned_platform_quota_snapshot(request: Request) -> dict[str, Any]:
+    """Read the existing admin quota API, explicitly without live model probes."""
+    from app.application.session_account_meta import load_session_account_meta
+
+    identity = _request_identity()
+    owner = identity.current_owner(request)
+    sid = identity.owned_session(request, owner)
+    if not sid:
+        return {}
+    meta = load_session_account_meta(sid, require_current_admin=True) or {}
+    market_owner = meta.get("market_user_id")
+    if (
+        meta.get("account_kind") != "admin" or meta.get("market_is_admin") is not True
+        or meta.get("impersonating_market_user_id") is not None
+        or type(market_owner) is not int or market_owner <= 0
+    ):
+        return {}
+    auth = await identity.resolve_token(sid)
+    if not auth:
+        return {}
+    result = await _proxy_json(
+        "GET", "/api/llm/admin/runtime-route/quota?live_probe=0",
+        authorization=identity.auth_header(auth), return_error_payload=True,
+    )
+    if (
+        not isinstance(result, dict) or result.get("scope") != "platform_ai_employees"
+        or result.get("actor") != f"admin:{market_owner}" or result.get("live_probe") is not False
+    ):
+        return {}
+    return result
 
 async def market_account_overview(
     request: Request, body: dict[str, Any] = Body(default_factory=dict)

@@ -429,6 +429,7 @@ def test_model_resource_route_is_registered_in_existing_admin_router(client: Tes
             "app.fastapi_routes.xcmax_admin._collect_local_ledger",
             return_value={"available": True, "records": 1, "total_tokens": 33},
         ),
+        patch("app.fastapi_routes.xcmax_admin._collect_platform_quota", new=AsyncMock(return_value={})),
     ):
         resp = client.get("/api/xcmax/admin/model-resources")
     assert resp.status_code == 200

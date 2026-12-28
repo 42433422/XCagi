@@ -50,6 +50,8 @@ def project_customer_resources(raw: dict[str, Any]) -> dict[str, Any]:
     """Accept only the narrow self-BYOK response. No guessed provider balances."""
     if raw.get("success") is not True or raw.get("scope") != "customer_byok":
         return {"success": False, "scope": "customer_byok", "sampled_at": None, "providers": []}
+    from app.application.quota_window_projection import xiaomi_credit_windows
+
     facts = raw.get("providers")
     providers = []
     seen = set()
@@ -60,11 +62,14 @@ def project_customer_resources(raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(provider, str) or not _PROVIDER_ID.fullmatch(provider) or provider in seen:
             continue
         seen.add(provider)
+        status, windows = "unknown", []
+        if provider == "xiaomi" and isinstance(item.get("quota"), dict):
+            status, windows = xiaomi_credit_windows(item["quota"], checked_at=item.get("quota_checked_at"))
         providers.append({
             "provider": provider,
             "sample_tokens": None,
-            "quota_status": "unknown",
-            "quota_windows": [],
+            "quota_status": status,
+            "quota_windows": windows,
             "estimated_work_seconds": None,
         })
     sampled_at = None

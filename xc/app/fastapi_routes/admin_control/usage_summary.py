@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import datetime, timezone
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import Request
@@ -27,6 +27,7 @@ class UsageSummary:
         collect_trae_usage: Callable[[], JsonObject],
         estimate_cost: Callable[[str, JsonObject], float],
         build_token_usage_summary: Callable[[], JsonObject],
+        collect_platform_quota: Callable[[Request], Awaitable[JsonObject]] | None = None,
     ) -> None:
         self._errors = errors
         self._to_int = to_int
@@ -37,6 +38,7 @@ class UsageSummary:
         self._collect_trae_usage = collect_trae_usage
         self._estimate_cost = estimate_cost
         self._call_build_token_usage_summary = build_token_usage_summary
+        self._collect_platform_quota = collect_platform_quota
 
     def _estimate_cost_usd(self, source_key: str, data: dict[str, Any]) -> float:
         """估算费用（美元）。Cursor 用精确 cents，其余按 API 单价估算。"""
@@ -118,12 +120,18 @@ class UsageSummary:
             local = await asyncio.to_thread(self._collect_local_ledger)
         except self._errors.recoverable():
             local = {}
+        snapshot = {}
+        if self._collect_platform_quota is not None:
+            try:
+                snapshot = await self._collect_platform_quota(request)
+            except self._errors.recoverable():
+                pass
         return JSONResponse(
-            project_model_resources(local), headers={"Cache-Control": "no-store"},
+            project_model_resources(local, snapshot), headers={"Cache-Control": "no-store"},
         )
 
 
-def project_model_resources(local: JsonObject) -> JsonObject:
+def project_model_resources(local: JsonObject, snapshot: JsonObject | None = None) -> JsonObject:
     """Project an existing ledger, not a second ledger or account quota collector.
 
     Provider account quotas require an independently authenticated provider snapshot.
@@ -137,18 +145,26 @@ def project_model_resources(local: JsonObject) -> JsonObject:
     available = local.get("available") is True and local.get("estimated") is not True
     by_model = local.get("by_model") if available else {}
     by_model = by_model if isinstance(by_model, dict) else {}
+    from app.application.quota_window_projection import xiaomi_credit_windows
+
+    snapshot = snapshot or {}
     providers = []
     for provider, aliases in (("Kimi", {"kimi", "moonshot"}), ("MiMo", {"mimo", "xiaomi", "xiaomi-mimo"})):
         counts = [
             count(item.get("total")) for name, item in by_model.items()
             if isinstance(name, str) and name.partition("/")[0].lower() in aliases and isinstance(item, dict)
         ]
+        status, windows = "unknown", []
+        if provider == "MiMo" and snapshot.get("ok") is True and snapshot.get("scope") == "platform_ai_employees" and snapshot.get("live_probe") is False:
+            for row in snapshot.get("providers") or []:
+                if isinstance(row, dict) and row.get("provider") == "xiaomi" and row.get("configured") is True:
+                    status, windows = xiaomi_credit_windows(row, checked_at=snapshot.get("checked_at"))
+                    break
         providers.append({
             "provider": provider,
             "sample_tokens": sum(counts) if counts and all(n is not None for n in counts) else None,
-            "quota_status": "unknown",
-            # Only an authenticated provider adapter may populate quota_windows.
-            "quota_windows": [],
+            "quota_status": status,
+            "quota_windows": windows,
             "estimated_work_seconds": None,
         })
     return {
