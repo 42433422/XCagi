@@ -312,6 +312,7 @@ void main() {
       for (final path in {
         '/api/auth/login',
         '/api/auth/register',
+        '/api/auth/send-register-code',
         '/api/auth/login-with-phone-code',
         '/api/mobile/v1/auth/login',
         '/api/mobile/v1/auth/register',

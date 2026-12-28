@@ -352,6 +352,73 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     return error.message.toLowerCase().contains('csrf');
   }
 
+  /// Desktop online TTS. Only this client gets the session, never the audio player.
+  Future<SpeechClip> speechAudio(String text, Future<void> cancelled) async {
+    final generation = _authGeneration;
+    var stopped = false;
+    HttpClientRequest? active;
+    cancelled.then((_) {
+      stopped = true;
+      active?.abort();
+    });
+    final base = await resolveSessionBaseUrl();
+    void checkScope(MobileSessionData session) {
+      if (stopped || generation != _authGeneration || sessionBaseUrl(session) != base ||
+          !session.hasAuth) {
+        throw StateError('朗读会话已失效');
+      }
+    }
+
+    Future<SpeechClip> fetch(bool refresh) async {
+      final session = await loadSession();
+      checkScope(session);
+      final admin = MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind);
+      final cloud = MobileAuthHeaderPolicy.normalizedBase(base) == XcagiMobileTopology.fhdApiBaseUrl;
+      final request = active = await _open('GET', XcagiMobileEndpoints.speechAudio,
+          requestSession: session,
+          baseUrl: admin && cloud ? 'https://www.${XcagiMobileTopology.productionHost}' : base,
+          query: {'text': text, 'voice': 'zh-CN-XiaoxiaoNeural', 'rate': '+15%'});
+      if (stopped || generation != _authGeneration) {
+        request.done.ignore();
+        request.abort();
+        throw StateError('朗读已取消');
+      }
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptHeader, 'audio/*');
+      final response = await request.close();
+      final mime = response.headers.contentType?.mimeType ?? '';
+      if (response.statusCode != 200 || !mime.startsWith('audio/') ||
+          response.headers.value('x-tts-provider')?.toLowerCase() != 'mimo' ||
+          response.contentLength > 8000000) {
+        await response.listen(null).cancel();
+        checkScope(await loadSession());
+        if (refresh && response.statusCode == 401 && await _refreshFhdAccessToken()) {
+          return fetch(false);
+        }
+        throw MobileApiException(statusCode: response.statusCode, message: '平台语音合成失败', body: const {});
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final part in response) {
+        if (stopped || generation != _authGeneration || bytes.length + part.length > 8000000) {
+          throw StateError('朗读已中止');
+        }
+        bytes.add(part);
+      }
+      active = null;
+      checkScope(await loadSession());
+      if (bytes.isEmpty) throw const FormatException('平台语音为空');
+      return (bytes: bytes.takeBytes(), mime: mime);
+    }
+
+    try {
+      return await fetch(true).timeout(const Duration(seconds: 30));
+    } finally {
+      stopped = true;
+      active?.abort();
+      active = null;
+    }
+  }
+
   Future<Map<String, Object?>> getJson(
     String path, {
     Map<String, String> query = const {},
@@ -438,6 +505,11 @@ abstract class _ApiTransportBase extends _ApiSessionCoreBase {
     request.headers.set('X-XCAGI-Client', _config.clientPlatform);
     request.headers.set('X-XCAGI-SKU', MobileBuildConfig.productSku);
 
+    // Public signup must never forward credentials from a previous session.
+    if (path == XcagiMobileEndpoints.registerEmailCode ||
+        path == XcagiMobileEndpoints.authRegister) {
+      return request;
+    }
     final session = requestSession ?? await loadSession();
     final adminShell = uri.origin == 'https://www.${XcagiMobileTopology.productionHost}' &&
         MobileConversationRuntimePolicy.isAdminAccountKind(session.accountKind) &&
@@ -599,3 +671,5 @@ int? _retryAfterSeconds(String? headerValue, Map<String, Object?> body) {
   return parse(body['retry_after']) ??
       parse(_asObjectMap(body['detail'])['retry_after']);
 }
+
+typedef SpeechClip = ({Uint8List bytes, String mime});

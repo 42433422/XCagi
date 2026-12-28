@@ -296,7 +296,14 @@ abstract class _MobileStartupStateBase extends State<MobileStartupApp> {
         );
         return true;
       case MobileDeepLinkTarget.register:
-        unawaited(_openRegistration());
+        if (_session.hasAuth) {
+          _showMobileSnack('请先退出当前账号再注册');
+        } else if (!_registering) {
+          _registering = true;
+          unawaited(openNativeRegistration(navigator, widget.repository,
+              openExternalUrl: widget.openExternalUrl, openLegalDocument: widget.openLegalDocument)
+              .whenComplete(() => _registering = false));
+        }
         return true;
       case MobileDeepLinkTarget.smartAnalysis:
       case MobileDeepLinkTarget.aiOpen:
@@ -380,10 +387,7 @@ abstract class _MobileStartupStateBase extends State<MobileStartupApp> {
     }
   }
 
-  Future<void> _openRegistration() async {
-    final opened = await openMarketRegistration(widget.openExternalUrl);
-    if (!opened && mounted) _showMobileSnack('无法打开注册页面，请稍后重试');
-  }
+  bool _registering = false;
 
   void _showMobileSnack(String message) {
     final messenger = _scaffoldMessengerKey.currentState;

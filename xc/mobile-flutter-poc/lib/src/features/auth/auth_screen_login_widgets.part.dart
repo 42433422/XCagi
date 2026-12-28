@@ -8,6 +8,10 @@ class _AuthTextField extends StatelessWidget {
     required this.onChanged,
     this.obscureText = false,
     this.suffix,
+    this.keyboardType,
+    this.autofillHint,
+    this.formatters,
+    this.action,
   });
 
   final TextEditingController controller;
@@ -15,6 +19,10 @@ class _AuthTextField extends StatelessWidget {
   final IconData icon;
   final bool obscureText;
   final Widget? suffix;
+  final TextInputType? keyboardType;
+  final String? autofillHint;
+  final List<TextInputFormatter>? formatters;
+  final TextInputAction? action;
   final ValueChanged<String> onChanged;
 
   @override
@@ -28,8 +36,10 @@ class _AuthTextField extends StatelessWidget {
       controller: controller,
       obscureText: obscureText,
       onChanged: onChanged,
-      textInputAction:
-          suffix == null ? TextInputAction.next : TextInputAction.done,
+      inputFormatters: formatters,
+      autofillHints: autofillHint == null ? null : [autofillHint!],
+      keyboardType: keyboardType,
+      textInputAction: action ?? (suffix == null ? TextInputAction.next : TextInputAction.done),
       autocorrect: false,
       enableSuggestions: false,
       style: TextStyle(color: colors.textPrimary, fontSize: 16),

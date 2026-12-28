@@ -114,6 +114,7 @@ class _GroupRow extends StatelessWidget {
 
 class _GroupMessageBubble extends StatelessWidget {
   const _GroupMessageBubble({
+    required this.readout,
     required this.message,
     required this.userAvatarUrl,
     required this.onReply,
@@ -121,6 +122,7 @@ class _GroupMessageBubble extends StatelessWidget {
   });
 
   final AiGroupMessage message;
+  final Widget? readout;
   final String userAvatarUrl;
   final VoidCallback onReply;
   final VoidCallback onDelete;
@@ -247,6 +249,7 @@ class _GroupMessageBubble extends StatelessWidget {
                   ),
                 ),
               ),
+              if (readout != null) readout!,
             ],
           ),
         ),

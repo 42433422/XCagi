@@ -636,6 +636,26 @@ void main() {
     },
   );
 
+  testWidgets('first registration uses account and password without an email', (tester) async {
+    final api = _FakeStartupApi(session: const MobileSessionData(), config: _appConfig('1'));
+    await tester.pumpWidget(MobileStartupApp(repository: _StartupRepository(api),
+        enableBiometricGate: false, openExternalUrl: (_) async => fail('Unexpected browser')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('账号注册'));
+    await tester.pumpAndSettle();
+    expect(api.acceptedVersions, isEmpty);
+    expect(find.text('获取验证码'), findsNothing);
+    await tester.enterText(find.byType(TextField).first, 'demo');
+    await tester.enterText(find.byType(TextField).at(1), 'synthetic');
+    await tester.pump();
+    await tester.ensureVisible(find.text('同意并注册'));
+    await tester.tap(find.text('同意并注册'));
+    await tester.pumpAndSettle();
+    expect(api.acceptedVersions, ['1']);
+    expect(api.registrationCode, '');
+    expect(find.text('注册成功'), findsOneWidget);
+  });
+
   testWidgets('registration deep link waits for legal but not login', (
     tester,
   ) async {
@@ -662,46 +682,55 @@ void main() {
 
     await _agree(tester);
 
-    expect(opened.single.toString(),
-        'https://xiu-ci.com/market/register?source=xcagi-mobile');
+    expect(opened, isEmpty);
     expect(api.session.hasAuth, isFalse);
-    expect(find.text('密码登录'), findsOneWidget);
+    expect(find.text('创建账号'), findsOneWidget);
     expect(find.byType(HomeShell), findsNothing);
+    await tester.tap(find.text('返回登录'));
+    await tester.pumpAndSettle();
+    expect(find.text('密码登录'), findsOneWidget);
   });
 
-  for (final throws in [false, true]) {
-    testWidgets('registration launch failure is visible and retryable: $throws',
-        (tester) async {
-      final opened = <Uri>[];
-      await tester.pumpWidget(
-        MobileStartupApp(
-          repository: _StartupRepository(_FakeStartupApi(
-            session: const MobileSessionData(legalAcceptedVersion: 'legal-2'),
-            config: _appConfig('legal-2'),
-          )),
-          deepLinkBridge: _FakeDeepLinkBridge(initialRouteValue: 'register'),
-          openExternalUrl: (uri) async {
-            opened.add(uri);
-            if (opened.length > 1) return true;
-            if (throws) throw StateError('browser unavailable');
-            return false;
-          },
-          enableBiometricGate: false,
-        ),
-      );
+  testWidgets('native registration verifies email and keeps plan selection signed out', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 660);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final api = _FakeStartupApi(
+      session: const MobileSessionData(legalAcceptedVersion: 'legal-2'),
+      config: _appConfig('legal-2'),
+    );
+    await tester.pumpWidget(MobileStartupApp(
+      repository: _StartupRepository(api),
+      openExternalUrl: (_) async => fail('Unexpected browser'),
+      enableBiometricGate: false,
+    ));
+    await tester.pumpAndSettle();
+    Future<void> tap(String label) async {
+      await tester.ensureVisible(find.text(label).last);
+      await tester.tap(find.text(label).last);
       await tester.pumpAndSettle();
-      expect(opened, hasLength(1));
-      expect(find.text('无法打开注册页面，请稍后重试'), findsOneWidget);
-      expect(find.text('密码登录'), findsOneWidget);
-
-      await tester.ensureVisible(find.text('账号注册'));
-      await tester.tap(find.text('账号注册'));
-      await tester.pumpAndSettle();
-      expect(opened, hasLength(2));
-      expect(opened.last, opened.first);
-      expect(tester.takeException(), isNull);
-    });
-  }
+    }
+    await tap('密码登录');
+    await tap('账号注册');
+    final fields = find.byType(TextField);
+    expect(fields, findsNWidgets(3));
+    await tester.enterText(fields.at(0), 'tester');
+    await tester.enterText(fields.at(1), 'sample-test');
+    await tester.enterText(fields.at(2), 'a@example.test');
+    await tester.pump();
+    await tap('获取验证码');
+    expect(api.codeEmail, 'a@example.test');
+    expect(find.text('获取验证码'), findsNothing);
+    await tester.enterText(fields.at(3), '123456');
+    await tester.pump();
+    await tap('注册');
+    expect(api.registrationCode, '123456');
+    expect(find.text('注册成功'), findsOneWidget);
+    expect(api.session.hasAuth, isFalse);
+    await tap('返回登录');
+    expect(find.text('密码登录'), findsOneWidget);
+  });
 
   testWidgets('business deep link still waits for login', (tester) async {
     await tester.pumpWidget(
@@ -804,6 +833,21 @@ MobileAppConfigData _appConfig(String legalVersion) {
 }
 
 class _FakeStartupApi extends MobileApiClient {
+  String? codeEmail, registrationCode;
+  @override
+  Future<void> sendRegistrationCode(String email) async { codeEmail = email; }
+
+  @override
+  Future<MobileEnvelope<Map<String,Object?>>> register({
+    required String username, required String password,
+    required String email, required String verificationCode,
+  }) async {
+    registrationCode = verificationCode;
+    return const MobileEnvelope(success: true, message: '', raw: {}, data: {
+      'registered': true, 'authenticated': false, 'next_action': 'select_plan',
+    });
+  }
+
   _FakeStartupApi({
     required this.session,
     required this.config,
