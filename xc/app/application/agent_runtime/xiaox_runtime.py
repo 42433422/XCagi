@@ -73,6 +73,7 @@ from app.domain.task_lifecycle.react_progress import (
     requires_actions,
     review_signature,
 )
+from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.lifecycle import METHODS
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
@@ -188,7 +189,9 @@ async def run_xiaox_agent(
 ) -> dict[str, Any]:
     """Run one authenticated turn; no action is executed outside the MCP bridge."""
     from app.domain.task_lifecycle.runtime_receipts import (
+        bind_office_links,
         employee_numeric_conflicts,
+        render_ordered_reply,
         verified_employee_reply,
     )
     from app.infrastructure.xiaox import CODEX_RUNTIME_VERSION, CODEX_SDK_VERSION, XiaoxTransport
@@ -210,12 +213,10 @@ async def run_xiaox_agent(
         max_active_seconds=float(config.turn_timeout_seconds),
     )
     store = binding_store or XiaoxBindingStore()
-    grant = None
-    transport = None
+    grant = transport = None
     runtime_status = "failed"
     generation = None
-    public_text = ""
-    relay_text = ""
+    public_text = relay_text = ""
     rows: list[dict[str, Any]] = []
     cancelled: asyncio.CancelledError | None = None
     turn_deadline: asyncio.Timeout | None = None
@@ -278,13 +279,7 @@ async def run_xiaox_agent(
         replay = verification_replay_response(binding, job, verification_only=verification_only)
 
         def progress(value):
-            save_verification_progress(
-                store,
-                run_id,
-                job_id=job["job_id"],
-                generation=generation,
-                progress=value,
-            )
+            save_verification_progress(store, run_id, job_id=job["job_id"], generation=generation, progress=value)
 
         review = await asyncio.to_thread(
             verify_runtime_goal,
@@ -447,6 +442,11 @@ async def run_xiaox_agent(
                         raise
                     logger.warning("Xiaox runtime interrupt failed during shutdown", exc_info=True)
 
+    def office_files(rows, output):
+        if not office_suffix and "sandbox:" not in output:
+            return []
+        return [f for draft in (False, True) for f in outcomes.verified_receipt_artifacts(rows, drafts=draft)]
+
     async def finalize() -> None:
         nonlocal cancelled
         try:
@@ -460,20 +460,12 @@ async def run_xiaox_agent(
                 and fatal_error is None
             )
             facts = classification_metadata(binding.run)
-            files = []
-            if direct and (office_suffix or "sandbox:" in result["output"]):
-                from app.domain.task_lifecycle.runtime_receipts import bind_office_links
-
-                files = [
-                    f for draft in (False, True) for f in outcomes.verified_receipt_artifacts(rows, drafts=draft)
-                ]
+            files = office_files(rows, result["output"]) if direct else []
+            if direct:
                 result["output"] = bind_office_links(result["output"], files)
-            # An unusable upload asks for input before there is a goal to attest.
-            if direct and runtime_status == "completed" and not facts.get("waiting_input"):
-                from app.domain.task_lifecycle.runtime_receipts import render_ordered_reply
-
-                result["output"] = render_ordered_reply(facts, rows, result["output"])
-                facts["goal_verification"] = outcomes.completion_receipt(facts, rows, result["output"])
+                if runtime_status == "completed" and not facts.get("waiting_input") and not recovered_read_candidate(rows):
+                    result["output"] = render_ordered_reply(facts, rows, result["output"])
+                    facts["goal_verification"] = outcomes.completion_receipt(facts, rows, result["output"])
             status: RunStatus = outcomes.classify_runtime_result(
                 result,
                 rows,
@@ -842,7 +834,7 @@ async def run_xiaox_agent(
                     )
                 if direct and result["ok"]:
                     run.metadata["runtime_goal_verification"] = facts["goal_verification"]
-                    result["verification_state"] = "not_required"
+                    result["verification_state"] = facts["goal_verification"]["status"]
                 if result["ok"] and result["output"]:
                     result["session_messages"].append(
                         {"role": "assistant", "content": result["output"]}
@@ -1713,6 +1705,10 @@ async def run_xiaox_agent(
                                 hierarchy=hierarchy_feedback,
                             )
                             continue
+                        if direct and recovered_read_candidate(rows):
+                            public_text = bind_office_links(output, office_files(rows, output))
+                            await review_candidate(public_text, rows)
+                            break
                         if direct:
                             from app.domain.conversation.services.chat_tool_intent import (
                                 is_honest_unavailable_reply,

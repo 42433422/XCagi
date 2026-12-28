@@ -135,6 +135,13 @@ def test_bootstrap_accepts_a_declared_unsigned_windows_candidate(promotion):
     assert len(list(stage.iterdir())) == 6
 
 
+def test_retained_artifacts_from_earlier_attempts_publish_after_a_successful_rerun(promotion):
+    catalog, artifacts, stage, version, sha, run, _ = promotion
+    catalog["release_history"][0]["deliveries"] = []
+    stage_approved(catalog, artifacts, stage, version, sha, run, "3", native_release=True)
+    assert len(list(stage.iterdir())) == 6
+
+
 def test_an_older_build_receipt_does_not_hide_the_approved_original(promotion):
     catalog, _, stage, *_ = promotion
     rows = catalog["release_history"][0]["deliveries"]
@@ -230,8 +237,9 @@ def test_incomplete_or_false_candidate_leaves_stage_empty(promotion, change):
     ("path", "field", "replacement"),
     [
         ("windows/windows-signing-receipt.json", "authenticode_status", "NotSigned"),
+        ("windows/windows-signing-receipt.json", "build_run_attempt", "3"),
         ("ios/ios-candidate.txt", "embedded_profile=verified", "embedded_profile=unknown"),
-        ("macos-arm64/build-info.txt", "run_attempt=2", "run_attempt=1"),
+        ("macos-arm64/build-info.txt", "run_attempt=2", "run_attempt=3"),
         ("harmony/XCAGI-harmony-signed.hap.sha256", "XCAGI-harmony-signed.hap", "unsigned.hap"),
     ],
 )

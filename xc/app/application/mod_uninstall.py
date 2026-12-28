@@ -135,11 +135,31 @@ def uninstall_mod_for_request(request: Request, mod_id: str) -> tuple[bool, str]
                 manifest = _manifest_for_legacy_install(root, mod_id)
                 if not manifest:
                     return False, f"MOD {mod_id} 未加载或不存在"
-                if not admin or not _is_global_or_legacy_manifest(manifest):
+                from app.mod_sdk.host_foundation import is_host_foundation_employee_pack
+                from app.mod_sdk.tenant_employee_packs import (
+                    tenant_owned_pack_ids,
+                    unmark_tenant_owned_pack,
+                )
+
+                cfg = manifest.get("config")
+                tenant_employee = (
+                    employee_dir is not None
+                    and mod_dir is None
+                    and bool(owner)
+                    and mod_id in tenant_owned_pack_ids()
+                    and not is_host_foundation_employee_pack(mod_id)
+                    and not (isinstance(cfg, dict) and cfg.get("host_foundation_pack"))
+                )
+                if not tenant_employee and (
+                    not admin or not _is_global_or_legacy_manifest(manifest)
+                ):
                     raise HTTPException(
                         status_code=403, detail="旧包归属或卸载权限未通过校验，拒绝删除"
                     )
-                return manager.uninstall_mod(mod_id, remove_files=True)
+                ok, msg = manager.uninstall_mod(mod_id, remove_files=True)
+                if ok and employee_dir is not None:
+                    unmark_tenant_owned_pack(mod_id)
+                return ok, msg
 
             install = install_receipts.read_verified_install(mod_id, mods_root=str(root))
             if not install or employee_dir is not None:
