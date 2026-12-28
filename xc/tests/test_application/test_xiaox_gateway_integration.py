@@ -27,9 +27,9 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 
 
-@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
+@pytest.mark.parametrize("native,opaque_id", [(True, False), (False, False), (True, True)], ids=["rust", "cli", "rust-provider-id-429"])
 def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
-    trusted_actor, tmp_path, monkeypatch, pre_receipt, native
+    trusted_actor, tmp_path, monkeypatch, pre_receipt, native, opaque_id
 ):
     from app.infrastructure.billing import model_usage as ledger
 
@@ -38,6 +38,10 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     upstream = FastAPI()
     requests = []
     stream_count = 0
+
+    def response_id(index):
+        base = f"opaque-fixture-{index}"
+        return base + "x" * (429 - len(base)) if opaque_id else None
 
     @upstream.post("/v1/responses")
     async def respond(request: Request):
@@ -63,7 +67,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
                 for index, span in enumerate(payload["source_batch"])
             ]
             item = response(review)["output"][0]
-            return fixture.model_stream(f"review-{len(requests)}", item, body["model"])
+            return fixture.model_stream(f"review-{len(requests)}", item, body["model"], response_id=response_id(f"review-{len(requests)}"))
         stream_count += 1
         index = stream_count
         if index in (1, 3):
@@ -78,7 +82,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         else:
             text = "请确认月份" if index == 2 else "已收到月份回答"
             item = fixture.message(index, text, prefix="msg-fixture")
-        return fixture.model_stream(index, item, body["model"])
+        return fixture.model_stream(index, item, body["model"], response_id=response_id(index))
 
     with LocalRuntimeServer(upstream) as server:
         settings = fixture.cli_settings(

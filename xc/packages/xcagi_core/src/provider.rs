@@ -6,6 +6,19 @@ mod responses;
 pub mod routing;
 pub use responses::Responses;
 
+// Provider Responses IDs are opaque and may include a gateway routing envelope.
+// Do not widen the generic model, thread, turn, or item identity contract.
+const MAX_PROVIDER_RESPONSE_ID_CHARS: usize = 1024;
+
+fn valid_provider_response_id(id: &str) -> bool {
+    !crate::recovery::blank(id)
+        && id.chars().take(MAX_PROVIDER_RESPONSE_ID_CHARS + 1).count()
+            <= MAX_PROVIDER_RESPONSE_ID_CHARS
+        && id
+            .chars()
+            .all(|c| !c.is_control() && (!c.is_whitespace() || c == ' '))
+}
+
 /// A provider may retry internally even with Codex transport retries disabled.
 /// Market qualification also checks the nested LiteLLM adapter, whereas the
 /// durable marketplace receipt attests to the outer gateway only.
@@ -819,6 +832,15 @@ mod python {
                 ))?));
             }
         }
+        let valid_id = id.is_instance_of::<PyString>()
+            && valid_provider_response_id(&id.extract::<String>()?)
+            && id.call_method0(intern!(py, "isprintable"))?.is_truthy()?;
+        if !id.is_none() && !valid_id {
+            return Err(PyErr::from_value(error.call1((
+                "model_identity_missing",
+                "Gateway response ID is invalid",
+            ))?));
+        }
         let model = if reconciled {
             response.as_any().get_item("model")?
         } else {
@@ -843,7 +865,7 @@ mod python {
                 digest.call1((response,))?,
             )?;
         }
-        if identity(&id)? {
+        if valid_id {
             call.set_item(intern!(py, "provider_response_id"), id)?;
         }
         if terminal && !reconciled {
