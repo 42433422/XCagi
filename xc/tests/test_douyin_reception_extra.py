@@ -133,7 +133,8 @@ def test_fan_approval_requires_signature_and_never_grants_tools(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_comment_video_context_reaches_vision_reply_model(monkeypatch):
+@pytest.mark.parametrize("with_image", [True, False])
+async def test_comment_video_context_reaches_vision_reply_model(monkeypatch, with_image):
     import base64
     import io
     from contextlib import nullcontext
@@ -161,13 +162,23 @@ async def test_comment_video_context_reaches_vision_reply_model(monkeypatch):
         "a" * 64,
         "@修茈小x 看一下",
         [],
-        {"video_text": "AI眼镜帮主人点牛肉面", "multimodal_attachments": [{"kind": "image", "data_url": data_url}]},
+        {"video_text": "AI眼镜帮主人点牛肉面",
+         "multimodal_attachments": [{"kind": "image", "data_url": data_url}] if with_image else []},
     )
     assert reply == "眼镜翻译追人计划这段太逗了"
     entry.execute_compat_chat.assert_not_awaited()
     sent = model.await_args.args[0]
-    assert "真实画面" in sent[0]["content"] and "60字" in sent[0]["content"]
+    assert "60字" in sent[0]["content"]
     assert "private" not in str(sent)
+    if not with_image:
+        assert "未提供画面" in sent[0]["content"]
+        assert "已提供该视频的真实画面截图" not in sent[0]["content"]
+        assert isinstance(sent[-1]["content"], str)
+        assert "AI眼镜帮主人点牛肉面" in sent[-1]["content"]
+        assert "@修茈小x 看一下" in sent[-1]["content"]
+        assert "不推测画面" in sent[-1]["content"]
+        return
+    assert "真实画面" in sent[0]["content"]
     assert isinstance(sent[-1]["content"], list)
     texts = [p.get("text", "") for p in sent[-1]["content"] if isinstance(p, dict) and p.get("type") == "text"]
     assert any("AI眼镜帮主人点牛肉面" in t and "@修茈小x 看一下" in t for t in texts)
