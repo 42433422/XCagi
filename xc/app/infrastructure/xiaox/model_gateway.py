@@ -94,6 +94,24 @@ from app.utils.deployment import env_float
 router = APIRouter()
 logger = logging.getLogger(__name__)
 MODEL_PATH = "/api/agent-runtime/xiaox/responses"
+
+# These standard SSE events carry their own delta/item facts, not a response
+# identity envelope. Explicit null is equivalent to an omitted optional field;
+# identity- and terminal-bearing events must still provide the original object.
+_NULLABLE_NONIDENTITY_EVENTS = frozenset({
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.function_call_arguments.delta",
+    "response.function_call_arguments.done",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.reasoning_summary_text.delta",
+    "response.reasoning_summary_text.done",
+    "response.reasoning_summary_part.added",
+    "response.reasoning_summary_part.done",
+})
 _REJECTION_CODES = (
     retry_policy.MODEL_PLAN_UNAVAILABLE,
     retry_policy.MODEL_QUOTA_EXHAUSTED,
@@ -1355,10 +1373,19 @@ async def forward_responses(request: Request):
                         )
                         if payload is None:
                             continue
+                        kind = payload.get("type", event.event)
                         measured = None
                         if "response" in payload:
-                            measured = await observe_identity(payload["response"])
-                        kind = payload.get("type", event.event)
+                            if (
+                                payload["response"] is None
+                                and isinstance(kind, str)
+                                and kind in _NULLABLE_NONIDENTITY_EVENTS
+                            ):
+                                # EventSequence still requires a prior authenticated
+                                # response identity. Never normalize terminal frames.
+                                payload.pop("response")
+                            else:
+                                measured = await observe_identity(payload["response"])
                         channel, ending, done = stream.stage_event(
                             payload, kind, partial(_validate_output_item, tools=tools),
                             reject_custom, ModelGatewayContractError
