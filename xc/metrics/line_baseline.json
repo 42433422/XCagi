@@ -1,5 +1,5 @@
 {
-  "lines": 3129931,
+  "lines": 3130197,
   "updated": "2026-12-28",
-  "note": "补充微信客服专属名单与 follow_allowlist 精准边界（默认不接管全量私聊避免误回复非业务群）"
+  "note": "fix(enterprise-cs): 人工回复后空闲自动恢复AI与检索内官方URL放行修复（含6个回归测试用例）"
 }

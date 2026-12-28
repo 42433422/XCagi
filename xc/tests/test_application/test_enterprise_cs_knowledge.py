@@ -96,3 +96,71 @@ async def test_enterprise_support_can_cite_the_packaged_product_guide(monkeypatc
             f"https://xiu-ci.com/market/{route}"
         )
     assert not (await retrieve_product_knowledge("蘑菇养殖")).format_for_prompt()
+
+
+@pytest.mark.asyncio
+async def test_cite_product_reply_allows_retrieved_url_and_still_blocks_foreign(monkeypatch):
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    evidence = await retrieve_product_knowledge("XCAGI 下载和安装包")
+
+    with_url = cite_product_reply(
+        "打开官方下载页 https://xiu-ci.com/download，选择对应平台的安装包。[1]", evidence
+    )
+    assert with_url
+    assert with_url.endswith("https://xiu-ci.com/download")
+    assert with_url.count("https://") == 1
+    assert "打开官方下载页，选择对应平台的安装包。" in with_url
+
+    adjacent = cite_product_reply("下载页 https://xiu-ci.com/download[1] 核对 SHA-256。[1]", evidence)
+    assert adjacent and adjacent.count("https://") == 1
+
+    assert cite_product_reply("先看 https://evil.example.com 再看 https://xiu-ci.com/download。[1]", evidence) == ""
+    assert cite_product_reply("打开 ftp://xiu-ci.com/download。[1]", evidence) == ""
+    assert cite_product_reply("去 www.other-example.com 下载。[1]", evidence) == ""
+
+
+@pytest.mark.asyncio
+async def test_draft_support_reply_keeps_answer_when_model_writes_known_url(monkeypatch):
+    import json
+
+    from app.application.customer_service_agent import draft_support_reply
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr("app.application.customer_service_agent.company_platform_host", lambda: False)
+
+    async def fake_completion(messages, **kwargs):
+        assert "不要在 reply 正文里直接写网址" in messages[0]["content"]
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": "可以正常回复。打开 https://xiu-ci.com/download 下载安装包。[1]",
+                                "summary": "客户咨询下载安装",
+                                "confidence": 0.98,
+                                "risk_level": "low",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+    evidence = await retrieve_product_knowledge("如何下载安装 XCAGI？")
+    draft = await draft_support_reply(
+        turn_id="t:url",
+        text="你好，能回复吗？如何下载安装 XCAGI？",
+        history=[],
+        evidence=evidence,
+        bridge=False,
+    )
+    assert draft.action == "reply"
+    assert draft.text.startswith("可以正常回复。")
+    assert draft.text.endswith("https://xiu-ci.com/download")
