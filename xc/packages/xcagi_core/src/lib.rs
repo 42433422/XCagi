@@ -13,6 +13,11 @@ macro_rules! dict_field {
     }};
 }
 
+pub mod delimited_utf8;
+pub mod elt_header_matching;
+pub mod elt_row_roles;
+pub mod elt_ledger_evidence;
+pub mod excel_exact_diff;
 pub mod actionable;
 pub mod admission;
 pub mod agent_thread;
@@ -318,6 +323,11 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     quality::register(m)?;
     verification::register(m)?;
     workbook::register(m)?;
+    delimited_utf8::register(m)?;
+    elt_header_matching::register(m)?;
+    elt_row_roles::register(m)?;
+    elt_ledger_evidence::register(m)?;
+    excel_exact_diff::register(m)?;
     input_schemas::register(m)?;
     mcp::register(m)?;
     permission::register(m)?;

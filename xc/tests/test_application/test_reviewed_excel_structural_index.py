@@ -373,3 +373,39 @@ def test_complete_sheet_inventory_keeps_unsupported_chart_sheets():
     assert summary["sheet_inventory_complete"] is True
     assert [item["sheet"] for item in summary["sheets"]] == workbook.sheetnames
     assert summary["sheets"][1]["status"] == "unsupported"
+
+
+def test_native_ledger_evidence_keeps_zero_rows_long_unicode_and_remainder():
+    from app.application.reviewed_excel_structural_index import _key_column_evidence
+
+    workbook = Workbook()
+    ws = workbook.active
+    try:
+        ws["A1"] = "标题"
+        ws["A2"] = "客户甲"
+        ws["B2"] = 45000
+        ws["C2"] = 0
+        ws["B4"] = 45000
+        ws["C4"] = 0
+        ws["B6"] = 45001
+        ws["C6"] = "汉" * 40
+        for row in range(7, 162):
+            ws.cell(row, 2, 45001)
+            ws.cell(row, 3, row)
+        cols, count, runs = _key_column_evidence(
+            ws,
+            [(1, 2, 8, 500), (2, 2, 8, 500), (3, 2, 8, 500)],
+            (2, 3, 2),
+        )
+        assert cols[0] == (["客户甲"], 1)
+        assert cols[1] == (["45000", "45001"], 2)
+        assert cols[2][0][:3] == ["0", "汉" * 40, "7"]
+        assert count == 157
+        assert len(runs) == 121
+        assert runs[0] == {"start_row": 2, "end_row": 5, "date": "45000", "order_key": "0"}
+        assert runs[1] == {
+            "start_row": 6, "end_row": 6, "date": "45001", "order_key": "汉" * 29 + "..."
+        }
+        assert runs[-1]["end_row"] == 161
+    finally:
+        workbook.close()

@@ -451,3 +451,31 @@ def test_office_size_budget_precedes_legacy_parser_and_full_file_read(tmp_path, 
     with pytest.raises(ValueError, match="office_compressed_budget_exceeded"):
         router.parse_document(path, lambda: calls.append(path))
     assert calls == []
+
+
+def test_delimited_native_utf8_preflight_crosses_chunk_boundary_and_falls_back(tmp_path):
+    path = tmp_path / "split.csv"
+    prefix = b"a,b\n" + b"x" * (64 * 1024 - 5)
+    # The first byte of a four-byte scalar is the final byte of the first preflight chunk.
+    path.write_bytes(prefix + "💡".encode("utf-8") + b",0\n")
+    import csv
+    old_limit = csv.field_size_limit()
+    try:
+        csv.field_size_limit(len(prefix) + 10)
+        handle, reader, meta = open_delimited(path)
+        try:
+            assert meta == {"encoding": "utf-8-sig", "delimiter": ","}
+            assert next(reader) == ["a", "b"]
+            assert next(reader) == ["x" * (len(prefix) - 4) + "💡", "0"]
+        finally:
+            handle.close()
+    finally:
+        csv.field_size_limit(old_limit)
+
+    path.write_bytes(("产品,价格\n螺栓,0\n").encode("gb18030"))
+    handle, reader, meta = open_delimited(path)
+    try:
+        assert meta["encoding"] == "gb18030"
+        assert list(reader) == [["产品", "价格"], ["螺栓", "0"]]
+    finally:
+        handle.close()

@@ -230,60 +230,37 @@ def _infer_ledger_cols(ws) -> dict[str, int] | None:
     return out
 
 
-def _sample_column_values(ws, col: int, start_row: int, limit: int = 8) -> list[str]:
-    samples: list[str] = []
-    seen: set[str] = set()
-    for _, values in _sparse_rows(ws, start=start_row, columns={col}):
-        text = _cell_text(values.get(col), 40)
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        samples.append(text)
-        if len(samples) >= limit:
-            break
-    return samples
+def _key_column_evidence(
+    ws,
+    specs: list[tuple[int, int, int, int]],
+    ledger: tuple[int, int, int] | None = None,
+) -> tuple[list[tuple[list[str], int]], int, list[dict]]:
+    """Filter and sort stored key-column coordinates once, then compute native evidence."""
+    from xcagi_core import elt_ledger_column_evidence
 
-
-def _distinct_approx(ws, col: int, start_row: int, cap: int = 500) -> int:
-    seen: set[str] = set()
-    for _, values in _sparse_rows(ws, start=start_row, columns={col}):
-        text = _cell_text(values.get(col), 40)
-        if text:
-            seen.add(text)
-        if len(seen) >= cap:
-            return cap
-    return len(seen)
-
-
-def _ledger_run_hint(ws, date_c: int, order_c: int, start_row: int) -> tuple[int, list[dict]]:
-    """Count all runs; retain 120 atoms and one explicit remainder interval."""
-    runs: list[dict] = []
-    current: tuple[str, str] | None = None
-    start = last_data_row = count = 0
-
-    def finish(end: int) -> None:
-        nonlocal count
-        assert current is not None
-        count += 1
-        if len(runs) <= 120:
-            runs.append(
-                {"start_row": start, "end_row": end, "date": current[0], "order_key": current[1]}
-            )
-        else:
-            runs[-1]["end_row"] = end
-
-    for row, values in _sparse_rows(ws, start=start_row, columns={date_c, order_c}):
-        key = (_cell_text(values.get(date_c), 32), _cell_text(values.get(order_c), 32))
-        if not any(key):
-            continue
-        if key != current:
-            if current is not None:
-                finish(row - 1)
-            current, start = key, row
-        last_data_row = row
-    if current is not None:
-        finish(last_data_row)
-    return count, runs
+    minimum_by_col: dict[int, int] = {}
+    for col, start, _samples, _cap in specs:
+        minimum_by_col[col] = min(start, minimum_by_col.get(col, start))
+    if ledger is not None:
+        date_col, order_col, start = ledger
+        for col in (date_col, order_col):
+            minimum_by_col[col] = min(start, minimum_by_col.get(col, start))
+    if not minimum_by_col:
+        return [], 0, []
+    selected = sorted(
+        (row, col)
+        for row, col in ws._cells
+        if col in minimum_by_col and row >= minimum_by_col[col]
+    )
+    facts = (
+        (row, col, _cell_text(ws._cells[(row, col)].value, 40))
+        for row, col in selected
+    )
+    columns, count, runs = elt_ledger_column_evidence(facts, specs, ledger)
+    return columns, count, [
+        {"start_row": start, "end_row": end, "date": date, "order_key": order}
+        for start, end, date, order in runs
+    ]
 
 
 def _cross_sheet_refs(ws, sheet_name: str, cap: int = 40) -> list[dict]:
@@ -423,21 +400,29 @@ def build_workbook_structural_index(body: bytes) -> dict[str, Any]:
                         ):
                             start = row
                             break
-                for role_name in ("factory", "date", "order_no"):
-                    meta = roles.get(role_name)
-                    if not meta:
-                        continue
+                key_roles = [
+                    (role_name, roles[role_name])
+                    for role_name in ("factory", "date", "order_no")
+                    if role_name in roles
+                ]
+                column_evidence, ledger_run_hint, run_rows = _key_column_evidence(
+                    ws,
+                    [(meta["col_index"], start, 8, 500) for _, meta in key_roles],
+                    (date_c, order_c, start),
+                )
+                for (role_name, meta), (samples, distinct) in zip(
+                    key_roles, column_evidence, strict=True
+                ):
                     order_key_columns.append(
                         {
                             "role": role_name,
                             "col": meta["col"],
                             "header_text": meta.get("header_text") or "",
                             "inferred_from_data_shape": bool(meta.get("inferred_from_data_shape")),
-                            "sample_values": _sample_column_values(ws, meta["col_index"], start),
-                            "distinct_approx": _distinct_approx(ws, meta["col_index"], start),
+                            "sample_values": samples,
+                            "distinct_approx": distinct,
                         }
                     )
-                ledger_run_hint, run_rows = _ledger_run_hint(ws, date_c, order_c, start)
                 # Prefer atomic per-run candidates so identify/group can cut by
                 # 单号 + date boundaries instead of one glued ledger rectangle.
                 max_atomic = 120
@@ -471,19 +456,25 @@ def build_workbook_structural_index(body: bytes) -> dict[str, Any]:
                         }
                     )
             else:
-                for role_name, meta in roles.items():
+                key_roles = list(roles.items())
+                column_evidence, _, _ = _key_column_evidence(
+                    ws,
+                    [
+                        (meta["col_index"], max(meta.get("header_row", 0) + 1, 1), 6, 80)
+                        for _, meta in key_roles
+                    ],
+                )
+                for (role_name, meta), (samples, distinct) in zip(
+                    key_roles, column_evidence, strict=True
+                ):
                     order_key_columns.append(
                         {
                             "role": role_name,
                             "col": meta["col"],
                             "header_text": meta.get("header_text") or "",
                             "inferred_from_data_shape": bool(meta.get("inferred_from_data_shape")),
-                            "sample_values": _sample_column_values(
-                                ws, meta["col_index"], max(meta.get("header_row", 0) + 1, 1), 6
-                            ),
-                            "distinct_approx": _distinct_approx(
-                                ws, meta["col_index"], max(meta.get("header_row", 0) + 1, 1), 80
-                            ),
+                            "sample_values": samples,
+                            "distinct_approx": distinct,
                         }
                     )
 

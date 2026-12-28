@@ -15,10 +15,6 @@ _AUXILIARY_SHEET_RE = re.compile(
     r"(说明|须知|目录|封面|汇总|统计|图表|read[\s_-]*me|instruction|summary|cover)",
     re.I,
 )
-_TOTAL_RE = re.compile(r"^(合计|总计|小计|汇总)(?:\s|[:：]|$)", re.I)
-_TOTAL_PREFIX_RE = re.compile(r"^(合计|总计|小计|汇总|共计|累计)")
-_NOTE_RE = re.compile(r"^(备注|说明|制表|审核|签字|签名)(?:\s|[:：]|$)", re.I)
-_CONTRACT_RE = re.compile(r"^(本合同|本协议|合同条款|协议条款|条款[:：])")
 _NUMBER_RE = re.compile(
     r"^[\s￥¥$€£(（+-]*\d[\d\s,，]*(?:\.\d+)?[%元）)]*$",
     re.I,
@@ -37,8 +33,12 @@ def clean_cell_text(value: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _semantic_from_clean(text: str) -> str:
+    return "".join(ch.casefold() for ch in text if ch.isalnum())
+
+
 def semantic_key(value: Any) -> str:
-    return "".join(ch.casefold() for ch in clean_cell_text(value) if ch.isalnum())
+    return _semantic_from_clean(clean_cell_text(value))
 
 
 def header_semantic_keys(header: str) -> tuple[str, ...]:
@@ -56,26 +56,32 @@ def header_semantic_keys(header: str) -> tuple[str, ...]:
 
 def header_match_score(header: str, candidates: Iterable[str]) -> float:
     """Score a source header against a target field without fuzzy model output."""
+    from xcagi_core import elt_header_match_score
+
     keys = header_semantic_keys(header)
     if not keys:
         return 0.0
-    full_key = keys[0]
-    leaf_key = keys[1] if len(keys) > 1 else full_key
-    contextual_keys = set(keys[2:])
-    best = 0.0
-    for candidate in candidates:
-        candidate_key = semantic_key(candidate)
-        if not candidate_key:
-            continue
-        if full_key == candidate_key:
-            best = max(best, 0.98)
-        if candidate_key in contextual_keys:
-            best = max(best, 0.95)
-        if leaf_key == candidate_key:
-            best = max(best, 0.84)
-        if len(candidate_key) >= 2 and (candidate_key in full_key or full_key in candidate_key):
-            best = max(best, 0.76)
-    return best
+    return elt_header_match_score(keys, [semantic_key(c) for c in candidates])
+
+
+def assign_header_pairs(
+    headers: Iterable[str],
+    field_candidates: Iterable[Iterable[str]],
+    *,
+    minimum: float,
+    reverse_ties: bool,
+    required_ranks: Iterable[int],
+) -> list[tuple[float, int, int]]:
+    """Normalize once, then assign one-to-one by the native scoring authority."""
+    from xcagi_core import elt_assign_header_pairs
+
+    return elt_assign_header_pairs(
+        [header_semantic_keys(header) for header in headers],
+        [[semantic_key(candidate) for candidate in candidates] for candidates in field_candidates],
+        list(required_ranks),
+        minimum,
+        reverse_ties,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,41 +317,38 @@ def detect_table_layout(
     )
 
 
+class RowClassifier:
+    """Cache header keys across an entire file/sheet; normalize each row only once."""
+
+    def __init__(self, headers: list[str]) -> None:
+        from xcagi_core import EltRowRoles
+
+        self.width = len(headers)
+        self.native = EltRowRoles([header_semantic_keys(header) for header in headers])
+
+    def classify(self, values: Iterable[Any]) -> tuple[bool, bool, str]:
+        cells = [clean_cell_text(value) for value in values]
+        keys = [_semantic_from_clean(text) for text in cells[: self.width]]
+        return self.native.classify(cells, keys)
+
+
 def is_repeated_header(values: Iterable[Any], headers: list[str]) -> bool:
-    cells = [clean_cell_text(value) for value in values]
-    populated = [(index, value) for index, value in enumerate(cells) if value]
-    if len(populated) < 2:
-        return False
-    matched = 0
-    for index, value in populated:
-        if index >= len(headers):
-            continue
-        if semantic_key(value) in header_semantic_keys(headers[index]):
-            matched += 1
-    return matched / len(populated) >= 0.7
+    return RowClassifier(headers).classify(values)[0]
+
+
+def footer_or_note(values: Iterable[Any]) -> tuple[bool, str]:
+    from xcagi_core import elt_footer_note
+
+    return elt_footer_note([clean_cell_text(value) for value in values])
 
 
 def is_footer_or_note_row(values: Iterable[Any]) -> bool:
-    cells = _non_empty(values)
-    if not cells:
-        return False
-    first_two = " ".join(cells[:2])
-    if _TOTAL_RE.match(first_two):
-        return True
-    # 「合   计」常用空格排版，压缩空白后再按合计前缀判断。
-    if _TOTAL_PREFIX_RE.match(re.sub(r"\s+", "", first_two)):
-        return True
-    return len(cells) <= 2 and bool(_NOTE_RE.match(first_two) or _CONTRACT_RE.match(first_two))
+    return footer_or_note(values)[0]
 
 
 def business_note_text(values: Iterable[Any]) -> str:
     """Return remark or contract text that must stay outside the data table."""
-    if not is_footer_or_note_row(values):
-        return ""
-    text = " ".join(_non_empty(values))
-    if _TOTAL_RE.match(text):
-        return ""
-    return text
+    return footer_or_note(values)[1]
 
 
 def is_auxiliary_sheet_name(name: str) -> bool:

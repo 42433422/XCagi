@@ -13,10 +13,8 @@ from app.application.elt.parser_ocr_provenance import enrich_ocr_provenance
 from app.application.elt.parser_structure import (
     business_note_text,
     detect_table_layout,
-    header_match_score,
+    assign_header_pairs,
     is_auxiliary_sheet_name,
-    is_footer_or_note_row,
-    is_repeated_header,
     probe_sheet_rows,
 )
 from app.application.elt.parser_table_structure import (
@@ -119,35 +117,19 @@ def _aligned_headers_by_sheet(
         if layout is None:
             continue
         headers = list(layout.headers)
-        pairs = sorted(
-            (
-                (
-                    header_match_score(
-                        header,
-                        (field.key, field.label, *field.aliases),
-                    ),
-                    field_index,
-                    header_index,
-                )
-                for field_index, field in enumerate(adapter.fields)
-                for header_index, header in enumerate(headers)
-            ),
-            reverse=True,
+        pairs = assign_header_pairs(
+            headers,
+            [(field.key, field.label, *field.aliases) for field in adapter.fields],
+            minimum=0.9,
+            reverse_ties=True,
+            required_ranks=[0] * len(adapter.fields),
         )
-        used_fields: set[int] = set()
-        used_headers: set[int] = set()
-        for score, field_index, header_index in pairs:
+        for _score, field_index, header_index in pairs:
             # Only exact or contextual matches are safe to align automatically.
-            if score < 0.9:
-                break
-            if field_index in used_fields or header_index in used_headers:
-                continue
             canonical = canonical_by_field.setdefault(field_index, headers[header_index])
             # An aligned alias must not overwrite another actual source column.
             if canonical not in headers or headers[header_index] == canonical:
                 headers[header_index] = canonical
-            used_fields.add(field_index)
-            used_headers.add(header_index)
         result[worksheet.title] = headers
     return result
 
@@ -263,6 +245,9 @@ def _parse_workbook(path: Path, max_rows: int, target_type: str) -> ParsedDatase
             all_headers.extend(header for header in headers if header not in all_headers)
             sheet_count = 0
             plan = plan_rows(segmentations.get(worksheet.title), layout.header_end + 1)
+            from app.application.elt.parser_structure import RowClassifier
+
+            row_roles = RowClassifier(layout.headers) if plan is None else None
             previous_row = layout.header_end + 1
             for row_number, cells in iter_present_rows(worksheet, min_row=previous_row + 1):
                 if row_number > previous_row + 1:
@@ -304,16 +289,17 @@ def _parse_workbook(path: Path, max_rows: int, target_type: str) -> ParsedDatase
                             )
                         continue
                     slices = [(table, table_values(row_values, table)) for table in tables]
-                elif is_repeated_header(row_values, layout.headers):
-                    repeated_rows.append(located)
-                    continue
-                elif is_footer_or_note_row(row_values):
-                    footer_rows.append(located)
-                    note = business_note_text(row_values)
-                    if note and note not in business_notes:
-                        business_notes.append(note)
-                    continue
                 else:
+                    assert row_roles is not None
+                    repeated, footer, note = row_roles.classify(row_values)
+                    if repeated:
+                        repeated_rows.append(located)
+                        continue
+                    if footer:
+                        footer_rows.append(located)
+                        if note and note not in business_notes:
+                            business_notes.append(note)
+                        continue
                     slices = [(None, row_values)]
                 fallback_emitted = False
                 # 同一行可能同时落在多个并排区块里，它们各自都是合法表格。
@@ -507,17 +493,20 @@ def _parse_csv(path: Path, max_rows: int, target_type: str) -> ParsedDataset:
         footer_rows: list[dict[str, Any]] = []
         business_notes: list[str] = []
         remaining_probe = probe_records[layout.header_end + 1 :]
+        from app.application.elt.parser_structure import RowClassifier
+
+        row_roles = RowClassifier(headers)
         for row_number, (values, line_start, line_end) in enumerate(
             itertools.chain(remaining_probe, records),
             start=layout.header_end + 2,
         ):
             located = {"sheet": "CSV", "row": row_number}
-            if is_repeated_header(values, headers):
+            repeated, footer, note = row_roles.classify(values)
+            if repeated:
                 repeated_rows.append(located)
                 continue
-            if is_footer_or_note_row(values):
+            if footer:
                 footer_rows.append(located)
-                note = business_note_text(values)
                 if note and note not in business_notes:
                     business_notes.append(note)
                 continue

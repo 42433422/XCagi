@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Iterator
-from io import StringIO
+from io import StringIO, TextIOWrapper
 from pathlib import Path
 from typing import Protocol, TextIO
 
@@ -49,6 +49,28 @@ def delimited_reader(
     return handle, reader, {"encoding": encoding, "delimiter": delimiter}
 
 
+def _open_verified_utf8(path: Path) -> TextIO | None:
+    """Validate bounded byte chunks and keep the same opened file for decoding."""
+    from xcagi_core import DelimitedUtf8Probe
+
+    raw = path.open("rb")
+    handed_off = False
+    try:
+        probe = DelimitedUtf8Probe()
+        while chunk := raw.read(64 * 1024):
+            if not probe.feed(chunk):
+                return None
+        if not probe.finish():
+            return None
+        raw.seek(0)
+        handle = TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+        handed_off = True
+        return handle
+    finally:
+        if not handed_off:
+            raw.close()
+
+
 def open_delimited(path: Path) -> tuple[TextIO, DelimitedReader, dict]:
     # Validate the complete encoding before streaming records; a late invalid byte
     # must not silently switch encodings after already emitting business rows.
@@ -56,11 +78,20 @@ def open_delimited(path: Path) -> tuple[TextIO, DelimitedReader, dict]:
         prefix = raw.read(2)
     encodings = ("utf-16",) if prefix in {b"\xff\xfe", b"\xfe\xff"} else ("utf-8-sig", "gb18030")
     for encoding in encodings:
-        handle = path.open("r", encoding=encoding, newline="")
+        # The byte preflight is native for UTF-8. Keep other codecs authoritative
+        # rather than implementing a second GB18030/UTF-16 decoder.
+        handle = (
+            _open_verified_utf8(path)
+            if encoding == "utf-8-sig"
+            else path.open("r", encoding=encoding, newline="")
+        )
+        if handle is None:
+            continue
         try:
             sample = handle.read(8192)
-            while handle.read(64 * 1024):
-                pass
+            if encoding != "utf-8-sig":
+                while handle.read(64 * 1024):
+                    pass
             handle.seek(0)
             try:
                 delimiter = (

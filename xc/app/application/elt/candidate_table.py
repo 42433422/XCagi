@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 from app.application.elt.errors import EltError
 from app.application.elt.parser_structure import (
     _compose_headers,
-    business_note_text,
+    footer_or_note,
     is_footer_or_note_row,
 )
 from app.application.elt.parser_types import ParsedDataset, ParsedRow
@@ -80,8 +80,8 @@ def read_candidate_table(path: str | Path | bytes | bytearray) -> ParsedDataset:
             if not sheet_name:
                 sheet_name = worksheet.title
             for number, raw in occupied[header_at + 1 :]:
-                if is_footer_or_note_row(raw):
-                    note = business_note_text(raw)
+                footer, note = footer_or_note(raw)
+                if footer:
                     if note and note not in notes:
                         notes.append(note)
                     continue
