@@ -162,3 +162,85 @@ def test_native_chat_receipt_and_opt_in():
     assert receipt["success"] is True and receipt["execution_state"] == "completed"
     out0 = result["result"]["outputs"][0]
     assert str(out0.get("output")) == "老板，初稿已做好"
+
+
+def test_plain_text_llm_reply_still_delivered(mod, monkeypatch):
+    sent = []
+
+    def _fake_enqueue(user_id, target, text, files=None, source=""):
+        sent.append((target, text, list(files or []), source))
+        return {"ok": True, "id": f"m{len(sent)}"}
+
+    monkeypatch.setattr(mod.brain.store, "enqueue_outbox", _fake_enqueue)
+
+    async def _plain_llm(sys_prompt, user_prompt):
+        return "PDF版发你，上面也有整套压缩包。"
+
+    res = asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", "PDF", None, _plain_llm))
+    assert res["queued"] is True
+    assert sent and sent[0][0] == "变树" and "PDF" in sent[0][1]
+
+
+def test_llm_failure_does_not_lock_inbound_retry(mod, monkeypatch):
+    sent = []
+
+    def _fake_enqueue(user_id, target, text, files=None, source=""):
+        sent.append((target, text, list(files or [])))
+        return {"ok": True, "id": f"m{len(sent)}"}
+
+    monkeypatch.setattr(mod.brain.store, "enqueue_outbox", _fake_enqueue)
+    state = {"down": True}
+
+    async def _flaky_llm(sys_prompt, user_prompt):
+        if state["down"]:
+            raise RuntimeError("模拟模型持续超时")
+        return '{"reply": "这是报告PDF版，发你了。", "send_files": ["report_pdf"]}'
+
+    r1 = asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", "PDF", None, _flaky_llm))
+    assert r1["queued"] is False and r1.get("llm_error") is True
+    assert sent == []
+
+    # 失败后未被 inbound_seen 锁死，恢复后下一次可正常处理
+    state["down"] = False
+    r2 = asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", "PDF", None, _flaky_llm))
+    assert r2["queued"] is True
+    assert sent and "PDF" in sent[-1][1]
+
+    # 已成功受理的同文 15 分钟内仍去重
+    r3 = asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", "PDF", None, _flaky_llm))
+    assert r3.get("duplicate") is True and len(sent) == 1
+
+
+def test_tool_markup_never_leaks_and_strict_retry(mod, monkeypatch):
+    # 外发队列唯一出口硬拦截工具标签、本机路径、裸 JSON
+    bad1 = mod.store.enqueue_outbox(7, "变树", '<tool_call><function=get_file_size><parameter=file_path>/Users/x/a.pdf</parameter></function></tool_call>')
+    assert bad1.get("rejected") is True or not bad1.get("ok")
+    bad2 = mod.store.enqueue_outbox(7, "变树", "报告在 /Users/Shared/xx/报告.pdf 这里")
+    assert bad2.get("rejected") is True
+    bad3 = mod.store.enqueue_outbox(7, "变树", '{"reply": "raw json leak"}')
+    assert bad3.get("rejected") is True
+
+    # 历史上下文中的 <tool_call> 也清洗掉，避免模型模仿
+    hist = mod.brain._format_history(7, "变树", [{"text": "<tool_call>bad</tool_call>", "self": False}, {"text": "正常的话", "self": False}])
+    assert "<tool_call>" not in hist and "正常的话" in hist
+
+    sent = []
+    monkeypatch.setattr(
+        mod.brain.store,
+        "enqueue_outbox",
+        lambda uid, target, text="", files=None, source="": (sent.append((target, text, files)) or {"ok": True, "id": "x1"}),
+    )
+    calls = {"n": 0}
+
+    async def _tag_then_json(sys_prompt, user_prompt):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return '<tool_call><function=get_file_size><parameter=file_path>/Users/a.pdf</parameter></function></tool_call>'
+        assert "<tool_call>" not in user_prompt or "严禁输出" in user_prompt
+        return '{"reply": "PDF版发你了，直接点开就能看。", "send_files": ["report_pdf"]}'
+
+    monkeypatch.setattr(mod.store, "resolve_file_keys", lambda uid, keys: ["/tmp/fake_report.pdf" for k in (keys or []) if k == "report_pdf"])
+    res = asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", "PDF", None, _tag_then_json))
+    assert res["queued"] is True and calls["n"] == 2
+    assert sent and sent[0][1] == "PDF版发你了，直接点开就能看。"
+    assert "<tool_call>" not in sent[0][1] and "/Users/" not in sent[0][1]

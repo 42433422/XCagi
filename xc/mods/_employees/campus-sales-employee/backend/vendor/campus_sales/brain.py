@@ -88,6 +88,9 @@ def _format_history(user_id: int, contact: str, screen_history: list[dict[str, A
         t = str(h.get("text") or "").strip()
         if not t:
             continue
+        t = store.clean_outbound_text(t)
+        if not t:
+            continue
         who = "我（我方已发）" if h.get("self") else "对方"
         lines.append(f"{who}：{t}")
     st = store.load(user_id)
@@ -98,7 +101,7 @@ def _format_history(user_id: int, contact: str, screen_history: list[dict[str, A
     }
     for it in (st.get("outbox") or []):
         if it.get("target") == contact and it.get("status") == "sent":
-            t = str(it.get("text") or "").strip()
+            t = store.clean_outbound_text(it.get("text"))
             fnames = [Path(f).name for f in (it.get("files") or [])]
             key = _norm(t)
             if (t and key not in screen_norm) or fnames:
@@ -136,7 +139,7 @@ def _state_brief(user_id: int) -> str:
     return (
         f"当前选题：{st['config'].get('topic')}题《{st['config'].get('topic_title')}》（当前生成脚本按01题完整编制）。\n"
         f"封面信息：{cov_desc}。核心待补字段：{'、'.join(miss) if miss else '已齐'}。\n"
-        f"资料生成状态：{gen_info}。目录：{st['config']['deliverables_dir']}。\n"
+        f"资料生成状态：{gen_info}（文件由系统按 key 统一打包发送，你无需也无法访问任何本地文件路径）。\n"
         f"当前真实可发送文件 key：{files_desc}。\n"
         f"外发队列：待发送 {pend} 条，失败 {fail} 条。\n"
         f"业务要求备忘：\n{reqs}\n已记住的补充事实：{facts}"
@@ -210,7 +213,7 @@ def _redeliver_after_cover(user_id: int, gen_res: dict[str, Any], to_client: boo
         ck = gen_res.get("cover_key") or ""
         if to_client and store.get_notified(user_id, f"delivered:{ck}") != True:
             txt = (
-                f"{client}，封面信息已补齐（{cov.get('name') or ''} {cov.get('student_id') or ''} {cov.get('class_name') or ''}），"
+                f"封面信息已给你补齐（{cov.get('name') or ''} {cov.get('student_id') or ''} {cov.get('class_name') or ''}），"
                 f"报告、15篇日志和成绩评定表已重新生成，压缩包按 学号-姓名-班级 命名发你。"
             )
             store.enqueue_outbox(user_id, client, txt, files_c, source="cover_redeliver_client")
@@ -305,8 +308,7 @@ async def handle_wechat_turn(
         return {"queued": False, "reason": "非校园业务员对接联系人"}
     if is_group:
         return {"queued": False, "reason": "群聊不启用校园业务员私聊业务逻辑"}
-    is_new = store.record_incoming(user_id, contact, message)
-    if not is_new:
+    if not store.is_new_incoming(user_id, contact, message):
         return {"queued": False, "reason": "重复消息（15分钟内已受理）", "duplicate": True}
 
     # 封面字段确定性提取 + 模型提取合并
@@ -332,7 +334,10 @@ async def handle_wechat_turn(
             '- cover_updates: object，若对方这条消息给出了实习封面的姓名 name / 学号 student_id / 班级 class_name / 小组成员 group / 指导教师 advisor 才填对应字段，否则 {}。\n'
             '- remember: string[]，需要记住的新业务事实（0到3条，没有就 []）。\n'
             '- boss_report: string，需要向老板泷同步的重要进展/报价/风险/拍板请求（没有就空字符串 ""，日常寒暄不要报给老板）。\n'
-            "注意：若系统已经把初稿发出去了（见外发账本记录），客户再回复时不要重复发同一套文件，除非客户要求重发或补了封面信息需要重发新版；若客户补了完整封面信息（姓名学号班级齐了），可以在 reply 里告诉他马上重打包发他，系统会自动重出并补发。"
+            "注意：若系统已经把初稿发出去了（见外发账本记录），客户再回复时不要重复发同一套文件，除非客户要求重发、重发PDF/文件或补了封面信息需要重发新版；若客户补了完整封面信息（姓名学号班级齐了），可以在 reply 里告诉他马上重打包发他，系统会自动重出并补发。\n"
+            '例如客户只回“PDF”，可回 reply="PDF版发你，上面也有整套压缩包" 且 send_files=["report_pdf"]；客户回“压缩包”或“重发”则 send_files=["zip"]。\n'
+            '若本轮 send_files 非空（本轮会随消息一起发出文件），reply 里说“发你/发过去了”，不要矛盾地说“之前已经发过了”。\n'
+            "只输出纯 JSON 对象，不要加 ```json 代码块围栏，也不要输出任何 JSON 以外的说明文字。"
         )
     else:
         recent_client = st0.get("history", {}).get(client_target, [])[-8:]
@@ -350,17 +355,49 @@ async def handle_wechat_turn(
             '- run_deliverables: boolean，老板要求重新生成/重新做一套/按新封面重出时 true。\n'
             '- deliver_client_after_gen: boolean，重新生成后是否直接发给客户（老板要求发给客户时 true）。\n'
             '- remember: string[]，需要记住的老板指示（0到3条）。\n'
-            "注意：如果老板只是普通聊天或问进展，如实简短回答即可；老板说「你先别发」「暂停」这类指令时记住并停止主动外发建议（系统仍受老板控制）。"
+            "注意：如果老板只是普通聊天或问进展，如实简短回答即可；老板说「你先别发」「暂停」这类指令时记住并停止主动外发建议（系统仍受老板控制）。\n"
+            '若本轮 send_files_to_boss 非空（本轮会随消息一起发文件给老板），reply 里说“发您了/给您发过去”，不要矛盾地说“已经发过了”。\n'
+            "只输出纯 JSON 对象，不要加 ```json 代码块围栏，也不要输出任何 JSON 以外的说明文字。"
         )
 
-    try:
-        raw = await llm(sys_prompt, task_prompt)
-        data = extract_json(raw)
-    except Exception as exc:  # noqa: BLE001 - 模型网络或解析异常统一落账不伪造回复
-        logger.warning("campus-sales LLM parse failed: %s", exc)
-        store.record_note(user_id, contact, f"AI处理异常：{str(exc)[:120]}")
-        # 不伪造回复、不盲回，记录失败原因供查询；明确告诉触发方本轮未出话
-        return {"queued": False, "reason": f"校园业务员模型处理未完成：{str(exc)[:80]}", "llm_error": True}
+    def _clean_reply_candidate(raw: Any) -> dict[str, Any] | None:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        try:
+            d = extract_json(s)
+        except Exception:  # noqa: BLE001 - 非 JSON 时按纯文本回复候选处理（仍需过安全护栏）
+            cleaned = store.clean_outbound_text(s)
+            return {"reply": cleaned} if store.is_safe_outbound_text(cleaned) else None
+        if not isinstance(d, dict):
+            return None
+        reply_clean = store.clean_outbound_text(d.get("reply") or "")
+        if reply_clean and not store.is_safe_outbound_text(reply_clean):
+            return None
+        d["reply"] = reply_clean
+        return d
+
+    data: dict[str, Any] | None = None
+    last_err = ""
+    strict_extra = ""
+    for attempt in range(2):
+        try:
+            raw = await llm(sys_prompt, task_prompt + strict_extra)
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)[:120]
+            strict_extra = "\n\n【强制要求】严禁调用工具或输出任何 <tool_call> 标签，只输出纯 JSON 对象。"
+            continue
+        data = _clean_reply_candidate(raw)
+        if data is not None:
+            break
+        last_err = "模型输出含工具标签或无法解析"
+        strict_extra = '\n\n【强制纠偏】严禁输出 <tool_call>、<function> 等标签或本机文件路径。你只通过 JSON 字段发消息和发文件：只输出一个纯 JSON，如 {"reply":"PDF版发你","send_files":["report_pdf"]}。'
+
+    if data is None or (not str(data.get("reply") or "").strip() and not data.get("send_files") and not data.get("send_files_to_boss")):
+        store.record_note(user_id, contact, f"AI处理异常（已拦截不外发标签内容）：{last_err or '返回为空'}")
+        return {"queued": False, "reason": f"校园业务员模型处理未完成：{last_err[:80]}", "llm_error": True}
+
+    store.record_incoming(user_id, contact, message)
 
     if data.get("remember"):
         store.add_facts(user_id, data.get("remember") if isinstance(data.get("remember"), list) else [])

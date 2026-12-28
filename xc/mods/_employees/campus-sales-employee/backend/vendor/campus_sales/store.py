@@ -316,10 +316,34 @@ def _norm_text(text: str) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
+def clean_outbound_text(text: str) -> str:
+    """剥掉模型偶发输出的 <tool_call>/<function>/<parameter> 机器标签块，只保留人读文本。"""
+    s = str(text or "")
+    s = re.sub(r"<tool_call\b[^>]*>[\s\S]*?(?:</tool_call>|$)", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"<tool_call\b[\s\S]*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"</?(?:function|parameter)\b[^>]*>", "", s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+def is_safe_outbound_text(text: str) -> bool:
+    """判断文本是否适合发给真人微信（不含工具调用标签、本机路径、原始 JSON 代码块）。"""
+    t = str(text or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    if any(bad in low for bad in ("<tool_call", "</tool_call", "<function", "</function", "<parameter", "/users/", "file_path=")):
+        return False
+    if t.startswith(("{", "```", "[{")):
+        return False
+    return True
+
+
 def enqueue_outbox(user_id: int, target: str, text: str = "", files: list[str] | None = None, source: str = "manual") -> dict[str, Any]:
     uid = int(user_id or 0)
     target = str(target or "").strip()
-    text = str(text or "").strip()
+    text = clean_outbound_text(str(text or ""))
+    if text and not is_safe_outbound_text(text):
+        return {"ok": False, "rejected": True, "error": "外发文本含工具标签/本机路径/原始JSON，已安全拦截不发送"}
     paths: list[str] = []
     for f in files or []:
         fp = Path(str(f)).expanduser()
@@ -431,6 +455,17 @@ def retry_failed(user_id: int, item_ids: list[str] | None = None) -> dict[str, A
         if r.get("ok"):
             created.append(r["id"])
     return {"ok": True, "queued_ids": created}
+
+
+def is_new_incoming(user_id: int, contact: str, text: str) -> bool:
+    """只读判断是否在 15 分钟去重窗口内已受理（不写状态，模型失败可重试）。"""
+    text = str(text or "").strip()
+    if not text:
+        return False
+    h = hashlib.sha1(f"{contact}|{_norm_text(text)}".encode()).hexdigest()
+    with _lock(int(user_id or 0)):
+        seen = (load(user_id).get("inbound_seen") or {}).get(h)
+    return not seen or (time.time() - float(seen) >= 900)
 
 
 def record_incoming(user_id: int, contact: str, text: str) -> bool:
