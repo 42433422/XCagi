@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from filelock import FileLock
+
 EMPLOYEE_ID = "user-customer-service-officer"
 
 _DEFAULT_EXCLUDE_CONTACTS = [
@@ -368,37 +370,50 @@ async def handle_im_turn(
         obj = {"reply": raw, "should_reply": True}
     should_reply = obj.get("should_reply", True)
     reply_text = str(obj.get("reply") or "").strip()
-    if should_reply is False or str(should_reply).lower() == "false" or not reply_text:
-        thread.update({"last_fp": fp, "last_ts": now, "ts": now})
+    # Only lock the disk transaction, never the model call. Other channels may
+    # have committed while this turn awaited the model.
+    path = _state_path(int(user_id or 0), bdir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path.with_suffix(".json.lock")), timeout=5):
+        state = _load_state(int(user_id or 0), bdir)
+        thread = dict(state["threads"].get(tkey) or {"notes": []})
+        now = time.time()
+        if thread.get("last_fp") == fp and now - float(thread.get("last_ts") or 0) < 900:
+            return {"action": "skip", "reason": "重复来信指纹，避免重复回复"}
+        if sc == "group" and thread.get("last_reply_ts") and now - float(thread["last_reply_ts"]) < 6:
+            return {"action": "skip", "reason": "群聊回复间隔保护"}
+
+        if should_reply is False or str(should_reply).lower() == "false" or not reply_text:
+            thread.update({"last_fp": fp, "last_ts": now, "ts": now})
+            state["threads"][tkey] = thread
+            _save_state(int(user_id or 0), bdir, state)
+            return {"action": "skip", "reason": "客服判断本条无需插话"}
+
+        clean = _guard_reply(reply_text, channel=ch, limit=limit)
+        if not clean or clean == str(thread.get("last_reply") or ""):
+            return {"action": "skip", "reason": "回复为空或与上一条完全相同，防重复"}
+
+        note = str(obj.get("summary") or "").strip()[:60]
+        notes = list(thread.get("notes") or [])
+        if note and (not notes or notes[-1] != note):
+            notes.append(note)
+        handoff = bool(obj.get("handoff"))
+        thread.update(
+            {
+                "notes": notes[-8:],
+                "last_fp": fp,
+                "last_ts": now,
+                "ts": now,
+                "last_reply": clean,
+                "intent": str(obj.get("intent") or "other")[:24],
+            }
+        )
+        if sc == "group":
+            thread["last_reply_ts"] = now
         state["threads"][tkey] = thread
+        if handoff:
+            handoffs = list(state.get("handoffs") or [])
+            handoffs.append({"channel": ch, "scene": sc, "contact": label, "summary": note or msg[:60], "ts": now})
+            state["handoffs"] = handoffs[-50:]
         _save_state(int(user_id or 0), bdir, state)
-        return {"action": "skip", "reason": "客服判断本条无需插话"}
-
-    clean = _guard_reply(reply_text, channel=ch, limit=limit)
-    if not clean or clean == str(thread.get("last_reply") or ""):
-        return {"action": "skip", "reason": "回复为空或与上一条完全相同，防重复"}
-
-    note = str(obj.get("summary") or "").strip()[:60]
-    notes = list(thread.get("notes") or [])
-    if note and (not notes or notes[-1] != note):
-        notes.append(note)
-    handoff = bool(obj.get("handoff"))
-    thread.update(
-        {
-            "notes": notes[-8:],
-            "last_fp": fp,
-            "last_ts": now,
-            "ts": now,
-            "last_reply": clean,
-            "intent": str(obj.get("intent") or "other")[:24],
-        }
-    )
-    if sc == "group":
-        thread["last_reply_ts"] = now
-    state["threads"][tkey] = thread
-    if handoff:
-        handoffs = list(state.get("handoffs") or [])
-        handoffs.append({"channel": ch, "scene": sc, "contact": label, "summary": note or msg[:60], "ts": now})
-        state["handoffs"] = handoffs[-50:]
-    _save_state(int(user_id or 0), bdir, state)
-    return {"action": "reply", "reply": clean, "intent": thread.get("intent", "other"), "handoff": handoff}
+        return {"action": "reply", "reply": clean, "intent": thread.get("intent", "other"), "handoff": handoff}
