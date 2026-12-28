@@ -160,6 +160,7 @@
 - 修复两个 AI 员工无法工作与无法生成单据的根因：按模板生成 Word（.docx）单据不再被后置核验误按 .xlsx 拦截（显式 output_format 仍严格核对格式）；generate_office_document 传 rows/values 时写出真实表格不丢数据并补全字段说明；子任务 required_capabilities 校验为已授权子集后不再剔除其他员工已授权工具；补全知识库 delete_document 与文件上传 ingest_document 独立回读核验；修复面板员工执行共享登录会话与父任务不可重放标记冲突导致后续执行报 conversation_changed / reconciliation_required 的问题；小C遇到工具未注册/未授权时如实说明工具原因且不泄漏未核实数字；补齐 excel_import.office_stage/import_records 权限种子；修复 Excel 生成员工支持内联表格直接出 xlsx 并返回顶层 output_path、两个员工包版本号不一致与提示词工具参数说明，及 agent 处理器按接口签名透传模型参数。
 - 将表格计算条件解析与网格 sidecar 读写拆分为独立小模块，控制单文件体积低于 40KB 结构门禁上限，不改变功能逻辑。
 - 修复知识库对账单与 Excel 表格导入后问答不准的问题：表格按整行切块并保留表头与文件名检索，小文档问答补全同文档表格，修复小数断行与超大块切分，在非语义哈希向量下以关键词检索为主，并提供 Excel 列合计与日期筛选的程序精确计算依据。
+- 修复知识库导入 Excel 时长单元格内容过早截断的问题：保留更多文字，超出当前索引容量的部分明确标记，原文件不变。
 - 放开 `generate_office_document.execute` 在任务复杂度识别（`complexity_assessment_required` / `complexity_plan_required`）上的前置强制评估门禁：本地 Word/Excel 生成不再要求先完成十二维 `assess_task`（版本与摘要绑定）才能执行，避免简单直接做单请求被卡在评估参数契约校验而零产出；RBAC 权限、租户隔离、业务写入守卫、预算与审批门禁照常生效，其他业务写入工具的复杂度评估规则不变。
 - 补齐办公与表格处理内部工具的 RBAC 权限目录及默认普通角色授权（`tool.generate_office_document.execute`、Excel 工具箱/分析只读查看、OCR 识别、模板提取等 12 个此前未登记、无任何角色可授予的权限码），并随启动种子增量回填到系统默认角色，修复普通账号在工具检索、契约查看与执行中被 `permission_denied` 拦截的问题；已有业务权限、未授权界面/数据库操作权限及审批门禁保持不变。
 - 统一文档生成模型链路到产品在线模型网关：修复小猫文档生成（`/api/ai/kitten/document/generate`）与 `generate_office_document` 自由起草在无 `OPENAI_API_KEY` 环境报 503，以及平台模型不支持 `response_format` 导致网关报错的问题；现按当前请求用户或任务归属账号走统一 Modstore 在线模型通道，并在服务端日志完整记录失败原因。
