@@ -456,8 +456,25 @@ jobs:
           from xml.etree import ElementTree
 
           report = Path(os.environ["RUNNER_TEMP"]) / "xiaox-event-pump-pressure.xml"
-          suite = next(ElementTree.parse(report).iter("testsuite"))
+          suites = list(ElementTree.parse(report).iter("testsuite"))
+          assert len(suites) == 1
+          suite = suites[0]
+          assert suite.get("name") == os.environ["GITHUB_SHA"]
           assert [int(suite.get(key)) for key in ("tests", "failures", "errors", "skipped")] == [4, 0, 0, 0]
+          expected = {
+              "test_event_pump_burst_with_paused_consumer[drain]",
+              "test_event_pump_burst_with_paused_consumer[cancel]",
+              "test_runtime_routes_reordered_replies_and_drains_early_terminal_on_close",
+              "test_runtime_rejects_invalid_frames_and_never_approves_peer_requests",
+          }
+          cases = list(suite.iter("testcase"))
+          assert len(cases) == len(expected)
+          assert {case.get("name") for case in cases} == expected
+          assert all(
+              case.get("classname") == "tests.test_infrastructure.test_xiaox_event_pump_pressure"
+              for case in cases
+          )
+          assert not any(list(suite.iter(tag)) for tag in ("failure", "error", "skipped"))
           PYTHON
       - name: Retain Xiaox Event Pump pressure receipt
         if: always()
