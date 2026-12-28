@@ -9,7 +9,9 @@ import httpx
 import pytest
 from fastapi import Request
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
+from xcagi_core import claim_model_tool
 
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.billing import model_usage as ledger
 from app.infrastructure.billing.model_reservation import (
     ModelReservationError,
@@ -913,12 +915,34 @@ def test_native_followup_requires_one_output_per_proposal_before_charge(gateway,
     meta = store.binding.metadata
     meta.update(generation=1, thread_id="original", runtime_attempt={"generation": 1, "host_attempt": 1})
     first, second = [provider.tool_call(f"private-call-{n}") for n in (1, 2)]
+    first["id"] = "fc-private"
     reply["output"] = [first, second]
     provider.mock(app, calls, lambda _: provider.reply(stream, reply))
     assert post(client, stream=stream).status_code == 200
     ledger_rows = meta["model_requests"] = json.loads(json.dumps(meta["model_requests"]))
     [(key, original)] = ledger_rows.items()
     assert len(original["sampling"]["pending"]) == 2
+    meta["runtime_attempt"]["turn_id"] = "turn"
+    wire = {
+        "threadId": "original", "x-codex-turn-metadata": {"thread_id": "original", "turn_id": "turn"},
+        "callId": first["call_id"], "itemId": first["id"],
+    }
+
+    def claim(params=wire, name="execute_action", args=None):
+        claim_model_tool(meta, params, name, args or {}, canonical_digest, ValueError)
+
+    for bad in ({"threadId": "wrong"}, {"callId": "other"}, {"itemId": "other"},
+                {"x-codex-turn-metadata": {"thread_id": "original", "turn_id": "wrong"}}):
+        with pytest.raises(ValueError, match="model_tool_not_admitted"):
+            claim({**wire, **bad})
+    with pytest.raises(ValueError, match="model_tool_not_admitted"):
+        claim(args={"call_id": "different"})
+    with pytest.raises(ValueError, match="model_tool_not_admitted"):
+        claim(name="execute_read")
+    claim()
+    with pytest.raises(ValueError, match="model_tool_not_admitted"):
+        claim()
+    claim({**wire, "callId": second["call_id"]})
     assert "private-call" not in json.dumps(original["sampling"])
     reply.update(id="resp_2", output=[])
     a, b = [

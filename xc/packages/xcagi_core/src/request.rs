@@ -214,22 +214,21 @@ fn plan_replay_requires_explicit_platform_consent() {
     );
 }
 pub trait HistoryItem: crate::outcomes::Receipt + crate::model_tools::CallIds {
-    fn valid_scalar(&self) -> bool;
+    fn valid_scalar(&self) -> bool {
+        true
+    }
     fn enter(&self, _path: &mut Vec<usize>, _depth: usize) -> Result<(), Self::Error> {
         Ok(())
     }
 }
 
-impl HistoryItem for &serde_json::Value {
-    fn valid_scalar(&self) -> bool {
-        true
-    }
-}
+impl HistoryItem for &serde_json::Value {}
 
 /// See protocol/src/models.rs. Only self-contained inputs can move to another
 /// provider. Keep nested business strings opaque. Pair top-level calls first
 /// so unrelated malformed content cannot conceal an orphan output.
 pub fn portable<V: HistoryItem>(body: &V) -> Result<bool, V::Error> {
+    let marked = |field: Option<V>| field.map_or(Ok(false), |v| v.truthy());
     for key in ["prompt", "conversation", "previous_response_id"] {
         if body.marked(key)? {
             return Ok(false);
@@ -241,17 +240,18 @@ pub fn portable<V: HistoryItem>(body: &V) -> Result<bool, V::Error> {
     let mut calls = history.set()?;
     let mut outputs = Vec::new();
     if history.any(|item| {
-        let kind = item.field("type")?;
-        if let Some(name @ ("function_call" | "function_call_output")) = kind.string() {
+        let kind = item.get("type")?;
+        if let Some(name @ ("function_call" | "function_call_output")) =
+            kind.as_ref().and_then(View::string)
+        {
             let id = item.field("call_id")?;
+            if !id.is_string() {
+                return Ok(name == "function_call_output");
+            }
             if name == "function_call" {
-                if id.is_string() {
-                    id.seen(&mut calls, true)?;
-                }
-            } else if id.is_string() {
-                outputs.push(id);
+                id.seen(&mut calls, true)?;
             } else {
-                return Ok(true);
+                outputs.push(id);
             }
         }
         Ok(false)
@@ -266,24 +266,22 @@ pub fn portable<V: HistoryItem>(body: &V) -> Result<bool, V::Error> {
     let mut todo = vec![(history, 0)];
     let mut path = Vec::new();
     while let Some((value, depth)) = todo.pop() {
-        if !value.is_list() && !value.is_object() {
-            if !value.valid_scalar() {
-                return Ok(false);
+        let object = value.is_object();
+        if !object && !value.is_list() {
+            if value.valid_scalar() {
+                continue;
             }
-            continue;
+            return Ok(false);
         }
         value.enter(&mut path, depth)?;
-        if value.is_object() {
-            for key in [
-                "encrypted_content",
-                "encrypted_function_args",
-                "file_id",
-                "container_id",
-                "approval_request_id",
-            ] {
-                if value.marked(key)? {
-                    return Ok(false);
-                }
+        if object {
+            if marked(value.get("encrypted_content")?)?
+                || marked(value.get("encrypted_function_args")?)?
+                || marked(value.get("file_id")?)?
+                || marked(value.get("container_id")?)?
+                || marked(value.get("approval_request_id")?)?
+            {
+                return Ok(false);
             }
             let tag = value.field("type")?;
             if tag.is_null() {
@@ -300,23 +298,25 @@ pub fn portable<V: HistoryItem>(body: &V) -> Result<bool, V::Error> {
                 if tag.is_list() || tag.is_object() {
                     tag.hash_check()?;
                 }
-                if !matches!(
-                    tag.string(),
+                match tag.string() {
                     Some(
                         "message"
-                            | "input_text"
-                            | "output_text"
-                            | "function_call"
-                            | "function_call_output"
-                            | "refusal"
-                    )
-                ) {
-                    return Ok(false);
+                        | "input_text"
+                        | "output_text"
+                        | "function_call"
+                        | "function_call_output"
+                        | "refusal",
+                    ) => {}
+                    _ => return Ok(false),
                 }
             }
         }
         let start = todo.len();
-        value.visit_children(|child| todo.push((child, depth + 1)));
+        value.visit_children(|child| {
+            if !child.is_string() {
+                todo.push((child, depth + 1));
+            }
+        });
         todo[start..].reverse();
     }
     Ok(true)
@@ -456,14 +456,33 @@ impl ToolBatch {
 
     pub fn settled<V: View>(
         response: &V,
+        key: impl FnMut(&[&str]) -> Result<String, V::Error>,
+    ) -> Result<Self, V::Error> {
+        Self::issue(response, key, |_, _, _| Ok(()))
+    }
+
+    /// Issue business dispatch authority only for MCP proposals. Workspace
+    /// and local calls never acquire an employee or Mod capability.
+    pub fn issue<V: View>(
+        response: &V,
         mut key: impl FnMut(&[&str]) -> Result<String, V::Error>,
+        mut issue: impl FnMut(&str, &str, &V) -> Result<(), V::Error>,
     ) -> Result<Self, V::Error> {
         let mut ids = Vec::new();
         if completion(response)?.is_none() {
             response.field("output")?.any(|item| {
                 if item.field("type")?.string() == Some("function_call") {
                     if let Some(id) = item.field("call_id")?.string() {
-                        ids.push([key(&[id])?, Self::signature(&item, id, &mut key)?]);
+                        let token = key(&[id])?;
+                        let namespace = item.field("namespace")?;
+                        let name = item.field("name")?;
+                        if let Some(tool) = crate::model_tools::mcp_name(
+                            namespace.string().unwrap_or_default(),
+                            name.string().unwrap_or_default(),
+                        ) {
+                            issue(&token, tool, &item)?;
+                        }
+                        ids.push([token, Self::signature(&item, id, &mut key)?]);
                     }
                 }
                 Ok(false)
@@ -526,6 +545,56 @@ impl ToolBatch {
         })?;
         Ok(!conflict && pending.values().all(|(_, s)| *s == 2))
     }
+}
+
+/// Codex core/src/mcp_tool_call.rs emits callId independently of the
+/// business call_id in arguments. The latter never selects a proposal.
+/// MCP may precede turn/start acknowledgement, but never thread admission.
+pub fn dispatch_id<V: View>(
+    meta: &V,
+    thread: &str,
+    turn: &str,
+) -> Result<Option<String>, V::Error> {
+    let detail = meta.field("x-codex-turn-metadata")?;
+    if thread.is_empty()
+        || meta.field("threadId")?.string() != Some(thread)
+        || detail.field("thread_id")?.string() != Some(thread)
+        || (!turn.is_empty() && detail.field("turn_id")?.string() != Some(turn))
+    {
+        return Ok(None);
+    }
+    Ok(meta
+        .field("callId")?
+        .string()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
+}
+
+#[test]
+fn only_mcp_proposals_belong_to_the_bound_host() {
+    use serde_json::json;
+    let response = json!({"status":"completed","output":[
+        {"type":"function_call","name":"update_plan","call_id":"a"},
+        {"type":"function_call","name":"exec_command","call_id":"b"},
+        {"type":"function_call","name":"mcp__xcmax__execute_action","call_id":"c"},
+        {"type":"function_call","namespace":"mcp__xcmax","name":"execute_read","call_id":"d"}]});
+    let mut issued = Vec::new();
+    let all = ToolBatch::issue(
+        &&response,
+        |keys| Ok(keys.join("#")),
+        |id, name, _| {
+            issued.push(format!("{id}:{name}"));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(all.0.len(), 4);
+    assert_eq!(issued, ["c:execute_action", "d:execute_read"]);
+    let meta = json!({"callId":"d","threadId":"t","x-codex-turn-metadata":{"thread_id":"t","turn_id":"u"}});
+    assert_eq!(dispatch_id(&&meta, "t", "").unwrap().as_deref(), Some("d"));
+    assert_eq!(dispatch_id(&&meta, "t", "u").unwrap().as_deref(), Some("d"));
+    assert!(dispatch_id(&&meta, "t", "v").unwrap().is_none());
+    assert!(dispatch_id(&&meta, "other", "u").unwrap().is_none());
 }
 
 #[test]

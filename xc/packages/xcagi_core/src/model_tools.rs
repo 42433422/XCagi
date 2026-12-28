@@ -110,6 +110,15 @@ impl Node for &Value {
 const MCP: &str = "mcp__xcmax";
 const UNKNOWN: &str = "unrecognized";
 
+/// The wire accepts both a namespaced function and a flat MCP name.
+pub fn mcp_name<'a>(namespace: &str, name: &'a str) -> Option<&'a str> {
+    match namespace {
+        MCP => Some(name),
+        "" => name.strip_prefix("mcp__xcmax__"),
+        _ => None,
+    }
+}
+
 fn local(name: &str) -> bool {
     matches!(
         name,
@@ -132,17 +141,10 @@ pub struct ModelToolContract {
 
 impl ModelToolContract {
     fn allowed(&self, ns: &str, name: &str) -> bool {
-        match ns {
-            "" => {
-                name == "update_plan"
-                    || self.workspace && matches!(name, "exec_command" | "write_stdin")
-                    || name
-                        .strip_prefix("mcp__xcmax__")
-                        .is_some_and(|n| self.bound.contains(n))
-            }
-            MCP => self.bound.contains(name),
-            _ => false,
-        }
+        (ns.is_empty()
+            && (name == "update_plan"
+                || self.workspace && matches!(name, "exec_command" | "write_stdin")))
+            || mcp_name(ns, name).is_some_and(|n| self.bound.contains(n))
     }
 
     pub fn new(names: Vec<String>, workspace: bool) -> Self {

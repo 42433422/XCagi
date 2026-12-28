@@ -14,7 +14,11 @@ from fastapi.responses import StreamingResponse
 
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import gateway
-from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
+from app.domain.task_lifecycle.agent_runtime_contract import (
+    canonical_digest,
+    goal_answers,
+    goal_report_coverage,
+)
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
     QUALIFICATION_CHECKS,
@@ -118,6 +122,8 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         )
         parent = repository.get(first["run_id"])
         thread_id = parent.metadata["xiaox_runtime"]["thread_id"]
+        [claims] = parent.metadata["xiaox_runtime"]["model_tool_claims"].values()
+        assert claims == {canonical_digest(["call-fixture-1"]): True}
         assert (
             parent.status == "waiting_user"
             and parent.metadata["xiaox_runtime"]["waiting_input"]["question"] == "请确认月份"

@@ -339,6 +339,33 @@ fn admit_sampling<'py>(
         http.call1((409, "Model continuation requires the original tool results"))
             .map(PyErr::from_value)
     };
+    let (scope, last) = sample_history(metadata, &attempt, digest, conflict)?;
+    let calls = dict_field!(metadata, "model_requests");
+    let sampling = PyDict::new(py);
+    if let Some((id, prior)) = last {
+        let Ok(ids) = dict_field!(&prior, "pending").extract::<Vec<[String; 2]>>() else {
+            return Err(conflict()?);
+        };
+        if !super::ToolBatch(ids).ready(&crate::context::View::field(body, "input")?, |key| {
+            digest.call1((key,))?.extract()
+        })? {
+            return Err(conflict()?);
+        }
+        sampling.set_item("parent", id)?;
+    }
+    sampling.set_item("scope", scope)?;
+    sampling.set_item("index", calls.len()? + 1)?;
+    fields.set_item("sampling", sampling)?;
+    Ok(fields)
+}
+
+type History<'py> = (Obj<'py>, Option<(String, Row<'py>)>);
+fn sample_history<'py>(
+    metadata: &Row<'py>,
+    attempt: &Obj<'py>,
+    digest: &Obj<'py>,
+    conflict: impl Fn() -> PyResult<PyErr>,
+) -> PyResult<History<'py>> {
     let Ok(attempt) = attempt.cast::<PyDict>() else {
         return Err(conflict()?);
     };
@@ -393,25 +420,108 @@ fn admit_sampling<'py>(
             return Err(conflict()?);
         }
     }
-    let sampling = PyDict::new(py);
     let Ok(last) = history.latest(calls.len()) else {
         return Err(conflict()?);
     };
-    if let Some((id, prior)) = last {
-        let Ok(ids) = dict_field!(&prior, "pending").extract::<Vec<[String; 2]>>() else {
-            return Err(conflict()?);
-        };
-        if !super::ToolBatch(ids).ready(&crate::context::View::field(body, "input")?, |key| {
-            digest.call1((key,))?.extract()
-        })? {
-            return Err(conflict()?);
+    Ok((scope, last))
+}
+
+/// Consume one approved proposal in the existing task CAS. Never dispatch
+/// business work inside this callback, which SQL may retry. The immutable
+/// request remains intact even when a later tool execution is interrupted.
+#[pyfunction]
+fn claim_model_tool<'py>(
+    metadata: &Row<'py>,
+    wire: &Obj<'py>,
+    name: &str,
+    arguments: &Obj<'py>,
+    digest: &Obj<'py>,
+    error: &Bound<'py, PyType>,
+) -> PyResult<()> {
+    use crate::context::View;
+    let deny = || {
+        error
+            .call1((
+                "model_tool_not_admitted",
+                "工具调用与本轮模型提议不一致或已领取，请核对原始回执",
+            ))
+            .map(PyErr::from_value)
+    };
+    let Some(attempt) = metadata.get_item("runtime_attempt")? else {
+        // Direct host sessions do not originate in a model turn.
+        let history = dict_field!(metadata, "model_requests");
+        if wire.field("callId")?.truthy()?
+            || (history.is_truthy()?
+                && history.cast::<PyDict>()?.iter().any(|(_, r)| {
+                    !r.cast::<PyDict>()
+                        .is_ok_and(|row| matches!(row.contains("sampling"), Ok(false)))
+                }))
+        {
+            return Err(deny()?);
         }
-        sampling.set_item("parent", id)?;
+        return Ok(());
+    };
+    let thread = dict_field!(metadata, "thread_id");
+    let turn = attempt.field("turn_id")?;
+    let Some(id) = super::dispatch_id(
+        wire,
+        thread.string().unwrap_or_default(),
+        turn.string().unwrap_or_default(),
+    )?
+    else {
+        return Err(deny()?);
+    };
+    if model_unsettled(metadata, true)? {
+        return Err(deny()?);
     }
-    sampling.set_item("scope", scope)?;
-    sampling.set_item("index", calls.len() + 1)?;
-    fields.set_item("sampling", sampling)?;
-    Ok(fields)
+    let (_, Some((request, prior))) = sample_history(metadata, &attempt, digest, deny)? else {
+        return Err(deny()?);
+    };
+    let key = digest.call1(([id],))?;
+    let grants = dict_field!(prior, "mcp");
+    let Some(grant) = grants
+        .cast::<PyDict>()
+        .ok()
+        .map(|g| g.get_item(&key))
+        .transpose()?
+        .flatten()
+    else {
+        return Err(deny()?);
+    };
+    let Ok([proof, item]) = grant.extract::<[String; 2]>() else {
+        return Err(deny()?);
+    };
+    let actual = digest.call1(((name, digest.call1((arguments,))?),))?;
+    if !actual.eq(proof)?
+        || (!item.is_empty() && !digest.call1((wire.field("itemId")?,))?.eq(item)?)
+    {
+        return Err(deny()?);
+    }
+    let claims = match metadata.get_item("model_tool_claims")? {
+        Some(row) => match row.cast_into::<PyDict>() {
+            Ok(dict) => dict,
+            Err(_) => return Err(deny()?),
+        },
+        None => PyDict::new(metadata.py()),
+    };
+    let claims = match claims.get_item(&request)? {
+        Some(row) => match row.cast_into::<PyDict>() {
+            Ok(dict) => dict,
+            Err(_) => return Err(deny()?),
+        },
+        None => {
+            let claims = PyDict::new(metadata.py());
+            metadata.set_item(
+                "model_tool_claims",
+                [(&request, &claims)].into_py_dict(metadata.py())?,
+            )?;
+            claims
+        }
+    };
+    if claims.contains(&key)? {
+        return Err(deny()?);
+    }
+    claims.set_item(key, true)
 }
 
 /// Evaluate on the locked ledger, before the host reserves wallet units.
@@ -461,9 +571,14 @@ fn reserve_sample<'py>(
     Ok(cost)
 }
 
-/// Retain only authorized, completed read-only responses. A terminal reread
+/// Retain read-only responses and bind execution arguments at settlement.
+/// Keep the existing positional API for installed hosts. A terminal reread
 /// may fill missing evidence, never replace the original payload or digest.
-#[pyfunction(signature=(call,state,verification,inventory,digest,error,execution=None))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "append-only Python settlement ABI"
+)]
+#[pyfunction(signature=(call,state,verification,inventory,digest,error,execution=None,arguments_digest=None))]
 fn retain_model_response(
     call: &Row<'_>,
     state: &str,
@@ -472,12 +587,35 @@ fn retain_model_response(
     digest: &Obj<'_>,
     error: &Bound<'_, PyType>,
     execution: Option<&Obj<'_>>,
+    arguments_digest: Option<&Obj<'_>>,
 ) -> PyResult<()> {
     if state != "completed" || !text(call, "state", "completed")? {
         return Ok(());
     }
     if let (Some(response), Some(batch)) = (execution, call.get_item("sampling")?) {
-        let ids = super::ToolBatch::settled(response, |key| digest.call1((key,))?.extract())?;
+        use crate::context::View;
+        let grants = PyDict::new(call.py());
+        let ids = super::ToolBatch::issue(
+            response,
+            |key| digest.call1((key,))?.extract(),
+            |token, name, item| {
+                if let Some(hash) = arguments_digest {
+                    let args = hash.call1((item.field("arguments")?,))?;
+                    let proof = digest.call1(((name, args),))?.extract::<String>()?;
+                    let id = item.field("id")?;
+                    let identity = if id.truthy()? {
+                        digest.call1((id,))?.extract()?
+                    } else {
+                        String::new()
+                    };
+                    grants.set_item(token, [proof, identity])?;
+                }
+                Ok(())
+            },
+        )?;
+        if !grants.is_empty() {
+            batch.set_item("mcp", grants)?;
+        }
         batch.set_item("pending", ids.0)?;
     }
     let (key, proof, response) = if text(call, "purpose", "verification")? {
@@ -571,6 +709,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("MODEL_CALL_LIMIT", super::MODEL_CALL_LIMIT)?;
     m.add_function(wrap_pyfunction!(reserve_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(claim_model_tool, m)?)?;
     m.add_function(wrap_pyfunction!(admit_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_completion, m)?)?;
     m.add_function(wrap_pyfunction!(normal_finish_reason, m)?)?;

@@ -1,16 +1,17 @@
 //! As in Codex core/src/tools/handlers/tool_search.rs, score a supplied
 //! catalog in one pass. Only the vocabulary is shared across requests.
+#[cfg(feature = "python")]
 use pyo3::{exceptions::PyValueError, prelude::*};
 use regex::{Regex, RegexSet, SetMatches};
 use std::{collections::HashSet, sync::LazyLock};
 
-#[pyclass(frozen)]
-pub(crate) struct CapabilityLexicon {
+#[cfg_attr(feature = "python", pyclass(frozen))]
+pub struct CapabilityLexicon {
     domains: RegexSet,
     actions: RegexSet,
 }
 
-fn compile(groups: Vec<Vec<String>>) -> PyResult<RegexSet> {
+fn compile(groups: Vec<Vec<String>>) -> Result<RegexSet, regex::Error> {
     let groups = groups.into_iter().map(|group| {
         group
             .into_iter()
@@ -26,7 +27,7 @@ fn compile(groups: Vec<Vec<String>>) -> PyResult<RegexSet> {
             .collect::<Vec<_>>()
             .join("|")
     });
-    RegexSet::new(groups).map_err(|e| PyValueError::new_err(e.to_string()))
+    RegexSet::new(groups)
 }
 
 fn terms(text: &str) -> HashSet<&str> {
@@ -64,17 +65,25 @@ fn overlap(need: &SetMatches, catalog: &RegexSet, text: &str) -> usize {
     need.iter().filter(|&i| found.matched(i)).count()
 }
 
-#[pymethods]
 impl CapabilityLexicon {
-    #[new]
-    fn new(domains: Vec<Vec<String>>, actions: Vec<Vec<String>>) -> PyResult<Self> {
+    pub fn new(domains: Vec<Vec<String>>, actions: Vec<Vec<String>>) -> Result<Self, regex::Error> {
         Ok(Self {
             domains: compile(domains)?,
             actions: compile(actions)?,
         })
     }
+}
 
-    fn scores(&self, query: &str, rows: Vec<(String, String, String)>) -> Vec<usize> {
+#[cfg_attr(feature = "python", pymethods)]
+impl CapabilityLexicon {
+    #[cfg(feature = "python")]
+    #[new]
+    fn py_new(domains: Vec<Vec<String>>, actions: Vec<Vec<String>>) -> PyResult<Self> {
+        Self::new(domains, actions).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Input text has been normalized by the owning catalog. No score grants access.
+    pub fn scores(&self, query: &str, rows: Vec<(String, String, String)>) -> Vec<usize> {
         static WRAPPERS: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
                 "请问|麻烦|帮我|给我|查一下|看一下|查询一下|查看一下|有多少|有几个|有几家|是多少",
@@ -124,4 +133,15 @@ impl CapabilityLexicon {
             })
             .collect()
     }
+}
+
+#[test]
+fn exact_identity_precedes_lexical_and_domain_matches() {
+    let lexicon =
+        CapabilityLexicon::new(vec![vec!["orders".into(), "订单".into()]], vec![]).unwrap();
+    let rows = ["orders.read", "orders.list", "preorders"]
+        .map(|name| (name.into(), String::new(), String::new()));
+    let scores = lexicon.scores("orders.read", rows.into());
+    assert_eq!(scores[0], 1000);
+    assert!(scores[1] > scores[2]);
 }

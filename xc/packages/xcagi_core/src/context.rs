@@ -165,6 +165,13 @@ impl View for Obj<'_> {
             runtime_context task source employee_id task_id plan_id verification_contract
             verification_output_sha256 _actor_authorization _mod_authorization _credential_authorization
             mod_id active_mod_id session_id conversation_id _conversation_revision
+            schema codex_version failover_policy upstream_vendor response_model max_model_calls
+            max_request_bytes route_token config_revision key_source model_capabilities
+            context_window max_output_tokens host_identity git_sha system machine pending_request_id
+            receipt_timeout_released model_attempted automatic_receipt_retry_used role tool_calls
+            function_call tool_call_id errors reason failed pending backlog blocked scope_issues
+            blocked_missing_routing_decision blocked_independent_result_unavailable source_error
+            thread_id turn_id host_attempt callId dispatch
         )
     }
     fn null(&self) -> Self {
@@ -198,6 +205,8 @@ impl View for Obj<'_> {
     fn equals(&self, text: &'static str) -> PyResult<bool> {
         cached!(self, eq, text;
             input_text output_text message completed responses market litellm text
+            user assistant tool function error stalled stopped stopping blocked
+            device_binding_required
         )
     }
     fn first(&self) -> PyResult<Option<Self>> {

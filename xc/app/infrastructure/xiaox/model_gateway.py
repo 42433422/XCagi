@@ -71,6 +71,7 @@ from app.infrastructure.xiaox.model_stream import (
 from app.infrastructure.xiaox.model_tool_contract import (
     MODEL_TOOLS,
     ModelGatewayContractError,
+    _function_arguments,
     _ModelOutputItemError,
     _validate_model_output,
     _validate_output_item,
@@ -525,7 +526,7 @@ def _finish(
                 )
         retain_model_response(
             call, state, verification_response, inventory_response, canonical_digest,
-            ModelGatewayContractError, None if terminal else execution_response,
+            ModelGatewayContractError, None if terminal else execution_response, _function_arguments,
         )
         if terminal:
             return

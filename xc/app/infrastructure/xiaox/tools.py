@@ -435,6 +435,7 @@ class XiaoxToolBridge:
         preferred_actions = preferred_actions or set()
         candidates = None
         scores: dict[str, int] = {}
+        matched: set[str] = set()
         if allowed_actions is not None or words or preferred_actions:
             # Filter static text first. Every candidate still passes live projection.
             allowed = set(allowed_actions) if allowed_actions is not None else None
@@ -451,10 +452,13 @@ class XiaoxToolBridge:
                 and (not inline_only or inline_contract_supported(spec))
             }
             if words:
-                scores = capability_search_scores(
-                    query,
-                    ((".".join(k), s.description, s.owner_mod_id or "") for k, s in candidates.items()),
-                )
+                def search(text, *, reads_only=False):
+                    return capability_search_scores(text, (
+                        (".".join(key), spec.description, spec.owner_mod_id or "")
+                        for key, spec in candidates.items() if not reads_only or host_read_eligible(spec)
+                    ))
+
+                scores = search(query)
                 # Resolve omitted subjects only for the initial read projection.
                 # Earlier messages never rank writes or change an explicit search.
                 history = binding.run.metadata.get("_xiaox_history")
@@ -464,37 +468,28 @@ class XiaoxToolBridge:
                         if isinstance(turn, dict) and turn.get("role") == "user"
                     )[:200]
                     if prior:
-                        hints = capability_search_scores(prior, (
-                            (".".join(k), s.description, s.owner_mod_id or "")
-                            for k, s in candidates.items() if host_read_eligible(s)
-                        ))
-                        for key, weight in hints.items():
+                        for key, weight in search(prior, reads_only=True).items():
                             if weight > 0 and not scores.get(key):
                                 scores[key] = 1
-                candidates = {
-                    key: spec for key, spec in candidates.items()
-                    if scores.get(".".join(key), 0) > 0 or ".".join(key) in preferred_actions
-                }
+                matched = {name for name, score in scores.items() if score > 0}
+                selected = matched | preferred_actions
+                candidates = {k: spec for k, spec in candidates.items() if ".".join(k) in selected}
             if not candidates:
                 return
 
-        history = capability_history_rates(
-            binding.context, {identity for identity, score in scores.items() if score > 0}
-        ) if words else {}
+        history = capability_history_rates(binding.context, matched) if words else {}
 
-        def rank(item):
-            key = item[0]
+        def rank(key):
             identity = ".".join(key)
-            preferred = identity in preferred_actions
-            return not preferred, -scores.get(identity, 0), -history.get(identity, 0.5), key
+            return identity not in preferred_actions, -scores.get(identity, 0), -history.get(identity, 0.5), key
 
         if candidate_limit is not None and candidate_limit <= 0:
             return
         batches: Iterator[dict[tuple[str, str], ToolActionSpecV2] | None]
         if candidates is not None and candidate_limit is not None:
-            ordered = sorted(candidates.items(), key=rank)
+            ordered = sorted(candidates, key=rank)
             batches = (
-                dict(ordered[index:index + candidate_limit])
+                {key: candidates[key] for key in ordered[index:index + candidate_limit]}
                 for index in range(0, len(ordered), candidate_limit)
             )
         else:
@@ -511,12 +506,16 @@ class XiaoxToolBridge:
                     binding.context, include_aiopen=True, specs=batch,
                     raise_on_unavailable=True, within_scope=within_scope,
                 )
-                visible = sorted(specs.items(), key=rank)
-                yield from (spec for _, spec in visible[:remaining])
-                if remaining is not None:
-                    remaining -= len(visible)
-                    if remaining <= 0:
-                        return
+                # Live projection can only narrow a ranked batch. Count authorized entries only.
+                keys = batch if batch is not None and remaining is not None else sorted(specs, key=rank)
+                for key in keys:
+                    if key not in specs:
+                        continue
+                    yield specs[key]
+                    if remaining is not None:
+                        remaining -= 1
+                        if not remaining:
+                            return
         except AgentModAuthorizationError as exc:
             raise XiaoxBindingError("permission_denied", "当前登录授权已失效") from exc
         except RECOVERABLE_ERRORS as exc:

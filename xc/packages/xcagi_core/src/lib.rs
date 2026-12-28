@@ -24,10 +24,8 @@ mod audit;
 pub mod breaker;
 #[cfg(feature = "python")]
 mod complexity;
-#[cfg(feature = "python")]
-mod condense;
-#[cfg(feature = "python")]
-mod configuration;
+pub mod condense;
+pub mod configuration;
 pub mod context;
 pub mod continuation;
 pub mod contract_samples;
@@ -38,8 +36,7 @@ mod development;
 pub mod dialogue;
 #[cfg(feature = "python")]
 mod dimensions;
-#[cfg(feature = "python")]
-mod discovery;
+pub mod discovery;
 pub mod dispatch;
 pub mod dispatcher;
 pub mod employee;
@@ -49,8 +46,7 @@ pub mod employee_wait;
 pub mod envelopes;
 #[cfg(feature = "python")]
 mod evaluation;
-#[cfg(feature = "python")]
-mod events;
+pub mod events;
 #[cfg(feature = "python")]
 mod evolution;
 pub mod execution;

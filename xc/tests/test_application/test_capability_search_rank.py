@@ -1,11 +1,11 @@
-from types import SimpleNamespace
-
 from jsonschema import Draft202012Validator
 
 from app.application import capability_catalog
 from app.application.agent_orchestrator import tool_spec
+from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.capability_catalog import capability_search_score
+from app.infrastructure.xiaox.binding import XiaoxBinding
 from app.infrastructure.xiaox.tool_schemas import (
     mcp_tool_definitions,
     project_task_tool_definitions,
@@ -99,6 +99,10 @@ def test_business_write_and_finance_queries_rank_entity_action_first():
     )
 
 
+def _binding(message="", **metadata):
+    return XiaoxBinding(AgentRun("fixture", message, metadata={"xiaox_runtime": {}, **metadata}))
+
+
 def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
     specs = {
         (f"fixture_{i:02d}", "query"): tool_spec.ToolActionSpecV2(
@@ -116,7 +120,7 @@ def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
         },
     )
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
     found = list(XiaoxToolBridge.visible_actions(
         binding, ["库存查询"], candidate_limit=8, inline_only=True,
     ))
@@ -208,7 +212,7 @@ def test_dense_recall_does_not_bypass_live_scope(monkeypatch):
         capability_catalog, "_semantic_scores", lambda *_: {"fixture_alpha.query": 0.95}
     )
     monkeypatch.setattr(capability_catalog, "authorized_tool_specs", lambda *a, **kw: {})
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
     assert list(XiaoxToolBridge.visible_actions(binding, ["解决积压"])) == []
 
 
@@ -231,16 +235,13 @@ def test_business_history_breaks_only_relevance_ties(monkeypatch):
         lambda context, identities: {"fixture_a.query": 0.2, "fixture_b.query": 0.9},
     )
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
     found = list(XiaoxToolBridge.visible_actions(binding, ["库存"]))
     assert [spec.tool_id for spec in found] == ["fixture_b", "fixture_c", "fixture_a"]
 
 
 def test_ready_hierarchy_projection_prioritizes_authorized_contracts(monkeypatch):
-    from app.application import capability_catalog
-    from app.application.agent_orchestrator import tool_spec
     from app.domain.task_lifecycle import hierarchy
-    from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
     specs = {
         (name, "query"): tool_spec.ToolActionSpecV2(
@@ -269,10 +270,7 @@ def test_ready_hierarchy_projection_prioritizes_authorized_contracts(monkeypatch
             "denied": {"capability": {"tool_id": "fixture_denied", "action": "query"}},
         },
     })
-    binding = SimpleNamespace(
-        metadata={}, context={},
-        run=SimpleNamespace(message="库存", metadata={"runtime_hierarchy": {"version": 1}}),
-    )
+    binding = _binding("库存", runtime_hierarchy={"version": 1})
     assert [spec.tool_id for spec in XiaoxToolBridge._task_specs(binding)] == [
         "fixture_delivery", "fixture_inventory",
     ]
@@ -298,7 +296,7 @@ def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkey
         },
     )
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = SimpleNamespace(metadata={}, context={}, run=SimpleNamespace(metadata={}))
+    binding = _binding()
 
     def pairs(words, **kwargs):
         return [
@@ -310,5 +308,5 @@ def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkey
     assert pairs(["研发任务"], exact_lookup=True) == [other]
     permitted.add(target)
     assert pairs(["super_employee.develop"], exact_lookup=True) == [target]
-    binding.metadata["allowed_actions"] = ["employee.context"]
+    binding.run.metadata["xiaox_runtime"]["allowed_actions"] = ["employee.context"]
     assert pairs(["super_employee.develop"], exact_lookup=True) == []
