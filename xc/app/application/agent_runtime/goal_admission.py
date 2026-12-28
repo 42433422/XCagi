@@ -61,16 +61,6 @@ INVENTORY_KEY = "runtime_goal_inventory_task"
 INVENTORY_HEADER = "x-xcagi-goal-inventory-job"
 
 
-def inventory_semantic_request(body: dict[str, Any]) -> dict[str, Any]:
-    """Bind semantic input independently of authorized provider wire normalization."""
-    return {
-        "input": body.get("input"),
-        "tools": body.get("tools", []),
-        "store": body.get("store", False),
-        "stream": body.get("stream", False),
-    }
-
-
 def _inventory_request(
     contract: dict,
     answers: list,
@@ -184,38 +174,18 @@ def _before_goal_execution(run: Any, metadata: dict, ledger: InventoryLedger) ->
 
 
 def _inventory_call(
-    run: Any, ledger: InventoryLedger, job: dict, phase: str, request: dict, *, batch: int | None
+    ledger: InventoryLedger, job: dict, phase: str, batch: int | None, digest: str
 ) -> tuple[str, dict] | None:
-    digest = canonical_digest(inventory_semantic_request(request))
     try:
-        call = ledger.original(_inventory_phase(phase, batch))
+        return ledger.original(_inventory_phase(phase, batch), job, digest, canonical_digest)
     except BlockingIOError as exc:
         raise AgentRuntimeContractError(
             "goal_inventory_unavailable", "原义务核验调用或计量尚未结清，不能重复请求"
         ) from exc
     except ValueError as exc:
-        raise AgentRuntimeContractError("goal_inventory_changed", "义务核验出现重复已结算响应") from exc
-    if call is None:
-        return None
-    key, row, metered = call
-    response = row.get("inventory_response")
-    if (
-        row.get("purpose") != "execution"
-        or row.get("inventory_input_digest") != job["input_digest"]
-        or row.get("inventory_version") != INVENTORY_VERSION
-        or row.get("inventory_request_digest") != digest
-        or row.get("model_identity_verified") is not True
-        or not isinstance(response, dict)
-        or row.get("inventory_response_digest") != canonical_digest(response)
-        or not isinstance(row.get("inventory_wire_digest"), str)
-        or len(row["inventory_wire_digest"]) != 64
-        or not metered
-        or not any(call.call_id == key and call.status == "completed" for call in run.llm_calls)
-    ):
         raise AgentRuntimeContractError(
-            "goal_inventory_changed", "义务清单缺少原模型网关已结算输入、身份与响应证据"
-        )
-    return key, row
+            "goal_inventory_changed", "义务清单缺少唯一原模型网关已结算输入、身份与响应证据"
+        ) from exc
 
 
 def _inventory_source(call: tuple[str, dict]) -> dict:
@@ -256,7 +226,8 @@ def _inventory_job(run: Any, metadata: dict) -> tuple[dict, dict, InventoryLedge
         raise AgentRuntimeContractError(
             "goal_inventory_changed", "宿主原始义务输入或核验身份已改变"
         )
-    return raw, job, InventoryLedger(metadata.get("model_requests") or {}, job["job_id"])
+    completed = {call.call_id for call in run.llm_calls if call.status == "completed"}
+    return raw, job, InventoryLedger(metadata.get("model_requests") or {}, job["job_id"], completed)
 
 
 def _batch_position(raw: dict, job: dict) -> tuple[Sequence[list[dict] | None], int | None]:
@@ -275,10 +246,10 @@ def _batch_position(raw: dict, job: dict) -> tuple[Sequence[list[dict] | None], 
 
 
 def _extracted_inventory(
-    run: Any, ledger: InventoryLedger, raw: dict, job: dict, batch: int | None, spans: list[dict] | None
+    ledger: InventoryLedger, raw: dict, job: dict, batch: int | None, spans: list[dict] | None
 ) -> tuple[tuple[str, dict], dict]:
     request = _inventory_request(raw, job["answers"], "extract", source_batch=spans)
-    call = _inventory_call(run, ledger, job, "extract", request, batch=batch)
+    call = _inventory_call(ledger, job, "extract", batch, canonical_digest(request))
     if call is None:
         raise AgentRuntimeContractError("goal_inventory_unavailable", "原义务提取尚未结算")
     return call, goal_inventory_response(call[1]["inventory_response"])
@@ -301,7 +272,8 @@ def prepare_goal_inventory(run: Any, metadata: dict) -> dict:
         job["generation"] = metadata.get("generation")
         return copy.deepcopy(job)
     raw = _raw_inventory_contract(run)
-    _before_goal_execution(run, metadata, InventoryLedger(metadata.get("model_requests") or {}, ""))
+    ledger = InventoryLedger(metadata.get("model_requests") or {}, "", set())
+    _before_goal_execution(run, metadata, ledger)
     if not any(
         event.event_type == "runtime.goal.bound" and event.data.get("goal_digest") == raw["digest"]
         for event in run.events
@@ -325,7 +297,7 @@ def prepare_goal_inventory(run: Any, metadata: dict) -> dict:
         "phase": "extract",
         "state": "running",
         "request": request,
-        "request_digest": canonical_digest(inventory_semantic_request(request)),
+        "request_digest": canonical_digest(request),
     }
     if multi_batch:
         job.update(batch=0, batch_count=len(batches))
@@ -349,19 +321,15 @@ def _inventory_request_context(run, metadata, body, job_id, raw, job, ledger):
         )
     goals = draft = None
     if job["phase"] == "review":
-        _, draft = _extracted_inventory(run, ledger, raw, job, batch, spans)
+        _, draft = _extracted_inventory(ledger, raw, job, batch, spans)
         goals = inventory_obligations(raw, draft, job["answers"], source_batch=spans)
     expected = _inventory_request(raw, job["answers"], job["phase"], goals, source_batch=spans)
-    digest = canonical_digest(inventory_semantic_request(expected))
-    if (
-        job.get("request") != expected
-        or job.get("request_digest") != digest
-        or canonical_digest(inventory_semantic_request(body)) != digest
-    ):
+    digest = canonical_digest(expected)
+    if job.get("request") != expected or job.get("request_digest") != digest:
         raise AgentRuntimeContractError(
             "goal_inventory_changed", "模型请求改变了原始义务输入或只读核验规则"
         )
-    call = _inventory_call(run, ledger, job, job["phase"], expected, batch=batch)
+    call = _inventory_call(ledger, job, job["phase"], batch, digest)
     return batches, batch, draft, call
 
 
@@ -388,16 +356,16 @@ def inventory_request_context(run: Any, metadata: dict, body: dict, job_id: str)
         ) from exc
 
 
-def _inventory_commitment(run, ledger, raw, job, batches, current) -> tuple[dict, set[str]]:
+def _inventory_commitment(ledger, raw, job, batches, current) -> tuple[dict, set[str]]:
     goals: list[dict] = []
     ids: set[str] = set()
     sources: dict[str, list[dict]] = {"extract": [], "review": []}
     for index, spans in enumerate(batches):
         batch = index if current is not None else None
-        extracted, draft = _extracted_inventory(run, ledger, raw, job, batch, spans)
+        extracted, draft = _extracted_inventory(ledger, raw, job, batch, spans)
         candidate = inventory_obligations(raw, draft, job["answers"], source_batch=spans)
         request = _inventory_request(raw, job["answers"], "review", candidate, source_batch=spans)
-        assessed = _inventory_call(run, ledger, job, "review", request, batch=batch)
+        assessed = _inventory_call(ledger, job, "review", batch, canonical_digest(request))
         if assessed is None:
             raise AgentRuntimeContractError("goal_inventory_changed", "原义务完整性复核响应缺失")
         goals.extend(
@@ -457,10 +425,9 @@ def _advance_inventory(run: Any, metadata: dict, raw: dict, job: dict, ledger: I
                 assert batch is not None
                 request = _inventory_request(raw, answers, phase, source_batch=batches[batch + 1])
                 job["batch"] = batch + 1
-            digest = canonical_digest(inventory_semantic_request(request))
-            job.update(phase=phase, request=request, request_digest=digest)
+            job.update(phase=phase, request=request, request_digest=canonical_digest(request))
             return True
-        inventory, _ = _inventory_commitment(run, ledger, raw, job, batches, batch)
+        inventory, _ = _inventory_commitment(ledger, raw, job, batches, batch)
         contract = {**raw, "obligations": inventory}
         contract["digest"] = canonical_digest(
             {key: value for key, value in contract.items() if key != "digest"}
@@ -488,7 +455,7 @@ def _require_goal_inventory(run: Any) -> dict:
             "goal_inventory_unavailable", "原始逐项目标尚未在执行前冻结"
         )
     batches, index = _batch_position(raw, job)
-    expected, ids = _inventory_commitment(run, ledger, raw, job, batches, index)
+    expected, ids = _inventory_commitment(ledger, raw, job, batches, index)
     if inventory != expected or job.get("inventory_digest") != expected["digest"]:
         raise AgentRuntimeContractError(
             "goal_inventory_changed", "冻结义务清单与原独立模型证据不一致"

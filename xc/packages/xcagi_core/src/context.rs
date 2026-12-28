@@ -31,11 +31,21 @@ pub trait View: Clone {
     fn is_true(&self) -> bool;
     fn same(&self, other: &Self) -> Result<bool, Self::Error>;
     fn equals(&self, text: &'static str) -> Result<bool, Self::Error>;
-    fn first(&self) -> Result<Option<Self>, Self::Error>;
+    fn list(&self) -> Option<impl ExactSizeIterator<Item = Self>>;
+    fn first(&self) -> Result<Option<Self>, Self::Error> {
+        Ok(self.list().and_then(|mut rows| rows.next()))
+    }
     fn any(
         &self,
-        check: impl FnMut(Self) -> Result<bool, Self::Error>,
-    ) -> Result<bool, Self::Error>;
+        mut check: impl FnMut(Self) -> Result<bool, Self::Error>,
+    ) -> Result<bool, Self::Error> {
+        for item in self.list().into_iter().flatten() {
+            if check(item)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn every(
         &self,
         mut check: impl FnMut(Self) -> Result<bool, Self::Error>,
@@ -95,21 +105,8 @@ impl View for &Value {
     fn equals(&self, text: &'static str) -> Result<bool, Infallible> {
         Ok(self.as_str() == Some(text))
     }
-    fn first(&self) -> Result<Option<Self>, Infallible> {
-        Ok(self.as_array().and_then(|v| v.first()))
-    }
-    fn any(
-        &self,
-        mut check: impl FnMut(Self) -> Result<bool, Infallible>,
-    ) -> Result<bool, Infallible> {
-        if let Some(list) = self.as_array() {
-            for item in list {
-                if check(item)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+    fn list(&self) -> Option<impl ExactSizeIterator<Item = Self>> {
+        self.as_array().map(|items| items.iter())
     }
     fn visit_children(&self, visit: impl FnMut(Self)) {
         match self {
@@ -237,21 +234,8 @@ impl View for Obj<'_> {
             device_binding_required
         )
     }
-    fn first(&self) -> PyResult<Option<Self>> {
-        match self.cast::<PyList>() {
-            Ok(items) if !items.is_empty() => items.get_item(0).map(Some),
-            _ => Ok(None),
-        }
-    }
-    fn any(&self, mut check: impl FnMut(Self) -> PyResult<bool>) -> PyResult<bool> {
-        if let Ok(list) = self.cast::<PyList>() {
-            for item in list {
-                if check(item)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+    fn list(&self) -> Option<impl ExactSizeIterator<Item = Self>> {
+        self.cast::<PyList>().ok().map(|items| items.iter())
     }
     fn visit_children(&self, visit: impl FnMut(Self)) {
         if let Ok(values) = self.cast::<PyDict>() {

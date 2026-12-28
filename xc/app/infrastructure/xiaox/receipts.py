@@ -17,6 +17,7 @@ from xcagi_core import (
     receipt_attempts,
     receipt_disposition,
     receipt_http_failure,
+    receipt_identity_matches,
     receipt_index,
     receipt_snapshot_matches,
     rejection_history,
@@ -111,10 +112,7 @@ def resume_error(
                 and state == "failed"
                 and row["receipt"].get("execution") == no_effect
                 and isinstance(original, dict)
-                and all(
-                    original.get(key) == row.get(key)
-                    for key in ("fingerprint", "tool_id", "action", "params", "child_task_id")
-                )
+                and receipt_identity_matches(row, original, strict=True)
                 and read_call_receipt(store, binding, original) == row["receipt"]
             ):
                 # Original rejection proves no write; continue without replaying this child.
@@ -137,16 +135,14 @@ def _safe_output(value: Any) -> Any:
     return redact(value, omit_private=True)
 
 
-def _unknown(call: dict[str, Any]) -> dict[str, Any]:
+def _unknown(call: dict[str, Any], *, claimed: bool = False) -> dict[str, Any]:
+    base = {"success": False, "verified": False, "task_id": call["child_task_id"], "retryable": False}
+    if claimed:
+        return {**base, "status": "claimed", "run_id": "", "in_progress": True,
+                "message": "原调用正在登记业务任务，请读取原调用状态"}
     return {
-        "success": False,
-        "verified": False,
-        "status": "unknown",
-        "outcome": "unknown",
-        "task_id": call["child_task_id"],
-        "run_id": call.get("child_run_id", ""),
-        "reconciliation_required": True,
-        "retryable": False,
+        **base, "status": "unknown", "outcome": "unknown",
+        "run_id": call.get("child_run_id", ""), "reconciliation_required": True,
         "message": "原业务调用结果尚未确定；请核对原任务，不可重新提交相同操作",
     }
 
@@ -299,7 +295,7 @@ def _observe_call(store, binding, call, read_child):
     child_run_id = str(call.get("child_run_id") or "")
     # Lost ACKs and independent authorization checks always use live SQL.
     child = (read_child or store.repository.get)(child_run_id) if child_run_id else None
-    if child is None and not child_run_id:
+    if not child_run_id:
         task = store.repository.get_task(
             user_id=binding.run.user_id,
             task_id=call["child_task_id"],
@@ -311,25 +307,15 @@ def _observe_call(store, binding, call, read_child):
                 return _unknown(call)
             child = store.repository.get(task.active_run_id)
     if child is None:
-        if (
+        claimed = (
             not child_run_id
             and call.get("state") == "claimed"
             and call.get("generation") == metadata.get("generation")
             and metadata.get("coordinator_active")
             and not metadata.get("revoked")
             and float(metadata.get("expires_at", 0)) > time.time()
-        ):
-            return {
-                "success": False,
-                "verified": False,
-                "status": "claimed",
-                "task_id": call["child_task_id"],
-                "run_id": "",
-                "in_progress": True,
-                "retryable": False,
-                "message": "原调用正在登记业务任务，请读取原调用状态",
-            }
-        return _unknown(call)
+        )
+        return _unknown(call, claimed=claimed)
     context = child.metadata.get("runtime_context") or {}
     if (
         not _same_owner(child, binding.run)
@@ -417,20 +403,19 @@ def _observe_call(store, binding, call, read_child):
             or list(node.get("depends_on") or []) != step.depends_on
         ):
             raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    latest = None if unknown or unverified_effect else receipt_attempts(
-        child.steps, child.tool_calls, StepOutputs
-    )
-    if latest is None:
+    latest = None if unknown or unverified_effect else receipt_attempts(child.steps, child.tool_calls, StepOutputs)
+
+    def evidence(records):
         return {
-            **_unknown(call),
-            **(worker_failure(child, call) if unknown else {}),
-            "run_id": child.run_id,
-            "child_updated_at": child.updated_at,
-            "ai_cost_units_total": total_cost,
-            "verification": _safe_output(verification),
-            "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
+            "run_id": child.run_id, "child_updated_at": child.updated_at,
+            "ai_cost_units_total": total_cost, "verification": _safe_output(verification),
+            "tool_calls": [_safe_output(record.to_dict()) for record in records],
             "call_receipts": project_call_receipts(child),
         }
+
+    if latest is None:
+        failure = worker_failure(child, call) if unknown else {}
+        return {**_unknown(call), **failure, **evidence(child.tool_calls)}
     completed_steps = [step for step in active if step.status != "skipped"]
     verified = (
         child.status == "completed"
@@ -562,12 +547,9 @@ def _observe_call(store, binding, call, read_child):
             **diagnostic,
             **details,
             "status": status,
-            "run_id": child.run_id,
+            **evidence(latest.values()),
             "task_id": call["child_task_id"],
-            "child_updated_at": child.updated_at,
-            "verification": _safe_output(verification),
             "result_manifest": result_manifest,
-            "ai_cost_units_total": total_cost,
             "pending_approval": approval_card is not None,
             "approval_card": approval_card,
             "needs_user_input": clarification is not None,
@@ -577,8 +559,6 @@ def _observe_call(store, binding, call, read_child):
             **({"definitive_failure": True} if status == "failed" and execution is not None else {}),
             **({"execution": execution} if execution is not None else {}),
             "message": message,
-            "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],
-            "call_receipts": project_call_receipts(child),
             "artifacts": [_safe_output(artifact.to_dict()) for artifact in child.artifacts],
         }
 

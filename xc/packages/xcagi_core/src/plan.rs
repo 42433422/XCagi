@@ -341,6 +341,35 @@ pub(crate) fn plan_bindings<'py>(
     Ok((index.len() == keys.len()).then_some(index))
 }
 
+/// Resolve the audited node first. A legacy invocation without a matching
+/// ID may select only one unfinished call, never the first of several.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn plan_dispatch_step<'py>(
+    steps: &Bound<'py, PyDict>,
+    node_id: &str,
+    tool: &str,
+    action: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Some(bound) = steps.get_item(node_id)? {
+        return Ok(Some(bound));
+    }
+    let py = steps.py();
+    let mut candidate = None;
+    for (_, step) in steps.iter() {
+        if step.getattr(intern!(py, "tool_id"))?.eq(tool)?
+            && step.getattr(intern!(py, "action"))?.eq(action)?
+        {
+            let state = step.getattr(intern!(py, "status"))?;
+            if !state.eq("completed")? && !state.eq("skipped")? && candidate.replace(step).is_some()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(candidate)
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature=(metadata, steps=None))]
@@ -681,6 +710,7 @@ fn clarification_fields(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
     m.add_function(wrap_pyfunction!(plan_bindings, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_dispatch_step, m)?)?;
     m.add_function(wrap_pyfunction!(plan_approvals, m)?)?;
     m.add_function(wrap_pyfunction!(can_replay_interrupted_read, m)?)?;
     m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;

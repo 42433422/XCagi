@@ -6,6 +6,119 @@ use pyo3::{
     types::{PyBool, PyDict, PyInt, PyList, PySet, PyString, PyTuple},
 };
 
+// Keep the same identity from discovery to dispatch (Codex tools/registry.rs).
+// An alias and an ERP branch cannot both claim the same canonical action.
+type Bindings = indexmap::IndexMap<(String, String), usize>;
+pub fn action_bindings<R: crate::context::View>(
+    registry: &[(String, String)],
+    declarations: &[(String, R)],
+) -> Result<Bindings, Box<dyn std::error::Error>>
+where
+    R::Error: std::error::Error + 'static,
+{
+    use std::collections::{HashMap, HashSet};
+    let mut catalog = HashMap::<_, HashSet<_>>::new();
+    for (tool, action) in registry {
+        catalog
+            .entry(tool.as_str())
+            .or_default()
+            .insert(action.as_str());
+    }
+    let mut bound = Bindings::new();
+    for (index, (name, schema)) in declarations.iter().enumerate() {
+        let mut bind = |tool: &str, action: &str| -> Result<(), String> {
+            if !catalog.get(tool).is_some_and(|set| set.contains(action))
+                || bound.insert((tool.into(), action.into()), index).is_some()
+            {
+                return Err(format!("员工工具 {name} 的动作映射缺失或不唯一"));
+            }
+            Ok(())
+        };
+        let action = schema.field("properties")?.get("action")?;
+        let fixed = match name.as_str() {
+            "business_db_read" => Some(("business_db", "read")),
+            "business_db_write" => Some(("business_db", "write")),
+            "excel_schema_understand" => Some(("excel_analysis", "structure")),
+            _ => None,
+        };
+        if let Some((tool, key)) = fixed {
+            if action.is_some() {
+                return Err(format!("员工工具 {name} 的固定动作不能被参数覆盖").into());
+            }
+            bind(tool, key)?;
+        } else if name == "execute_erp_capability" {
+            let choices = schema.field("anyOf")?;
+            let branches = choices
+                .list()
+                .filter(|v| v.len() > 0)
+                .ok_or("员工能力投影缺少具体动作")?;
+            for branch in branches {
+                let fields = branch.field("properties")?;
+                if !fields.is_object() {
+                    return Err("员工能力投影缺少明确身份".into());
+                }
+                let unique = |field| -> Result<R, Box<dyn std::error::Error>> {
+                    let values = fields.field(field)?.field("enum")?;
+                    Ok(values
+                        .list()
+                        .filter(|v| v.len() == 1)
+                        .and_then(|mut v| v.next())
+                        .filter(R::is_string)
+                        .ok_or("员工能力投影身份必须唯一")?)
+                };
+                let (tool, key) = (unique("tool_id")?, unique("action")?);
+                bind(
+                    tool.string().ok_or("员工工具标识无效")?,
+                    key.string().ok_or("员工工具动作无效")?,
+                )?;
+            }
+        } else if let Some(spec) = action {
+            if !spec.is_object() {
+                return Err(format!("员工工具 {name} 的动作契约无效").into());
+            }
+            let invalid = || format!("员工工具 {name} 必须声明有限且明确的动作");
+            let mut declare = |value: R| {
+                let key = value
+                    .string()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                bind(name, key)
+            };
+            if let Some(value) = spec.get("const")? {
+                declare(value)?;
+            } else {
+                for key in spec
+                    .field("enum")?
+                    .list()
+                    .filter(|v| v.len() > 0)
+                    .ok_or_else(invalid)?
+                {
+                    declare(key)?;
+                }
+            }
+        } else {
+            let key = catalog
+                .get(name.as_str())
+                .filter(|set| set.len() == 1)
+                .and_then(|set| set.iter().next())
+                .ok_or_else(|| format!("员工工具 {name} 无法映射到唯一的登记动作"))?;
+            bind(name, key)?;
+        }
+    }
+    Ok(bound)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_action_bindings(
+    registry: Vec<(String, String)>,
+    declarations: Vec<(String, Bound<'_, PyAny>)>,
+) -> PyResult<Vec<((String, String), usize)>> {
+    action_bindings(&registry, &declarations)
+        .map(|bindings| bindings.into_iter().collect())
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 // Codex agent/control/spawn.rs intersects inherited authority with the
 // worker profile. XCAGI accepts both whole tools and exact tool.action names.
 // Preserve manifest order and distinguish absence from an explicit denial.
@@ -506,6 +619,7 @@ fn employee_historical_task<'py>(task: &Bound<'py, PyDict>) -> PyResult<Bound<'p
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;
     m.add_function(wrap_pyfunction!(employee_continuity_scope, m)?)?;
     m.add_function(wrap_pyfunction!(employee_continuity_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(bound_task_parent, m)?)?;

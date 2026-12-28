@@ -391,6 +391,34 @@ pub(crate) fn receipt_agreement<'py>(
     )
 }
 
+/// Resume can consume an accepted read without claiming a verified write.
+/// Failed writes still require the original explicit no-effect proof.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn settled_receipt<'py>(
+    row: &Dict<'py>,
+    steps: &Value<'py>,
+    rejected: &Value<'py>,
+    continuation: bool,
+) -> PyResult<bool> {
+    let Some(receipt) = child(row, "receipt")? else {
+        return Ok(false);
+    };
+    let state = receipt_agreement(row, &receipt, false, Some(steps))?;
+    let read = flag(row, "read_only", true)?;
+    match state.as_ref().and_then(|s| s.extract::<&str>().ok()) {
+        Some("failed" | "not_started" | "not_executed") => Ok(flag(&receipt, "success", false)?
+            && (read || rejected.call1((&receipt,))?.is_truthy()?)),
+        _ if !continuation || !read || flag(&receipt, "reconciliation_required", true)? => {
+            Ok(false)
+        }
+        Some("cancelled" | "rejected") => flag(&receipt, "success", false),
+        Some("completed") => Ok(flag(&receipt, "success", true)?
+            && business_completion(&dict_field!(&receipt, "verification"))?),
+        _ => Ok(false),
+    }
+}
+
 #[cfg(feature = "python")]
 use crate::manifest::valid_id;
 
@@ -1558,6 +1586,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(receipt_count, m)?)?;
     m.add_function(wrap_pyfunction!(employee_brief, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_agreement, m)?)?;
+    m.add_function(wrap_pyfunction!(settled_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(verified_files, m)?)
 }
 

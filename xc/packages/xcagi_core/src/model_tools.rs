@@ -37,7 +37,6 @@ pub trait CallIds: crate::context::View {
 }
 trait Node: CallIds<Error: Into<ToolError>> {
     type Digest;
-    fn list(&self) -> Option<impl Iterator<Item = Self>>;
     fn required(&self, k: &'static str) -> Result<Self> {
         self.get(k).map_err(Into::into)?.ok_or(Conflict)
     }
@@ -90,9 +89,6 @@ impl<'a> CallIds for &'a Value {
 }
 impl Node for &Value {
     type Digest = Arg;
-    fn list(&self) -> Option<impl Iterator<Item = Self>> {
-        self.as_array().map(|a| a.iter())
-    }
     fn index(&self) -> (bool, Option<usize>) {
         (
             self.is_i64() || self.is_u64(),
@@ -450,9 +446,6 @@ impl<'py> CallIds for Bound<'py, PyAny> {
 #[cfg(feature = "python")]
 impl Node for Bound<'_, PyAny> {
     type Digest = Self;
-    fn list(&self) -> Option<impl Iterator<Item = Self>> {
-        self.cast::<PyList>().ok().map(|l| l.iter())
-    }
     fn required(&self, k: &'static str) -> Result<Self> {
         Ok(self.get_item(k)?)
     }

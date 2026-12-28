@@ -572,10 +572,7 @@ def verified_receipt_artifacts(
 
 def receipt_settled_failure(row: dict[str, Any]) -> bool:
     """A failed child may release its parent only with a settled original effect."""
-    receipt = row.get("receipt") or {}
-    if receipt_state(row) not in {"failed", "not_started", "not_executed"} or receipt.get("success") is not False:
-        return False
-    return row.get("read_only") is True or execution_result_proven_not_executed(receipt)
+    return xcagi_core.settled_receipt(row, StepOutputs, execution_result_proven_not_executed, False)
 
 
 def model_unsettled(metadata: dict[str, Any]) -> bool:

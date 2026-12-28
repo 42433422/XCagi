@@ -1,6 +1,6 @@
 //! Replay one original inventory job, in the spirit of Codex's
 //! rollout_reconstruction: never fall back to an older settled response.
-//! The host still checks canonical bytes, goal ownership and SQL call IDs.
+//! The host supplies canonical bytes, goal ownership and the settled SQL call IDs.
 use crate::{context::View, outcomes::Receipt};
 
 fn matches_review<V: View>(
@@ -341,7 +341,7 @@ mod python {
     use crate::verification::{child, flag, text, Row};
     use pyo3::{
         prelude::*,
-        types::{PyDict, PyInt, PyList},
+        types::{PyDict, PyInt, PyList, PySet, PyString},
     };
     use std::collections::HashMap;
 
@@ -370,7 +370,7 @@ mod python {
     #[pymethods]
     impl InventoryLedger {
         #[new]
-        fn new(rows: &Row<'_>, job_id: &Bound<'_, PyAny>) -> PyResult<Self> {
+        fn new(rows: &Row<'_>, job_id: &Value<'_>, completed: &Bound<'_, PySet>) -> PyResult<Self> {
             let mut phases = HashMap::<String, Phase>::new();
             let (mut foreign, mut settled) = (false, true);
             for (key, row) in rows.iter() {
@@ -389,9 +389,12 @@ mod python {
                 let phase = phases.entry(name).or_default();
                 match status {
                     "reserved" | "unknown" => phase.pending = true,
-                    "completed" => phase
-                        .completed
-                        .push((key.unbind(), row.unbind(), accounted)),
+                    "completed" => {
+                        let witnessed = accounted && completed.contains(&key)?;
+                        phase
+                            .completed
+                            .push((key.unbind(), row.unbind(), witnessed));
+                    }
                     "failed" if accounted => phase.failed.push(key.unbind()),
                     _ => {}
                 }
@@ -417,7 +420,13 @@ mod python {
                 && !dict_field!(metadata, "model_reconciliation_required").is_truthy()?)
         }
 
-        fn original(&self, py: Python<'_>, name: &str) -> PyResult<Option<Call>> {
+        fn original<'py>(
+            &self,
+            name: &str,
+            job: &Row<'py>,
+            request: &Value<'py>,
+            digest: &Value<'py>,
+        ) -> PyResult<Option<(Value<'py>, Row<'py>)>> {
             use pyo3::exceptions::{PyBlockingIOError, PyValueError};
             let Some(phase) = self.phases.get(name) else {
                 return Ok(None);
@@ -425,11 +434,29 @@ mod python {
             if phase.pending {
                 return Err(PyBlockingIOError::new_err("pending"));
             }
-            match phase.completed.as_slice() {
-                [] => Ok(None),
-                [(id, row, paid)] => Ok(Some((id.clone_ref(py), row.clone_ref(py), *paid))),
-                _ => Err(PyValueError::new_err("duplicate")),
+            let (id, row, witnessed) = match phase.completed.as_slice() {
+                [] => return Ok(None),
+                [only] => only,
+                _ => return Err(PyValueError::new_err("duplicate")),
+            };
+            let row = row.bind(job.py());
+            let wire = dict_field!(row, "inventory_wire_digest");
+            let raw = dict_field!(row, "inventory_response");
+            if !*witnessed
+                || !text(row, "purpose", "execution")?
+                || !dict_field!(row, "inventory_input_digest")
+                    .eq(dict_field!(job, "input_digest"))?
+                || !dict_field!(row, "inventory_version").eq(dict_field!(job, "version"))?
+                || !dict_field!(row, "inventory_request_digest").eq(request)?
+                || !flag(row, "model_identity_verified", true)?
+                || !wire.is_instance_of::<PyString>()
+                || wire.len()? != 64
+                || !raw.is_instance_of::<PyDict>()
+                || !dict_field!(row, "inventory_response_digest").eq(digest.call1((raw,))?)?
+            {
+                return Err(PyValueError::new_err("invalid original"));
             }
+            Ok(Some((id.bind(job.py()).clone(), row.clone())))
         }
 
         fn safe_failures(&self, py: Python<'_>, names: Vec<String>) -> Vec<Py<PyAny>> {
@@ -460,9 +487,7 @@ mod python {
         for (key, value) in body.iter() {
             let allowed = match key.extract::<&str>().ok() {
                 Some("input" | "model" | "max_output_tokens") => true,
-                Some("tools") => {
-                    value.is_none() || value.cast::<PyList>().is_ok_and(|v| v.is_empty())
-                }
+                Some("tools") => value.cast::<PyList>().is_ok_and(|v| v.is_empty()),
                 Some(k @ ("store" | "stream" | "disable_fallbacks")) => {
                     flag(body, k, k == "disable_fallbacks")?
                 }
@@ -473,7 +498,11 @@ mod python {
                 return Ok(false);
             }
         }
-        Ok(true)
+        // Only the provider envelope may vary. The host independently rebuilds the stored request.
+        let Some(request) = child(job, "request")? else {
+            return Ok(false);
+        };
+        dict_field!(body, "input").eq(dict_field!(&request, "input"))
     }
 
     pub(crate) fn settled_review_call(
@@ -504,7 +533,6 @@ mod python {
         digest: &Value<'_>,
         restoring: bool,
     ) -> PyResult<&'static str> {
-        use pyo3::types::{PySet, PyString};
         let mut originals: HashMap<String, Vec<_>> = HashMap::new();
         for (key, item) in calls.iter() {
             let Ok(call) = item.cast::<PyDict>() else {

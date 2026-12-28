@@ -923,14 +923,12 @@ def restore_xiaox_employee_gate(
         manifest, _ = load_management_skill(employee_id, pack, skill_id, original_runtime_context)
     config = parse_employee_config_v2(manifest)
     employee = EmployeeAgent(employee_id)
-    # A reply-only run froze an empty capability set. Restoring the pack's full
-    # catalog here would grant actions that the original run never possessed.
-    tools = (
-        []
-        if _employee_gate_contract(manifest, config, []) == expected
-        else employee._build_agent_tools(manifest, config, original_runtime_context)
-    )
-    if _employee_gate_contract(manifest, config, tools) != expected:
+    # Reconstruct the original profile by its frozen digest, never by resume input.
+    for build in (None, employee._build_agent_tools, employee._build_chat_tools):
+        tools = [] if build is None else build(manifest, config, original_runtime_context)
+        if _employee_gate_contract(manifest, config, tools) == expected:
+            break
+    else:
         raise ValueError("原员工配置或工具授权契约已变化，不能恢复")
     workspace = original_runtime_context.get("workspace_root")
     if workspace is not None and not isinstance(workspace, str):
