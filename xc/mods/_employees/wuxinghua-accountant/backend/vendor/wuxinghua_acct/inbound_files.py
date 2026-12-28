@@ -204,6 +204,59 @@ def parse_excel_rows(path: Path) -> dict[str, Any]:
     return {"ok": ok_hash, "path": str(path), "sha256": src_hash, "sheets": sheets_out}
 
 
+def export_draft_to_desktop(user_id: int, pending: dict[str, Any]) -> Path:
+    """把只读解析草稿写到桌面输出目录，供微信发送封锁期间在本机查看和确认。"""
+    out_dir = store.desktop_output_dir()
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    stem = Path(str(pending.get("file_name") or "微信文件")).stem[:60]
+    out_p = out_dir / f"微信收单草稿_{stem}_{ts}.xlsx"
+    records = pending.get("records") or []
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "解析明细"
+    ws.append(["原表行号", "型号", "名称", "数量", "规格", "KG", "单价", "金额", "原始列值"])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+    for rec in records:
+        ws.append([
+            rec.get("src_row"), rec.get("model") or "", rec.get("name") or "",
+            rec.get("qty"), rec.get("spec"), rec.get("kg"), rec.get("price"),
+            rec.get("amount"), " | ".join(str(x) for x in (rec.get("raw_values") or [])),
+        ])
+    has_amt = any(r.get("amount") is not None for r in records)
+    amt_sum = round(sum(float(r.get("amount") or 0) for r in records if r.get("amount") is not None), 2)
+    ws.append(["合计", "", "", "", "", "", "", amt_sum if has_amt else None, ""])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for col, w in zip(("A", "B", "C", "D", "E", "F", "G", "H", "I"), (10, 18, 24, 10, 10, 10, 10, 12, 60)):
+        ws.column_dimensions[col].width = w
+    info = wb.create_sheet("处理说明")
+    info.append(["项目", "内容"])
+    for c in info[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+    for k, v in [
+        ("来源文件", pending.get("source_path") or ""),
+        ("原文件sha256", pending.get("source_sha256") or ""),
+        ("原文件改动校验", "只读读取，原文件未改动"),
+        ("选用工作表", pending.get("sheet") or ""),
+        ("表头行", pending.get("header_row")),
+        ("有效明细行数", len(records)),
+        ("金额合计", amt_sum if has_amt else ""),
+        ("识别客户/别名", pending.get("unit_query") or ""),
+        ("处理目标", pending.get("target_desc") or ""),
+        ("当前状态", "待确认草稿（微信发送暂时封锁；请在本机桌面端回复「确认入账」后写入 Mod 台账副本）"),
+        ("生成时间", dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    ]:
+        info.append([k, "" if v is None else v])
+    info.column_dimensions["A"].width = 18
+    info.column_dimensions["B"].width = 76
+    wb.save(out_p)
+    wb.close()
+    return out_p
+
+
 def handle_inbound_files(
     user_id: int,
     base: str,
@@ -225,7 +278,7 @@ def handle_inbound_files(
         }
 
     results = []
-    main_preview = None
+    desktop_out_files: list[str] = []
     for p in paths[:5]:
         if p.suffix.lower() not in (".xlsx", ".xlsm"):
             results.append(f"文件「{p.name}」是 {p.suffix} 格式，当前环境支持直接解析 .xlsx（旧版 .xls 请另存为 .xlsx 后发我，未做任何改动）。")
@@ -311,13 +364,24 @@ def handle_inbound_files(
             pending["target_desc"] = target_desc
             store.set_kv(user_id, PENDING_KEY, pending)
             lines.append(f"· 目标：{target_desc}。")
+        pending["target_desc"] = target_desc
+        store.set_kv(user_id, PENDING_KEY, pending)
+        desktop_draft = None
+        try:
+            desktop_draft = export_draft_to_desktop(user_id, pending)
+            pending["desktop_draft"] = str(desktop_draft)
+            store.set_kv(user_id, PENDING_KEY, pending)
+            desktop_out_files.append(str(desktop_draft))
+            lines.append(f"· 已将只读解析草稿放到桌面：{desktop_draft}")
+        except OSError as exc:
+            lines.append(f"· 桌面草稿生成失败（未写入任何台账）：{exc}")
         lines.append("这是待入账草稿，尚未写入任何台账。核对无误回复 **「确认入账」**（或「确认文件入账」）写入 Mod 副本；回复「取消文件入账」放弃。")
         results.append("\n".join(lines))
         break  # handle one primary file per turn cleanly
 
     if len(paths) > 1:
         results.append(f"本次共收到 {len(paths)} 个文件，本次先处理第一个；其余可继续逐个发送或告诉我路径处理。")
-    return {"ok": True, "reply": "\n".join(results), "intent": "inbound_file_draft"}
+    return {"ok": True, "reply": "\n".join(results), "intent": "inbound_file_draft", "desktop_files": desktop_out_files}
 
 
 def confirm_inbound(user_id: int, base: str) -> dict[str, Any]:
@@ -366,6 +430,11 @@ def confirm_inbound(user_id: int, base: str) -> dict[str, Any]:
         if not res.get("ok"):
             return {"ok": False, "reply": f"写入台账副本失败（草稿已保留，未改动任何入账记录）：{res.get('error')}", "intent": "inbound_confirm_fail"}
         store.set_kv(user_id, PENDING_KEY, None)
+        desktop_files = []
+        try:
+            desktop_files.append(str(store.copy_to_desktop(res["file"], prefix="已入账_")))
+        except OSError:
+            pass
         return {
             "ok": True, "reply": (
                 f"已确认文件入账并写入 Mod 副本（桌面原工作簿未改动）：\n"
@@ -374,8 +443,9 @@ def confirm_inbound(user_id: int, base: str) -> dict[str, Any]:
                 + (f"；跳过缺单价/规格行源行号 {skipped}" if skipped else "") + "\n"
                 f"· 写后回读一致：{res['readback_verified']}，桌面源文件 sha256 未变：{res['source_original_untouched']}\n"
                 f"台账副本：{res['file']}"
+                + (f"\n已放桌面：{desktop_files[0]}" if desktop_files else "")
             ),
-            "files": [res["file"]], "intent": "inbound_confirm_customer",
+            "files": [res["file"]], "desktop_files": desktop_files, "intent": "inbound_confirm_customer",
         }
 
     # generic / material_sheet -> clean Mod register workbook
@@ -415,6 +485,11 @@ def confirm_inbound(user_id: int, base: str) -> dict[str, Any]:
     rb_ok = rb_rows == start_r - 1 + len(pend["records"])
     src_ok = store.sha256_file(src_p) == cur_hash
     store.set_kv(user_id, PENDING_KEY, None)
+    desktop_files = []
+    try:
+        desktop_files.append(str(store.copy_to_desktop(out_p, prefix="已入账_")))
+    except OSError:
+        pass
     return {
         "ok": True,
         "reply": (
@@ -422,8 +497,9 @@ def confirm_inbound(user_id: int, base: str) -> dict[str, Any]:
             f"· 文件：{out_p}\n"
             f"· 来源：{pend['file_name']} → 本次登记 {len(pend['records'])} 行（第 {start_r}–{rb_rows} 行），金额合计 {store.fmt_money(amt_sum)} 元\n"
             f"· 写后回读行数一致：{rb_ok}，原文件 sha256 未变：{src_ok}"
+            + (f"\n已放桌面：{desktop_files[0]}" if desktop_files else "")
         ),
-        "files": [str(out_p)], "intent": "inbound_confirm_generic",
+        "files": [str(out_p)], "desktop_files": desktop_files, "intent": "inbound_confirm_generic",
     }
 
 

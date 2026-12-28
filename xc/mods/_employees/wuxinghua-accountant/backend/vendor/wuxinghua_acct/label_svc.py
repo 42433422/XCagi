@@ -655,6 +655,24 @@ def handle_chat(user_id: int, base: str, msg: str, sess: dict[str, Any]) -> dict
             return {"reply": "还没有最近生成的标签图片可发送，请先让我生成标签。", "intent": "label_send_none"}
         from . import outbox_svc
         pngs = last_lbl["pngs"]
+        if outbox_svc.is_send_blocked(user_id):
+            desks = []
+            for p in pngs:
+                try:
+                    desks.append(str(store.copy_to_desktop(p)))
+                except OSError:
+                    pass
+            for key in ("combined_pdf", "xlsx", "xml"):
+                if last_lbl.get(key) and Path(last_lbl[key]).is_file():
+                    try:
+                        desks.append(str(store.copy_to_desktop(last_lbl[key])))
+                    except OSError:
+                        pass
+            return {
+                "reply": f"微信发送功能已暂时封锁，未发往「{target}」。已把 {len(pngs)} 张标签图及配套文件复制到桌面：\n" + "\n".join(desks),
+                "intent": "label_wechat_send_blocked",
+                "files": desks,
+            }
         qids = []
         for p in pngs:
             q = outbox_svc.enqueue(user_id, target, f"标签：{Path(p).stem}", [p])

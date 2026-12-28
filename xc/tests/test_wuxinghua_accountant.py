@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ def pack_mod(monkeypatch, tmp_path):
     data_dir = tmp_path / "mod_data"
     data_dir.mkdir()
     monkeypatch.setenv("XCAGI_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WUXINGHUA_DESKTOP_OUT_DIR", str(tmp_path / "desktop_out"))
     return _load_entry()
 
 
@@ -205,6 +207,11 @@ def test_statement_generation_and_outbox_receipt(pack_mod, biz_dir):
     from wuxinghua_acct import outbox_svc
 
     assert not outbox_svc.outbox_owns(uid, "nonexistent")
+    assert outbox_svc.is_send_blocked(uid) is True
+    blocked_q = outbox_svc.enqueue(uid, "测试接收人", "测试文本", [r["xlsx_file"]])
+    assert blocked_q.get("ok") is False and blocked_q.get("blocked") is True
+    assert outbox_svc.outbox_claim(uid) is None
+    outbox_svc.set_send_blocked(uid, False)
     q = outbox_svc.enqueue(uid, "测试接收人", "测试文本", [r["xlsx_file"]])
     item_id = q["id"]
     assert outbox_svc.outbox_owns(uid, item_id)
@@ -226,10 +233,14 @@ def test_wechat_entry_default_empty_and_explicit_binding(pack_mod):
     assert pack_mod.route_contact(uid, "泷") is False
 
     out = asyncio.run(pack_mod.handle_wechat(uid, "张三", "你好，请问能做什么？", None, None))
-    assert out["queued"] is True and out["queued_ids"]
-    claimed = pack_mod.outbox_claim(uid)
-    assert claimed and claimed["target"] == "张三"
-    assert pack_mod.outbox_ack(uid, claimed["id"], True, "ok")["ok"] is True
+    assert out["queued"] is False and out["silent"] is True and out["action"] == "desktop_only"
+    assert pack_mod.outbox_claim(uid) is None
+    from wuxinghua_acct import store
+
+    with store.closing_connect(uid) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
+    desk = Path(os.environ["WUXINGHUA_DESKTOP_OUT_DIR"])
+    assert list(desk.glob("微信来件处理回执*.txt"))
 
 
 def test_host_wechat_bridge_does_not_override_campus_or_steal_unbound(monkeypatch):

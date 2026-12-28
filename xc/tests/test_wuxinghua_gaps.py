@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import importlib.util
+import os
 import re
 from pathlib import Path
 
@@ -33,6 +34,7 @@ def _load_entry():
 @pytest.fixture()
 def pack(monkeypatch, tmp_path):
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "mod_data"))
+    monkeypatch.setenv("WUXINGHUA_DESKTOP_OUT_DIR", str(tmp_path / "desktop_out"))
     (tmp_path / "mod_data").mkdir()
     return _load_entry()
 
@@ -226,16 +228,22 @@ async def test_wechat_bridge_files_passthrough_and_skip_unbound(pack, monkeypatc
 
     monkeypatch.setattr(user_cs_im_bridge, "reply_wechat", _forbid_cs)
 
+    desk = Path(os.environ["WUXINGHUA_DESKTOP_OUT_DIR"])
     out = await wechat_reception.generate_reply(
         None, {"user_id": uid}, {"contact": "五星花老板", "message": "", "files": [{"path": str(xp), "name": xp.name}]}
     )
-    assert out["action"] == "queued", out
+    assert out["action"] == "skip", out
+    drafts = list(desk.glob("微信收单草稿_*.xlsx"))
+    assert drafts, "读取微信文件后应在桌面生成只读解析草稿"
+    wbd = load_workbook(drafts[0], data_only=True)
+    assert "解析明细" in wbd.sheetnames and "处理说明" in wbd.sheetnames
+    wbd.close()
 
-    # confirm file posting via WeChat text message
+    # confirm file posting via WeChat text message (still silent: no WeChat send, output on desktop)
     conf = await wechat_reception.generate_reply(
         None, {"user_id": uid}, {"contact": "五星花老板", "message": "确认入账"}
     )
-    assert conf["action"] == "queued", conf
+    assert conf["action"] == "skip", conf
 
     # unbound contact with pure file message must skip without calling customer-service LLM
     out_unbound = await wechat_reception.generate_reply(
@@ -243,19 +251,21 @@ async def test_wechat_bridge_files_passthrough_and_skip_unbound(pack, monkeypatc
     )
     assert out_unbound["action"] == "skip"
 
-    # confirm_inbound wrote generic register copy and enqueued confirmation to outbox
+    # confirm_inbound wrote register copy on desktop, but NOTHING enqueued to WeChat outbox
     from wuxinghua_acct import store as _st
 
     with _st.closing_connect(uid) as conn:
-        rows = conn.execute("SELECT target, text FROM outbox WHERE target=?", ("五星花老板",)).fetchall()
-    assert len(rows) == 2
+        rows = conn.execute("SELECT target, text FROM outbox").fetchall()
+    assert len(rows) == 0, "微信发送封锁期间不得写入外发队列"
     reg = store.data_root(uid) / "ledger_copies" / "微信收单登记.xlsx"
     assert reg.is_file(), "确认入账后应生成微信收单登记 Mod 副本"
+    assert list(desk.glob("已入账_微信收单登记*.xlsx")) or (desk / "已入账_微信收单登记.xlsx").is_file()
     wbr = load_workbook(reg, data_only=True)
     wsr = wbr.active
     vals = [wsr.cell(wsr.max_row, c).value for c in range(1, 12)]
     wbr.close()
     assert "M001" in vals and any(isinstance(v, (int, float)) and abs(v - 800.0) < 0.01 for v in vals)
+    assert list(desk.glob("微信来件处理回执*.txt"))
     assert store.sha256_file(xp) == orig_sha
 
 
@@ -336,10 +346,12 @@ def test_video_jhw_and_yy_full_orders_edit_and_confirm(pack):
     lbl = chat("按刚才的单做标签")
     assert lbl["intent"] == "label_generate" and len([f for f in lbl["files"] if f.endswith(".png")]) == 3
     send = chat("把标签发给 文件传输助手")
-    assert send["intent"] == "label_wechat_send"
+    assert send["intent"] == "label_wechat_send_blocked"
     with store.closing_connect(uid) as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM outbox WHERE target='文件传输助手'").fetchone()[0]
-    assert cnt == 3
+    assert cnt == 0
+    desk = Path(os.environ["WUXINGHUA_DESKTOP_OUT_DIR"])
+    assert len(list(desk.glob("*.png"))) >= 3
 
 
 @pytest.mark.skipif(not HAS_DESKTOP, reason="桌面 2026.10月综合系列 测试文件不在本机")
@@ -400,6 +412,23 @@ def test_material_closed_loop_repeated_increment_and_balance(pack):
     assert c2 and "确认入账" in c2["reply"] and "写后回读一致=True" in c2["reply"]
     assert materials_svc.query_supplier(base, uid, "方鑫")["detail_balance"] == pytest.approx(bal0 + 9790.0 - 20000.0)
     assert _sha(MAT_BOOK) == src_sha
+
+
+def test_outbox_claim_blocked_even_for_existing_pending(pack):
+    from wuxinghua_acct import outbox_svc
+
+    uid = 107
+    outbox_svc.set_send_blocked(uid, False)
+    q = outbox_svc.enqueue(uid, "目标", "hi", [])
+    assert q.get("ok") is True
+    rid = q["id"]
+    outbox_svc.set_send_blocked(uid, True)
+    assert outbox_svc.is_send_blocked(uid) is True
+    assert outbox_svc.enqueue(uid, "目标", "x", []).get("blocked") is True
+    assert outbox_svc.outbox_claim(uid) is None
+    outbox_svc.set_send_blocked(uid, False)
+    claimed = outbox_svc.outbox_claim(uid)
+    assert claimed and claimed["id"] == rid
 
 
 def test_stale_session_draft_pointer_does_not_block_next_confirm(pack, tmp_path, monkeypatch):

@@ -22,7 +22,7 @@
   - 折点彩色应收汇总（《侯雪梅.xlsx》`26年回款`）：对话或 `op=discount_summary` 生成「金汉武/名品 90% 折点、不返点全额相加」Mod 副本，保留原彩色区块与预置行（不 `insert_rows` 以免错位右侧区块），另附「折点应收汇总」彩色汇总页并回读校验。
   - 材料采购应付闭环（《26年材料总表.xlsx》）：材料入库（桶×规格×单价或总额、贾总已付同记已付净结存不变）→草稿→「确认材料入账」写 Mod 材料副本；「付材料款」冲减已付/余款/结存；查供应商材料余款、`X月材料月结汇总` 导出与多次增量回读一致。原表 `2026年应付款` 月份列仅到 9 月，超出的月份金额并入小计并在备注与回复中如实注明。
   - 标签（BarTender 工作流）：从《侯雪梅.xlsx》`色漆编号` 读色漆编号↔名称映射；配比哑光默认 `1:0.5:0.2`、亮光默认 `1:0.8:0.2`，生产日期（当天或指定）、净重、检验员自动填充；单张/多张或「按刚才的单做标签」生成 87.5×60mm（1033×709px @300DPI）1:1 版式 PNG、精确页尺寸合并 PDF、BarTender Excel 数据源（`标签数据` sheet 25 列）与 XML Script。「确认打印标签」才调系统 `lp`（无 `lp`/无打印机如实报未出纸）；「把标签发给 <联系人>」经现有 outbox 发 PNG。
-  - 微信收发文件：宿主 `wechat_reception.py` 桥透传 `body.files`（`handle_wechat(..., files=...)`），只读解析发来的 `.xlsx`（自动按文件名在 Downloads/Desktop/Documents 与可配置 `wechat_inbox_dirs` 只读查找），出草稿预览→回复「确认入账」写入客户台账 Mod 副本或 Mod 收单登记簿；源 Excel sha256 校验不改动。
+  - 微信收文件（**微信发送暂时封锁**）：宿主 `wechat_reception.py` 桥透传 `body.files`（`handle_wechat(..., files=...)`），只读解析发来的 `.xlsx`（自动按文件名在 Downloads/Desktop/Documents 与可配置 `wechat_inbox_dirs` 只读查找），把解析草稿写到桌面 `~/Desktop/五星花会计输出/`（可用 `WUXINGHUA_DESKTOP_OUT_DIR` 覆盖），并在桌面 `微信来件处理回执_u<id>.txt` 留痕；确认入账后写入客户台账 Mod 副本或 Mod 收单登记簿并另复制一份到桌面（`已入账_*.xlsx`）；源 Excel sha256 校验不改动。微信外发默认封锁（KV `wechat_send_blocked` 默认 `true`，`outbox_svc.enqueue`/`outbox_claim` 均拒绝，可用 `op=set_wechat_send_blocked` 或 KV 改 `false` 临时解封）：任何「发给微信/把标签发给/确认并发给」在封锁期间都改为把文件放桌面，不发送微信消息或文件。
 
 ## 成熟组件复用与许可证
 

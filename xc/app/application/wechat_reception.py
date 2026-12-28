@@ -396,6 +396,8 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
                             out = await handle_fn(uid, contact, msg_for_bridge, history, llm)
                     else:
                         out = await handle_fn(uid, contact, message, history, llm)
+                    if out and (out.get("silent") or out.get("action") == "desktop_only"):
+                        return {"action": "skip", "reason": str(out.get("reason") or "员工包已读取处理，微信发送暂时封锁不回复")}
                     if out and out.get("queued"):
                         return {"action": "queued", "reason": "员工包已受理并写入外发队列", "queued_ids": out.get("queued_ids") or []}
                     if out and out.get("reply"):

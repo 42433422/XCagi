@@ -86,6 +86,19 @@ def run(payload: dict[str, Any] | None = None, ctx: dict[str, Any] | None = None
         base = str(payload.get("source_dir") or store.get_kv(uid, "source_dir", brain.DEFAULT_SOURCE_DIR))
         return inbound_files.handle_inbound_files(uid, base, payload.get("files") or [], str(payload.get("message") or ""))
 
+    if op == "set_wechat_send_blocked":
+        blocked = payload.get("blocked", True)
+        if isinstance(blocked, str):
+            blocked = blocked.strip().lower() not in ("false", "0", "no", "off")
+        outbox_svc.set_send_blocked(uid, bool(blocked))
+        return {
+            "ok": True,
+            "wechat_send_blocked": outbox_svc.is_send_blocked(uid),
+            "reply": "微信发送功能已暂时封锁：仅读取微信文件并把产物放桌面。"
+            if outbox_svc.is_send_blocked(uid)
+            else "微信发送功能已临时解封（恢复 outbox 外发）。",
+        }
+
     if op == "status":
         base = store.get_kv(user_id=uid, key="source_dir", default=brain.DEFAULT_SOURCE_DIR)
         conn = store.connect(uid)
@@ -97,15 +110,17 @@ def run(payload: dict[str, Any] | None = None, ctx: dict[str, Any] | None = None
             conn.close()
         tpl_reg = templates_svc.load_registry(uid)
         tpl_cnt = sum(1 for t in tpl_reg.get("templates", {}).values() if t.get("exists"))
+        send_blocked = outbox_svc.is_send_blocked(uid)
         return {
             "ok": True,
-            "reply": f"五星花定制会计 v{__version__} 运行中：源目录 {base}；产品价格观察 {n_prod:,} 条；送货单 {n_ord} 张（已确认入账 {n_conf} 张）；已验证模板 {tpl_cnt} 个；微信绑定 {store.get_kv(uid, 'wechat_bindings', []) or '（空）'}。",
+            "reply": f"五星花定制会计 v{__version__} 运行中：源目录 {base}；产品价格观察 {n_prod:,} 条；送货单 {n_ord} 张（已确认入账 {n_conf} 张）；已验证模板 {tpl_cnt} 个；微信绑定 {store.get_kv(uid, 'wechat_bindings', []) or '（空）'}；微信发送：{'暂时封锁（仅读取微信文件，产物放桌面）' if send_blocked else '已开启'}。",
             "source_dir": base,
             "products_observations": n_prod,
             "orders_total": n_ord,
             "orders_confirmed": n_conf,
             "templates_verified": tpl_cnt,
             "wechat_bindings": store.get_kv(uid, "wechat_bindings", []) or [],
+            "wechat_send_blocked": send_blocked,
             "version": __version__,
         }
 
@@ -207,32 +222,64 @@ async def handle_wechat(
     llm_caller: Any = None,
     files: Any = None,
 ) -> dict[str, Any]:
-    """处理已路由到本 Mod 的微信来信：确定性内核先算，支持收 Excel 文件解析→草稿→确认入账与发标签图，结果统一入 outbox。"""
+    """微信只读接待：发送功能暂时封锁，仅读取发来的文件在本机处理并把草稿/产物放桌面，不回复也不入外发队列。"""
     msg = str(message or "").strip()
+    base = str(store.get_kv(user_id=user_id, key="source_dir", default=brain.DEFAULT_SOURCE_DIR) or brain.DEFAULT_SOURCE_DIR)
+    desktop_files: list[str] = []
+
+    def _collect_desktop(paths: list[Any]) -> None:
+        for f in paths or []:
+            p = Path(str(f))
+            if not p.is_file():
+                continue
+            try:
+                desk = str(store.copy_to_desktop(p))
+            except OSError:
+                continue
+            if desk not in desktop_files:
+                desktop_files.append(desk)
+
     if files:
-        base = str(store.get_kv(user_id=user_id, key="source_dir", default=brain.DEFAULT_SOURCE_DIR) or brain.DEFAULT_SOURCE_DIR)
         fr = inbound_files.handle_inbound_files(user_id, base, files, msg, from_wechat=True)
         reply = str(fr.get("reply") or "已收到文件。").strip()
-        q = outbox_svc.enqueue(user_id, str(contact), reply, None, source="wuxinghua_wechat_in_file")
-        return {"ok": True, "queued": True, "action": "queued", "queued_ids": [q.get("id")], "reply": reply, "intent": "wechat_inbound_file"}
+        _collect_desktop(fr.get("desktop_files") or [])
+        _collect_desktop(fr.get("files") or [])
+        receipt = store.append_desktop_receipt(
+            user_id,
+            f"微信文件来自「{contact}」",
+            reply + ("\n桌面产物：\n" + "\n".join(desktop_files) if desktop_files else ""),
+        )
+        desktop_files.append(str(receipt))
+        return {
+            "ok": True, "queued": False, "handled": True, "silent": True, "action": "desktop_only",
+            "reply": reply, "intent": "wechat_inbound_file", "desktop_files": desktop_files,
+            "reason": "微信发送已封锁：已读取文件并把草稿/产物放桌面",
+        }
 
+    # 文字消息也只在本地确定性处理（不调用 LLM、不回复微信），产物复制到桌面并写回执
     r = brain.chat(user_id, msg, session_key=f"wechat:{contact}")
     reply = str(r.get("reply") or "").strip()
     out_files = [f for f in (r.get("files") or []) if Path(str(f)).is_file()]
-    if r.get("intent") == "label_wechat_send":
-        out_files = []
-    # 自由闲聊兜底且宿主提供异步模型时，补一次自然表达（不用于算钱/查账结论）
-    if callable(llm_caller) and r.get("intent") in ("llm_fallback", "fallback_menu") and len(msg) >= 2:
-        try:
-            better = await llm_caller(brain.SYS_FALLBACK, f"微信对方「{contact}」说：{msg}\n请简洁口语化中文回复，1~4句，涉及业务金额不确定时引导发具体查账指令。")
-            if better and str(better).strip():
-                reply = str(better).strip()
-        except Exception:
-            pass
-    if not reply:
-        reply = "已收到，我这边处理好了再回复您。"
-    q = outbox_svc.enqueue(user_id, str(contact), reply, out_files[:3], source="wuxinghua_wechat_in")
-    return {"ok": True, "queued": True, "action": "queued", "queued_ids": [q.get("id")], "reply": reply, "intent": r.get("intent"), "files": out_files}
+    if str(r.get("intent") or "").startswith("inbound_confirm"):
+        for f in out_files:
+            cand = store.desktop_output_dir() / f"已入账_{Path(str(f)).name}"
+            if cand.is_file() and str(cand) not in desktop_files:
+                desktop_files.append(str(cand))
+    else:
+        _collect_desktop(out_files)
+    if reply or desktop_files:
+        receipt = store.append_desktop_receipt(
+            user_id,
+            f"微信消息来自「{contact}」：{msg[:120]}",
+            reply + ("\n桌面产物：\n" + "\n".join(desktop_files) if desktop_files else ""),
+        )
+        desktop_files.append(str(receipt))
+    return {
+        "ok": True, "queued": False, "handled": True, "silent": True, "action": "desktop_only",
+        "reply": reply, "intent": r.get("intent") or "wechat_silent", "files": out_files,
+        "desktop_files": desktop_files,
+        "reason": "微信发送已封锁：本机已处理，未回复微信",
+    }
 
 
 def outbox_claim(user_id: int) -> dict | None:

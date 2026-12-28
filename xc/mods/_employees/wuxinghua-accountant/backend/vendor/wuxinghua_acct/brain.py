@@ -297,12 +297,19 @@ def chat(
             f"{src_note}送货单 **{conf['order_no']}**（{conf['unit']}）已确认入账：\n"
             f"· 送货单文件：{conf['dn_file']}\n"
             f"· 已追加到台账**工作副本**：《{Path(lg.get('file', conf.get('ledger_file', ''))).name}》工作表「{lg.get('sheet', conf.get('ledger_sheet'))}」第 {'、'.join(str(x) for x in (lg.get('rows') or [conf.get('ledger_rows')]))} 行（金额 {store.fmt_money(conf['total_amount'])} 元，回读一致）。\n"
-            f"· 原始桌面台账未改动（工作副本 sha256/源校验见记录）。如需要可以把这张送货单或对账单发微信，回复「把送货单发给 微信昵称」。"
+            f"· 原始桌面台账未改动（工作副本 sha256/源校验见记录）。如需另存/发给客户，回复「把送货单发给 微信昵称」（微信发送封锁期间会改为放桌面）。"
         )
         if m_confirm_send:
             tgt = m_confirm_send.group(1)
             qid = outbox_svc.enqueue(user_id, tgt, f"{conf['unit']} 送货单 {conf['order_no']}（金额 {store.fmt_money(conf['total_amount'])} 元）已确认开好，请查收。", [conf["dn_file"]], source="wuxinghua_delivery")
-            msg_out += f"\n已把送货单文件加入微信发送队列（目标「{tgt}」，队列ID {qid.get('id') or qid}），桌面微信泵按允许名单发送并回写回执。"
+            if qid.get("blocked"):
+                try:
+                    desk_dn = store.copy_to_desktop(conf["dn_file"], prefix="送货单_")
+                    msg_out += f"\n微信发送功能已暂时封锁，未发往「{tgt}」；送货单已放桌面：{desk_dn}"
+                except OSError as exc:
+                    msg_out += f"\n微信发送功能已暂时封锁，未发往「{tgt}」；复制到桌面失败：{exc}。原文件：{conf['dn_file']}"
+            else:
+                msg_out += f"\n已把送货单文件加入微信发送队列（目标「{tgt}」，队列ID {qid.get('id') or qid}），桌面微信泵按允许名单发送并回写回执。"
         sess["last_confirmed_order"] = conf["order_no"]
         return done(msg_out, "confirm_order", [conf["dn_file"], lg.get("file", "")])
 
@@ -326,6 +333,12 @@ def chat(
                 txt_out = f"{o['unit']} 送货单 {o['order_no']}，金额 {store.fmt_money(o['total_amount'])} 元"
             if f_target:
                 q = outbox_svc.enqueue(user_id, tgt, f"{txt_out}，请查收附件。", [f_target], source="wuxinghua_user_send")
+                if q.get("blocked"):
+                    try:
+                        desk_f = store.copy_to_desktop(f_target, prefix="送货单_" if "送货单" in msg else "")
+                        return done(f"微信发送功能已暂时封锁（仅读取微信文件，做好放桌面），未发往「{tgt}」。\n已把文件复制到桌面：{desk_f}\n原文件：{f_target}", "wechat_send_blocked", [str(desk_f)])
+                    except OSError as exc:
+                        return done(f"微信发送功能已暂时封锁，未发往「{tgt}」；复制到桌面失败：{exc}。原文件：{f_target}", "wechat_send_blocked", [f_target])
                 return done(f"已按您的指令把文件加入微信外发队列（队列ID {q.get('id')}，目标：{tgt}）：\n{f_target}\n桌面微信接收泵每 2 秒拉取一次，发送结果与回执会写回 Mod（发「微信回执」可查最新状态；若提示目标不在名单，请先把「{tgt}」加入桌面微信允许名单 wechat-allowlist.json）。", "wechat_send", [f_target])
 
     # 6) payment registration (non-query)
@@ -537,7 +550,7 @@ def _help_text() -> str:
         "· 确认入台账：确认入账 / 确认并发给 文件传输助手（写入客户台账工作副本，原表 sha256 不变）\n"
         "· 出对账单：给宗南出一份截至 2026 年 9 月底的对账单（出 Word+Excel）\n"
         "· 记收款：宗南微信转了 3000（记入 Mod 收款流水与 AI收款登记表）\n"
-        "· 发文件到微信：把送货单发给 文件传输助手 / 微信回执\n"
+        "· 发文件：把送货单发给 文件传输助手 / 微信回执（微信发送暂时封锁时改为把文件放桌面）\n"
         "· 导入源目录：/导入 /Users/a4243342/Desktop/2026.10月综合系列\n"
         "· 设置源目录：/设置源目录 <绝对路径>\n"
         "· 微信绑定（默认空名单，绝不抢校园/客服消息）：绑定微信 昵称、解绑微信 昵称、微信状态\n"

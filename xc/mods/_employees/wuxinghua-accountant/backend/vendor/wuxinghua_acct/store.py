@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -136,6 +137,35 @@ def data_root(user_id: int | str) -> Path:
     base = os.environ.get("XCAGI_DATA_DIR") or os.path.join(str(Path.home()), ".xcagi", "data")
     p = Path(base) / "wuxinghua-accountant" / f"u_{int(user_id)}"
     p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def desktop_output_dir() -> Path:
+    """员工处理微信文件后的产物目录（默认桌面「五星花会计输出」，测试用 WUXINGHUA_DESKTOP_OUT_DIR 覆盖）。"""
+    override = os.environ.get("WUXINGHUA_DESKTOP_OUT_DIR")
+    base = Path(override).expanduser() if override else Path.home() / "Desktop" / "五星花会计输出"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def copy_to_desktop(src: str | Path, prefix: str = "") -> Path:
+    src_p = Path(src)
+    out_dir = desktop_output_dir()
+    dst = out_dir / f"{prefix}{src_p.name}"
+    if dst.resolve() != src_p.resolve():
+        shutil.copy2(src_p, dst)
+    return dst
+
+
+def append_desktop_receipt(user_id: int, title: str, text: str = "") -> Path:
+    """微信发送封锁期间，把来件处理结果追加写入桌面回执文本，便于本机查看。"""
+    p = desktop_output_dir() / f"微信来件处理回执_u{int(user_id)}.txt"
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with p.open("a", encoding="utf-8") as f:
+        f.write(f"[{stamp}] {title}\n")
+        if text:
+            f.write(str(text) + "\n")
+        f.write("\n")
     return p
 
 

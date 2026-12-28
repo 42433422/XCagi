@@ -12,6 +12,20 @@ from . import store
 MAX_ATTEMPTS = 3
 STALE_SENDING_SEC = 150.0
 RETRY_COOLDOWN_SEC = 20.0
+SEND_BLOCKED_KEY = "wechat_send_blocked"
+SEND_BLOCKED_MSG = "微信发送功能已暂时封锁：仅读取微信文件并把做好产物放桌面，不发送任何微信消息或文件。"
+
+
+def is_send_blocked(user_id: int) -> bool:
+    """该员工微信外发开关：KV 未显式设为 False 时一律封锁。"""
+    val = store.get_kv(user_id, SEND_BLOCKED_KEY, True)
+    if isinstance(val, str):
+        return val.strip().lower() not in ("false", "0", "no", "off")
+    return bool(val)
+
+
+def set_send_blocked(user_id: int, blocked: bool = True) -> None:
+    store.set_kv(user_id, SEND_BLOCKED_KEY, bool(blocked))
 
 
 def _clean_files(files: list[str] | None) -> list[str]:
@@ -66,6 +80,8 @@ def enqueue(
     t = str(target or "").strip()
     if not t:
         return {"ok": False, "error": "缺少外发目标联系人"}
+    if is_send_blocked(user_id):
+        return {"ok": False, "blocked": True, "error": SEND_BLOCKED_MSG, "files": []}
     clean_files = _clean_files(files)
     item_id = uuid.uuid4().hex[:16]
     ts = store.now()
@@ -87,6 +103,8 @@ def outbox_owns(user_id: int, item_id: str) -> bool:
 
 
 def outbox_claim(user_id: int) -> dict | None:
+    if is_send_blocked(user_id):
+        return None
     with store._LOCK:
         conn = store.connect(user_id)
         try:
@@ -161,6 +179,7 @@ def outbox_status(user_id: int, limit: int = 20) -> dict[str, Any]:
         ).fetchall()
     return {
         "ok": True,
+        "send_blocked": is_send_blocked(user_id),
         "counts": counts,
         "recent": [
             {
@@ -179,6 +198,8 @@ def outbox_status(user_id: int, limit: int = 20) -> dict[str, Any]:
 
 
 def retry_failed(user_id: int, item_ids: list[str] | None = None) -> dict[str, Any]:
+    if is_send_blocked(user_id):
+        return {"ok": False, "blocked": True, "error": SEND_BLOCKED_MSG, "queued_ids": []}
     now = store.now()
     ids = []
     with store.closing_connect(user_id) as conn:

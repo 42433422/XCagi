@@ -581,6 +581,7 @@ def create_delivery(
         store.set_kv(user_id, f"last_order:{unit}", order_no)
 
     queued = None
+    desktop_file = ""
     if to_target and confirm:
         text = (
             f"{buyer_name or unit}您好，送货单 {order_no}（{order_date}）已开好，"
@@ -588,6 +589,11 @@ def create_delivery(
             f"（大写：{render['rmb_upper']}），请查收附件核对。"
         )
         queued = outbox_svc.enqueue(user_id, to_target, text, [str(out_path)], source="wuxinghua_delivery")
+        if queued and queued.get("blocked"):
+            try:
+                desktop_file = str(store.copy_to_desktop(out_path, prefix="送货单_"))
+            except OSError:
+                desktop_file = ""
 
     return {
         "ok": True, "order_no": order_no, "request_id": rid, "unit": unit, "buyer": buyer_name,
@@ -596,6 +602,7 @@ def create_delivery(
         "items": items, "total_qty": render["total_qty"], "total_kg": render["total_kg"],
         "total_amount": render["total_amount"], "rmb_upper": render["rmb_upper"],
         "dn_readback_verified": render["readback_verified"], "ledger": ledger_res, "queued": queued,
+        "desktop_file": desktop_file,
     }
 
 
