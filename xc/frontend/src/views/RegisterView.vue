@@ -6,10 +6,13 @@ import { authApi } from '@/api/auth'
 import ConnectionRecovery from '@/components/login/ConnectionRecovery.vue'
 import { markEnterpriseSessionValid } from '@/utils/authSessionCache'
 import { isAdminConsoleSpa } from '@/utils/adminConsoleUrl'
+import { fetchProductSku } from '@/utils/productSku'
+import { marketRegisterUrl } from '@/constants/loginBranding'
 
 const route = useRoute()
 const router = useRouter()
 const admin = isAdminConsoleSpa()
+const productSku = ref<string | null>(null)
 
 const email = ref('')
 const code = ref('')
@@ -37,8 +40,12 @@ const redirectTarget = computed(() => {
   return target.startsWith('/') && !target.startsWith('//') ? target : '/'
 })
 
-onMounted(() => {
-  if (admin) void router.replace({ name: 'login', query: route.query })
+onMounted(async () => {
+  if (admin) {
+    void router.replace({ name: 'login', query: route.query })
+    return
+  }
+  productSku.value = await fetchProductSku()
 })
 
 onBeforeUnmount(() => {
@@ -85,7 +92,7 @@ function startCooldown(sec: number) {
 }
 
 async function sendCode() {
-  if (sending.value || loading.value || cooldown.value > 0) return
+  if (!productSku.value || productSku.value === 'personal' || sending.value || loading.value || cooldown.value > 0) return
   if (!emailValid.value) {
     errorMessage.value = '请先填写有效的邮箱地址'
     return
@@ -106,7 +113,7 @@ async function sendCode() {
 }
 
 async function submitRegister() {
-  if (loading.value) return
+  if (!productSku.value || productSku.value === 'personal' || loading.value) return
   if (!emailValid.value) {
     errorMessage.value = '请填写有效的邮箱地址'
     return
@@ -161,7 +168,12 @@ async function submitRegister() {
       <router-link class="login-register-corner" :to="loginBackRoute">返回登录</router-link>
       <h1 id="register-title" class="login-heading">邮箱注册</h1>
 
-      <template v-if="!registered">
+      <p v-if="productSku === null" class="page-hint" role="status">正在确认当前产品版本…</p>
+      <template v-else-if="productSku === 'personal'">
+        <p class="page-hint">个人账号请在 XCAGI 市场注册。本地账号仍需使用本部署已开通的登录方式。</p>
+        <a class="login-submit purchase-link" :href="marketRegisterUrl()" target="_blank" rel="noopener noreferrer">前往市场注册</a>
+      </template>
+      <template v-else-if="!registered">
         <p class="page-hint">验证邮箱后即可创建 XCAGI 账号。请检查收件箱和垃圾邮件，验证码 5 分钟内有效。</p>
         <form class="login-form" novalidate @submit.prevent="submitRegister">
           <div class="login-field-line code-row">

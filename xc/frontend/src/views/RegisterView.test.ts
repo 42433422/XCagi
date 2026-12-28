@@ -2,13 +2,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
-const { isAdminConsoleSpa, sendRegisterCode, register, markEnterpriseSessionValid } = vi.hoisted(() => ({
+const { isAdminConsoleSpa, sendRegisterCode, register, markEnterpriseSessionValid, fetchProductSku } = vi.hoisted(() => ({
   isAdminConsoleSpa: vi.fn(),
   sendRegisterCode: vi.fn(),
   register: vi.fn(),
   markEnterpriseSessionValid: vi.fn(),
+  fetchProductSku: vi.fn(),
 }))
 
+vi.mock('@/utils/productSku', () => ({ fetchProductSku }))
 vi.mock('@/utils/adminConsoleUrl', () => ({ isAdminConsoleSpa }))
 vi.mock('@/api/auth', () => ({ authApi: { sendRegisterCode, register } }))
 vi.mock('@/utils/authSessionCache', () => ({ markEnterpriseSessionValid }))
@@ -36,6 +38,7 @@ async function mountView(initial = '/login/register') {
   await router.push(initial)
   await router.isReady()
   const wrapper = mount(RegisterView, { global: { plugins: [router] } })
+  await flushPromises()
   return { wrapper, router }
 }
 
@@ -45,6 +48,16 @@ describe('RegisterView', () => {
     sendRegisterCode.mockReset().mockResolvedValue({ message: '验证码已发送' })
     register.mockReset()
     markEnterpriseSessionValid.mockReset()
+    fetchProductSku.mockReset().mockResolvedValue('enterprise')
+  })
+
+  it('personal direct registration uses the existing market route without sending a local code', async () => {
+    fetchProductSku.mockResolvedValueOnce('personal')
+    const { wrapper } = await mountView()
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.get('a[href="https://xiu-ci.com/market/register?source=xcagi-desktop"]').exists()).toBe(true)
+    expect(sendRegisterCode).not.toHaveBeenCalled()
+    expect(register).not.toHaveBeenCalled()
   })
 
   it('redirects admin console to login instead of offering sign-up', async () => {

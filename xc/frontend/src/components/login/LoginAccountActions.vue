@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { useRoute } from 'vue-router'
+import { marketRegisterUrl } from '@/constants/loginBranding'
+
+const props = defineProps<{ productSku?: string }>()
 
 const route = useRoute()
 </script>
 
 <template>
-  <router-link class="login-account-actions login-account-action" :to="{ path: '/login/register', query: route.query }">
+  <a v-if="props.productSku === 'personal'" class="login-account-actions login-account-action" :href="marketRegisterUrl()" target="_blank" rel="noopener noreferrer">{{ $t('login.register') }}</a>
+  <router-link v-else class="login-account-actions login-account-action" :to="{ path: '/login/register', query: route.query }">
     {{ $t('login.register') }}
   </router-link>
 </template>

@@ -147,7 +147,7 @@ onUnmounted(() => {
 
     <!-- 右侧登录区 -->
     <section class="login-panel" aria-labelledby="login-heading" aria-describedby="login-data-processing-notice">
-      <LoginAccountActions v-if="!isAdminConsoleSpa()" />
+      <LoginAccountActions v-if="!isAdminConsoleSpa()" :product-sku="productSku" />
 
       <div class="login-panel-inner">
         <h1 id="login-heading" class="login-heading">{{ loginHeading }}</h1>
