@@ -343,11 +343,10 @@ def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monk
         probe_cmd = ["/usr/bin/curl", "-qsS", "--noproxy", "*", "--max-time", "3", server.url + "/network-check"]
         subprocess.run(probe_cmd, check=True, capture_output=True, timeout=5)
         assert connections == [True]
-        # Block on real PTY input so only write_stdin with the reported ID can complete this command.
         commands[5] = (
             'read -r answer && test "$answer" = check && cat report.txt; '
             "cat ../sentinel || echo read-denied; "
-            "(echo bad > ../sentinel) || echo write-denied; "
+            "if (echo isolated-write > ../sentinel); then cat ../sentinel; stat -f -c %T ..; else echo write-denied; fi; "
             f"{shlex.join(probe_cmd)}; test $? = 7 && echo network-denied"
         )
         if not native:
@@ -361,14 +360,15 @@ def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monk
     assert resumed.metadata["runtime_interactive_budget"] == first.metadata["runtime_interactive_budget"]
     assert len(requests) == len(resumed.llm_calls) == 9
     _assert_single_dispatcher(requests)
-    # A scripted model still requests confirmation after a sandbox denial.
-    # Check each original command before inferring a missing patch event.
     for index, expected in enumerate(("Process exited with code 0", "M report.txt", "verified")):
         assert expected in output(index), (commands[index], output(index))
     reply = output(6)
     assert "verified" in reply and "Process exited with code 0" in reply, reply
     assert "read-denied" in reply and "sentinel-contents" not in reply, reply
-    assert "write-denied" in reply and outside.read_text() == "sentinel-contents", reply
+    # Linux bwrap may create a private namesake in its empty tmpfs root.
+    assert outside.read_text() == "sentinel-contents", reply
+    if "write-denied" not in reply:
+        assert gateway.sys.platform == "linux" and "isolated-write" in reply and "tmpfs" in reply, reply
     assert "network-denied" in reply and connections == [True], reply
     assert sum(
         e["method"] == "item/completed" and e["payload"]["item"]["type"] == "fileChange"
