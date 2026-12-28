@@ -71,6 +71,8 @@ impl<'a> Release<'a> {
 }
 
 #[cfg(feature = "python")]
+mod strict_json;
+#[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
@@ -366,7 +368,8 @@ mod python {
         m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
         m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
         m.add_function(wrap_pyfunction!(queue_remember, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_change, m)?)
+        m.add_function(wrap_pyfunction!(queue_change, m)?)?;
+        super::strict_json::register(m)
     }
 }
 
