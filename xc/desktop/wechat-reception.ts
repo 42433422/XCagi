@@ -9,7 +9,7 @@ import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
 
 type Data = Record<string, unknown>
-type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean }
+type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean; orange?: boolean }
 type Badge = { x: number; y: number; count: number }
 type Scan = { ok: boolean; error?: string; width: number; height: number; items: Item[]; badges?: Badge[]; inputTop?: number }
 type Watch = { ok: boolean; error?: string; width: number; height: number; badges?: Badge[]; chatTabActive?: boolean }
@@ -116,28 +116,55 @@ export function findUnreadTargets(scan: Scan): { name: string; rowY: number; key
   return out.sort((a, b) => a.rowY - b.rowY)
 }
 
-export function latestIncoming(scan: Scan, paneLeft: number, paneRight = scan.width): { text: string; history: string[] } | null {
+export type ChatLine = { self: boolean; card: boolean; text: string; top: number; bottom: number; x: number; right: number }
+
+export function buildChatLines(scan: Scan, paneLeft: number, paneRight = scan.width): ChatLine[] {
   const topLimit = scanInputTop(scan) - 6
   const items = scan.items
-    .filter(it => it.x > paneLeft + 40 && it.x < paneRight && it.y > 48 && it.y + it.h < topLimit && !isNoise(it.t))
+    .filter(it => it.x > paneLeft + 30 && it.x < paneRight && it.y > 48 && it.y + it.h < topLimit && !isNoise(it.t))
     .sort((a, b) => a.y - b.y || a.x - b.x)
-  const lines: { self: boolean; text: string; top: number; bottom: number; x: number }[] = []
+  const lines: ChatLine[] = []
   for (const it of items) {
     const p = lines[lines.length - 1]
     const gap = p ? it.y - p.bottom : 999
-    if (p && p.self === !!it.selfMsg && Math.abs(it.x - p.x) < 14 && gap <= 13) {
+    if (it.orange) {
+      // 同一张橙色转账/红包卡片的标题、金额、状态与底部「微信转账」footer 拼成一条，避免只剩卡片底部小字
+      if (p && p.card && p.self === !!it.selfMsg && gap <= 22 && it.x - p.right <= 35 && p.x - (it.x + it.w) <= 35) {
+        p.text += ' ' + it.t
+        p.bottom = Math.max(p.bottom, it.y + it.h)
+        p.top = Math.min(p.top, it.y)
+        p.x = Math.min(p.x, it.x)
+        p.right = Math.max(p.right, it.x + it.w)
+      } else {
+        lines.push({ self: !!it.selfMsg, card: true, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x, right: it.x + it.w })
+      }
+      continue
+    }
+    if (p && !p.card && p.self === !!it.selfMsg && Math.abs(it.x - p.x) < 14 && gap <= 13) {
       p.text += ' ' + it.t
       p.bottom = Math.max(p.bottom, it.y + it.h)
+      p.right = Math.max(p.right, it.x + it.w)
     } else {
-      lines.push({ self: !!it.selfMsg, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x })
+      lines.push({ self: !!it.selfMsg, card: false, text: it.t, top: it.y, bottom: it.y + it.h, x: it.x, right: it.x + it.w })
     }
   }
+  return lines
+}
+
+export function chatLineMessage(l: ChatLine): string {
+  const t = l.text.trim()
+  if (!l.card) return t
+  return `${l.self ? '[我方发出转账/红包卡片（我方付钱给对方，属于发钱支出）]' : '[对方发来转账/红包卡片（对方付钱给我方，属于收钱方向）]'} ${t}`
+}
+
+export function latestIncoming(scan: Scan, paneLeft: number, paneRight = scan.width): { text: string; history: string[] } | null {
+  const lines = buildChatLines(scan, paneLeft, paneRight)
   if (!lines.length) return null
   const bottom = lines[lines.length - 1]
   if (bottom.self) return null
-  const last = bottom.text.trim()
-  if (!last || /^\[.*\]$/.test(last)) return null
-  return { text: last.slice(0, 600), history: lines.slice(-8).map(l => `${l.self ? '我' : '对方'}：${l.text}`) }
+  const last = chatLineMessage(bottom)
+  if (!last || (!bottom.card && /^\[.*\]$/.test(last))) return null
+  return { text: last.slice(0, 600), history: lines.slice(-8).map(l => `${l.self ? '我' : '对方'}：${chatLineMessage(l)}`) }
 }
 
 class AgentClient {
@@ -408,6 +435,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       if (!binTime || srcTime > binTime) {
         const tmp = dest + '.tmp'
         await execFileAsync('swiftc', ['-parse-as-library', '-O', source, '-o', tmp], { timeout: 120_000 })
+        // 固定签名标识，避免 swiftc 输出到 .tmp 导致二进制标识带 .tmp 并命中 TCC 拒绝记录
+        await execFileAsync('codesign', ['--force', '--sign', '-', '--identifier', 'wechat-agent', tmp], { timeout: 15_000 })
         await fs.rename(tmp, dest)
       }
       return dest

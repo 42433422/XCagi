@@ -9,7 +9,8 @@ struct BoxItem: Encodable {
     let y: Double
     let w: Double
     let h: Double
-    let selfMsg: Bool
+    var selfMsg: Bool
+    var orange: Bool = false
 }
 
 struct Badge: Encodable {
@@ -377,6 +378,83 @@ func greenRatio(_ cg: CGImage, x: Double, y: Double, w: Double, h: Double, scale
     return total > 0 ? Double(green) / Double(total) : 0
 }
 
+func isOrangePixel(_ r: Int, _ g: Int, _ b: Int) -> Bool {
+    // 微信转账/红包橙色卡片（深色底约 176,96,46；浅色底为亮橙或浅杏橙），排除白/灰气泡与米色背景
+    return r >= 150 && (r - b) >= 45 && (r - g) >= 20 && (g - b) >= 10
+}
+
+func orangeRatio(_ cg: CGImage, x: Double, y: Double, w: Double, h: Double, scale: Double) -> Double {
+    guard let data = cg.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else { return 0 }
+    let bpp = cg.bitsPerPixel / 8
+    let bgra = cg.bitmapInfo.contains(.byteOrder32Little)
+    let ri = bgra ? 2 : 0, bi = bgra ? 0 : 2
+    let bpr = cg.bytesPerRow
+    let x0 = max(0, Int(x * scale)), x1 = min(cg.width, Int((x + w) * scale))
+    let y0 = max(0, Int(y * scale)), y1 = min(cg.height, Int((y + h) * scale))
+    var total = 0, hit = 0
+    var yy = y0
+    while yy < y1 {
+        var xx = x0
+        while xx < x1 {
+            total += 1
+            let off = yy * bpr + xx * bpp
+            if isOrangePixel(Int(ptr[off + ri]), Int(ptr[off + 1]), Int(ptr[off + bi])) { hit += 1 }
+            xx += 2
+        }
+        yy += 2
+    }
+    return total > 0 ? Double(hit) / Double(total) : 0
+}
+
+/// 沿文字框中线向左右扩展橙色卡片底色边界（允许字形造成的窄间断，遇宽间断停止），还原完整卡片左右边缘。
+func orangeCardEdges(_ cg: CGImage, pointW: Double, x: Double, y: Double, w: Double, h: Double) -> (Double, Double) {
+    let scale = Double(cg.width) / max(1, pointW)
+    let yc = (y + h / 2)
+    func isBg(_ px: Int) -> Bool {
+        var hits = 0
+        for dy in [-3.0, 0.0, 3.0] {
+            for dx in [-1.0, 0.0, 1.0] {
+                let (r, g, b) = pixelRGB(cg, Int((Double(px) + dx) * scale), Int((yc + dy) * scale))
+                if isOrangePixel(r, g, b) { hits += 1 }
+            }
+        }
+        return hits >= 5
+    }
+    var xl = x
+    var gap = 0.0
+    while xl > 0 {
+        if isBg(Int(xl)) { gap = 0 } else { gap += 1; if gap > 12 { break } }
+        xl -= 1
+    }
+    var xr = x + w
+    gap = 0
+    while xr < pointW {
+        if isBg(Int(xr)) { gap = 0 } else { gap += 1; if gap > 12 { break } }
+        xr += 1
+    }
+    return (xl + gap, xr - gap)
+}
+
+/// 聊天输入框左右边界（点坐标）：优先沿 inputTop 水平边框线取主覆盖区间，取不到时按 pane 内缩估算。
+func chatInputSpan(_ cg: CGImage, pointW: Double, pointH: Double, inputTop: Double, paneLeft: Double, paneRight: Double) -> (Double, Double) {
+    let scale = Double(cg.width) / max(1, pointW)
+    var xs: [Double] = []
+    for dy in [-1.0, 0.0, 1.0] {
+        var x = max(0, min(pointW - 2, paneLeft + 20))
+        let xEnd = min(pointW - 2, min(paneRight, paneLeft + 620))
+        while x < xEnd {
+            let (r, g, b) = pixelRGB(cg, Int(x * scale), Int((inputTop + dy) * scale))
+            let br = (r + g + b) / 3
+            if br >= 34 && br <= 75 { xs.append(x) }
+            x += 1
+        }
+    }
+    if xs.count >= 150, let lo = xs.min(), let hi = xs.max(), hi - lo >= 180 {
+        return (lo, hi)
+    }
+    return (min(pointW - 2, paneLeft + 56), max(0, min(pointW - 1, min(paneRight, paneLeft + 470))))
+}
+
 func ocrItems(_ cg: CGImage, pointW: Double, offsetX: Double = 0, offsetY: Double = 0, withSelf: Bool = true) -> [BoxItem] {
     let req = VNRecognizeTextRequest()
     req.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -398,7 +476,8 @@ func ocrItems(_ cg: CGImage, pointW: Double, offsetX: Double = 0, offsetY: Doubl
         let sw = (iw * 10).rounded() / 10
         let sh = (ih * 10).rounded() / 10
         let isSelf = withSelf && sy > 50 && greenRatio(cg, x: ix, y: iy, w: iw, h: ih, scale: scale) > 0.12
-        items.append(BoxItem(t: cand.string, x: sx, y: sy, w: sw, h: sh, selfMsg: isSelf))
+        let isOrange = withSelf && sy > 50 && orangeRatio(cg, x: ix, y: iy, w: iw, h: ih, scale: scale) > 0.35
+        items.append(BoxItem(t: cand.string, x: sx, y: sy, w: sw, h: sh, selfMsg: isSelf, orange: isOrange))
     }
     return items
 }
@@ -1033,14 +1112,22 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
                     .write(to: URL(fileURLWithPath: args[1]))
             }
             let pointW = rect?.width ?? frame.width
-            let items = ocrItems(cg, pointW: pointW, offsetX: cropX, offsetY: 0, withSelf: true)
-            let itemsObj = (try JSONSerialization.jsonObject(with: JSONEncoder().encode(items))) as? [[String: Any]] ?? []
-            var dict: [String: Any] = ["ok": true, "window": windowDict(frame), "width": frame.width, "height": frame.height, "items": itemsObj]
+            var items = ocrItems(cg, pointW: pointW, offsetX: cropX, offsetY: 0, withSelf: true)
+            var dict: [String: Any] = ["ok": true, "window": windowDict(frame), "width": frame.width, "height": frame.height]
             if cropX <= 1 {
                 let pl = args.count >= 3 ? (Double(args[2]) ?? 430) : 430.0
                 let pr = args.count >= 4 ? (Double(args[3]) ?? min(frame.width - 20, pl + 420)) : min(frame.width - 20, 845)
-                dict["inputTop"] = inputTopPoints(cg, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr)
+                let top = inputTopPoints(cg, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr)
+                dict["inputTop"] = top
+                // 橙色转账/红包卡片不靠绿色判方向：按卡片在输入框内的左右留白判定（靠左=对方发来，靠右=我方发出）
+                let (inputL, inputR) = chatInputSpan(cg, pointW: frame.width, pointH: frame.height, inputTop: top, paneLeft: pl, paneRight: pr)
+                for i in items.indices where items[i].orange {
+                    let (cl, cr) = orangeCardEdges(cg, pointW: pointW, x: items[i].x, y: items[i].y, w: items[i].w, h: items[i].h)
+                    items[i].selfMsg = (cl - inputL) > (inputR - cr)
+                }
             }
+            let itemsObj = (try JSONSerialization.jsonObject(with: JSONEncoder().encode(items))) as? [[String: Any]] ?? []
+            dict["items"] = itemsObj
             if cropX <= 1 {
                 let badges = findBadges(cg: cg, pointW: frame.width, pointH: frame.height, scale: Double(cg.width) / max(1, frame.width))
                 let bdata = try JSONEncoder().encode(badges)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -322,6 +323,8 @@ async def handle_wechat_turn(
     brief = _state_brief(user_id)
     hist_txt = _format_history(user_id, contact, screen_history)
     sys_prompt = pack_system_prompt()
+    me = store.parse_money_event(message, role=role)
+    money_block = store.money_prompt_block(me, contact) if me else ""
 
     if role == "client":
         task_prompt = (
@@ -361,6 +364,8 @@ async def handle_wechat_turn(
             '若本轮 send_files_to_boss 非空（本轮会随消息一起发文件给老板），reply 里说“发您了/给您发过去”，不要矛盾地说“已经发过了”。\n'
             "只输出纯 JSON 对象，不要加 ```json 代码块围栏，也不要输出任何 JSON 以外的说明文字。"
         )
+    if money_block:
+        task_prompt += "\n\n" + money_block
 
     def _clean_reply_candidate(raw: Any) -> dict[str, Any] | None:
         s = str(raw or "").strip()
@@ -399,6 +404,7 @@ async def handle_wechat_turn(
         store.record_note(user_id, contact, f"AI处理异常（已拦截不外发标签内容）：{last_err or '返回为空'}")
         return {"queued": False, "reason": f"校园业务员模型处理未完成：{last_err[:80]}", "llm_error": True}
 
+    data, money_report = store.guard_money_decision(data, me, contact, role, message)
     store.record_incoming(user_id, contact, message)
 
     if data.get("remember"):
@@ -426,7 +432,13 @@ async def handle_wechat_turn(
             if r.get("id"):
                 queued.append(r["id"])
         b_report = str(data.get("boss_report") or "").strip()
-        if b_report and len(b_report) >= 6 and not store.get_notified(user_id, "last_client_boss_report", 600):
+        if money_report:
+            mkey = "money_boss_report:" + hashlib.sha1(money_report.encode("utf-8")).hexdigest()[:16]
+            if not store.get_notified(user_id, mkey, 3600):
+                rb = store.enqueue_outbox(user_id, boss_target, f"【校园业务员资金核对】{money_report}", [], source="wechat_money_boss_report")
+                if rb.get("ok") and not rb.get("deduped"):
+                    store.mark_notified(user_id, mkey, time.time())
+        elif b_report and len(b_report) >= 6 and not store.get_notified(user_id, "last_client_boss_report", 600):
             rb = store.enqueue_outbox(user_id, boss_target, f"【校园业务员汇报】客户{client_target}进展：{b_report}", [], source="wechat_boss_report")
             if rb.get("ok") and not rb.get("deduped"):
                 store.mark_notified(user_id, "last_client_boss_report", time.time())

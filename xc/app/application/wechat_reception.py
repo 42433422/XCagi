@@ -215,6 +215,8 @@ def build_wechat_prompt(contact: str, message: str, history: list[str], is_group
         f"{history_block}对方最新发来：{message[:_MAX_MESSAGE]}\n\n"
         "请用自然、真诚的中文口语直接回复对方（1到3句，不要Markdown、不要代码块、不要解释你是模型，"
         "只输出要发给对方的那句话）。这里只做聊天对话，不要执行电脑操作，也不要调用有副作用的工具。"
+        "涉及转账/红包/收付款时严格区分对方付给我们（收钱）与我们付给对方（发钱），只说上下文和最新消息里明确出现的金额与状态，"
+        "没有明确写「已收款/已到账」时绝不可声称钱已到账。"
     )
 
 

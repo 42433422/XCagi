@@ -315,3 +315,111 @@ def test_tool_markup_never_leaks_and_strict_retry(mod, monkeypatch):
     assert res["queued"] is True and calls["n"] == 2
     assert sent and sent[0][1] == "PDF版发你了，直接点开就能看。"
     assert "<tool_call>" not in sent[0][1] and "/Users/" not in sent[0][1]
+
+
+def test_money_event_direction_and_state_parsing(mod):
+    st = mod.store
+    inc_recv = st.parse_money_event("[对方发来转账/红包卡片（对方付钱给我方，属于收钱方向）] ¥100.00 已收款 微信转账")
+    assert inc_recv["direction"] == "receive" and inc_recv["amount"] == "¥100.00" and inc_recv["state"] == "received" and inc_recv["is_card"]
+
+    # 我方发出的转账卡片即使显示「已收款」也是对方收了我方的钱（发钱），绝不能当成收钱
+    out_pay = st.parse_money_event("[我方发出转账/红包卡片（我方付钱给对方，属于发钱支出）] ¥100.00 已收款 微信转账")
+    assert out_pay["direction"] == "pay" and out_pay["state"] == "received"
+    assert "对方已收款" in st.money_state_label("pay", "received")
+
+    pend = st.parse_money_event("[对方发来转账/红包卡片] ¥88.00 待收款 微信转账")
+    assert pend["state"] == "pending"
+
+    bare = st.parse_money_event("微信转账")
+    assert bare["direction"] == "receive" and bare["amount"] == "" and bare["state"] == "unknown"
+
+    claim = st.parse_money_event("我已经转给你了，查一下", role="client")
+    assert claim["direction"] == "receive_claim" and claim["is_card"] is False
+
+    refund = st.parse_money_event("这个不要了，把钱退给我", role="client")
+    assert refund["direction"] == "pay_request"
+
+    assert st.parse_money_event("今天天气不错", role="client") is None
+    # 否定语境不判为虚假到账断言
+    assert st.claims_unverified_receipt("目前还未到账，需要老板点收款") is False
+    assert st.claims_unverified_receipt("收到，100已到账") is True
+    assert st.claims_unverified_receipt("已经转给你了") is True
+
+
+def test_money_guard_blocks_hallucinated_amount_and_status(mod):
+    st = mod.store
+    # 复现 16:52 现场：OCR 只给出「微信转账」，模型瞎编「100已到账」与「已确认收款」事实
+    me = st.parse_money_event("微信转账")
+    fake = {
+        "reply": "收到，100已到账。报告PDF发你了。",
+        "boss_report": "变树已付100元并确认收款。",
+        "remember": ["变树已支付100元，已收款确认"],
+    }
+    out, report = st.guard_money_decision(dict(fake), me, "变树", "client", "微信转账")
+    assert not st.claims_unverified_receipt(out["reply"]) and "100" not in out["reply"]
+    assert all("100元" not in m and "已确认" not in m for m in out["remember"])
+    assert any("金额=未识别" in m and "资金OCR记录" in m for m in out["remember"])
+    assert "对方付给我方（收钱）" in report and "未识别到" in report
+
+    # 状态 pending 时模型谎称已收款会被替换，金额 200 与真实 88 不符也会被替换
+    me_p = st.parse_money_event("[对方发来转账/红包卡片] ¥88.00 待收款 微信转账")
+    out_p, rep_p = st.guard_money_decision({"reply": "收到，200元已到账", "remember": ["客户付了200元"]}, me_p, "变树", "client", "¥88.00 待收款")
+    assert "¥88.00" in out_p["reply"] and "尚未到账" in out_p["reply"]
+    assert all("200" not in m for m in out_p["remember"]) and "¥88.00" in rep_p
+
+    # 卡片明确显示 ¥100.00 已收款且方向为对方付给我方：真实金额的自然确认可保留；写错金额仍拦截
+    me_ok = st.parse_money_event("[对方发来转账/红包卡片] ¥100.00 已收款 微信转账")
+    out_ok, _ = st.guard_money_decision({"reply": "收到啦，100元已到账，谢谢！"}, me_ok, "变树", "client", "¥100.00 已收款")
+    assert out_ok["reply"] == "收到啦，100元已到账，谢谢！"
+    out_bad, _ = st.guard_money_decision({"reply": "收到，200元已到账"}, me_ok, "变树", "client", "¥100.00 已收款")
+    assert "¥100.00" in out_bad["reply"] and "200" not in out_bad["reply"]
+
+    # 老板要求给客户退款（发钱）：模型对客户谎称「已经转给你了」一律拦截
+    me_ref = st.parse_money_event("给变树退100元", role="boss")
+    assert me_ref["direction"] == "pay_request"
+    out_ref, _ = st.guard_money_decision(
+        {"reply": "好的老板", "send_client": {"text": "已经转给你了，100元查收", "send_files": []}},
+        me_ref, "泷", "boss", "给变树退100元",
+    )
+    assert "已经转给你" not in out_ref["send_client"]["text"] and "本人" in out_ref["send_client"]["text"]
+
+
+def test_money_event_bypasses_chat_report_throttle_and_sends_truth(mod):
+    st = mod.store
+    # 先用一条普通闲聊触发老板汇报，占用 last_client_boss_report 10 分钟节流窗口
+    async def chat_llm(sys_prompt, user_prompt):
+        return '{"reply":"PDF在上面","boss_report":"客户又问了一次PDF，进展正常，无异常。"}'
+
+    asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", "PDF在吗", [], chat_llm))
+    while True:
+        it = mod.outbox_claim(7)
+        if not it:
+            break
+        mod.outbox_ack(7, it["id"], True, "ok", "")
+
+    # 紧接着客户发来待收款转账卡片，LLM 仍试图幻觉「已到账」
+    async def pay_llm(sys_prompt, user_prompt):
+        assert "资金事件客观识别" in user_prompt and "待收款" in user_prompt
+        return '{"reply":"收到，88元已到账！","boss_report":"变树88元已到账","remember":["变树已付88元"]}'
+
+    msg = "[对方发来转账/红包卡片（对方付钱给我方，属于收钱方向）] ¥88.00 待收款 微信转账"
+    res = asyncio.run(mod.brain.handle_wechat_turn(7, "变树", "client", msg, [], pay_llm))
+    assert res["queued"] is True
+
+    client_texts, boss_texts = [], []
+    while True:
+        it = mod.outbox_claim(7)
+        if not it:
+            break
+        if it["target"] == "变树":
+            client_texts.append(it["text"])
+        elif it["target"] == "泷":
+            boss_texts.append(it["text"])
+        mod.outbox_ack(7, it["id"], True, "ok", "")
+
+    assert client_texts and all(not st.claims_unverified_receipt(t) for t in client_texts)
+    money_reports = [t for t in boss_texts if t.startswith("【校园业务员资金核对】")]
+    assert money_reports and "¥88.00" in money_reports[0] and "待收款" in money_reports[0]
+    assert not st.claims_unverified_receipt(money_reports[0])
+    facts = mod.status_snapshot(7)["facts"]
+    assert any("¥88.00" in f and "未收款进账" in f for f in facts)

@@ -340,6 +340,188 @@ def is_safe_outbound_text(text: str) -> bool:
     return True
 
 
+_SAFE_MONEY_NEGATIONS = (
+    "尚未到账", "未到账", "还没到账", "没到账", "未收款", "待收款", "未确认收款", "是否到账", "有没有到账", "核实到账", "确认到账后",
+    "尚未转出", "未转出", "未退款", "还没退", "没有退", "未转给你", "还没转", "没转", "不能退", "无法退款",
+)
+_RECEIPT_CLAIM_RE = re.compile(r"已到账|已收款|已确认收款|钱已收到|款已收到|收到(?:你|您|客户)?的?(?:钱|货款|转账|红包)|转账已收到|红包已收到|已付清")
+_PAY_CLAIM_RE = re.compile(r"已转给你|已经转给你|转给你了|钱已转出|已转出|已退款给你|已退给你|退给你了|已经退了|退款已到账|红包已发出")
+
+
+def _extract_amount(text: str) -> str:
+    m = re.search(r"[¥￥]\s*(\d+(?:\.\d{1,2})?)", text)
+    if not m:
+        m = re.search(r"(?<![\d.])(\d{1,6}\.\d{1,2})(?![\dMm])", text)
+    if m:
+        return f"¥{m.group(1)}"
+    m = re.search(r"(?<![\d.])(\d{1,5}(?:\.\d{1,2})?)\s*(?:元|块)", text)
+    return f"¥{m.group(1)}" if m else ""
+
+
+def claims_unverified_receipt(text: str) -> bool:
+    """文本是否断言「已到账/已收款」（排除否定提醒语境）。"""
+    s = str(text or "")
+    for neg in _SAFE_MONEY_NEGATIONS:
+        s = s.replace(neg, "")
+    return bool(_RECEIPT_CLAIM_RE.search(s) or _PAY_CLAIM_RE.search(s))
+
+
+def parse_money_event(message: str, role: str = "") -> dict[str, Any] | None:
+    """确定性识别转账/红包卡片与收付资金事件：区分收钱（对方付给我方）与发钱（我方付给对方）。"""
+    msg = str(message or "")
+    if not msg.strip():
+        return None
+    is_card = "转账/红包卡片" in msg or "微信转账" in msg or "微信红包" in msg or "恭喜发财" in msg
+    if is_card:
+        direction = "pay" if ("我方发出转账/红包" in msg or "我：微信转账" in msg) else "receive"
+    elif (
+        (role == "boss" and re.search(r"(?:转|退|打|付).{0,8}(?:给|至)(?:客户|变树|对方|他|她)|(?:给|至)(?:客户|变树|对方).{0,4}(?:转|退|打|付)", msg))
+        or (role != "boss" and re.search(r"(?:退款|退钱|退给我|返现|把钱退)", msg))
+    ):
+        direction = "pay_request"
+    elif role != "boss" and re.search(r"(?:转账|转了|转给|已转|付款|付给|付了|打款|红包)", msg) and re.search(r"(?:给你|给您|转你|付你|已转|转过去|转你了|付好了)", msg):
+        direction = "receive_claim"
+    else:
+        return None
+
+    body = re.sub(r"\[[^\]]*卡片[^\]]*\]", "", msg)
+    amount = _extract_amount(msg)
+    if re.search(r"已退还|已退回|已退款", msg):
+        state = "refunded"
+    elif re.search(r"已收款|已到账|已领取|已确认收款", msg):
+        state = "received"
+    elif re.search(r"待收款|待领取|转账给你|未收款|未领取|点击收款", msg):
+        state = "pending"
+    else:
+        state = "unknown"
+    kind = "redpacket" if ("红包" in body or "恭喜发财" in body) else "transfer"
+    return {"kind": kind, "is_card": is_card, "direction": direction, "amount": amount, "state": state}
+
+
+def money_state_label(direction: str, state: str) -> str:
+    if direction == "receive":
+        return {
+            "received": "已收款（我方已收到这笔款项）",
+            "pending": "待收款（对方已发起，但我方尚未收款进账）",
+            "refunded": "已退还",
+            "unknown": "未读到明确已收款状态（不得视为已到账）",
+        }.get(state, "状态未识别")
+    return {
+        "received": "对方已收款（我方发出去的钱已被对方收下）",
+        "pending": "对方待收款（我方已发出，对方尚未领取）",
+        "refunded": "已退还我方",
+        "unknown": "未读到对方收款状态",
+    }.get(state, "状态未识别")
+
+
+def money_prompt_block(me: dict[str, Any], contact: str) -> str:
+    kind_cn = "红包" if me.get("kind") == "redpacket" else "微信转账"
+    dir_map = {
+        "receive": f"收钱方向：{contact} 付款给我方（钱流入我方），不是我方发钱",
+        "pay": f"发钱方向：我方付款给 {contact}（钱从我方支出），绝不能当成对方给我们付钱",
+        "receive_claim": f"对方口头声称已转/已付款给 {contact} 我方，但本条不是屏幕转账卡片，尚无卡片与到账凭证",
+        "pay_request": "发钱/退款请求：对方要求我方向其转钱或退款（资金从我方流出）",
+    }
+    amt_rule = f"金额只准使用识别到的 {me['amount']}" if me.get("amount") else "未识别到具体金额，严禁在回复、汇报、记忆中编造任何金额数字"
+    state_rule = (
+        "卡片明确显示已收款：只有 direction=receive（收钱方向）时才可表示客户这笔钱我方已收到；direction=pay（发钱方向）只能表示对方收了我方的钱。"
+        if me.get("state") == "received"
+        else "当前未确认已到账！reply、boss_report、send_client、remember 严禁出现「已到账/已收款/钱已收到」等表述。"
+    )
+    return (
+        "【资金事件客观识别（系统从屏幕OCR解析，优先级最高，严禁违背）】\n"
+        f"- 类型：{kind_cn}；真实方向：{dir_map.get(me.get('direction'), me.get('direction'))}\n"
+        f"- 金额：{me.get('amount') or '未识别'}（{amt_rule}）\n"
+        f"- 卡片状态：{money_state_label(str(me.get('direction')), str(me.get('state')))}。{state_rule}\n"
+        "- 发钱约束：我/业务方没有任何自动微信转账或付款能力。涉及给客户转账、退款、发红包（发钱）时，只能如实说明需老板本人操作或授权，绝不可声称钱已经转出/退掉。\n"
+        "- 收钱约束：若对方转账处于待收款或未识别状态，回复客户确认看到转账即可（如说明老板确认后处理），向老板汇报真实金额与待收款状态请老板核对/收款；绝不可把「看到转账卡片」说成「已收款到账」。\n"
+    )
+
+
+def _safe_money_reply(me: dict[str, Any]) -> str:
+    amt = f"（{me['amount']}）" if me.get("amount") else ""
+    d, s = me.get("direction"), me.get("state")
+    if d == "receive":
+        if s == "received":
+            return f"转账{amt}已确认收到，谢谢！"
+        if s == "pending":
+            return f"转账信息看到了{amt}，不过这边卡片还显示待收款、尚未到账，等确认收款后跟你说。"
+        if s == "refunded":
+            return "看到这笔转账显示已退还，具体原因我们再核对一下。"
+        return f"转账卡片我看到了{amt}，不过卡片上的收款状态没显示全，等老板核对确认后我跟你说一声。"
+    if d == "pay":
+        return f"这是我方发出的款项{amt}，收付状态以微信卡片实际显示为准。"
+    if d == "receive_claim":
+        return "你说的转账我这边先在聊天里核实一下转账卡片和到账状态，确认后再回复你，先不乱报金额哈。"
+    return "发钱/退款需要老板本人确认并操作，我先记录下来向老板核对，不会直接谎称已经转过去了。"
+
+
+def guard_money_decision(
+    data: dict[str, Any], me: dict[str, Any] | None, contact: str, role: str, message: str
+) -> tuple[dict[str, Any], str]:
+    """对模型资金相关输出做强护栏：拦截虚假到账断言与编造金额，返回 (清洗后data, 需优先发老板的资金汇报或空串)。"""
+    if not me:
+        return data, ""
+    d, s, amt = str(me.get("direction")), str(me.get("state")), str(me.get("amount") or "")
+    receive_confirmed = d == "receive" and s == "received" and bool(me.get("is_card"))
+    safe_reply = _safe_money_reply(me)
+
+    def _bad_amt(t: str) -> bool:
+        if not amt:
+            # 本次卡片/消息未识别到金额，但模型写了具体「X元」或「¥X」金额 -> 属于脑补
+            return bool(re.search(r"[¥￥]\s*\d|(?<![\d.])\d+(?:\.\d+)?\s*(?:元|块)", t))
+        nums = re.findall(r"[¥￥]\s*(\d+(?:\.\d{1,2})?)|(?<![\d.])(\d{1,5}(?:\.\d{1,2})?)\s*(?:元|块)", t)
+        target = amt.lstrip("¥")
+        for a, b in nums:
+            val = a or b
+            if val and float(val) != float(target):
+                return True
+        return False
+
+    def _untrusted(t: str) -> bool:
+        s_t = str(t or "")
+        if not receive_confirmed and claims_unverified_receipt(s_t):
+            return True
+        if d in ("pay", "pay_request") and claims_unverified_receipt(s_t):
+            return True
+        return _bad_amt(s_t)
+
+    out = dict(data)
+    if _untrusted(str(out.get("reply") or "")):
+        out["reply"] = safe_reply
+    if isinstance(out.get("send_client"), dict) and _untrusted(str(out["send_client"].get("text") or "")):
+        sc = dict(out["send_client"])
+        sc["text"] = safe_reply
+        out["send_client"] = sc
+
+    mems = out.get("remember") if isinstance(out.get("remember"), list) else []
+    mems = [str(m) for m in mems if str(m).strip() and not _untrusted(str(m))][:3]
+    if me.get("is_card"):
+        dir_cn = "向我方付款（收钱方向，资金流入我方）" if d == "receive" else "收到我方付款（发钱方向，资金流出我方，非客户付款）"
+        fact = (
+            f"资金OCR记录（{time.strftime('%m-%d %H:%M')}）：{contact}{dir_cn}，"
+            f"金额={amt or '未识别'}，{money_state_label(d, s)}。"
+        )
+        mems = [fact] + [m for m in mems if m != fact][:2]
+    out["remember"] = mems
+
+    forced_report = ""
+    state_cn = money_state_label(d, s)
+    if d == "receive" and me.get("is_card"):
+        tail = "" if s == "received" else "目前尚未确认到账，需要老板在微信里核对并点击收款。"
+        standard = f"客户{contact}发来{'红包' if me.get('kind') == 'redpacket' else '转账'}卡片，方向：对方付给我方（收钱），金额：{amt or '未识别到'}，卡片状态：{state_cn}。{tail}"
+        br = str(out.get("boss_report") or "").strip()
+        if _untrusted(br) or not br:
+            out["boss_report"] = standard
+        # 资金事件不受普通汇报10分钟节流吞掉，由 brain 用资金专用指纹去重后直发老板
+        forced_report = standard
+    elif d == "receive_claim":
+        out["boss_report"] = f"客户{contact}口头称已转/已付款{('（提及金额 ' + amt + '）') if amt else ''}，但本条不是转账卡片，屏幕尚未核实到对应转账卡片与到账状态，请勿按已收款记账。"
+    elif d == "pay_request" and role != "boss":
+        out["boss_report"] = f"客户{contact}提出退款/发钱相关诉求{('（涉及金额 ' + amt + '）') if amt else ''}，这属于我方出钱（发钱），需老板拍板并本人操作，AI未向对方承诺已转账或已退款。"
+    return out, forced_report
+
+
 def enqueue_outbox(
     user_id: int, target: str, text: str = "", files: list[str] | None = None,
     source: str = "manual", kind: str = "chat", visibility: str = "",

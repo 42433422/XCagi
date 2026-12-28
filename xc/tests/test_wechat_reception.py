@@ -27,6 +27,7 @@ def test_validate_moment_request(tmp_path):
 def test_prompt_and_clean_reply():
     p = build_wechat_prompt("张三", "在吗", ["对方: 你好", "我: 在"], False)
     assert "张三" in p and "在吗" in p and "微信好友" in p
+    assert "收钱" in p and "发钱" in p and "已收款/已到账" in p
     assert clean_wechat_reply("```\n你好呀！  \n```") == "你好呀！"
 
 
