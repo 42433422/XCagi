@@ -40,16 +40,55 @@ export function comments(profile: string, action: string, original: string, repl
   }
   const anchors = visible(document.body,'a[href*="/user/'+profile+'"]').filter(e=>linked(e) && text(e))
   const collapse = (t: string) => t.replace(/\s+/g,'')
-  if (['read','locate','reopen'].includes(action)) {
-    if (!label(document.body,'互动消息')) {
-      const bell = label(document.body,'通知')?.getBoundingClientRect()
-      return bell ? { x:String(Math.round(bell.left+bell.width/2)),y:String(Math.round(bell.top+bell.height/2)),
-        status:'等待互动通知' } : {status:'未找到通知入口'}
+  const selfName = collapse(document.querySelector('h1')?.innerText || '')
+  // Main-world stampCommentFiber writes data-xc-* attributes; DOM attributes are shared with isolated worlds.
+  const noticeMeta = (row: HTMLElement): { nid: string; cid: string; mcid: string } => {
+    const holder = (row.getAttribute('data-xc-nid') ? row : row.querySelector('[data-xc-nid]'))
+      || (row.closest('[data-xc-nid]') as HTMLElement | null)
+    if (!holder) return {nid:'', cid:'', mcid:''}
+    return {nid:holder.getAttribute('data-xc-nid') || '', cid:holder.getAttribute('data-xc-cid') || '',
+      mcid:holder.getAttribute('data-xc-mcid') || holder.getAttribute('data-xc-cid') || ''}
+  }
+  type Entry = { cid: string; text: string; replyId: string; toId: string; nick: string; el: HTMLElement }
+  const entries = (): Entry[] => {
+    const byCid = new Map<string, Entry>()
+    for (const el of visible(document.body,'[data-e2e="comment-item"][data-xc-cid]')) {
+      const cid = el.getAttribute('data-xc-cid') || ''
+      if (!cid || byCid.has(cid)) continue
+      let textVal = el.getAttribute('data-xc-text') || ''
+      try { textVal = decodeURIComponent(textVal) } catch { /* keep raw */ }
+      byCid.set(cid, {cid, text:textVal, replyId:el.getAttribute('data-xc-rid') || '',
+        toId:el.getAttribute('data-xc-toid') || '', nick:el.getAttribute('data-xc-nick') || '', el})
     }
+    return Array.from(byCid.values())
+  }
+  // Douyin replyId is the level-1 root cid; direct parent comment cid lives in replyToUserId (stamped as toId).
+  const parentOf = (e: Entry) => (e.toId && e.toId!=='0') ? e.toId : (e.replyId && e.replyId!=='0' ? e.replyId : '')
+  const rootOf = (e: Entry) => (e.replyId && e.replyId!=='0') ? e.replyId : e.cid
+  const ownLabel = (row: HTMLElement, s: string) => {
+    const all = visible(row,'button,span,div').filter(e=>text(e)===s && (e.closest('[data-e2e="comment-item"]') || row)===row)
+    const inner = all.filter(e=>!all.some(other=>other!==e && e.contains(other)))
+    const pref = inner.filter(e=>e.tagName==='SPAN' || e.tagName==='BUTTON')
+    return pref.length ? pref : (inner.length ? inner : all)
+  }
+  const origParts = JSON.parse(original || '[]') as string[]
+  if (['read','locate','reopen'].includes(action)) {
+    const bellBox = label(document.body,'通知')?.getBoundingClientRect()
+    const tabBox = label(document.body,'互动消息')?.getBoundingClientRect()
+    const coords: Record<string,string> = {}
+    if (bellBox) {
+      coords.x = String(Math.round(bellBox.left+bellBox.width/2))
+      coords.y = String(Math.round(bellBox.top+bellBox.height/2))
+    }
+    if (tabBox) {
+      coords.tabX = String(Math.round(tabBox.left+tabBox.width/2))
+      coords.tabY = String(Math.round(tabBox.top+tabBox.height/2))
+    }
+    if (!tabBox) {
+      return bellBox ? {...coords,status:'等待互动通知'} : {status:'未找到通知入口'}
+    }
+    const origNid = origParts[4] || ''
     const list: {id:string,message:string,at:number}[] = []
-    // The same @mention can occur more than once, even without a thumbnail. Keep
-    // the oldest key byte-for-byte compatible and never use the changing relative time.
-    const occurrences = new Map<string,number>()
     for (const author of anchors.reverse()) {
       let row = author.parentElement
       for (let i=0; row && i<7; i++, row=row.parentElement) {
@@ -62,8 +101,6 @@ export function comments(profile: string, action: string, original: string, repl
         if (!time || /昨天|前天|\d{1,2}-\d{1,2}/.test(meta)) break
         const at = time[3] ? new Date().setHours(+time[3],+time[4],0,0)
           : Date.now() - Number(time[1] || 0)*(time[2]==='小时'?3600000:60000)
-        // Exclude the rendered author line, including changing presence and relationship badges.
-        // Keep the exact comment text even if its first word happens to be a badge label.
         const line = author.getBoundingClientRect()
         let body = value.slice(0,type.index).trim().replace(text(author),'').trim()
         for (const node of visible(row,'span,div,p')) {
@@ -75,17 +112,18 @@ export function comments(profile: string, action: string, original: string, repl
         }
         const message = body || visible(row,'img[alt]').map(e=>e.getAttribute('alt')).filter(t=>t?.startsWith('[')).join('')
         if (!message || message.length>500) break
+        const {nid,cid,mcid} = noticeMeta(row)
         const thumb = visible(row,'img').filter(e=>!e.closest('a')).at(-1) as HTMLImageElement|undefined
         const work = thumb?.src ? new URL(thumb.src).pathname.split('~')[0] : ''
-        const parts = [profile,type[0],message,work]
-        const base = JSON.stringify(parts)
-        const earlier = occurrences.get(base) || 0
-        occurrences.set(base, earlier+1)
-        const id = earlier ? JSON.stringify([...parts,earlier]) : base
-        if (action!=='read' && id===original) {
+        // Stable identity: never use clock/relative time or lazy-loaded thumbnail URL when native IDs exist.
+        const id = nid ? JSON.stringify([profile,type[0],message,cid,nid]) : JSON.stringify([profile,type[0],message,work])
+        if (action!=='read' && (id===original || (origNid && origNid===nid))) {
           if (action==='locate' && text(row).includes('已回复')) return {error:'此条已回复'}
           const node = visible(row,'div,span').filter(e=>text(e).includes(type[0])).at(-1)
           if (!node) break
+          document.body.setAttribute('data-xc-active-cid', mcid || cid || '')
+          document.body.setAttribute('data-xc-active-nid', nid || '')
+          document.body.setAttribute('data-xc-target-expands', '0')
           node.click()
           return {state:'opened'}
         }
@@ -94,64 +132,91 @@ export function comments(profile: string, action: string, original: string, repl
       }
     }
     if (action==='read') watch(document.body,profile)
-    return {list:JSON.stringify(list.reverse()),status:'已监听互动通知'}
+    return {...coords,list:JSON.stringify(list.reverse()),status:'已监听互动通知'}
   }
-  const [, , message] = JSON.parse(original)
+  const [, , message] = origParts
+  const activeNid = document.body.getAttribute('data-xc-active-nid') || ''
+  const activeCid = document.body.getAttribute('data-xc-active-cid') || ''
+  const origCid = ((activeCid && (!origParts[4] || activeNid===origParts[4])) ? activeCid : '')
+    || (/^\d{15,25}$/.test(String(origParts[3] || '')) ? String(origParts[3]) : '')
+  const norm = (t: string) => collapse(t).replace(/\[[^\]]{1,8}\]/g, '')
+  const nMsg = norm(message)
+  const allEntries = entries()
+  const byCid = new Map(allEntries.map(e=>[e.cid,e]))
+  const expandCoords = () => {
+    const target = origCid ? byCid.get(origCid) : undefined
+    const rootEl = target ? (byCid.get(rootOf(target)) || target).el : null
+    const scopeEl = rootEl || document.querySelector<HTMLElement>('[data-e2e="comment-list"]') || document.body
+    const btn = visible(scopeEl,'button').filter(b=>/^展开/.test(text(b)) && !/收起/.test(text(b)))[0]
+    if (!btn) return null
+    btn.scrollIntoView({block:'center'})
+    const r = btn.getBoundingClientRect()
+    if (!(r.width>0 && r.height>0)) return null
+    return {state:'expand', x:String(Math.round(r.left+r.width/2)), y:String(Math.round(r.top+r.height/2))}
+  }
   const matches: { row: HTMLElement; name:string }[] = []
-  for (const a of anchors) {
-    if (text(a).startsWith('@')) continue
-    let row = a.parentElement
-    for (let i=0; row && i<10; i++, row=row.parentElement) {
-      if (!label(row,'回复') && !label(row,'回复中')) continue
-      if (visible(row,'a[href]').filter(e=>linked(e)&&text(e)).length!==1) break
+  if (origCid) {
+    const entry = byCid.get(origCid)
+    if (entry) matches.push({row:entry.el, name:entry.nick || collapse(text(entry.el.querySelector('a') || entry.el))})
+  } else {
+    const rowOf = (a: HTMLElement): HTMLElement | null => {
+      let row = a.parentElement
+      for (let i=0; row && i<12; i++, row=row.parentElement) {
+        if (!label(row,'回复') && !label(row,'回复中')) continue
+        const owners = visible(row,'a[href]').filter(e=>linked(e)&&text(e)&&!text(e).startsWith('@'))
+        if (!owners.length) continue
+        return owners.length===1 && owners[0]===a ? row : null
+      }
+      return null
+    }
+    for (const a of anchors) {
+      if (text(a).startsWith('@')) continue
+      const row = rowOf(a)
+      if (!row) continue
       const emoji = visible(row,'img[alt]').map(e=>e.getAttribute('alt')).filter(t=>t?.startsWith('[')).join('')
-      if (emoji===message || visible(row,'a,span,p,div').some(e=>collapse(text(e))===collapse(message))) {
+      if (emoji===message || visible(row,'a,span,p,div').some(e=>collapse(text(e))===collapse(message))
+        || (nMsg.length>=2 && visible(row,'span,p,div').some(e=>norm(text(e))===nMsg))) {
         matches.push({row,name:text(a)})
       }
-      break
     }
   }
-  if (matches.length!==1) return {status:'等待唯一匹配的原评论',state:'matches-'+matches.length}
+  if (matches.length!==1) {
+    if (action==='published' || action==='target') {
+      const ex = expandCoords()
+      if (ex) return ex
+      return {status:'等待原评论加载', state:'wait-target', matches:String(matches.length)}
+    }
+    return {status:'等待唯一匹配的原评论',state:'matches-'+matches.length}
+  }
   const {row,name}=matches[0]
   if (action==='target') {
-    if (reply && visible(document.body,'span,p,div').some(e=>text(e)===reply && !e.closest('[contenteditable="true"]')))
-      return {error:'当前作品已有相同回复，未重复发送'}
-    if (/展开.*回复|已回复/.test(text(row.parentElement || row))) return {error:'原评论已有回复，请人工核对'}
-    const button = label(row,'回复')
+    if (origCid && selfName && allEntries.some(e=>collapse(e.nick)===selfName && parentOf(e)===origCid))
+      return {error:'此条已回复'}
+    if (reply && (visible(document.body,'span,p,div').some(e=>text(e)===reply && !e.closest('[contenteditable="true"]'))
+      || allEntries.some(e=>collapse(e.text)===collapse(reply)))) return {error:'当前作品已有相同回复，未重复发送'}
+    if (origCid && Number(document.body.getAttribute('data-xc-target-expands') || '0') < 4) {
+      const ex = expandCoords()
+      if (ex) {
+        document.body.setAttribute('data-xc-target-expands', String(Number(document.body.getAttribute('data-xc-target-expands') || '0') + 1))
+        return ex
+      }
+    }
+    if (!origCid && label(row,'已回复')) return {error:'原评论已有回复，请人工核对'}
+    const button = ownLabel(row,'回复')[0]
     if (button) {button.click();return {state:'targeted'}}
     return {error:'找不到原评论的回复按钮'}
   }
   if (action==='published') {
-    // The author badge and image-backed emoji are rendered separately from text.
-    const selfName = collapse(document.querySelector('h1')?.innerText || '')
-    if (!selfName) return {state:'no-profile'}
     const after = (a:HTMLElement,b:HTMLElement) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_PRECEDING)
-    const body = (el:HTMLElement) => {
-      const copy = el.cloneNode(true) as HTMLElement
-      copy.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.getAttribute('alt') || ''))
-      return (copy.textContent || '').trim()
+    if (selfName && reply && (origCid
+      ? allEntries.some(e=>collapse(e.nick)===selfName && collapse(e.text)===collapse(reply) && parentOf(e)===origCid)
+      : allEntries.some(e=>collapse(e.nick)===selfName && collapse(e.text)===collapse(reply) && (row.contains(e.el)||after(e.el,row))))) {
+      return {visible:'true'}
     }
-    let state = 'no-thread'
-    for (let parent = row.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-      if (visible(parent,'a[href]').filter(a=>linked(a) && text(a) && !text(a).startsWith('@')).length !== 1) break
-      if (/发送失败|重试|发布中/.test(text(parent))) break
-      const expand = visible(parent,'button,span,div').filter(e=>after(e,row) && /^展开\s*\d+\s*条回复$/.test(text(e))).at(-1)
-      if (expand) { expand.click(); return {state:'expanded'} }
-      const authors = visible(parent,'a[href]').filter(a=>after(a,row) && !row.contains(a) && text(a) && !text(a).startsWith('@'))
-      if (!authors.length) continue
-      state = 'author-mismatch'
-      for (const [i,author] of authors.entries()) {
-        if (![selfName,selfName+'作者'].includes(collapse(text(author)))) continue
-        state='reply-mismatch'
-        const next = authors[i+1]
-        if (visible(parent,'span,p,div').some(e=>after(e,author) && !e.contains(author) && (!next || after(next,e)) &&
-            !e.closest('[contenteditable="true"]') && !e.querySelector('textarea,[contenteditable="true"]') &&
-            (text(e)===reply || body(e)===reply))) return {visible:'true'}
-      }
-      // Only match inside the original thread, not following top-level comments.
-      break
-    }
-    return {state}
+    // Douyin expand buttons require trusted input; main process clicks these coordinates via sendInputEvent.
+    const ex = expandCoords()
+    if (ex) return ex
+    return {state:'reply-mismatch'}
   }
   if (!['submit','confirm'].includes(action) || !label(row,'回复中')) return {error:'未选中目标评论'}
   // Douyin places its reply editor below the list, outside the selected row.
@@ -164,7 +229,8 @@ export function comments(profile: string, action: string, original: string, repl
     return {error:'回复栏与原评论作者不符'}
   const quote = visible(box,'img[alt]').map(e=>e.getAttribute('alt')).filter(t=>t?.startsWith('[')).join('')
   const excerpt = collapse(text(box)).split('回复@'+name+':')[1] || ''
-  if (quote!==message && !excerpt.startsWith(collapse(message))) return {error:'回复栏引用内容不符'}
+  if (quote!==message && !excerpt.startsWith(collapse(message)) && !(nMsg.length>=2 && norm(excerpt).startsWith(nMsg)))
+    return {error:'回复栏引用内容不符'}
   const draft = (field as HTMLTextAreaElement).value || text(field)
   if (action==='confirm') return draft===reply ? {state:'ready'} :
     {error:'评论输入发生变化，未提交',state:'changed-'+draft.length+'-'+reply.length}
