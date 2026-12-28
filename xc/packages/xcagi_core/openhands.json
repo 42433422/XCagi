@@ -30,7 +30,7 @@
     "Apply the original bounded prefix search to the provider counter. Search backwards by whole turns for the recent window. XCAGI retains the original latest turn and its own summary cache."
   ],
   "local_sha256": {
-    "src/condense.rs": "f972461d59fbca865b9a27543192d42b95d21f94f081427de358a37833a24e55",
+    "src/condense.rs": "ad3a1649ad121071c2b6254e47101a9fea11ee6c954323645be25446dd91a6a0",
     "LICENSE.OpenHands": "14a9b631c658eee682c6c2973525fbdf808c3457176bc47513052c559cc5ce86"
   }
 }
