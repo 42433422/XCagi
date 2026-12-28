@@ -89,6 +89,13 @@ async def handle_im_turn(*args, **kwargs):
     return await _impl(*args, **kwargs)
 
 
+async def draft_customer_reply(*, text, history, knowledge_prompt, llm):
+    """软件内专属客服回答统一由用户客服员工人设生成。"""
+    from customer_service_im import draft_customer_reply as _impl
+
+    return await _impl(text=text, history=history, knowledge_prompt=knowledge_prompt, llm=llm)
+
+
 def im_status(user_id: int = 0) -> dict[str, Any]:
     from customer_service_im import im_status as _impl
 

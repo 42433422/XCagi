@@ -77,6 +77,17 @@ async def serve_customer_turn(turn: SupportTurn) -> dict[str, Any]:
     return turn.result
 
 
+async def draft_customer_reply_with_employee(
+    *, text: str, history: list[dict[str, Any]], knowledge_prompt: str, llm: Any
+) -> dict[str, Any]:
+    """Load the user-customer-service-officer pack to draft software CS replies."""
+    employee = _load_employee()
+    method = getattr(employee, "draft_customer_reply", None) if employee else None
+    if not callable(method):
+        raise ValueError(f"{EMPLOYEE_MOD_ID} 未安装统一回复能力")
+    return await method(text=text, history=history, knowledge_prompt=knowledge_prompt, llm=llm)
+
+
 async def run_user_cs_employee(payload: dict[str, Any]) -> dict[str, Any]:
     """Run the same employee pack used by the enterprise customer-service bridge."""
 

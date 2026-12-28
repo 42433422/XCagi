@@ -214,3 +214,61 @@ async def test_draft_support_reply_greeting_fallback(monkeypatch, reply, expecte
         assert draft.text == reply
     else:
         assert "暂时没查到可靠答案" in draft.text
+
+
+@pytest.mark.asyncio
+async def test_draft_support_reply_uses_employee_pack_shared_persona(monkeypatch):
+    import json
+
+    from app.application.customer_service_agent import draft_support_reply
+    from app.domain.shared_services.user_cs_employee_runner import (
+        draft_customer_reply_with_employee,
+    )
+
+    monkeypatch.delenv("XCAGI_ENTERPRISE_CS_KB_KEY", raising=False)
+    monkeypatch.setattr("app.application.customer_service_agent.company_platform_host", lambda: False)
+    seen_system: list[str] = []
+
+    async def fake_completion(messages, **kwargs):
+        seen_system.append(messages[0]["content"])
+        return {
+            "model": "test-model",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "reply": "请在官方下载页选择对应平台的安装包。 [1]",
+                                "summary": "咨询下载",
+                                "confidence": 0.95,
+                                "risk_level": "low",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", fake_completion
+    )
+    evidence = await retrieve_product_knowledge("XCAGI 下载和安装包")
+    draft = await draft_support_reply(
+        turn_id="t:persona", text="如何下载安装？", history=[], evidence=evidence, bridge=False
+    )
+    assert draft.action == "reply" and seen_system
+    assert seen_system[0].startswith("你是修茈科技（XCMAX）的「用户客服员工」")
+
+    pack_prompts: list[str] = []
+
+    async def capture_llm(system_prompt, user_prompt):
+        pack_prompts.append(system_prompt)
+        return '{"action":"clarify","reply":"您好"}'
+
+    parsed = await draft_customer_reply_with_employee(
+        text="你好", history=[], knowledge_prompt="资料", llm=capture_llm
+    )
+    assert parsed == {"action": "clarify", "reply": "您好"}
+    assert pack_prompts and pack_prompts[0] == seen_system[0]
