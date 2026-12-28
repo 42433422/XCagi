@@ -144,11 +144,7 @@ def validate_runtime_goal(run: Any) -> str:
     contract = validate_goal_contract(run.metadata.get("runtime_goal_contract"))
     # 冻结合同已保存原始历史；重启后的暂存任务可能尚无运行期历史副本，
     # 此时以合同内的同一份历史重建，避免把“未重建”误判为原目标改变。
-    history = (
-        None
-        if run.metadata.get("_xiaox_history") is not None
-        else contract["request"].get("history")
-    )
+    history = contract["request"].get("history") if run.metadata.get("_xiaox_history") is None else None
     if contract != build_goal_contract(
         run,
         history=history,
@@ -371,11 +367,18 @@ def validate_goal_review(
         and goal.source in sources[goal.source_id]["text"]
         for goal in review.goals
     )
-    prior_requests = [
-        source["text"] for key, source in sources.items() if key.startswith("history:")
-    ]
+    prior_requests = [source["text"] for key, source in sources.items() if key.startswith("history:")]
     evidence = {row["evidence_id"]: row for row in snapshot["evidence"]}
     verified = _verified_evidence(snapshot)
+    attempts: set[str] = set()
+    if contract["scope"].get("completion_basis") == "receipts" and verified.keys() != evidence.keys():
+        from app.domain.task_lifecycle.runtime_read_failures import terminal_read_failure
+
+        failed = [dict(row, child_run_id=k, child_task_id=row["task_id"]) for k, row in evidence.items() if k not in verified]
+        if any(g.kind == "write" and g.status == "satisfied" for g in review.goals) and all(
+            row["state"] == "failed" for row in failed
+        ) and terminal_read_failure(failed):
+            attempts = evidence.keys() - verified.keys()
     if file_evidence is None:
         file_evidence = runtime_file_evidence(contract, snapshot)
     errors = list(snapshot["conflicts"]) + obligation_review_errors(
@@ -500,8 +503,7 @@ def validate_goal_review(
             if goal.status != "satisfied" or selected != {"response"} or not output.strip():
                 errors.append(f"回复目标 {goal.goal_id} 没有完整正文")
         elif goal.kind in {"read", "write"}:
-            # The advertised evidence enum admits "response" beside a receipt; the
-            # reply citation is not itself a business receipt to verify.
+            # Only verified receipts prove a read or write.
             receipts = selected - {"response"}
             if not receipts or not receipts <= verified.keys():
                 errors.append(f"业务目标 {goal.goal_id} 缺少独立核验的原任务回执")
@@ -524,7 +526,7 @@ def validate_goal_review(
                         errors.append(f"目标 {goal.goal_id} 重用了 {owners[0]} 的同一写入回执")
             elif any(not verified.get(key, {}).get("read_only", True) for key in receipts):
                 errors.append(f"只读目标 {goal.goal_id} 包含额外写入")
-        elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys():
+        elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys() - attempts:
             errors.append(f"约束 {goal.goal_id} 的核验无效")
     if deferred_preferences and not any(
         goal.kind == "reply"
@@ -656,7 +658,10 @@ def goal_report_coverage(
         ):
             result["errors"] = ["目标、补答、执行回执或回复已改变，需要重新核验"]
             return result
-        if contract["scope"].get("completion_basis") == "receipts":
+        from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
+
+        direct = contract["scope"].get("completion_basis") == "receipts"
+        if direct:
             from app.domain.task_lifecycle.runtime_receipts import (
                 ordered_reply,
                 receipt_read_complete,
@@ -672,7 +677,7 @@ def goal_report_coverage(
                     **result, "required": 1, "error_code": "attachment_evidence_missing",
                     "errors": ["图片识别文字尚未核实，请上传可读取的原文件或补充原文。"],
                 }
-            if report.get("status") != "not_required" or snapshot["conflicts"] or verified != len(rows):
+            if snapshot["conflicts"]:
                 return result
             # A read can deliver a verified file or navigation. An empty data
             # reply cannot be replaced by the number of successful tool calls.
@@ -685,7 +690,14 @@ def goal_report_coverage(
             if ordered_reply(contract, rows, output, answers) == "":
                 return {**result, "error_code": "read_answer_mismatch",
                         "errors": ["答复与原清单、已核验档案或补充要求不一致，未发送资料。"]}
-            return {**result, "completed": bool(rows) if business else bool(output.strip())}
+            if verified == len(rows):
+                result["completed"] = report.get("status") == "not_required" and (bool(rows) if business else bool(output.strip()))
+                return result
+            if not output.strip() or not recovered_read_candidate(rows) or not (report.get("review") or report.get("error_code")):
+                return result
+            result["basis"] = "goal_review"
+            if not report.get("review"):
+                return result
         result["required"] = len(review_obligations(contract, snapshot["answers"]))
         proof = report.get("plan_delivery")
         if contract["scope"].get("plan_delivery_version") == 1 and (
@@ -701,9 +713,7 @@ def goal_report_coverage(
         review, errors = validate_goal_review(
             report.get("review"), contract, snapshot, output, file_evidence=file_evidence
         )
-        # All final projections share the same frozen-obligation fence, including
-        # cached reports, classification and independent outcome learning. The
-        # local import avoids coupling module initialization to selection DTOs.
+        # All projections share the frozen-obligation fence.
         from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
 
         errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers or ()))
@@ -720,6 +730,8 @@ def goal_report_coverage(
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")
         goals = review["goals"]
         mode, verified, delivered, issues = review_result(review, errors)
+        if direct and mode != "business":
+            return result
         return {
             "completed": delivered and report.get("status") == "verified" and report.get("accepted") is True,
             "required": result["required"] if contract.get("obligations") else len(goals),

@@ -39,9 +39,15 @@ def client(monkeypatch):
             id=uid, role=role, tier=tier, tenant_id=tenant, is_active=sid != "disabled"
         )
 
+    from app.infrastructure.auth import agent_principal
+
+    def principal(request, *, x_user_id):
+        user = session_user(request)
+        return agent_principal.AgentPrincipal(str(user.id), tenant_id=str(user.tenant_id), is_admin=user.role == "admin")
+
+    monkeypatch.setattr(agent_principal, "require_agent_principal", principal)
     monkeypatch.setattr(dependencies, "resolve_session_user", session_user)
-    monkeypatch.setattr(
-        "app.application.session_account_meta.enrich_session_meta_with_tenant",
+    monkeypatch.setattr("app.application.session_account_meta.enrich_session_meta_with_tenant",
         lambda sid, user: {"tenant_id": user.tenant_id, "local_user_id": user.id},
     )
     manifests = {
@@ -64,8 +70,7 @@ def client(monkeypatch):
     }
     records = [{"pack_id": eid, "manifest": manifest} for eid, manifest in manifests.items()]
     monkeypatch.setattr(employee_directory, "list_installed_pack_records", lambda: records)
-    monkeypatch.setattr(
-        "app.mod_sdk.employee_ssot_contacts.load_employee_manifest_meta",
+    monkeypatch.setattr("app.mod_sdk.employee_ssot_contacts.load_employee_manifest_meta",
         lambda: {eid: {"name": row["name"], "description": eid} for eid, row in manifests.items()},
     )
     monkeypatch.setattr(
@@ -101,14 +106,10 @@ def client(monkeypatch):
     # Only the receipt bytes are fixtures; authorized_install's owner and
     # account-bound entitlement checks execute unchanged through the real route.
     monkeypatch.setattr(runtime_frontend, "_verified_install", verified_install)
-    monkeypatch.setattr(
-        runtime_frontend,
-        "_verified_file",
+    monkeypatch.setattr(runtime_frontend, "_verified_file",
         lambda install, path: json.dumps(manifests[install["mod_id"]]).encode(),
     )
-    monkeypatch.setattr(
-        runtime_frontend,
-        "load_session_private_delivery_binding",
+    monkeypatch.setattr(runtime_frontend, "load_session_private_delivery_binding",
         lambda sid: {
             "market_user_id": sid,
             "mod_ids": {"private-b"} if sid == "b" else {"private-a"},

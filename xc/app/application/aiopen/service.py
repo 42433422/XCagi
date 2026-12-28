@@ -13,8 +13,11 @@ from typing import Any
 from starlette.types import ASGIApp
 
 from app.application.agent_orchestrator.run_events import notify_control
+from app.application.tools.douyin_tools import DOUYIN_TOOLS
+from app.application.tools.douyin_tools import run_tool_sync as _run_douyin_tool
 from app.domain.aiopen.principal import ScreenPrincipal
 from app.infrastructure.aiopen.cursor_hub import aiopen_cursor_hub
+from app.infrastructure.aiopen.principal_context import current_execution_context
 from app.infrastructure.mods.manifest import host_xcagi_version
 
 from .capability_probe import CapabilityProbe
@@ -44,9 +47,11 @@ from .definitions import (
     MCP_SERVER_NAME as MCP_SERVER_NAME,
 )
 from .definitions import (
-    TOOL_DEFINITIONS as TOOL_DEFINITIONS,
+    TOOL_DEFINITIONS as _BASE_TOOL_DEFINITIONS,
 )
 from .dispatch import ToolDispatcher
+
+TOOL_DEFINITIONS = [*_BASE_TOOL_DEFINITIONS, *DOUYIN_TOOLS]
 from .generated_tools import operation_call as _operation_call_impl
 from .generated_tools import required_scope as _required_scope
 from .installation import (
@@ -153,6 +158,12 @@ _dispatcher = ToolDispatcher(
         "operation_call": lambda app, args: _operation_call_impl(app, args),
         "chat": lambda app, args: _tool_chat(app, args),
         "capability_loop": lambda app, args: _tool_capability_loop(app, args),
+        **{
+            tool["name"]: lambda app, args, name=tool["name"]: _run_douyin_tool(
+                name.removeprefix("douyin_"), args, current_execution_context()
+            )
+            for tool in DOUYIN_TOOLS
+        },
     },
     lambda: aiopen_cursor_hub,
     lambda: _UI_ACTIONS,

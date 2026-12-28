@@ -257,7 +257,11 @@ class TestUpdateRoute:
         assert resp.status_code == 200
         assert resp.json()["success"] is True
         install_mock.assert_awaited_once_with(
-            "m1", "2.0.0", activate=True, expected_sha256=rows[0]["sha256"]
+            "m1",
+            "2.0.0",
+            activate=True,
+            expected_sha256=rows[0]["sha256"],
+            owner_scope="tenant:7",
         )
 
     def test_from_package_file(self, update_catalog):
@@ -270,7 +274,11 @@ class TestUpdateRoute:
                 resp = client.post("/update", json={"package_file": "m1:2.0.0"}, headers=headers)
         assert resp.status_code == 200
         install_mock.assert_awaited_once_with(
-            "m1", "2.0.0", activate=True, expected_sha256=rows[0]["sha256"]
+            "m1",
+            "2.0.0",
+            activate=True,
+            expected_sha256=rows[0]["sha256"],
+            owner_scope="tenant:7",
         )
 
     def test_anonymous_cannot_install_catalog_update(self, update_catalog):
