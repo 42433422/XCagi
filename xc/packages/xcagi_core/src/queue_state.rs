@@ -120,14 +120,49 @@ mod python {
         Ok(values)
     }
 
-    #[pyfunction]
+    /// Append the original lifecycle entry, without acquiring or publishing a
+    /// SQL receipt. The host writes this staged body only if its state CAS wins.
+    #[pyfunction(signature=(body, *, at, source, target, code, actor))]
+    fn queue_remember<'py>(
+        body: &Value<'py>,
+        at: &Value<'py>,
+        source: &Value<'py>,
+        target: &Value<'py>,
+        code: &Value<'py>,
+        actor: &Value<'py>,
+    ) -> PyResult<()> {
+        let py = body.py();
+        let key = intern!(py, "history");
+        let history = if let Ok(row) = body.cast_exact::<PyDict>() {
+            if let Some(items) = row.get_item(key)? {
+                items
+            } else {
+                let items = PyList::empty(py).into_any();
+                row.set_item(key, &items)?;
+                items
+            }
+        } else {
+            body.call_method1("setdefault", (key, PyList::empty(py)))?
+        };
+        let entry = object!(py; at: at, from: source, to: target, code: code, actor: actor);
+        if let Ok(items) = history.cast_exact::<PyList>() {
+            items.append(entry)?;
+        } else {
+            history.call_method1("append", (entry,))?;
+        }
+        Ok(())
+    }
+
+    #[pyfunction(signature=(body, request, now, approval, retry_at, source=None, stage_history=false))]
     fn queue_change<'py>(
         body: &Row<'py>,
         request: (&str, &str, bool),
         now: &Value<'py>,
         approval: (Value<'py>, bool),
         retry_at: &Value<'py>,
-    ) -> PyResult<(Row<'py>, String)> {
+        source: Option<Value<'py>>,
+        stage_history: bool,
+    ) -> PyResult<(Row<'py>, Bound<'py, pyo3::types::PyString>)> {
         let py = now.py();
         let stamp = intern!(py, "approval_requested_at");
         let (approver, preserve) = approval;
@@ -147,7 +182,21 @@ mod python {
                 body.set_item(stamp, now)?;
             }
         }
-        Ok((values, update.code.to_owned()))
+        // Finish the original state patch and history in one native staging
+        // call. The SQL transaction, lease and updated_at checks are unchanged.
+        let code = pyo3::types::PyString::new(py, update.code);
+        if stage_history {
+            let source = source.unwrap_or_else(|| py.None().into_bound(py));
+            queue_remember(
+                body.as_any(),
+                now,
+                &source,
+                &dict_field!(&values, "state"),
+                code.as_any(),
+                intern!(py, "").as_any(),
+            )?;
+        }
+        Ok((values, code))
     }
     #[pyfunction]
     fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
@@ -316,6 +365,7 @@ mod python {
         m.add_function(wrap_pyfunction!(queue_release, m)?)?;
         m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
         m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_remember, m)?)?;
         m.add_function(wrap_pyfunction!(queue_change, m)?)
     }
 }

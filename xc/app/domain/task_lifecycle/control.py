@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from xcagi_core import RETRYABLE_CODES as RETRYABLE_CODES
 from xcagi_core import queue_claim, queue_settle, unique_json_object
+from xcagi_core import queue_remember as remember
 
 from app.domain.task_lifecycle.machine import (
     DEFAULT_MAX_ATTEMPTS,
@@ -55,14 +56,6 @@ def empty_body() -> dict[str, Any]:
         "history": [],
         "available_at": "",
     }
-
-
-def remember(
-    body: dict[str, Any], *, at: str, source: str, target: str, code: str, actor: str
-) -> None:
-    body.setdefault("history", []).append(
-        {"at": at, "from": source, "to": target, "code": code, "actor": actor}
-    )
 
 
 def record_queue_event(

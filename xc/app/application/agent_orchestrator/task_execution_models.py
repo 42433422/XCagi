@@ -464,10 +464,11 @@ def execution_update(
     def retry_at() -> str:
         return _deadline(now, jittered_delay(count, jitter_ratio=jitter_ratio, rng=rng))
 
-    values, code = xcagi_core.queue_change(
+    values, _ = xcagi_core.queue_change(
         body, (target, str(code or ""), count < DEFAULT_MAX_ATTEMPTS), now,
         (approver, preserve_paused_deadline and row.state == "paused"),
         retry_at if requested == "failed" else None,
+        row.state,
+        True,
     )
-    remember(body, at=now, source=row.state, target=values["state"], code=code, actor="")
     return values
