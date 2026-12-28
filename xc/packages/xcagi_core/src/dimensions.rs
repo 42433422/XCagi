@@ -29,6 +29,87 @@ impl RunData for &Value {
     }
 }
 
+// Codex tasks::abort_taken_tasks preserves in-flight observations while aborting.
+// XCAGI also freezes the original wait and fences unconfirmed business effects.
+fn waiting<V: RunData>(state: V) -> Result<Option<Text>, V::Error> {
+    state.hash_check()?;
+    Ok([
+        "waiting_user",
+        "waiting_approval",
+        "waiting_input",
+        "waiting_auth",
+    ]
+    .into_iter()
+    .find(|&s| Some(s) == state.string()))
+}
+
+pub fn resume<V: RunData>(run: &V) -> Result<Text, V::Error> {
+    let control = run.attr("metadata")?.field("control")?;
+    if control.truthy()? && control.dictionary()? {
+        if let Some(saved) = waiting(control.field("resume_status")?)? {
+            return Ok(saved);
+        }
+    }
+    for step in run.attr("steps")?.entries()? {
+        if step?.attr("status")?.equals("waiting_user")? {
+            return Ok("waiting_user");
+        }
+    }
+    Ok("queued")
+}
+
+/// Resume marker, replay fence, recovery reason, steps to skip and completed IDs.
+pub type Control<V> = (Option<Text>, bool, Option<Text>, Vec<V>, Vec<V>);
+
+pub fn control<V: RunData>(run: &V, cancel: bool, channel: &str) -> Result<Control<V>, V::Error> {
+    let meta = run.attr("metadata")?;
+    let status = run.attr("status")?;
+    let mode = meta.field("trace_mode")?;
+    mode.hash_check()?;
+    let stream = (matches!(
+        mode.string(),
+        Some("legacy_planner_run" | "legacy_planner_run_with_tools")
+    ) || matches!(
+        channel,
+        "compat_chat_stream" | "compat_chat_stream_langgraph"
+    )) && matches!(status.string(), Some("planning" | "running" | "retrying"));
+    let saved = if cancel {
+        None
+    } else {
+        Some(waiting(status)?.unwrap_or("running"))
+    };
+    let mut recovery = stream.then_some("legacy_stream_control_unsettled");
+    let employee =
+        meta.marked("admin_employee_key")? && (stream || meta.marked("non_retryable")?);
+    let (mut skipped, mut completed) = (vec![], vec![]);
+    if employee || cancel {
+        let steps = run.attr("steps")?;
+        let mut iter = steps.entries()?.enumerate().peekable();
+        while let Some((index, step)) = iter.next() {
+            let step = step?;
+            let phase = step.attr("status")?;
+            if employee
+                && index == 0
+                && iter.peek().is_none()
+                && phase.equals("running")?
+                && !run.attr("final_output")?.marked("admin_employee_receipt")?
+            {
+                recovery = Some("employee_call_in_flight");
+            }
+            if !cancel {
+                break;
+            }
+            phase.hash_check()?;
+            match phase.string() {
+                Some("pending" | "retrying" | "waiting_user") => skipped.push(step),
+                Some("completed") => completed.push(step.attr("step_id")?),
+                _ => {}
+            }
+        }
+    }
+    Ok((saved, stream, recovery, skipped, completed))
+}
+
 fn child<V: RunData>(row: &V) -> Result<Option<V>, V::Error> {
     if !row.dictionary()? {
         return Ok(None);
@@ -288,6 +369,20 @@ mod python {
     }
 
     #[pyfunction]
+    fn resumed_run_status(run: &Obj<'_>) -> PyResult<super::Text> {
+        super::resume(run)
+    }
+
+    #[pyfunction]
+    fn control_transition<'py>(
+        run: &Obj<'py>,
+        cancel: bool,
+        channel: &str,
+    ) -> PyResult<super::Control<Obj<'py>>> {
+        super::control(run, cancel, channel)
+    }
+
+    #[pyfunction]
     fn run_input_reason<'py>(
         run: &Obj<'py>,
         children: &Bound<'py, PyList>,
@@ -344,6 +439,8 @@ mod python {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(control_transition, m)?)?;
+        m.add_function(wrap_pyfunction!(resumed_run_status, m)?)?;
         m.add_function(wrap_pyfunction!(run_approval_status, m)?)?;
         m.add_function(wrap_pyfunction!(run_input_reason, m)?)?;
         m.add_function(wrap_pyfunction!(run_projection, m)?)
@@ -363,4 +460,24 @@ fn delivery_needs_independent_proof() {
     )
     .unwrap();
     assert_eq!(result, ("inconclusive", "withheld".into()));
+}
+
+#[test]
+fn control_preserves_wait_and_in_flight_receipts() {
+    use serde_json::json;
+    let mut run = json!({"metadata":{"admin_employee_key":"e","non_retryable":true},
+       "status":"waiting_auth", "steps":[{"status":"running"}], "final_output":{}});
+    let (wait, _, recovery, _, _) = control(&&run, false, "").unwrap();
+    assert_eq!(
+        (wait, recovery),
+        (Some("waiting_auth"), Some("employee_call_in_flight"))
+    );
+    run["metadata"]["control"] = json!({"resume_status":wait});
+    assert_eq!(resume(&&run).unwrap(), "waiting_auth");
+    run["steps"] =
+        json!([{"status":"completed","step_id":"a"},{"status":"pending"},{"status":"running"}]);
+    let (wait, _, recovery, skip, done) = control(&&run, true, "").unwrap();
+    assert_eq!((wait, recovery), (None, None));
+    assert_eq!(skip, [&run["steps"][1]]);
+    assert_eq!(done, [&run["steps"][0]["step_id"]]);
 }

@@ -159,6 +159,75 @@ pub fn recover<R: Receipt, I: IntoIterator<Item = Result<R, R::Error>>>(
     Ok((kind, action, outcome))
 }
 
+// A revision can choose a strategy, never authorize a replay. Local resource
+// pressure waits for capacity even when a transport alone could be retried.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn revision_recovery(
+    codes: Vec<String>,
+    uncertain: bool,
+) -> (&'static str, &'static str, String) {
+    let mut selected = codes.iter().find(|s| !s.is_empty());
+    let mut best = 5;
+    if !uncertain {
+        for code in &codes {
+            let rank = match code.as_str() {
+                "permission_denied" | "forbidden" | "unauthorized" | "approval_required"
+                | "access_revoked" => 0,
+                "invalid_params"
+                | "validation_error"
+                | "invalid_arguments"
+                | "unresolved_param_reference"
+                | "schema_validation_failed"
+                | "tool_bad_request" => 1,
+                "budget_exceeded"
+                | "quota_exceeded"
+                | "resource_exhausted"
+                | "tool_billing_blocked"
+                | "rate_limited"
+                | "tool_rate_limited"
+                | "tool_concurrency_limited"
+                | "tool_circuit_open" => 2,
+                "temporarily_unavailable"
+                | "connection_refused"
+                | "service_unavailable"
+                | "timeout"
+                | "timed_out"
+                | "transport_error"
+                | "upstream_unavailable"
+                | "tool_unavailable"
+                | "tool_rate_limit_backend_unavailable" => 3,
+                "not_found"
+                | "unsupported_operation"
+                | "capability_unavailable"
+                | "method_not_supported"
+                | "permanent_failure"
+                | "tool_not_found"
+                | "business_rule" => 4,
+                _ => continue,
+            };
+            if rank < best {
+                best = rank;
+                selected = Some(code);
+            }
+        }
+    }
+    let (kind, action) = [
+        ("permission", "wait"),
+        ("parameter", "repair"),
+        ("resource", "wait"),
+        ("transient", "retry"),
+        ("permanent", "redecompose"),
+        ("unknown", if uncertain { "reconcile" } else { "wait" }),
+    ][best];
+    (
+        kind,
+        action,
+        selected
+            .cloned()
+            .unwrap_or_else(|| "unclassified_failure".into()),
+    )
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -187,6 +256,7 @@ mod python {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(super::revision_recovery, m)?)?;
         m.add_function(wrap_pyfunction!(http_failure_kind, m)?)?;
         m.add_function(wrap_pyfunction!(exception_recovery, m)?)?;
         m.add_function(wrap_pyfunction!(receipt_recovery, m)?)
@@ -220,5 +290,22 @@ fn uncertain_writes_do_not_inherit_transport_retries() {
     assert_eq!(
         decision,
         ("authorization".into(), "reconcile", "unknown".into())
+    );
+}
+
+#[test]
+fn revision_does_not_retry_unknown_effects_or_bypass_denial() {
+    let codes = vec![
+        "timeout".into(),
+        "forbidden".into(),
+        "access_revoked".into(),
+    ];
+    assert_eq!(
+        revision_recovery(codes.clone(), true),
+        ("unknown", "reconcile", "timeout".into())
+    );
+    assert_eq!(
+        revision_recovery(codes, false),
+        ("permission", "wait", "forbidden".into())
     );
 }

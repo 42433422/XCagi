@@ -153,3 +153,8 @@ scoped sampling, validated event history and settlement before dispatch.
 Read batches adapt core/src/tools/parallel.rs and session/turn.rs (FuturesOrdered).
 XCAGI binds the published read contracts to the original grant generation and
 checks billing, employee scope and SQL receipts before advancing the turn.
+XCAGI adapted core/src/agent/control/runtime_context.rs for shared employee dependencies
+and compared core/src/tasks/mod.rs, app-server/src/thread_status.rs, codex-client/src/retry.rs
+and core/src/{session/rollout_budget,rollout_budget}.rs. Revision conflicts, role checks,
+original receipt fences and integer commitments remain specific to XCAGI.
+Linux workspace policy follows linux-sandbox/src/{linux_run_main,bwrap}.rs for the inner executable.

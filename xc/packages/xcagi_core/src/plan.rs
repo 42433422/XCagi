@@ -79,14 +79,22 @@ impl PlanGraph {
         if activation == Some(true) || order.len() == self.edges.len() {
             Ok((order, layers))
         } else {
-            Err(cycle(&self.edges, self.discovery))
+            Err(walk(&self.edges, self.discovery, true, |_, _| {})
+                .expect("unfinished topological layer without cycle"))
         }
     }
 }
 
 /// Iterative DFS like CPython 3.12 graphlib. Start at the first *discovered* node,
 /// even if it was introduced as a predecessor before its own declaration.
-fn cycle(edges: &[Vec<usize>], discovery: Vec<usize>) -> Vec<usize> {
+/// Diagnostics stop on a back edge. Employee graphs also need postorder,
+/// including cyclic components, with the root of each traversal tree.
+pub(crate) fn walk(
+    edges: &[Vec<usize>],
+    discovery: impl IntoIterator<Item = usize>,
+    stop_on_cycle: bool,
+    mut finish: impl FnMut(usize, usize),
+) -> Option<Vec<usize>> {
     let mut seen = vec![false; edges.len()];
     let mut active = vec![false; edges.len()];
     let mut stack = Vec::new();
@@ -100,24 +108,25 @@ fn cycle(edges: &[Vec<usize>], discovery: Vec<usize>) -> Vec<usize> {
             seen[*v] = true;
             let Some(&next) = children.next() else {
                 active[*v] = false;
+                finish(root, *v);
                 stack.pop();
                 continue;
             };
-            if active[next] {
+            if stop_on_cycle && active[next] {
                 let mut path: Vec<_> = stack
                     .iter()
                     .map(|&(i, _)| i)
                     .skip_while(|&i| i != next)
                     .collect();
                 path.push(next);
-                return path;
+                return Some(path);
             }
             if !seen[next] {
                 stack.push((next, edges[next].iter()));
             }
         }
     }
-    unreachable!("unfinished topological layer without cycle")
+    None
 }
 
 #[cfg(feature = "python")]

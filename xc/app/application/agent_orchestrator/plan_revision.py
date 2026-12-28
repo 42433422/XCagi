@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import copy
 import re
-from collections import deque
 from dataclasses import replace
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field
+from xcagi_core import revision_coverage, revision_dependencies, revision_recovery, revision_roots
 
 from app.application.agent_orchestrator.param_references import validate_plan_references
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, active_plan_steps
@@ -166,46 +166,6 @@ def _map_references(value: Any, sources: dict[str, str], *, semantic: bool = Fal
     return copy.deepcopy(value)
 
 
-def _implicit_edges(plan: PlanGraph, identities: set[str]) -> list[tuple[str, str]]:
-    implicit: set[tuple[str, str]] = set()
-    for node in plan.nodes:
-        for source, _path in _references(node.params):
-            if source not in identities:
-                raise PlanRevisionError("invalid_reference", f"Unknown input source: {source}")
-            if source not in node.depends_on:
-                implicit.add((source, node.node_id))
-    contracts = _contracts(plan)
-    if not contracts:
-        return sorted(implicit)
-    for source in identities:
-        left = contracts.get(source) or {}
-        for target in identities:
-            if source == target:
-                continue
-            right = contracts.get(target) or {}
-            same_group = bool(left.get("consistency_group")) and left.get(
-                "consistency_group"
-            ) == right.get("consistency_group")
-            data_dependency = set(left.get("writes") or []) & set(right.get("reads") or [])
-            resource_conflict = set(left.get("exclusive_resources") or []) & set(
-                right.get("exclusive_resources") or []
-            )
-            competing_writes = set(left.get("writes") or []) & set(right.get("writes") or [])
-            if same_group or data_dependency or resource_conflict or competing_writes:
-                implicit.add((source, target))
-    return sorted(implicit)
-
-
-def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
-    seen = set(roots)
-    pending = deque(roots)
-    while pending:
-        for target in edges.get(pending.popleft(), set()) - seen:
-            seen.add(target)
-            pending.append(target)
-    return seen
-
-
 def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> FailureImpact:
     order, error = _plan_order(plan)
     if error:
@@ -216,9 +176,23 @@ def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> Failure
         raise PlanRevisionError(
             "unknown_failure_node", "Failure nodes must belong to the active plan"
         )
-    implicit = _implicit_edges(plan, identities)
-    roots, affected = workflow_schedule(plan, order, implicit=implicit).impact(failures)
+    references = []
+    for node in plan.nodes:
+        for source, _path in _references(node.params):
+            if source not in identities:
+                raise PlanRevisionError("invalid_reference", f"Unknown input source: {source}")
+            if source not in node.depends_on:
+                references.append((source, node.node_id))
     contracts = _contracts(plan)
+    implicit = revision_dependencies(
+        [
+            (key, row.get("reads") or [], row.get("writes") or [],
+             row.get("exclusive_resources") or [], row.get("consistency_group") or "")
+            for key, row in contracts.items() if key in identities
+        ],
+        references,
+    )
+    roots, affected = workflow_schedule(plan, order, implicit=implicit).impact(failures)
     return FailureImpact(
         root_node_ids=sorted(roots),
         affected_node_ids=sorted(affected),
@@ -315,7 +289,6 @@ def classify_local_failure(run: AgentRun, step: AgentStep) -> FailureResult:
         )
     rows = execution_result_envelopes(step.output, include_execution=True)
     codes = [str(row.get("error_code") or "").lower() for row in rows]
-    code = next((value for value in codes if value), "unclassified_failure")
     calls = [call for call in run.tool_calls if call.step_id == step.step_id]
     uncertain = execution_result_outcome_unknown(step.output, include_execution=True) or any(
         call.status == "running"
@@ -324,81 +297,12 @@ def classify_local_failure(run: AgentRun, step: AgentStep) -> FailureResult:
     )
     if not replacement_effects_safe(run, step):
         uncertain = True
-    permission = {
-        "permission_denied",
-        "forbidden",
-        "unauthorized",
-        "approval_required",
-        "access_revoked",
-    }
-    parameters = {
-        "invalid_params",
-        "validation_error",
-        "invalid_arguments",
-        "unresolved_param_reference",
-        "schema_validation_failed",
-        "tool_bad_request",
-    }
-    resources = {
-        "budget_exceeded",
-        "quota_exceeded",
-        "resource_exhausted",
-        "tool_billing_blocked",
-        "rate_limited",
-        "tool_rate_limited",
-        "tool_concurrency_limited",
-        "tool_circuit_open",
-    }
-    transient = {
-        "temporarily_unavailable",
-        "connection_refused",
-        "service_unavailable",
-        "timeout",
-        "timed_out",
-        "transport_error",
-        "upstream_unavailable",
-        "tool_unavailable",
-        "tool_rate_limit_backend_unavailable",
-    }
-    permanent = {
-        "not_found",
-        "unsupported_operation",
-        "capability_unavailable",
-        "method_not_supported",
-        "permanent_failure",
-        "tool_not_found",
-        "business_rule",
-    }
-    kind: Any = "unknown"
-    strategy: Any = "wait"
-    if uncertain:
-        strategy = "reconcile"
-    else:
-        for known, category, recovery in (
-            (permission, "permission", "wait"),
-            (parameters, "parameter", "repair"),
-            (resources, "resource", "wait"),
-            (transient, "transient", "retry"),
-            (permanent, "permanent", "redecompose"),
-        ):
-            matched = next((value for value in codes if value in known), None)
-            if matched is not None:
-                kind, strategy = category, recovery
-                # Report the same concrete code that determined the recovery strategy.
-                code = matched
-                break
+    kind, strategy, code = revision_recovery(codes, uncertain)
     completed = [row["node_id"] for row in frozen_verified_results(run)]
     # Superseded failures remain in the immutable ledger, not in the current graph.
     active_steps = active_plan_steps(run)
-    failed = {item.node_id for item in active_steps if item.status == "failed"}
-    successors: dict[str, set[str]] = {item.node_id: set() for item in active_steps}
-    for item in active_steps:
-        for source in item.depends_on:
-            successors.setdefault(source, set()).add(item.node_id)
-    roots = sorted(
-        identity
-        for identity in failed
-        if not any(identity in _reachable(successors, {source}) for source in failed - {identity})
+    roots = revision_roots(
+        [(item.node_id, item.depends_on, item.status == "failed") for item in active_steps]
     )
     return FailureResult(
         node_id=step.node_id,
@@ -613,8 +517,7 @@ def validate_and_apply_revision(
                     "Replacement cannot override original branch routing",
                 )
             sink.next, sink.branches = original.next, copy.deepcopy(original.branches)
-        predecessors = {node: set(new_nodes[node].depends_on) & set(group) for node in group}
-        if _reachable(predecessors, {source}) != set(group):
+        if not revision_coverage(source, {node: new_nodes[node].depends_on for node in group}):
             raise PlanRevisionError(
                 "uncovered_replacement_output",
                 "Output source must depend on every replacement task",

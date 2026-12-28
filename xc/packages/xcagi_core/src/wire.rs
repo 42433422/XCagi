@@ -385,6 +385,30 @@ permissions.xcagi-task.filesystem.":minimal" = "read"
 permissions.xcagi-task.filesystem.":workspace_roots" = "write"
 permissions.xcagi-task.network.enabled = false"#;
 
+// Linux's inner bubblewrap stage re-executes current_exe(). Under :minimal
+// the packaged executable is outside the visible filesystem. Bind that exact
+// file read-only, never its environment, directory, a glob or a workspace path.
+fn quote(s: &str) -> String {
+    Value::from(s).to_string().replace('\x7f', "\\u007f")
+}
+
+pub fn linux_reexec(binary: &str) -> Result<String, &'static str> {
+    let path = std::path::Path::new(binary);
+    if !path.is_absolute() || !path.is_file() || binary.contains(['*', '?', '[', ']']) {
+        return Err("Linux workspace requires an exact runtime executable");
+    }
+    Ok(format!(
+        "permissions.{WORKSPACE}.filesystem.{} = \"read\"\n",
+        quote(binary)
+    ))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(name = "linux_reexec")]
+fn py_linux_reexec(binary: &str) -> PyResult<String> {
+    linux_reexec(binary).map_err(PyValueError::new_err)
+}
+
 /// Codex ModelProviderInfo and McpServerConfig. Credentials stay in launcher
 /// environment variables. Tool approval only admits the request to the host.
 pub fn wire_config(
@@ -412,7 +436,6 @@ pub fn wire_config(
         return Err("Xiaox may only expose the controlled business bridge tools");
     }
     // JSON strings are TOML basic strings except for the unescaped DEL byte.
-    let quote = |s: &str| Value::from(s).to_string().replace('\x7f', "\\u007f");
     let sandbox = if workspace {
         ISOLATED
     } else {
@@ -524,6 +547,7 @@ fn py_wire_config(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
     m.add_function(wrap_pyfunction!(py_wire_config, m)?)?;
+    m.add_function(wrap_pyfunction!(py_linux_reexec, m)?)?;
     m.add_function(wrap_pyfunction!(thread_binding, m)?)?;
     m.add_function(wrap_pyfunction!(wire_thread, m)?)?;
     m.add_function(wrap_pyfunction!(wire_thread_id, m)?)?;

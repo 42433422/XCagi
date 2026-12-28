@@ -10,13 +10,14 @@ from xcagi_core import (
 from xcagi_core import (
     continuation_blocked,
     continuation_steps,
+    control_transition,
     same_planned_call,
 )
+from xcagi_core import resumed_run_status as resumed_run_status
 
 from app.application.agent_orchestrator.execution_lease import DurableExecutionLeaseMixin
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
-    RunStatus,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
@@ -27,7 +28,6 @@ from app.domain.task_lifecycle.results import execution_result_envelopes
 _CANCEL_PROPAGATION_KEY = "cancel_propagation"
 _CANCEL_PROPAGATION_BATCH = 64
 _CANCEL_PROPAGATION_DEPTH = 64
-_PAUSABLE_WAITS = {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
 
 
 def reconcile_cancelled_subtasks(
@@ -406,13 +406,6 @@ def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
         raise ValueError("续跑不能重置已完成步骤的回执")
 
 
-def resumed_run_status(run: AgentRun) -> RunStatus:
-    saved = (run.metadata.get("control") or {}).get("resume_status")
-    if saved in _PAUSABLE_WAITS:
-        return cast("RunStatus", saved)
-    return "waiting_user" if any(step.status == "waiting_user" for step in run.steps) else "queued"
-
-
 def _matches_control(command: Any, action: str, command_id: str | None = None) -> bool:
     return (
         command is not None
@@ -454,10 +447,6 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                 return cast("AgentRun", previous)
             run = copy.deepcopy(previous)
             self._mark_controlled(run, control, requested_by=requested_by, command_id=command_id)
-            if control == "pause":
-                run.metadata["control"]["resume_status"] = (
-                    previous.status if previous.status in _PAUSABLE_WAITS else "running"
-                )
             try:
                 saved = self._repo.save_control_if_unchanged(run, previous)
             except ExecutionControlConflict:
@@ -928,38 +917,19 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         command_id: str = "",
     ) -> None:
         channel = str(run.metadata.get("channel") or "").strip().lower()
-        if (
-            run.metadata.get("trace_mode")
-            in {"legacy_planner_run", "legacy_planner_run_with_tools"}
-            or channel in {"compat_chat_stream", "compat_chat_stream_langgraph"}
-        ) and run.status in {"planning", "running", "retrying"}:
-            # The observation callback may not have run yet. Persist the replay
-            # gate atomically with control while the original stream can write.
+        resume, fence, recovery, skipped, completed = control_transition(run, control == "cancel", channel)
+        if fence:
             run.metadata["non_retryable"] = True
+        if recovery:
             run.metadata["recovery"] = {
                 **(run.metadata.get("recovery") or {}),
                 "state": "manual_reconciliation_required",
-                "error_code": "legacy_stream_control_unsettled",
-            }
-        if (
-            run.metadata.get("admin_employee_key")
-            and run.metadata.get("non_retryable")
-            and len(run.steps) == 1
-            and run.steps[0].status == "running"
-            and not run.final_output.get("admin_employee_receipt")
-        ):
-            # A pre-upgrade running step can have zero attempts even when its
-            # non-idempotent callback already started. New grants transition pending to running.
-            run.metadata["recovery"] = {
-                **(run.metadata.get("recovery") or {}),
-                "state": "manual_reconciliation_required",
-                "error_code": "employee_call_in_flight",
+                "error_code": recovery,
             }
         if control == "cancel":
-            for step in run.steps:
-                if step.status in {"pending", "retrying", "waiting_user"}:
-                    step.status = "skipped"
-                    step.error = "run cancelled before execution"
+            for step in skipped:
+                step.status = "skipped"
+                step.error = "run cancelled before execution"
             run.status = "cancelled"
             run.error = (
                 "任务已停止继续执行；已有调用结果仍需人工核对"
@@ -972,14 +942,13 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             "state": run.status,
             "requested_by": requested_by,
             "command_id": command_id,
+            **({"resume_status": resume} if resume else {}),
         }
         if control == "cancel":
             run.final_output = {
                 **dict(run.final_output or {}),
                 "cancelled": True,
-                "completed_step_ids": [
-                    step.step_id for step in run.steps if step.status == "completed"
-                ],
+                "completed_step_ids": completed,
             }
         event_type = f"run.{run.status}"
         if any(event.event_type == event_type for event in run.events):

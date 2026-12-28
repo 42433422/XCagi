@@ -28,6 +28,7 @@ from xcagi_core import (
     Sampling,
     TurnItems,
     TurnMessages,
+    linux_reexec,
     notice_scope,
     project_notice,
     thread_binding,
@@ -220,14 +221,17 @@ class XiaoxTransport:
         self._sampling_open = False
         self._sampler: Sampling | None = None
 
-    def _prepare(self) -> Path:
+    def _prepare(self, binary: Path | None = None) -> Path:
         for directory in (self.runtime_dir, self.workspace, self.runtime_dir / "tmp"):
             if directory.is_symlink():
                 raise XiaoxTransportError(
                     "xiaox_scope_invalid", "Runtime directory is not isolated"
                 )
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _write_private(self.runtime_dir / "config.toml", self.config._policy)
+        policy = self.config._policy
+        if binary is not None and self.config.native_workspace and sys.platform == "linux":
+            policy = linux_reexec(str(binary)) + policy
+        _write_private(self.runtime_dir / "config.toml", policy)
         return self.runtime_dir / "launch.json"
 
     async def __aenter__(self) -> XiaoxTransport:
@@ -252,7 +256,9 @@ class XiaoxTransport:
                 raise XiaoxTransportError(
                     "xiaox_runtime_unavailable", "Pinned Xiaox runtime is unavailable"
                 )
-            plan_path = self._prepare()
+            if sys.platform == "linux":
+                binary_path = binary_path.resolve(strict=True)
+            plan_path = self._prepare(binary_path)
             if sys.platform == "win32":
                 self._job = WindowsRuntimeJob()
             self._client = _RuntimeClient(

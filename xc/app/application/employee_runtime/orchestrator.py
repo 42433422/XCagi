@@ -227,57 +227,31 @@ class EmployeeOrchestrator:
                 raise CollaborationPlanError("管理岗原始合同不可用", "employee_dependency_missing")
         else:
             graph = self.graph
-        cycle = graph.execution_cycle(root)
-        order = graph.execution_order(root)
-        groups = {}
-        if cycle:
+        rows, groups = graph.context_plan(root)
+        if groups is not None:
             from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
 
             official = all_planned_duty_employee_ids()
             if any(
-                (owners.get(node.removeprefix("skill:")) or node) not in official for node in order
+                (owners.get(node.removeprefix("skill:")) or node) not in official for node, _ in rows
             ):
                 raise CollaborationPlanError(
                     "员工协作依赖存在环，未执行任何节点", "employee_dependency_cycle"
                 )
-            # These are context reads. Mutually dependent roles each provide
-            # their own contract once; no role may sign off another's business work.
-            reachable = {node: set(graph.execution_order(node)) for node in order}
-            groups = {
-                node: {other for other in reachable[node] if node in reachable[other]}
-                for node in order
-            }
-        if len(order) <= 1:
+        if len(rows) <= 1:
             return None
-        if any(worker not in graph.edges for worker in order):
+        if any(worker not in graph.edges for worker, _ in rows):
             raise CollaborationPlanError(
                 "员工协作依赖的员工包不存在，未执行任何节点", "employee_dependency_missing"
             )
 
-        exec_order = order if include_root else [n for n in order if n != root]
-        if not exec_order:
-            return None
-
+        if not include_root:
+            rows = [(node, deps) for node, deps in rows if node != root]
+        exec_order = [node for node, _ in rows]
         task_ids = _task_ids(scope, "context", exec_order)
         build = _employee_node_factory("context")
         nodes: list[WorkflowNode] = []
-        for node_eid in exec_order:
-            if groups:
-                members = groups[node_eid]
-                prerequisites = {
-                    peer
-                    for member in members
-                    for dep in graph.edges.get(member, [])
-                    if dep not in members
-                    for peer in groups[dep]
-                }
-                direct_deps = [dep for dep in exec_order if dep in prerequisites]
-            else:
-                direct_deps = [
-                    dep
-                    for dep in graph.edges.get(node_eid, [])
-                    if dep in exec_order and dep != node_eid
-                ]
+        for node_eid, direct_deps in rows:
             skill_id = node_eid.removeprefix("skill:") if node_eid.startswith("skill:") else None
             if skill_id is not None and skill_id not in owners:
                 raise CollaborationPlanError("员工技能无承接者", "employee_dependency_missing")
@@ -291,10 +265,10 @@ class EmployeeOrchestrator:
                     "source": "employee_collaboration",
                     "client_surface": "employee_runtime",
                     "root_employee_id": eid,
-                    **({"management_context_source": "declared_duties"} if groups else {}),
+                    **({"management_context_source": "declared_duties"} if groups is not None else {}),
                 },
             }
-            parents = [task_ids[dependency] for dependency in direct_deps]
+            parents = [task_ids[dependency] for dependency in direct_deps if dependency in task_ids]
             nodes.append(build(task_ids[node_eid], params, parents, f"员工协作节点 {node_eid}"))
         metadata = {
             "root_employee_id": eid,
@@ -302,9 +276,8 @@ class EmployeeOrchestrator:
             "objective": task,
             "employee_task_ids": task_ids,
         }
-        if groups:
-            shared = {tuple(sorted(group)) for group in groups.values() if len(group) > 1}
-            metadata["reciprocal_context_groups"] = [list(group) for group in sorted(shared)]
+        if groups is not None:
+            metadata["reciprocal_context_groups"] = groups
         return PlanGraph(
             plan_id=f"emp-collab-{eid}",
             intent=f"员工 {eid} 协作编排",

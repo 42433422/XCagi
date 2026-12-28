@@ -11,7 +11,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from xcagi_core import employee_call_matches, native_employee_child
+from xcagi_core import child_commitment, employee_call_matches, native_employee_child
 
 from app.application.agent_orchestrator.task_context import (
     apply_task_context,
@@ -280,36 +280,29 @@ def unaccounted_child_budget(parent: Any, read_run: Callable[[str], Any]) -> int
     for row in calls.values():
         if isinstance(key := row.get("child_task_id"), str):
             aliases.setdefault(key, []).append(row)
+
+    def bounded() -> bool:
+        context = parent.metadata.get("runtime_context") or {}
+        return extract_ai_cost_budget_units(parent.metadata, context) is not None
+
     total = 0
     for child_id in parent.metadata.get("child_results") or {}:
         child = read_run(child_id)
         if child is None or not child.metadata.get(CONTRACT_KEY):
             raise SubtaskContractError("subtask_budget_unknown", "原子任务预算缺少可核对回执")
         contract = validate_contract(child.metadata[CONTRACT_KEY])
-        spent = recorded_budget_units(child.metadata, "ai_cost_units_total")
-        matching = aliases.get(contract.task_id, [])
-        settled = any(
-            row.get("state") == "completed" and (row.get("receipt") or {}).get("success") is True
-            for row in matching
+        commitment = child_commitment(
+            child,
+            recorded_budget_units(child.metadata, "ai_cost_units_total"),
+            contract.budget.cost_units,
+            aliases.get(contract.task_id, []),
+            requires_retry_reconciliation,
+            bounded,
+            recorded_budget_units,
         )
-        if settled or (
-            child.status in {"completed", "cancelled", "rejected", "failed"}
-            and not requires_retry_reconciliation(child)
-        ):
-            obligation = spent
-        elif contract.budget.cost_units is None:
-            if extract_ai_cost_budget_units(parent.metadata, parent.metadata.get("runtime_context") or {}) is not None:
-                raise SubtaskContractError("subtask_budget_unknown", "在途子任务没有明确预算上限")
-            obligation = spent
-        else:
-            obligation = max(spent, contract.budget.cost_units)
-        accounted = max(
-            (recorded_budget_units(row, "accounted_cost_units") for row in matching), default=0
-        )
-        reserved = max(
-            (recorded_budget_units(row, "reservation_units") for row in matching), default=0
-        )
-        total += max(0, obligation - accounted - reserved)
+        if commitment is None:
+            raise SubtaskContractError("subtask_budget_unknown", "在途子任务没有明确预算上限")
+        total += commitment
     return total
 
 

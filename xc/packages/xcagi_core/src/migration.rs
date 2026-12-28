@@ -141,6 +141,86 @@ pub fn repairs<R: RepairRow, I: IntoIterator<Item = Result<R, R::Error>>>(
     Ok(())
 }
 
+// Contracts are scoped to the current plan. Only compare nodes sharing a
+// resource. Writers block readers, but a failed reader never blocks a writer.
+type Contract = (String, Vec<String>, Vec<String>, Vec<String>, String);
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn revision_dependencies(
+    contracts: Vec<Contract>,
+    references: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut implicit: BTreeSet<_> = references.into_iter().collect();
+    let mut consumers = HashMap::<_, Vec<_>>::new();
+    for (id, reads, writes, locks, group) in &contracts {
+        for key in reads.iter().chain(writes) {
+            consumers.entry((0, key)).or_default().push(id);
+        }
+        for key in locks {
+            consumers.entry((1, key)).or_default().push(id);
+        }
+        if !group.is_empty() {
+            consumers.entry((2, group)).or_default().push(id);
+        }
+    }
+    for (id, _, writes, locks, group) in &contracts {
+        let affected = writes
+            .iter()
+            .map(|v| (0, v))
+            .chain(locks.iter().map(|v| (1, v)))
+            .chain((!group.is_empty()).then_some((2, group)));
+        for key in affected {
+            for &target in &consumers[&key] {
+                if id != target {
+                    implicit.insert((id.clone(), target.clone()));
+                }
+            }
+        }
+    }
+    implicit.into_iter().collect()
+}
+
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn revision_coverage(source: String, mut predecessors: Edges) -> bool {
+    let group: BTreeSet<_> = predecessors.keys().cloned().collect();
+    for deps in predecessors.values_mut() {
+        deps.retain(|id| group.contains(id));
+    }
+    let mut seen = BTreeSet::from([source]);
+    propagate(predecessors, &mut seen);
+    seen == group
+}
+
+/// Only active steps participate. Unlike a workflow route, every explicit
+/// prerequisite is required. A cycle of failed steps has no unique root.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn revision_roots(steps: Vec<(String, Vec<String>, bool)>) -> Vec<String> {
+    let names: indexmap::IndexSet<_> = steps.iter().map(|(id, _, _)| id.as_str()).collect();
+    let mut failed = BTreeSet::new();
+    let mut edges = vec![Vec::new(); names.len()];
+    for (id, deps, failure) in &steps {
+        if *failure {
+            failed.insert(id.as_str());
+        }
+        edges[names.get_index_of(id.as_str()).unwrap()].extend(
+            deps.iter()
+                .filter_map(|dep| names.get_index_of(dep.as_str())),
+        );
+    }
+    failed
+        .iter()
+        .filter(|&&id| {
+            let mut root = true;
+            crate::plan::walk(&edges, names.get_index_of(id), false, |start, i| {
+                if i != start && failed.contains(names[i]) {
+                    root = false;
+                }
+            });
+            root
+        })
+        .map(|id| (*id).to_owned())
+        .collect()
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -245,6 +325,9 @@ mod python {
         Ok(sources)
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(super::revision_dependencies, m)?)?;
+        m.add_function(wrap_pyfunction!(super::revision_coverage, m)?)?;
+        m.add_function(wrap_pyfunction!(super::revision_roots, m)?)?;
         m.add_function(wrap_pyfunction!(migration_impact, m)?)?;
         m.add_function(wrap_pyfunction!(migration_repair_sources, m)?)
     }
@@ -262,4 +345,42 @@ fn removed_child_invalidates_parent_but_not_sibling() {
     let (affected, inherited, _) = revision.finish();
     assert_eq!(affected, ["consumer", "parent", "removed"]);
     assert_eq!(inherited, ["sibling"]);
+}
+
+#[test]
+fn revision_roots_cross_successes_but_not_unrelated_branches() {
+    let roots = revision_roots(vec![
+        ("leaf".into(), vec!["mid".into()], true),
+        ("mid".into(), vec!["root".into()], false),
+        ("root".into(), vec![], true),
+        ("other".into(), vec![], true),
+    ]);
+    assert_eq!(roots, ["other", "root"]);
+    let facts = vec![
+        (
+            "a".into(),
+            vec![],
+            vec!["file".into()],
+            vec![],
+            String::new(),
+        ),
+        (
+            "b".into(),
+            vec!["file".into()],
+            vec![],
+            vec![],
+            String::new(),
+        ),
+        (
+            "c".into(),
+            vec![],
+            vec![],
+            vec!["file".into()],
+            "file".into(),
+        ),
+    ];
+    assert_eq!(
+        revision_dependencies(facts, vec![]),
+        [("a".into(), "b".into())]
+    );
 }

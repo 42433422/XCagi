@@ -153,13 +153,6 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
         requested_by=control.get("requested_by", ""),
         command_id=control.get("command_id", ""),
     )
-    if run.status == "paused":
-        expected.metadata["control"]["resume_status"] = (
-            previous.status
-            if previous.status
-            in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
-            else "running"
-        )
     before, after = _run_evidence_snapshot(expected), _run_evidence_snapshot(run)
     events = after.pop("events")
     before.pop("events")

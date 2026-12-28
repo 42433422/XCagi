@@ -1,6 +1,7 @@
 //! Codex wait_agent observes a wakeup. Only the frozen parent and original
 //! SQL call can establish that the assigned employee performed this work.
 use crate::context::View;
+use crate::cost::{remaining, Units};
 use crate::outcomes::Receipt;
 use crate::plan::{required, Record};
 
@@ -226,13 +227,88 @@ pub fn plan<R: Record>(
     Ok(true)
 }
 
+pub fn child_settled<R: Record>(row: &R) -> Result<bool, R::Error> {
+    if !row.field("state")?.equals("completed")? {
+        return Ok(false);
+    }
+    let receipt = row.field("receipt")?;
+    Ok(receipt.truthy()? && receipt.dictionary()? && receipt.field("success")?.is_true())
+}
+
+/// A posted child receipt releases its ceiling, not its actual spend.
+/// Alias rows describe the same task: take the maximum of each ledger
+/// column independently. Subtract successively to avoid overflowing a sum.
+pub fn child_commitment<R, U: Units, I: Iterator<Item = R>>(
+    spent: U,
+    ceiling: Option<U>,
+    aliases: impl Fn() -> I,
+    settled: impl Fn(&R) -> Result<bool, U::Error>,
+    terminal: impl FnOnce() -> Result<bool, U::Error>,
+    bounded: impl FnOnce() -> Result<bool, U::Error>,
+    posted: impl Fn(&R, &'static str) -> Result<U, U::Error>,
+) -> Result<Option<U>, U::Error> {
+    let mut obligation = spent;
+    let mut released = false;
+    for row in aliases() {
+        if settled(&row)? {
+            released = true;
+            break;
+        }
+    }
+    if !released && !terminal()? {
+        match ceiling {
+            Some(limit) if obligation.below(&limit)? => obligation = limit,
+            None if bounded()? => return Ok(None),
+            _ => (),
+        }
+    }
+    for key in ["accounted_cost_units", "reservation_units"] {
+        let mut peak = obligation.zero();
+        for row in aliases() {
+            let amount = posted(&row, key)?;
+            if peak.below(&amount)? {
+                peak = amount;
+            }
+        }
+        obligation = remaining(&obligation, &peak)?;
+    }
+    Ok(Some(obligation))
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
+    use crate::context::View;
     use crate::verification::Row;
     use pyo3::{prelude::*, types::PyList};
     type Value<'py> = Bound<'py, PyAny>;
+
+    #[pyfunction(signature=(child, spent, ceiling, aliases, reconcile, bounded, posted))]
+    fn child_commitment<'py>(
+        child: &Value<'py>,
+        spent: Value<'py>,
+        ceiling: Option<Value<'py>>,
+        aliases: &Bound<'py, PyList>,
+        reconcile: &Value<'py>,
+        bounded: &Value<'py>,
+        posted: &Value<'py>,
+    ) -> PyResult<Option<Value<'py>>> {
+        super::child_commitment(
+            spent,
+            ceiling,
+            || aliases.iter(),
+            super::child_settled,
+            || {
+                Ok(matches!(
+                    child.getattr("status")?.string(),
+                    Some("completed" | "cancelled" | "rejected" | "failed")
+                ) && !reconcile.call1((child,))?.is_truthy()?)
+            },
+            || bounded.call0()?.is_truthy(),
+            |row, key| posted.call1((row, key)),
+        )
+    }
 
     #[pyfunction]
     fn employee_call_matches<'py>(
@@ -294,6 +370,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(child_commitment, m)?)?;
         m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
         m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
         m.add_function(wrap_pyfunction!(employee_authority_matches, m)?)?;
@@ -301,6 +378,27 @@ mod python {
         m.add_function(wrap_pyfunction!(employee_plan_matches, m)?)
     }
 }
+#[test]
+fn alias_credits_do_not_overflow_or_release_unsettled_work() {
+    use serde_json::json;
+    let rows = [json!({"state":"completed","receipt":{"success":1}})];
+    let project = |ceiling, credit| {
+        child_commitment(
+            30_u128,
+            ceiling,
+            || rows.iter(),
+            |r| Ok(child_settled(r).unwrap()),
+            || Ok(false),
+            || Ok(true),
+            |_, _| Ok(credit),
+        )
+    };
+    assert_eq!(project(None, 0), Ok(None));
+    assert_eq!(project(Some(80), 10), Ok(Some(60)));
+    assert_eq!(project(Some(15), 0), Ok(Some(30)));
+    assert_eq!(project(Some(u128::MAX), u128::MAX), Ok(Some(0)));
+}
+
 #[test]
 fn two_matching_children_never_inherit_approval() {
     use serde_json::json;

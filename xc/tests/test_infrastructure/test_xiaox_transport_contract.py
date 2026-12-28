@@ -804,3 +804,26 @@ async def test_snapshot_can_expire_without_stealing_the_next_reply(config, fake_
         # The peer sends the old snapshot immediately before this acknowledgement.
         assert (await runtime.compact_thread())["item_id"] == "compact-1"
         assert _methods(log).count("thread/read") == _methods(log).count("turn/start") == 1
+
+
+async def test_linux_workspace_reexec_reads_only_the_resolved_binary(config, fake_runtime, monkeypatch):
+    import tomllib
+
+    from app.infrastructure.xiaox import transport
+
+    monkeypatch.setattr(transport, "sys", SimpleNamespace(platform="linux"))
+    binary, _ = fake_runtime
+    real = binary.rename(binary.with_name('pinned "runtime"')).resolve()
+    binary.symlink_to(real)
+    options = replace(config, codex_bin=str(binary), native_workspace=True)
+    async with XiaoxTransport(options) as runtime:
+        policy = tomllib.loads((runtime.runtime_dir / "config.toml").read_text())
+        assert policy["permissions"][policy["default_permissions"]] == {
+            "filesystem": {":minimal": "read", ":workspace_roots": "write", str(real): "read"},
+            "network": {"enabled": False},
+        }
+    wildcard = real.rename(real.with_name("runtime*"))
+    with pytest.raises(ValueError, match="exact runtime executable"):
+        runtime._prepare(wildcard)
+    with pytest.raises(ValueError, match="exact runtime executable"):
+        runtime._prepare(wildcard.parent)
