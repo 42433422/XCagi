@@ -1,5 +1,5 @@
 {
-  "lines": 3132424,
+  "lines": 3132514,
   "updated": "2026-12-29",
-  "note": "用户明确指令「全部补上」五星花视频全流程；本轮为修复 live 实测发现跨轮 last_draft_order_no 残留旧单号导致确认失败新增 stale session 回归测试 1 项（test_wuxinghua_gaps.py 非 vendor 测试行 +29 行），其余修改均在 vendor/ 内不计入棘轮。"
+  "note": "用户 2026-12-29 明确要求五星花会计微信发送暂时封锁、仅只读读取微信文件并把产物放桌面：非 vendor 行数净增 90 行（测试新增发送封锁/桌面草稿断言约 +80、宿主 wechat_reception 5 行 silent 分支、README 1 行、CHANGELOG 1 行；拦截与桌面导出逻辑主要在 vendor/ 不计入棘轮）；后续解封时再回收。"
 }
