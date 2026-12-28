@@ -673,11 +673,12 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             result["query"] = query
         gap_query = _gap_original_query if _gap_original_query is not None else original_query
         if result.get("success") and not result.get("chunks") and gap_query:
-            self._record_query_gap(
+            if self._record_query_gap(
                 dataset_id,
                 gap_query,
                 str(result.get("tenant_id") or tenant_id),
-            )
+            ) is False:
+                result["query_gap_recording_unconfirmed"] = True
         return result
 
     def set_chunk_enabled(
@@ -809,7 +810,7 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             dataset_id, tenant_id=tenant_id, access_context=access_context
         )
 
-    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> None:
+    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> bool:
         return self._quality._record_query_gap(dataset_id, query, tenant_id)
 
     def synonyms(

@@ -352,6 +352,7 @@ async def handle_wechat_turn(
         return {"queued": False, "reason": "重复消息（15分钟内已受理）", "duplicate": True}
 
     # 封面字段确定性提取 + 模型提取合并
+    prev_ck = _cover_key(store.load(user_id)["cover"])
     regex_cov = store.extract_cover_regex(message)
     if regex_cov:
         store.apply_cover_updates(user_id, regex_cov)  # 校验落盘
@@ -452,7 +453,6 @@ async def handle_wechat_turn(
     if isinstance(data.get("cover_updates"), dict):
         cover_updates.update(store.apply_cover_updates(user_id, data["cover_updates"]))
     cover_updates.update(regex_cov)
-    prev_ck = _cover_key(store.load(user_id)["cover"])
     if cover_updates:
         store.apply_cover_updates(user_id, cover_updates)
 

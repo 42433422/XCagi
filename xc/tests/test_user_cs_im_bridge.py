@@ -242,3 +242,64 @@ def _make_proof(channel, guest, event_id, message, media_json=None):
     media_digest = hashlib.sha256(media_json.encode()).hexdigest() if media_json else hashlib.sha256(b"").hexdigest()
     body = f"xcagi-inbox-v2:bound:{channel}:{guest}:manual:{event_id}:{media_digest}:{message}"
     return hmac.digest(b"fixture", body.encode(), "sha256").hex()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["cross", "skip", "same", "duplicate", "group"])
+async def test_im_overlapping_turns_preserve_committed_state(im_env, scenario):
+    mod = user_cs_im_bridge._cs_module()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    same_thread = scenario in {"same", "duplicate", "group"}
+    scene = "group" if scenario == "group" else "private"
+
+    async def first_llm(_system, _user):
+        entered.set()
+        await release.wait()
+        return json.dumps({
+            "reply": "甲答复",
+            "summary": "甲要点",
+            "handoff": True,
+            "should_reply": scenario != "skip",
+        })
+
+    async def second_llm(_system, _user):
+        return json.dumps({"reply": "乙答复", "summary": "乙要点", "handoff": True})
+
+    first = asyncio.create_task(
+        mod.handle_im_turn(7, "wechat", scene, "甲", "消息甲", [], first_llm, base_dir=im_env)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        second = await mod.handle_im_turn(
+            7,
+            "wechat" if same_thread else "douyin",
+            scene,
+            "甲" if same_thread else "乙",
+            "消息甲" if scenario == "duplicate" else "消息乙",
+            [],
+            second_llm,
+            base_dir=im_env,
+        )
+    finally:
+        release.set()
+        first_result = await asyncio.wait_for(first, timeout=5)
+
+    state_path = im_env / "user-cs-im" / "u_7" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert second["action"] == "reply"
+    if not same_thread:
+        assert set(state["threads"]) == {"wechat:private:甲", "douyin:private:乙"}
+        assert state["threads"]["douyin:private:乙"]["notes"] == ["乙要点"]
+        assert first_result["action"] == ("skip" if scenario == "skip" else "reply")
+        assert len(state["handoffs"]) == (1 if scenario == "skip" else 2)
+    elif scenario == "same":
+        assert first_result["action"] == "reply"
+        assert state["threads"]["wechat:private:甲"]["notes"] == ["乙要点", "甲要点"]
+        assert len(state["handoffs"]) == 2
+    else:
+        assert first_result["action"] == "skip"
+        assert state["threads"][f"wechat:{scene}:甲"]["notes"] == ["乙要点"]
+        assert len(state["handoffs"]) == 1
+    assert mod.im_status(7)["threads_tracked"] == len(state["threads"])
+    assert mod.im_status(8)["threads_tracked"] == 0
