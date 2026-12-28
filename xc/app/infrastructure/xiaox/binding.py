@@ -32,6 +32,7 @@ from app.application.agent_runtime.verification_budget import (
 )
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
+from app.infrastructure.xiaox import lifecycle
 from app.infrastructure.xiaox.stuck_detection import (
     build_observation_record,
     loop_pattern,
@@ -276,30 +277,10 @@ class XiaoxBindingStore:
                         return self.get(run_id)
         raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
 
-    def publication_error_in_session(
-        self,
-        db: Any,
-        run: AgentRun,
-        metadata: dict[str, Any],
-        *,
-        generation: int | None = None,
-        credential_current: bool | None = None,
-    ) -> XiaoxBindingError | None:
-        from app.infrastructure.xiaox.lifecycle import (
-            publication_error_in_session as _publication_error_in_session,
-        )
-
-        return cast(
-            "XiaoxBindingError | None",
-            _publication_error_in_session(
-                self,
-                db,
-                run,
-                metadata,
-                generation=generation,
-                credential_current=credential_current,
-            ),
-        )
+    # Bind the lifecycle operations directly so every caller uses the same
+    # admission defaults and the same in-transaction publication check.
+    publication_error_in_session = lifecycle.publication_error_in_session
+    claim_call = lifecycle.claim_call_in_store
 
     def reconcile_active_time(self, run_id: str) -> XiaoxBinding:
         return reconcile_runtime_time(self, run_id)
@@ -860,19 +841,18 @@ class XiaoxBindingStore:
         host_attempt: int,
     ) -> RunEvent | None:
         """Return the committed original event, never a second feedback identity."""
-        from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
 
         event_id = ""
 
         def record(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal event_id
-            event_id = reduce_runtime_event(
+            event_id = lifecycle.reduce_runtime_event(
                 run, metadata, event, generation=generation, host_attempt=host_attempt
             ).event_id
 
         try:
             committed = self.update(run_id, record, generation=generation)
-        except RuntimeEventUnchanged:
+        except lifecycle.RuntimeEventUnchanged:
             return None
         for row in reversed(committed.run.events):
             if row.event_id == event_id:
@@ -887,11 +867,10 @@ class XiaoxBindingStore:
         host_attempt: int,
         admit: Callable[[AgentRun, dict[str, Any]], None] | None = None,
     ) -> None:
-        from app.infrastructure.xiaox.lifecycle import begin_runtime_attempt
         from app.infrastructure.xiaox.queued_runtime import bind_worker_feedback_window
 
         def begin(run: AgentRun, metadata: dict[str, Any]) -> None:
-            begin_runtime_attempt(run, metadata, generation=generation, host_attempt=host_attempt)
+            lifecycle.begin_runtime_attempt(run, metadata, generation=generation, host_attempt=host_attempt)
             if admit is not None:
                 admit(run, metadata)
             bind_worker_feedback_window(self.repository, metadata, generation, host_attempt)
@@ -911,40 +890,6 @@ class XiaoxBindingStore:
         return cast(
             "XiaoxBinding",
             apply_plan_revision(self, run_id, proposal, generation=generation, validator=validator),
-        )
-
-    def claim_call(
-        self,
-        run_id: str,
-        call_id: str,
-        *,
-        tool_id: str,
-        action: str,
-        params: dict[str, Any],
-        read_only: bool,
-        generation: int,
-        cost_units: int = 0,
-        isolated_artifact: bool = False,
-        parallel_read: bool = False,
-        goal_node_id: str = "",
-        schema_digest: str | None = None,
-    ) -> tuple[dict[str, Any], bool]:
-        from app.infrastructure.xiaox.lifecycle import claim_call_in_store
-
-        return claim_call_in_store(
-            self,
-            run_id,
-            call_id,
-            tool_id=tool_id,
-            action=action,
-            params=params,
-            read_only=read_only,
-            generation=generation,
-            cost_units=cost_units,
-            isolated_artifact=isolated_artifact,
-            parallel_read=parallel_read,
-            goal_node_id=goal_node_id,
-            schema_digest=schema_digest,
         )
 
     def record_call(

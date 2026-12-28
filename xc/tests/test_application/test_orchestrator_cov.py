@@ -145,6 +145,28 @@ def test_find_waiting_step_wanted_matches_node_id():
     assert result is step
 
 
+def _customer_plan(run, plan_id, **metadata):
+    return plan_to_dict(
+        PlanGraph(
+            plan_id=plan_id,
+            intent="read customers",
+            nodes=[
+                WorkflowNode(
+                    node_id=step.node_id,
+                    tool_id=step.tool_id,
+                    action=step.action,
+                    params=step.params,
+                    risk=step.risk,
+                    idempotent=step.idempotent,
+                    depends_on=step.depends_on,
+                )
+                for step in run.steps
+            ],
+            metadata=metadata,
+        )
+    )
+
+
 @pytest.mark.parametrize("has_receipt", [True, False], ids=["bound-read", "missing-receipt"])
 def test_execute_ready_steps_skips_completed_step(trusted_actor, has_receipt, monkeypatch):
     """Recover completed reads without replay, but only finish with an accepted receipt."""
@@ -181,22 +203,7 @@ def test_execute_ready_steps_skips_completed_step(trusted_actor, has_receipt, mo
         report = verify_step_result(run=run, step=step, call=call, context=context)
         assert report["status"] == "verified", report
     run.plan_id = "completed-read"
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id=run.plan_id,
-            intent="read customers",
-            nodes=[
-                WorkflowNode(
-                    node_id=step.node_id,
-                    tool_id=step.tool_id,
-                    action=step.action,
-                    params=step.params,
-                    risk=step.risk,
-                    idempotent=step.idempotent,
-                )
-            ],
-        )
-    )
+    run.metadata["plan"] = _customer_plan(run, run.plan_id)
     orch._execute_ready_steps(run, runtime_context=actor.context)
     assert run.status == ("completed" if has_receipt else "blocked"), run.error
     assert run.final_output["verification"]["accepted"] is has_receipt
@@ -212,23 +219,7 @@ def test_execute_ready_steps_blocks_on_unmet_dependency(trusted_actor):
     run = _make_run(user_id=actor.user_id)
     step = _make_step(node_id="n2", tool_id="customers", action="query", depends_on=["n1"])
     run.steps = [step]
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id="missing-prerequisite",
-            intent="read customers",
-            nodes=[
-                WorkflowNode(
-                    node_id=step.node_id,
-                    tool_id=step.tool_id,
-                    action=step.action,
-                    params=step.params,
-                    risk=step.risk,
-                    idempotent=step.idempotent,
-                    depends_on=step.depends_on,
-                )
-            ],
-        )
-    )
+    run.metadata["plan"] = _customer_plan(run, "missing-prerequisite")
     orch._execute_ready_steps(run, runtime_context=actor.context)
     assert run.status == "blocked"
     assert "依赖" in run.error
@@ -244,25 +235,7 @@ def test_valid_dependency_waits_for_predecessor_approval(trusted_actor):
     upstream = _make_step(node_id="n1", tool_id="customers", action="query", risk="high")
     downstream = _make_step(node_id="n2", tool_id="customers", action="query", depends_on=["n1"])
     run.steps = [upstream, downstream]
-    run.metadata["plan"] = plan_to_dict(
-        PlanGraph(
-            plan_id="approved-prerequisite",
-            intent="read customers",
-            nodes=[
-                WorkflowNode(
-                    node_id=step.node_id,
-                    tool_id=step.tool_id,
-                    action=step.action,
-                    params=step.params,
-                    risk=step.risk,
-                    idempotent=step.idempotent,
-                    depends_on=step.depends_on,
-                )
-                for step in run.steps
-            ],
-            metadata={"approval_required_node_ids": ["n1"]},
-        )
-    )
+    run.metadata["plan"] = _customer_plan(run, "approved-prerequisite", approval_required_node_ids=["n1"])
     orch._execute_ready_steps(run, runtime_context=actor.context)
     assert run.status == "waiting_user", run.error
     assert upstream.status == "waiting_user"

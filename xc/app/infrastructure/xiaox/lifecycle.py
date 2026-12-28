@@ -16,6 +16,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun, RunEvent
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
 
 PROTOCOL = "xiaox.lifecycle.v1"
 METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
@@ -527,12 +528,12 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
 def publication_error_in_session(
     store: Any,
     db: Any,
-    run: Any,
+    run: AgentRun,
     metadata: dict[str, Any],
     *,
     generation: int | None = None,
     credential_current: bool | None = None,
-) -> Any:
+) -> XiaoxBindingError | None:
     """Fence success publication without denying evidence or shutdown writes."""
     from app.application.agent_orchestrator.subtask_contract_sql import (
         _parent_reconciliation_required,

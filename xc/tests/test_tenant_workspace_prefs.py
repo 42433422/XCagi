@@ -41,7 +41,8 @@ def test_preference_read_failure_restores_calling_mod(monkeypatch, caplog):
         reset_request_active_mod_id(token)
 
 
-def test_patch_workspace_prefs_merges_workflow_employees(monkeypatch):
+@pytest.fixture
+def preference_store(monkeypatch):
     store: dict[str, dict[str, str]] = {}
 
     class FakePrefService:
@@ -62,6 +63,10 @@ def test_patch_workspace_prefs_merges_workflow_employees(monkeypatch):
         lambda: FakePrefService(),
     )
 
+    return store
+
+
+def test_patch_workspace_prefs_merges_workflow_employees(preference_store):
     owner = "tenant:42"
     patch_workspace_prefs(
         owner, {"selected_industry_id": "涂料", "industry_mod_id": "coating-industry"}
@@ -73,26 +78,11 @@ def test_patch_workspace_prefs_merges_workflow_employees(monkeypatch):
     assert prefs["selected_industry_id"] == "涂料"
     assert prefs["workflow_ai_employees"] == {"emp-a": True, "emp-b": False}
 
-    raw = store[owner]["workspace_prefs"]
+    raw = preference_store[owner]["workspace_prefs"]
     assert json.loads(raw)["industry_mod_id"] == "coating-industry"
 
 
-def test_bind_selected_industry_updates_user_and_tenant_prefs(monkeypatch):
-    store: dict[str, dict[str, str]] = {}
-
-    class FakePrefService:
-        def get_preference(self, user_id: str, preference_key: str) -> str | None:
-            return store.get(user_id, {}).get(preference_key)
-
-        def set_preference(self, user_id: str, preference_key: str, preference_value: str) -> bool:
-            store.setdefault(user_id, {})[preference_key] = preference_value
-            return True
-
-        def mutate_preference(self, user_id, preference_key, transform):
-            value = transform(self.get_preference(user_id, preference_key))
-            self.set_preference(user_id, preference_key, value)
-            return value
-
+def test_bind_selected_industry_updates_user_and_tenant_prefs(monkeypatch, preference_store):
     class FakeDbUser:
         id = 7
         tenant_id = 42
@@ -123,10 +113,6 @@ def test_bind_selected_industry_updates_user_and_tenant_prefs(monkeypatch):
         def __exit__(self, *_args):
             return False
 
-    monkeypatch.setattr(
-        "app.domain.shared_services.user_preference_service.get_user_preference_service",
-        lambda: FakePrefService(),
-    )
     monkeypatch.setattr("app.db.session.get_db", lambda: FakeDbContext())
     monkeypatch.setattr(
         "app.mod_sdk.industry_seed.industry_mod_id_for",
@@ -139,7 +125,7 @@ def test_bind_selected_industry_updates_user_and_tenant_prefs(monkeypatch):
     assert "涂料" in db_user.entitled_industries
     assert prefs["selected_industry_id"] == "涂料"
     assert prefs["industry_mod_id"] == "coating-industry"
-    assert json.loads(store["tenant:42"]["workspace_prefs"])["selected_industry_id"] == "涂料"
+    assert json.loads(preference_store["tenant:42"]["workspace_prefs"])["selected_industry_id"] == "涂料"
 
 
 def test_workspace_prefs_atomic_sqlite_writers(tmp_path, monkeypatch):
