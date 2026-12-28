@@ -26,6 +26,8 @@ _LOCKS_GUARD = threading.Lock()
 
 COVER_LABELS = {"name": "姓名", "student_id": "学号", "class_name": "班级", "group": "小组成员", "advisor": "指导教师"}
 CORE_COVER_KEYS = ("name", "student_id", "class_name")
+MOMENT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif"}
+MOMENT_TARGET = "朋友圈"
 
 FILE_SPECS: list[tuple[str, str, str]] = [
     ("zip", "整套资料压缩包", ""),
@@ -338,9 +340,16 @@ def is_safe_outbound_text(text: str) -> bool:
     return True
 
 
-def enqueue_outbox(user_id: int, target: str, text: str = "", files: list[str] | None = None, source: str = "manual") -> dict[str, Any]:
+def enqueue_outbox(
+    user_id: int, target: str, text: str = "", files: list[str] | None = None,
+    source: str = "manual", kind: str = "chat", visibility: str = "",
+) -> dict[str, Any]:
     uid = int(user_id or 0)
     target = str(target or "").strip()
+    kind = "moment" if kind == "moment" else "chat"
+    vis = str(visibility or "public") if kind == "moment" else ""
+    if kind == "moment" and vis not in ("private", "public"):
+        return {"ok": False, "error": "visibility 仅支持 private（仅自己可见）或 public（公开）"}
     text = clean_outbound_text(str(text or ""))
     if text and not is_safe_outbound_text(text):
         return {"ok": False, "rejected": True, "error": "外发文本含工具标签/本机路径/原始JSON，已安全拦截不发送"}
@@ -355,7 +364,7 @@ def enqueue_outbox(user_id: int, target: str, text: str = "", files: list[str] |
     def _do(st: dict[str, Any]) -> dict[str, Any]:
         cfg = st["config"]
         legal = {str(cfg.get("client_contact") or "").strip(), str(cfg.get("boss_contact") or "").strip()} - {""}
-        if target not in legal:
+        if kind != "moment" and target not in legal:
             return {"ok": False, "error": f"目标「{target}」不在允许外发联系人内（仅 {sorted(legal)}）"}
         now = time.time()
         outbox = st.get("outbox") or []
@@ -369,6 +378,8 @@ def enqueue_outbox(user_id: int, target: str, text: str = "", files: list[str] |
                 return {"ok": True, "id": it["id"], "deduped": True}
         item = {
             "id": uuid.uuid4().hex[:16],
+            "kind": kind,
+            "visibility": vis,
             "target": target,
             "text": text,
             "files": paths,
@@ -386,6 +397,36 @@ def enqueue_outbox(user_id: int, target: str, text: str = "", files: list[str] |
         return {"ok": True, "id": item["id"], "deduped": False}
 
     return update(uid, _do)
+
+
+def enqueue_moment(
+    user_id: int, text: str = "", files: list[str] | None = None,
+    visibility: str = "public", file_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """入队一条朋友圈任务；图片仅收图片格式，模型侧仅通过 file_keys 引用已核实交付文件。"""
+    paths: list[str] = []
+    for p in resolve_file_keys(int(user_id or 0), file_keys):
+        if Path(p).suffix.lower() in MOMENT_IMAGE_EXTS and Path(p).is_file():
+            paths.append(str(Path(p).resolve()))
+    for f in files or []:
+        fp = Path(str(f)).expanduser()
+        if fp.suffix.lower() in MOMENT_IMAGE_EXTS and fp.is_file() and fp.stat().st_size > 0:
+            paths.append(str(fp.resolve()))
+    return enqueue_outbox(
+        user_id, MOMENT_TARGET, text, list(dict.fromkeys(paths))[:9],
+        source="moment", kind="moment", visibility=str(visibility or "public").strip().lower(),
+    )
+
+
+def moment_status(user_id: int, item_id: str = "") -> dict[str, Any]:
+    items = [it for it in (load(user_id).get("outbox") or []) if it.get("kind") == "moment"]
+    if item_id:
+        items = [it for it in items if it.get("id") == item_id]
+    slim = [
+        {k: it.get(k) for k in ("id", "text", "visibility", "status", "detail", "error", "created_at", "done_at")}
+        for it in items[-10:][::-1]
+    ]
+    return {"ok": True, "items": slim}
 
 
 def claim_outbox(user_id: int) -> dict[str, Any] | None:
@@ -429,7 +470,7 @@ def ack_outbox(user_id: int, item_id: str, ok: bool, detail: str = "", error: st
                     "id": item_id,
                 })
                 st["receipts"] = st["receipts"][-200:]
-                if ok:
+                if ok and it.get("kind") != "moment":
                     append_hist = st.setdefault("history", {}).setdefault(str(it.get("target")), [])
                     entry: dict[str, Any] = {"who": "我", "text": it.get("text") or "", "ts": now}
                     fnames = [Path(f).name for f in (it.get("files") or [])]
@@ -451,7 +492,10 @@ def retry_failed(user_id: int, item_ids: list[str] | None = None) -> dict[str, A
         failed = [it for it in failed if it["id"] in set(item_ids)]
     created = []
     for it in failed[:5]:
-        r = enqueue_outbox(user_id, it["target"], it.get("text") or "", it.get("files") or [], source="explicit_retry")
+        r = enqueue_outbox(
+            user_id, it["target"], it.get("text") or "", it.get("files") or [],
+            source="explicit_retry", kind=it.get("kind", "chat"), visibility=it.get("visibility", ""),
+        )
         if r.get("ok"):
             created.append(r["id"])
     return {"ok": True, "queued_ids": created}

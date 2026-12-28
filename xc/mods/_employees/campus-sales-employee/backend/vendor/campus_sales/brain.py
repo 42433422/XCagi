@@ -354,6 +354,8 @@ async def handle_wechat_turn(
             '- cover_updates: object，老板明确给出客户这单实习报告的封面信息时才填（name/student_id/class_name/group/advisor），老板本人的私人信息不要填进实习封面。\n'
             '- run_deliverables: boolean，老板要求重新生成/重新做一套/按新封面重出时 true。\n'
             '- deliver_client_after_gen: boolean，重新生成后是否直接发给客户（老板要求发给客户时 true）。\n'
+            '- post_moment: object|null，老板明确要求发朋友圈时才填 {"text":"朋友圈文案","file_keys":[],"visibility":"public"}'
+            '（老板没明说公开/私密时默认 public，老板说仅自己可见/测试用 private；file_keys 只放图片类交付文件 key），不发圈填 null。\n'
             '- remember: string[]，需要记住的老板指示（0到3条）。\n'
             "注意：如果老板只是普通聊天或问进展，如实简短回答即可；老板说「你先别发」「暂停」这类指令时记住并停止主动外发建议（系统仍受老板控制）。\n"
             '若本轮 send_files_to_boss 非空（本轮会随消息一起发文件给老板），reply 里说“发您了/给您发过去”，不要矛盾地说“已经发过了”。\n'
@@ -410,6 +412,7 @@ async def handle_wechat_turn(
         store.apply_cover_updates(user_id, cover_updates)
 
     queued: list[str] = []
+    moment_ids: list[str] = []
     if role == "client":
         sfiles = data.get("send_files")
         if sfiles is True:
@@ -460,8 +463,17 @@ async def handle_wechat_turn(
                 redeliver_cover=bool(cover_updates),
                 background=True,
             )
+        pm = data.get("post_moment")
+        if isinstance(pm, dict):
+            pm_vis = str(pm.get("visibility") or "public")
+            rm = store.enqueue_moment(
+                user_id, str(pm.get("text") or ""), None, pm_vis,
+                [str(k) for k in pm["file_keys"]] if isinstance(pm.get("file_keys"), list) else None,
+            )
+            if rm.get("ok") and rm.get("id"):
+                moment_ids.append(rm["id"])
 
-    return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role}
+    return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role, "moment_ids": moment_ids}
 
 
 async def chat_reply(user_id: int, message: str, llm: LlmFn) -> dict[str, Any]:

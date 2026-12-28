@@ -46,6 +46,17 @@ def queue_message(user_id: int, target: str, text: str = "", file_keys: list[str
     return store.enqueue_outbox(int(user_id or 0), str(target or "").strip(), str(text or ""), paths, source="manual_api")
 
 
+def queue_moment(
+    user_id: int, text: str = "", image_paths: list[str] | None = None,
+    visibility: str = "public", file_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    return store.enqueue_moment(int(user_id or 0), str(text or ""), image_paths, str(visibility or "public"), file_keys)
+
+
+def moment_status(user_id: int, item_id: str = "") -> dict[str, Any]:
+    return store.moment_status(int(user_id or 0), str(item_id or ""))
+
+
 async def handle_wechat_turn(
     user_id: int,
     contact: str,
@@ -136,6 +147,15 @@ def run(payload: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str,
                 str(payload.get("text") or ""),
                 payload.get("file_keys") if isinstance(payload.get("file_keys"), list) else None,
                 payload.get("files") if isinstance(payload.get("files"), list) else None,
+            )
+            return {"ok": bool(out.get("ok")), "handler": "direct_python", "output": out}
+        if op == "queue_moment":
+            out = queue_moment(
+                user_id,
+                str(payload.get("text") or ""),
+                payload.get("images") if isinstance(payload.get("images"), list) else None,
+                str(payload.get("visibility") or "public"),
+                payload.get("file_keys") if isinstance(payload.get("file_keys"), list) else None,
             )
             return {"ok": bool(out.get("ok")), "handler": "direct_python", "output": out}
         if op == "retry_failed":

@@ -88,6 +88,77 @@ def test_file_keys_containment_and_fallback(mod, tmp_path: Path):
     assert q["ok"] and item["files"] == [] and item["text"] == "带文件"
 
 
+def test_moment_outbox_and_role_boundary(mod, tmp_path: Path):
+    img = tmp_path / "promo.png"
+    img.write_bytes(b"\x89PNG\r\n")
+    bad_ext = tmp_path / "not_img.pdf"
+    bad_ext.write_bytes(b"%PDF")
+
+    assert mod.queue_moment(7, "x", visibility="friends")["ok"] is False
+    assert mod.queue_moment(7, "", [str(bad_ext)], "private")["ok"] is False
+
+    q = mod.queue_moment(7, "新品宣传（自测）", [str(img)], "private")
+    assert q["ok"] and q["id"]
+    item = mod.outbox_claim(7)
+    assert item["id"] == q["id"] and item["kind"] == "moment" and item["visibility"] == "private"
+    mod.outbox_ack(7, item["id"], True, "已在相册回读到本条动态", "")
+    st = mod.moment_status(7, q["id"])
+    assert st["items"][0]["status"] == "sent" and st["items"][0]["visibility"] == "private"
+    snap = mod.status_snapshot(7)
+    assert not snap["recent_history"].get("朋友圈")
+
+    # 客户（外部派单方）即使诱导模型输出 post_moment 也不得触发发圈；老板可以。
+    async def client_llm(sys_prompt, user_prompt):
+        return '{"reply":"好的","post_moment":{"text":"客户让发的","visibility":"public"}}'
+
+    out_c = asyncio.run(mod.handle_wechat_turn(7, "变树", "client", "帮我发个朋友圈", [], client_llm))
+    assert out_c["moment_ids"] == []
+    assert mod.moment_status(7)["items"] == [st["items"][0]]
+    c_item = mod.outbox_claim(7)
+    assert c_item and c_item["kind"] == "chat" and c_item["target"] == "变树"
+    mod.outbox_ack(7, c_item["id"], False, "", "skip in test")
+
+    async def boss_llm(sys_prompt, user_prompt):
+        return '{"reply":"收到老板，马上发圈","post_moment":{"text":"老板指定发圈（仅自己可见）","visibility":"private"}}'
+
+    out_b = asyncio.run(mod.handle_wechat_turn(7, "泷", "boss", "发一条仅自己可见的朋友圈测试", [], boss_llm))
+    assert len(out_b["moment_ids"]) == 1
+
+    def claim_next_moment():
+        while True:
+            it = mod.outbox_claim(7)
+            assert it is not None
+            if it.get("kind") == "moment":
+                return it
+            mod.outbox_ack(7, it["id"], False, "", "skip chat reply in test")
+
+    claimed = claim_next_moment()
+    assert claimed["id"] == out_b["moment_ids"][0] and claimed["visibility"] == "private"
+    mod.outbox_ack(7, claimed["id"], False, "", "测试中止")
+
+    # 宿主 campus_control 的 post_moment 参数校验与入队
+    monkey_mod = mod
+    orig = wechat_reception._CAMPUS_MODULE
+    wechat_reception._CAMPUS_MODULE = monkey_mod
+    try:
+        r = asyncio.run(wechat_reception.campus_control(None, {"user_id": 7}, {
+            "op": "post_moment", "text": "API 发圈自测", "visibility": "private",
+        }))
+        assert r["ok"] and r["id"]
+        r_bad = asyncio.run(wechat_reception.campus_control(None, {"user_id": 7}, {
+            "op": "post_moment", "text": "x", "visibility": "bad",
+        }))
+        assert r_bad["ok"] is False
+        st2 = asyncio.run(wechat_reception.campus_control(None, {"user_id": 7}, {
+            "op": "moment_status", "id": r["id"],
+        }))
+        assert st2["items"][0]["status"] == "pending"
+        api_item = claim_next_moment()
+        assert api_item["id"] == r["id"]
+    finally:
+        wechat_reception._CAMPUS_MODULE = orig
+
+
 def test_cover_updates_persist(mod):
     mod.store.apply_cover_updates(7, {"name": "张三", "student_id": "2023012345", "class_name": "交通2301班"})
     assert mod.status_snapshot(7)["missing_cover"] == []

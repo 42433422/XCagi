@@ -644,6 +644,24 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     const target = String(item.target || '').trim()
     const text = String(item.text || '')
     const files = Array.isArray(item.files) ? item.files.map(String).filter(Boolean) : []
+    if (String(item.kind || 'chat') === 'moment') {
+      const visibility = String(item.visibility || 'public') === 'private' ? 'private' : 'public'
+      const label = visibility === 'private' ? '仅自己可见' : '公开'
+      setStatus(`正在发表朋友圈（${label}）…`, `朋友圈任务出队（文案${text ? '有' : '无'}、图片${files.length}张）`)
+      let out = { ok: false, detail: '', error: '' }
+      try {
+        const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images: files, visibility })], 120_000)
+        out = r.ok
+          ? { ok: true, detail: String(r.detail || '已发表'), error: '' }
+          : { ok: false, detail: '', error: String(r.error || '发朋友圈失败') }
+      } catch (e) {
+        out = { ok: false, detail: '', error: (e instanceof Error ? e.message : '发朋友圈异常').slice(0, 200) }
+      }
+      await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: out.ok, detail: out.detail, error: out.error }, modId, 25_000)
+      addLog(out.ok ? `朋友圈发表成功（${label}）` : `朋友圈发表未成功：${out.error.slice(0, 50)}`)
+      lastOpenCheckAt = Date.now()
+      return out.ok ? `已发表朋友圈（${label}）` : `发朋友圈未成功：${out.error.slice(0, 24)}`
+    }
     if (!target || !allowMatch(target, allow)) {
       await callBackendAuthed('POST', OUTBOX_ACK_PATH, { id, ok: false, error: `目标「${target}」不在微信接待名单内，已拦截`, detail: '' }, modId, 25_000)
       addLog(`拦截非名单外发目标：${target}`)
@@ -794,6 +812,23 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
           const out = await deliverTextAndFiles(target, text, files)
           addLog(out.ok ? `主动指令发送给「${target}」成功` : `主动指令发送给「${target}」未完全成功：${out.error}`)
           return out
+        } finally {
+          busy = false
+          lastOpenCheckAt = Date.now()
+        }
+      }
+      if (action === 'post_moment') {
+        const visRaw = String(data.visibility || 'public')
+        if (visRaw !== 'private' && visRaw !== 'public') return { ok: false, error: 'visibility 仅支持 private 或 public' }
+        const text = String(data.text || '')
+        const images = Array.isArray(data.images) ? data.images.map(String).filter(Boolean) : []
+        if (!text.trim() && !images.length) return { ok: false, error: '朋友圈文案与图片不能同时为空' }
+        if (busy) return { ok: false, error: '微信接待正在处理其他动作，请稍后重试' }
+        busy = true
+        try {
+          const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images, visibility: visRaw })], 120_000)
+          addLog(r.ok ? `朋友圈发表成功（${visRaw === 'private' ? '私密' : '公开'}）` : `朋友圈发表失败：${String(r.error || '').slice(0, 60)}`)
+          return r
         } finally {
           busy = false
           lastOpenCheckAt = Date.now()
