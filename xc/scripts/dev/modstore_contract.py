@@ -22,8 +22,9 @@ def contract_root() -> Path:
 
 STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
-    # Independently reviewed merged server from #3553, #3592 and #3628.
-    "modstore_server": "5b24b16bfa566bff48b164dabda5dc9e2b5930b3",
+    # Independently reviewed #3553/#3592/#3628 and quota migration fabc4db0.
+    # Quota review: authenticated owner-only resources; 190 server + 48 host tests.
+    "modstore_server": "9037d91c3cc8893a2441e83f78a57cf003b417fb",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 
