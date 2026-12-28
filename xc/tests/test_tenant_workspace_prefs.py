@@ -12,7 +12,7 @@ from app.application.tenant_workspace_prefs import (
 )
 
 
-def test_preference_read_failure_restores_calling_mod(monkeypatch):
+def test_preference_read_failure_restores_calling_mod(monkeypatch, caplog):
     from app.request_active_mod_ctx import (
         get_request_active_mod_id,
         reset_request_active_mod_id,
@@ -21,7 +21,7 @@ def test_preference_read_failure_restores_calling_mod(monkeypatch):
 
     def unavailable_service():
         assert get_request_active_mod_id() == ""
-        raise RuntimeError("preference service unavailable")
+        raise ConnectionError("preference service unavailable")
 
     monkeypatch.setattr(
         "app.domain.shared_services.user_preference_service.get_user_preference_service",
@@ -29,7 +29,12 @@ def test_preference_read_failure_restores_calling_mod(monkeypatch):
     )
     token = set_request_active_mod_id("industry-mod")
     try:
-        with pytest.raises(RuntimeError, match="preference service unavailable"):
+        assert get_workspace_prefs("user:7") == {}
+        assert "get_workspace_prefs failed" in caplog.text
+        assert "user:7" not in caplog.text and "preference service unavailable" not in caplog.text
+        with pytest.raises(ConnectionError, match="preference service unavailable"):
+            get_workspace_prefs("user:7", strict=True)
+        with pytest.raises(ConnectionError, match="preference service unavailable"):
             get_owner_preferences("user:7")
         assert get_request_active_mod_id() == "industry-mod"
     finally:

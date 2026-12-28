@@ -132,6 +132,8 @@ def _seed_membership_legacy(database, *, stamp=True):
     # create_all would conceal the missing legacy column migration.
     with database.engine.begin() as connection:
         for statement in (
+            "CREATE TABLE catalog_items (id INTEGER PRIMARY KEY, mod_category VARCHAR(32))",
+            "INSERT INTO catalog_items VALUES (1, 'system')",
             "CREATE TABLE users (id INTEGER PRIMARY KEY, balance NUMERIC(12,2), preferences TEXT)",
             "CREATE TABLE transactions (id INTEGER PRIMARY KEY, user_id INTEGER, "
             "amount NUMERIC(12,2), txn_type VARCHAR(32), idempotency_key VARCHAR(128))",
@@ -171,6 +173,7 @@ def _seed_membership_legacy(database, *, stamp=True):
 
 def _original_membership_rows(engine):
     columns = {
+        "catalog_items": "id, mod_category",
         "users": "id, balance, preferences",
         "transactions": "id, user_id, amount, txn_type, idempotency_key",
         "plan_templates": "id, name, price, features_json, quotas_json",
@@ -344,7 +347,8 @@ def test_membership_downgrade_cannot_drop_financial_evidence(membership_database
 @pytest.mark.parametrize(
     ("start", "refusal"),
     [
-        (None, "refusing to drop existing avatar and knowledge settings"),
+        (None, "refusing to drop existing catalog categories"),
+        ("20261216_unified_models", "refusing to drop existing avatar and knowledge settings"),
         (
             "20261207_enterprise_solutions",
             "downgrade would remove recorded customer confirmations and redemptions",

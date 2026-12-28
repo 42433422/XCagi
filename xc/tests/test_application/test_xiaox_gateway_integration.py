@@ -277,7 +277,17 @@ def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monk
         )
     assert result.get("needs_user_input"), (len(requests), result.get("error_code"), result.get("error"))
     assert repository.get(result["run_id"]).status == "waiting_user"
-    assert any(e.get("payload", {}).get("item", {}).get("type") == "fileChange" for e in events)
-    assert any(i["type"] == "function_call_output" and "verified" in i["output"] for i in requests[3]["input"])
+    # A scripted model still requests confirmation after a sandbox denial.
+    # Check each original command before inferring a missing patch event.
+    for index, expected in enumerate(("Process exited with code 0", "M report.txt", "verified")):
+        outputs = [
+            item["output"] for item in requests[index + 1]["input"]
+            if item["type"] == "function_call_output" and item["call_id"] == f"call-workspace-{index}"
+        ]
+        assert len(outputs) == 1 and expected in outputs[0], (commands[index], outputs)
+    assert any(
+        e["method"] == "item/completed" and e["payload"]["item"]["type"] == "fileChange"
+        for e in events
+    )
     report, = settings.runtime_root.glob("*/workspace/report.txt")
     assert report.read_text() == "verified\n"

@@ -120,7 +120,7 @@ def get_workspace_prefs(owner_id: str, *, strict: bool = False) -> dict[str, Any
     except RECOVERABLE_ERRORS:
         if strict:
             raise
-        logger.exception("get_workspace_prefs failed owner=%s", owner)
+        logger.warning("get_workspace_prefs failed")
         return {}
 
 
