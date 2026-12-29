@@ -13,11 +13,6 @@ macro_rules! dict_field {
     }};
 }
 
-pub mod delimited_utf8;
-pub mod elt_header_matching;
-pub mod elt_row_roles;
-pub mod elt_ledger_evidence;
-pub mod excel_exact_diff;
 pub mod actionable;
 pub mod admission;
 pub mod agent_thread;
@@ -33,6 +28,7 @@ pub mod context;
 pub mod continuation;
 pub mod contract_samples;
 pub mod cost;
+pub mod delimited_utf8;
 pub mod development;
 pub mod diagnostics;
 pub mod dialogue;
@@ -40,6 +36,9 @@ pub mod dimensions;
 pub mod discovery;
 pub mod dispatch;
 pub mod dispatcher;
+pub mod elt_header_matching;
+pub mod elt_ledger_evidence;
+pub mod elt_row_roles;
 pub mod employee;
 pub mod employee_catalog;
 pub mod employee_spawn;
@@ -48,6 +47,7 @@ pub mod envelopes;
 pub mod evaluation;
 pub mod events;
 pub mod evolution;
+pub mod excel_exact_diff;
 pub mod execution;
 pub mod executor;
 pub mod failure;

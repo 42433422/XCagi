@@ -28,7 +28,7 @@ impl ExcelExactDiff {
         width: usize,
         comparable: bool,
     ) -> Result<Self, &'static str> {
-        if left_mapping.len() % 8 != 0 {
+        if !left_mapping.len().is_multiple_of(8) {
             return Err("invalid workbook comparison mapping");
         }
         let left_len = left_mapping.len() / 8;
@@ -71,7 +71,7 @@ impl ExcelExactDiff {
         if self.seen_columns >= self.expected_columns
             || left_codes.is_empty()
             || left_codes.len() != right_codes.len()
-            || left_codes.len() % 8 != 0
+            || !left_codes.len().is_multiple_of(8)
         {
             return Err("invalid workbook comparison values");
         }
