@@ -331,6 +331,26 @@ def sync_mod(
                 extra.unlink()
 
 
+def _standalone_adapter(adapter: Path) -> bytes:
+    """Render the Rust field rules for the store image, which has no native host."""
+    rules = ROOT / "packages/xcagi_core/src/employee/translation.json"
+    checks = []
+    for marker, path in json.loads(rules.read_text(encoding="utf-8")):
+        *parent, key = path.split(".")
+        obj = "_mapping(v2" + "".join(f", {part!r}" for part in parent) + ")"
+        value = f"{obj}.get({key!r})"
+        checks.append({
+            "Present": f"{key!r} in {obj}",
+            "NonNull": f"{value} is not None",
+            "Truthy": f"bool({value})",
+        }[marker])
+    hook = "from xcagi_core import employee_needs_translation as needs_executor_translation"
+    before, after = adapter.read_text(encoding="utf-8").split(hook)
+    body = "\n        or ".join(checks)
+    predicate = f"def needs_executor_translation(v2: dict[str, Any]) -> bool:\n    return (\n        {body}\n    )"
+    return (before + predicate + after).encode()
+
+
 def employee_projections() -> Iterator[tuple[Path, bytes]]:
     """Standalone containers and independently pinned Mods cannot import host code."""
     adapter = ROOT / "app/application/employee_runtime/config_v2_adapter.py"
@@ -339,7 +359,7 @@ def employee_projections() -> Iterator[tuple[Path, bytes]]:
         yield store / "employee_config_v2_adapter.py", (
             b"# Standalone copy of app/application/employee_runtime/config_v2_adapter.py.\n"
             b"# Refresh with: python scripts/dev/mods_ssot.py project-employees\n"
-            + adapter.read_bytes()
+            + _standalone_adapter(adapter)
         )
 
     # Keep published bytes and all per-package hash checks intact. The reference

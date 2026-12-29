@@ -11,21 +11,10 @@ const OBSERVABLE: [&str; 4] = ["blocked", "failed", "running", "unknown"];
 const DONE: [&str; 3] = ["queued", "observed", "not_recoverable"];
 const MAX_ATTEMPT: u64 = i64::MAX as u64 - 1;
 
-/// Like Codex try_claim_stage1_job, recheck the current watermark and lease
-/// before claiming. The host still has to fence the original SQL queue row.
-pub fn eligible<V: crate::verification::Report>(
-    status: &V,
-    meta: &V,
+fn checkpoint_due<V: crate::context::Meter>(
+    state: &V,
     due: impl Fn(&V) -> Result<bool, V::Error>,
 ) -> Result<bool, V::Error> {
-    if !status.string().is_some_and(|s| OBSERVABLE.contains(&s))
-        || !meta
-            .field("verification")?
-            .text("protocol", crate::verification::PROTOCOL)?
-    {
-        return Ok(false);
-    }
-    let state = meta.field("verification_recovery")?;
     if state.is_null() {
         return Ok(true);
     }
@@ -46,6 +35,43 @@ pub fn eligible<V: crate::verification::Report>(
                 return Ok(false);
             }
         }
+    }
+    Ok(true)
+}
+
+/// Only the original owner of an enterprise observation may settle it.
+/// A delegated Xiao X child cannot recover the parent's business result.
+pub fn enterprise_due<V: Receipt + crate::context::Meter>(
+    meta: &V,
+    due: impl Fn(&V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    let ctx = meta.field("runtime_context")?;
+    let state = meta.field("enterprise_outcome_recovery")?;
+    Ok(ctx.marked("enterprise_cognition")?
+        && !(ctx.field("source")?.equals("xiaox_runtime")?
+            && ctx.marked("parent_run_id")?
+            && !meta.field("runtime_type")?.equals("xiaox")?)
+        && !state.field("status")?.equals("recorded")?
+        && checkpoint_due(&state, due)?)
+}
+
+/// Like Codex try_claim_stage1_job, recheck the current watermark and lease
+/// before claiming. The host still has to fence the original SQL queue row.
+pub fn eligible<V: crate::verification::Report>(
+    status: &V,
+    meta: &V,
+    due: impl Fn(&V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    if !status.string().is_some_and(|s| OBSERVABLE.contains(&s))
+        || !meta
+            .field("verification")?
+            .text("protocol", crate::verification::PROTOCOL)?
+    {
+        return Ok(false);
+    }
+    let state = meta.field("verification_recovery")?;
+    if !checkpoint_due(&state, due)? {
+        return Ok(false);
     }
     let current = state.field("status")?;
     if !current.is_null() && !current.is_string() {
@@ -401,6 +427,14 @@ mod python {
         })
     }
     #[pyfunction]
+    fn enterprise_outcome_due(meta: &Obj<'_>, now: f64) -> PyResult<bool> {
+        Ok(now.is_finite()
+            && now >= 0.
+            && super::enterprise_due(meta, |time| {
+                Ok(crate::review_schedule::valid_recovery_time(time)? && time.le(now)?)
+            })?)
+    }
+    #[pyfunction]
     fn receipts_observed(report: &Obj<'_>) -> PyResult<bool> {
         super::observed(report)
     }
@@ -416,6 +450,7 @@ mod python {
             pyo3::types::PyTuple::new(m.py(), super::OBSERVABLE)?,
         )?;
         m.add_function(wrap_pyfunction!(reverification_eligible, m)?)?;
+        m.add_function(wrap_pyfunction!(enterprise_outcome_due, m)?)?;
         m.add_function(wrap_pyfunction!(receipts_observed, m)?)?;
         m.add_function(wrap_pyfunction!(super::verification_delay, m)?)?;
         m.add_function(wrap_pyfunction!(reverification_targets, m)?)?;

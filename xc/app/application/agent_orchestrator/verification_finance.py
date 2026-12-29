@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
+
+from xcagi_core import execution_scope_matches
 
 from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
 from app.application.agent_orchestrator.verification_readback import _report
@@ -27,14 +30,9 @@ def _finance_record(context, txn_id):
 
 
 def _positive_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
     if isinstance(value, str) and value.strip().isdecimal():
-        parsed = int(value.strip())
-        return parsed if parsed > 0 else None
-    return None
+        value = int(value.strip())
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def capture_finance_deletion_baseline(step: AgentStep, context: dict[str, Any]) -> dict[str, Any]:
@@ -80,6 +78,7 @@ def _verify_posting(
         or data["id"] <= 0
     ):
         return _report("inconclusive", "result_finance_identity_missing", _SOURCE)
+    amount: Decimal | None
     if creating:
         txn_id = data["id"]
         expected = {"currency": "CNY", **step.params}
@@ -124,7 +123,7 @@ def _verify_posting(
         if (
             (amount is not None and row.amount != amount)
             or data != snapshot
-            or any(snapshot.get(key) != value for key, value in expected.items())
+            or not execution_scope_matches(snapshot, expected)
         ):
             return _report("failed", "result_finance_effect_mismatch", _SOURCE)
         return _report("verified", "result_verified", _SOURCE, transaction_id=row.id, **evidence)
@@ -158,21 +157,12 @@ def verify_finance_deletion(
         before = (call.metadata.get("verification_contract") or {}).get("authority_baseline")
         if not isinstance(before, dict) or before.get("status") != "observed":
             return _report("inconclusive", "result_finance_baseline_unavailable", _SOURCE)
-        if (
-            before.get("source") != _SOURCE
-            or before.get("tenant_id") != str(tenant)
-            or type(before.get("transaction_id")) is not int
-            or before["transaction_id"] != txn_id
+        identity = {"tenant_id": str(tenant), "transaction_id": txn_id}
+        if type(before.get("transaction_id")) is not int or not execution_scope_matches(
+            before, {"source": _SOURCE, **identity}
         ):
             return _report("failed", "result_finance_effect_mismatch", _SOURCE)
-        return _report(
-            "verified",
-            "result_verified",
-            _SOURCE,
-            tenant_id=str(tenant),
-            transaction_id=txn_id,
-            deleted=True,
-        )
+        return _report("verified", "result_verified", _SOURCE, **identity, deleted=True)
 
 
 def verify_finance_result(

@@ -43,10 +43,8 @@ def reconcile_cancelled_subtasks(
     """Continue original SQL cancellation commands on the existing recovery worker."""
     import logging
 
-    from sqlalchemy import JSON, and_, case, func, or_
-    from sqlalchemy import cast as sql_cast
+    from sqlalchemy import and_, case, func, or_
     from sqlalchemy.orm import aliased
-    from sqlalchemy.sql.elements import ColumnElement
 
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -60,17 +58,11 @@ def reconcile_cancelled_subtasks(
     with repository.transaction(read_only=True) as db:
         column = Command.metadata_json
         dialect = db.get_bind().dialect.name
-        payload: ColumnElement[Any]
-        if dialect == "sqlite":
-            payload = case((func.json_valid(column) == 1, column), else_="{}")
-            state = func.json_extract(payload, f"$.{_CANCEL_PROPAGATION_KEY}.state")
-        elif dialect == "postgresql":
-            payload = sql_cast(
-                case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON
-            )
-            state = func.json_extract_path_text(payload, _CANCEL_PROPAGATION_KEY, "state")
-        else:
+        if dialect not in ("sqlite", "postgresql"):
             return 0
+        from app.application.agent_runtime.verification_schedule import RecoveryFields
+
+        state = RecoveryFields(column, dialect, root=()).value(_CANCEL_PROPAGATION_KEY, "state")
         newer = aliased(Command)
         query = (
             db.query(Command)
@@ -332,13 +324,14 @@ def safe_continuation_error(
         return "持久化计划缺失或无效，不能自动恢复"
     from app.application.agent_orchestrator.result_verification import verified_step_output
 
-    return continuation_steps(
+    reason: str = continuation_steps(
         run,
         plan,
         approved_unsubmitted_step_id,
         elt_checkpoint_step_id,
         (verified_execution_frontier, verified_step_output, execution_result_envelopes, get_tool_action_spec),
     )
+    return reason
 
 
 def prepare_safe_continuation(

@@ -30,27 +30,32 @@ def invalid_startup_checkpoint(metadata: Any, *keys: str) -> bool:
 class RecoveryFields:
     """Typed SQL projection of original run metadata, evaluated before LIMIT."""
 
-    def __init__(self, column, dialect):
-        self.payload: ColumnElement[Any]
+    def __init__(self, column, dialect, *, root=("metadata",), binary=False):
+        from sqlalchemy.dialects.postgresql import JSONB
+
+        self.root = root
         self.sqlite = dialect == "sqlite"
-        if self.sqlite:
-            self.payload = case((func.json_valid(column) == 1, column), else_="{}")
-        elif dialect == "postgresql":
-            self.payload = cast(
-                case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON
-            )
-        else:
+        if dialect not in ("sqlite", "postgresql"):
             raise ValueError("observation recovery requires SQLite or PostgreSQL")
+        self.valid = func.json_valid(column) == 1 if self.sqlite else func.pg_input_is_valid(column, "jsonb")
+        safe = case((self.valid, column), else_="{}")
+        self.payload = safe if self.sqlite else cast(safe, JSONB if binary else JSON)
+        self.extract = func.jsonb_extract_path_text if binary else func.json_extract_path_text
+        self.binary = binary
 
     def value(self, *path):
+        path = self.root + path
         if self.sqlite:
-            return func.json_extract(self.payload, "$.metadata." + ".".join(path))
-        return func.json_extract_path_text(self.payload, "metadata", *path)
+            return func.json_extract(self.payload, "$." + ".".join(path))
+        return self.extract(self.payload, *path)
 
     def kind(self, *path):
+        path = self.root + path
         if self.sqlite:
-            return func.json_type(self.payload, "$.metadata." + ".".join(path))
-        return func.json_typeof(func.json_extract_path(self.payload, "metadata", *path))
+            return func.json_type(self.payload, "$." + ".".join(path))
+        if self.binary:
+            return func.jsonb_typeof(func.jsonb_extract_path(self.payload, *path))
+        return func.json_typeof(func.json_extract_path(self.payload, *path))
 
     def flag(self, expected, *path):
         literal = "true" if expected else "false"

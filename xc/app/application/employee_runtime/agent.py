@@ -346,13 +346,14 @@ class EmployeeAgent:
                     detail = str(exc) if missing else "员工运行失败，请查看服务日志"
                     if missing and (hints := available_pack_summaries(limit=8)):
                         detail += f"。当前可用员工包（ID（名称））：{'、'.join(hints)}"
-                    logger.info("employee pack pre-execution refusal %s: %s", employee_id, exc)
+                    code = "employee_pack_not_found" if missing else "employee_pack_load_failed"
+                    logger.info("employee pack pre-execution refusal %s", code)
                     return PackLookupFailure({
                         "employee_id": employee_id,
                         "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
                         "success": False,
                         "executed_at": datetime.now(UTC).isoformat(),
-                        "error_code": "employee_pack_not_found" if missing else "employee_pack_load_failed",
+                        "error_code": code,
                         "error": detail,
                         "message": detail,
                         "outcome": "failed",
@@ -478,7 +479,7 @@ class EmployeeAgent:
             )
             from app.domain.employee.trigger_binding import event_repair_limits
 
-            def cognition_failure(reasoning):
+            def cognition_failure(reasoning) -> dict[str, Any]:
                 return self._cognition_failed_result(pack, task, handler_list, reasoning, t0)
 
             chat, context_reply = conversation_flags(payload)
@@ -765,6 +766,9 @@ class EmployeeAgent:
                     else "interactive chat reply",
                 }
             else:
+                options: dict[str, Any] = {"pack_request": True} if pack_entry else {}
+                if skill_id:
+                    options.update(skill_owner_root=owner_root, skill_id=skill_id, skill_manifest=manifest)
                 result = _ex._actions_fhd(
                     config,
                     reasoning,
@@ -773,16 +777,7 @@ class EmployeeAgent:
                     pack_root,
                     workspace_root,
                     agent_tools=agent_tools,
-                    **({"pack_request": True} if pack_entry else {}),
-                    **(
-                        {
-                            "skill_owner_root": owner_root,
-                            "skill_id": skill_id,
-                            "skill_manifest": manifest,
-                        }
-                        if skill_id
-                        else {}
-                    ),
+                    **options,
                     agent_gate=agent_gate,
                     runtime_context=trusted_context,
                     on_event=on_event,
@@ -857,16 +852,17 @@ class EmployeeAgent:
                 "executed_at": datetime.now(UTC).isoformat(),
             }
 
-    def _failed_result(self, pack, task, handler_list, evidence, t0, *, blocked):
-        return employee_failure(
+    def _failed_result(self, pack, task, handler_list, evidence, t0, *, blocked) -> dict[str, Any]:
+        result: dict[str, Any] = employee_failure(
             self.employee_id, pack, task, handler_list, evidence, blocked,
             (round((time.perf_counter() - t0) * 1000, 3), datetime.now(UTC).isoformat()),
         )
+        return result
 
-    def _blocked_result(self, pack, task, handler_list, gate, t0):
+    def _blocked_result(self, pack, task, handler_list, gate, t0) -> dict[str, Any]:
         return self._failed_result(pack, task, handler_list, gate, t0, blocked=True)
 
-    def _cognition_failed_result(self, pack, task, handler_list, reasoning, t0):
+    def _cognition_failed_result(self, pack, task, handler_list, reasoning, t0) -> dict[str, Any]:
         return self._failed_result(pack, task, handler_list, reasoning, t0, blocked=False)
 
 

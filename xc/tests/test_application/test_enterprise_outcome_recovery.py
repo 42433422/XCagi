@@ -76,6 +76,10 @@ def test_opt_out_is_settled_without_repeated_memory_write(runtime, monkeypatch):
 
 
 def test_sql_due_filter_precedes_limit_and_skips_unrelated_or_malformed_rows(runtime):
+    damaged = completed_run()
+    damaged.updated_at = "2000-01-01T00:00:00+00:00"
+    damaged.metadata[KEY] = {"attempt": "broken"}
+    runtime.repo.save(damaged)
     runtime.repo.save(runtime.run)
     for index in range(25):
         ordinary = AgentRun(user_id="7", message=f"unbound-{index}", status="completed")
@@ -95,6 +99,7 @@ def test_sql_due_filter_precedes_limit_and_skips_unrelated_or_malformed_rows(run
     )
     assert runtime.repo.get(runtime.run.run_id).metadata[KEY]["status"] == "recorded"
     assert runtime.repo.get(delayed.run_id).metadata[KEY]["status"] == "pending"
+    assert runtime.repo.get(damaged.run_id).metadata[KEY] == {"attempt": "broken"}
 
 
 def test_process_death_after_claim_recovers_only_after_original_lease(runtime):

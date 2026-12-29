@@ -86,6 +86,8 @@ Excel 公式复用 [LibreOffice Calc](https://github.com/LibreOffice/core)（MPL
 
 队列首次领取、反馈和待结算判断参考同版本 core/src/session/inject.rs 与 core/src/agent/control/execution.rs。定时任务参考 state/src/runtime/reclamation.rs，Rust 按原顺序检查到期时间，唤醒后重新读取岗位权限与任务。
 
+员工路径、附件分段、回执核验和记忆恢复参考 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `protocol/src/permissions.rs`、`exec-server/src/remote_file_stream.rs`、`protocol/src/models.rs` 和 `state/src/runtime/memories.rs`。XCAGI 复用 Rust regex 1.12.3（MIT / Apache-2.0），保留清单字面量、字符偏移、业务账本和记忆修订历史。员工配置识别规则由 `packages/xcagi_core/src/employee/translation.json` 维护，独立商店通过 `mods_ssot.py project-employees` 生成无宿主依赖的副本。
+
 员工发现、进程退出、工具审批和回合结果参考 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `agent-roles`、`exec-server/src/client_recovery.rs`、`core/src/tools/orchestrator.rs` 和 `app-server/src/bespoke_event_handling.rs`。XCAGI 在原有 Rust 内核核对员工排班、租约、导入结果与待批凭据，宿主负责员工包验签、进程和数据库事务。
 
 员工交接与任务归属参考 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `state/src/model/thread_metadata_builder.rs`、`agent-roles/src/agent_role_config.rs` 和 `core/src/tools/orchestrator.rs`。XCAGI 用原生字段清单隔离任务与凭据，按持久化父子关系核对学习来源，沿用租户、岗位和 Mod 授权。工具观测按 `core/src/mcp_tool_call/telemetry.rs` 限制公开字段，恢复动作仍以原始执行回执为准。

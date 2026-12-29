@@ -8,6 +8,12 @@ from typing import Any, BinaryIO, Protocol, cast
 from fastapi import HTTPException
 from openpyxl import load_workbook
 from openpyxl.worksheet._reader import WorkSheetParser
+from xcagi_core import (
+    REPORT_MAX_COLUMNS,
+    REPORT_MAX_ROWS,
+    execution_scope_matches,
+    report_sheet_issue,
+)
 
 from app.application.agent_orchestrator.artifact_files import (
     compare_run_file_table,
@@ -39,8 +45,8 @@ def _read_report(kind: str, params: dict, context: dict) -> dict:
     if (
         report.get("success") is not True
         or not isinstance(rows, list)
-        or len(rows) > 50_000
-        or any(not isinstance(row, dict) or len(row) > 200 for row in rows)
+        or len(rows) >= REPORT_MAX_ROWS
+        or any(not isinstance(row, dict) or len(row) > REPORT_MAX_COLUMNS for row in rows)
         or (kind == "sales" and params.get("order_no") and not rows)
     ):
         raise ValueError("report authority unavailable")
@@ -85,7 +91,7 @@ def verify_report_export(run, step, call, output: dict, context: dict) -> dict:
     rows = step.params.get("data")
     business = rows is None
     if business:
-        if baseline.get("status") != "observed" or baseline.get("report_type") != kind:
+        if not execution_scope_matches(baseline, {"status": "observed", "report_type": kind}):
             return _report("inconclusive", "report_baseline_unavailable", "report_sql")
         report = _read_report(kind, step.params, context)
         if _snapshot(kind, report) != baseline:
@@ -102,8 +108,8 @@ def verify_report_export(run, step, call, output: dict, context: dict) -> dict:
         if (
             sheet.max_row is None
             or sheet.max_column is None
-            or sheet.max_row > 50_001
-            or sheet.max_column > 200
+            or sheet.max_row > REPORT_MAX_ROWS
+            or sheet.max_column > REPORT_MAX_COLUMNS
         ):
             return _report("inconclusive", "report_verification_budget_exceeded", "report_sql")
         # Use the pinned read-only worksheet parser before row expansion can
@@ -116,26 +122,10 @@ def verify_report_export(run, step, call, output: dict, context: dict) -> dict:
                 data_only=False,
                 epoch=book.epoch,
             )
-            previous_row = 0
-            for index, (row_index, cells) in enumerate(parser.parse(), start=1):
-                if (
-                    index > 50_001
-                    or row_index > 50_001
-                    or any(cell["row"] > 50_001 or cell["column"] > 200 for cell in cells)
-                ):
-                    return _report(
-                        "inconclusive", "report_verification_budget_exceeded", "report_sql"
-                    )
-                if row_index <= previous_row or any(cell["row"] != row_index for cell in cells):
-                    return _report("failed", "report_cell_order_invalid", "report_sql")
-                previous_row = row_index
-                previous_column = 0
-                for cell in cells:
-                    if cell["column"] <= previous_column:
-                        return _report("failed", "report_cell_order_invalid", "report_sql")
-                    previous_column = cell["column"]
-                    if cell["data_type"] == "f":
-                        return _report("failed", "report_formula_not_authorized", "report_sql")
+            issue = report_sheet_issue(parser.parse())
+            if issue is not None:
+                status, reason = issue
+                return _report(status, reason, "report_sql")
     finally:
         book.close()
     comparison = compare_run_file_table(rows, content, ".xlsx")

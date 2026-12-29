@@ -2,6 +2,83 @@
 //! precede a later verified result in a goal review.
 use super::*;
 
+/// Like Codex remote_file_stream, reject empty non-terminal blocks and gaps.
+/// Here offsets count Unicode characters, and retries must agree on the source.
+pub fn attachment_segments<R: Report>(
+    windows: impl IntoIterator<Item = R>,
+    limit: usize,
+    chars: impl Fn(&R) -> Result<usize, R::Error>,
+) -> Result<Option<Vec<R>>, R::Error> {
+    let mut binding: Option<(R, R, R, R)> = None;
+    let mut parts = std::collections::BTreeMap::new();
+    let mut total = 0;
+    for row in windows {
+        let (Some(c), Some(text)) = (row.required("coverage")?, row.required("text")?) else {
+            return Ok(None);
+        };
+        let offset = |key| Ok::<_, R::Error>(c.field(key)?.bounded(limit));
+        let (Some(start), Some(end), Some(size)) =
+            (offset("start")?, offset("end")?, offset("parsed_chars")?)
+        else {
+            return Ok(None);
+        };
+        let parser = c.field("parser_status")?;
+        let next = c.field("next_offset")?;
+        let digest = c.field("parsed_sha256")?;
+        if !c.no("parser_partial")?
+            || !(parser.is_null() || parser.equals("complete")?)
+            || c.text("status", "unknown")?
+            || start >= end
+            || end > size
+            || chars(&text)? != end - start
+            || !digest.string().is_some_and(crate::digest_text)
+            || (end < size && !next.index(end)?)
+            || (end == size && !next.is_null())
+        {
+            return Ok(None);
+        }
+        let (Some(name), Some(sha)) = (row.required("name")?, row.required("sha256")?) else {
+            return Ok(None);
+        };
+        let method = c.field("method")?;
+        if let Some((file, hash, parsed, parser)) = &binding {
+            if size != total
+                || !file.same(&name)?
+                || !hash.same(&sha)?
+                || !parsed.same(&digest)?
+                || !parser.same(&method)?
+            {
+                return Ok(None);
+            }
+        } else {
+            binding = Some((name, sha, digest, method));
+            total = size;
+        }
+        if let Some((prior_end, old)) = parts.insert(start, (end, text.clone())) {
+            if prior_end != end || !text.same(&old)? {
+                return Ok(None);
+            }
+        }
+    }
+    let mut cursor = 0;
+    let mut chunks = Vec::with_capacity(parts.len());
+    for (start, (end, text)) in parts {
+        if start != cursor {
+            return Ok(None);
+        }
+        chunks.push(text);
+        cursor = end;
+    }
+    Ok((chunks.len() >= 2 && cursor == total).then_some(chunks))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn attachment_chunks<'py>(windows: &Dict<'py>, limit: usize) -> PyResult<Option<Vec<Value<'py>>>> {
+    let rows = windows.iter().map(|(_, source)| source);
+    attachment_segments(rows, limit, PyAnyMethods::len)
+}
+
 fn failure(state: &str) -> bool {
     matches!(
         state,
@@ -184,6 +261,7 @@ pub(crate) fn read_failure_batch(
 
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(attachment_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(matching_read_failure, m)?)?;
     m.add_function(wrap_pyfunction!(read_failure_batch, m)?)
 }

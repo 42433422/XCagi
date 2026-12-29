@@ -1,5 +1,6 @@
 //! Employee configuration decisions. The host retains identity, index hashing and I/O.
 pub mod dispatch;
+pub mod workspace;
 #[cfg(feature = "python")]
 use pyo3::{
     intern,
@@ -252,39 +253,35 @@ pub fn employee_flag(value: &str) -> bool {
 /// Presence of a UI section (including null) and an explicit disabled
 /// channel both require translation. An already-executable pack stays intact.
 pub fn needs_translation<V: crate::context::View>(v2: &V) -> Result<bool, V::Error> {
-    for key in [
-        "identity",
-        "collaboration",
-        "management",
-        "commerce",
-        "workflow_employees",
-    ] {
-        if v2.get(key)?.is_some() {
-            return Ok(true);
+    #[derive(serde::Deserialize)]
+    enum Marker {
+        Present,
+        NonNull,
+        Truthy,
+    }
+    // The standalone Mod store renders the same field tests at package time.
+    static RULES: std::sync::LazyLock<Vec<(Marker, &str)>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("employee/translation.json"))
+            .expect("employee field rules")
+    });
+    for (marker, path) in RULES.iter() {
+        let mut fields = path.split('.');
+        let name = fields.next_back().expect("field");
+        let mut parent = v2.clone();
+        for field in fields {
+            parent = parent.field(field)?;
+        }
+        if let Some(value) = parent.get(name)? {
+            if match marker {
+                Marker::Present => true,
+                Marker::NonNull => !value.is_null(),
+                Marker::Truthy => value.truthy()?,
+            } {
+                return Ok(true);
+            }
         }
     }
-    let perception = v2.field("perception")?;
-    for key in [
-        "vision",
-        "document",
-        "audio",
-        "data_input",
-        "event_listener",
-    ] {
-        if !perception.field(key)?.field("enabled")?.is_null() {
-            return Ok(true);
-        }
-    }
-    let agent = v2.field("cognition")?.field("agent")?;
-    for key in ["role", "behavior_rules", "few_shot_examples"] {
-        if !agent.field(key)?.is_null() {
-            return Ok(true);
-        }
-    }
-    v2.field("actions")?
-        .field("voice_output")?
-        .field("enabled")?
-        .truthy()
+    Ok(false)
 }
 
 #[cfg(feature = "python")]
@@ -982,6 +979,9 @@ fn employee_failure<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dispatch::register(m)?;
+    m.add_class::<workspace::EmployeePathGlob>()?;
+    m.add_function(wrap_pyfunction!(workspace::employee_glob_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(workspace::employee_workspace_paths, m)?)?;
     m.add_function(wrap_pyfunction!(employee_needs_translation, m)?)?;
     m.add_function(wrap_pyfunction!(employee_pack_match, m)?)?;
     m.add_function(wrap_pyfunction!(employee_schedule, m)?)?;

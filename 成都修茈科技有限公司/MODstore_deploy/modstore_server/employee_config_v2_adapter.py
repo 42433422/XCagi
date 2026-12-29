@@ -7,147 +7,129 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+def needs_executor_translation(v2: dict[str, Any]) -> bool:
+    return (
+        'identity' in _mapping(v2)
+        or 'collaboration' in _mapping(v2)
+        or 'management' in _mapping(v2)
+        or 'commerce' in _mapping(v2)
+        or 'workflow_employees' in _mapping(v2)
+        or _mapping(v2, 'perception', 'vision').get('enabled') is not None
+        or _mapping(v2, 'perception', 'document').get('enabled') is not None
+        or _mapping(v2, 'perception', 'audio').get('enabled') is not None
+        or _mapping(v2, 'perception', 'data_input').get('enabled') is not None
+        or _mapping(v2, 'perception', 'event_listener').get('enabled') is not None
+        or _mapping(v2, 'cognition', 'agent').get('role') is not None
+        or _mapping(v2, 'cognition', 'agent').get('behavior_rules') is not None
+        or _mapping(v2, 'cognition', 'agent').get('few_shot_examples') is not None
+        or bool(_mapping(v2, 'actions', 'voice_output').get('enabled'))
+    )
+
+
+def _mapping(value: Any, *path: str) -> dict[str, Any]:
+    for key in path:
+        if not isinstance(value, dict):
+            return {}
+        value = value.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _stripped_items(items: Any) -> list[str]:
+    return [text for item in items if (text := str(item).strip())]
+
 
 def _truthy_enabled(obj: Any) -> bool:
-    return isinstance(obj, dict) and bool(obj.get("enabled"))
+    return bool(_mapping(obj).get("enabled"))
 
 
 def _infer_perception_type(perc: dict[str, Any]) -> str | None:
-    if not isinstance(perc, dict):
-        return "text"
-    explicit = str(perc.get("type") or "").strip().lower()
+    perc = _mapping(perc)
+    explicit = _text(perc.get("type")).lower()
     if explicit in ("web_rankings", "ai_model_rankings"):
         return None
-    if _truthy_enabled(perc.get("document")):
-        return "document"
-    if _truthy_enabled(perc.get("vision")):
-        return "image"
-    if explicit:
-        return None
-    return "text"
+    for key, mode in (("document", "document"), ("vision", "image")):
+        if _truthy_enabled(perc.get(key)):
+            return mode
+    return None if explicit else "text"
+
+
+def _fields(row, labels):
+    return [f"{label}: {text}" for key, label in labels if (text := _text(row.get(key)))]
+
+
+def _block(title: str, lines: list[str], separator: str = "\n") -> str:
+    return f"【{title}】\n" + separator.join(lines) if lines else ""
 
 
 def _format_behavior_rules(rules: Any) -> str:
-    if not isinstance(rules, list) or not rules:
-        return ""
-    lines: list[str] = []
-    for i, item in enumerate(rules, 1):
+    lines = []
+    for i, item in enumerate(rules if isinstance(rules, list) else (), 1):
+        if isinstance(item, dict):
+            name = _text(item.get("name") or item.get("rule_id"))
+            desc = _text(item.get("description") or item.get("text"))
+            item = ": ".join(filter(None, (name, desc)))
         if isinstance(item, str) and item.strip():
             lines.append(f"{i}. {item.strip()}")
-        elif isinstance(item, dict):
-            name = str(item.get("name") or item.get("rule_id") or "").strip()
-            desc = str(item.get("description") or item.get("text") or "").strip()
-            if name and desc:
-                lines.append(f"{i}. {name}: {desc}")
-            elif name:
-                lines.append(f"{i}. {name}")
-            elif desc:
-                lines.append(f"{i}. {desc}")
-    if not lines:
-        return ""
-    return "【行为约束】\n" + "\n".join(lines)
+    return _block("行为约束", lines)
 
 
 def _format_few_shot(examples: Any) -> str:
-    if not isinstance(examples, list) or not examples:
-        return ""
-    lines: list[str] = []
-    for i, ex in enumerate(examples, 1):
+    lines = []
+    for i, ex in enumerate(examples if isinstance(examples, list) else (), 1):
         if isinstance(ex, str) and ex.strip():
             lines.append(f"示例{i}: {ex.strip()}")
         elif isinstance(ex, dict):
-            inp = str(ex.get("input") or "").strip()
-            out = str(ex.get("output") or "").strip()
-            expl = str(ex.get("explanation") or "").strip()
-            chunk = []
-            if inp:
-                chunk.append(f"输入: {inp}")
-            if out:
-                chunk.append(f"输出: {out}")
-            if expl:
-                chunk.append(f"说明: {expl}")
+            chunk = _fields(ex, (("input", "输入"), ("output", "输出"), ("explanation", "说明")))
             if chunk:
                 lines.append(f"示例{i}:\n" + "\n".join(chunk))
-    if not lines:
-        return ""
-    return "【少样本示例】\n" + "\n\n".join(lines)
+    return _block("少样本示例", lines, "\n\n")
 
 
 def _compose_role_block(role: Any) -> str:
-    if not isinstance(role, dict):
-        return ""
-    parts: list[str] = []
-    name = str(role.get("name") or "").strip()
-    persona = str(role.get("persona") or "").strip()
-    tone = str(role.get("tone") or "").strip()
+    role = _mapping(role)
+    parts = _fields(role, (("name", "名称"), ("persona", "人格"), ("tone", "语气")))
     exp = role.get("expertise")
-    if name:
-        parts.append(f"名称: {name}")
-    if persona:
-        parts.append(f"人格: {persona}")
-    if tone:
-        parts.append(f"语气: {tone}")
     if isinstance(exp, list) and exp:
-        parts.append("专长: " + ", ".join(str(x).strip() for x in exp if str(x).strip()))
-    if not parts:
-        return ""
-    return "【角色设定】\n" + "\n".join(parts)
+        parts.append("专长: " + ", ".join(_stripped_items(exp)))
+    return _block("角色设定", parts)
 
 
 def _merge_system_prompt(agent: dict[str, Any]) -> str:
-    base = str(agent.get("system_prompt") or "").strip()
-    prefix_blocks = [
+    blocks = (
         _compose_role_block(agent.get("role")),
         _format_behavior_rules(agent.get("behavior_rules")),
         _format_few_shot(agent.get("few_shot_examples")),
-    ]
-    prefix = "\n\n".join(b for b in prefix_blocks if b)
-    if prefix and base:
-        return prefix + "\n\n" + base
-    if base:
-        return base
-    if prefix:
-        return prefix
-    return "你是智能员工助手"
+        _text(agent.get("system_prompt")),
+    )
+    return "\n\n".join(filter(None, blocks)) or "你是智能员工助手"
 
 
 def _ensure_cognition_agent_shape(cognition: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(cognition, dict):
-        cognition = {}
-    out = copy.deepcopy(cognition)
-    agent = out.get("agent")
-    if not isinstance(agent, dict):
-        legacy_prompt = out.get("system_prompt")
-        out["agent"] = {
-            "system_prompt": str(legacy_prompt or "").strip() or "你是智能员工助手",
-            "model": (
-                out.get("model")
-                if isinstance(out.get("model"), dict)
-                else {
-                    "provider": "auto",
-                    "model_name": "auto",
-                    "max_tokens": 4000,
-                }
-            ),
+    out = copy.deepcopy(_mapping(cognition))
+    if isinstance(out.get("agent"), dict):
+        agent = dict(out["agent"])
+    else:
+        model = out.pop("model", None)
+        out.pop("reasoning_mode", None)
+        agent = {
+            "system_prompt": out.pop("system_prompt", None),
+            "model": model if isinstance(model, dict) else {
+                "provider": "auto", "model_name": "auto", "max_tokens": 4000,
+            },
         }
-        for k in ("system_prompt", "reasoning_mode", "model"):
-            out.pop(k, None)
-        agent = out["agent"]
-    agent = dict(agent)
     agent["system_prompt"] = _merge_system_prompt(agent)
     out["agent"] = agent
     return out
 
 
 def _normalize_actions(actions: Any) -> dict[str, Any]:
-    if not isinstance(actions, dict):
-        return {"handlers": ["echo"]}
-    out = copy.deepcopy(actions)
-    handlers: list[str] = list(out.get("handlers") or [])
-    if not handlers:
-        handlers = ["echo"]
-    vo = out.get("voice_output")
-    if isinstance(vo, dict) and vo.get("enabled") and "voice_output" not in handlers:
+    out = copy.deepcopy(_mapping(actions))
+    handlers = list(out.get("handlers") or []) or ["echo"]
+    if _truthy_enabled(out.get("voice_output")) and "voice_output" not in handlers:
         handlers.append("voice_output")
     out["handlers"] = handlers
     return out
@@ -157,55 +139,15 @@ def translate_v2_to_executor_config(v2: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(v2, dict):
         return {}
     out = copy.deepcopy(v2)
-    perc = dict(out.get("perception") or {}) if isinstance(out.get("perception"), dict) else {}
-    inferred = _infer_perception_type(perc)
-    if inferred is not None:
-        perc = {**perc, "type": inferred}
+    perc = dict(_mapping(out, "perception"))
+    if (inferred := _infer_perception_type(perc)) is not None:
+        perc["type"] = inferred
     out["perception"] = perc
     mem = out.get("memory")
-    if mem is None or not isinstance(mem, dict):
-        out["memory"] = {"type": "session"}
-    else:
-        out["memory"] = copy.deepcopy(mem)
-    cog_in = out.get("cognition")
-    if not isinstance(cog_in, dict):
-        cog_in = {}
-    out["cognition"] = _ensure_cognition_agent_shape(cog_in)
+    out["memory"] = copy.deepcopy(mem) if isinstance(mem, dict) else {"type": "session"}
+    out["cognition"] = _ensure_cognition_agent_shape(out.get("cognition", {}))
     out["actions"] = _normalize_actions(out.get("actions"))
     return out
-
-
-def needs_executor_translation(v2: dict[str, Any]) -> bool:
-    if not isinstance(v2, dict):
-        return False
-    if any(
-        k in v2
-        for k in ("identity", "collaboration", "management", "commerce", "workflow_employees")
-    ):
-        return True
-    perc = v2.get("perception")
-    if isinstance(perc, dict):
-        if any(
-            isinstance(perc.get(k), dict) and perc[k].get("enabled") is not None
-            for k in ("vision", "document", "audio", "data_input", "event_listener")
-        ):
-            return True
-    cog = v2.get("cognition")
-    if isinstance(cog, dict):
-        agent = cog.get("agent")
-        if isinstance(agent, dict):
-            if any(
-                agent.get(x) is not None for x in ("role", "behavior_rules", "few_shot_examples")
-            ):
-                return True
-    act = v2.get("actions")
-    if (
-        isinstance(act, dict)
-        and isinstance(act.get("voice_output"), dict)
-        and act["voice_output"].get("enabled")
-    ):
-        return True
-    return False
 
 
 __all__ = ["needs_executor_translation", "translate_v2_to_executor_config"]

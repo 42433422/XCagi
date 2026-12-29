@@ -495,6 +495,48 @@ fn count_statuses<R: Report>(
     ))
 }
 
+pub const REPORT_MAX_ROWS: i64 = 50_001; // includes the header
+pub const REPORT_MAX_COLUMNS: i64 = 200;
+type SheetIssue = (&'static str, &'static str);
+
+/// Inspect physical cells before a worksheet reader can fill gaps or discard
+/// duplicates. A row budget breach takes precedence over all other row errors.
+pub fn report_sheet_issue<E, Cells>(
+    rows: impl IntoIterator<Item = Result<(i64, Cells), E>>,
+) -> Result<Option<SheetIssue>, E>
+where
+    Cells: IntoIterator<Item = Result<(i64, i64, bool), E>>,
+{
+    const BUDGET: SheetIssue = ("inconclusive", "report_verification_budget_exceeded");
+    const ORDER: SheetIssue = ("failed", "report_cell_order_invalid");
+    let mut previous = 0;
+    for (index, row) in rows.into_iter().enumerate() {
+        let (number, cells) = row?;
+        if index >= REPORT_MAX_ROWS as usize || number > REPORT_MAX_ROWS {
+            return Ok(Some(BUDGET));
+        }
+        let mut issue = (number <= previous).then_some(ORDER);
+        let mut column = 0;
+        for cell in cells {
+            let (r, c, formula) = cell?;
+            if r > REPORT_MAX_ROWS || c > REPORT_MAX_COLUMNS {
+                return Ok(Some(BUDGET));
+            }
+            if r != number || (issue.is_none() && c <= column) {
+                issue = Some(ORDER);
+            } else if issue.is_none() && formula {
+                issue = Some(("failed", "report_formula_not_authorized"));
+            }
+            column = c;
+        }
+        if issue.is_some() {
+            return Ok(issue);
+        }
+        previous = number;
+    }
+    Ok(None)
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::{
     child, flag, nonempty, register, text, verification_supports_business_completion,
@@ -602,7 +644,37 @@ mod python {
             |a| actions.contains(a),
         )
     }
+    #[pyfunction]
+    fn report_sheet_issue(rows: &Bound<'_, PyAny>) -> PyResult<Option<super::SheetIssue>> {
+        use pyo3::types::PyList;
+        // Coordinates in malformed XML can exceed i64, even though the sheet
+        // limit is tiny. Preserve the distinction between budget and order.
+        fn coordinate(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+            match value.extract::<i64>() {
+                Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()) => {
+                    Ok(if value.gt(0)? { i64::MAX } else { i64::MIN })
+                }
+                n => n,
+            }
+        }
+        super::report_sheet_issue(rows.try_iter()?.map(|row| {
+            let (number, cells): (Bound<'_, PyAny>, Bound<'_, PyList>) = row?.extract()?;
+            let cells = cells.into_iter().map(|raw| {
+                let cell = raw.cast::<PyDict>()?;
+                Ok((
+                    coordinate(&dict_field!(cell, "row"))?,
+                    coordinate(&dict_field!(cell, "column"))?,
+                    dict_field!(cell, "data_type").eq(pyo3::intern!(cell.py(), "f"))?,
+                ))
+            });
+            Ok((coordinate(&number)?, cells))
+        }))
+    }
+
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add("REPORT_MAX_ROWS", super::REPORT_MAX_ROWS)?;
+        m.add("REPORT_MAX_COLUMNS", super::REPORT_MAX_COLUMNS)?;
+        m.add_function(wrap_pyfunction!(report_sheet_issue, m)?)?;
         super::binding::register(m)?;
         super::capture::register(m)?;
         super::projection::register(m)?;

@@ -18,8 +18,11 @@ import os
 import re
 from typing import Any
 
+from xcagi_core import prior_observation
+
 from app.utils.deployment import env_flag
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.scalars import coerce_int
 
 logger = logging.getLogger(__name__)
 
@@ -117,24 +120,18 @@ def completion_usage(completion: Any) -> dict[str, int]:
 
     缺失字段一律按 0 处理；同时兼容 ``dict``（httpx JSON）与对象属性两种形态。
     """
-    usage = getattr(completion, "usage", None)
-    if usage is None and isinstance(completion, dict):
-        usage = completion.get("usage")
+    def field(holder: Any, name: str) -> Any:
+        value = getattr(holder, name, None)
+        return holder.get(name) if value is None and isinstance(holder, dict) else value
 
-    def _num(holder: Any, key: str) -> int:
-        value = getattr(holder, key, None)
-        if value is None and isinstance(holder, dict):
-            value = holder.get(key)
-        try:
-            return max(0, int(value or 0))
-        except (TypeError, ValueError):
-            return 0
+    usage = field(completion, "usage")
 
-    if usage is None:
-        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    prompt = _num(usage, "prompt_tokens")
-    completion_tokens = _num(usage, "completion_tokens")
-    total = _num(usage, "total_tokens") or (prompt + completion_tokens)
+    def tokens(key: str) -> int:
+        return max(0, coerce_int(field(usage, key)))
+
+    prompt = tokens("prompt_tokens")
+    completion_tokens = tokens("completion_tokens")
+    total = tokens("total_tokens") or (prompt + completion_tokens)
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion_tokens,
@@ -191,16 +188,11 @@ def _terminal_candidate(
     # As in enterprise outcome observation, replay must respect the original
     # review even if the host tool registry or the owner's corrected key changes.
     with authority._store.transaction():
-        for record in authority.list_memories(owner):
-            revisions = [row.get("previous") or {} for row in record.get("history") or []]
-            originals = [row for row in revisions if row.get("key") == key]
-            if record.get("key") != key and not originals:
-                continue
+        record, corrected = prior_observation(authority.list_memories(owner), key)
+        if record is not None:
             if record.get("source") != "workflow_observation":
                 return {"success": False, "error_code": "memory_source_conflict"}
-            if record.get("status") == "deleted" or any(
-                row.get("fingerprint") != record.get("fingerprint") for row in originals
-            ):
+            if record.get("status") == "deleted" or corrected:
                 return {"success": True, "created": False}
             return {"success": True, "created": False, "candidate": record}
 
@@ -219,7 +211,15 @@ def _terminal_candidate(
         actions = [f"{tool}.{action}" for tool, action in calls if (tool, action) in catalogue]
         status = metadata.get("status")
         verification = metadata.get("verification_status")
-        evidence_sha256 = str(metadata.get("evidence_sha256") or "")
+        evidence = {
+            "source": "run_ledger",
+            "feedback_id": feedback_id,
+            "run_sha256": canonical_hash(metadata["run_id"]),
+            "task_sha256": canonical_hash([metadata.get(k) for k in ("root_run_id", "task_id", "turn_id")]),
+        }
+        digest = str(metadata.get("evidence_sha256") or "")
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            evidence["evidence_sha256"] = digest
         # Model output, task text, ERP fields and errors belong to their original
         # authority. Only the host action names and receipt references are recallable.
         return authority.propose_memory_candidate(
@@ -234,25 +234,7 @@ def _terminal_candidate(
                 else "not_verified",
             },
             source="workflow_observation",
-            evidence=[
-                {
-                    "source": "run_ledger",
-                    "feedback_id": feedback_id,
-                    "run_sha256": canonical_hash(metadata["run_id"]),
-                    "task_sha256": canonical_hash(
-                        [
-                            metadata.get("root_run_id"),
-                            metadata.get("task_id"),
-                            metadata.get("turn_id"),
-                        ]
-                    ),
-                    **(
-                        {"evidence_sha256": evidence_sha256}
-                        if re.fullmatch(r"[0-9a-f]{64}", evidence_sha256)
-                        else {}
-                    ),
-                }
-            ],
+            evidence=[evidence],
         )
 
 
@@ -299,11 +281,13 @@ def record_run_outcome(
         or (context.get("session_id") and context["session_id"] != session_id)
     ):
         return {**receipt, "reason": "memory_owner_unavailable"}
+
+    def authorize():
+        return authorized_memory_context(conversation_owner, context, write=True, raise_on_unavailable=True)
+
     try:
-        authorized = authorized_memory_context(
-            conversation_owner, context, write=True, raise_on_unavailable=True
-        )
-    except (SQLAlchemyTimeoutError, *RECOVERABLE_ERRORS):
+        authorized = authorize()
+    except RECOVERABLE_ERRORS + (SQLAlchemyTimeoutError,):
         return {**receipt, "memory_status": "unavailable", "reason": "memory_authority_unavailable"}
     if authorized is None:
         return {**receipt, "reason": "memory_owner_unavailable"}
@@ -352,7 +336,7 @@ def record_run_outcome(
                 "conversation_status": "denied",
                 "reason": "conversation_binding_denied",
             }
-        except (SQLAlchemyError, *RECOVERABLE_ERRORS):
+        except RECOVERABLE_ERRORS + (SQLAlchemyError,):
             logger.debug("Terminal conversation receipt unavailable", exc_info=True)
             # Until save_turn checks the original revision, this turn may have been withdrawn.
             return {
@@ -368,12 +352,7 @@ def record_run_outcome(
         return {**receipt, "reason": "enterprise_outcome_required"}
 
     try:
-        if (
-            authorized_memory_context(
-                conversation_owner, context, write=True, raise_on_unavailable=True
-            )
-            != authorized
-        ):
+        if authorize() != authorized:
             return {**receipt, "reason": "memory_owner_unavailable"}
         result = _terminal_candidate(authorized[0], metadata, feedback_id, tool_calls)
         if not result.get("success"):
@@ -395,7 +374,7 @@ def record_run_outcome(
                 "memory_id": record["memory_id"],
                 "remembered": status == "active",
             }
-    except (SQLAlchemyTimeoutError, *RECOVERABLE_ERRORS):
+    except RECOVERABLE_ERRORS + (SQLAlchemyTimeoutError,):
         logger.debug("Terminal memory candidate unavailable", exc_info=True)
     return {**receipt, "memory_status": "unavailable", "reason": "memory_write_unconfirmed"}
 

@@ -1,0 +1,16 @@
+[
+  ["Present", "identity"],
+  ["Present", "collaboration"],
+  ["Present", "management"],
+  ["Present", "commerce"],
+  ["Present", "workflow_employees"],
+  ["NonNull", "perception.vision.enabled"],
+  ["NonNull", "perception.document.enabled"],
+  ["NonNull", "perception.audio.enabled"],
+  ["NonNull", "perception.data_input.enabled"],
+  ["NonNull", "perception.event_listener.enabled"],
+  ["NonNull", "cognition.agent.role"],
+  ["NonNull", "cognition.agent.behavior_rules"],
+  ["NonNull", "cognition.agent.few_shot_examples"],
+  ["Truthy", "actions.voice_output.enabled"]
+]

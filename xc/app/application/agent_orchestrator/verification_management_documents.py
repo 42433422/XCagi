@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from xcagi_core import execution_scope_matches
+
 from app.domain.task_lifecycle.verification_receipt_shape import _report
 
 
@@ -19,8 +21,7 @@ def _management_documents(step: Any, output: dict[str, Any]) -> dict[str, Any]:
         or not isinstance(data, dict)
         or load_duty_roster_document().get("management_skill_owners", {}).get(skill) != employee
         or "list_docs" not in get_employee_tools(skill)
-        or data.get("management_skill_id") != skill
-        or data.get("employee_id") != employee
+        or not execution_scope_matches(data, {"management_skill_id": skill, "employee_id": employee})
         or output.get("employee_id") != employee
         or output.get("success") is not True
         or data.get("success") is not True
@@ -30,8 +31,9 @@ def _management_documents(step: Any, output: dict[str, Any]) -> dict[str, Any]:
     outputs = result.get("outputs") if isinstance(result, dict) else None
     if (
         not isinstance(outputs, list)
-        or result.get("task") != step.params.get("task")
-        or result.get("handlers") != ["specialized"]
+        or not execution_scope_matches(
+            result, {"task": step.params.get("task"), "handlers": ["specialized"]}
+        )
         or len(outputs) != 1
         or not isinstance(outputs[0], dict)
         or outputs[0].get("handler") != "specialized"

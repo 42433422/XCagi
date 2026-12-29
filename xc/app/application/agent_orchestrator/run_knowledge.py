@@ -84,6 +84,41 @@ def _matches_delivery_event(run: AgentRun, receipt: dict[str, Any]) -> bool:
     return True
 
 
+def pending_feedback_runs(repository, cursor, stopped, limit, statuses, matches):
+    """Page the original SQL runs, then release the read transaction before delivery."""
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_runtime.verification_schedule import RecoveryFields
+    from app.db.models.agent import AgentRunRecord
+
+    if stopped() or not isinstance(repository, SQLAlchemyAgentRunRepository):
+        return
+    page_size = max(1, min(limit, 100))
+    with repository.transaction(read_only=True) as db:
+        dialect = db.get_bind().dialect.name
+        if dialect not in ("sqlite", "postgresql"):
+            return
+        payload = AgentRunRecord.payload_json
+        rows = (
+            db.query(AgentRunRecord.run_id)
+            .filter(
+                AgentRunRecord.status.in_(statuses),
+                AgentRunRecord.run_id > cursor.get("after", ""),
+                matches(RecoveryFields(payload, dialect, binary=True), payload),
+            )
+            .order_by(AgentRunRecord.run_id)
+            .limit(page_size)
+            .all()
+        )
+    for (run_id,) in rows:
+        if stopped():
+            return
+        cursor["after"] = run_id
+        if (run := repository.get(run_id)) is not None:
+            yield run
+    if len(rows) < page_size:
+        cursor.pop("after", None)
+
+
 def reconcile_unavailable_terminal_memory(
     *,
     repository: AgentRunRepository,
@@ -92,63 +127,22 @@ def reconcile_unavailable_terminal_memory(
     limit: int = 30,
 ) -> int:
     """Deliver only explicit terminal intents or failed receipts, never backfill past tasks."""
-    from sqlalchemy import case, cast, func, or_
-    from sqlalchemy.dialects.postgresql import JSONB
+    from sqlalchemy import or_
 
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.db.models.agent import AgentRunRecord
-
-    if stopped() or not isinstance(repository, SQLAlchemyAgentRunRepository):
-        return 0
-    page_size = max(1, min(limit, 100))
-    with repository.transaction(read_only=True) as db:
-        payload = AgentRunRecord.payload_json
-        phases = ("memory_status", "conversation_status")
-        dialect = db.get_bind().dialect.name
-        if dialect == "sqlite":
-            valid = func.json_valid(payload) == 1
-            safe = case((valid, payload), else_="{}")
-            fields = [
-                func.json_extract(safe, f"$.metadata.memory_feedback.{key}") for key in phases
-            ]
-        elif dialect == "postgresql":
-            valid = func.pg_input_is_valid(payload, "jsonb")
-            safe_jsonb = cast(case((valid, payload), else_="{}"), JSONB)
-            fields = [
-                func.jsonb_extract_path_text(safe_jsonb, "metadata", "memory_feedback", key)
-                for key in phases
-            ]
-        else:
-            return 0
-        rows = (
-            db.query(AgentRunRecord.run_id)
-            .filter(
-                AgentRunRecord.status.in_(AGENT_TERMINAL_STATES),
-                AgentRunRecord.run_id > cursor.get("after", ""),
-                or_(
-                    fields[0].in_(("queued", "unavailable")),
-                    fields[1] == "unavailable",
-                    # Legacy non-strict JSON (e.g. NaN) is accepted by the run mapper.
-                    ~valid
-                    & payload.contains('"delivery_scope_sha256"')
-                    & or_(
-                        payload.contains('"unavailable"'),
-                        payload.contains('"terminal_delivery_queued"'),
-                    ),
-                ),
-            )
-            .order_by(AgentRunRecord.run_id)
-            .limit(page_size)
-            .all()
+    def matches(fields, payload):
+        return or_(
+            fields.value("memory_feedback", "memory_status").in_(("queued", "unavailable")),
+            fields.value("memory_feedback", "conversation_status") == "unavailable",
+            # The original mapper can decode historical non-strict values such as NaN.
+            ~fields.valid
+            & payload.contains('"delivery_scope_sha256"')
+            & or_(payload.contains('"unavailable"'), payload.contains('"terminal_delivery_queued"')),
         )
+
     updated = 0
     knowledge = RunKnowledge(repository)
-    for (run_id,) in rows:
-        if stopped():
-            return updated
-        cursor["after"] = run_id
-        original = repository.get(run_id)
-        if original is None or original.status not in AGENT_TERMINAL_STATES:
+    for original in pending_feedback_runs(repository, cursor, stopped, limit, AGENT_TERMINAL_STATES, matches):
+        if original.status not in AGENT_TERMINAL_STATES:
             continue
         receipt = original.metadata.get("memory_feedback")
         if not isinstance(receipt, dict) or not receipt.get("delivery_scope_sha256"):
@@ -161,8 +155,6 @@ def reconcile_unavailable_terminal_memory(
             run, original
         ):
             updated += 1
-    if len(rows) < page_size:
-        cursor.pop("after", None)
     return updated
 
 

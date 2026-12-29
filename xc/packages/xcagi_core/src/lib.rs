@@ -385,6 +385,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(queue::queue_claim, m)?)?;
     m.add_function(wrap_pyfunction!(queue::queue_settle, m)?)?;
     m.add_class::<memory::MemoryQuery>()?;
+    m.add_function(wrap_pyfunction!(memory::prior_observation, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::memory_graph, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::merge_memory_graph, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::persy_strength, m)?)?;

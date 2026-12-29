@@ -74,7 +74,7 @@ def goal_comparison_digest(contract: dict[str, Any]) -> str:
     return _comparison(validate_goal_contract(contract))
 
 
-def _comparison(original):
+def _comparison(original: dict[str, Any]) -> str:
     instance = {"run_id", "parent_run_id", "parent_task_id", "root_run_id"}
     instance.update({"session_id", "conversation_id"})
     scope = {k: v for k, v in original["scope"].items() if k not in instance}
@@ -159,8 +159,8 @@ def _call_makespan(calls: list[Any]) -> float | None:
         ]
         if any(start.tzinfo is None or end.tzinfo is None or end < start for start, end in spans):
             return None
-        starts, ends = zip(*spans, strict=True)
-        return round((max(ends) - min(starts)).total_seconds() * 1000, 3)
+        duration = max(end for _, end in spans) - min(start for start, _ in spans)
+        return round(duration.total_seconds() * 1000, 3)
     except (ValueError, TypeError, OverflowError):
         return None
 
@@ -522,55 +522,19 @@ def reconcile_selection_learning(
     *, repository: Any, cursor: dict[str, str], stopped, limit=30
 ) -> int:
     """Retry explicit unconfirmed observations on the existing bounded dispatcher."""
-    from sqlalchemy import case, cast, func, or_
-    from sqlalchemy.dialects.postgresql import JSONB
+    from sqlalchemy import or_
 
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.db.models.agent import AgentRunRecord
+    from app.application.agent_orchestrator.run_knowledge import pending_feedback_runs
     from app.domain.neuro.evolution.self_reflection import get_self_reflection_engine
 
-    if stopped() or not isinstance(repository, SQLAlchemyAgentRunRepository):
-        return 0
-    page_size = max(1, min(limit, 100))
-    with repository.transaction(read_only=True) as db:
-        payload = AgentRunRecord.payload_json
-        dialect = db.get_bind().dialect.name
-        if dialect == "sqlite":
-            valid = func.json_valid(payload) == 1
-            safe = case((valid, payload), else_="{}")
-            delivery = func.json_extract(safe, "$.metadata.selection_learning.delivery_status")
-        elif dialect == "postgresql":
-            valid = func.pg_input_is_valid(payload, "jsonb")
-            safe = cast(case((valid, payload), else_="{}"), JSONB)
-            delivery = func.jsonb_extract_path_text(
-                safe, "metadata", "selection_learning", "delivery_status"
-            )
-        else:
-            return 0
-        rows = (
-            db.query(AgentRunRecord.run_id)
-            .filter(
-                AgentRunRecord.status.in_(("completed", "failed")),
-                AgentRunRecord.run_id > cursor.get("after", ""),
-                or_(
-                    delivery.in_(_RETRYABLE_DELIVERIES),
-                    ~valid
-                    & payload.contains('"selection_learning"')
-                    & payload.contains('"delivery_status"'),
-                ),
-            )
-            .order_by(AgentRunRecord.run_id)
-            .limit(page_size)
-            .all()
+    def matches(fields, payload):
+        return or_(
+            fields.value("selection_learning", "delivery_status").in_(_RETRYABLE_DELIVERIES),
+            ~fields.valid & payload.contains('"selection_learning"') & payload.contains('"delivery_status"'),
         )
+
     updated = 0
-    for (run_id,) in rows:
-        if stopped():
-            return updated
-        cursor["after"] = run_id
-        original = repository.get(run_id)
-        if original is None:
-            continue
+    for original in pending_feedback_runs(repository, cursor, stopped, limit, ("completed", "failed"), matches):
         receipt = original.metadata.get("selection_learning")
         if (
             not isinstance(receipt, dict)
@@ -616,6 +580,4 @@ def reconcile_selection_learning(
             run, original
         ):
             updated += 1
-    if len(rows) < page_size:
-        cursor.pop("after", None)
     return updated

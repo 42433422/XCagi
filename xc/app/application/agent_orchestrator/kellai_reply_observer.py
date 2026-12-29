@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from copy import deepcopy
 
-from sqlalchemy import JSON, case, cast, func, select
+from sqlalchemy import select
 
 from app.application import kellai_binding_app_service as binding
 from app.application.agent_orchestrator.clarification import ClarificationAnswerError
@@ -27,18 +27,11 @@ def _pending_rows(repository, after):
     with repository.transaction(read_only=True) as db:
         dialect = db.get_bind().dialect.name
         column = AgentRunRecord.payload_json
-        if dialect == "sqlite":
-            payload = case((func.json_valid(column) == 1, column), else_="{}")
-            marked = func.json_type(payload, f"$.metadata.{_MARKER}") == "object"
-        elif dialect == "postgresql":
-            payload = cast(
-                case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON
-            )
-            marked = (
-                func.json_typeof(func.json_extract_path(payload, "metadata", _MARKER)) == "object"
-            )
-        else:
+        if dialect not in ("sqlite", "postgresql"):
             return []
+        from app.application.agent_runtime.verification_schedule import RecoveryFields
+
+        marked = RecoveryFields(column, dialect).kind(_MARKER) == "object"
         return list(
             db.scalars(
                 select(AgentRunRecord.run_id)
