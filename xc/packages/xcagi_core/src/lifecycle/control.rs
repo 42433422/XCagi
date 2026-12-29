@@ -284,6 +284,99 @@ pub fn rewind<V: RunData>(
     Ok(completed)
 }
 
+#[cfg(feature = "python")]
+pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use crate::{context::View, dimensions::control, memory_graph::object};
+    use pyo3::{intern, prelude::*, types::PyDict};
+    type Obj<'py> = Bound<'py, PyAny>;
+
+    // Codex tasks/mod.rs closes the active turn before publishing TurnAborted.
+    // Reconciliation must see skipped work and any unconfirmed employee call.
+    #[pyfunction]
+    fn project_run_control(
+        run: &Obj<'_>,
+        cancel: bool,
+        channel: &str,
+        requested_by: &Obj<'_>,
+        command_id: &Obj<'_>,
+        reconcile: &Obj<'_>,
+    ) -> PyResult<()> {
+        let py = run.py();
+        let meta = run.getattr("metadata")?;
+        let (resume, fence, recovery, skipped, completed) = control(run, cancel, channel)?;
+        if fence {
+            meta.set_item("non_retryable", true)?;
+        }
+        if let Some(code) = recovery {
+            let previous = meta.field("recovery")?;
+            let next = PyDict::new(py);
+            if previous.is_truthy()? {
+                next.update(previous.cast()?)?;
+            }
+            next.set_item("state", "manual_reconciliation_required")?;
+            next.set_item("error_code", code)?;
+            meta.set_item("recovery", next)?;
+        }
+        for step in skipped {
+            step.setattr("status", "skipped")?;
+            step.setattr("error", "run cancelled before execution")?;
+        }
+        let (state, event, message) = if cancel {
+            ("cancelled", "run.cancelled", "Agent run 已取消")
+        } else {
+            ("paused", "run.paused", "Agent run 已暂停")
+        };
+        run.setattr("status", state)?;
+        if cancel {
+            let error = if reconcile.call1((run,))?.is_truthy()? {
+                "任务已停止继续执行；已有调用结果仍需人工核对"
+            } else {
+                "run cancelled"
+            };
+            run.setattr("error", error)?;
+        }
+        let receipt = object!(py; state: state, requested_by: requested_by, command_id: command_id);
+        if let Some(status) = resume {
+            receipt.set_item("resume_status", status)?;
+        }
+        meta.set_item("control", receipt)?;
+        if cancel {
+            let previous = run.getattr("final_output")?;
+            let output = PyDict::new(py);
+            if previous.is_truthy()? {
+                output.call_method1("update", (previous,))?;
+            }
+            output.set_item("cancelled", true)?;
+            output.set_item("completed_step_ids", completed)?;
+            run.setattr("final_output", output)?;
+        }
+        for row in run.getattr("events")?.try_iter()? {
+            if row?.getattr("event_type")?.eq(event)? {
+                return Ok(());
+            }
+        }
+        // AgentRun.add_event owns trace_id and task_id.
+        let data = object!(py; requested_by: requested_by);
+        if cancel {
+            let context = meta.field("runtime_context")?;
+            let tenant = if context.is_truthy()? {
+                context.call_method1("get", ("tenant_id",))?
+            } else {
+                context
+            };
+            data.set_item("execution_status", state)?;
+            if tenant.is_truthy()? {
+                data.set_item("tenant_id", tenant.str()?)?;
+            } else {
+                data.set_item("tenant_id", "")?;
+            }
+        }
+        run.call_method1("add_event", (event, message, data))?;
+        Ok(())
+    }
+    m.add_function(wrap_pyfunction!(project_run_control, m)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

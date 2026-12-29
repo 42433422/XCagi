@@ -5,11 +5,17 @@ from unittest.mock import patch
 
 import pytest
 
+from app.application.agent_orchestrator import AgentOrchestrator, InMemoryAgentRunRepository
+from app.application.agent_orchestrator.run_models import AgentStep
+from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.infrastructure.tenant_scope import current_tenant_id
+
+_DISPATCH = "app.application.facades.tools_facade.execute_registered_workflow_tool"
+
 
 @pytest.fixture(autouse=True)
 def _isolated_agent_usage_ledger(tmp_path, monkeypatch, request):
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-
     # These formal graph/event tests mock dispatch in this interpreter; the real spawned
     # executor and tenant persistence are exercised by test_tool_process/tenant.
     monkeypatch.setattr(
@@ -33,7 +39,6 @@ def _isolated_agent_usage_ledger(tmp_path, monkeypatch, request):
 
 def _business_plan(*, write=False):
     """Explicit business graph fixtures; natural-language execution belongs to Xiaox."""
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
     node = (
         WorkflowNode(
@@ -64,10 +69,6 @@ def _business_plan(*, write=False):
 
 
 def test_agent_orchestrator_persists_stable_error_codes_not_exception_details():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph
-
     secret = "Traceback: database password=do-not-expose"
     provided = AgentOrchestrator(repository=InMemoryAgentRunRepository())
     with patch.object(provided, "_apply_plan", side_effect=RuntimeError(secret)):
@@ -94,7 +95,6 @@ def test_direct_plan_returns_receipt_committed_after_execution_release(
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 
     engine = create_engine(f"sqlite:///{tmp_path / 'released.sqlite'}")
@@ -129,10 +129,6 @@ def test_direct_plan_returns_receipt_committed_after_execution_release(
 
 @pytest.mark.parametrize("error_type", [ValueError, RuntimeError])
 def test_agent_graph_exception_details_stay_in_server_logs(caplog, error_type):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     secret = "Traceback: database password=do-not-expose"
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
@@ -160,13 +156,10 @@ def test_agent_graph_exception_details_stay_in_server_logs(caplog, error_type):
 
 
 def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     repo = InMemoryAgentRunRepository()
     with (
         patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
+            _DISPATCH,
             return_value={"success": True, "data": [{"model_number": "XG-5003"}]},
         ) as mock_execute,
     ):
@@ -216,85 +209,39 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
     assert completed_event.data["call_id"] == run.tool_calls[0].call_id
 
 
-def test_agent_tool_executor_restores_durable_purchase_tenant_scope():
-    from app.application.agent_orchestrator.run_models import AgentStep
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-    from app.infrastructure.tenant_scope import current_tenant_id
+@pytest.mark.parametrize("node, tool, action, params, key, data", [
+    ("create_supplier", "purchase", "create_supplier", {"name": "XC 演示供应商"}, "purchase", {"id": 7}),
+    ("create_product", "products", "create", {"name_or_model": "验收产品", "unit": "验收客户"}, "product", {"id": 9}),
+    ("read_excel", "excel_analysis", "read", {"file_path": "upload-id"}, None, {"row_count": 1}),
+])
+def test_agent_tool_executor_restores_tenant_scope(node, tool, action, params, key, data):
+    seen: list[int | None] = []
 
-    observed_tenant_ids: list[int | None] = []
+    def execute(_tool_id, _action, _params):
+        seen.append(current_tenant_id())
+        return {"success": True, "data": data}
 
-    def _execute(_tool_id, _action, _params):
-        observed_tenant_ids.append(current_tenant_id())
-        return {"success": True, "data": {"id": 7}}
-
-    step = AgentStep(
-        node_id="create_supplier",
-        tool_id="purchase",
-        action="create_supplier",
-        params={"name": "XC 演示供应商"},
-    )
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        side_effect=_execute,
-    ) as mock_execute:
-        result = AgentToolExecutor().execute(
-            step,
-            runtime_context={"tenant_id": "7", "idempotency_key": f"purchase:{step.step_id}"},
-        )
-
+    step = AgentStep(node_id=node, tool_id=tool, action=action, params=params)
+    context = {"tenant_id": "7"}
+    if key:
+        context["idempotency_key"] = f"{key}:{step.step_id}"
+    with patch(_DISPATCH, side_effect=execute) as dispatch:
+        result = AgentToolExecutor().execute(step, runtime_context=context)
     assert result["success"] is True
-    assert observed_tenant_ids == [7]
+    assert seen == [7]
     assert current_tenant_id() == 1
-    mock_execute.assert_called_once()
-
-
-def test_agent_tool_executor_restores_product_write_tenant_scope():
-    from app.application.agent_orchestrator.run_models import AgentStep
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-    from app.infrastructure.tenant_scope import current_tenant_id
-
-    observed_tenant_ids: list[int | None] = []
-
-    def _execute(_tool_id, _action, _params):
-        observed_tenant_ids.append(current_tenant_id())
-        return {"success": True, "data": {"id": 9}}
-
-    step = AgentStep(
-        node_id="create_product",
-        tool_id="products",
-        action="create",
-        params={"name_or_model": "验收产品", "unit": "验收客户"},
-    )
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        side_effect=_execute,
-    ):
-        result = AgentToolExecutor().execute(
-            step,
-            runtime_context={"tenant_id": "7", "idempotency_key": f"product:{step.step_id}"},
-        )
-
-    assert result["success"] is True
-    assert observed_tenant_ids == [7]
-    assert current_tenant_id() == 1
+    dispatch.assert_called_once()
 
 
 @pytest.mark.parametrize("tenant_id", [True, 0, -1, 1.5, "1.5", "not-a-tenant"])
 def test_agent_tool_executor_rejects_invalid_runtime_tenant_scope(tenant_id):
-    from app.application.agent_orchestrator.run_models import AgentStep
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-
     step = AgentStep(
         node_id="read_customer",
         tool_id="business_db",
         action="read",
         params={"entity": "customers", "keyword": "XC 演示客户"},
     )
-    with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool"
-        ) as mock_execute,
-    ):
+    with patch(_DISPATCH) as mock_execute:
         result = AgentToolExecutor().execute(step, runtime_context={"tenant_id": tenant_id})
 
     assert result["success"] is False
@@ -304,10 +251,6 @@ def test_agent_tool_executor_rejects_invalid_runtime_tenant_scope(tenant_id):
 
 @pytest.mark.parametrize("tenant_id", [7, "7", True, 1.5, "invalid"])
 def test_inventory_tool_restores_and_validates_runtime_tenant(tenant_id):
-    from app.application.agent_orchestrator.run_models import AgentStep
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-    from app.infrastructure.tenant_scope import current_tenant_id
-
     seen = []
 
     def execute(*args):
@@ -321,7 +264,7 @@ def test_inventory_tool_restores_and_validates_runtime_tenant(tenant_id):
         params={"product_id": 1, "warehouse_id": 2, "quantity": 50},
     )
     with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", side_effect=execute
+        _DISPATCH, side_effect=execute
     ):
         result = AgentToolExecutor().execute(
             step,
@@ -336,37 +279,7 @@ def test_inventory_tool_restores_and_validates_runtime_tenant(tenant_id):
     assert current_tenant_id() == 1
 
 
-def test_agent_tool_executor_restores_tenant_scope_for_excel_read():
-    from app.application.agent_orchestrator.run_models import AgentStep
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-    from app.infrastructure.tenant_scope import current_tenant_id
-
-    seen: list[int | None] = []
-
-    def execute(*_args):
-        seen.append(current_tenant_id())
-        return {"success": True, "data": {"row_count": 1}}
-
-    step = AgentStep(
-        node_id="read_excel",
-        tool_id="excel_analysis",
-        action="read",
-        params={"file_path": "upload-id"},
-    )
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", side_effect=execute
-    ):
-        result = AgentToolExecutor().execute(step, runtime_context={"tenant_id": "7"})
-
-    assert result["success"] is True
-    assert seen == [7]
-    assert current_tenant_id() == 1
-
-
 def test_agent_tool_executor_preserves_opaque_dataset_tenant_key():
-    from app.application.agent_orchestrator.run_models import AgentStep
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-
     step = AgentStep(
         node_id="query_dataset",
         tool_id="dataset_rag",
@@ -381,10 +294,7 @@ def test_agent_tool_executor_preserves_opaque_dataset_tenant_key():
         "chunks": [{"chunk_id": "chunk-1", "text": "XCauto", "source": "policy"}],
         "citations": [{"index": 1, "source": "policy", "chunk_index": 0}],
     }
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value=output,
-    ) as mock_execute:
+    with patch(_DISPATCH, return_value=output) as mock_execute:
         result = AgentToolExecutor().execute(step, runtime_context={"tenant_id": "tenant-a"})
 
     assert result == output
@@ -392,17 +302,11 @@ def test_agent_tool_executor_preserves_opaque_dataset_tenant_key():
 
 
 def test_agent_orchestrator_waits_for_user_on_medium_risk_step():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.task_models import task_from_run
     from app.application.agent_orchestrator.unified_task import task_capabilities
 
     repo = InMemoryAgentRunRepository()
-    with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool"
-        ) as mock_execute,
-    ):
+    with patch(_DISPATCH) as mock_execute:
         run = AgentOrchestrator(repository=repo).start_run_from_plan(
             plan=_business_plan(write=True),
             user_id="u1",
@@ -422,15 +326,8 @@ def test_agent_orchestrator_waits_for_user_on_medium_risk_step():
 
 
 def test_approved_write_without_source_evidence_stays_blocked():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     repo = InMemoryAgentRunRepository()
-    with (
-        patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool"
-        ) as mock_execute,
-    ):
+    with patch(_DISPATCH) as mock_execute:
         orchestrator = AgentOrchestrator(repository=repo)
         waiting = orchestrator.start_run_from_plan(
             plan=_business_plan(write=True),
@@ -465,10 +362,6 @@ def test_approved_write_without_source_evidence_stays_blocked():
 
 
 def test_approved_sales_without_independent_receipt_stops_dependent_export():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="sales-then-export",
@@ -502,10 +395,7 @@ def test_approved_sales_without_independent_receipt_stops_dependent_export():
             ),
         ],
     )
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "message": "已完成"},
-    ) as mock_execute:
+    with patch(_DISPATCH, return_value={"success": True, "message": "已完成"}) as mock_execute:
         orchestrator = AgentOrchestrator(repository=repo)
         waiting = orchestrator.start_run_from_plan(user_id="u1", message="销售后导出", plan=plan)
         assert waiting.status == "waiting_user"
@@ -528,10 +418,6 @@ def test_approved_sales_without_independent_receipt_stops_dependent_export():
 
 
 def test_changed_sale_quantity_cannot_reuse_the_approval():
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-
     repo = InMemoryAgentRunRepository()
     plan = PlanGraph(
         plan_id="sales-tamper",
@@ -547,10 +433,7 @@ def test_changed_sale_quantity_cannot_reuse_the_approval():
             )
         ],
     )
-    with patch(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True},
-    ) as mock_execute:
+    with patch(_DISPATCH, return_value={"success": True}) as mock_execute:
         orchestrator = AgentOrchestrator(repository=repo)
         waiting = orchestrator.start_run_from_plan(user_id="u1", message="销售", plan=plan)
         waiting.steps[0].params["payload"]["order"]["items"][0]["quantity"] = 99
@@ -566,13 +449,11 @@ def test_changed_sale_quantity_cannot_reuse_the_approval():
 
 def test_agent_orchestrator_ignores_continue_for_non_waiting_step():
     """A pending step cannot be continued through the approval route."""
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 
     repo = InMemoryAgentRunRepository()
     with (
         patch(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
+            _DISPATCH,
             return_value={"success": True, "message": "客户已写入"},
         ) as mock_execute,
     ):

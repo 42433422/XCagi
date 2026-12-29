@@ -34,8 +34,12 @@ impl<H> Slots<H> {
     pub fn request_stop(&mut self) {
         self.restart = false;
     }
+    fn drained(&self, stopped: bool) -> bool {
+        stopped && self.occupied() == 0
+    }
     pub fn after_drain(&mut self, stopped: bool) -> Option<bool> {
-        (stopped && self.occupied() == 0).then(|| std::mem::take(&mut self.restart))
+        self.drained(stopped)
+            .then(|| std::mem::take(&mut self.restart))
     }
     pub fn occupied(&self) -> usize {
         self.current.len() + self.draining.len()
@@ -57,25 +61,20 @@ impl<H> Slots<H> {
             return Ok(false);
         }
         let (run, owner, generation) = claim;
-        let retain = if let Some((prev, seq, old)) = self.current.get(&run) {
-            if (prev, *seq) == (&owner, generation) {
-                return Ok(false);
-            }
-            alive(old)?
-        } else {
-            false
+        let prior = self.current.get(&run);
+        let retain = match prior {
+            Some((prev, seq, _)) if (prev, *seq) == (&owner, generation) => return Ok(false),
+            Some((_, _, old)) => alive(old)?,
+            None => false,
         };
-        let replaced = usize::from(!retain && self.current.contains_key(&run));
-        if self.occupied() - replaced >= limit {
+        if self.occupied() - usize::from(prior.is_some() && !retain) >= limit {
             return Ok(false);
         }
-        if let Some((prev, seq, old)) = self
+        let replaced = self
             .current
-            .insert(run.clone(), (owner, generation, handle))
-        {
-            if retain {
-                self.draining.insert((run, prev, seq), old);
-            }
+            .insert(run.clone(), (owner, generation, handle));
+        if let Some((prev, seq, old)) = replaced.filter(|_| retain) {
+            self.draining.insert((run, prev, seq), old);
         }
         Ok(true)
     }
@@ -84,11 +83,7 @@ impl<H> Slots<H> {
             return;
         }
         let (run, owner, generation) = claim;
-        if self
-            .current
-            .get(&run)
-            .is_some_and(|(prev, seq, _)| prev == &owner && *seq == generation)
-        {
+        if matches!(self.current.get(&run), Some((id, n, _)) if id == &owner && *n == generation) {
             self.current.shift_remove(&run);
         }
     }
@@ -100,23 +95,20 @@ impl<H> Slots<H> {
     ) -> Result<Vec<(&str, &H)>, E> {
         // Collect indices first: an unavailable host must not partially drain
         // the set or cause a still-live worker to lose its reservation.
-        let mut retired = Vec::new();
+        let split = self.draining.len();
+        let current = self.current.values().map(|(_, _, h)| h);
         let mut done = Vec::new();
-        for (i, h) in self.draining.values().enumerate() {
-            if !alive(h)? {
-                retired.push(i)
-            }
-        }
-        for (i, (_, _, h)) in self.current.values().enumerate() {
+        for (i, h) in self.draining.values().chain(current).enumerate() {
             if !alive(h)? {
                 done.push(i)
             }
         }
-        for i in retired.into_iter().rev() {
-            self.draining.shift_remove_index(i);
-        }
         for i in done.into_iter().rev() {
-            self.current.shift_remove_index(i);
+            if i < split {
+                self.draining.shift_remove_index(i);
+            } else {
+                self.current.shift_remove_index(i - split);
+            }
         }
         let mut due = Vec::new();
         for (id, (_, _, h)) in &self.current {
@@ -205,6 +197,7 @@ impl Default for DeferredHandoffs {
 #[cfg(feature = "python")]
 mod host {
     use super::*;
+    use crate::dispatcher::renewal_delay;
     use pyo3::{
         exceptions::PyKeyError, intern, prelude::*, types::PyDict, PyTraverseError, PyVisit,
     };
@@ -280,6 +273,18 @@ mod host {
                 }
             }
             Ok(due)
+        }
+        // Codex waits for all memberships. Only current SQL claims wake for renewal.
+        fn wait_delay(
+            &self,
+            py: Python<'_>,
+            stopped: bool,
+            poll: f64,
+            failed: bool,
+            now: f64,
+        ) -> PyResult<Option<f64>> {
+            let remaining = self.earliest(py)?.map(|due| due - now);
+            Ok((!self.0.drained(stopped)).then(|| renewal_delay(poll, failed, remaining)))
         }
         // Bound launches even when a worker releases its slot inline.
         // Renew earlier claims before paying for another SQL preflight.

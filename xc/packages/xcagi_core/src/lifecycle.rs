@@ -890,6 +890,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::control::register(m)?;
         requests::host::register(m)?;
         trace::register(m)?;
         m.add_class::<ObservationTurn>()?;

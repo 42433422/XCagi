@@ -328,3 +328,25 @@ def test_single_claim_finishes_observers_before_returning_storage(admission_sess
     assert queue.get(run.run_id).state == "succeeded"
     assert observed == [("learn", caller), ("outcome", caller)]
     assert dispatcher.snapshot()["recovery_readbacks"] == 0
+
+
+def test_shutdown_waits_for_both_generations_but_renews_only_current_claim():
+    from xcagi_core import WorkerSlots
+
+    slots = WorkerSlots()
+    live = {1, 2}
+    for generation in (1, 2):
+        worker = SimpleNamespace(
+            thread=SimpleNamespace(is_alive=lambda g=generation: g in live),
+            next_heartbeat_at=float(generation),
+        )
+        assert slots.register(("run", "worker", generation), worker, 2)
+    assert slots.request_start(True, True) == "wake"
+    assert slots.occupied() == 2 and slots.after_drain(True) is None
+    assert slots.earliest() == 2.0 and slots.due(1.5) == []
+    assert slots.wait_delay(True, 10.0, False, 1.0) is not None
+    live.clear()
+    assert slots.due(2.0) == [] and slots.occupied() == 0
+    assert slots.wait_delay(True, 10.0, False, 2.0) is None
+    assert slots.after_drain(True) is True
+    assert slots.after_drain(True) is False

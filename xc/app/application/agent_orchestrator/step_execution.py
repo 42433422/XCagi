@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, cast
 
-from xcagi_core import receipt_retention, step_disposition, step_recovery
+from xcagi_core import receipt_retention, step_completion, step_receipt_reusable, step_recovery
 
 from app.application.agent_orchestrator.result_verification import (
     bind_execution_receipt,
@@ -32,16 +32,17 @@ from app.application.agent_orchestrator.runtime_dependencies import (
 )
 from app.application.agent_orchestrator.task_background import task_execution_context
 from app.application.agent_orchestrator.task_context import ensure_run_trace
-from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.application.agent_orchestrator.tool_executor import (
+    AgentToolExecutor,
+    _execution_failure,
+    _validation_failure,
+)
 from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
     verified_plan_admission,
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details
-from app.domain.task_lifecycle.results import (
-    StepOutputs,
-    execution_result_outcome_unknown,
-)
+from app.domain.task_lifecycle.results import StepOutputs
 from app.infrastructure.observability.genai_spans import (
     record_tool_exception,
     record_tool_result,
@@ -53,6 +54,7 @@ from app.security.log_redaction import redact_log_text
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 logger = logging.getLogger(__name__)
+_TRACE_LINKS = ("span_id", "parent_span_id", "trace_flags", "trace_state")
 
 
 def step_identity(step: AgentStep) -> dict[str, str]:
@@ -65,15 +67,11 @@ def _confirm_customer_create(
     """A child success payload is not proof the caller database contains the row."""
     if step.tool_id != "customers" or step.action != "create" or output.get("success") is not True:
         return output
-    name = str(
-        (step.params or {}).get("unit_name")
-        or (step.params or {}).get("customer_name")
-        or (step.params or {}).get("name")
-        or ""
-    ).strip()
-    claimed = output.get("id")
+    params = step.params or {}
+    name = str(params.get("unit_name") or params.get("customer_name") or params.get("name") or "").strip()
     raw_data = output.get("data")
     data = raw_data if isinstance(raw_data, dict) else {}
+    claimed = output.get("id")
     if claimed is None:
         claimed = data.get("id")
     unverified = {
@@ -88,7 +86,7 @@ def _confirm_customer_create(
     if not name or type(claimed) is not int:
         return unverified
     tenant = str((runtime_context or {}).get("tenant_id") or "")
-    if not tenant.isdecimal() or int(tenant) <= 0:
+    if not tenant.isdecimal() or (tenant_id := int(tenant)) <= 0:
         return unverified
     from sqlalchemy import select
     from sqlalchemy.exc import SQLAlchemyError
@@ -104,20 +102,13 @@ def _confirm_customer_create(
     except RECOVERABLE_ERRORS:
         return unverified
     try:
-        if owned_tenant_id() not in (None, int(tenant)):
+        if owned_tenant_id() not in (None, tenant_id):
             return unverified
-        with tenant_scope(int(tenant)):
-            rows = (
-                session.execute(
-                    select(PurchaseUnit).where(
-                        PurchaseUnit.unit_name == name,
-                        PurchaseUnit.id == claimed,
-                        PurchaseUnit.tenant_id == int(tenant),
-                    )
-                )
-                .scalars()
-                .all()
+        with tenant_scope(tenant_id):
+            query = select(PurchaseUnit).where(
+                PurchaseUnit.unit_name == name, PurchaseUnit.id == claimed, PurchaseUnit.tenant_id == tenant_id
             )
+            rows = session.execute(query).scalars().all()
     except RECOVERABLE_ERRORS + (SQLAlchemyError,):
         return unverified
     finally:
@@ -125,9 +116,7 @@ def _confirm_customer_create(
     matched = [
         row
         for row in rows
-        if row.unit_name == name
-        and int(row.id) == claimed
-        and (not tenant or str(row.tenant_id) == tenant)
+        if row.unit_name == name and int(row.id) == claimed and str(row.tenant_id) == tenant
     ]
     if len(matched) != 1:
         return unverified
@@ -177,12 +166,7 @@ class StepExecution:
             runtime_context = {**runtime_context, "tool_schema_digest": schema_digest}
         prior = latest_step_call(run, step)
         continuation: ToolCall | None = None
-        if (
-            prior is not None
-            and (prior.output.get("success") is True or pending_execution_receipt(prior.output))
-            and prior.metadata.get("verification_contract")
-            and prior.metadata.get("verification_output_sha256")
-        ):
+        if prior is not None and step_receipt_reusable(prior, StepOutputs):
             # Business effects never replay. Only a verified ELT control pause
             # can admit a new, separately approved, effect-free preview.
             from app.application.agent_orchestrator.approval_grant import approval_scope_matches
@@ -275,7 +259,7 @@ class StepExecution:
                 self.repository.save(run)
                 return
             tool_call = ToolCall(
-                **step_identity(step),
+                step_id=step.step_id, node_id=step.node_id, tool_id=step.tool_id, action=step.action,
                 params=copy.deepcopy(step.params or {}),
                 started_at=step.started_at,
                 cost_units=cost,
@@ -309,9 +293,7 @@ class StepExecution:
         run.metadata["runtime_context"] = absorb_tool_output(
             dict(run.metadata.get("runtime_context") or {}), step.output
         )
-        pending, _, reconcile, unknown = receipt_retention(
-            step.output, False, StepOutputs
-        )
+        pending, _, reconcile, unknown = receipt_retention(step.output, False, StepOutputs)
         stop, recovery = step_recovery(
             reconcile, unknown, reconcile and verified_plan_admission(step, step.output, ctx),
             step.output, step.tool_id,
@@ -338,11 +320,8 @@ class StepExecution:
         if not (success or pending):
             error_code = redact_log_text(str(step.output.get("error_code") or "tool_failed"))[:128]
             error_type = redact_log_text(str(step.output.get("error_type") or error_code))[:128]
-        execution_status, tool_call.status, step.status = step_disposition(
-            execution_result_outcome_unknown(step.output, include_execution=True),
-            success, pending, error_code if error_code.isascii() else "",
-            success and step.output.get("requires_user_decision") is True
-            and bool(step.output.get("question")),
+        execution_status, tool_call.status, step.status = step_completion(
+            step.output, StepOutputs, pending, error_code
         )
         if step.status == "waiting_user":
             run.status = step.status
@@ -392,11 +371,7 @@ class StepExecution:
             if isinstance(receipt, dict) and receipt.get("step_id") == step.step_id:
                 receipt["tool_call_id"] = tool_call.call_id
                 receipt["task_id"] = str((runtime_context or {}).get("task_id") or run.run_id)
-            run.add_event(
-                "tool.completed",
-                f"完成 {step.tool_id}.{step.action}",
-                event_data,
-            )
+            run.add_event("tool.completed", f"完成 {step.tool_id}.{step.action}", event_data)
         else:
             run.add_event(
                 "tool.failed",
@@ -504,13 +479,7 @@ class StepExecution:
                     )
                 except BOUNDARY_ERRORS:
                     pass
-            tool_call.metadata.update(
-                {
-                    **get_trace_context(),
-                    "parent_span_id": parent_id or "",
-                    "attempt": attempt_count,
-                }
-            )
+            tool_call.metadata.update(get_trace_context(), parent_span_id=parent_id or "", attempt=attempt_count)
             run.add_event(
                 "tool.started",
                 f"开始执行 {step.tool_id}.{step.action}",
@@ -534,7 +503,7 @@ class StepExecution:
                 **task_execution_context(run, step),
                 **{
                     key: tool_call.metadata[key]
-                    for key in ("trace_id", "span_id", "parent_span_id", "trace_flags", "trace_state")
+                    for key in ("trace_id", *_TRACE_LINKS)
                     if key in tool_call.metadata
                 },
             }
@@ -571,13 +540,7 @@ class StepExecution:
             tool_call.metadata["idempotency_key"] = ctx["idempotency_key"]
             validation = self.dependencies.validate(step.tool_id, step.action, step.params)
             if not validation.ok:
-                output = {
-                    "success": False,
-                    "error_code": validation.error_code,
-                    "message": validation.message,
-                    "tool_id": validation.tool_id,
-                    "action": validation.action,
-                }
+                output = _validation_failure(validation)
             elif not self.usage.record_tool_usage_entry(run, tool_call):
                 output = {
                     "success": False,
@@ -628,16 +591,8 @@ class StepExecution:
                     record_tool_exception(span, exc)
                     logger.error("agent tool execution failed: %s", type(exc).__name__)
                     read_only = getattr(spec, "is_read_only_call", None)
-                    output = {
-                        "success": False,
-                        "error_code": "tool_exception",
-                        "error_type": type(exc).__name__,
-                        "message": "工具执行失败",
-                        **failure_details(
-                            exc,
-                            read_only=bool(callable(read_only) and read_only(step.params or {})),
-                        ),
-                    }
+                    failure = failure_details(exc, read_only=bool(callable(read_only) and read_only(step.params or {})))
+                    output = _execution_failure(exc, failure)
             step.output = normalize_tool_execution_result(
                 step,
                 _confirm_customer_create(step, dict(output or {}), runtime_context),
@@ -683,10 +638,7 @@ class StepExecution:
                 error_code=str(metadata.get("error_code") or ""),
                 retry_count=max(0, step.attempt_count - 1),
             ),
-            "span_id": metadata.get("span_id", ""),
-            "parent_span_id": metadata.get("parent_span_id", ""),
-            "trace_flags": metadata.get("trace_flags", ""),
-            "trace_state": metadata.get("trace_state", ""),
+            **{key: metadata.get(key, "") for key in _TRACE_LINKS},
             "step_id": step.step_id,
             "node_id": step.node_id,
             "plan_version": (run.metadata.get("plan_revision") or {}).get("version", 0),

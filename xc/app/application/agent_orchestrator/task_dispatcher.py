@@ -12,7 +12,7 @@ import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import xcagi_core as core
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
@@ -41,6 +41,9 @@ from app.application.agent_orchestrator.worker_repository import (
     assert_shared_task_storage,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, INFRA_TRANSIENT, RECOVERABLE_ERRORS
+
+if TYPE_CHECKING:
+    from .run_sql_repository import SQLAlchemyAgentRunRepository
 
 logger = logging.getLogger(__name__)
 _DRIVER_ERRORS = (SQLAlchemyTimeoutError, SQLAlchemyInterfaceError)
@@ -157,10 +160,11 @@ class AgentTaskDispatcher:
         self._feedback_completed_at = 0.0
 
     @property
-    def _durable(self) -> bool:
+    def _durable_repository(self) -> SQLAlchemyAgentRunRepository | None:
         from app.application.agent_orchestrator import run_sql_repository
 
-        return isinstance(self._run_repo, run_sql_repository.SQLAlchemyAgentRunRepository)
+        repo = self._run_repo
+        return repo if isinstance(repo, run_sql_repository.SQLAlchemyAgentRunRepository) else None
 
     @property
     def _retired(self):
@@ -257,27 +261,20 @@ class AgentTaskDispatcher:
                     return
                 if restart:
                     self._stop = threading.Event()  # Old observers keep their cancelled event.
+            failed = False
             try:
                 if self._stop.is_set():
-                    # Keep admitted workers alive until their execution completes.
                     self._prune_and_heartbeat()
                 else:
                     self._dispatch_available()
             except _DISPATCH_CYCLE_ERRORS:
                 logger.exception("agent task dispatcher cycle failed; retrying")
-                delay = self._renewal_budget(failed=True)
-            else:
-                delay = self._renewal_budget()
-            if self._stop.is_set() and not self._active_count():
-                continue
-            self._wake.wait(timeout=delay)
-            self._wake.clear()
-
-    def _renewal_budget(self, *, failed: bool = False) -> float:
-        with self._active_lock:
-            due = self._active.earliest()
-        remaining = None if due is None else due - time.monotonic()
-        return core.renewal_delay(self._poll_seconds, failed, remaining)
+                failed = True
+            with self._active_lock:
+                delay = self._active.wait_delay(self._stop.is_set(), self._poll_seconds, failed, time.monotonic())
+            if delay is not None:
+                self._wake.wait(timeout=delay)
+                self._wake.clear()
 
     def _dispatch_available(self) -> None:
         generation = self._stop
@@ -380,7 +377,7 @@ class AgentTaskDispatcher:
         """One worker per scan. A blocked thread retains its original SQL token."""
         if self._stop.is_set():
             return
-        durable = self._durable
+        durable = self._durable_repository is not None
         with self._active_lock:
             scans, _ = _recovery_plan(durable, bool(self._deferred_handoffs))
             for kind, module, function, mode in scans:
@@ -644,8 +641,9 @@ class AgentTaskDispatcher:
             EltCheckpointWorkerExited,
         )
 
-        durable = self._durable
-        repository = ClaimedRunRepository(self._run_repo, execution, owner_id) if durable else self._run_repo
+        sql = self._durable_repository
+        durable = sql is not None
+        repository = ClaimedRunRepository(sql, execution, owner_id) if sql is not None else self._run_repo
         error_code = ""
         state = "failed"
         abandon = xiaox_run = False
@@ -775,7 +773,7 @@ class AgentTaskDispatcher:
             from app.application.agent_orchestrator import recovery_learning
 
             committed = self._run_repo.get(finished.run_id)
-            if same_execution_run(committed, finished):
+            if committed is not None and same_execution_run(committed, finished):
                 if self._coordinator is not None and (
                     committed.metadata.get("runtime_context") or {}
                 ).get("parent_run_id"):
