@@ -447,11 +447,9 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         evidence::register(m)?;
-        m.add_function(wrap_pyfunction!(check_plan, m)?)?;
-        m.add_function(wrap_pyfunction!(check_history, m)?)?;
-        m.add_function(wrap_pyfunction!(check_results, m)?)?;
-        m.add_function(wrap_pyfunction!(event_delta, m)?)?;
-        m.add_function(wrap_pyfunction!(merge_run_events, m)?)
+        native_functions!(m;
+            check_plan, check_history, check_results, event_delta, merge_run_events,
+        )
     }
 }
 

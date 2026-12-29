@@ -143,9 +143,6 @@ fn trace_artifact_metadata(run: &Obj<'_>, publish: bool) -> PyResult<()> {
     Ok(())
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(trace_artifact_sources, m)?)?;
-    m.add_function(wrap_pyfunction!(trace_document_format, m)?)?;
-    m.add_function(wrap_pyfunction!(trace_file_kind, m)?)?;
-    m.add_function(wrap_pyfunction!(trace_artifact_metadata, m)?)
-}
+native_functions!(pub(super) register;
+    trace_artifact_sources, trace_document_format, trace_file_kind, trace_artifact_metadata,
+);

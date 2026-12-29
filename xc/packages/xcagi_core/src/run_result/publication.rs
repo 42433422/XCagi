@@ -406,10 +406,7 @@ fn project_runtime_stop<'a>(
     Ok(status)
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(runtime_budget_stop_reason, m)?)?;
-    m.add_function(wrap_pyfunction!(project_runtime_stop, m)?)?;
-    m.add_function(wrap_pyfunction!(settle_runtime_exit, m)?)?;
-    m.add_function(wrap_pyfunction!(project_runtime_receipts, m)?)?;
-    m.add_function(wrap_pyfunction!(publish_runtime_goal, m)?)
-}
+native_functions!(pub(super) register;
+    runtime_budget_stop_reason, project_runtime_stop, settle_runtime_exit,
+    project_runtime_receipts, publish_runtime_goal,
+);

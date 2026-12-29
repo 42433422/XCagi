@@ -170,8 +170,4 @@ fn aggregate_risk<'py>(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(autonomy_requirement, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_risk, m)?)?;
-    m.add_function(wrap_pyfunction!(aggregate_risk, m)?)
-}
+native_functions!(pub(crate) register; autonomy_requirement, employee_risk, aggregate_risk);

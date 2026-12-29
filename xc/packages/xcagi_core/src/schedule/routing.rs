@@ -170,12 +170,9 @@ mod host {
             Ok(Decision::Selected(choice))
         })
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(settled, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_branch, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_release, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_advance, m)?)
-    }
+    native_functions!(pub(crate) register;
+        settled, workflow_branch, workflow_release, workflow_advance,
+    );
 }
 
 #[test]

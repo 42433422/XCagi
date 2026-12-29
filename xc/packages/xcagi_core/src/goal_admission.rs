@@ -905,19 +905,13 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(phase_history, m)?)?;
-        m.add_function(wrap_pyfunction!(checkpoint_claim, m)?)?;
-        m.add_function(wrap_pyfunction!(checkpoint_exhausted, m)?)?;
-        m.add_function(wrap_pyfunction!(checkpoint_kind, m)?)?;
-        m.add_function(wrap_pyfunction!(failed_checkpoint, m)?)?;
-        m.add_function(wrap_pyfunction!(original_model_response, m)?)?;
-        m.add_function(wrap_pyfunction!(checkpoint_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(settled_checkpoint, m)?)?;
-        m.add_function(wrap_pyfunction!(segment_proof_error, m)?)?;
-        m.add_function(wrap_pyfunction!(replay_review_call, m)?)?;
-        m.add_function(wrap_pyfunction!(unique_unknown_request, m)?)?;
+        native_functions!(m;
+            phase_history, checkpoint_claim, checkpoint_exhausted, checkpoint_kind,
+            failed_checkpoint, original_model_response, checkpoint_matches, settled_checkpoint,
+            segment_proof_error, replay_review_call, unique_unknown_request,
+        )?;
         m.add_class::<InventoryLedger>()?;
-        m.add_function(wrap_pyfunction!(inventory_request_allowed, m)?)
+        native_functions!(m; inventory_request_allowed)
     }
 }
 #[test]

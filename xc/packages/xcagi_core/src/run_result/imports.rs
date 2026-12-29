@@ -167,9 +167,6 @@ fn settled_import_status(
     Ok(Some(phase))
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(import_checkpoint, m)?)?;
-    m.add_function(wrap_pyfunction!(import_delivery_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(import_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(settled_import_status, m)?)
-}
+native_functions!(pub(super) register;
+    import_checkpoint, import_delivery_ids, import_outcome, settled_import_status,
+);

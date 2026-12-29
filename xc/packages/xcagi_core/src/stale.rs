@@ -650,16 +650,11 @@ mod python {
             "PROJECTION_STATES",
             pyo3::types::PyFrozenSet::new(m.py(), PROJECTION_STATES)?,
         )?;
-        m.add_function(wrap_pyfunction!(receipt_projection_allowed, m)?)?;
-        m.add_function(wrap_pyfunction!(receipt_continuation, m)?)?;
-        m.add_function(wrap_pyfunction!(recovered_writes, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_delivery, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_parked, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_checkpoint, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_handoff, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_ownership, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_interruption, m)?)
+        native_functions!(m;
+            receipt_projection_allowed, receipt_continuation, recovered_writes, stale_delivery,
+            stale_parked, stale_checkpoint, stale_handoff, stale_ownership, stale_approval,
+            stale_interruption,
+        )
     }
 }
 

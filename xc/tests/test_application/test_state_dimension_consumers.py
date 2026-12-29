@@ -214,3 +214,23 @@ def test_tool_audit_cas_allows_observation_only():
     assert valid_stream_tool_audit_update(candidate, previous)
     candidate.metadata["verification"] = {"status": "verified", "accepted": True}
     assert not valid_stream_tool_audit_update(candidate, previous)
+
+
+@pytest.mark.parametrize("late", [{"outcome_unknown": True}, {"state": "running"}])
+def test_task_and_replay_preserve_late_unsettled_receipt(late):
+    from app.application.agent_orchestrator.task_models import run_outcome_uncertain
+    from app.domain.task_lifecycle.results import normalize_execution_result
+
+    output = {"success": True, "outputs": [{"error": "first"}, late]}
+    replay = normalize_execution_result(output)
+    assert replay["message"] == "first"
+    assert replay["reconciliation_required"] and not replay["retryable"]
+    assert output["success"] and "reconciliation_required" not in output
+    run = AgentRun("owner", "reply", status="completed")
+    run.metadata.update(runtime_type="xiaox", runtime_goal_verification={
+        "mode": "reply", "status": "verified", "accepted": True,
+    })
+    run.final_output = {"xiaox_result": {"ok": True, "execution_state": "completed"}, "error": "summary"}
+    assert not run_outcome_uncertain(run)
+    run.steps.append(AgentStep("read", "customer", "list", output=late))
+    assert run_outcome_uncertain(run)

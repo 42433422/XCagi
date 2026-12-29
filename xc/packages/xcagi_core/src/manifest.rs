@@ -454,17 +454,11 @@ mod python {
         Ok(result.keys())
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(artifact_check_keys, m)?)?;
-        m.add_function(wrap_pyfunction!(artifact_proofs, m)?)?;
-        m.add_function(wrap_pyfunction!(registered_children, m)?)?;
-        m.add_function(wrap_pyfunction!(artifact_conflict_owners, m)?)?;
-        m.add_function(wrap_pyfunction!(artifact_dependencies, m)?)?;
-        m.add_function(wrap_pyfunction!(manifest_outcome, m)?)?;
-        m.add_function(wrap_pyfunction!(manual_reconciliation, m)?)?;
-        m.add_function(wrap_pyfunction!(clarification_wait, m)?)?;
-        m.add_function(wrap_pyfunction!(child_execution_state, m)?)
-    }
+    native_functions!(pub(crate) register;
+        artifact_check_keys, artifact_proofs, registered_children, artifact_conflict_owners,
+        artifact_dependencies, manifest_outcome, manual_reconciliation, clarification_wait,
+        child_execution_state,
+    );
 }
 #[test]
 fn invalidation_crosses_artifact_cycles_and_stops_before_siblings() {

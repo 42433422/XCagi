@@ -324,13 +324,10 @@ mod python {
         )?;
         Ok(sources)
     }
-    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(super::revision_dependencies, m)?)?;
-        m.add_function(wrap_pyfunction!(super::revision_coverage, m)?)?;
-        m.add_function(wrap_pyfunction!(super::revision_roots, m)?)?;
-        m.add_function(wrap_pyfunction!(migration_impact, m)?)?;
-        m.add_function(wrap_pyfunction!(migration_repair_sources, m)?)
-    }
+    native_functions!(pub register;
+        super::revision_dependencies, super::revision_coverage, super::revision_roots,
+        migration_impact, migration_repair_sources,
+    );
 }
 #[test]
 fn removed_child_invalidates_parent_but_not_sibling() {

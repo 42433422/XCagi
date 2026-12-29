@@ -371,13 +371,10 @@ fn employee_pending_result<'py>(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(employee_pending_result, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_receipts, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_collaboration_receipts, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_wait_summary, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_wait, m)?)
-}
+native_functions!(pub(crate) register;
+    employee_pending_result, employee_receipts, employee_collaboration_receipts,
+    employee_wait_summary, employee_wait,
+);
 
 #[test]
 fn downstream_waits_for_verified_parents() {

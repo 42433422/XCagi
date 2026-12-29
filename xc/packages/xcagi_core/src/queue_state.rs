@@ -423,20 +423,12 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("QUEUE_RECORD_FIELDS", PyTuple::new(m.py(), RECORD_FIELDS)?)?;
-        m.add_function(wrap_pyfunction!(queue_record_model, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_record_models, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_parent_status, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_owns_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_initial, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_effects_open, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_verdict, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_release, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_admission, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_recovery_admission, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_remember, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_change, m)?)?;
+        native_functions!(m;
+            queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
+            queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
+            queue_admission, queue_approval, queue_recovery_admission, queue_remember,
+            queue_change,
+        )?;
         super::strict_json::register(m)
     }
 }

@@ -705,8 +705,7 @@ fn tool_projection<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(normalize_action, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_projection, m)?)?;
+    native_functions!(m; normalize_action, tool_projection)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

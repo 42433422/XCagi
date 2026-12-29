@@ -187,28 +187,32 @@ def test_cancel_staged_parent_never_creates_runtime_authority(runtime_entry):
     assert state.calls == state.servers == []
 
 
-def test_unqualified_entry_queues_but_worker_blocks_without_a_native_fallback(runtime_entry):
-    state = runtime_entry
-    state.settings = replace(state.settings, qualification_file=None)
+def _queued_chat(state):
     response = state.client.post("/api/agent/runs", json={"message": "解释库存含义"})
-    # HTTP only enqueues a durable parent; qualification is enforced by the worker.
     assert response.status_code == 202, response.text
     payload = response.json()
     assert payload["data"]["status"] == "queued"
     assert payload["runtime_result"]["legacy_fallback_allowed"] is False
     assert state.calls == state.servers == []
+    return payload["data"]["run_id"]
 
-    run_id = payload["data"]["run_id"]
-    blocked = state.drain(run_id)
-    result = blocked.final_output["xiaox_result"]
-    assert result["run_id"] == run_id and result["ok"] is False
-    assert result["error_code"] == "runtime_policy_blocked"
-    assert result["legacy_fallback_allowed"] is False
-    assert blocked.metadata["xiaox_runtime"]["generation"] == 0
-    assert state.queue.get(run_id).last_error_code == "runtime_policy_blocked"
-    assert state.repository.get(run_id).final_output["xiaox_result"]["run_id"] == run_id
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "host_changed"])
+def test_chat_and_deployment_qualification_are_independent(runtime_entry, monkeypatch, missing):
+    from app.infrastructure.xiaox import policy
+
+    state = runtime_entry
+    if missing:
+        state.settings = replace(state.settings, qualification_file=None)
+    run_id = _queued_chat(state)
+    if not missing:
+        changed = {**policy.qualification_host_identity(), "git_sha": "a" * 40}
+        monkeypatch.setattr(policy, "qualification_host_identity", lambda: changed)
+    with pytest.raises(policy.RuntimePolicyError):
+        state.settings.qualified_routes()
+    assert state.drain(run_id).status == "completed"
+    assert [call["run_id"] for call in state.calls] == [run_id]
     assert len(state.repository.list_recent()) == 1
-    assert state.calls == state.servers == []
 
 
 @pytest.mark.parametrize(
@@ -251,26 +255,33 @@ def test_explicit_tool_task_keeps_controlled_graph_lane(runtime_entry, monkeypat
     assert state.calls == state.servers == []
 
 
-def test_host_change_blocks_original_queue_with_actionable_chat_and_progress(runtime_entry, monkeypatch):
+def _disable_queued_chat(state):
+    run_id = _queued_chat(state)
+    state.settings = replace(state.settings, surfaces=("employee",))
+    blocked = state.drain(run_id)
+    assert blocked.status == "blocked" and state.calls == state.servers == []
+    return run_id, blocked
+
+
+def test_disabled_chat_blocks_original_queue_with_actionable_progress(runtime_entry):
     from app.application.agent_orchestrator.task_progress import task_progress_snapshot
     from app.application.agent_runtime.chat import runtime_chat_payload
-    from app.infrastructure.xiaox import policy
 
     state = runtime_entry
-    response = state.client.post("/api/agent/runs", json={"message": "解释库存含义"})
-    assert response.status_code == 202
-    run_id = response.json()["data"]["run_id"]
-    changed = {**policy.qualification_host_identity(), "git_sha": "a" * 40}
-    monkeypatch.setattr(policy, "qualification_host_identity", lambda: changed)
-    state.drain(run_id)
-    blocked = state.repository.get(run_id)
+    run_id, blocked = _disable_queued_chat(state)
     result = blocked.final_output["xiaox_result"]
+    assert result["run_id"] == run_id and result["ok"] is False
     assert result["error_code"] == "runtime_policy_blocked"
+    assert result["legacy_fallback_allowed"] is False
+    assert blocked.metadata["xiaox_runtime"]["generation"] == 0
+    assert state.queue.get(run_id).last_error_code == "runtime_policy_blocked"
+    assert state.repository.get(run_id).final_output["xiaox_result"]["run_id"] == run_id
+    assert len(state.repository.list_recent()) == 1
     assert result["execution_state"] == blocked.status == "blocked"
     assert result.get("failure_stage") == "runtime_setup"
     progress = task_progress_snapshot(blocked)
     assert progress["detail"] == runtime_chat_payload(result)["response"]
-    assert "模型设置" in progress["detail"] and "运行验收" in progress["detail"]
+    assert "模型设置" in progress["detail"] and "入口配置" in progress["detail"]
     assert "Exact route" not in str(result)
     tasks = state.client.get("/api/agent/tasks").json()["data"]
     current = next(task for task in tasks if task["active_run_id"] == run_id)
@@ -282,11 +293,7 @@ def test_host_change_blocks_original_queue_with_actionable_chat_and_progress(run
 def test_setup_retry_keeps_original_run_and_control_receipt_when_double_clicked(runtime_entry):
     state = runtime_entry
     settings = state.settings
-    state.settings = replace(settings, qualification_file=None)
-    created = state.client.post("/api/agent/runs", json={"message": "解释库存含义"})
-    run_id = created.json()["data"]["run_id"]
-    blocked = state.drain(run_id)
-    assert blocked.status == "blocked" and not state.calls
+    run_id, _ = _disable_queued_chat(state)
     state.settings = settings
     endpoint = f"/api/agent/runs/{run_id}/retry"
     retried = state.client.post(endpoint)

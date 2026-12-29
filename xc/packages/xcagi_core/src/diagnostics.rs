@@ -478,8 +478,7 @@ mod host {
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         let py = m.py();
-        m.add_function(wrap_pyfunction!(diagnose_snapshot, m)?)?;
-        m.add_function(wrap_pyfunction!(self::runtime_fault, m)?)?;
+        native_functions!(m; diagnose_snapshot, self::runtime_fault)?;
         m.add("DIAGNOSTIC_ACTIVE", PyFrozenSet::new(py, ACTIVE)?)?;
         m.add("DIAGNOSTIC_WAITING", PyFrozenSet::new(py, WAITING)?)?;
         m.add(

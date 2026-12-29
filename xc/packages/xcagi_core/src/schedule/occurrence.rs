@@ -272,13 +272,13 @@ mod host {
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::registration::register(m)?;
-        m.add_function(wrap_pyfunction!(super::employee_cron_dates, m)?)?;
+        native_functions!(m; super::employee_cron_dates)?;
         let done = pyo3::types::PyTuple::new(m.py(), super::COMPLETED)?;
         m.add("EMPLOYEE_NOTICE_STATES", (done, ("failed", "unknown")))?;
-        m.add_function(wrap_pyfunction!(super::employee_notice_outcome, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_notice_grant, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_notice_event, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_cron_correlation, m)?)
+        native_functions!(m;
+            super::employee_notice_outcome, employee_notice_grant, employee_notice_event,
+            employee_cron_correlation,
+        )
     }
 }
 #[cfg(feature = "python")]

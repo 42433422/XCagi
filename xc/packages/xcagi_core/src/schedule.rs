@@ -7,8 +7,7 @@ pub mod settlement;
 pub mod stream;
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(employee_cron_enrollment, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_rule_change, m)?)?;
+    native_functions!(m; employee_cron_enrollment, employee_cron_rule_change)?;
     occurrence::register(m)?;
     checkpoint::register(m)?;
     routing::register(m)?;

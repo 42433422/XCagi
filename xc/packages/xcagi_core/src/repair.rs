@@ -96,9 +96,6 @@ fn repair_limit(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(approval_route, m)?)?;
-    m.add_function(wrap_pyfunction!(approved_risk, m)?)?;
-    m.add_function(wrap_pyfunction!(read_retry_allowed, m)?)?;
-    m.add_function(wrap_pyfunction!(repair_limit, m)?)
-}
+native_functions!(pub(crate) register;
+    approval_route, approved_risk, read_retry_allowed, repair_limit,
+);

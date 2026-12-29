@@ -281,11 +281,10 @@ fn runtime_goal_status(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     imports::register(m)?;
     publication::register(m)?;
-    m.add_function(wrap_pyfunction!(business_result_receipts, m)?)?;
+    native_functions!(m; business_result_receipts)?;
     m.add("WAITING_STATES", PyFrozenSet::new(m.py(), WAITING)?)?;
     m.add("ACTIVE_STATES", PyFrozenSet::new(m.py(), ACTIVE)?)?;
-    m.add_function(wrap_pyfunction!(runtime_receipt_status, m)?)?;
-    m.add_function(wrap_pyfunction!(runtime_goal_status, m)?)
+    native_functions!(m; runtime_receipt_status, runtime_goal_status)
 }
 
 #[test]

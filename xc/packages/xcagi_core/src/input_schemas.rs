@@ -117,6 +117,5 @@ pub(crate) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
     fn attachment_tools(operations: Vec<String>) -> String {
         attachments(&operations).to_string()
     }
-    m.add_function(wrap_pyfunction!(intake_schemas, m)?)?;
-    m.add_function(wrap_pyfunction!(attachment_tools, m)?)
+    native_functions!(m; intake_schemas, attachment_tools)
 }

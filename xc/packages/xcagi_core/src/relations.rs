@@ -89,10 +89,7 @@ fn py_walk(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(py_walk, m)?)?;
-    m.add_function(wrap_pyfunction!(relation_mentions, m)?)
-}
+native_functions!(pub(crate) register; py_walk, relation_mentions);
 
 #[test]
 fn evidence_stays_in_scope() {

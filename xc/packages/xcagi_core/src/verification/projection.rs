@@ -242,11 +242,9 @@ mod host {
         )
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(verified_enterprise_plan, m)?)?;
-        m.add_function(wrap_pyfunction!(verified_projection, m)?)?;
-        m.add_function(wrap_pyfunction!(verified_effect, m)?)
-    }
+    native_functions!(pub(crate) register;
+        verified_enterprise_plan, verified_projection, verified_effect,
+    );
 }
 
 #[test]

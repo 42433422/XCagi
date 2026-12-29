@@ -681,15 +681,13 @@ mod python {
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         use pyo3::types::PyFrozenSet;
         super::resolve::register(m)?;
-        m.add_function(wrap_pyfunction!(coerce_schema_scalars, m)?)?;
+        native_functions!(m; coerce_schema_scalars)?;
         m.add("TOOL_CONTROL_FIELDS", PyFrozenSet::new(m.py(), CONTROL)?)?;
         m.add("QUERY_IDENTITY_FIELDS", PyFrozenSet::new(m.py(), IDENTITY)?)?;
-        m.add_function(wrap_pyfunction!(bind_tool_arguments, m)?)?;
-        m.add_function(wrap_pyfunction!(reference_sites, m)?)?;
-        m.add_function(wrap_pyfunction!(reference_tokens, m)?)?;
-        m.add_function(wrap_pyfunction!(numeric_bound_error, m)?)?;
-        m.add_function(wrap_pyfunction!(string_constraint_error, m)?)?;
-        m.add_function(wrap_pyfunction!(normalize_field, m)?)
+        native_functions!(m;
+            bind_tool_arguments, reference_sites, reference_tokens, numeric_bound_error,
+            string_constraint_error, normalize_field,
+        )
     }
 }
 

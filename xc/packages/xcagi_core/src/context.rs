@@ -813,14 +813,11 @@ mod python {
         m.add("SPECIAL_INTENTS", PyFrozenSet::new(m.py(), SPECIAL)?)?;
         m.add("LOW_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), LOW)?)?;
         m.add("HIGH_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), HIGH)?)?;
-        m.add_function(wrap_pyfunction!(pending_adoption, m)?)?;
-        m.add_function(wrap_pyfunction!(intent_slots, m)?)?;
-        m.add_function(wrap_pyfunction!(intent_question, m)?)?;
-        m.add_function(wrap_pyfunction!(valid_model_usage, m)?)?;
-        m.add_function(wrap_pyfunction!(platform_receipt_error, m)?)?;
-        m.add_function(wrap_pyfunction!(response_usage, m)?)?;
-        m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
-        m.add_function(wrap_pyfunction!(request_context_capacity, m)?)
+        native_functions!(m;
+            pending_adoption, intent_slots, intent_question, valid_model_usage,
+            platform_receipt_error, response_usage, frozen_context_fields,
+            request_context_capacity,
+        )
     }
 }
 #[cfg(test)]

@@ -476,9 +476,9 @@ impl AgentTurn {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(native_terminal_observed, m)?)?;
-    m.add_function(wrap_pyfunction!(native_item_completion_missing, m)?)?;
-    m.add_function(wrap_pyfunction!(native_attempt_unsettled, m)?)?;
+    native_functions!(m;
+        native_terminal_observed, native_item_completion_missing, native_attempt_unsettled,
+    )?;
     m.add_class::<AgentTurn>()?;
-    m.add_function(wrap_pyfunction!(reserve_turn_retry, m)?)
+    native_functions!(m; reserve_turn_retry)
 }

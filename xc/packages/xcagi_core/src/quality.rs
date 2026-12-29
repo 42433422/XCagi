@@ -171,11 +171,9 @@ pub fn decomposition_schedule(
     Some((end - start, path, peak as usize))
 }
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(decomposition_grade, m)?)?;
-    m.add_function(wrap_pyfunction!(decomposition_failures, m)?)?;
-    m.add_function(wrap_pyfunction!(decomposition_schedule, m)?)
-}
+native_functions!(pub(crate) register;
+    decomposition_grade, decomposition_failures, decomposition_schedule,
+);
 
 #[test]
 fn independent_success_cannot_offset_denied_execution() {

@@ -121,11 +121,8 @@ pub(super) mod python {
     ) -> PyResult<Option<Obj<'a>>> {
         super::event(events, id, run, receipt)
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(clarification_event_step_id, m)?)?;
-        m.add_function(wrap_pyfunction!(question_target, m)?)?;
-        m.add_function(wrap_pyfunction!(waiting_question, m)?)?;
-        m.add_function(wrap_pyfunction!(unexecuted_target, m)?)?;
-        m.add_function(wrap_pyfunction!(clarification_event, m)?)
-    }
+    native_functions!(pub(crate) register;
+        clarification_event_step_id, question_target, waiting_question, unexecuted_target,
+        clarification_event,
+    );
 }

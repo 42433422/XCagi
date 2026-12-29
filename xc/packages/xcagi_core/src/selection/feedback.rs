@@ -553,13 +553,10 @@ pub(super) mod python {
         };
         Ok((counts, links, outcome, calls))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(strategy_quality, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_history_match, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_calibration, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_pairs, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_effect, m)?)
-    }
+    native_functions!(pub(crate) register;
+        strategy_quality, selection_history_match, selection_calibration, selection_pairs,
+        selection_effect,
+    );
 }
 
 #[cfg(test)]

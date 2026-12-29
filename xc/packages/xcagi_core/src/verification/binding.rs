@@ -341,12 +341,10 @@ mod host {
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("VERIFICATION_PROTOCOL", PROTOCOL)?;
         m.add("DELEGATION_WAIT", pyo3::types::PyTuple::new(m.py(), WAIT)?)?;
-        m.add_function(wrap_pyfunction!(plan_admission_receipt, m)?)?;
-        m.add_function(wrap_pyfunction!(admission_invocation, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_delegation_id, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_delegation_bound, m)?)?;
-        m.add_function(wrap_pyfunction!(verification_binding, m)?)?;
-        m.add_function(wrap_pyfunction!(verification_observation, m)?)
+        native_functions!(m;
+            plan_admission_receipt, admission_invocation, employee_delegation_id,
+            employee_delegation_bound, verification_binding, verification_observation,
+        )
     }
 }
 

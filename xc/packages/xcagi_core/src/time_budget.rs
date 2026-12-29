@@ -602,21 +602,13 @@ fn preserve_time_budget<'p>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_TOOL_TIMEOUT_SECONDS", DEFAULT_TOOL_TIMEOUT_SECONDS)?;
-    m.add_function(wrap_pyfunction!(py_tool_budget, m)?)?;
-    m.add_function(wrap_pyfunction!(named_tool_timeout_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(io_seconds, m)?)?;
+    native_functions!(m; py_tool_budget, named_tool_timeout_seconds, io_seconds)?;
     m.add("REVIEW_MAX_SECONDS", REVIEW_MAX_SECONDS)?;
-    m.add_function(wrap_pyfunction!(verification_time_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(review_envelope, m)?)?;
-    m.add_function(wrap_pyfunction!(review_output_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(verification_window, m)?)?;
-    m.add_function(wrap_pyfunction!(active_time_remaining, m)?)?;
-    m.add_function(wrap_pyfunction!(time_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(interval_union, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_active_time, m)?)?;
-    m.add_function(wrap_pyfunction!(preserve_time_budget, m)?)?;
-    m.add_function(wrap_pyfunction!(fold_time_segments, m)?)?;
-    m.add_function(wrap_pyfunction!(active_time_totals, m)?)
+    native_functions!(m;
+        verification_time_seconds, review_envelope, review_output_tokens, verification_window,
+        active_time_remaining, time_seconds, interval_union, validate_active_time,
+        preserve_time_budget, fold_time_segments, active_time_totals,
+    )
 }
 
 #[test]

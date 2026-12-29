@@ -634,18 +634,11 @@ mod python {
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         tool_usage::register(m)?;
         m.add("AI_COST_BUDGET_KEYS", PyTuple::new(m.py(), LIMITS)?)?;
-        m.add_function(wrap_pyfunction!(parse_cost_units, m)?)?;
-        m.add_function(wrap_pyfunction!(extract_ai_cost_budget_units, m)?)?;
-        m.add_function(wrap_pyfunction!(assess_budget, m)?)?;
-        m.add_function(wrap_pyfunction!(commit_budget, m)?)?;
-        m.add_function(wrap_pyfunction!(child_cost_units, m)?)?;
-        m.add_function(wrap_pyfunction!(refresh_ai_cost, m)?)?;
-        m.add_function(wrap_pyfunction!(refresh_llm_totals, m)?)?;
-        m.add_function(wrap_pyfunction!(merge_llm_call, m)?)?;
-        m.add_function(wrap_pyfunction!(preserve_llm_receipts, m)?)?;
-        m.add_function(wrap_pyfunction!(recorded_llm_usage, m)?)?;
-        m.add_function(wrap_pyfunction!(settle_child_cost, m)?)?;
-        m.add_function(wrap_pyfunction!(parent_headroom, m)?)?;
-        m.add_function(wrap_pyfunction!(review_reserve, m)?)
+        native_functions!(m;
+            parse_cost_units, extract_ai_cost_budget_units, assess_budget, commit_budget,
+            child_cost_units, refresh_ai_cost, refresh_llm_totals, merge_llm_call,
+            preserve_llm_receipts, recorded_llm_usage, settle_child_cost, parent_headroom,
+            review_reserve,
+        )
     }
 }

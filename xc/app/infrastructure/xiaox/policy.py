@@ -1,7 +1,7 @@
 """The fixed local executor's deployment contract and independent model route.
 
-New tasks use Xiaox. Missing qualification blocks admission; it never selects a
-retired model/tool loop. Previously persisted business graphs retain their own
+Chat and employees use their authorized execution routes. Deployment checks
+require separate qualification evidence. Existing business graphs keep their
 host-owned continuation path.
 """
 
@@ -543,7 +543,7 @@ class RuntimeSettings:
         except (OSError, ValueError) as exc:
             raise RuntimePolicyError("Xiaox gateway qualification cannot be read") from exc
 
-        def read(ref: str, digest: str) -> dict:
+        def read(ref: str, digest: str) -> object:
             raw = _read_evidence(Path(ref), certificate.parent, 1_048_576)
             if hashlib.sha256(raw).hexdigest() != digest:
                 raise RuntimePolicyError("Runtime qualification evidence digest mismatch")

@@ -144,8 +144,7 @@ fn step_recovery(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     execution::register(m)?;
-    m.add_function(wrap_pyfunction!(receipt_retention, m)?)?;
-    m.add_function(wrap_pyfunction!(step_recovery, m)?)
+    native_functions!(m; receipt_retention, step_recovery)
 }
 
 #[test]

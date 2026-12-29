@@ -153,8 +153,7 @@ pub fn metric_request(text: &str) -> Option<Request> {
 
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(requests_arithmetic, m)?)?;
-    m.add_function(wrap_pyfunction!(metric_request, m)?)?;
+    native_functions!(m; requests_arithmetic, metric_request)?;
     m.add("MARKET_CATEGORIES", MARKET.to_vec())?;
     m.add("DELIVERY_CATEGORIES", DELIVERY.to_vec())
 }

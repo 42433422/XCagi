@@ -244,11 +244,11 @@ pub mod host {
 
 #[cfg(feature = "python")]
 pub fn register(_m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
-    use pyo3::{types::PyModuleMethods, wrap_pyfunction};
-    _m.add_function(wrap_pyfunction!(workspace_name_valid, _m)?)?;
-    _m.add_function(wrap_pyfunction!(snapshot::snapshot_record_valid, _m)?)?;
-    _m.add_function(wrap_pyfunction!(snapshot::patch_git_args, _m)?)?;
-    _m.add_function(wrap_pyfunction!(snapshot::patch_changes_mode, _m)?)?;
+    use pyo3::types::PyModuleMethods;
+    native_functions!(_m;
+        workspace_name_valid, snapshot::snapshot_record_valid,
+        snapshot::patch_git_args, snapshot::patch_changes_mode,
+    )?;
     #[cfg(unix)]
     {
         _m.add_class::<host::WorkspaceSession>()?;

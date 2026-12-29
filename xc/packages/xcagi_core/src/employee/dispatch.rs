@@ -238,13 +238,10 @@ mod host {
         }
         Ok(object!(py; task:task,handlers:handlers,outputs:outputs,summary:summary))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(employee_cognition, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_management_call, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_handlers_conflict, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_local_actions, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_handler_receipt, m)?)
-    }
+    native_functions!(pub(crate) register;
+        employee_cognition, employee_management_call, employee_handlers_conflict,
+        employee_local_actions, employee_handler_receipt,
+    );
 }
 
 #[cfg(feature = "python")]

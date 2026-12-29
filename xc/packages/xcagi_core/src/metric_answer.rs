@@ -261,8 +261,4 @@ fn derived_metrics<'p>(rows: &Value<'p>) -> PyResult<Bound<'p, PyDict>> {
     Ok(out)
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(metric_answer, m)?)?;
-    m.add_function(wrap_pyfunction!(metric_percentage, m)?)?;
-    m.add_function(wrap_pyfunction!(derived_metrics, m)?)
-}
+native_functions!(pub(crate) register; metric_answer, metric_percentage, derived_metrics);

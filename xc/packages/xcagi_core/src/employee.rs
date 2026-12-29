@@ -1,4 +1,6 @@
 //! Employee configuration decisions. The host retains identity, index hashing and I/O.
+#[cfg(feature = "python")]
+mod continuity;
 pub mod dispatch;
 pub mod workspace;
 #[cfg(feature = "python")]
@@ -1090,23 +1092,16 @@ fn employee_failure<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    continuity::register(m)?;
     dispatch::register(m)?;
     m.add_class::<workspace::EmployeePathGlob>()?;
-    m.add_function(wrap_pyfunction!(workspace::employee_glob_pattern, m)?)?;
-    m.add_function(wrap_pyfunction!(workspace::employee_workspace_paths, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_needs_translation, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_pack_match, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_schedule, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_gate_action, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_identity_card, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(summarize_employee_result, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_continuity_scope, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_continuity_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(bound_task_parent, m)?)?;
-    m.add_function(wrap_pyfunction!(bound_task_children, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_historical_task, m)?)?;
+    native_functions!(m;
+        workspace::employee_glob_pattern, workspace::employee_workspace_paths,
+        employee_needs_translation, employee_pack_match, employee_schedule, employee_gate_action,
+        employee_identity_card, employee_failure, summarize_employee_result,
+        employee_action_bindings, employee_continuity_scope, employee_continuity_receipt,
+        bound_task_parent, bound_task_children, employee_historical_task,
+    )?;
     let waits = crate::task::WAITING
         .into_iter()
         .chain(["waiting_user"])
@@ -1115,30 +1110,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "EMPLOYEE_CONTINUITY_WAITING",
         pyo3::types::PyFrozenSet::new(m.py(), waits)?,
     )?;
-    m.add_function(wrap_pyfunction!(employee_cron_settled, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_state, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
-    m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_tick, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_incident, m)?)?;
-    m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
+    native_functions!(m;
+        employee_cron_settled, employee_cron_state, employee_cron_deadline, py_cron_window,
+        employee_cron_admission, employee_cron_tick, employee_cron_incident, requested_employee,
+        employee_payload,
+    )?;
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
-    m.add_function(wrap_pyfunction!(employee_memory_owner, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_memory_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_observation_scope, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_observation, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_handoff_actions, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_handoff_pending, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_tool_intersection, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_default_tools, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_conversation, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_flag, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_options, m)?)?;
-    m.add_function(wrap_pyfunction!(perception_file, m)?)?;
-    m.add_function(wrap_pyfunction!(perception_options, m)?)
+    native_functions!(m;
+        employee_memory_owner, employee_run_source, employee_memory_matches,
+        employee_observation_scope, employee_observation, employee_handoff_actions,
+        employee_handoff_pending, employee_tool_intersection, employee_default_tools,
+        employee_conversation, employee_flag, memory_options, perception_file,
+        perception_options,
+    )
 }
 
 #[test]

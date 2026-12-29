@@ -313,9 +313,6 @@ pub(crate) fn read_failure_batch(
 }
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(contact_coverage, m)?)?;
-    m.add_function(wrap_pyfunction!(attachment_chunks, m)?)?;
-    m.add_function(wrap_pyfunction!(matching_read_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(read_failure_batch, m)?)
-}
+native_functions!(pub(super) register;
+    contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch,
+);

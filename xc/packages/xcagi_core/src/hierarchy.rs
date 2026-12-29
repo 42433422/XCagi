@@ -444,9 +444,7 @@ fn hierarchy_evidence<'py>(
 }
 
 #[cfg(feature = "python")]
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(hierarchy_evidence, m)?)
-}
+native_functions!(pub register; hierarchy_evidence);
 
 #[test]
 fn cycle_and_unverified_leaves_do_not_pass() {

@@ -519,17 +519,10 @@ mod python {
             pyo3::types::PyTuple::new(m.py(), ROUTING_ACTIONS)?,
         )?;
         m.add("ROUTING_FEATURE_DIM", ROUTING_FEATURE_DIM)?;
-        m.add_function(wrap_pyfunction!(intent_processor, m)?)?;
-        m.add_function(wrap_pyfunction!(valid_features, m)?)?;
-        m.add_function(wrap_pyfunction!(valid_learning_reward, m)?)?;
-        m.add_function(wrap_pyfunction!(logged_propensity, m)?)?;
-        m.add_function(wrap_pyfunction!(supported_propensities, m)?)?;
-        m.add_function(wrap_pyfunction!(memory_source_review, m)?)?;
-        m.add_function(wrap_pyfunction!(recovery_evidence, m)?)?;
-        m.add_function(wrap_pyfunction!(recovery_decision, m)?)?;
-        m.add_function(wrap_pyfunction!(recovery_score, m)?)?;
-        m.add_function(wrap_pyfunction!(recovery_rank, m)?)?;
-        m.add_function(wrap_pyfunction!(recovery_lineage, m)?)?;
-        m.add_function(wrap_pyfunction!(recovery_baseline, m)?)
+        native_functions!(m;
+            intent_processor, valid_features, valid_learning_reward, logged_propensity,
+            supported_propensities, memory_source_review, recovery_evidence, recovery_decision,
+            recovery_score, recovery_rank, recovery_lineage, recovery_baseline,
+        )
     }
 }

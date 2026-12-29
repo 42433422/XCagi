@@ -355,12 +355,9 @@ mod python {
         Ok(rows)
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(result_scope, m)?)?;
-        m.add_function(wrap_pyfunction!(child_receipt_updates, m)?)?;
-        m.add_function(wrap_pyfunction!(project_children, m)?)?;
-        m.add_function(wrap_pyfunction!(audit_evidence, m)?)
-    }
+    native_functions!(pub(crate) register;
+        result_scope, child_receipt_updates, project_children, audit_evidence,
+    );
 }
 
 #[test]

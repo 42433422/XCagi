@@ -68,10 +68,7 @@ fn employee_calendar_matches(
 }
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(employee_calendar_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_registration_window, m)?)
-}
+native_functions!(pub(super) register; employee_calendar_matches, employee_registration_window);
 #[test]
 fn admitted_receipt_survives_expiry_but_new_work_does_not() {
     use employee_registration_window as check;

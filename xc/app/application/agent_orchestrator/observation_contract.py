@@ -11,6 +11,8 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from xcagi_core import observation_authority, tool_observation
+
 from app.application.agent_orchestrator.run_events import RunEvent, events_after
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.task_context import task_context_of
@@ -24,11 +26,7 @@ from app.domain.task_lifecycle.observation_policy import (
     valid_observation_source,
     validate_observation_ttl,
 )
-from app.domain.task_lifecycle.results import (
-    execution_result_outcome_unknown,
-    execution_result_pending_state,
-    verification_supports_business_completion,
-)
+from app.domain.task_lifecycle.results import StepOutputs
 
 
 def _instant(value: str | None = None) -> datetime:
@@ -56,7 +54,7 @@ def _receipt_bound(run: AgentRun, step: AgentStep, call: ToolCall) -> bool:
         return False
 
 
-def _evidence_trust(
+def _evidence_proof(
     run: AgentRun, refs: list[dict[str, Any]], step: AgentStep | None, call: ToolCall | None
 ) -> str:
     """Never turn a source-provided 'verified' field into host evidence."""
@@ -71,23 +69,26 @@ def _evidence_trust(
                 and event.event_type != "observation.recorded"
                 and ref.get("content_sha256") == canonical_hash(event.data)
             ):
-                return "recorded_source_event"
+                return "event"
         if (
             ref.get("kind") == "tool_receipt"
             and call is not None
             and step is not None
             and ref.get("call_id") == call.call_id
             and ref.get("content_sha256") == canonical_hash(call.output)
-            and _receipt_bound(run, step, call)
+            and call.status in {"completed", "failed"}
         ):
+            # The accepted-report verifier already validates the original binding.
             if _accepted_report_valid(run, step, call):
-                return (
-                    "independent_verification"
-                    if call.metadata["verification"].get("status") == "verified"
-                    else "host_contract_checked"
-                )
-            return "original_execution_receipt"
-    return "unverified"
+                report = call.metadata["verification"]
+                return "verified" if report.get("status") == "verified" else "checked"
+            if _receipt_bound(run, step, call):
+                return "receipt"
+    return ""
+
+
+# Only our receipt projector may request generation from an authenticated call.
+_FROM_RECEIPT: dict[str, Any] = {}
 
 
 def record_observation(
@@ -127,20 +128,16 @@ def record_observation(
     refs = copy.deepcopy(list(evidence_refs))
     if any(ref.get("run_id", run.run_id) != run.run_id for ref in refs):
         raise ValueError("observation_evidence_scope_mismatch")
-    trust = _evidence_trust(run, refs, step, tool_call)
-    kind: Classification = classification
-    if source == "model":
-        kind, trust = "inference", "model_inference"
-    elif classification == "fact" and (
-        trust == "unverified"
-        or (source == "tool" and trust not in {"independent_verification", "host_contract_checked"})
-    ):
-        kind = "unknown"
+    proof = _evidence_proof(run, refs, step, tool_call)
+    if payload is _FROM_RECEIPT:
+        if source != "tool" or step is None or tool_call is None:
+            raise ValueError("observation_call_scope_mismatch")
+        # Build the entire tool view from this same proof. Never let a caller's
+        # success hint or a later verification substitute for the observed call.
+        payload, observed_at = _tool_payload(step, tool_call, proof)
+        classification = payload.pop("knowledge_kind")
     body = copy.deepcopy(payload)
-    if kind != "fact" and body.get("success") is True:
-        body.update(reported_success=True, success=False, status="unknown")
-    if trust != "independent_verification":
-        body["business_effect_verified"] = False
+    kind, trust, confidence = observation_authority(source, classification, proof, body)
     observation_id = (
         "obs_"
         + canonical_hash({"run_id": run.run_id, "source": source, "source_id": source_id})[:40]
@@ -169,13 +166,7 @@ def record_observation(
         source_id=source_id,
         knowledge_kind=kind,
         trust=trust,
-        confidence_level={
-            "independent_verification": "verified",
-            "original_execution_receipt": "reported",
-            "host_contract_checked": "reported",
-            "recorded_source_event": "reported",
-            "model_inference": "inferred",
-        }.get(trust, "unknown"),
+        confidence_level=confidence,
         evidence_refs=refs,
         observed_at=observed.isoformat(),
         recorded_at=datetime.now(UTC).isoformat(),
@@ -276,23 +267,7 @@ def record_tool_observation(
     run: AgentRun, step: AgentStep, *, tool_call: ToolCall, success: bool
 ) -> dict[str, Any]:
     """Reconcile the hint with the original bound receipt, not tool assertions."""
-    from app.application.agent_orchestrator.result_verification import _accepted_report_valid
-
-    bound = _receipt_bound(run, step, tool_call)
-    accepted = bound and _accepted_report_valid(run, step, tool_call)
     raw = tool_call.output
-    pending = execution_result_pending_state(raw) or (
-        "waiting_input" if raw.get("requires_user_decision") is True and raw.get("question") else ""
-    )
-    uncertain = execution_result_outcome_unknown(raw, include_execution=True)
-    verified_success = bool(
-        accepted and raw.get("success") is True and not uncertain and not pending
-    )
-    status = (
-        "completed" if verified_success else "unknown" if uncertain or not accepted else "failed"
-    )
-    if pending:
-        status = pending
     refs = [
         {
             "kind": "tool_receipt",
@@ -318,48 +293,33 @@ def record_tool_observation(
         run,
         source="tool",
         source_id=_tool_source_id(tool_call),
-        classification="fact" if accepted and not uncertain and not pending else "unknown",
         evidence_refs=refs,
         step=step,
         tool_call=tool_call,
-        observed_at=(
-            str(report.get("observed_at") or "")
-            if accepted and report.get("status") == "verified"
-            else ""
-        )
-        or tool_call.finished_at
-        or tool_call.started_at,
-        payload={
-            "node_id": step.node_id,
-            "tool_id": step.tool_id,
-            "action": step.action,
-            "attempt_count": tool_call.metadata.get("attempt_count") or step.attempt_count,
-            "success": verified_success,
-            "status": status,
-            "message": str(raw.get("message") or "")[:4000],
-            "error": ""
-            if verified_success
-            else str(raw.get("error") or raw.get("error_code") or "")[:1024],
-            "error_type": str(tool_call.metadata.get("error_type") or ""),
-            "error_code": str(tool_call.metadata.get("error_code") or raw.get("error_code") or ""),
-            "verification_status": report.get("status") or "unknown",
-            "business_effect_verified": bool(
-                verified_success
-                and report.get("status") == "verified"
-                and verification_supports_business_completion(report)
-                and any(
-                    (check.get("evidence") or {}).get("business_effect_verified") is True
-                    or (check.get("evidence") or {}).get("business_execution_verified") is True
-                    for check in report.get("checks", [])
-                    if isinstance(check, dict)
-                )
-            ),
-            "recovery_action": "read_original_receipt" if status == "unknown" else "none",
-            "allowed_recovery_actions": ["read_original_receipt", "independent_verification"]
-            if status != "completed"
-            else [],
-        },
+        payload=_FROM_RECEIPT,
     )
+
+
+def _tool_payload(step: AgentStep, call: ToolCall, proof: str) -> tuple[dict[str, Any], str]:
+    raw, meta = call.output, call.metadata
+    report = meta.get("verification") or {}
+    result = tool_observation(raw, report, StepOutputs, proof in {"checked", "verified"})
+    completed = result.pop("success")
+    observed = str(report.get("observed_at") or "") if proof == "verified" else ""
+    return {
+        "node_id": step.node_id,
+        "tool_id": step.tool_id,
+        "action": step.action,
+        "attempt_count": meta.get("attempt_count") or step.attempt_count,
+        "success": completed,
+        "status": result.pop("status"),
+        "message": str(raw.get("message") or "")[:4000],
+        "error": "" if completed else str(raw.get("error") or raw.get("error_code") or "")[:1024],
+        "error_type": str(meta.get("error_type") or ""),
+        "error_code": str(meta.get("error_code") or raw.get("error_code") or ""),
+        "verification_status": report.get("status") or "unknown",
+        **result,
+    }, observed or call.finished_at or call.started_at
 
 
 def missing_tool_observations(run: AgentRun) -> list[str]:

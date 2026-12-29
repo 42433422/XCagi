@@ -326,13 +326,10 @@ mod python {
         Ok(result)
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(memory_candidate_conflict, m)?)?;
-        m.add_function(wrap_pyfunction!(memory_position, m)?)?;
-        m.add_function(wrap_pyfunction!(memory_authority_hits, m)?)?;
-        m.add_function(wrap_pyfunction!(is_recallable_memory, m)?)?;
-        m.add_function(wrap_pyfunction!(memory_records, m)?)
-    }
+    native_functions!(pub(crate) register;
+        memory_candidate_conflict, memory_position, memory_authority_hits, is_recallable_memory,
+        memory_records,
+    );
 }
 
 #[test]

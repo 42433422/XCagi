@@ -34,7 +34,4 @@ fn step_completion(
     ))
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(step_receipt_reusable, m)?)?;
-    m.add_function(wrap_pyfunction!(step_completion, m)?)
-}
+native_functions!(pub(super) register; step_receipt_reusable, step_completion);

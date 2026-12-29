@@ -12,5 +12,5 @@ pub fn delta_channel(kind: &str) -> Option<&'static str> {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
     use pyo3::prelude::*;
-    m.add_function(wrap_pyfunction!(delta_channel, m)?)
+    native_functions!(m; delta_channel)
 }

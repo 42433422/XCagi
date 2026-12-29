@@ -182,9 +182,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add("MAX_UPLOADS", attachments::MAX_UPLOADS)?;
     m.add("MAX_ATTACHMENT_BYTES", attachments::MAX_ATTACHMENT_BYTES)?;
-    m.add_function(wrap_pyfunction!(attachments::upload_read_limit, m)?)?;
-    m.add_function(wrap_pyfunction!(valid_upload_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(owned_uploads, m)?)?;
+    native_functions!(m; attachments::upload_read_limit, valid_upload_ids, owned_uploads)?;
     #[pyfunction]
     fn workbook_tools() -> &'static str {
         static TOOLS: LazyLock<String> = LazyLock::new(|| tools().to_string());
@@ -208,6 +206,5 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "WORKBOOK_EMPLOYEE_JSON",
         employee_conditions(Value::Bool(false)).to_string(),
     )?;
-    m.add_function(wrap_pyfunction!(workbook_tools, m)?)?;
-    m.add_function(wrap_pyfunction!(workbook_schemas, m)?)
+    native_functions!(m; workbook_tools, workbook_schemas)
 }

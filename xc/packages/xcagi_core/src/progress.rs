@@ -3,6 +3,8 @@
 #[cfg(feature = "python")]
 mod host;
 #[cfg(feature = "python")]
+mod snapshot;
+#[cfg(feature = "python")]
 pub(crate) use host::register;
 
 pub fn admit(used: usize, allowed: usize, repairing: bool) -> Result<usize, &'static str> {

@@ -83,11 +83,9 @@ mod host {
         replay_success(has_results, state.string())
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(workflow_restore, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_save_terminal, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_replay_success, m)?)
-    }
+    native_functions!(pub(crate) register;
+        workflow_restore, workflow_save_terminal, workflow_replay_success,
+    );
 }
 
 #[test]

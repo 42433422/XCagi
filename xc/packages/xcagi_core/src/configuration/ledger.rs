@@ -364,7 +364,7 @@ pub(super) mod host {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(qualification_evidence, m)?)?;
+        native_functions!(m; qualification_evidence)?;
         m.add("QUALIFICATION_CHECKS", PyTuple::new(m.py(), CHECKS)?)?;
         m.add("MAX_PROBE_CALLS", MAX_CALLS)?;
         m.add_class::<Ledger>()

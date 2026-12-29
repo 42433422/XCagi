@@ -200,14 +200,10 @@ pub fn native_error_kind(variant: &str, structured: bool) -> Option<&'static str
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use publication::host::*;
     m.add_class::<ReadWindow>()?;
-    m.add_function(wrap_pyfunction!(host_read_eligible, m)?)?;
-    m.add_function(wrap_pyfunction!(parallel_read_eligible, m)?)?;
-    m.add_function(wrap_pyfunction!(published_digest, m)?)?;
-    m.add_function(wrap_pyfunction!(publish_contracts, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch_window, m)?)?;
-    m.add_function(wrap_pyfunction!(remaining_scope_budget, m)?)?;
-    m.add_function(wrap_pyfunction!(child_budget, m)?)?;
-    m.add_function(wrap_pyfunction!(crate::actionable::execution_message, m)?)?;
-    m.add_function(wrap_pyfunction!(crate::actionable::gateway_message, m)?)?;
-    m.add_function(wrap_pyfunction!(native_error_kind, m)?)
+    native_functions!(m;
+        host_read_eligible, parallel_read_eligible, published_digest, publish_contracts,
+        dispatch_window, remaining_scope_budget, child_budget,
+        crate::actionable::execution_message, crate::actionable::gateway_message,
+        native_error_kind,
+    )
 }

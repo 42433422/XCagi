@@ -432,14 +432,9 @@ mod host {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(selection_round, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_fence, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_proposal, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_reserved, m)?)?;
+        native_functions!(m; selection_round, revision_fence, revision_proposal, revision_reserved)?;
         m.add("SELECTION_MAX_ROUNDS", MAX_ROUNDS)?;
-        m.add_function(wrap_pyfunction!(revision_version, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_history_valid, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_transition, m)?)?;
+        native_functions!(m; revision_version, selection_history_valid, selection_transition)?;
         Ok(())
     }
 }

@@ -894,19 +894,13 @@ mod python {
         requests::host::register(m)?;
         trace::register(m)?;
         m.add_class::<ObservationTurn>()?;
-        m.add_function(wrap_pyfunction!(control_conflict, m)?)?;
-        m.add_function(wrap_pyfunction!(control_stops_execution, m)?)?;
-        m.add_function(wrap_pyfunction!(control_phase, m)?)?;
-        m.add_function(wrap_pyfunction!(control_result, m)?)?;
-        m.add_function(wrap_pyfunction!(matches_control, m)?)?;
-        m.add_function(wrap_pyfunction!(restore_cancellation, m)?)?;
-        m.add_function(wrap_pyfunction!(restart_allowed, m)?)?;
-        m.add_function(wrap_pyfunction!(continuation_requires_history, m)?)?;
-        m.add_function(wrap_pyfunction!(rewind_continuation, m)?)?;
-        m.add_function(wrap_pyfunction!(safe_retry_error, m)?)?;
+        native_functions!(m;
+            control_conflict, control_stops_execution, control_phase, control_result,
+            matches_control, restore_cancellation, restart_allowed,
+            continuation_requires_history, rewind_continuation, safe_retry_error,
+        )?;
 
-        m.add_function(wrap_pyfunction!(cancellation_cursor, m)?)?;
-        m.add_function(wrap_pyfunction!(valid_identity, m)?)?;
+        native_functions!(m; cancellation_cursor, valid_identity)?;
         m.add("LIFECYCLE_PROTOCOL", PROTOCOL)?;
         m.add(
             "MODEL_TERMINAL_STATES",
@@ -916,13 +910,10 @@ mod python {
             "LIFECYCLE_METHODS",
             pyo3::types::PyFrozenSet::new(m.py(), METHODS)?,
         )?;
-        m.add_function(wrap_pyfunction!(admit_lifecycle_attempt, m)?)?;
-        m.add_function(wrap_pyfunction!(lifecycle_refusal, m)?)?;
-        m.add_function(wrap_pyfunction!(lifecycle_summary, m)?)?;
-        m.add_function(wrap_pyfunction!(lifecycle_fact, m)?)?;
-        m.add_function(wrap_pyfunction!(validate_lifecycle_fact, m)?)?;
-        m.add_function(wrap_pyfunction!(receipt_transition, m)?)?;
-        m.add_function(wrap_pyfunction!(project_native_receipt, m)?)
+        native_functions!(m;
+            admit_lifecycle_attempt, lifecycle_refusal, lifecycle_summary, lifecycle_fact,
+            validate_lifecycle_fact, receipt_transition, project_native_receipt,
+        )
     }
 }
 

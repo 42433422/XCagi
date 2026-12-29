@@ -237,15 +237,13 @@ pub fn recovery_plan(durable: bool, pending: bool) -> (Vec<Scan>, Vec<Scan>) {
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(recovery_plan, m)?)?;
+    native_functions!(m; recovery_plan)?;
     m.add_class::<workers::WorkerSlots>()?;
     m.add_class::<workers::DeferredHandoffs>()?;
-    m.add_function(wrap_pyfunction!(worker_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(renewal_delay, m)?)?;
-    m.add_function(wrap_pyfunction!(valid_claim, m)?)?;
-    m.add_function(wrap_pyfunction!(owns_lease, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch_intervals, m)?)
+    native_functions!(m;
+        worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
+        dispatch_intervals,
+    )
 }
 
 #[test]

@@ -1292,29 +1292,18 @@ fn revision_judgments<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     feedback::python::register(m)?;
-    m.add_function(wrap_pyfunction!(selection_projection, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_features, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_failures, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_response, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_judgments, m)?)?;
-    m.add_function(wrap_pyfunction!(goal_source_spans, m)?)?;
+    native_functions!(m;
+        selection_projection, revision_features, revision_failures, revision_response,
+        revision_judgments, goal_source_spans,
+    )?;
 
-    m.add_function(wrap_pyfunction!(obligation_mismatches, m)?)?;
-    m.add_function(wrap_pyfunction!(goal_span_errors, m)?)?;
-    m.add_function(wrap_pyfunction!(review_tally, m)?)?;
-    m.add_function(wrap_pyfunction!(review_segment_items, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_review_text, m)?)?;
-    m.add_function(wrap_pyfunction!(inventory_error, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_calibration, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
-    m.add_function(wrap_pyfunction!(paired_delta, m)?)?;
-    m.add_function(wrap_pyfunction!(signals, m)?)?;
-    m.add_function(wrap_pyfunction!(selection_schedule, m)?)?;
-    m.add_function(wrap_pyfunction!(select_plans, m)?)?;
-    m.add_function(wrap_pyfunction!(candidate_score, m)?)?;
+    native_functions!(m;
+        obligation_mismatches, goal_span_errors, review_tally, review_segment_items,
+        plan_review_text, inventory_error, plan_calibration, plan_forecast, paired_delta,
+        signals, selection_schedule, select_plans, candidate_score,
+    )?;
     m.add("PLAN_WEIGHTS", WEIGHTS.into_py_dict(m.py())?)?;
-    m.add_function(wrap_pyfunction!(stress_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(uncovered_goals, m)?)
+    native_functions!(m; stress_plan, uncovered_goals)
 }
 
 #[test]

@@ -354,14 +354,12 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(compensation_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(compensation_admission, m)?)?;
+        native_functions!(m; compensation_identity, compensation_admission)?;
         m.add("REVIEW_ATTEMPT_LIMIT", ATTEMPT_LIMIT)?;
-        m.add_function(wrap_pyfunction!(goal_report_intact, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_report_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(verified_goal_receipt, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_review_active, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_recovery, m)?)
+        native_functions!(m;
+            goal_report_intact, goal_report_matches, verified_goal_receipt, goal_review_active,
+            goal_recovery,
+        )
     }
 }
 #[test]

@@ -318,16 +318,10 @@ fn recall_memories<'py>(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(context_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(estimate_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(estimate_messages_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(attention_terms, m)?)?;
-    m.add_function(wrap_pyfunction!(attention_jaccard, m)?)?;
-    m.add_function(wrap_pyfunction!(select_attention, m)?)?;
-    m.add_function(wrap_pyfunction!(session_memory, m)?)?;
-    m.add_function(wrap_pyfunction!(recall_memories, m)?)
-}
+native_functions!(pub(crate) register;
+    context_tokens, estimate_tokens, estimate_messages_tokens, attention_terms,
+    attention_jaccard, select_attention, session_memory, recall_memories,
+);
 
 #[test]
 fn mixed_language_cost_and_terms() {

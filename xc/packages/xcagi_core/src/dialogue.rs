@@ -314,12 +314,10 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         metrics::register(m)?;
-        m.add_function(wrap_pyfunction!(requests_plan_document, m)?)?;
-        m.add_function(wrap_pyfunction!(requested_mode_from_text, m)?)?;
-        m.add_function(wrap_pyfunction!(dialogue_mode, m)?)?;
-        m.add_function(wrap_pyfunction!(dialogue_turn, m)?)?;
-        m.add_function(wrap_pyfunction!(dialogue_pending, m)?)?;
-        m.add_function(wrap_pyfunction!(dialogue_receipts, m)?)
+        native_functions!(m;
+            requests_plan_document, requested_mode_from_text, dialogue_mode, dialogue_turn,
+            dialogue_pending, dialogue_receipts,
+        )
     }
 }
 

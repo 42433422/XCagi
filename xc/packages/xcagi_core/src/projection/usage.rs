@@ -137,8 +137,4 @@ fn model_debit(
     })
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(model_trace_sources, m)?)?;
-    m.add_function(wrap_pyfunction!(merge_model_calls, m)?)?;
-    m.add_function(wrap_pyfunction!(model_debit, m)?)
-}
+native_functions!(pub(super) register; model_trace_sources, merge_model_calls, model_debit);

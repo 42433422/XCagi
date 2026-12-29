@@ -114,6 +114,9 @@ def test_original_receipt_is_recovered_after_sql_reopen_without_dispatch(tmp_pat
     [
         ({"success": True, "outcome": "unknown"}, "unknown"),
         ({"success": True, "status": "queued"}, "queued"),
+        ({"success": True, "execution": {"status": "unknown"}}, "unknown"),
+        ({"success": True, "requires_user_decision": 1, "question": "Approve?"}, "unknown"),
+        ({"success": True, "pending_approval": True, "needs_user_input": True}, "waiting_approval"),
         (
             {"success": True, "requires_user_decision": True, "question": "Approve?"},
             "waiting_input",
@@ -127,6 +130,8 @@ def test_unverified_or_unfinished_receipts_never_become_success(output, expected
     observed = record_tool_observation(run, step, tool_call=call, success=True)
     assert observed["knowledge_kind"] == "unknown"
     assert observed["status"] == expected
+    assert observed["recovery_action"] == ("read_original_receipt" if expected == "unknown" else "none")
+    assert observed["allowed_recovery_actions"] == ["read_original_receipt", "independent_verification"]
     assert observed["success"] is False
     assert observed["business_effect_verified"] is False
 

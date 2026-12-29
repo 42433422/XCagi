@@ -675,22 +675,17 @@ mod python {
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("REPORT_MAX_ROWS", super::REPORT_MAX_ROWS)?;
         m.add("REPORT_MAX_COLUMNS", super::REPORT_MAX_COLUMNS)?;
-        m.add_function(wrap_pyfunction!(report_sheet_issue, m)?)?;
+        native_functions!(m; report_sheet_issue)?;
         super::binding::register(m)?;
         super::capture::register(m)?;
         super::delivery::host::register(m)?;
         super::projection::register(m)?;
         super::verdict::register(m)?;
         super::recovery::host::register(m)?;
-        m.add_function(wrap_pyfunction!(readback_routes, m)?)?;
-        m.add_function(wrap_pyfunction!(readback_policy, m)?)?;
-        m.add_function(wrap_pyfunction!(preview_proof, m)?)?;
-        m.add_function(wrap_pyfunction!(verification_totals, m)?)?;
-        m.add_function(wrap_pyfunction!(
-            verification_supports_business_completion,
-            m
-        )?)?;
-        m.add_function(wrap_pyfunction!(surface_policy, m)?)
+        native_functions!(m;
+            readback_routes, readback_policy, preview_proof, verification_totals,
+            verification_supports_business_completion, surface_policy,
+        )
     }
 }
 

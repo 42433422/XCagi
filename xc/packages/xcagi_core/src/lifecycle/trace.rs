@@ -97,5 +97,5 @@ fn trace_grade<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TRACE_CHECKS", PyTuple::new(m.py(), CHECKS)?)?;
-    m.add_function(wrap_pyfunction!(trace_grade, m)?)
+    native_functions!(m; trace_grade)
 }

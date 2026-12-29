@@ -86,5 +86,5 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         };
         reference(outputs, tokens, expected, Some(selected), get)
     }
-    m.add_function(wrap_pyfunction!(reference_value, m)?)
+    native_functions!(m; reference_value)
 }

@@ -1635,31 +1635,14 @@ fn continuation_refusal(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     reads::register(m)?;
-    m.add_function(wrap_pyfunction!(accept_call_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(reservation_settled, m)?)?;
-    m.add_function(wrap_pyfunction!(models_closed, m)?)?;
-    m.add_function(wrap_pyfunction!(continuation_refusal, m)?)?;
-    m.add_function(wrap_pyfunction!(raw_execution, m)?)?;
-    m.add_function(wrap_pyfunction!(run_execution, m)?)?;
-    m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_http_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(child_effects, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_index, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_attempts, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_snapshot_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(rejection_history, m)?)?;
-    m.add_function(wrap_pyfunction!(child_completion, m)?)?;
-    m.add_function(wrap_pyfunction!(child_call_projection, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_identity_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_disposition, m)?)?;
-    m.add_function(wrap_pyfunction!(browser_observation_verified, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_roster, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_count, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_brief, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_agreement, m)?)?;
-    m.add_function(wrap_pyfunction!(settled_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(record_receipt_file, m)?)?;
-    m.add_function(wrap_pyfunction!(verified_files, m)?)
+    native_functions!(m;
+        accept_call_receipt, reservation_settled, models_closed, continuation_refusal,
+        raw_execution, run_execution, verified_receipt_step, receipt_http_failure, child_effects,
+        receipt_index, receipt_attempts, receipt_snapshot_matches, rejection_history,
+        child_completion, child_call_projection, receipt_identity_matches, receipt_disposition,
+        browser_observation_verified, receipt_roster, receipt_count, employee_brief,
+        receipt_agreement, settled_receipt, record_receipt_file, verified_files,
+    )
 }
 
 #[test]

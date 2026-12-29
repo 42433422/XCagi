@@ -13,6 +13,22 @@ macro_rules! dict_field {
     }};
 }
 
+// Keep each export next to its implementation. Both stand-alone and mixed
+// modules use PyO3's declared Python name, documentation and signature in
+// declaration order. A registration error must abort module initialization.
+#[cfg(feature = "python")]
+macro_rules! native_functions {
+    ($vis:vis register; $($f:path),+ $(,)?) => {
+        $vis fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+            native_functions!(m; $($f),+)
+        }
+    };
+    ($module:ident; $($f:path),+ $(,)?) => {{
+        $($module.add_function(pyo3::wrap_pyfunction!($f, $module)?)?;)+
+        pyo3::PyResult::Ok(())
+    }};
+}
+
 pub mod actionable;
 pub mod admission;
 pub mod agent_thread;
@@ -68,6 +84,7 @@ pub mod memory_graph;
 mod metric_answer;
 pub mod migration;
 pub mod model_tools;
+pub mod observation;
 pub mod outcomes;
 pub mod output_schemas;
 pub mod permission;
@@ -264,7 +281,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use pyo3::types::PyFrozenSet;
     m.add("TURN_ENDS", PyFrozenSet::new(m.py(), TURN_ENDS)?)?;
     m.add("ITEM_ENDS", PyFrozenSet::new(m.py(), ITEM_ENDS)?)?;
-    m.add_function(wrap_pyfunction!(observation_status, m)?)?;
+    native_functions!(m; observation_status)?;
     lifecycle::register(m)?;
     agent_turn::register(m)?;
     m.add_class::<agent_turn::sampling::Sampling>()?;
@@ -285,7 +302,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     arguments::register(m)?;
     schema::validation::register(m)?;
     metric_answer::register(m)?;
-    m.add_function(wrap_pyfunction!(review_schema::goal_review_schemas, m)?)?;
+    native_functions!(m; review_schema::goal_review_schemas)?;
     provider::register(m)?;
     executor::register(m)?;
     step::register(m)?;
@@ -293,10 +310,10 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     attention::register(m)?;
     m.add_class::<breaker::BreakerWindow>()?;
     m.add_class::<breaker::BreakerState>()?;
-    m.add_function(wrap_pyfunction!(discovery::discovery_order, m)?)?;
-    m.add_function(wrap_pyfunction!(discovery::merge_recall, m)?)?;
-    m.add_function(wrap_pyfunction!(discovery::dense::descriptor_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(discovery::dense::cosine_similarity, m)?)?;
+    native_functions!(m;
+        discovery::discovery_order, discovery::merge_recall,
+        discovery::dense::descriptor_matches, discovery::dense::cosine_similarity,
+    )?;
     m.add_class::<discovery::CapabilityLexicon>()?;
     m.add_class::<envelopes::ResultEnvelopes>()?;
     events::register(m)?;
@@ -311,16 +328,16 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     context::register(m)?;
     request::register(m)?;
     model_tools::register(m)?;
-    m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
-    m.add_function(wrap_pyfunction!(actionable::step_guidance, m)?)?;
+    native_functions!(m; actionable::actionable_policy, actionable::step_guidance)?;
     m.add_class::<hierarchy::GoalTree>()?;
     hierarchy::register(m)?;
     goal_admission::register(m)?;
     feedback::register(m)?;
     review_batches::register(m)?;
-    m.add_function(wrap_pyfunction!(employee_catalog::starter_templates, m)?)?;
-    m.add_function(wrap_pyfunction!(tutorial::tutorial_courses, m)?)?;
-    m.add_function(wrap_pyfunction!(tutorial::observed_tutorial_execution, m)?)?;
+    native_functions!(m;
+        employee_catalog::starter_templates, tutorial::tutorial_courses,
+        tutorial::observed_tutorial_execution,
+    )?;
     manifest::register(m)?;
     runtime_receipts::register(m)?;
     wire::register(m)?;
@@ -344,14 +361,11 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     record::register(m)?;
     subtasks::register(m)?;
     execution::register(m)?;
-    m.add_function(wrap_pyfunction!(execution::step_disposition, m)?)?;
-    m.add_function(wrap_pyfunction!(execution::catalog_receipt_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(execution::tool_return, m)?)?;
-    m.add_function(wrap_pyfunction!(execution::tool_settlement, m)?)?;
-    m.add_function(wrap_pyfunction!(execution::tool_claim_route, m)?)?;
-    m.add_function(wrap_pyfunction!(execution::tool_dispatch_route, m)?)?;
-    m.add_function(wrap_pyfunction!(execution::tool_failure_policy, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::compare_complexity, m)?)?;
+    native_functions!(m;
+        execution::step_disposition, execution::catalog_receipt_matches, execution::tool_return,
+        execution::tool_settlement, execution::tool_claim_route, execution::tool_dispatch_route,
+        execution::tool_failure_policy, evaluation::compare_complexity,
+    )?;
     complexity::register(m)?;
     review_schedule::register(m)?;
     risk::register(m)?;
@@ -362,54 +376,42 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<schedule::WorkflowGate>()?;
     m.add_class::<schedule::WorkflowSchedule>()?;
     stream::register(m)?;
-    m.add_function(wrap_pyfunction!(input_schemas::input_schemas, m)?)?;
-    m.add_function(wrap_pyfunction!(contract_samples::contract_samples, m)?)?;
-    m.add_function(wrap_pyfunction!(contract_samples::default_fixture, m)?)?;
-    m.add_function(wrap_pyfunction!(output_schemas::output_schemas, m)?)?;
+    native_functions!(m;
+        input_schemas::input_schemas, contract_samples::contract_samples,
+        contract_samples::default_fixture, output_schemas::output_schemas,
+    )?;
     time_budget::register(m)?;
-    m.add_function(wrap_pyfunction!(schema::clone_contract, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::type_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::allows_empty_value, m)?)?;
+    native_functions!(m; schema::clone_contract, schema::type_matches, schema::allows_empty_value)?;
     m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
     m.add("TASK_WAITING", PyFrozenSet::new(m.py(), task::WAITING)?)?;
-    m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
-    m.add_function(wrap_pyfunction!(task::receipt_recovery, m)?)?;
-    m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
-    m.add_function(wrap_pyfunction!(task::task_state, m)?)?;
-    m.add_function(wrap_pyfunction!(task::adapted_task_transition, m)?)?;
+    native_functions!(m;
+        task::task_transition, task::receipt_recovery, task::task_backoff, task::task_state,
+        task::adapted_task_transition,
+    )?;
     dispatch::register(m)?;
-    m.add_function(wrap_pyfunction!(host::host_services, m)?)?;
-    m.add_function(wrap_pyfunction!(host::core_modules, m)?)?;
-    m.add_function(wrap_pyfunction!(host::ordered_mod_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(host::package_exports, m)?)?;
+    native_functions!(m;
+        host::host_services, host::core_modules, host::ordered_mod_ids, host::package_exports,
+    )?;
 
+    observation::register(m)?;
     outcomes::register(m)?;
     m.add(
         "RETRYABLE_CODES",
         PyFrozenSet::new(m.py(), queue::RETRYABLE)?,
     )?;
-    m.add_function(wrap_pyfunction!(queue::queue_claim, m)?)?;
-    m.add_function(wrap_pyfunction!(queue::queue_settle, m)?)?;
+    native_functions!(m; queue::queue_claim, queue::queue_settle)?;
     m.add_class::<memory::MemoryQuery>()?;
-    m.add_function(wrap_pyfunction!(memory::memory_transitions, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::memory_adjust_patterns, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::memory_slot_similarity, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::memory_best_pattern, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::memory_pattern_key, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::prior_observation, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::memory_delivery, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::memory_task_issue, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_graph::memory_graph, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_graph::merge_memory_graph, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_graph::persy_strength, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::rank_recall, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::relation_score, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::exact_identifiers, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::exact_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(memory::table_batches, m)?)?;
+    native_functions!(m;
+        memory::memory_transitions, memory::memory_adjust_patterns,
+        memory::memory_slot_similarity, memory::memory_best_pattern, memory::memory_pattern_key,
+        memory::prior_observation, memory::memory_delivery, memory::memory_task_issue,
+        memory_graph::memory_graph, memory_graph::merge_memory_graph,
+        memory_graph::persy_strength, memory::rank_recall, memory::relation_score,
+        memory::exact_identifiers, memory::exact_matches, memory::table_batches,
+    )?;
     m.add_class::<TurnItems>()?;
     m.add_class::<TurnMessages>()?;
-    m.add_function(wrap_pyfunction!(stuck::detect_tool_loop, m)?)?;
+    native_functions!(m; stuck::detect_tool_loop)?;
     admission::register(m)?;
     agent_thread::register(m)?;
     employee::register(m)?;
@@ -420,12 +422,11 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         employee_catalog::WORKFORCE_DEFAULTS,
     )?;
     m.add("GOAL_INSTRUCTIONS", employee_catalog::goal_instructions())?;
-    m.add_function(wrap_pyfunction!(employee_catalog::intent_catalog, m)?)?;
+    native_functions!(m; employee_catalog::intent_catalog)?;
     m.add("EMPLOYEE_TOOLS_JSON", employee_catalog::TOOLS)?;
-    m.add_function(wrap_pyfunction!(employee_catalog::employee_models, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery::python::project_notice, m)?)?;
+    native_functions!(m; employee_catalog::employee_models, recovery::python::project_notice)?;
     m.add_class::<recovery::Compaction>()?;
-    m.add_function(wrap_pyfunction!(recovery::python::notice_scope, m)?)
+    native_functions!(m; recovery::python::notice_scope)
 }
 
 #[test]

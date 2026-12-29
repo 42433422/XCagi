@@ -386,12 +386,8 @@ fn learning_snapshot<'py>(learning: &Row<'py>) -> PyResult<Row<'py>> {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RecoveryScan>()?;
-    m.add_function(wrap_pyfunction!(queue_pending, m)?)?;
-    m.add_function(wrap_pyfunction!(queue_xiaox, m)?)?;
-    m.add_function(wrap_pyfunction!(observer_due, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatched_state, m)?)?;
-    m.add_function(wrap_pyfunction!(xiaox_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(cross_module_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(learning_snapshot, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery_read_available, m)?)
+    native_functions!(m;
+        queue_pending, queue_xiaox, observer_due, dispatched_state, xiaox_outcome,
+        cross_module_outcome, learning_snapshot, recovery_read_available,
+    )
 }

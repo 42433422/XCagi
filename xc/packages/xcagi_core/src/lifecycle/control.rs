@@ -374,7 +374,7 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         run.call_method1("add_event", (event, message, data))?;
         Ok(())
     }
-    m.add_function(wrap_pyfunction!(project_run_control, m)?)
+    native_functions!(m; project_run_control)
 }
 
 #[cfg(test)]

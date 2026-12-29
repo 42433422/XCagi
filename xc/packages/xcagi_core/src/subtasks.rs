@@ -871,25 +871,13 @@ mod python {
         super::plan(raw.iter(), nodes.iter(), steps.iter())
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(super::authority::hierarchy_authority, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_input_changes, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_answer_valid, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_contract_link, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_context_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(independent_handoff_read, m)?)?;
-        m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
-        m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
-        m.add_function(wrap_pyfunction!(super::subtask_stopped, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_execution, m)?)?;
-        m.add_function(wrap_pyfunction!(child_commitment, m)?)?;
-        m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_authority_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_projection_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_plan_matches, m)?)
-    }
+    native_functions!(pub(crate) register;
+        super::authority::hierarchy_authority, subtask_input_changes, subtask_answer_valid,
+        subtask_contract_link, subtask_context_matches, independent_handoff_read,
+        hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
+        subtask_execution, child_commitment, native_employee_child, employee_call_matches,
+        employee_authority_matches, employee_projection_matches, employee_plan_matches,
+    );
 }
 #[test]
 fn alias_credits_do_not_overflow_or_release_unsettled_work() {

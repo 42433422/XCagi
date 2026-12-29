@@ -326,6 +326,4 @@ fn schema_payload_error<'p>(
         path_prefix.into(),
     ))
 }
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(schema_payload_error, m)?)
-}
+native_functions!(pub(crate) register; schema_payload_error);

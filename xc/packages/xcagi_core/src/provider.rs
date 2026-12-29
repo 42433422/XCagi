@@ -891,10 +891,9 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::routing::python::register(m)?;
-        m.add_function(wrap_pyfunction!(single_gateway_attempt, m)?)?;
+        native_functions!(m; single_gateway_attempt)?;
         m.add_class::<PyGatewayAttempts>()?;
-        m.add_function(wrap_pyfunction!(provider_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(response_terminal_status, m)?)?;
+        native_functions!(m; provider_identity, response_terminal_status)?;
         m.add_class::<EventSequence>()
     }
 }

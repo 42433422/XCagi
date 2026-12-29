@@ -472,13 +472,12 @@ pub(crate) mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(strategy_depths, m)?)?;
+        native_functions!(m; strategy_depths)?;
         m.add("STRATEGY_UNCHANGED_LIMIT", UNCHANGED)?;
-        m.add_function(wrap_pyfunction!(revision_ledger, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_reservation, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_candidate, m)?)?;
-        m.add_function(wrap_pyfunction!(strategy_capacity, m)?)?;
-        m.add_function(wrap_pyfunction!(strategy_progress_available, m)?)
+        native_functions!(m;
+            revision_ledger, revision_reservation, revision_candidate, strategy_capacity,
+            strategy_progress_available,
+        )
     }
 }
 

@@ -164,10 +164,6 @@ fn recoverable_tool_refund(call: &Obj<'_>, key: &str) -> PyResult<bool> {
     Ok(flag(&output, "success", false)? && !text(&output, "error_code", "tool_billing_blocked")?)
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(post_usage, m)?)?;
-    m.add_function(wrap_pyfunction!(post_wallet, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_debit, m)?)?;
-    m.add_function(wrap_pyfunction!(post_tool_refund, m)?)?;
-    m.add_function(wrap_pyfunction!(recoverable_tool_refund, m)?)
-}
+native_functions!(pub(super) register;
+    post_usage, post_wallet, tool_debit, post_tool_refund, recoverable_tool_refund,
+);

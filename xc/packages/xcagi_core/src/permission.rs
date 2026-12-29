@@ -918,15 +918,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             .map(|id| (id, tool_permission(id, "query")))
             .into_py_dict(py)?,
     )?;
-    m.add_function(wrap_pyfunction!(automatic_approval_candidate, m)?)?;
-    m.add_function(wrap_pyfunction!(approval_scope_change, m)?)?;
-    m.add_function(wrap_pyfunction!(approval_claims_match, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_scope_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(requires_sql_tenant, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_permission, m)?)?;
-    m.add_function(wrap_pyfunction!(reviewed_query_policy, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_query_route, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_write_policy, m)?)?;
+    native_functions!(m;
+        automatic_approval_candidate, approval_scope_change, approval_claims_match,
+        employee_scope_matches, requires_sql_tenant, receipt_permission, reviewed_query_policy,
+        tool_query_route, tool_write_policy,
+    )?;
     m.add("AIOPEN_LOW_RISK_ACTIONS", PyFrozenSet::new(py, SCREEN_LOW)?)?;
     m.add("AIOPEN_LOW_RISK", LOW)?;
     m.add("AIOPEN_DEFAULT_RISK", DEFAULT_RISK)?;
@@ -939,25 +935,13 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_COST", COST)?;
     m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
     turn::register(m)?;
-    m.add_function(wrap_pyfunction!(tool_context_fields, m)?)?;
-    m.add_function(wrap_pyfunction!(replay_scope_fields, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_http_error, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_permission, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_action_policy, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_cost_units, m)?)?;
-    m.add_function(wrap_pyfunction!(aiopen_tool_risk, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_approval_review, m)?)?;
-    m.add_function(wrap_pyfunction!(replay_scope_denial, m)?)?;
-    m.add_function(wrap_pyfunction!(retained_tool_result, m)?)?;
-    m.add_function(wrap_pyfunction!(approval_subject_denial, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_owner_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(actor_access_denial, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_session_granted, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_effect_summary, m)?)?;
-    m.add_function(wrap_pyfunction!(execution_scope_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(approval_gate, m)?)?;
-    m.add_function(wrap_pyfunction!(review_duty_denial, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_tool_denial, m)?)
+    native_functions!(m;
+        tool_context_fields, replay_scope_fields, tool_http_error, tool_permission,
+        tool_action_policy, tool_cost_units, aiopen_tool_risk, tool_approval_review,
+        replay_scope_denial, retained_tool_result, approval_subject_denial, memory_owner_matches,
+        actor_access_denial, tool_session_granted, tool_effect_summary, execution_scope_matches,
+        approval_gate, review_duty_denial, employee_tool_denial,
+    )
 }
 
 #[test]

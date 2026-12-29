@@ -134,8 +134,4 @@ fn project_model_receipts<'p>(
     }
     Ok(())
 }
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(trace_rows, m)?)?;
-    m.add_function(wrap_pyfunction!(unplanned_trace, m)?)?;
-    m.add_function(wrap_pyfunction!(project_model_receipts, m)?)
-}
+native_functions!(pub(super) register; trace_rows, unplanned_trace, project_model_receipts);

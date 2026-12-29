@@ -213,13 +213,9 @@ pub(super) mod python {
             },
         )
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(router_tokens, m)?)?;
-        m.add_function(wrap_pyfunction!(router_is_cjk, m)?)?;
-        m.add_function(wrap_pyfunction!(model_budget_fits, m)?)?;
-        m.add_function(wrap_pyfunction!(model_tier, m)?)?;
-        m.add_function(wrap_pyfunction!(qualified_model, m)?)
-    }
+    native_functions!(pub(crate) register;
+        router_tokens, router_is_cjk, model_budget_fits, model_tier, qualified_model,
+    );
 }
 
 #[test]

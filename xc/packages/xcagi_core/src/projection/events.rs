@@ -164,6 +164,4 @@ fn replay_observations<'p>(
     Ok((observed, turns.len(), complete, findings))
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(replay_observations, m)?)
-}
+native_functions!(pub(super) register; replay_observations);

@@ -463,12 +463,10 @@ mod python {
         super::calls::register(m)?;
         super::events::register(m)?;
         super::usage::register(m)?;
-        m.add_function(wrap_pyfunction!(tool_receipt_state, m)?)?;
-        m.add_function(wrap_pyfunction!(native_compaction_counts, m)?)?;
-        m.add_function(wrap_pyfunction!(unique_json_object, m)?)?;
-        m.add_function(wrap_pyfunction!(redact, m)?)?;
-        m.add_function(wrap_pyfunction!(project_registry, m)?)?;
-        m.add_function(wrap_pyfunction!(project_runtime, m)?)
+        native_functions!(m;
+            tool_receipt_state, native_compaction_counts, unique_json_object, redact,
+            project_registry, project_runtime,
+        )
     }
 }
 

@@ -178,10 +178,7 @@ mod python {
             |latest| latest.iter().map(|(_, v)| v),
         )
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(continuation_steps, m)?)?;
-        m.add_function(wrap_pyfunction!(continuation_blocked, m)?)
-    }
+    native_functions!(pub(crate) register; continuation_steps, continuation_blocked);
 }
 #[test]
 fn uncertain_receipt_vetoes_authorization() {

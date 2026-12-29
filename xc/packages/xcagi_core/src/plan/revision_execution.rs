@@ -282,12 +282,10 @@ mod host {
         }
         Ok(digests)
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(revision_start_denial, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_failure_scope, m)?)?;
-        m.add_function(wrap_pyfunction!(freeze_launch_targets, m)?)?;
-        m.add_function(wrap_pyfunction!(freeze_execution_specs, m)?)
-    }
+    native_functions!(pub(crate) register;
+        revision_start_denial, revision_failure_scope, freeze_launch_targets,
+        freeze_execution_specs,
+    );
 }
 #[cfg(feature = "python")]
 pub(crate) use host::register;

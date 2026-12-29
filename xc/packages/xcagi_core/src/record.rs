@@ -732,11 +732,8 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(task_run_scopes, m)?)?;
-        m.add_function(wrap_pyfunction!(recent_run_refs, m)?)?;
+        native_functions!(m; task_run_scopes, recent_run_refs)?;
         m.add_class::<RecordLayout>()?;
-        m.add_function(wrap_pyfunction!(merge_actions, m)?)?;
-        m.add_function(wrap_pyfunction!(request_merge_allowed, m)?)?;
-        m.add_function(wrap_pyfunction!(event_offset, m)?)
+        native_functions!(m; merge_actions, request_merge_allowed, event_offset)
     }
 }

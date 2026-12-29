@@ -201,9 +201,7 @@ fn catalog_terminal_matches<'p>(run: &Value<'p>, step: &Value<'p>) -> PyResult<b
         )?)
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(catalog_terminal_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(authorized_step_matches_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(approval_claim_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(approved_products, m)?)
-}
+native_functions!(pub(super) register;
+    catalog_terminal_matches, authorized_step_matches_plan, approval_claim_matches,
+    approved_products,
+);

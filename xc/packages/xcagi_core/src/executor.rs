@@ -372,12 +372,10 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::process::register(m)?;
-        m.add_function(wrap_pyfunction!(executor_employee_call, m)?)?;
-        m.add_function(wrap_pyfunction!(executor_deadline, m)?)?;
-        m.add_function(wrap_pyfunction!(executor_unknown, m)?)?;
-        m.add_function(wrap_pyfunction!(executor_settlement, m)?)?;
-        m.add_function(wrap_pyfunction!(worker_disposition, m)?)?;
-        m.add_function(wrap_pyfunction!(executor_receipt, m)?)
+        native_functions!(m;
+            executor_employee_call, executor_deadline, executor_unknown, executor_settlement,
+            worker_disposition, executor_receipt,
+        )
     }
 }
 

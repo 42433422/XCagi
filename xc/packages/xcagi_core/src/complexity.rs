@@ -824,15 +824,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         pyo3::types::PyTuple::new(m.py(), STRATEGIES)?,
     )?;
     m.add("MAX_ASSESSMENTS", MAX_ASSESSMENTS)?;
-    m.add_function(wrap_pyfunction!(check_complexity_commit, m)?)?;
-    m.add_function(wrap_pyfunction!(routing_level, m)?)?;
-    m.add_function(wrap_pyfunction!(previous_complexity, m)?)?;
-    m.add_function(wrap_pyfunction!(complexity_receipts, m)?)?;
-    m.add_function(wrap_pyfunction!(suggest_employee, m)?)?;
-    m.add_function(wrap_pyfunction!(complexity_write_advice, m)?)?;
-    m.add_function(wrap_pyfunction!(complexity_evaluation, m)?)?;
-    m.add_function(wrap_pyfunction!(complexity_budget, m)?)?;
-    m.add_function(wrap_pyfunction!(complexity_advice, m)?)
+    native_functions!(m;
+        check_complexity_commit, routing_level, previous_complexity, complexity_receipts,
+        suggest_employee, complexity_write_advice, complexity_evaluation, complexity_budget,
+        complexity_advice,
+    )
 }
 
 #[test]

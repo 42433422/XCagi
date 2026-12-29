@@ -124,8 +124,6 @@ fn tool_turn_context<'py>(
     Ok(merged)
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(reject_empty_business_result, m)?)?;
-    m.add_function(wrap_pyfunction!(expired_lease_claim, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_turn_context, m)?)
-}
+native_functions!(pub(super) register;
+    reject_empty_business_result, expired_lease_claim, tool_turn_context,
+);

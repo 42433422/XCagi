@@ -340,11 +340,7 @@ mod python {
         Ok(result)
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(feedback_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(feedback_outcome, m)?)?;
-        m.add_function(wrap_pyfunction!(feedback_scores, m)?)?;
-        m.add_function(wrap_pyfunction!(feedback_rates, m)?)?;
-        m.add_function(wrap_pyfunction!(feedback_evidence, m)?)
-    }
+    native_functions!(pub(crate) register;
+        feedback_identity, feedback_outcome, feedback_scores, feedback_rates, feedback_evidence,
+    );
 }
