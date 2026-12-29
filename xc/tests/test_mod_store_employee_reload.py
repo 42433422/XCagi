@@ -54,7 +54,12 @@ def employee_mods_root(tmp_path, monkeypatch):
     er._registry.clear()
     mm._mod_manager = None
     mm._employee_pack_routes_registered.clear()
-    return mods_root
+    yield mods_root
+    # pytest may reuse this installation path after removing a successful case.
+    from app.infrastructure.mods.management.backend import release_backend
+
+    for pack in (mods_root / "_employees").glob("*"):
+        release_backend(str(pack), pack.name)
 
 
 def test_refresh_after_install_registers_routes(employee_mods_root, monkeypatch):

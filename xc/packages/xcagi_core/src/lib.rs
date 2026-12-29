@@ -13,11 +13,6 @@ macro_rules! dict_field {
     }};
 }
 
-pub mod delimited_utf8;
-pub mod elt_header_matching;
-pub mod elt_row_roles;
-pub mod elt_ledger_evidence;
-pub mod excel_exact_diff;
 pub mod actionable;
 pub mod admission;
 pub mod agent_thread;
@@ -33,12 +28,17 @@ pub mod context;
 pub mod continuation;
 pub mod contract_samples;
 pub mod cost;
+pub mod delimited_utf8;
 pub mod development;
+pub mod diagnostics;
 pub mod dialogue;
 pub mod dimensions;
 pub mod discovery;
 pub mod dispatch;
 pub mod dispatcher;
+pub mod elt_header_matching;
+pub mod elt_ledger_evidence;
+pub mod elt_row_roles;
 pub mod employee;
 pub mod employee_catalog;
 pub mod employee_spawn;
@@ -47,6 +47,7 @@ pub mod envelopes;
 pub mod evaluation;
 pub mod events;
 pub mod evolution;
+pub mod excel_exact_diff;
 pub mod execution;
 pub mod executor;
 pub mod failure;
@@ -270,6 +271,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cost::register(m)?;
     continuation::register(m)?;
     queue_state::register(m)?;
+    diagnostics::register(m)?;
     stale::register(m)?;
     failure::register(m)?;
     surface::register(m)?;
@@ -349,6 +351,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     plan::register(m)?;
     repair::register(m)?;
     relations::register(m)?;
+    schedule::register(m)?;
     m.add_class::<schedule::WorkflowGate>()?;
     m.add_class::<schedule::WorkflowSchedule>()?;
     stream::register(m)?;

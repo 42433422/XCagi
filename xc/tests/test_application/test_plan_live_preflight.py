@@ -221,3 +221,35 @@ def test_duplicate_step_does_not_override_the_audited_node(trusted_actor):
     run.steps.append(extra)
     assert "执行步骤不一致" in runner._preflight_resume_plan(run, actor.context)
     dispatcher.execute_with_deadline.assert_not_called()
+
+
+def test_resume_rechecks_call_after_live_validation(trusted_actor, monkeypatch):
+    from app.application.workflow import planning_graph_policy as policy
+
+    actor = trusted_actor(role="admin", tier="admin")
+    dispatcher = Mock()
+    runner = AgentOrchestrator(
+        repository=SQLAlchemyAgentRunRepository(session_factory=actor.factory),
+        tool_executor=dispatcher,
+    )
+    run = runner.start_run_from_plan(
+        user_id=str(actor.user_id), message="query",
+        plan=PlanGraph("live", "query", nodes=[_node("n", "customers", "query")]),
+        runtime_context=actor.context, auto_execute=False,
+    )
+    original = policy.validate_required_params
+
+    def refresh(plan, registry):
+        error = original(plan, registry)
+        plan.nodes[0].params["query"] = "changed after permission check"
+        return error
+
+    monkeypatch.setattr(policy, "validate_required_params", refresh)
+    assert "参数或依赖已变化" in runner._preflight_resume_plan(run, actor.context)
+    runner._execute_ready_steps(run, runtime_context=actor.context)
+    assert run.status == "blocked"
+    rejected = [e.data for e in run.events if e.event_type == "workflow.plan_audit_rejected"]
+    assert len(rejected) == 1 and rejected[0]["node_id"] == "n"
+    assert rejected[0]["execution_started"] is False
+    assert run.tool_calls == []
+    dispatcher.execute_with_deadline.assert_not_called()

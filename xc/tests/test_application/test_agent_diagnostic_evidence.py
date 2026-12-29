@@ -243,3 +243,26 @@ def test_replay_rejects_digest_schema_and_version_tampering(mutation):
         )
     with pytest.raises(ValueError):
         replay_reproduction(changed)
+
+
+@pytest.mark.parametrize(
+    ("result", "layer", "kind"),
+    [
+        ({"model_reconciliation_required": True}, "tool", "business_outcome_unknown"),
+        ({"exit_status": "goal_verification_invalid_gap"}, "verification", "verification_failed"),
+    ],
+)
+def test_replay_preserves_control_signals_without_error_bodies(result, layer, kind):
+    run = AgentRun("u", "private", status="running", updated_at=999)
+    run.final_output = {"xiaox_result": {**result, "error": "private reason"}}
+    snapshot = build_reproduction(run, now=1000)
+    finding = replay_reproduction(snapshot)
+    assert (finding["layer"], finding["kind"]) == (layer, kind)
+    assert "private" not in json.dumps(snapshot)
+
+
+def test_existing_child_snapshot_remains_byte_compatible():
+    run = AgentRun("u", "unpublished", status="running", updated_at=11, created_at=10)
+    run.metadata["xiaox_runtime"] = {"calls": {"k": {"state": "accepted"}}}
+    snapshot = build_reproduction(run, now=1000, missing_child_refs=("raw",))
+    assert snapshot["sha256"] == "6a0263daf3a93bba00a02315e90ea819402495fa21b3332dbd66019d15b13fcd"

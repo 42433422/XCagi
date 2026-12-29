@@ -87,6 +87,30 @@ def _parent_reconciliation_required(db: Any, parent: Any) -> bool:
     return False
 
 
+def _independent_read(db, parent, child, run) -> bool:
+    from xcagi_core import independent_handoff_read
+
+    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
+    from app.application.agent_orchestrator.resume_transaction import startup_effects
+    from app.application.agent_orchestrator.run_audit_scope import child_result_state
+    from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    def settled(step):
+        binding = validate_subtask_binding(child, parent)
+        snapshot = parent.metadata["child_results"].get(child.run_id)
+        return (
+            isinstance(snapshot, dict)
+            and snapshot.get("contract_digest") == binding.digest
+            and not requires_retry_reconciliation(child, respect_retry_policy=False)
+            and child_result_state(child) in {"failed", "blocked"}
+            and replacement_effects_safe(child, step)
+            and startup_effects(db, child) == []
+        )
+
+    return independent_handoff_read(child, run, get_tool_action_spec, settled)
+
+
 def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = False) -> None:
     """Freeze and index a new child under its locked parent; rollback covers both."""
     from app.application.agent_orchestrator.run_audit_scope import attach_child_result
@@ -181,7 +205,11 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
                 raise SubtaskContractError(
                     "subtask_identity_conflict", "同一子任务身份已绑定另一原运行"
                 )
-            if contract.relation == "handoff" and requires_retry_reconciliation(child):
+            if (
+                contract.relation == "handoff"
+                and requires_retry_reconciliation(child)
+                and (migrating or not _independent_read(db, parent, child, run))
+            ):
                 raise SubtaskContractError(
                     "subtask_reconciliation_required", "执行者接管前必须核对原子任务业务效果"
                 )

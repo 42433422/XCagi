@@ -39,7 +39,7 @@ from app.application.agent_orchestrator.verification_cognition import (
 )
 from app.domain.task_lifecycle.failure_protocol import failure_details
 from app.domain.task_lifecycle.results import (
-    execution_result_envelopes,
+    StepOutputs,
     execution_result_outcome_unknown,
 )
 from app.infrastructure.observability.genai_spans import (
@@ -310,7 +310,7 @@ class StepExecution:
             dict(run.metadata.get("runtime_context") or {}), step.output
         )
         pending, _, reconcile, unknown = receipt_retention(
-            step.output, False, execution_result_envelopes
+            step.output, False, StepOutputs
         )
         stop, recovery = step_recovery(
             reconcile, unknown, reconcile and verified_plan_admission(step, step.output, ctx),

@@ -13,7 +13,8 @@ import time
 from typing import Any
 
 from pydantic import ValidationError
-from xcagi_core import selection_schedule, selection_signals
+from xcagi_core import SELECTION_MAX_ROUNDS as _MAX_ROUNDS
+from xcagi_core import selection_history_valid, selection_schedule, selection_signals
 
 from app.application.agent_orchestrator.plan_revision import (
     PlanRevision,
@@ -43,7 +44,6 @@ from app.domain.task_lifecycle.plan_selection import (
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 
 _KEY = "plan_selection"
-_MAX_ROUNDS = 4
 _CALL_FIELDS = ("fingerprint", "child_run_id", "child_task_id", "tool_id", "action", "params")
 _MAX_UNITS = 2_000_000_000
 
@@ -186,25 +186,7 @@ def _freeze(bridge: Any, previous: Any, record: dict[str, Any]) -> Any:
 
 
 def _record_valid(record: dict[str, Any]) -> bool:
-    history = record.get("history") or []
-    if (
-        not isinstance(history, list)
-        or len(history) >= _MAX_ROUNDS
-        or any(not isinstance(row, dict) for row in history)
-    ):
-        return False
-    # Each flat entry retains the digest of its original complete record.
-    # Reconstruct its preceding history to verify every bounded prior round.
-    return all(
-        isinstance(row, dict)
-        and bool(row.get("record_digest"))
-        and row["record_digest"]
-        == selection_digest({key: value for key, value in row.items() if key != "record_digest"})
-        for row in [
-            *({**row, "history": history[:index]} for index, row in enumerate(history)),
-            record,
-        ]
-    )
+    return selection_history_valid(record, selection_digest, False)
 
 
 def selection_receipt(binding: Any, child: Any) -> dict[str, Any] | None:

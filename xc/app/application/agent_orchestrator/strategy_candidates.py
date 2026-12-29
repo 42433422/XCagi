@@ -13,6 +13,12 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from xcagi_core import (
+    STRATEGY_UNCHANGED_LIMIT,
+    strategy_capacity,
+    strategy_depths,
+    strategy_progress_available,
+)
 
 from app.application.agent_orchestrator.plan_revision import PlanRevision
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
@@ -26,7 +32,7 @@ _MAXIMUM = {
     "max_candidates": 24,
     "max_rounds": 4,
     "max_depth": 3,
-    "max_without_progress": 2,
+    "max_without_progress": STRATEGY_UNCHANGED_LIMIT,
 }
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _Identity = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[\w.:-]+$")]
@@ -153,8 +159,12 @@ def _proposal(record: dict) -> dict:
 
 def load_candidate_state(run: AgentRun) -> dict[str, Any]:
     """Validate saved evidence and return an isolated projection."""
+    return _load_index(run)[0]
+
+
+def _load_index(run: AgentRun) -> tuple[dict[str, Any], dict[str, int]]:
     if _KEY not in run.metadata:
-        return {"protocol": _PROTOCOL, "limits": dict(_MAXIMUM), "batches": []}
+        return {"protocol": _PROTOCOL, "limits": dict(_MAXIMUM), "batches": []}, {}
     state = copy.deepcopy(run.metadata[_KEY])
     if (
         not isinstance(state, dict)
@@ -166,7 +176,6 @@ def load_candidate_state(run: AgentRun) -> dict[str, Any]:
     limits = _limits(state["limits"])
     known: dict[str, int] = {}
     batch_ids: set[str] = set()
-    complete_ids: set[str] = set()
     try:
         canonical_digest(state)
         for index, record in enumerate(state["batches"]):
@@ -196,19 +205,10 @@ def load_candidate_state(run: AgentRun) -> dict[str, Any]:
                 or not isinstance(record["depths"], dict)
             ):
                 raise ValueError("invalid batch identity")
-            depths = {}
-            for candidate in batch.candidates:
-                parent = candidate.parent_candidate_id
-                if (
-                    candidate.candidate_id in known
-                    or candidate.revision.base_version != record["base_version"]
-                    or (parent and parent not in complete_ids)
-                ):
-                    raise ValueError("invalid candidate lineage")
-                depth = known[parent] + 1 if parent else 0
-                if depth > limits["max_depth"]:
-                    raise ValueError("candidate depth exceeded")
-                depths[candidate.candidate_id] = depth
+            depths = strategy_depths(
+                batch.candidates, known, record["base_version"], limits["max_depth"],
+                StrategyCandidateError,
+            )
             if record["depths"] != depths or any(
                 type(value) is not int for value in record["depths"].values()
             ):
@@ -224,46 +224,19 @@ def load_candidate_state(run: AgentRun) -> dict[str, Any]:
                 or [row.get("candidate_id") for row in results] != list(depths)
             ):
                 raise ValueError("results do not bind original candidates")
-            else:
-                complete_ids.update(depths)
             batch_ids.add(batch.batch_id)
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise StrategyCandidateError("strategy_state_invalid", "原候选证据或血缘无效") from exc
     if len(batch_ids) > limits["max_rounds"] or len(known) > limits["max_candidates"]:
         _fail("strategy_state_invalid", "原策略候选历史超过累计上限")
-    return state
+    return state, known
 
 
 def candidate_limits(run: AgentRun) -> dict[str, int]:
     """Advertise finite exploration capacity using original task facts."""
-    state = load_candidate_state(run)
-    limits = state["limits"]
-    used = sum(len(row["candidates"]) for row in state["batches"])
-    revision = run.metadata.get("plan_revision") or {}
-    attempts = revision.get("attempts", [])
-    maximum = (revision.get("limits") or {}).get("max_attempts", 4)
-    if not isinstance(attempts, list) or type(maximum) is not int or not 0 <= maximum <= 4:
-        _fail("strategy_state_invalid", "原计划修订次数无效")
-    remaining_attempts = max(0, maximum - len(attempts))
-    plan_nodes = (run.metadata.get("plan") or {}).get("nodes") or []
-    failed_count = sum(step.status == "failed" for step in run.steps)
-    width = min(8, 2 + failed_count + min(3, len(plan_nodes) // 4), remaining_attempts * 2)
-    budget = extract_ai_cost_budget_units(run.metadata)
-    spent = run.metadata.get("ai_cost_units_total", 0)
-    if type(spent) is not int or spent < 0:
-        _fail("strategy_budget_invalid", "原任务已用费用无效")
-    if budget is not None:
-        width = min(width, max(0, budget - spent))
-    remaining_rounds = max(0, limits["max_rounds"] - len(state["batches"]))
-    remaining_candidates = max(0, limits["max_candidates"] - used)
-    return {
-        **limits,
-        "candidates_used": used,
-        "rounds_used": len(state["batches"]),
-        "remaining_candidates": remaining_candidates,
-        "remaining_rounds": remaining_rounds,
-        "max_candidates_per_batch": min(width, remaining_candidates) if remaining_rounds else 0,
-    }
+    return strategy_capacity(
+        load_candidate_state(run), run, extract_ai_cost_budget_units, StrategyCandidateError
+    )
 
 
 def find_candidate(run: AgentRun, candidate_id: str) -> dict[str, Any] | None:
@@ -300,7 +273,7 @@ def reserve_batch(
 ) -> tuple[dict[str, Any], bool]:
     """Reserve before preview; the caller MUST CAS-save before doing further work."""
     batch = StrategyBatch.model_validate(batch.model_dump(mode="json"))
-    state = load_candidate_state(run)
+    state, known = _load_index(run)
     proposal = batch.model_dump(mode="json")
     digest = canonical_digest(proposal)
     prior = next((row for row in state["batches"] if row["batch_id"] == batch.batch_id), None)
@@ -324,34 +297,20 @@ def reserve_batch(
         for row in state["batches"]
     ):
         _fail("strategy_search_finished", "此环境下的候选搜索已结束")
-    limits = candidate_limits(run)
+    limits = strategy_capacity(state, run, extract_ai_cost_budget_units, StrategyCandidateError)
     if len(batch.candidates) > limits["max_candidates_per_batch"]:
         _fail("strategy_budget_exhausted", "候选数量超出原任务剩余搜索预算")
-    if (
-        sum(row["progress_digest"] == progress_digest for row in state["batches"])
-        >= limits["max_without_progress"]
+    if not strategy_progress_available(
+        state["batches"], progress_digest, limits["max_without_progress"]
     ):
         _fail("strategy_no_progress", "没有新增已核验成果，停止重复策略搜索")
     version = (run.metadata.get("plan_revision") or {}).get("version", 0)
     if type(version) is not int or version < 0:
         _fail("strategy_state_invalid", "原计划版本无效")
-    depths = {}
-    for candidate in batch.candidates:
-        if find_candidate(run, candidate.candidate_id) is not None:
-            _fail("strategy_candidate_reused", "候选身份不能跨批次重复使用")
-        if candidate.revision.base_version != version:
-            _fail("strategy_context_stale", "候选不属于当前计划版本")
-        parent = (
-            find_candidate(run, candidate.parent_candidate_id)
-            if candidate.parent_candidate_id
-            else None
-        )
-        if candidate.parent_candidate_id and (parent is None or parent["result"] is None):
-            _fail("strategy_parent_invalid", "候选只能细化已有已评估分支")
-        depth = parent["depth"] + 1 if parent else 0
-        if depth > limits["max_depth"]:
-            _fail("strategy_depth_exhausted", "候选递归细化超过原任务深度上限")
-        depths[candidate.candidate_id] = depth
+    # Unsettled batches were rejected above, so every indexed parent has a result.
+    depths = strategy_depths(
+        batch.candidates, known, version, limits["max_depth"], StrategyCandidateError
+    )
     record = {
         **proposal,
         "proposal_digest": digest,

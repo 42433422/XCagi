@@ -153,6 +153,54 @@ pub fn feedback_health_reasons<V: Receipt>(
     Ok(reasons)
 }
 
+/// As in Codex agent/control/delivery.rs, authors and recipients are distinct.
+/// Failure publishers may put the author into both legacy identity fields.
+pub fn receives<V: Receipt>(
+    failed: bool,
+    data: &V,
+    employee: &V,
+    clean: impl Fn(V) -> Result<V, V::Error>,
+) -> Result<bool, V::Error> {
+    let origin = clean(data.field("origin_employee_id")?)?;
+    let mut target = data.field("employee_id")?;
+    if !target.truthy()? {
+        target = data.field("target_employee")?;
+    }
+    target = clean(target)?;
+    if failed {
+        if data.no("retryable")? || origin.same(employee)? {
+            return Ok(false);
+        }
+        let explicit = clean(data.field("target_employee")?)?;
+        if explicit.truthy()? {
+            return explicit.same(employee);
+        }
+        if origin.truthy()? && target.same(&origin)? {
+            return Ok(true);
+        }
+    }
+    Ok(!target.truthy()? || target.same(employee)?)
+}
+
+/// A terminal usage receipt replaces a reservation, never the other way round.
+/// An invalid reservation cannot be redeemed even with a valid usage record.
+pub fn repair_charge<V: Receipt + crate::context::Meter>(
+    request: &V,
+) -> Result<Option<V::Count>, V::Error> {
+    let Some(reserved) = request.field("patch_token_reservation")?.count(1)? else {
+        return Ok(None);
+    };
+    let usage = request.field("usage")?;
+    if usage.is_object() {
+        let state = request.field("state")?;
+        state.hash_check()?;
+        if matches!(state.string(), Some("completed" | "failed")) {
+            return usage.field("total_tokens")?.count(0);
+        }
+    }
+    Ok(Some(reserved))
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -161,6 +209,65 @@ mod python {
     use pyo3::exceptions::PyValueError;
     use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
     use pyo3::{intern, prelude::*};
+    type Value<'a> = Bound<'a, PyAny>;
+    #[pyfunction]
+    fn employee_event_recipient<'py>(
+        failed: bool,
+        data: &Value<'py>,
+        employee: &Value<'py>,
+    ) -> PyResult<bool> {
+        super::receives(failed, data, employee, |v| {
+            if v.is_truthy()? {
+                v.str()?.call_method0(intern!(v.py(), "strip"))
+            } else {
+                Ok(intern!(v.py(), "").clone().into_any())
+            }
+        })
+    }
+
+    #[pyfunction]
+    fn event_model_budget_remaining<'py>(
+        mut limit: Value<'py>,
+        requests: &Bound<'py, PyDict>,
+    ) -> PyResult<Value<'py>> {
+        for (_, request) in requests.iter() {
+            let charge = super::repair_charge(&request)?
+                .ok_or_else(|| PyValueError::new_err("employee_event_budget_unverified"))?;
+            limit = limit.sub(charge)?;
+        }
+        if limit.gt(0)? {
+            Ok(limit)
+        } else {
+            Ok(0i32.into_pyobject(requests.py())?.into_any())
+        }
+    }
+
+    #[pyfunction]
+    fn trigger_limits<'py>(
+        policy: &Value<'py>,
+        sla: &Value<'py>,
+    ) -> PyResult<(Value<'py>, Value<'py>, bool)> {
+        use crate::context::{Meter, View};
+        let invalid = || PyValueError::new_err("employee_event_budget_invalid");
+        if !policy.is_object() {
+            return Err(invalid());
+        }
+        let read = |key| match policy.get(key)? {
+            Some(value) => value.count(0)?.ok_or_else(invalid),
+            None => Ok(0i32.into_pyobject(policy.py())?.into_any()),
+        };
+        let escalate = match sla.get("escalate_to_human")? {
+            Some(v) if v.is_exact_instance_of::<pyo3::types::PyBool>() => v.is_truthy()?,
+            Some(_) => return Err(invalid()),
+            None => false,
+        };
+        Ok((
+            read("max_patch_budget_tokens")?,
+            read("max_patch_steps")?,
+            escalate,
+        ))
+    }
+
     #[pyfunction]
     fn validate_event_payload(
         event: &Bound<'_, PyString>,
@@ -227,6 +334,9 @@ mod python {
         })
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(employee_event_recipient, m)?)?;
+        m.add_function(wrap_pyfunction!(event_model_budget_remaining, m)?)?;
+        m.add_function(wrap_pyfunction!(trigger_limits, m)?)?;
         m.add_function(wrap_pyfunction!(resolve_application_domain, m)?)?;
         m.add_function(wrap_pyfunction!(bus_health, m)?)?;
         m.add_function(wrap_pyfunction!(feedback_health_reasons, m)?)?;

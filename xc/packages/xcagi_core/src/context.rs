@@ -140,6 +140,7 @@ impl View for Obj<'_> {
         cached!(obj, get_item, key;
             fingerprint hierarchy_parent_node_id narrowed_allowed_actions draft_scope context_keys committed
             compensation_pending_node_ids plan plan_revision history base_version version
+            attempts attempt_id progress_digest proposal_digest limits max_attempts max_without_progress base_fingerprint
             nodes metadata superseded_step_ids business_receipts result_manifest sources
             code check_id business_fact_verified schema_sha256 completion_scope business_effect_verified
             business_execution_verified surface_acceptance assertion current_state_verified verification_scope frozen_at
@@ -180,6 +181,7 @@ impl View for Obj<'_> {
             namespace name arguments parent sampling scope index tool_id tool action params depends_on
             compensation_results compensation_failure compensated_node_ids node_id step_id
             runtime_context task source employee_id task_id plan_id verification_contract
+            cron_occurrence scheduled_for idempotency_key management_cron_dispatch task_request_fingerprint
             verification_output_sha256 _actor_authorization _mod_authorization _credential_authorization
             mod_id active_mod_id session_id conversation_id _conversation_revision
             schema codex_version failover_policy upstream_vendor response_model max_model_calls
@@ -252,6 +254,8 @@ use std::cmp::Ordering::{self, Equal, Greater, Less};
 pub trait Meter: View {
     type Count;
     fn integer(&self) -> bool;
+    fn constant(&self, n: u64) -> Self::Count;
+    fn bounded(&self, maximum: usize) -> Option<usize>;
     fn nonblank(&self) -> Result<bool, Self::Error>;
     fn count(self, minimum: u64) -> Result<Option<Self::Count>, Self::Error>;
     fn timestamp(&self) -> Result<bool, Self::Error>;
@@ -264,6 +268,14 @@ const END_OF_TIME: u64 = 253_402_300_800;
 
 impl Meter for &Value {
     type Count = u64;
+    fn constant(&self, n: u64) -> u64 {
+        n
+    }
+    fn bounded(&self, maximum: usize) -> Option<usize> {
+        self.as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|n| *n <= maximum)
+    }
     fn nonblank(&self) -> Result<bool, Self::Error> {
         Ok(self.string().is_some_and(|s| {
             s.chars()
@@ -298,6 +310,15 @@ impl Meter for &Value {
 #[cfg(feature = "python")]
 impl Meter for Obj<'_> {
     type Count = Self;
+    fn constant(&self, n: u64) -> Self {
+        n.into_pyobject(self.py()).unwrap().into_any()
+    }
+    fn bounded(&self, maximum: usize) -> Option<usize> {
+        if !self.integer() {
+            return None;
+        }
+        self.extract::<usize>().ok().filter(|n| *n <= maximum)
+    }
     fn nonblank(&self) -> Result<bool, Self::Error> {
         Ok(self.is_string()
             && self

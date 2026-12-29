@@ -394,6 +394,17 @@ impl ResultEnvelopes {
     }
 }
 
+#[cfg(feature = "python")]
+pub(crate) fn python_rows<'p>(
+    data: &Bound<'p, PyDict>,
+    steps: &Bound<'p, PyType>,
+    execution: bool,
+) -> impl Iterator<Item = PyResult<Bound<'p, PyAny>>> + 'p {
+    let mut walk = ResultEnvelopes::new(data.clone(), steps.clone().unbind(), execution, true);
+    let py = data.py();
+    std::iter::from_fn(move || walk.__next__(py).transpose())
+}
+
 #[test]
 fn read_only_subject_is_not_execution_evidence() {
     let mut output = json!({

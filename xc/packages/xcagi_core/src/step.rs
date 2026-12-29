@@ -4,7 +4,7 @@ use crate::outcomes::{Outcome, Receipt};
 #[cfg(feature = "python")]
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyTuple},
+    types::{PyDict, PyType},
 };
 use serde_json::Value;
 
@@ -104,26 +104,26 @@ pub fn recovery(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-pub(crate) fn receipt_retention(
-    output: &Bound<'_, PyDict>,
+pub(crate) fn receipt_retention<'p>(
+    output: &Bound<'p, PyDict>,
     include_blocked: bool,
-    envelopes: &Bound<'_, PyAny>,
+    steps: &Bound<'p, PyType>,
 ) -> PyResult<Retention> {
-    let rows = output
-        .py()
-        .get_type::<PyTuple>()
-        .call1((envelopes.call1((output,))?,))?;
-    let rows = rows.cast::<PyTuple>()?;
+    use crate::envelopes::python_rows;
+    // Reuse the host-aware walk for both passes. Never round-trip a row
+    // through a Python generator to decide whether it is safe to continue.
+    let rows = python_rows(output, steps, false).collect::<PyResult<Vec<_>>>()?;
     retain(
         output.as_any(),
         include_blocked,
-        || {
-            rows.iter().map(|item| {
-                item.cast::<PyDict>()?;
-                Ok(item)
-            })
+        || rows.iter().cloned().map(Ok),
+        |row| {
+            Ok(
+                Outcome::scan(python_rows(row.cast()?, steps, false), true, true)?
+                    .project()
+                    .1,
+            )
         },
-        |row| Ok(crate::outcomes::execution_outcome(&envelopes.call1((row,))?, true, true)?.1),
     )
 }
 

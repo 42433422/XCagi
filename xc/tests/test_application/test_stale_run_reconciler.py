@@ -412,6 +412,10 @@ def test_desktop_restart_preserves_xiaox_parent_parked_on_child_receipt(
     _backdate_run(state.actor.factory, parent.run_id, status="running", updated_at=_iso(-300))
     before = state.repository.get(parent.run_id).to_dict()
     journal = state.queue.lifecycle(parent.run_id)
+    candidate, execution = parent.to_dict(), state.queue.get(parent.run_id)
+    assert reconciler._parked_xiaox_parent(candidate, execution)
+    candidate["metadata"]["xiaox_runtime"]["version"] = -1
+    assert not reconciler._parked_xiaox_parent(candidate, execution)
 
     assert reconciler.reconcile_stale_running_runs(now=_iso()) == 0
     assert state.repository.get(parent.run_id).to_dict() == before

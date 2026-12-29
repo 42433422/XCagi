@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING, Any
 from xcagi_core import (
     WORKFLOW_LOCAL_FAILURES,
     workflow_attempts,
-    workflow_interaction,
+    workflow_branch,
     workflow_rejection,
+    workflow_settled,
 )
 
 from app.application.workflow.ports import CheckpointStore, StateEventPublisher, StateUpdateEvent
@@ -24,10 +25,10 @@ from app.application.workflow.workflow_types import (
 )
 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 from app.domain.task_lifecycle.results import (
+    StepOutputs,
     execution_result_envelopes,
     execution_result_pending_state,
     execution_result_proven_not_executed,
-    execution_result_requires_reconciliation,
     normalize_execution_result,
 )
 from app.infrastructure.workflow.langgraph_runtime import (
@@ -38,10 +39,6 @@ from app.infrastructure.workflow.langgraph_runtime import (
     logger,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
-
-
-def _interaction_wait_state(output: dict[str, Any]) -> str | None:
-    return workflow_interaction(execution_result_envelopes(output, include_execution=True))
 
 
 def _publish_tool_event(record: dict[str, Any]) -> None:
@@ -112,8 +109,10 @@ class LangGraphExecutionMixin:
             return normalize_execution_result(raw) if isinstance(raw, dict) else {"output": raw}
 
         output, errors, retryable, deferred, unknown = workflow_attempts(
-            node.idempotent is True, min(max_retries, DEFAULT_MAX_ATTEMPTS - 1),
-            dispatch, execution_result_envelopes,
+            node.idempotent is True,
+            min(max_retries, DEFAULT_MAX_ATTEMPTS - 1),
+            dispatch,
+            execution_result_envelopes,
         )
         success = output.get("success") is True
         error = "" if success or not errors else errors[-1]
@@ -121,8 +120,11 @@ class LangGraphExecutionMixin:
         hint = "" if success else self._recovery_hint(node, retryable, deferred, output)
         duration_ms = int((time.perf_counter() - begin) * 1000)
         event: dict[str, Any] = {
-            "phase": "finished", **identity, "success": success,
-            "duration_ms": duration_ms, "retries": retries,
+            "phase": "finished",
+            **identity,
+            "success": success,
+            "duration_ms": duration_ms,
+            "retries": retries,
         }
         if success:
             event["output_preview"] = _summarize_output(output)
@@ -162,7 +164,9 @@ class LangGraphExecutionMixin:
         if answer is not None:
             output["answer_confirmed"] = bool(answer)
         else:
-            output.update(requires_confirmation=True, question=question, target_node_id=target_node_id)
+            output.update(
+                requires_confirmation=True, question=question, target_node_id=target_node_id
+            )
         return NodeExecutionResult(
             node_id=node.node_id,
             success=True,
@@ -176,31 +180,9 @@ class LangGraphExecutionMixin:
             duration_ms=0,
         )
 
-    def _resolve_successor(self, node: WorkflowNode, output: dict[str, Any]) -> str | None:
-        target = self.evaluate_branch(node, output)
-        if target is not None:
-            return target
-        return str(node.next) if node.next is not None else None
-
     @staticmethod
     def evaluate_branch(node: WorkflowNode, output: dict[str, Any]) -> str | None:
-        """Return the target of the first matching branch, else ``None``."""
-        if not isinstance(output, dict):
-            output = {}
-        for branch in node.branches or []:
-            if LangGraphExecutionMixin._condition_matches(branch.condition, output):
-                return str(branch.target)
-        return None
-
-    @staticmethod
-    def _condition_matches(condition: dict[str, Any], output: dict[str, Any]) -> bool:
-        if not isinstance(condition, dict):
-            return False
-        key = condition.get("key")
-        if key is None or not isinstance(key, str):
-            return False
-        expected = condition.get("equals", condition.get("value"))
-        return output.get(key) == expected
+        return workflow_branch(node, output)
 
     @staticmethod
     def _recovery_hint(
@@ -232,33 +214,17 @@ class LangGraphExecutionMixin:
 
     @staticmethod
     def _settled_node_success(success: bool, output: dict[str, Any]) -> bool:
-        # Rust projects every unsettled effect (including unknown) to a pending
-        # state. Interaction flags also cover embedded execution summaries.
-        return (
-            success is True
-            and not execution_result_pending_state(output)
-            and not _interaction_wait_state(output)
-        )
+        return workflow_settled(success, output, StepOutputs)
 
     def _to_run_result(self, plan: PlanGraph, state: dict[str, Any]) -> WorkflowRunResult:
+        from xcagi_core import workflow_failed_nodes, workflow_settlement
+
         node_results = [NodeExecutionResult(**dict(r)) for r in (state.get("results") or [])]
-
-        def finish(success: bool, message: str) -> WorkflowRunResult:
-            return WorkflowRunResult(
-                plan_id=plan.plan_id,
-                success=success,
-                node_results=node_results,
-                final_context=state,
-                message=message,
-            )
-
         failure = state.get("failure")
         if failure:
-            latest = {result.node_id: result for result in node_results}
-            completed = sorted(
-                node_id
-                for node_id, result in latest.items()
-                if self._settled_node_success(result.success, result.output)
+            completed, failed, reconcile = workflow_failed_nodes(
+                {result.node_id: result for result in node_results},
+                StepOutputs,
             )
             state["workflow_status"] = {
                 "state": "failed",
@@ -266,74 +232,29 @@ class LangGraphExecutionMixin:
                 "message": failure.get("error"),
                 "recovery_hint": failure.get("recovery_hint"),
                 "partial_completion": bool(completed),
-                "completed_nodes": completed,
-                "failed_nodes": sorted(
-                    node_id for node_id, result in latest.items() if not result.success
-                ),
+                "completed_nodes": sorted(completed),
+                "failed_nodes": sorted(failed),
                 "remaining_nodes": sorted({node.node_id for node in plan.nodes} - set(completed)),
                 "blocked_nodes": sorted(set(state.get("blocked") or [])),
-                "reconciliation_required_nodes": sorted(
-                    node_id
-                    for node_id, result in latest.items()
-                    if execution_result_requires_reconciliation(result.output)
-                ),
+                "reconciliation_required_nodes": sorted(reconcile),
             }
-            return finish(False, f"节点 {failure.get('node_id')} 执行失败: {failure.get('error')}")
-
-        executed = {str(node_id) for node_id in (state.get("executed") or [])}
-        blocked = {str(node_id) for node_id in (state.get("blocked") or [])}
-        topology = workflow_schedule(plan, list(range(len(plan.nodes))))
-        blocked, unresolved = topology.unfinished(executed, blocked)
-        state["executed"] = sorted(executed)
-        state["blocked"] = sorted(blocked)
-
-        outputs = state.get("node_outputs") or {}
-        waiting_approval: list[str] = []
-        waiting_user: list[str] = []
-        if isinstance(outputs, dict):
-            for node_id in executed:
-                output = outputs.get(node_id)
-                if not isinstance(output, dict):
-                    continue
-                wait_state = _interaction_wait_state(output)
-                if wait_state == "waiting_approval":
-                    waiting_approval.append(node_id)
-                elif wait_state == "waiting_user":
-                    waiting_user.append(node_id)
-
-        if waiting_approval or waiting_user:
-            status = "waiting_approval" if waiting_approval else "waiting_user"
-            waiting_ids = sorted(waiting_approval or waiting_user)
-            state["workflow_status"] = {
-                "state": status,
-                "waiting_node_ids": waiting_ids,
-                "pending_nodes": unresolved,
-                "message": "工作流等待审批" if waiting_approval else "工作流等待用户确认",
-            }
-            return finish(False, state["workflow_status"]["message"])
-
-        if unresolved:
-            message = f"工作流执行进入死端，未完成节点：{', '.join(unresolved)}"
-            state["blocked"] = sorted(blocked | set(unresolved))
-            state["failure"] = {
-                "node_id": "__xcagi_schedule__",
-                "error": message,
-                "recovery_hint": "检查计划依赖与分支结果后重新规划；不要把未执行节点报告为成功。",
-            }
-            state["workflow_status"] = {
-                "state": "blocked",
-                "blocked_nodes": unresolved,
-                "message": message,
-                "recovery_hint": state["failure"]["recovery_hint"],
-            }
-            return finish(False, message)
-
-        state["workflow_status"] = {
-            "state": "completed",
-            "executed_nodes": sorted(executed),
-            "message": "工作流执行完成",
-        }
-        return finish(True, "工作流执行完成")
+            success = False
+            message = f"节点 {failure.get('node_id')} 执行失败: {failure.get('error')}"
+        else:
+            success, message = workflow_settlement(
+                workflow_schedule(plan, list(range(len(plan.nodes)))),
+                state,
+                {str(n) for n in state.get("executed") or []},
+                {str(n) for n in state.get("blocked") or []},
+                StepOutputs,
+            )
+        return WorkflowRunResult(
+            plan_id=plan.plan_id,
+            success=success,
+            node_results=node_results,
+            final_context=state,
+            message=message,
+        )
 
     # -- checkpoint / events -------------------------------------------------------
 
@@ -357,12 +278,11 @@ class LangGraphExecutionMixin:
         low-risk AND idempotent node are recorded under ``parallel_batches`` in the
         final context.
         """
-        last_saved = len(initial.get("executed") or [])
-        checkpointed_nodes = set(initial.get("executed") or [])
+        from xcagi_core import WorkflowStream
+
+        readers = {n.node_id for n in plan.nodes if _ReadersWriterGate.is_reader(n)}
+        stream = WorkflowStream(readers if parallel else set(), initial, checkpointer is not None)
         final = dict(initial)
-        reader_ids = {n.node_id for n in plan.nodes if _ReadersWriterGate.is_reader(n)}
-        batches: list[dict[str, Any]] = []
-        prev_executed = set(initial.get("executed") or [])
         config: dict[str, Any] = {"recursion_limit": self._recursion_limit(plan)}
         graph_input: Any = dict(initial)
         stream_options: dict[str, Any] = {}
@@ -374,23 +294,9 @@ class LangGraphExecutionMixin:
             snapshot = graph.get_state(config)
             if snapshot.values:
                 saved = snapshot.values
-                if saved.get("plan_audit") != initial.get("plan_audit"):
-                    raise ValueError("原生检查点未绑定当前已审核计划，拒绝恢复")
-                # The business receipt is committed before the graph checkpoint.
-                # A crash between them must seed the confirmed SQL projection,
-                # rather than dispatch an already-completed write once more.
-                same_receipts = set(saved.get("executed") or []) == prev_executed and all(
-                    (saved.get("node_outputs") or {}).get(node_id)
-                    == (initial.get("node_outputs") or {}).get(node_id)
-                    for node_id in prev_executed
-                )
-                same_inputs = all(
-                    saved.get(key) == value
-                    for key, value in initial.items()
-                    if key not in _INTERNAL_CHANNELS
-                )
-                if not receipts_authoritative or (
-                    snapshot.next and same_receipts and same_inputs and not saved.get("failure")
+                # SQL receipts can precede the graph checkpoint on a crash.
+                if stream.resume_pending(
+                    initial, saved, receipts_authoritative, bool(snapshot.next), _INTERNAL_CHANNELS
                 ):
                     graph_input = None  # native pending-task recovery
                     final = dict(saved)
@@ -412,54 +318,13 @@ class LangGraphExecutionMixin:
             **stream_options,
         ):
             final = chunk
-            executed = chunk.get("executed") or []
-            failure = chunk.get("failure") or {}
-            if len(executed) > last_saved and checkpointer is not None:
-                unsettled = any(
-                    not self._settled_node_success(True, output)
-                    for output in (chunk.get("node_outputs") or {}).values()
-                    if isinstance(output, dict)
-                )
-                if failure and not unsettled:
-                    # Parallel readers may share a failed LangGraph superstep.
-                    # Persist only verified successful results from that batch so
-                    # resume never replays them and never treats the failed node as
-                    # complete.
-                    latest = {
-                        str(result.get("node_id") or ""): result
-                        for result in (chunk.get("results") or [])
-                        if isinstance(result, dict) and result.get("node_id")
-                    }
-                    successful_ids = checkpointed_nodes | {
-                        key for key, result in latest.items()
-                        if isinstance(result.get("output"), dict)
-                        and self._settled_node_success(result.get("success") is True, result["output"])
-                    }
-                    if successful_ids != checkpointed_nodes:
-                        partial = copy.deepcopy(chunk)
-                        partial["executed"] = sorted(successful_ids)
-                        partial["node_outputs"] = {
-                            node_id: value
-                            for node_id, value in (partial.get("node_outputs") or {}).items()
-                            if node_id in successful_ids
-                        }
-                        partial["blocked"] = []
-                        partial["failure"] = {}
-                        partial["workflow_status"] = {"state": "running"}
-                        self._save_checkpoint(checkpointer, plan, partial)
-                        last_saved = len(successful_ids)
-                        checkpointed_nodes = successful_ids
-                else:
-                    self._save_checkpoint(checkpointer, plan, chunk)
-                    last_saved = len(executed)
-                    checkpointed_nodes = set(executed)
-            cur = set(executed)
-            batch = sorted(cur - prev_executed)
-            prev_executed = cur
-            if parallel and len(batch) > 1 and all(nid in reader_ids for nid in batch):
-                batches.append({"node_ids": batch, "mode": "parallel_read"})
-        if parallel and batches:
-            final["parallel_batches"] = batches
+            checkpoint = stream.observe(chunk, StepOutputs, copy.deepcopy)
+            if checkpointer is not None and checkpoint is not None:
+                self._save_checkpoint(checkpointer, plan, checkpoint)
+        if batches := stream.take_batches():
+            final["parallel_batches"] = [
+                {"node_ids": ids, "mode": "parallel_read"} for ids in batches
+            ]
         return final
 
     @staticmethod
@@ -480,16 +345,12 @@ class LangGraphExecutionMixin:
     def _replay_from_trace(
         traces: list[dict[str, Any]], outputs: dict[str, Any]
     ) -> list[NodeExecutionResult]:
+        from xcagi_core import workflow_trace_retry
+
         results: list[NodeExecutionResult] = []
         for t in traces:
             nid = t.get("node_id", "")
-            stored_retryable = t.get("retryable")
-            retry_evidence_complete = type(stored_retryable) is bool
-            recovery_hint = t.get("recovery_hint", "")
-            if not retry_evidence_complete:
-                recovery_hint = (
-                    f"{recovery_hint}；" if recovery_hint else ""
-                ) + "历史 trace 缺少有效的 retryable 证据，回放按不可重试展示；请先核对原执行回执"
+            retryable, recovery_hint = workflow_trace_retry(t)
             results.append(
                 NodeExecutionResult(
                     node_id=nid,
@@ -498,7 +359,7 @@ class LangGraphExecutionMixin:
                     action=t.get("action", ""),
                     output=dict(outputs.get(nid) or {}),
                     error=t.get("error", ""),
-                    retryable=stored_retryable if retry_evidence_complete else False,
+                    retryable=retryable,
                     recovery_hint=recovery_hint,
                 )
             )

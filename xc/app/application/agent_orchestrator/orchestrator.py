@@ -11,9 +11,8 @@ from uuid import UUID
 from xcagi_core import (
     catalog_receipt_matches,
     plan_approvals,
-    plan_bindings,
     plan_dispatch_step,
-    plan_mismatch,
+    plan_preflight,
     same_planned_call,
 )
 
@@ -116,19 +115,23 @@ def _execution_registry(context: dict[str, Any], plan: PlanGraph | None = None) 
     )
 
 
-def _preflight_denial(
-    plan: PlanGraph, steps: dict[str, AgentStep], context: dict[str, Any]
-) -> tuple[WorkflowNode, AgentStep, dict[str, Any]] | None:
+def _audit_plan(
+    plan: PlanGraph, active: list[AgentStep], context: dict[str, Any], *, executing: AgentRun | None = None
+) -> tuple[str, dict[str, AgentStep], set[str], WorkflowNode, Any]:
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.workflow.planning_graph_policy import validate_required_params
 
-    for node in plan.nodes:
-        if (node.tool_id, node.action) == ("clarify", "ask"):
-            continue
-        step = steps[node.node_id]
-        denial = actor_tool_denial(node.tool_id, node.action, context, step.params)
-        if denial is not None:
-            return node, step, denial
-    return None
+    def validate() -> str | None:
+        registry = _execution_registry(context, plan)
+        if executing is not None:
+            from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
+
+            record_plan_quality(executing, plan, tool_registry=registry)
+            if error := validate_plan_graph(plan):
+                return error
+        return validate_required_params(plan, registry)
+
+    return plan_preflight(plan, active, context, actor_tool_denial, validate)
 
 
 def _authorized_step_matches_plan(run: AgentRun, step: AgentStep) -> bool:
@@ -667,7 +670,6 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
     def _preflight_resume_plan(run: AgentRun, context: dict[str, Any]) -> str:
         """Revalidate the complete persisted plan and live tool contracts before resume."""
         from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
-        from app.application.workflow.planning_graph_policy import validate_required_params
 
         if error := continuation_conversation_error(run, context):
             return error
@@ -676,22 +678,16 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return "持久化执行计划缺失或标识不匹配，拒绝续跑"
         if validate_plan_graph(plan):
             return "持久化执行计划图校验失败，拒绝续跑"
-        steps = plan_bindings(plan.nodes, active_plan_steps(run))
-        if steps is None:
-            return "持久化计划与执行步骤不一致，拒绝续跑"
-        if plan_mismatch(plan.nodes, steps, None) is not None:
-            return "持久化计划参数或依赖已变化，拒绝续跑"
-        if _preflight_denial(plan, steps, context) is not None:
-            return "计划权限复核未通过，拒绝续跑"
-        registry = _execution_registry(context, plan)
-        if validate_required_params(plan, registry):
-            return "计划不再符合当前工具注册表或参数契约，拒绝续跑"
-        approval_ids = plan_approvals(plan.metadata, steps)
-        if approval_ids is None:
-            return "计划审批节点清单无效，拒绝续跑"
-        if plan_mismatch(plan.nodes, steps, approval_ids) is not None:
-            return "计划风险或幂等属性与当前工具契约不一致，拒绝续跑"
-        return ""
+        reason, *_ = _audit_plan(plan, active_plan_steps(run), context)
+        return {
+            "": "",
+            "nodes": "持久化计划与执行步骤不一致，拒绝续跑",
+            "call": "持久化计划参数或依赖已变化，拒绝续跑",
+            "denied": "计划权限复核未通过，拒绝续跑",
+            "invalid": "计划不再符合当前工具注册表或参数契约，拒绝续跑",
+            "approvals": "计划审批节点清单无效，拒绝续跑",
+            "policy": "计划风险或幂等属性与当前工具契约不一致，拒绝续跑",
+        }[reason]
 
     def continue_after_clarification(
         self,
@@ -1076,20 +1072,21 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             )
             self._repo.save(run)
 
-        steps_by_node = plan_bindings(plan.nodes, active_steps)
-        if steps_by_node is None:
+        failure, steps_by_node, approval_ids, node, detail = _audit_plan(
+            plan, active_steps, runtime_context, executing=run
+        )
+        if failure == "nodes":
             reject_plan("计划图节点与已保存执行步骤不一致，拒绝执行", "workflow_node_set_mismatch", graph=True)
             return
-        if (node := plan_mismatch(plan.nodes, steps_by_node, None)) is not None:
+        if failure == "call":
             reject_plan(
                 "计划节点与已持久化执行步骤不一致，拒绝执行",
                 "workflow_plan_mismatch", node_id=node.node_id,
             )
             return
-        from app.application.workflow.planning_graph_policy import validate_required_params
 
-        if refusal := _preflight_denial(plan, steps_by_node, runtime_context):
-            node, step, denial = refusal
+        if failure == "denied":
+            step, denial = steps_by_node[node.node_id], detail
             code = str(denial.get("error_code") or "tool_permission_denied")
             run.status, run.error = "blocked", str(denial.get("message") or "权限校验失败")
             call = {"tool_id": node.tool_id, "action": node.action}
@@ -1118,21 +1115,13 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 **call, node_id=node.node_id, error_code=code,
             )
             return
-        registry = _execution_registry(runtime_context, plan)
-        from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
-
-        # This observation does not grant authority. The original live preflight,
-        # approval and side-effect ledger remain the only execution gates.
-        record_plan_quality(run, plan, tool_registry=registry)
-        plan_error = validate_plan_graph(plan) or validate_required_params(plan, registry)
-        if plan_error:
-            reject_plan(f"执行前计划审核未通过：{plan_error}", "workflow_plan_audit_rejected")
+        if failure == "invalid":
+            reject_plan(f"执行前计划审核未通过：{detail}", "workflow_plan_audit_rejected")
             return
-        approval_ids = plan_approvals(plan.metadata, steps_by_node)
-        if approval_ids is None:
+        if failure == "approvals":
             reject_plan("审批计划节点清单无效，拒绝执行", "approval_plan_invalid")
             return
-        if (node := plan_mismatch(plan.nodes, steps_by_node, approval_ids)) is not None:
+        if failure == "policy":
             step = steps_by_node[node.node_id]
             reject_plan(
                 "计划风险/幂等策略与持久化执行步骤不一致，拒绝执行",
@@ -1141,6 +1130,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 step_risk=step.risk, plan_idempotent=node.idempotent, step_idempotent=step.idempotent,
             )
             return
+        if failure:
+            raise ValueError(f"unexpected plan audit result: {failure}")
         nodes_by_id = {node.node_id: node for node in plan.nodes}
         for node_id in approval_ids:
             nodes_by_id[node_id].risk = "high"

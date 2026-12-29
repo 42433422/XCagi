@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-import copy
 from typing import Any
+
+from xcagi_core import (
+    freeze_execution_specs,
+    freeze_launch_targets,
+    revision_failure_scope,
+    revision_start_denial,
+)
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, active_plan_steps
 from app.application.workflow.workflow_types import PlanGraph
@@ -25,63 +31,28 @@ def _execution_specs(plan: PlanGraph, context: dict[str, Any]) -> dict:
 
 
 def _freeze_desktop_app_targets(plan: PlanGraph, previous: AgentRun | None = None) -> None:
-    # The profile is editable between submission and approval. Only the host
-    # may choose which application an approved logical app_id can launch.
-    plan.metadata.pop("desktop_app_targets", None)
-    opens = [
-        node
-        for node in plan.nodes
-        if (node.tool_id, node.action) == ("desktop_automation", "open_app")
-    ]
-    if not opens:
-        return
-    from app.application.computer_use import ComputerUseService
-    from app.desktop_automation.profiles import ProfileStoreUnavailable
+    # Never read the desktop registry for plans without a launch.
+    def load():
+        from app.application.computer_use import ComputerUseService
+        from app.desktop_automation.profiles import ProfileStoreUnavailable
 
-    original = (previous.metadata["plan"].get("metadata") or {}) if previous else {}
-    preserved = original.get("desktop_app_targets", {})
-    try:
-        profiles = {p["app_id"]: p for p in ComputerUseService().list_profiles()}
-    except ProfileStoreUnavailable:
-        # An unavailable registry cannot authorize a launch after it recovers.
-        profiles = {}
-    targets = {}
-    for node in opens:
-        app_id = node.params.get("app_id")
-        prior = preserved.get(node.node_id)
-        if prior and prior["app_id"] == app_id:
-            targets[node.node_id] = copy.deepcopy(prior)
-        else:
-            profile = profiles.get(app_id, {}) if isinstance(app_id, str) else {}
-            targets[node.node_id] = {
-                "app_id": app_id,
-                "mac_bundle_id": profile.get("mac_bundle_id", ""),
-            }
-    plan.metadata["desktop_app_targets"] = targets
+        original = (previous.metadata["plan"].get("metadata") or {}) if previous else {}
+        try:
+            profiles = {p["app_id"]: p for p in ComputerUseService().list_profiles()}
+        except ProfileStoreUnavailable:
+            profiles = {}
+        return original.get("desktop_app_targets", {}), profiles
+
+    freeze_launch_targets(plan.nodes, plan.metadata, load)
 
 
 def freeze_plan_contracts(plan: PlanGraph, context: dict[str, Any] | None = None) -> None:
     """Freeze registered outputs and original acceptance without granting authority."""
     _freeze_desktop_app_targets(plan)
     specs = _execution_specs(plan, context or {})
-    contracts = plan.metadata.setdefault("node_contracts", {})
-    if not isinstance(contracts, dict):
-        raise ValueError("node_contracts must be an object")
-    digests = {}
-    for node in plan.nodes:
-        spec = specs.get((node.tool_id, node.action))
-        if spec is not None:
-            digests[node.node_id] = spec.schema_digest
-        if node.node_id in contracts:
-            continue
-        contracts[node.node_id] = {
-            "goal_refs": [node.node_id],
-            "acceptance": [node.description or f"{node.tool_id}.{node.action}"],
-            "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
-        }
-    # This field is exclusively host-derived, even when model metadata included
-    # a value. Each action keeps its own digest when a graph uses several tools.
-    plan.metadata["tool_schema_digests"] = digests
+    plan.metadata["tool_schema_digests"] = freeze_execution_specs(
+        plan.nodes, specs, plan.metadata.setdefault("node_contracts", {})
+    )
 
 
 def freeze_revision_execution_contracts(previous: AgentRun, plan: PlanGraph) -> None:
@@ -93,64 +64,28 @@ def freeze_revision_execution_contracts(previous: AgentRun, plan: PlanGraph) -> 
     old_steps = {step.node_id: step for step in active_plan_steps(previous)}
     old_digests = (previous.metadata["plan"].get("metadata") or {}).get("tool_schema_digests") or {}
     approvals = set(plan.metadata.get("approval_required_node_ids") or [])
-    digests = {}
-    for node in plan.nodes:
-        old = old_steps.get(node.node_id)
-        completed = old is not None and old.status == "completed"
-        spec = specs.get((node.tool_id, node.action))
-        if completed and node.node_id in old_digests:
-            digests[node.node_id] = old_digests[node.node_id]
-        elif spec is not None:
-            digests[node.node_id] = spec.schema_digest
-        elif not completed:
-            raise ValueError("replacement capability contract is unavailable")
-        if completed:
-            continue
-        assert spec is not None
+
+    def apply(node, spec, approval_required):
         node.risk, node.idempotent = effective_execution_policy(
-            node.tool_id,
-            node.action,
-            node.params,
-            risk=spec.risk,
-            idempotent=spec.idempotent,
-            approval_required=node.node_id in approvals,
+            node.tool_id, node.action, node.params, risk=spec.risk,
+            idempotent=spec.idempotent, approval_required=approval_required,
         )
-    plan.metadata["tool_schema_digests"] = digests
+
+    plan.metadata["tool_schema_digests"] = freeze_execution_specs(
+        plan.nodes, specs, revision=(old_steps, old_digests, approvals, apply)
+    )
 
 
 def check_step_revision(repository: Any, run: AgentRun, step: AgentStep) -> None:
     """A stale in-process graph cannot open another tool effect after a SQL swap."""
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
-    current = repository.get(run.run_id)
-    if current is None:
-        # The existing direct StepExecution boundary admits a pristine first
-        # call by saving tool.started before execution. Never recreate a lost
-        # run that has already acquired progress or a revision history.
-        if (
-            not run.metadata.get("plan_revision")
-            and not run.tool_calls
-            and run.status in {"queued", "running"}
-            and all(
-                item.status == "pending" and not item.attempt_count and not item.started_at
-                for item in run.steps
-            )
-            and any(item.step_id == step.step_id for item in run.steps)
-        ):
-            return
-        raise WorkerLeaseLost("original run missing before tool admission")
-    if (
-        current.metadata.get("non_retryable")
-        and (current.metadata.get("recovery") or {}).get("state")
-        == "manual_reconciliation_required"
-    ):
-        raise WorkerLeaseLost("original effects require reconciliation before tool admission")
-    expected = (run.metadata.get("plan_revision") or {}).get("version", 0)
-    observed = (current.metadata.get("plan_revision") or {}).get("version", 0)
-    if expected != observed or step.step_id not in {
-        item.step_id for item in active_plan_steps(current, include_compensations=True)
-    }:
-        raise WorkerLeaseLost("plan revision superseded this tool admission")
+    reason = revision_start_denial(
+        run, step, lambda r: active_plan_steps(r, include_compensations=True),
+        repository.get(run.run_id),
+    )
+    if reason:
+        raise WorkerLeaseLost(reason)
 
 
 def local_dependency_block(
@@ -159,12 +94,10 @@ def local_dependency_block(
     """Guard declared shared-data/resource dependencies beside LangGraph's DAG."""
     from app.application.agent_orchestrator.plan_revision import failure_impact
 
-    failed = [item.node_id for item in active_plan_steps(run) if item.status == "failed"]
-    if not failed or step.node_id in failed:
+    scope = revision_failure_scope(active_plan_steps(run), plan, failure_impact, step.node_id)
+    if scope is None:
         return None
-    impact = failure_impact(plan, failed)
-    if step.node_id not in impact.affected_node_ids:
-        return None
+    _, impact = scope
     step.status = "skipped"
     step.error = "依赖的局部任务尚未恢复，当前节点未执行"
     run.add_event(
@@ -187,10 +120,10 @@ def record_local_failures(run: AgentRun, plan: PlanGraph) -> set[str]:
         failure_impact,
     )
 
-    failures = [step for step in active_plan_steps(run) if step.status == "failed"]
-    if not failures:
+    scope = revision_failure_scope(active_plan_steps(run), plan, failure_impact, None)
+    if scope is None:
         return set()
-    impact = failure_impact(plan, [step.node_id for step in failures])
+    failures, impact = scope
     results, preserved = classify_failures(run, failures)
     run.metadata["local_failure"] = {
         "protocol": "local_failure.v1",

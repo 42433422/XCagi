@@ -4,19 +4,11 @@
 use pyo3::prelude::*;
 
 #[cfg_attr(feature = "python", pyclass)]
+#[derive(Default)]
 pub struct DelimitedUtf8Probe {
     tail: [u8; 4],
     tail_len: usize,
     failed: bool,
-}
-impl Default for DelimitedUtf8Probe {
-    fn default() -> Self {
-        Self {
-            tail: [0; 4],
-            tail_len: 0,
-            failed: false,
-        }
-    }
 }
 
 impl DelimitedUtf8Probe {

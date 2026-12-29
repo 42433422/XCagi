@@ -224,7 +224,7 @@ impl Outcome {
                 continue;
             }
             if let Some(report) = row.get("verification")?.filter(View::is_object) {
-                if report.field("protocol")?.string() == Some("xcagi.result-verification.v1")
+                if report.field("protocol")?.string() == Some(crate::verification::PROTOCOL)
                     && report.no("accepted")?
                 {
                     if let Some(state) = row.get("execution_state")? {

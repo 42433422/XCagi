@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import xcagi_core as core
+
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
 if TYPE_CHECKING:
@@ -27,107 +29,14 @@ if TYPE_CHECKING:
 
 _PROTOCOL = "xcagi.agent-diagnostic-reproduction.v1"
 _SCOPE = "diagnostic_classification"
-_STATES = frozenset(
-    [
-        "queued",
-        "claimed",
-        "planning",
-        "running",
-        "retrying",
-        "submitted",
-        "accepted",
-        "waiting_user",
-        "waiting_input",
-        "waiting_approval",
-        "waiting_auth",
-        "paused",
-        "blocked",
-        "unknown",
-        "failed",
-        "timed_out",
-        "completed",
-        "succeeded",
-        "cancelled",
-        "rejected",
-        "pending",
-        "reserved",
-        "settled",
-    ]
-)
-_STAGES = frozenset(
-    [
-        "model",
-        "planning",
-        "planner",
-        "tool",
-        "business",
-        "persistence",
-        "database",
-        "storage",
-        "goal_verification",
-        "verification",
-        "quality_control",
-        "collaboration",
-        "handoff",
-        "delivery",
-        "runtime",
-    ]
-)
-_PUBLIC_CODES = frozenset(
-    [
-        "runtime_budget_exhausted",
-        "model_call_budget_exhausted",
-        "tool_call_budget_exhausted",
-        "tool_loop_detected",
-        "runtime_policy_blocked",
-        "permission_denied",
-        "invalid_params",
-        "context_window_exceeded",
-        "model_request_timeout",
-        "model_request_failed",
-        "model_response_invalid",
-        "llm_timeout",
-        "rate_limited",
-        "goal_verification_timeout",
-        "goal_verification_unavailable",
-        "goal_evidence_pending",
-        "goal_evidence_conflict",
-        "verification_source_unavailable",
-        "database_locked",
-        "sqlite_locked",
-        "database_unavailable",
-        "tool_timeout",
-        "delivery_unavailable",
-        "model_usage_unknown",
-        "business_outcome_unknown",
-        "outcome_unknown",
-        "worker_lease_expired",
-        "active_deadline_exceeded",
-        "verification_lease_expired",
-        "queue_overdue",
-        "progress_stalled",
-        "unclassified_failure",
-        "child_receipt_missing",
-        "run_queue_state_conflict",
-    ]
-)
-_CONTROL_CODES = _PUBLIC_CODES | {"goal_verification_required", "runtime_failed"}
-_LAYERS = frozenset(
-    [
-        "runtime",
-        "model",
-        "planning",
-        "tool",
-        "persistence",
-        "verification",
-        "collaboration",
-        "delivery",
-        "unknown",
-    ]
-)
+_CONTROL_CODES = core.DIAGNOSTIC_CODES | {
+    "goal_verification_required",
+    "goal_verification_invalid_gap",
+    "runtime_failed",
+}
 _KINDS = (
-    _PUBLIC_CODES
-    | {f"{layer}_failed" for layer in _LAYERS}
+    core.DIAGNOSTIC_CODES
+    | {f"{layer}_failed" for layer in core.DIAGNOSTIC_LAYERS}
     | {
         "lease_expired",
         "deadline_exceeded",
@@ -207,7 +116,7 @@ def task_history_evidence(
     item: dict[str, Any] = {
         "run_id": run.run_id,
         "attempt": attempt,
-        "run_status": _enum(run.status, _STATES),
+        "run_status": _enum(run.status, core.DIAGNOSTIC_STATES),
         "execution": None,
     }
     if (
@@ -222,7 +131,7 @@ def task_history_evidence(
         return item
     code = execution.last_error_code
     item["execution"] = {
-        "state": _enum(execution.state, _STATES),
+        "state": _enum(execution.state, core.DIAGNOSTIC_STATES),
         "execution_count": execution.execution_count,
         "recovery_count": execution.recovery_count,
         "heartbeat_at": execution.heartbeat_at,
@@ -240,7 +149,7 @@ def _model_states(runtime: dict[str, Any]) -> dict[str, Any]:
         "reconciliation_required": bool(runtime.get("model_reconciliation_required")),
         "request_states": sorted(
             {
-                _enum(request.get("state"), _STATES)
+                _enum(request.get("state"), core.DIAGNOSTIC_STATES)
                 for request in _dict(runtime.get("model_requests")).values()
                 if isinstance(request, dict)
             }
@@ -256,8 +165,8 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
     children += list(_dict(runtime.get("calls")).values())
     checks = {
         (
-            _enum(call.status, _STATES),
-            _enum(_dict(call.metadata.get("verification")).get("status"), _STATES),
+            _enum(call.status, core.DIAGNOSTIC_STATES),
+            _enum(_dict(call.metadata.get("verification")).get("status"), core.DIAGNOSTIC_STATES),
         )
         for call in run.tool_calls
     }
@@ -266,17 +175,23 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
         "stale_after_seconds": _number(stale_after_seconds),
         "missing_child_refs": sorted({_reference(value) for value in missing_child_refs}),
         "run": {
-            "status": _enum(run.status, _STATES),
+            "status": _enum(run.status, core.DIAGNOSTIC_STATES),
             "created_at": normalize_diagnostic_timestamp(run.created_at),
             "updated_at": normalize_diagnostic_timestamp(run.updated_at),
-            "failure_stage": _enum(metadata.get("runtime_failure_stage"), _STAGES),
+            "failure_stage": _enum(metadata.get("runtime_failure_stage"), core.DIAGNOSTIC_STAGES),
             "failure_kind": _code(metadata.get("runtime_failure_kind")),
             "goal_error_code": _code(
                 _dict(metadata.get("runtime_goal_verification")).get("error_code")
             ),
             "result": {
                 "ok": bool(result.get("ok")),
-                "execution_state": _enum(result.get("execution_state"), _STATES),
+                # Keep the original v1 encoding when the signal is absent.
+                **(
+                    {"model_reconciliation_required": True}
+                    if result.get("model_reconciliation_required")
+                    else {}
+                ),
+                "execution_state": _enum(result.get("execution_state"), core.DIAGNOSTIC_STATES),
                 "exit_status": _code(result.get("exit_status")),
                 "error_code": _code(result.get("error_code")),
             },
@@ -289,7 +204,7 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
             "codex": _model_states(_dict(metadata.get("codex_runtime"))),
             "child_states": sorted(
                 {
-                    _enum(str(child.get("status") or child.get("state")), _STATES)
+                    _enum(str(child.get("status") or child.get("state")), core.DIAGNOSTIC_STATES)
                     for child in children
                     if isinstance(child, dict)
                 }
@@ -305,7 +220,7 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
         "execution": None
         if execution is None
         else {
-            "state": _enum(execution.state, _STATES),
+            "state": _enum(execution.state, core.DIAGNOSTIC_STATES),
             **{
                 key: normalize_diagnostic_timestamp(getattr(execution, key, None))
                 for key in ("heartbeat_at", "lease_expires_at", "available_at", "updated_at")
@@ -361,12 +276,12 @@ def _restore(inputs):
 def _finding(value: dict[str, Any] | None) -> dict[str, Any] | None:
     if value is None:
         return None
-    if value["layer"] not in _LAYERS or value["kind"] not in _KINDS:
+    if value["layer"] not in core.DIAGNOSTIC_LAYERS or value["kind"] not in _KINDS:
         raise ValueError("diagnostic finding is outside the public schema")
     safe = {
         "layer": value["layer"],
         "kind": value["kind"],
-        "code": value["code"] if value["code"] in _PUBLIC_CODES else "unclassified_failure",
+        "code": value["code"] if value["code"] in core.DIAGNOSTIC_CODES else "unclassified_failure",
     }
     if "missing_child_refs" in value:
         safe["missing_child_refs"] = sorted(
@@ -524,7 +439,7 @@ def build_diagnostic_evidence(
         "task_id": _reference(context.get("task_id") or run.run_id),
         "scope_sha256": diagnostic_digest((tenant_id_of_run(run), run.user_id, mod_id_of_run(run))),
         "trace_id": ensure_run_trace(run, live=False)["trace_id"],
-        "run_status": _enum(run.status, _STATES),
+        "run_status": _enum(run.status, core.DIAGNOSTIC_STATES),
         **_finding(finding),
         "reported_code_sha256": diagnostic_digest(finding["code"]),
         "source_payload_sha256": payload_sha,
@@ -554,5 +469,5 @@ def build_diagnostic_evidence(
         }
         else "reported_failure",
     }
-    safe["execution"]["state"] = _enum(execution.state, _STATES) if execution is not None else None
+    safe["execution"]["state"] = _enum(execution.state, core.DIAGNOSTIC_STATES) if execution is not None else None
     return safe

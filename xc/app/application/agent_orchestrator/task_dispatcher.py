@@ -185,8 +185,7 @@ class AgentTaskDispatcher:
             lambda repository: AgentOrchestrator(repository=repository)
         )
         self._instance_id = f"task-dispatcher-{uuid.uuid4().hex}"
-        self._active: dict[str, _ActiveWorker] = {}
-        self._retired: dict[tuple[str, str, int], _ActiveWorker] = {}
+        self._active = core.WorkerSlots()
         self._active_lock = threading.RLock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -203,6 +202,11 @@ class AgentTaskDispatcher:
         self._feedback_status: dict[str, object] = {}
         self._feedback_started_at = 0.0
         self._feedback_completed_at = 0.0
+
+    @property
+    def _retired(self):
+        with self._active_lock:
+            return self._active.retired
 
     @property
     def instance_id(self) -> str:
@@ -236,7 +240,7 @@ class AgentTaskDispatcher:
         if coordinator is not None:
             coordinator.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._active_lock:
-            workers = [item.thread for item in (*self._active.values(), *self._retired.values())]
+            workers = [item.thread for item in self._active.workers()]
             workers.extend(
                 item.thread for item in self._outcome_workers.values() if item.thread is not None
             )
@@ -261,7 +265,7 @@ class AgentTaskDispatcher:
                     "owner_id": item.owner_id,
                     "execution_count": item.execution.execution_count,
                 }
-                for item in (*self._active.values(), *self._retired.values())
+                for item in self._active.workers()
             ]
             now = time.monotonic()
             recovery = {
@@ -321,7 +325,7 @@ class AgentTaskDispatcher:
 
     def _renewal_budget(self, *, failed: bool = False) -> float:
         with self._active_lock:
-            due = min((worker.next_heartbeat_at for worker in self._active.values()), default=None)
+            due = self._active.earliest()
         remaining = None if due is None else due - time.monotonic()
         return core.renewal_delay(self._poll_seconds, failed, remaining)
 
@@ -358,24 +362,16 @@ class AgentTaskDispatcher:
                 if self._stop.is_set():
                     # The claim remains fenced and recoverable; no worker ran.
                     break
-                previous = self._active.get(execution.run_id)
-                if previous is not None and previous.thread.is_alive():
-                    # A reclaimed lease does not terminate the previous Python thread.
-                    # Keep counting and joining it, but never renew its replaced claim.
-                    key = (execution.run_id, previous.owner_id, previous.execution.execution_count)
-                    self._retired[key] = previous
-                self._active[execution.run_id] = _ActiveWorker(
-                    execution=execution,
-                    owner_id=owner_id,
-                    thread=worker,
-                    next_heartbeat_at=time.monotonic() + self._heartbeat_seconds,
-                )
+                claim = (execution.run_id, owner_id, execution.execution_count)
+                item = _ActiveWorker(execution, owner_id, worker, time.monotonic() + self._heartbeat_seconds)
+                if not self._active.register(claim, item, self._max_workers):
+                    break
                 try:
                     # Publish and start under the same lock so stop() never
                     # observes a registered but unstarted thread.
                     worker.start()
                 except (RuntimeError, OSError):
-                    self._active.pop(execution.run_id, None)
+                    self._active.release(claim)
                     # Leave the original lease to the existing recovery policy.
                     logger.exception("agent task worker could not start for %s", execution.run_id)
                     break
@@ -736,24 +732,14 @@ class AgentTaskDispatcher:
 
     def _active_count(self) -> int:
         with self._active_lock:
-            return len(self._active) + len(self._retired)
+            return self._active.occupied()
 
     def _prune_and_heartbeat(self) -> None:
         now = time.monotonic()
         with self._active_lock:
-            for key, worker in list(self._retired.items()):
-                if not worker.thread.is_alive():
-                    self._retired.pop(key, None)
-            active = list(self._active.items())
-        for run_id, item in active:
-            if not item.thread.is_alive():
-                with self._active_lock:
-                    if self._active.get(run_id) is item:
-                        self._active.pop(run_id, None)
-                continue
-            if now < item.next_heartbeat_at:
-                continue
-            next_heartbeat_at = time.monotonic() + self._heartbeat_seconds
+            due = self._active.due(now)
+        for run_id, item in due:
+            started = time.monotonic()
             try:
                 renewed = self._execution_repo.heartbeat(
                     run_id,
@@ -764,12 +750,9 @@ class AgentTaskDispatcher:
             except _HEARTBEAT_ERRORS:
                 logger.warning("worker heartbeat unavailable for %s", run_id, exc_info=True)
                 renewed = False
-            if not renewed:
-                # A locked row is skipped, never treated as a renewed or transferable lease.
-                next_heartbeat_at = time.monotonic() + min(1.0, self._heartbeat_seconds / 2)
+            retry = None if renewed else time.monotonic()
             with self._active_lock:
-                if self._active.get(run_id) is item:
-                    item.next_heartbeat_at = next_heartbeat_at
+                self._active.heartbeat(run_id, item, started, self._heartbeat_seconds, retry)
 
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
         from contextlib import nullcontext
@@ -917,13 +900,7 @@ class AgentTaskDispatcher:
                         self._observe_settled(finished)
             finally:
                 with self._active_lock:
-                    self._retired.pop((execution.run_id, owner_id, execution.execution_count), None)
-                    current = self._active.get(execution.run_id)
-                    if current is not None and (
-                        current.owner_id,
-                        current.execution.execution_count,
-                    ) == (owner_id, execution.execution_count):
-                        self._active.pop(execution.run_id, None)
+                    self._active.release((execution.run_id, owner_id, execution.execution_count))
                 self._wake.set()
 
     def _finish_claim(

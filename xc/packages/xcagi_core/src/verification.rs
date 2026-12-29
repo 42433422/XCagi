@@ -1,6 +1,11 @@
 //! Codex FunctionCallOutputPayload.success is transport metadata. XCAGI also
 //! requires positive evidence for the exact scope, after host authentication.
+pub const PROTOCOL: &str = "xcagi.result-verification.v1";
+pub mod binding;
+pub mod capture;
+pub mod projection;
 pub mod recovery;
+pub mod verdict;
 use crate::{context::Meter, surface::Source};
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashSet, convert::Infallible};
@@ -183,7 +188,7 @@ pub fn surface_header<R: Report>(
     evidence: &R,
     source: &str,
 ) -> Result<bool, R::Error> {
-    Ok(report.text("protocol", "xcagi.result-verification.v1")?
+    Ok(report.text("protocol", PROTOCOL)?
         && report.text("status", "verified")?
         && report.yes("accepted")?
         && report.text("code", "result_verified")?
@@ -219,7 +224,7 @@ pub fn surface_policy<R: Report>(
         "browser_session"
     };
     if !(surface_header(report, check, &evidence, source)?
-        && contract.text("protocol", "xcagi.result-verification.v1")?
+        && contract.text("protocol", PROTOCOL)?
         && contract.no("read_only")?
         && output.yes("success")?
         && acceptance.no("business_effect_verified")?)
@@ -598,6 +603,10 @@ mod python {
         )
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::binding::register(m)?;
+        super::capture::register(m)?;
+        super::projection::register(m)?;
+        super::verdict::register(m)?;
         super::recovery::host::register(m)?;
         m.add_function(wrap_pyfunction!(readback_routes, m)?)?;
         m.add_function(wrap_pyfunction!(readback_policy, m)?)?;
@@ -631,7 +640,7 @@ fn admitted_or_control_only_is_not_completed() {
 #[test]
 fn document_origin_needs_fresh_independent_evidence() {
     use serde_json::json;
-    let protocol = "xcagi.result-verification.v1";
+    let protocol = PROTOCOL;
     let report =
         json!({"protocol":protocol,"status":"verified","accepted":true,"code":"result_verified"});
     let contract = json!({"protocol":protocol,"tool_id":"desktop_automation","action":"computer_execute",

@@ -11,6 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import employee_handler_receipt, employee_handlers_conflict, employee_local_actions
+
 from app.application.employee_runtime.agent_runner import run_agent_handler
 from app.application.employee_runtime.loader import (
     DIRECT_PYTHON_RUNTIME_MISSING_MSG,
@@ -77,9 +79,7 @@ def _get_section(config: dict[str, Any], key: str) -> dict[str, Any]:
 
 def _normalize_actions_cfg(config: dict[str, Any]) -> dict[str, Any]:
     actions_cfg = _get_section(config, "actions")
-    inner = (
-        actions_cfg.get("actions") if isinstance(actions_cfg.get("actions"), dict) else actions_cfg
-    )
+    inner = actions_cfg.get("actions")
     return inner if isinstance(inner, dict) else actions_cfg
 
 
@@ -248,13 +248,7 @@ def _action_direct_python_module(
     skill_manifest: dict[str, Any] | None = None,
     audit_runner: Any = None,
 ) -> dict[str, Any]:
-    direct_cfg = (
-        actions_cfg.get("direct_python")
-        if isinstance(actions_cfg.get("direct_python"), dict)
-        else {}
-    )
-    if not isinstance(direct_cfg, dict):
-        direct_cfg = {}
+    direct_cfg = _get_section(actions_cfg,"direct_python")
     module_name = str(direct_cfg.get("module") or "worker").strip() or "worker"
     payload = dict((reasoning or {}).get("input") or {})
     for key in ("file_path", "workspace_root", "user_request", "output_path"):
@@ -306,11 +300,7 @@ def _action_direct_python_module(
     if not pack_request and str(payload.get("handler") or "").strip() == "specialized":
         spec_out = _run_maybe_async(handle_specialized, employee_id, payload, ctx)
         if isinstance(spec_out, dict):
-            return {
-                "handler": "specialized",
-                "ok": bool(spec_out.get("ok", True)),
-                "output": spec_out,
-            }
+            return employee_handler_receipt(spec_out, None)
     from app.mod_sdk.manifest_employee_runtime import ManifestEmployeeRuntime
 
     runtime = getattr(run_fn, "__self__", None)
@@ -321,27 +311,7 @@ def _action_direct_python_module(
         out = _run_maybe_async(runtime.run_with_manifest, payload, ctx, skill_manifest)
     else:
         out = _run_maybe_async(run_fn, payload, ctx)
-    if isinstance(out, dict):
-        return {
-            "handler": "direct_python",
-            "ok": bool(out.get("ok", out.get("success", True))),
-            # The envelope is created by the host from the installed action
-            # contract. Never infer this flag from the employee's return value.
-            **(
-                {"read_only": True}
-                if direct_cfg.get("read_only") is True
-                and direct_cfg.get("execution_mode") == "deterministic"
-                and direct_cfg.get("module") == module_path.stem
-                else {}
-            ),
-            "output": out,
-            **(
-                {"output_path": str(out["output_path"])}
-                if isinstance(out.get("output_path"), str) and out.get("output_path")
-                else {}
-            ),
-        }
-    return {"handler": "direct_python", "ok": True, "output": out}
+    return employee_handler_receipt(out, (direct_cfg, module_path.stem))
 
 
 def _cognition_fhd(
@@ -353,9 +323,7 @@ def _cognition_fhd(
     defer_to_runtime: bool = False,
 ) -> dict[str, Any]:
     cog_cfg = _get_section(config, "cognition")
-    agent = cog_cfg.get("agent") if isinstance(cog_cfg.get("agent"), dict) else {}
-    if not isinstance(agent, dict):
-        agent = {}
+    agent = _get_section(cog_cfg, "agent")
     system_prompt = str(
         agent.get("system_prompt") or cog_cfg.get("system_prompt") or "你是智能员工助手。"
     )
@@ -368,9 +336,7 @@ def _cognition_fhd(
             "system_prompt": system_prompt,
             "skipped_cognition": True,
         }
-    model_cfg = agent.get("model") if isinstance(agent.get("model"), dict) else {}
-    if not isinstance(model_cfg, dict):
-        model_cfg = {}
+    model_cfg = _get_section(agent, "model")
     max_tokens = int(model_cfg.get("max_tokens") or 4000)
     user_payload = json.dumps({"task": task, "input": normalized}, ensure_ascii=False)[:12000]
     messages = [
@@ -407,9 +373,7 @@ def _cognition_fhd(
     }
 
 
-def _execution_handlers_conflict(handlers: list[str]) -> bool:
-    """One native Agent or distinct professional handlers, never duplicate execution."""
-    return ("agent" in handlers and handlers != ["agent"]) or handlers.count("direct_python") > 1
+_execution_handlers_conflict = employee_handlers_conflict
 
 
 def _actions_fhd(
@@ -432,35 +396,9 @@ def _actions_fhd(
 ) -> dict[str, Any]:
     actions_cfg = _normalize_actions_cfg(config)
     handlers = _handler_list(actions_cfg)
-    if _execution_handlers_conflict(handlers):
-        return {
-            "task": task,
-            "handlers": handlers,
-            "outputs": [
-                {
-                    "handler": "configuration",
-                    "ok": False,
-                    "error_code": "employee_runtime_handlers_unsupported",
-                    "error": "执行器配置包含重复执行或混合 Agent，未执行",
-                    "retryable": False,
-                    "execution": {"outcome": "not_executed", "committed": False},
-                }
-            ],
-            "summary": "unsupported execution handler configuration",
-        }
-    # A development operation already has an active tool call. Rebind it below
-    # before running its specialized primitive, even when its pack also has an agent.
-    raw_input = reasoning.get("input") if isinstance(reasoning, dict) else None
-    if (
-        not pack_request
-        and (
-            skill_id
-            or "agent" not in handlers
-            or "_development_contract" in (runtime_context or {})
-        )
-        and isinstance(raw_input, dict)
-        and str(raw_input.get("handler") or "").strip() == "specialized"
-    ):
+
+    def specialized():
+        raw_input = reasoning["input"]
         ws = str(workspace_root or os.getcwd())
         tool_owner = skill_id or employee_id
         spec_ctx = _build_enriched_ctx(tool_owner, ws)
@@ -486,98 +424,40 @@ def _actions_fhd(
                 "retryable": False,
                 "execution": {"outcome": "not_executed", "committed": False},
             }
-        return {
-            "task": task,
-            "handlers": ["specialized"],
-            "outputs": [
-                {
-                    "handler": "specialized",
-                    "ok": bool(spec_out.get("ok", True)) if isinstance(spec_out, dict) else True,
-                    "output": spec_out,
-                }
-            ],
-            "summary": "executed specialized handler",
-        }
-    if handlers == ["agent"]:
-        return {
-            "task": task,
-            "handlers": handlers,
-            "outputs": [
-                run_agent_handler(
-                    actions_cfg,
-                    reasoning,
-                    task,
-                    employee_id,
-                    workspace_root=workspace_root,
-                    tools=agent_tools,
-                    gate=agent_gate,
-                    runtime_context=runtime_context,
-                    on_event=on_event,
-                    settings=settings,
-                )
-            ],
-            "summary": "executed 1 handlers",
-        }
-    outputs: list[dict[str, Any]] = []
-    for handler in handlers:
-        if handler == "echo":
-            outputs.append({"handler": "echo", "output": reasoning.get("reasoning", "")})
-        elif handler == "direct_python":
-            if not pack_has_direct_python_runtime(pack_root):
-                outputs.append(
-                    {
-                        "handler": "direct_python",
-                        "ok": False,
-                        "error": DIRECT_PYTHON_RUNTIME_MISSING_MSG,
-                    }
-                )
-            else:
-                trust_error = direct_python_pack_trust_error(
-                    skill_owner_root or pack_root,
-                    verifier=lambda path: verify_direct_python_pack_trust(path, context=runtime_context),
-                )
-                from app.mod_sdk.data_key_audit import employee_audit_runner, is_audit_employee
+        return spec_out
 
-                audit_kwargs = (
-                    {"audit_runner": employee_audit_runner(dict(runtime_context or {}))}
-                    if is_audit_employee(employee_id) and not skill_id
-                    else {}
-                )
-                outputs.append(
-                    trust_error
-                    or _action_direct_python_module(
-                        pack_root,
-                        employee_id,
-                        actions_cfg,
-                        reasoning,
-                        task,
-                        workspace_root,
-                        **({"pack_request": True} if pack_request or skill_id else {}),
-                        **(
-                            {"skill_id": skill_id, "skill_manifest": skill_manifest}
-                            if skill_id
-                            else {}
-                        ),
-                        **audit_kwargs,
-                    )
-                )
-        elif handler == "llm_md":
-            outputs.append({"handler": "llm_md", "output": reasoning.get("reasoning", "")})
-        else:
-            outputs.append(
-                {
-                    "handler": handler,
-                    "ok": False,
-                    "retryable": False,
-                    "error": "unsupported handler in FHD local executor",
-                }
-            )
-    return {
-        "task": task,
-        "handlers": handlers,
-        "outputs": outputs,
-        "summary": f"executed {len(outputs)} handlers",
-    }
+    def agent():
+        return run_agent_handler(
+            actions_cfg, reasoning, task, employee_id, workspace_root=workspace_root,
+            tools=agent_tools, gate=agent_gate, runtime_context=runtime_context,
+            on_event=on_event, settings=settings,
+        )
+
+    def direct():
+        if not pack_has_direct_python_runtime(pack_root):
+            return {"handler": "direct_python", "ok": False, "error": DIRECT_PYTHON_RUNTIME_MISSING_MSG}
+        trust_error = direct_python_pack_trust_error(
+            skill_owner_root or pack_root,
+            verifier=lambda path: verify_direct_python_pack_trust(path, context=runtime_context),
+        )
+        from app.mod_sdk.data_key_audit import employee_audit_runner, is_audit_employee
+
+        options = {}
+        if is_audit_employee(employee_id) and not skill_id:
+            options["audit_runner"] = employee_audit_runner(dict(runtime_context or {}))
+        if pack_request or skill_id:
+            options["pack_request"] = True
+        if skill_id:
+            options.update(skill_id=skill_id, skill_manifest=skill_manifest)
+        return trust_error or _action_direct_python_module(
+            pack_root, employee_id, actions_cfg, reasoning, task, workspace_root, **options
+        )
+
+    return employee_local_actions(
+        task, handlers, reasoning,
+        (bool(pack_request), bool(skill_id), "_development_contract" in (runtime_context or {})),
+        (agent, specialized, direct),
+    )
 
 
 def _handlers_execution_ok(result: dict[str, Any]) -> bool:

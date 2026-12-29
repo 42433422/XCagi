@@ -1,5 +1,18 @@
 //! A validated plan has two orders. Schedule in declaration order, propagate
 //! failures once in topological order. No tool calls, payloads or leases live here.
+pub mod checkpoint;
+pub mod occurrence;
+pub mod routing;
+pub mod settlement;
+pub mod stream;
+#[cfg(feature = "python")]
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    occurrence::register(m)?;
+    checkpoint::register(m)?;
+    routing::register(m)?;
+    settlement::register(m)?;
+    stream::register(m)
+}
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -81,6 +94,19 @@ impl WorkflowSchedule {
     #[new]
     fn compile(nodes: Vec<Node>, order: Vec<usize>) -> Self {
         Self::new(nodes, order)
+    }
+
+    /// Only for validated parallel reader forests. Keep declaration order.
+    pub fn forest(&self) -> (Vec<&str>, HashMap<&str, Vec<&str>>) {
+        let mut roots = Vec::new();
+        let mut edges = HashMap::<&str, Vec<&str>>::new();
+        for (id, deps, _, _) in &self.nodes {
+            match deps.first() {
+                None => roots.push(id.as_str()),
+                Some(parent) => edges.entry(parent).or_default().push(id),
+            }
+        }
+        (roots, edges)
     }
 
     pub fn serial(&self) -> bool {

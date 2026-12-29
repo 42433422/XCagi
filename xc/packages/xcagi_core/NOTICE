@@ -189,6 +189,33 @@ XCAGI followed state/src/sqlite.rs and state/src/sqlite/busy_retry.rs for isolat
 readback and write acquisition, and core/src/codex_thread.rs for matching the original
 turn. XCAGI additionally checks ordered receipts, source revisions and the restart PID.
 
+Diagnostic precedence and clarification binding adapt app-server/src/thread_status.rs,
+core/src/state/turn.rs and core/src/session/mod.rs. Recovery compares
+core/src/agent/{child_config,control/legacy,control/residency}.rs.
+XCAGI retains its scoped worker leases, ancestor control checks and incident ledger.
+
+Worker ownership, employee dispatch, scheduled calls and event routing adapt
+designs from the same Apache-2.0 Codex revision, codex-rs/core/src/agent/
+{registry,control/delivery,control/target}.rs, tools/{registry,parallel}.rs,
+rollout_budget.rs and codex-rs/ext/queue/src/service.rs. XCAGI owns leases,
+employee permissions, Mod bindings and durable job identities.
+
+Revision control draws on the same Codex commit (Apache-2.0) in
+codex-rs/core/src/{responses_retry,rollout_budget,session/rollout_reconstruction,
+tools/handlers/plan,tools/registry,agent/control/runtime_context}.rs.
+XCAGI keeps its executable DAG, approval snapshots, progress receipts and
+SQL compare-and-swap. A checklist update does not authorize execution.
+
+Workflow routing, settlement and checkpoint recovery adapt completion and
+history selection from codex-rs/core/src/{agent/control/{completion,spawn},
+tools/parallel,session/rollout_reconstruction}.rs at the same Apache-2.0 revision.
+XCAGI retains plan approval, receipt and SQL reconciliation requirements.
+
+Verification adapts the original invocation and post-tool acceptance flow of
+codex-rs/core/src/tools/{registry,orchestrator}.rs and child completion in
+agent/control/completion.rs at that revision. XCAGI binds its own evidence,
+tenant, Mod and independent business readbacks.
+
 SQLite 3.55.0 (public domain). MIT dependencies of this integration:
 rusqlite 0.44.0 and libsqlite3-sys 0.41.0
 fallible-iterator-0.3.0 — Copyright (c) 2015 The rust-openssl-verify Developers

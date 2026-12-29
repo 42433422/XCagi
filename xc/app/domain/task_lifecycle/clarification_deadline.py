@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from xcagi_core import clarification_event, unexecuted_target
+from xcagi_core import clarification_event_step_id as clarification_event_step_id
+
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
 
@@ -12,28 +15,6 @@ def pending_question(run):
         return {}
     value = run.final_output.get("clarification")
     return value if isinstance(value, dict) else {}
-
-
-def clarification_event_step_id(event):
-    data = event.data if isinstance(event.data, dict) else {}
-    clarification = data.get("clarification")
-    return clarification.get("step_id") if isinstance(clarification, dict) else None
-
-
-def unexecuted_target(run, step_id):
-    step = next((s for s in run.steps if s.step_id == step_id), None)
-    if step is None or (step.tool_id, step.action, step.status) != (
-        "clarify",
-        "ask",
-        "waiting_user",
-    ):
-        return None
-    target = next((s for s in run.steps if s.node_id == step.params.get("target_node_id")), None)
-    if target is None or target.status != "pending" or target.attempt_count:
-        return None
-    if any(call.step_id in (target.step_id, step.step_id) for call in run.tool_calls):
-        return None
-    return step, target
 
 
 def input_wait_binding(run, step, target, event_id, deadline, tenant_id):
@@ -65,13 +46,7 @@ def input_deadline_elapsed(run, now, tenant_id):
         return None
     step, target = parts
     event, at = receipt.get("wait_event"), receipt.get("at")
-    if not isinstance(at, str) or not any(
-        e.event_id == event
-        and e.run_id == run.run_id
-        and e.event_type == "step.clarification_required"
-        and clarification_event_step_id(e) == step.step_id
-        for e in run.events
-    ):
+    if not isinstance(at, str) or clarification_event(run.events, step.step_id, run, receipt) is None:
         return None
     if receipt != step.output.get("input_deadline"):
         return None

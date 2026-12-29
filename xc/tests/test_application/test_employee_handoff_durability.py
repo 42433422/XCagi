@@ -1496,3 +1496,33 @@ def test_handoff_freezes_trusted_budget_on_original_and_child(handoff_env):
     assert parent.metadata["ai_cost_budget_units"] == 7
     assert child.metadata["ai_cost_budget_units"] == 7
     assert child.metadata["runtime_context"]["ai_cost_budget_units"] == 7
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_failed_reader_settles_before_independent_sibling_admission(handoff_env, monkeypatch, unknown):
+    assert _commit(handoff_env)["success"]
+    original = AgentToolExecutor.execute
+    calls = []
+
+    def execute(self, step, *, runtime_context):
+        employee = runtime_context["employee_id"]
+        calls.append(employee)
+        if employee == "employee-c":
+            result = {"success": False, "message": "independent child read failed", "retryable": False}
+            if unknown:
+                result["reconciliation_required"] = True
+            return result
+        return original(self, step, runtime_context=runtime_context)
+
+    monkeypatch.setattr(AgentToolExecutor, "execute", execute)
+    failed = {**handoff_env.body, "target": "employee-c", "idempotency_key": "read-c"}
+    sibling = {**handoff_env.body, "target": "employee-b", "idempotency_key": "read-b"}
+    receipt = _commit(handoff_env, body=failed)
+    assert not receipt["success"]
+    other = _commit(handoff_env, body=sibling)
+    assert other["success"] is (not unknown), other
+    if not unknown:
+        assert receipt["error_code"] == "handoff_child_failed"
+        assert other["child_run_id"] != receipt["child_run_id"]
+    assert _commit(handoff_env, body=failed) == receipt
+    assert calls == (["employee-c"] if unknown else ["employee-c", "employee-b"])

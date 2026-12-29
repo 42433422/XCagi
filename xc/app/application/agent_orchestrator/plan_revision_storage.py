@@ -10,7 +10,14 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import revision_calls
+from xcagi_core import (
+    revision_calls,
+    revision_fence,
+    revision_proposal,
+    revision_reserved,
+    revision_version,
+    selection_transition,
+)
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, LegacyTransitionError
@@ -18,14 +25,6 @@ from app.utils.path_io.json_records import canonical_digest
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.plan_revision import PlanRevision
-
-
-def revision_version(run: AgentRun) -> int:
-    state = run.metadata.get("plan_revision") or {}
-    value = state.get("version", 0)
-    if type(value) is not int or value < 0:
-        raise ValueError("invalid plan revision version")
-    return value
 
 
 def _operation(step: AgentStep) -> tuple[str, str, dict[str, Any]]:
@@ -260,24 +259,10 @@ def validate_revision_update(run: AgentRun, previous: AgentRun) -> None:
     )
     from app.application.workflow.workflow_types import plan_from_dict
 
-    state = run.metadata.get("plan_revision") or {}
-    old_history = (previous.metadata.get("plan_revision") or {}).get("history") or []
-    history = state.get("history") or []
-    if (
-        revision_version(run) != revision_version(previous) + 1
-        or len(history) != len(old_history) + 1
-        or history[:-1] != old_history
-    ):
-        raise ValueError("plan history must append exactly one sequential revision")
-    revision = PlanRevision.model_validate(history[-1].get("proposal"))
-    attempts = (previous.metadata.get("plan_revision") or {}).get("attempts") or []
-    proposal_digest = canonical_digest(revision.model_dump(mode="json"))
-    if not any(
-        row.get("base_version") == revision.base_version
-        and row.get("proposal_digest") == proposal_digest
-        for row in attempts
-    ):
-        raise ValueError("plan revision requires its original durable attempt reservation")
+    revision = PlanRevision.model_validate(revision_proposal(previous, run))
+    revision_reserved(
+        previous, revision.base_version, canonical_digest(revision.model_dump(mode="json"))
+    )
     selection = previous.metadata.get("plan_selection") or {}
     expected = prepare_plan_revision(
         previous, revision,
@@ -346,111 +331,6 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
     return expected == actual
 
 
-def _selection_record_valid(record: Any) -> bool:
-    if not isinstance(record, dict):
-        return False
-    history = record.get("history")
-    if (
-        record.get("schema") != "plan_selection.v1"
-        or record.get("phase") not in {"evaluating", "evaluated"}
-        or type(record.get("round")) is not int
-        or not 1 <= record["round"] <= 4
-        or not isinstance(history, list)
-        or len(history) != record["round"] - 1
-        or any(not isinstance(row, dict) for row in history)
-    ):
-        return False
-    return all(
-        row.get("round") == index + 1
-        and row.get("record_digest")
-        == canonical_digest({key: value for key, value in row.items() if key != "record_digest"})
-        for index, row in enumerate(
-            [*({**row, "history": history[:index]} for index, row in enumerate(history)), record]
-        )
-    )
-
-
-def _validate_selection_transition(previous: AgentRun, before: Any, after: Any) -> None:
-    if not _selection_record_valid(after) or (
-        before is not None and not _selection_record_valid(before)
-    ):
-        raise ValueError("selection record or original history digest changed")
-    if after.get("activated_version") is not None or after.get("plan_version") != revision_version(
-        previous
-    ):
-        raise ValueError("selection activation requires original revision publication")
-    if (
-        after["candidate_set"]["context_digest"] != after["context_digest"]
-        or canonical_digest(after["candidate_set"]) != after["candidate_set_digest"]
-    ):
-        raise ValueError("selection candidate set does not match its frozen context")
-    if after["phase"] == "evaluating":
-        history = (
-            [*before["history"], {key: value for key, value in before.items() if key != "history"}]
-            if before is not None
-            else []
-        )
-        if (
-            after["history"] != history
-            or after["round"] != (before["round"] + 1 if before is not None else 1)
-            or after.get("selected_candidate_id") is not None
-            or after.get("decision")
-            != {
-                "status": "UNKNOWN",
-                "reason": "evaluation_in_progress",
-                "selected_candidate_id": None,
-            }
-            or after.get("decision_id")
-            != canonical_digest(
-                {
-                    "run_id": previous.run_id,
-                    "context_digest": after["context_digest"],
-                    "candidate_set_digest": after["candidate_set_digest"],
-                    "round": after["round"],
-                    "policy": after["policy"],
-                }
-            )
-        ):
-            raise ValueError("selection must reserve one next round with complete original history")
-        return
-    if (
-        before is None
-        or before["phase"] != "evaluating"
-        or any(
-            before.get(key) != after.get(key)
-            for key in (
-                "decision_id",
-                "round",
-                "context_digest",
-                "candidate_set_digest",
-                "candidate_set",
-                "plan_version",
-                "created_at",
-                "history",
-            )
-        )
-    ):
-        raise ValueError("selection may settle only its original pending round once")
-    dynamic = {"budget_units", "deadline_ms"}
-    if {key: value for key, value in after["policy"].items() if key not in dynamic} != {
-        key: value for key, value in before["policy"].items() if key not in dynamic
-    } or any(
-        type(after["policy"].get(key)) is not int
-        or not 0 <= after["policy"][key] <= before["policy"][key]
-        for key in dynamic
-    ):
-        raise ValueError("selection settlement cannot replace host policy or enlarge its budget")
-    decision, selected = after["decision"], after.get("selected_candidate_id")
-    if (
-        decision.get("status")
-        not in {"OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"}
-        or decision.get("selected_candidate_id") != selected
-    ):
-        raise ValueError("selection result does not match its recorded decision")
-    if (decision["status"] in {"OPTIMAL", "FEASIBLE"}) != bool(selected):
-        raise ValueError("unknown or rejected selection cannot record a winner")
-
-
 def _protect_selection_evidence(
     run: AgentRun, previous: AgentRun, *, allow_cas: bool, allow_revision: bool
 ) -> None:
@@ -484,18 +364,7 @@ def _protect_selection_evidence(
             raise ValueError("selection events must accompany a reserved or settled evaluation")
         return  # The original SQL revision reconstruction validates activation exactly.
     try:
-        _validate_selection_transition(previous, before, after)
-        assert after is not None
-        summary = {
-            "decision_id": after["decision_id"],
-            "candidate_set_digest": after["candidate_set_digest"],
-            "status": after["decision"]["status"],
-            "selected_candidate_id": after.get("selected_candidate_id"),
-        }
-        if len(added) != 1 or any(
-            added[0].data.get(key) != value for key, value in summary.items()
-        ):
-            raise ValueError("selection evidence requires its original evaluation event")
+        selection_transition(previous, before, after, canonical_digest, added)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("invalid selection evidence transition") from exc
 
@@ -514,31 +383,16 @@ def preserve_revision_evidence(
     _protect_selection_evidence(run, previous, allow_cas=allow_cas, allow_revision=allow_revision)
     old_state = previous.metadata.get("plan_revision") or {}
     state = run.metadata.get("plan_revision") or {}
-    old_version, version = revision_version(previous), revision_version(run)
     if allow_revision:
         validate_revision_update(run, previous)
         return
-    if version > old_version:
-        raise ValueError("plan revision requires the original atomic publication CAS")
-    original_calls = {call.call_id: call for call in previous.tool_calls}
-    admitting_call = any(
-        call.status == "running" and call.call_id not in original_calls for call in run.tool_calls
-    )
-    if admitting_call and (old_state or state):
-        from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    if not (old_state or state):
+        return
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
-        if version < old_version:
-            # StepExecution saves its new call before invoking the executor. A
-            # stale save must abort admission, not silently discard the call and
-            # leave its detached Python reference free to execute old work.
-            raise WorkerLeaseLost("plan revision superseded this tool admission")
-        if (
-            previous.metadata.get("non_retryable")
-            and (previous.metadata.get("recovery") or {}).get("state")
-            == "manual_reconciliation_required"
-        ):
-            raise WorkerLeaseLost("original effects require reconciliation before tool admission")
-    if version < old_version:
+    version, restore, changed = revision_fence(previous, run, allow_cas, WorkerLeaseLost)
+    if version is not None:
+        original_calls = {call.call_id: call for call in previous.tool_calls}
         incoming = list(run.tool_calls)
         run.__dict__.update(copy.deepcopy(previous.__dict__))
         for call in incoming:
@@ -573,23 +427,9 @@ def preserve_revision_evidence(
                 run.status = "blocked"
                 run.error = "superseded plan receipt requires reconciliation"
         return
-    if not (old_state or state):
-        return
-    for key in ("history", "superseded_step_ids", "business_operation_step_ids"):
-        if state.get(key, []) != old_state.get(key, []):
-            raise ValueError("active revision history and execution fence are immutable")
-    old_attempts, attempts = old_state.get("attempts") or [], state.get("attempts") or []
-    if attempts[: len(old_attempts)] != old_attempts:
-        if allow_cas:
-            raise ValueError("original revision attempts cannot be removed or edited")
-        state["attempts"] = copy.deepcopy(old_attempts)
-    elif attempts != old_attempts and not allow_cas:
-        raise ValueError("re-decomposition attempts require the original snapshot CAS")
-    if old_state.get("limits") is not None and state.get("limits") != old_state["limits"]:
-        if allow_cas:
-            raise ValueError("original revision limits cannot change")
-        state["limits"] = copy.deepcopy(old_state["limits"])
-    if run.metadata.get("plan") != previous.metadata.get("plan"):
+    for key in restore:
+        state[key] = copy.deepcopy(old_state[key])
+    if changed:
         if not _verified_input_progress(run, previous):
             raise ValueError(
                 "active plan can only change in an atomic revision or verified input resolution"

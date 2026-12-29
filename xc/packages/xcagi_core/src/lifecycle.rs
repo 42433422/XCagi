@@ -5,6 +5,9 @@ use crate::{
     ITEM_ENDS, TURN_ENDS,
 };
 
+mod control;
+pub use control::*;
+
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";
 pub const METHODS: [&str; 4] = [
     "turn/started",
@@ -379,10 +382,7 @@ pub fn retry_error<R: crate::dimensions::RunData, I: crate::history::Index<R, R,
     const CHANGED: &str = "续跑不能更改原任务或计划";
     const RESET: &str = "续跑不能重置已完成步骤的回执";
     let status = previous.attr("status")?;
-    status.hash_check()?;
-    if !matches!(status.string(), Some("failed" | "blocked"))
-        || !run.attr("status")?.equals("queued")?
-    {
+    if !retryable_run(&status)? || !run.attr("status")?.equals("queued")? {
         return Ok("任务状态不允许安全续跑".into());
     }
     for original in [previous, run] {
@@ -530,6 +530,69 @@ mod python {
     use pyo3::{intern, prelude::*, types::PyDict};
 
     type Obj<'py> = Bound<'py, PyAny>;
+    #[pyfunction(signature=(command,action,command_id=None))]
+    fn matches_control<'py>(
+        command: &Obj<'py>,
+        action: &str,
+        command_id: Option<&Obj<'py>>,
+    ) -> PyResult<bool> {
+        if command.is_none() {
+            return Ok(false);
+        }
+        if let Some(expected) = command_id {
+            if !command
+                .getattr(intern!(command.py(), "command_id"))?
+                .eq(expected)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(command
+            .getattr(intern!(command.py(), "action"))?
+            .eq(action)?
+            && active_control(command)?)
+    }
+    #[pyfunction]
+    fn control_phase<'py>(run: &Obj<'py>, command: &Obj<'py>) -> PyResult<&'static str> {
+        command_phase(run, command)
+    }
+    #[pyfunction]
+    fn control_result<'py>(
+        run: &Obj<'py>,
+        command: &Obj<'py>,
+    ) -> PyResult<(Option<&'static str>, bool)> {
+        command_result(run, command)
+    }
+    #[pyfunction]
+    fn restore_cancellation(root: &str, saved: &Obj<'_>, depth: usize) -> PyResult<CancelPath> {
+        restore_cancel(root, saved, depth)?.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("subtask_cancel_progress_invalid")
+        })
+    }
+    #[pyfunction]
+    fn restart_allowed<'py>(run: &Obj<'py>, retry: bool, blocked: &Obj<'py>) -> PyResult<bool> {
+        restart(run, retry, || blocked.call1((run,))?.is_truthy())?
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn rewind_continuation<'py>(run: &Obj<'py>, now: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
+        let py = run.py();
+        rewind(
+            run,
+            |step| {
+                step.setattr(intern!(py, "status"), intern!(py, "pending"))?;
+                step.setattr(intern!(py, "error"), "")?;
+                step.setattr(intern!(py, "output"), PyDict::new(py))
+            },
+            |call| {
+                let at = now.call0()?;
+                call.setattr(intern!(py, "status"), intern!(py, "failed"))?;
+                call.setattr(intern!(py, "error"), intern!(py, "worker_lease_expired"))?;
+                call.setattr(intern!(py, "finished_at"), at)
+            },
+        )
+    }
     #[pyfunction]
     fn safe_retry_error<'py>(
         run: &Obj<'py>,
@@ -725,7 +788,14 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(control_phase, m)?)?;
+        m.add_function(wrap_pyfunction!(control_result, m)?)?;
+        m.add_function(wrap_pyfunction!(matches_control, m)?)?;
+        m.add_function(wrap_pyfunction!(restore_cancellation, m)?)?;
+        m.add_function(wrap_pyfunction!(restart_allowed, m)?)?;
+        m.add_function(wrap_pyfunction!(rewind_continuation, m)?)?;
         m.add_function(wrap_pyfunction!(safe_retry_error, m)?)?;
+
         m.add_function(wrap_pyfunction!(cancellation_cursor, m)?)?;
         m.add_function(wrap_pyfunction!(valid_identity, m)?)?;
         m.add("LIFECYCLE_PROTOCOL", PROTOCOL)?;

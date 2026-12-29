@@ -18,11 +18,18 @@ from __future__ import annotations
 
 import copy
 import logging
-import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable
 
-from xcagi_core import queue_release, stale_checkpoint, stale_handoff, stale_interruption
+from xcagi_core import (
+    queue_release,
+    stale_approval,
+    stale_checkpoint,
+    stale_delivery,
+    stale_interruption,
+    stale_ownership,
+    stale_parked,
+)
 
 from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict, utc_now_iso
 from app.application.agent_orchestrator.stale_handoff_authority import (
@@ -38,6 +45,7 @@ from app.application.agent_orchestrator.stale_handoff_authority import (
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.agent_runtime.verification_schedule import invalid_startup_checkpoint
 from app.domain.task_lifecycle.adapters import LEASED_STATES
+from app.utils.deployment import env_flag
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -71,11 +79,6 @@ def _stale_cutoff(now: str, stale_after_seconds: float) -> str:
     return (parsed - timedelta(seconds=window)).isoformat()
 
 
-def _desktop_single_process() -> bool:
-    raw = os.environ.get("XCAGI_DESKTOP_MODE", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
 def _remember_queue_recovery(db: Any, execution: Any, target: str, now: str) -> None:
     from app.domain.task_lifecycle.control import SessionBook, record_queue_event
 
@@ -84,114 +87,46 @@ def _remember_queue_recovery(db: Any, execution: Any, target: str, now: str) -> 
     )
 
 
-def _awaiting_employee_receipt(payload: dict, now: datetime) -> bool:
-    metadata = payload.get("metadata") or {}
-    request = metadata.get("task_request") or {}
-    if not (
-        metadata.get("admin_employee_key")
-        and metadata.get("non_retryable")
-        and isinstance(request, dict)
-        and (request.get("tool_id"), request.get("action")) == ("employee", "execute")
-    ):
-        return False
-    stored = (payload.get("final_output") or {}).get("admin_employee_receipt")
-    if isinstance(stored, dict):
-        # A delegated callback already returned. Its receipt reader owns exact
-        # child/authorization checks independently of the synchronous deadline.
-        child_id = metadata.get("admin_employee_child_run_id")
-        return bool(child_id and stored.get("agent_run_id") == child_id)
-    deadline = _parse_timestamp(metadata.get("admin_employee_receipt_deadline"))
-    return deadline is not None and now < deadline
-
-
 def _parked_xiaox_parent(payload: dict[str, Any], execution: Any) -> bool:
-    """Recognize an unleased original parent waiting on its durable child ledger."""
     from app.application.agent_orchestrator.task_models import task_from_run
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.receipt_projection import projection_allowed
 
-    if (
-        execution is None
-        or execution.state not in {"waiting_approval", "waiting_input", "waiting_auth"}
-        or execution.lease_owner
-        or execution.lease_expires_at
-        or execution.heartbeat_at
-        or execution.finished_at
-        or execution.last_error_code == "needs_verification"
-    ):
-        return False
-    run = agent_run_from_dict(payload)
-    task = task_from_run(run)
-    binding = run.metadata.get("xiaox_runtime") or {}
-    result = run.final_output.get("xiaox_result") or {}
-    if (
-        (execution.run_id, execution.user_id, execution.task_id, execution.tenant_id or "")
-        != (run.run_id, run.user_id, task.task_id, task.tenant_id)
-        or run.intent != "xiaox.runtime"
-        or not projection_allowed(run)
-        or binding.get("coordinator_active") is not False
-        or run.metadata.get("non_retryable")
-        or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-        or result.get("reconciliation_required")
-        or result.get("execution_state") not in {"running", "waiting_user"}
-        or result.get("exit_status") not in {"running", "waiting_user", "continuation_pending"}
-    ):
-        return False
-    try:
-        XiaoxBindingStore._validate_goal(run, binding)
-    except XiaoxBindingError:
-        return False
-    return True
+    def load():
+        run = agent_run_from_dict(payload)
+        return run, task_from_run(run)
+
+    def validate(run, binding):
+        try:
+            XiaoxBindingStore._validate_goal(run, binding)
+        except XiaoxBindingError:
+            return False
+        return True
+
+    return stale_parked(execution, load, projection_allowed, validate)
 
 
 def _approved_unsubmitted_step(db: Any, run: AgentRun) -> str:
     """Recognize a committed queue approval that never reached its tool."""
     from app.application.agent_orchestrator.approval_grant import _params_hash
+    from app.application.workflow.workflow_types import plan_fingerprint, plan_from_dict
     from app.db.models.agent_approval import AgentApprovalConsumption
 
-    dispatch = run.metadata.get("dispatch")
-    receipt = run.metadata.get("approval_receipt")
-    if not isinstance(dispatch, dict) or not isinstance(receipt, dict):
-        return ""
-    step_id = dispatch.get("approved_step_id")
-    step = next((step for step in run.steps if step.step_id == step_id), None)
-    if (
-        step is None
-        or step.status != "pending"
-        or step.output
-        or step.started_at
-        or step.attempt_count
-        or any(call.step_id == step_id for call in run.tool_calls)
-        or (receipt.get("step_id"), receipt.get("tool_id"), receipt.get("action"))
-        != (step_id, step.tool_id, step.action)
-        or receipt.get("params_sha256") != _params_hash(step)
-    ):
-        return ""
-    if receipt.get("queue_approval") == "workspace_claim":
-        from app.application.workflow.workflow_types import plan_fingerprint, plan_from_dict
-
-        plan = plan_from_dict(run.metadata.get("plan"))
-        return (
-            str(step_id)
-            if (
-                receipt.get("approval_request_id")
-                and receipt.get("approved_by")
-                and (step.tool_id, step.action) == ("elt_import", "execute")
-                and plan is not None
-                and plan.metadata.get("durable_elt_batch") is True
-                and receipt.get("plan_sha256") == plan_fingerprint(plan)
-            )
-            else ""
-        )
-    grant_id = receipt.get("grant_id")
-    if not isinstance(grant_id, str) or not grant_id or receipt.get("approved_by") != run.user_id:
-        return ""
-    consumed = db.get(AgentApprovalConsumption, grant_id)
-    return (
-        str(step_id)
-        if consumed and (consumed.run_id, consumed.step_id) == (run.run_id, step_id)
-        else ""
+    return stale_approval(
+        run,
+        _params_hash,
+        plan_from_dict,
+        plan_fingerprint,
+        lambda grant: db.get(AgentApprovalConsumption, grant),
     )
+
+
+def _fence_run(db: Any, record: Any) -> bool:
+    """Lock only the observed payload, for both the interrupted run and each ancestor."""
+    from app.db.models.agent import AgentRunRecord
+
+    query = db.query(AgentRunRecord).filter_by(run_id=record.run_id, payload_json=record.payload_json)
+    return query.update({AgentRunRecord.status: record.status}, synchronize_session=False) == 1
 
 
 def _owns_current_task(
@@ -212,76 +147,43 @@ def _owns_current_task(
         .one_or_none()
     )
     target = observed.active_run_id if observed is not None else run.run_id
-    live_states = {"planning", "queued", "running", "retrying", "waiting_user"}
-    if allow_parked:
-        live_states.add("blocked")
-    seen: set[str] = set()
-    child = run
-    for _ in range(16):
-        command = (
+
+    def latest_command(run_id):
+        return (
             db.query(AgentTaskCommandRecord)
-            .filter_by(run_id=child.run_id)
+            .filter_by(run_id=run_id)
             .order_by(
                 AgentTaskCommandRecord.created_at.desc(), AgentTaskCommandRecord.command_id.desc()
             )
             .first()
         )
-        # A verified completed handoff can be the historical middle employee of
-        # a later signed handoff. It supplies ancestry only, never admission of
-        # its own execution or of a terminal active Task.
-        completed_ancestor = (
-            child.run_id != run.run_id
-            and child.run_id != target
-            and child.status == "completed"
-            and _declares_handoff(child.metadata)
-            and bool(child.steps)
-            and all(step.status in {"completed", "skipped"} for step in child.steps)
-            and not unresolved_effects(db, child)
-        )
-        if child.run_id in seen or not stale_handoff(child, command, live_states, completed_ancestor):
-            return False
-        seen.add(child.run_id)
-        if child.run_id == target:
-            # Follow the ordinary repository's run -> Task lock order. A new
-            # attempt admitted while ancestors were read invalidates this chain.
-            current = repository._lock_task_record(db, task) if fence else observed
-            return (
-                current is not None
-                and current.active_run_id == child.run_id
-                and current.attempt == task_from_run(child).attempt
-                and current.status in live_states
-            )
-        context = child.metadata.get("runtime_context") or {}
-        child_task = task_context_of(child)
-        parent_id = str(context.get("parent_run_id") or "")
+
+    def parent(child, parent_id):
         scope = _result_scope(child)
-        if (
-            not parent_id
-            or scope is None
-            or child_task.get("parent_run_id") != parent_id
-            or child_task.get("task_id") != task.task_id
-            or context.get("task_id") != task.task_id
-            or context.get("parent_task_id") != task.task_id
-        ):
-            return False
+        if scope is None:
+            return None
         record = (
             db.query(AgentRunRecord).filter_by(run_id=parent_id).populate_existing().one_or_none()
         )
-        if record is None:
-            return False
-        raw = record.payload_json
-        if fence and (
-            db.query(AgentRunRecord)
-            .filter_by(run_id=parent_id, payload_json=raw)
-            .update({AgentRunRecord.status: record.status}, synchronize_session=False)
-            != 1
-        ):
-            return False
-        parent = agent_run_from_dict(_load_payload(raw))
-        if not _matches_recovery_parent(parent, child, task.task_id, scope):
-            return False
-        child = parent
-    return False
+        if record is None or (fence and not _fence_run(db, record)):
+            return None
+        ancestor = agent_run_from_dict(_load_payload(record.payload_json))
+        return ancestor if _matches_recovery_parent(ancestor, child, task.task_id, scope) else None
+
+    # The Rust walk calls the Task lock only after fencing every ancestor.
+    return stale_ownership(
+        run,
+        task.task_id,
+        target,
+        allow_parked,
+        latest_command,
+        _declares_handoff,
+        lambda child: unresolved_effects(db, child),
+        lambda: repository._lock_task_record(db, task) if fence else observed,
+        task_from_run,
+        task_context_of,
+        parent,
+    )
 
 
 def _checkpoint_recovery_steps(
@@ -428,7 +330,7 @@ def validate_checkpoint_recovery(
             task.tenant_id,
         ) or execution.state not in _DISPATCHABLE_STATES:
             raise ValueError("启动检查点恢复的原队列身份或状态已变化")
-        if not _fence_recovery(db, previous.run_id, execution, now, desktop=_desktop_single_process()):
+        if not _fence_recovery(db, previous.run_id, execution, now, desktop=env_flag("XCAGI_DESKTOP_MODE")):
             raise ValueError("启动检查点恢复不能覆盖有效或已变化的执行租约")
     proof = _checkpoint_recovery_steps(
         db,
@@ -482,7 +384,7 @@ def collect_startup_handoff_witnesses(
     # Only the desktop scan owns rows strictly predating process startup.
     eligible_age = (
         AgentRunRecord.updated_at < cutoff
-        if _desktop_single_process()
+        if env_flag("XCAGI_DESKTOP_MODE")
         else AgentRunRecord.updated_at <= _stale_cutoff(cutoff, DEFAULT_STALE_AFTER_SECONDS)
     )
     observed: dict[str, str] = {}
@@ -564,7 +466,7 @@ def reconcile_stale_running_runs(
 
     current = str(now or utc_now_iso())
     current_time = _parse_timestamp(current) or datetime.now(UTC)
-    desktop = _desktop_single_process()
+    desktop = env_flag("XCAGI_DESKTOP_MODE")
     filters = [AgentRunRecord.status.in_(IN_FLIGHT_RUN_STATUSES)]
     if not desktop:
         filters.append(AgentRunRecord.updated_at <= _stale_cutoff(current, stale_after_seconds))
@@ -641,7 +543,7 @@ def reconcile_stale_running_runs(
                     deferred_handoffs[record.run_id] = retry_handoff[1]
                 # 服务端租约仍有效：交由既有重认领机制处理，启动对账不越权改写。
                 continue
-            if execution is None and _awaiting_employee_receipt(payload, current_time):
+            if execution is None and stale_delivery(payload, current_time, _parse_timestamp):
                 # A second process can start while the original caller or child
                 # still owns its delivery. No background execution was published.
                 continue
@@ -655,15 +557,7 @@ def reconcile_stale_running_runs(
                 db, record.run_id, execution, current, desktop=desktop and retry_handoff is None
             ):
                 continue
-            if (
-                db.query(AgentRunRecord)
-                .filter(
-                    AgentRunRecord.run_id == record.run_id,
-                    AgentRunRecord.payload_json == record.payload_json,
-                )
-                .update({AgentRunRecord.status: record.status}, synchronize_session=False)
-                != 1
-            ):
+            if not _fence_run(db, record):
                 continue
             # Under the parent or SQLite writer lock, leave any concurrently
             # inserted queue to its own recovery.

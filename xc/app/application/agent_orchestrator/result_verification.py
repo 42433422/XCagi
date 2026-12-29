@@ -17,7 +17,15 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
-from xcagi_core import preview_proof, readback_policy, receipt_retention, verification_totals
+from xcagi_core import (
+    VERIFICATION_PROTOCOL as PROTOCOL,
+)
+from xcagi_core import (
+    preview_proof,
+    receipt_retention,
+    verification_binding,
+    verification_totals,
+)
 
 from app.application.agent_orchestrator.artifact_attachment import (
     _declared_files,
@@ -34,33 +42,20 @@ from app.application.agent_orchestrator.run_models import (
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, execution_tool_identity
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 from app.domain.task_lifecycle.results import (
+    StepOutputs,
     execution_result_envelopes,
     execution_result_error,
-    execution_result_outcome_unknown,
     execution_result_pending_state,
-    verification_supports_business_completion,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
-PROTOCOL = "xcagi.result-verification.v1"
 ACCEPTED_STATUSES = frozenset({"verified", "not_required"})
 
 
 def _scope(run: AgentRun, context: dict[str, Any]) -> dict[str, str]:
-    original = run.metadata.get("runtime_context") or {}
-    task = run.metadata.get("task_context") or {}
-    binding = context.get("_mod_authorization") or {}
-    return {
-        "run_id": run.run_id,
-        "owner_id": run.user_id,
-        "tenant_id": str(context.get("tenant_id") or task.get("tenant_id") or ""),
-        "actor_id": str(context.get("actor_id") or context.get("user_id") or run.user_id),
-        "mod_id": str(
-            binding.get("mod_id") or context.get("mod_id") or context.get("active_mod_id") or ""
-        ),
-        "task_id": str(task.get("task_id") or original.get("task_id") or run.run_id),
-        "credential_scope_sha256": canonical_hash(context.get("_credential_authorization") or {}),
-    }
+    from xcagi_core import verification_contract_scope
+
+    return verification_contract_scope(run, context, canonical_hash)
 
 
 def freeze_verification_contract(
@@ -71,6 +66,8 @@ def freeze_verification_contract(
     context: dict[str, Any],
 ) -> dict[str, Any]:
     """Called by the host before dispatch, never from tool/model JSON."""
+    from xcagi_core import readback_routes, verification_capture
+
     contract = {
         "protocol": PROTOCOL,
         "scope": _scope(run, context),
@@ -83,47 +80,33 @@ def freeze_verification_contract(
         "input_sha256": canonical_hash(call.params),
         "tool_version": str(spec.version) if spec else "",
         "read_only": bool(spec and spec.is_read_only_call(call.params)),
-        # Only the registered host contract may waive factual readback. A
-        # caller's output/params never decide whether their claims need proof.
-        "result_semantics": (
-            "control"
-            if step.action == "browser_wait_for"
-            else (spec.policy.get("result_semantics", "control") if spec else "control")
-        ),
-        "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
     }
-    if (step.tool_id, step.action) == ("reports", "export"):
+    declared = (step.tool_id, step.action)
+    capture, contract["result_semantics"] = verification_capture(declared, spec)
+    contract["output_schema"] = copy.deepcopy(spec.output_schema) if spec else {}
+    if capture == "report":
         from app.application.agent_orchestrator.verification_reports import capture_report_baseline
 
         contract["report_baseline"] = capture_report_baseline(run, step, context)
-    if step.tool_id == "sales":
-        from app.application.agent_orchestrator.verification_transactions import (
-            SALES_ACTIONS,
-            capture_sales_baseline,
-        )
+    elif capture in {"sales", "purchase"}:
+        from app.application.agent_orchestrator import verification_transactions as ledger
 
-        if step.action in SALES_ACTIONS:
-            contract["authority_baseline"] = capture_sales_baseline(step, context)
-    if (step.tool_id, step.action) == ("finance", "delete_transaction"):
+        if capture == "sales" and step.action in ledger.SALES_ACTIONS:
+            contract["authority_baseline"] = ledger.capture_sales_baseline(step, context)
+        elif capture == "purchase" and step.action in ledger.PURCHASE_ACTIONS:
+            contract["authority_baseline"] = ledger.capture_purchase_baseline(run, step, context)
+    elif capture == "finance":
         from app.application.agent_orchestrator.verification_finance import (
             capture_finance_deletion_baseline,
         )
 
         contract["authority_baseline"] = capture_finance_deletion_baseline(step, context)
-    if (step.tool_id, step.action) == ("kellai", "send"):
+    elif capture == "delivery":
         from app.application.agent_orchestrator.verification_kellai import (
             delivery_verification_contract,
         )
 
         contract.update(delivery_verification_contract(run))
-    if step.tool_id == "purchase":
-        from app.application.agent_orchestrator.verification_transactions import (
-            PURCHASE_ACTIONS,
-            capture_purchase_baseline,
-        )
-
-        if step.action in PURCHASE_ACTIONS:
-            contract["authority_baseline"] = capture_purchase_baseline(run, step, context)
     from app.application.agent_orchestrator.verification_surface import (
         capture_surface_acceptance,
         supports_surface_verification,
@@ -131,7 +114,7 @@ def freeze_verification_contract(
 
     if supports_surface_verification(step.tool_id, step.action):
         contract["surface_acceptance"] = capture_surface_acceptance(run, step, context)
-    if (step.tool_id, step.action) == ("employee", "execute"):
+    if capture == "employee":
         from app.application.employee_runtime.task_continuity import task_admission_origin
         from app.infrastructure.workspace import workspace_root
 
@@ -152,13 +135,7 @@ def freeze_verification_contract(
 
         if development_action(step.params)[1]:
             contract["development"] = capture_development(run, step, context)
-    if step.tool_id == "dataset_rag" and step.action in {
-        "ingest_document",
-        "rollback_version",
-        "rebuild_index",
-        "cancel_rebuild",
-        "delete_document",
-    }:
+    elif capture in {"document", "rollback", "rebuild"}:
         from app.application.dataset_rag.document_lifecycle import (
             agent_ingest_read_repository,
             capture_agent_rollback,
@@ -167,27 +144,23 @@ def freeze_verification_contract(
         contract["dataset_store_sha256"] = canonical_hash(
             str(agent_ingest_read_repository().storage_path)
         )
-        if step.action == "rollback_version":
+        if capture == "rollback":
             contract["rollback_target"] = capture_agent_rollback(step, context)
-        elif step.action in {"rebuild_index", "cancel_rebuild"}:
+        elif capture == "rebuild":
             from app.application.dataset_rag.rebuild_coordinator import capture_agent_rebuild
 
             contract["rebuild_baseline"] = capture_agent_rebuild(step, context)
-    if step.tool_id == "memory_v2" and step.action in {
-        "propose_candidate",
-        "confirm",
-        "reject",
-        "correct",
-        "delete",
-    }:
+    elif capture == "memory":
         from app.application.memory_v2_facade import capture_memory_baseline
 
         contract["memory_baseline"] = capture_memory_baseline(step, context)
-    if (step.tool_id, step.action) == ("elt_import", "preview"):
+    elif capture == "preview":
         from app.application.elt.preview_verification import capture_preview_inputs
 
         contract["elt_preview_inputs"] = capture_preview_inputs(step.params, context)
-    if execution_tool_identity(step.tool_id, step.action, step.params) == ("elt_import", "execute"):
+    # Registered aliases can require a second baseline after the declared one.
+    _, resolved = readback_routes(declared, execution_tool_identity(*declared, step.params))
+    if resolved == "import":
         from app.application.agent_orchestrator.task_background import task_execution_context
         from app.application.elt.preview_confirmation import capture_agent_execution
 
@@ -201,7 +174,7 @@ def freeze_verification_contract(
                 **task_execution_context(run, step),
             },
         )
-    if step.tool_id == "excel_vector_index" and step.action in {"execute", "delete"}:
+    if capture == "vector":
         from app.application.excel_vector_verification import capture_excel_vector
 
         contract["excel_vector_baseline"] = capture_excel_vector(step, context)
@@ -229,23 +202,7 @@ def _pending_report(call: ToolCall, code: str) -> None:
 
 
 def _binding_valid(run, step, call, context, contract) -> bool:
-    if not isinstance(contract, dict) or contract.get("protocol") != PROTOCOL:
-        return False
-    content = {key: value for key, value in contract.items() if key != "contract_sha256"}
-    return (
-        contract.get("contract_sha256") == canonical_hash(content)
-        and contract.get("scope") == _scope(run, context)
-        and (contract.get("step_id"), contract.get("node_id"), contract.get("call_id"))
-        == (step.step_id, step.node_id, call.call_id)
-        and (call.step_id, call.node_id, call.tool_id, call.action)
-        == (step.step_id, step.node_id, step.tool_id, step.action)
-        and (contract.get("tool_id"), contract.get("action")) == (step.tool_id, step.action)
-        and contract.get("attempt") == int(call.metadata.get("attempt_count") or step.attempt_count)
-        and contract.get("input_sha256") == canonical_hash(call.params)
-        and call.params == step.params
-        and step.output == call.output
-        and call.metadata.get("verification_output_sha256") == canonical_hash(call.output)
-    )
+    return verification_binding(step, call, contract, (run, context), canonical_hash)
 
 
 def verify_step_result(
@@ -301,154 +258,104 @@ def verify_step_result(
     return report
 
 
-def _passed_assignment(run: AgentRun, step: AgentStep, check: dict[str, Any]) -> bool:
-    source = check.get("source")
-    return (
-        source in {"employee_assignment_run", "native_employee_run", "super_employee_run"}
-        or (
-            source == "canonical_employee_run"
-            and (check.get("evidence") or {}).get("assignment_task_id") == step.node_id
-            and ((run.metadata.get("plan") or {}).get("metadata") or {}).get("assignment_protocol")
-            == "employee.assignments.v1"
-        )
-    ) and check.get("status") == "passed"
-
-
 def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
+    from xcagi_core import verification_verdict
+
     from app.application.agent_orchestrator.verification_cognition import plan_admission_receipt
     from app.application.agent_orchestrator.verification_kellai import can_observe_kellai_delivery
     from app.application.agent_orchestrator.verification_multitask import (
         verified_employee_admission,
     )
 
-    if "_credential_authorization" in context:
+    def authorized():
+        if "_credential_authorization" not in context:
+            return True
         from app.application.aiopen.service import api_key_permits_execution
 
-        if not api_key_permits_execution(context, step.tool_id, step.action):
-            return {
-                "status": "inconclusive",
-                "code": "verification_credential_denied",
-                "checks": [],
-            }
-    from app.application.super_employee.para_recovery import pending_original
+        return api_key_permits_execution(context, step.tool_id, step.action)
 
-    delivery_observation = can_observe_kellai_delivery(run, step, call)
-    child_admission = verified_employee_admission(step, call.output, context) or (
-        (step.tool_id, step.action) == ("enterprise_cognition", "plan")
-        and plan_admission_receipt(call.output)
-    )
-    pending = pending_execution_receipt(call.output)
-    # A settled catalog rejection or historical save still needs signed readback.
-    catalog_terminal = (
-        step.tool_id == "catalog_products_v1"
-        and step.action in {"append_price", "correct_price"}
-        and call.output.get("success") is False
-        and (call.output.get("outcome"), call.output.get("operation_outcome"))
-        in {("historical_saved", "saved"), ("rejected_no_effect", "rejected_no_effect")}
-        and call.output.get("fresh_save") is False
-        and call.output.get("retryable") is False
-        and not execution_result_pending_state(call.output)
-        and not any(
-            row.get("error") or row.get("error_code")
-            for row in execution_result_envelopes(call.output)
+    def original():
+        from app.application.super_employee.para_recovery import pending_original
+
+        return pending_original(step, call)
+
+    def schema_matches():
+        schema = contract["output_schema"]
+        Draft202012Validator.check_schema(schema)
+        # Empty registry prevents retrieval of untrusted remote references.
+        validator = Draft202012Validator(schema, registry=Registry())
+        return next(validator.iter_errors(call.output), None) is None
+
+    def read():
+        from app.application.agent_orchestrator.verification_readback import (
+            verify_independent_result,
         )
-    )
-    if (
-        not delivery_observation
-        and not pending_original(step, call)
-        and not pending
-        and not catalog_terminal
-        and (
-            call.output.get("success") is not True
-            or (execution_result_error(call.output) and not child_admission)
+
+        return verify_independent_result(
+            run=run,
+            step=replace(step, params=copy.deepcopy(call.params)),
+            call=call,
+            output=copy.deepcopy(call.output),
+            context=dict(context),
         )
-    ):
-        return {"status": "failed", "code": "execution_receipt_not_successful", "checks": []}
-    schema = contract.get("output_schema")
-    if not contract.get("tool_version") or not isinstance(schema, dict) or not schema:
-        return {"status": "inconclusive", "code": "verification_contract_unavailable", "checks": []}
-    Draft202012Validator.check_schema(schema)
-    # An explicit empty Registry has no retrieval callback. External references
-    # fail closed; jsonschema's default remote-retrieval compatibility is unused.
-    validator = Draft202012Validator(schema, registry=Registry())
-    if next(validator.iter_errors(call.output), None) is not None:
-        return {"status": "failed", "code": "verification_output_schema_mismatch", "checks": []}
-    from app.application.agent_orchestrator.verification_readback import verify_independent_result
 
-    evidence: dict[str, Any] = verify_independent_result(
-        run=run,
-        step=replace(step, params=copy.deepcopy(call.params)),
-        call=call,
-        output=copy.deepcopy(call.output),
-        context=dict(context),
+    def permitted():
+        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+        return actor_tool_denial(step.tool_id, step.action, context, call.params) is None
+
+    def observation():
+        from app.application.tools.platform_read import valid_observation
+
+        return valid_observation(step.tool_id, step.action, call.params, call.output)
+
+    verdict = verification_verdict(
+        run.metadata,
+        step.node_id,
+        step.tool_id,
+        step.action,
+        call.output,
+        contract,
+        {
+            "authorized": authorized,
+            "delivery": lambda: can_observe_kellai_delivery(run, step, call),
+            "employee": lambda: verified_employee_admission(step, call.output, context),
+            "plan": lambda: plan_admission_receipt(call.output),
+            "pending": lambda: pending_execution_receipt(call.output),
+            "settled": lambda: (
+                not execution_result_pending_state(call.output)
+                and not any(
+                    row.get("error") or row.get("error_code")
+                    for row in execution_result_envelopes(call.output)
+                )
+            ),
+            "original": original,
+            "error": lambda: execution_result_error(call.output),
+            "schema": schema_matches,
+            "read": read,
+            "files_match": _files_have_evidence,
+            "files": lambda: _declared_files(call.output),
+            "permitted": permitted,
+            "observation": observation,
+        },
     )
-    if evidence.get("status") == "verified" and any(
-        _passed_assignment(run, step, check)
-        and (check.get("evidence") or {}).get("scope") == "task_admission"
-        and check["evidence"].get("admission_verified") is True
-        and check["evidence"].get("business_effect_verified") is False
-        for check in evidence.get("checks", [])
-    ):
-        # A frozen assignment was admitted; none of its dependents may consume
-        # that admission as completion. The existing pending-readback recovery
-        # observes this original call again, without dispatching another effect.
-        evidence = {**evidence, "status": "inconclusive", "code": "employee_assignment_pending"}
-    policy = readback_policy(evidence)
-    if policy in {"verification_evidence_invalid", "verification_evidence_missing"}:
-        return {"status": "inconclusive", "code": policy, "checks": []}
-    if policy in {"verified", "unavailable_verified"}:
-        checks = evidence["checks"]
-        if not _files_have_evidence(call.output, checks):
-            code = "artifact_verification_incomplete"
-        elif delivery_observation:
-            # Delivery alone cannot settle the original transport and queue effect.
-            code = "original_delivery_observed_execution_unsettled"
-        elif policy == "unavailable_verified":
-            code, checks = "verification_evidence_invalid", []
-        else:
-            return evidence
-        return {"status": "inconclusive", "code": code, "checks": checks}
-    if policy == "contract_only" and contract["read_only"] and not pending:
-        # Only a missing adapter/scope may yield a contract-checked read.
-        # Explicit failures, factual reads and files still require evidence.
-        if _declared_files(call.output):
-            return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
-        if contract.get("result_semantics") == "observation":
-            # A point-in-time read proves the bound snapshot only. Re-running
-            # a live counter could yield a different answer or trigger more work.
-            from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-            from app.application.tools.platform_read import valid_observation
-
-            if actor_tool_denial(step.tool_id, step.action, context, call.params) is not None:
-                return {
-                    "status": "inconclusive",
-                    "code": "result_read_permission_unavailable",
-                    "checks": [],
-                }
-            if not valid_observation(step.tool_id, step.action, call.params, call.output):
-                return {"status": "failed", "code": "invalid_observation", "checks": []}
-        if contract.get("result_semantics") == "factual":
-            return {
-                "status": "inconclusive",
-                "code": "read_only_facts_unverified",
-                "checks": [],
+    if verdict is not None:
+        return verdict
+    return {
+        "status": "not_required",
+        "code": "read_only_output_contract_checked",
+        "checks": [
+            {
+                "check_id": "output_schema",
+                "status": "passed",
+                "source": "host_tool_contract",
+                "evidence": {
+                    "schema_sha256": canonical_hash(contract["output_schema"]),
+                    "business_fact_verified": False,
+                },
             }
-        return {
-            "status": "not_required",
-            "code": "read_only_output_contract_checked",
-            "checks": [
-                {
-                    "check_id": "output_schema",
-                    "status": "passed",
-                    "source": "host_tool_contract",
-                    "evidence": {
-                        "schema_sha256": canonical_hash(schema),
-                        "business_fact_verified": False,
-                    },
-                }
-            ],
-        }
-    return evidence
+        ],
+    }
 
 
 def latest_step_call(run: AgentRun, step: AgentStep) -> ToolCall | None:
@@ -464,25 +371,18 @@ def receipt_retention_state(
     output: dict[str, Any], *, include_blocked: bool = False
 ) -> tuple[bool, str, bool]:
     """Resolve admission, wait and reconciliation from the same canonical envelopes."""
-    return receipt_retention(output, include_blocked, execution_result_envelopes)[:3]
+    return receipt_retention(output, include_blocked, StepOutputs)[:3]
 
 
 def _accepted_report_valid(run: AgentRun, step: AgentStep, call: ToolCall) -> bool:
-    report = call.metadata.get("verification") or {}
     try:
-        contract = call.metadata.get("verification_contract")
-        return bool(
-            report.get("status") in ACCEPTED_STATUSES
-            and report.get("accepted") is True
-            and _binding_valid(run, step, call, run.metadata.get("runtime_context") or {}, contract)
-            and report.get("contract_sha256") == contract.get("contract_sha256")
-            and report.get("output_sha256") == call.metadata.get("verification_output_sha256")
-            and report.get("evidence_sha256") == canonical_hash(report.get("checks"))
-            and _files_have_evidence(call.output, report.get("checks") or [])
-            and report.get("report_sha256")
-            == canonical_hash(
-                {key: value for key, value in report.items() if key != "report_sha256"}
-            )
+        return verification_binding(
+            step,
+            call,
+            call.metadata.get("verification_contract"),
+            (run, run.metadata.get("runtime_context") or {}),
+            canonical_hash,
+            files=_files_have_evidence,
         )
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
@@ -536,19 +436,9 @@ def _step_blocked(run: AgentRun, step: AgentStep, call: ToolCall | None) -> bool
 
 def verified_enterprise_admission(run: AgentRun, step: AgentStep) -> bool:
     """Read the bound verifier's admission verdict, not fields asserted by the tool."""
-    if (step.tool_id, step.action, step.status) != ("enterprise_cognition", "plan", "completed"):
-        return False
-    call = latest_step_call(run, step)
-    if call is None or not _accepted_report_valid(run, step, call):
-        return False
-    report = call.metadata["verification"]
-    return report.get("status") == "verified" and any(
-        check.get("source") == "enterprise_authority"
-        and check.get("status") == "passed"
-        and (check.get("evidence") or {}).get("admission_verified") is True
-        and (check.get("evidence") or {}).get("business_execution_verified") is False
-        for check in report.get("checks", [])
-    )
+    from xcagi_core import verified_enterprise_plan
+
+    return verified_enterprise_plan(run, step, latest_step_call, _accepted_report_valid)
 
 
 def verified_step_output(run: AgentRun, step: AgentStep) -> dict[str, Any]:
@@ -556,17 +446,33 @@ def verified_step_output(run: AgentRun, step: AgentStep) -> dict[str, Any]:
     return _verified_output_for_call(run, step, latest_step_call(run, step))
 
 
-def _verified_output_for_call(run: AgentRun, step: AgentStep, call: ToolCall | None) -> dict[str, Any]:
+def _verified_output_for_call(
+    run: AgentRun, step: AgentStep, call: ToolCall | None
+) -> dict[str, Any]:
+    from xcagi_core import verified_projection
+
+    from app.application.agent_orchestrator.verification_cognition import plan_admission_receipt
     from app.application.super_employee.para_recovery import verified_original
 
-    if _step_blocked(run, step, call):
+    kind, proof = verified_projection(
+        run,
+        step,
+        call,
+        _step_blocked(run, step, call),
+        _accepted_report_valid,
+        StepOutputs,
+        (verified_original, plan_admission_receipt),
+    )
+    if kind == "original":
+        return copy.deepcopy(step.output)
+    if kind in {"pending", "unknown"}:
         output = copy.deepcopy(step.output)
         output.update(
             success=False,
             retryable=False,
             verification=copy.deepcopy(call.metadata.get("verification") or {}) if call else {},
         )
-        if call is not None and pending_execution_receipt(call.output):
+        if kind == "pending" and call is not None:
             output["execution_state"] = execution_result_pending_state(call.output)
         else:
             output.update(
@@ -576,104 +482,39 @@ def _verified_output_for_call(run: AgentRun, step: AgentStep, call: ToolCall | N
                 error_code="result_verification_required",
             )
         return output
-    if (
-        call is not None
-        and (step.tool_id, step.action) == ("desktop_automation", "open_app")
-        and _accepted_report_valid(run, step, call)
-    ):
-        for check in call.metadata["verification"]["checks"]:
-            state = check.get("evidence") or {}
-            if (
-                check.get("source") == "application_process"
-                and check.get("status") == "passed"
-                and state.get("running") is True
-            ):
-                return {
-                    **copy.deepcopy(call.output),
-                    "running": True,
-                    "accessibility_trusted": state["accessibility_trusted"],
-                    "message": "已核实应用正在运行",
-                    "execution_receipt": copy.deepcopy(call.output),
-                }
-    if (
-        call is not None
-        and (step.tool_id, step.action) == ("employee", "execute")
-        and _accepted_report_valid(run, step, call)
-    ):
-        delivery = next(
-            (
-                check["evidence"]["verified_delivery"]
-                for check in call.metadata["verification"].get("checks", [])
-                if _passed_assignment(run, step, check)
-                and (check.get("evidence") or {}).get("business_effect_verified") is True
-                and isinstance(check["evidence"].get("verified_delivery"), dict)
-            ),
-            None,
-        )
-        if delivery is not None and verification_supports_business_completion(
-            call.metadata["verification"]
-        ):
-            return {
-                "success": True,
-                "execution_state": "completed",
-                "message": "子任务交付已由原 SQL 与独立业务证据核验",
-                "data": copy.deepcopy(delivery),
-                "verification": copy.deepcopy(call.metadata["verification"]),
-                "execution_receipt": copy.deepcopy(call.output),
-            }
-        admission = next(
-            (
-                check["evidence"]
-                for check in call.metadata["verification"].get("checks", [])
-                if check.get("source") == "canonical_employee_run"
-                and check.get("status") == "passed"
-                and (check.get("evidence") or {}).get("scope") == "task_admission"
-                and check["evidence"].get("current_child_status") == "waiting_approval"
-                and (check.get("evidence") or {}).get("admission_verified") is True
-                and check["evidence"].get("business_effect_verified") is False
-            ),
-            None,
-        )
-        if admission is not None:
-            return {
-                "success": True,
-                "execution_state": "completed",
-                "message": "任务准入已核验；子任务仍须独立审批，业务尚未完成",
-                "data": {"agent_run_id": admission["task_id"]},
-                "admission": copy.deepcopy(admission),
-                "verification": copy.deepcopy(call.metadata["verification"]),
-                "execution_receipt": copy.deepcopy(call.output),
-            }
-    if (
-        call is not None
-        and (pending_execution_receipt(call.output) or verified_original(run, step, call))
-        and (call.metadata.get("verification") or {}).get("status") == "verified"
-    ):
-        from app.application.agent_orchestrator.verification_cognition import (
-            plan_admission_receipt,
-        )
-
-        # Admitting an original child completes this host operation, while the
-        # child's queued/running business effect remains pending in its own run.
-        if (step.tool_id, step.action) == (
-            "enterprise_cognition",
-            "plan",
-        ) and plan_admission_receipt(call.output):
-            return copy.deepcopy(step.output)
-        business_verified = verification_supports_business_completion(call.metadata["verification"])
+    if call is None:
+        raise ValueError("核验结果缺少原执行回执")
+    receipt = copy.deepcopy(call.output)
+    if kind == "running":
         return {
-            "success": True,
-            "execution_state": "completed",
-            "message": (
-                "原任务已由独立业务证据核验完成"
-                if business_verified
-                else "原执行回执已核验，业务目标仍待独立验收"
-            ),
-            **({"business_effect_verified": False} if not business_verified else {}),
-            "verification": copy.deepcopy(call.metadata["verification"]),
-            "execution_receipt": copy.deepcopy(call.output),
+            **copy.deepcopy(call.output),
+            "running": True,
+            "accessibility_trusted": proof,
+            "message": "已核实应用正在运行",
+            "execution_receipt": receipt,
         }
-    return copy.deepcopy(step.output)
+    details: dict[str, Any] = {}
+    if kind == "delivery":
+        message = "子任务交付已由原 SQL 与独立业务证据核验"
+        details["data"] = copy.deepcopy(proof)
+    elif kind == "admission":
+        message = "任务准入已核验；子任务仍须独立审批，业务尚未完成"
+        details.update(data={"agent_run_id": proof["task_id"]}, admission=copy.deepcopy(proof))
+    elif kind == "completed":
+        message = "原任务已由独立业务证据核验完成"
+    elif kind == "receipt":
+        message = "原执行回执已核验，业务目标仍待独立验收"
+        details["business_effect_verified"] = False
+    else:
+        raise ValueError("无法识别的核验投影")
+    return {
+        "success": True,
+        "execution_state": "completed",
+        "message": message,
+        **details,
+        "verification": copy.deepcopy(call.metadata["verification"]),
+        "execution_receipt": receipt,
+    }
 
 
 def verified_effect_receipt(run: AgentRun, step: AgentStep) -> bool:
@@ -682,17 +523,10 @@ def verified_effect_receipt(run: AgentRun, step: AgentStep) -> bool:
 
 
 def _verified_effect_for_call(run: AgentRun, step: AgentStep, call: ToolCall | None) -> bool:
-    return bool(
-        step.status == "completed"
-        and call is not None
-        and call.status == "completed"
-        and (call.metadata.get("verification") or {}).get("status") == "verified"
-        and _accepted_report_valid(run, step, call)
-        and not execution_result_outcome_unknown(call.output, include_execution=True)
-        and (
-            (step.output.get("success") is True and call.output.get("success") is True)
-            or _verified_output_for_call(run, step, call).get("success") is True
-        )
+    from xcagi_core import verified_effect
+
+    return verified_effect(
+        run, step, call, _accepted_report_valid, StepOutputs, _verified_output_for_call
     )
 
 

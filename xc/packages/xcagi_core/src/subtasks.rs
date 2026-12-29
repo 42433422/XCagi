@@ -5,6 +5,73 @@ use crate::cost::{remaining, Units};
 use crate::outcomes::Receipt;
 use crate::plan::{required, Record};
 
+/// A failed read cannot authorize replay, but it need not serialize a different
+/// employee's independent read. Unknown effects still fence the whole handoff.
+pub fn independent_read<R: Record + Receipt>(
+    old: &R,
+    new: &R,
+    readonly: impl FnOnce(&R, &R) -> Result<bool, R::Error>,
+    settled: impl FnOnce(&R) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    let prior = required!(old, "metadata");
+    let next = required!(new, "metadata");
+    let contract = prior.field("subtask_contract")?;
+    let incoming = next.field("subtask_contract")?;
+    if !contract.field("relation")?.equals("handoff")?
+        || !incoming.field("relation")?.equals("handoff")?
+        || !matches!(
+            required!(old, "status").string(),
+            Some("failed" | "blocked")
+        )
+        || !prior.yes("non_retryable")?
+        || required!(old, "llm_calls").truthy()?
+    {
+        return Ok(false);
+    }
+    let distinct = |a: R, b: R| -> Result<bool, R::Error> {
+        Ok(a.is_string() && a.truthy()? && b.is_string() && b.truthy()? && !a.same(&b)?)
+    };
+    for key in ["employee_id", "run_id"] {
+        if !distinct(contract.field(key)?, incoming.field(key)?)? {
+            return Ok(false);
+        }
+    }
+    let request = |meta: &R| {
+        meta.field("plan")?
+            .field("metadata")?
+            .field("handoff_request")
+    };
+    if !distinct(request(&prior)?, request(&next)?)? {
+        return Ok(false);
+    }
+    let only = |values: R| {
+        values
+            .list()
+            .filter(|v| v.len() == 1)
+            .and_then(|mut v| v.next())
+    };
+    let (Some(step), Some(call), Some(target)) = (
+        only(required!(old, "steps")),
+        only(required!(old, "tool_calls")),
+        only(required!(new, "steps")),
+    ) else {
+        return Ok(false);
+    };
+    let output = required!(call, "output");
+    Ok(
+        required!(step, "step_id").same(&required!(call, "step_id"))?
+            && required!(step, "status").equals("failed")?
+            && required!(call, "status").equals("failed")?
+            && output.no("success")?
+            && required!(step, "output").same(&output)?
+            && required!(call, "metadata")
+                .field("verification_contract")?
+                .yes("read_only")?
+            && readonly(&required!(target, "tool_id"), &required!(target, "action"))?
+            && settled(&step)?,
+    )
+}
+
 pub fn call_matches<R: Record>(
     saved_step: &R,
     saved_call: &R,
@@ -326,6 +393,84 @@ pub fn subtask_stopped(status: &str, resuming: bool, state: Option<&str>) -> boo
         )
 }
 
+type Limits<U> = (Option<U>, Option<U>);
+type Refusal = (&'static str, &'static str);
+const INVALID: Refusal = (
+    "subtask_binding_changed",
+    "子任务合同的身份、执行者或父目标已改变",
+);
+const STOPPED: Refusal = ("subtask_parent_stopped", "原任务或父任务已停止或暂停");
+const DENIED: Refusal = ("subtask_action_denied", "动作不在冻结子任务合同范围内");
+const EXPIRED: Refusal = (
+    "subtask_deadline_exceeded",
+    "原任务截止时间已到，未开始新操作",
+);
+const EXPANDED: Refusal = ("subtask_budget_changed", "子任务预算不得在恢复时扩张");
+
+fn permits<R: Record>(contract: &R, action: &str) -> Result<bool, R::Error> {
+    let deny = required!(contract, "forbidden_actions");
+    Ok(deny.is_list()
+        && required!(contract, "allowed_actions").any(|a| a.matches_id(action))?
+        && !deny.any(|a| a.matches_id(action))?)
+}
+
+/// Like Codex child_config, refresh runtime authority on resume. An action
+/// belongs to the leaf; ceilings, deadlines and controls apply at each level.
+/// Defer higher SQL reads until the current edge has passed every check.
+pub fn execution<R: Record + Meter>(
+    mut run: R,
+    action: &str,
+    admitting: bool,
+    stopped: impl Fn(&R) -> Result<bool, R::Error>,
+    binding: impl Fn(&R) -> Result<Option<(R, R)>, R::Error>,
+    expired: impl Fn(&R) -> Result<bool, R::Error>,
+    limits: impl Fn(&R, &R) -> Result<Limits<R::Count>, R::Error>,
+) -> Result<Option<Refusal>, R::Error> {
+    let mut visited = std::collections::HashSet::new();
+    for depth in 0..64 {
+        let (Some(id), Some(status), Some(meta)) = (
+            run.attribute("run_id")?,
+            run.attribute("status")?,
+            run.attribute("metadata")?,
+        ) else {
+            return Ok(Some(INVALID));
+        };
+        let (Some(key), Some(status)) = (id.string(), status.string()) else {
+            return Ok(Some(INVALID));
+        };
+        if !visited.insert(key.to_owned()) {
+            return Ok(Some(("subtask_parent_cycle", "子任务祖先关系存在循环")));
+        }
+        let control = meta.field("control")?;
+        let state = control.field("state")?;
+        if !meta.is_object()
+            || (control.truthy()? && !control.is_object())
+            || (!state.is_null() && !state.is_string())
+        {
+            return Ok(Some(INVALID));
+        }
+        if stopped(&id)? || subtask_stopped(status, admitting && depth == 0, state.string()) {
+            return Ok(Some(STOPPED));
+        }
+        let Some((parent, contract)) = binding(&run)? else {
+            return Ok(None);
+        };
+        if depth == 0 && !action.is_empty() && !permits(&contract, action)? {
+            return Ok(Some(DENIED));
+        }
+        if expired(&contract)? {
+            return Ok(Some(EXPIRED));
+        }
+        match limits(&meta, &contract)? {
+            (Some(cap), Some(now)) if !R::compare(&cap, &now)?.is_lt() => (),
+            (Some(_), _) => return Ok(Some(EXPANDED)),
+            (None, _) => (),
+        }
+        run = parent;
+    }
+    Ok(Some(("subtask_ancestry_limit", "子任务祖先深度超限")))
+}
+
 /// As in Codex child_config, start from current authority. Discovery and
 /// delegated recovery reads are ceilings, never implicit task requirements.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
@@ -359,6 +504,49 @@ mod python {
     use crate::verification::Row;
     use pyo3::{prelude::*, types::PyList};
     type Value<'py> = Bound<'py, PyAny>;
+
+    #[pyfunction]
+    fn independent_handoff_read<'p>(
+        old: &Value<'p>,
+        new: &Value<'p>,
+        lookup: &Value<'p>,
+        settled: &Value<'p>,
+    ) -> PyResult<bool> {
+        super::independent_read(
+            old,
+            new,
+            |tool, action| {
+                let spec = lookup.call1((tool, action))?;
+                Ok(!spec.is_none() && spec.getattr("read_only")?.is_true())
+            },
+            |step| settled.call1((step,))?.extract(),
+        )
+    }
+
+    #[pyfunction]
+    fn subtask_execution<'py>(
+        run: Value<'py>,
+        action: &str,
+        admitting: bool,
+        stopped: &Value<'py>,
+        binding: &Value<'py>,
+        expired: &Value<'py>,
+        budget: &Value<'py>,
+    ) -> PyResult<Option<super::Refusal>> {
+        super::execution(
+            run,
+            action,
+            admitting,
+            |id| stopped.call1((id,))?.is_truthy(),
+            |r| binding.call1((r,))?.extract(),
+            |c| expired.call1((c,))?.is_truthy(),
+            |meta, c| {
+                let cap = c.getattr("budget")?.getattr("cost_units")?;
+                let now = budget.call1((meta, meta.field("runtime_context")?))?;
+                Ok((cap.extract()?, now.extract()?))
+            },
+        )
+    }
 
     #[pyfunction]
     fn hierarchy_bound_receipt<'py>(
@@ -477,10 +665,12 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(independent_handoff_read, m)?)?;
         m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
         m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
         m.add_function(wrap_pyfunction!(super::subtask_stopped, m)?)?;
+        m.add_function(wrap_pyfunction!(subtask_execution, m)?)?;
         m.add_function(wrap_pyfunction!(child_commitment, m)?)?;
         m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
         m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
@@ -539,4 +729,65 @@ fn two_matching_children_never_inherit_approval() {
     ];
     assert!(plan(raw.iter(), nodes.iter(), nodes.iter()).unwrap());
     assert!(!authority(&&json!({"tenant_id":1}), &&json!({"tenant_id":"1"}), true).unwrap());
+}
+
+#[test]
+fn child_resume_is_local_but_grants_expire_across_the_chain() {
+    use serde_json::json;
+    let leaf = json!({"run_id":"a","status":"paused","metadata":{"now":1},
+        "grant":{"allowed_actions":["x.y"],"forbidden_actions":[]}});
+    let check = |status, expired, now: Option<u64>, id| {
+        let parent =
+            json!({"run_id":id,"status":status,"metadata":{"now":now},"grant":{"expired":expired}});
+
+        execution(
+            &leaf,
+            "x.y",
+            true,
+            |_| Ok(false),
+            |r| Ok(Some((&parent, &r["grant"]))),
+            |c| Ok(c["expired"] == true),
+            |m, _| Ok((Some(1), m["now"].as_u64())),
+        )
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    assert_eq!(check("paused", true, None, "b"), STOPPED.0);
+    assert_eq!(check("running", true, None, "b"), EXPIRED.0);
+    assert_eq!(check("running", false, None, "b"), EXPANDED.0);
+    assert_eq!(check("running", false, Some(2), "b"), EXPANDED.0);
+    assert_eq!(
+        check("running", false, Some(1), "a"),
+        "subtask_parent_cycle"
+    );
+}
+
+#[test]
+fn failed_reads_never_release_writes_retries_or_unsettled_work() {
+    use serde_json::json;
+    let child = |id: &str| {
+        json!({
+            "status":"blocked", "metadata":{"non_retryable":true,
+                "subtask_contract":{"relation":"handoff","employee_id":id,"run_id":id},
+                "plan":{"metadata":{"handoff_request":id}}},
+            "llm_calls":[], "steps":[{"step_id":"s","status":"failed","tool_id":"db",
+                "action":"read","output":{"success":false}}],
+            "tool_calls":[{"step_id":"s","status":"failed","output":{"success":false},
+                "metadata":{"verification_contract":{"read_only":true}}}]
+        })
+    };
+    let (a, b) = (child("a"), child("b"));
+    let admit =
+        |x, y, read, settled| independent_read(&x, &y, |_, _| Ok(read), |_| Ok(settled)).unwrap();
+    assert!(admit(&a, &b, true, true));
+    assert!(!admit(&a, &a, true, true));
+    assert!(!admit(&a, &b, true, false));
+    assert!(!admit(&a, &b, false, true));
+    let mut changed = a.clone();
+    changed["tool_calls"][0]["step_id"] = json!("other");
+    assert!(!admit(&changed, &b, true, true));
+    let mut write = a.clone();
+    write["tool_calls"][0]["metadata"]["verification_contract"]["read_only"] = json!(false);
+    assert!(!admit(&write, &b, true, true));
 }
