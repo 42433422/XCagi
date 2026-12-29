@@ -371,6 +371,31 @@ def _cancel_root(ledger):
     return parent, child, service, ledger.runs.latest_task_control(parent.run_id)
 
 
+def test_cancel_reopen_rejects_detached_cursor_before_visiting_children(ledger):
+    parent, child, service, cancel = _cancel_root(ledger)
+    assert service._save_cancel_progress(
+        cancel,
+        [{"run_id": parent.run_id, "after": "unrelated"}, {"run_id": child.run_id, "after": ""}],
+    )
+    reopened = SQLAlchemyAgentRunRepository(session_factory=ledger.factory)
+    with pytest.raises(ValueError, match="subtask_cancel_progress_invalid"):
+        Lifecycle(reopened)._cancel_bound_children(parent.run_id, requested_by="7")
+    assert reopened.latest_task_control(child.run_id) is None
+    assert reopened.latest_task_control(parent.run_id).metadata[_CANCEL_PROPAGATION_KEY]["state"] == "pending"
+
+
+def test_cancel_cannot_credit_another_commands_projection(ledger, monkeypatch):
+    parent, child = _waiting_child(ledger)
+    service = Lifecycle(ledger.runs)
+    stale = copy.deepcopy(parent)
+    stale.status = "cancelled"
+    stale.metadata["control"] = {"state": "cancelled", "command_id": "other"}
+    monkeypatch.setattr(service, "_persist_control", lambda *args, **kwargs: stale)
+    service._cancel_run_only(parent.run_id, requested_by="7")
+    assert ledger.runs.latest_task_control(parent.run_id).status == "rejected"
+    assert ledger.runs.latest_task_control(child.run_id) is None
+
+
 def test_late_pause_cannot_publish_after_cancelled_run(ledger):
     from app.application.agent_orchestrator.task_execution_models import (
         ExecutionControlConflict,

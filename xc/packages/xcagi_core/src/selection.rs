@@ -1,4 +1,5 @@
 //! XCAGI's bounded host decision. Scoring never authorizes an execution.
+pub mod feedback;
 use crate::{plan::PlanGraph, recovery::blank, time_budget::duration};
 #[cfg(feature = "python")]
 use pyo3::{
@@ -689,37 +690,16 @@ pub type Calibration = (usize, Option<f64>, Option<f64>, Vec<Bin>);
 #[cfg(feature = "python")]
 #[pyfunction]
 fn plan_calibration(rows: Vec<(Bound<'_, PyBool>, Bound<'_, PyAny>)>) -> PyResult<Calibration> {
-    let mut bins = BTreeMap::<usize, (Vec<_>, usize)>::new();
-    let mut errors = Vec::new();
-    let mut wins = 0;
-    let n = rows.len();
+    let mut samples = Vec::with_capacity(rows.len());
     for (label, value) in rows {
-        let win = usize::from(label.is_true());
-        wins += win;
-        let (Some(value), Some(error)) = plan_forecast(value, Some(label.into_any()), true)? else {
-            continue;
+        let win = label.is_true();
+        let prediction = match plan_forecast(value, Some(label.into_any()), true)? {
+            (Some(value), Some(error)) => Some((value.extract::<f64>()?, value, error)),
+            _ => None,
         };
-        let p = value.extract::<f64>()?;
-        let (values, hits) = bins.entry(((p * 10.) as usize).min(9)).or_default();
-        values.push(value);
-        *hits += win;
-        errors.push(error);
+        samples.push((win, prediction));
     }
-    let rate = (n > 0).then(|| wins as f64 / n as f64);
-    let predicted = errors.len();
-    let brier = (predicted > 0).then(|| mean(errors)).transpose()?;
-    let mut report = Vec::new();
-    for (i, (values, hits)) in bins {
-        let count = values.len();
-        report.push(Bin {
-            lower: i as f64 / 10.,
-            upper: (i + 1) as f64 / 10.,
-            count,
-            predicted: mean(values)?,
-            observed: hits as f64 / count as f64,
-        });
-    }
-    Ok((predicted, rate, brier, report))
+    feedback::calibration(samples, mean)
 }
 
 /// Missing labels only exclude their own pair. Missing costs or times block that whole delta.
@@ -1277,6 +1257,7 @@ fn revision_judgments<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    feedback::python::register(m)?;
     m.add_function(wrap_pyfunction!(revision_features, m)?)?;
     m.add_function(wrap_pyfunction!(revision_failures, m)?)?;
     m.add_function(wrap_pyfunction!(revision_response, m)?)?;

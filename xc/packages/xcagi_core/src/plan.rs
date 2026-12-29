@@ -1,6 +1,7 @@
 //! Ordered workflow scheduling. Match graphlib's discovery order for diagnostics.
 pub mod attempt;
 pub mod clarification;
+pub mod preflight;
 pub mod revision;
 pub mod revision_execution;
 pub mod revision_storage;
@@ -549,41 +550,6 @@ pub(crate) fn continuation_allowed<'py>(
     )
 }
 
-/// Compare frozen calls before live authorization. Compare policy only after
-/// the current tool contracts and approval IDs have passed host preflight.
-#[cfg(feature = "python")]
-#[pyfunction]
-fn plan_mismatch<'py>(
-    nodes: &Bound<'py, PyAny>,
-    steps: &Bound<'py, PyDict>,
-    approvals: Option<&Bound<'py, PySet>>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let py = nodes.py();
-    for node in nodes.try_iter()? {
-        let node = node?;
-        let id = node.getattr(intern!(py, "node_id"))?;
-        let Some(step) = steps.get_item(&id)? else {
-            return Ok(Some(node));
-        };
-        let matches = if let Some(ids) = approvals {
-            let expected = if ids.contains(&id)? {
-                intern!(py, "high").clone().into_any()
-            } else {
-                node.getattr(intern!(py, "risk"))?
-            };
-            let key = intern!(py, "idempotent");
-            !step.getattr(intern!(py, "risk"))?.ne(expected)?
-                && !step.getattr(key)?.ne(node.getattr(key)?)?
-        } else {
-            same_planned_call(&node, &step)?
-        };
-        if !matches {
-            return Ok(Some(node));
-        }
-    }
-    Ok(None)
-}
-
 /// Dependencies have already been scoped by the host. Return None on a
 /// missing edge or task cycle. Mod activation drains independent components;
 /// Mod authorization raises the original CycleError before granting any access.
@@ -786,7 +752,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_approvals, m)?)?;
     m.add_function(wrap_pyfunction!(can_replay_interrupted_read, m)?)?;
     m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_mismatch, m)?)?;
+    m.add_function(wrap_pyfunction!(preflight::python::plan_preflight, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
     attempt::python::register(m)?;
     revision::register(m)?;

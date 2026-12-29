@@ -8,7 +8,13 @@ import re
 from datetime import datetime
 from typing import Any, get_args
 
-from xcagi_core import paired_delta, plan_calibration, plan_forecast
+from xcagi_core import (
+    plan_forecast,
+    selection_calibration,
+    selection_effect,
+    selection_history_match,
+    selection_pairs,
+)
 
 from app.application.agent_orchestrator.plan_revision import frozen_verified_results, goal_digest
 from app.application.agent_orchestrator.result_verification import (
@@ -32,8 +38,6 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _FORECAST_SOURCES = {"model", "measured", "simulated", "host", "historical"}
 _STRATEGIES = frozenset(get_args(CandidatePlan.model_fields["strategy"].annotation))
-_HISTORY_CONTEXT_KEYS = ("model_version", "environment_version", "budget_digest", "judge_version")
-_CONTEXT_KEYS = (*_HISTORY_CONTEXT_KEYS, "dataset_digest")
 _SUCCESS_SCOPE = "verified_selected_revision_effects"
 _COST_SCOPE = "selected_revision_tool_calls"
 _DURATION_SCOPE = "selected_revision_call_makespan"
@@ -185,63 +189,32 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
         raise SelectionFeedbackBlocked("selection_duplicate_receipts")
     report = summarize_verification(run)
     verified = [item for item in frozen_verified_results(run) if item["call_id"] in identities]
-    contract_reads = []
-    active = active_plan_steps(run)
-    latest = {call.step_id: call for call in run.tool_calls}
-    for step in active:
-        call = latest.get(step.step_id)
-        if (
-            step.status == "completed"
-            and call is not None
-            and call.call_id in identities
-            and call.status == "completed"
-            and (call.metadata.get("verification_contract") or {}).get("read_only") is True
-            and (call.metadata.get("verification") or {}).get("status") == "not_required"
-            and not execution_result_error(call.output)
-            and not execution_result_outcome_unknown(call.output, include_execution=True)
-            and _accepted_report_valid(run, step, call)
-        ):
-            contract_reads.append(call)
-    unknown = any(
-        call.status == "running"
-        or execution_result_outcome_unknown(call.output, include_execution=True)
-        for call in run.tool_calls
+
+    def unknown_receipt(call):
+        return execution_result_outcome_unknown(call.output, include_execution=True)
+
+    def approve(step, call, read_only):
+        if read_only:
+            return (
+                not execution_result_error(call.output)
+                and not unknown_receipt(call)
+                and _accepted_report_valid(run, step, call)
+            )
+        return execution_result_proven_not_executed(call.output) and _binding_valid(
+            run,
+            step,
+            call,
+            run.metadata.get("runtime_context") or {},
+            call.metadata.get("verification_contract"),
+        )
+
+    read_ids, unknown, success, reason = selection_effect(
+        run,
+        active_plan_steps(run),
+        (verified, report.get("accepted") is True, identities, node_ids),
+        unknown_receipt,
+        approve,
     )
-    success: bool | None = None
-    reason = "selection_result_unverified"
-    if unknown:
-        reason = "selection_outcome_unknown"
-    elif run.status not in {"completed", "failed"}:
-        reason = "selection_outcome_pending"
-    elif not calls or not node_ids:
-        reason = "selection_new_effect_missing"
-    elif (
-        run.status == "completed"
-        and report.get("accepted") is True
-        and verified
-        and node_ids
-        <= ({item["node_id"] for item in verified} | {call.node_id for call in contract_reads})
-    ):
-        success, reason = True, ""
-    elif run.status == "failed":
-        steps = {step.step_id: step for step in active if step.status == "failed"}
-        for call in calls:
-            found_step = steps.get(call.step_id)
-            if (
-                found_step is not None
-                and latest.get(call.step_id) is call
-                and call.status == "failed"
-                and execution_result_proven_not_executed(call.output)
-                and _binding_valid(
-                    run,
-                    found_step,
-                    call,
-                    run.metadata.get("runtime_context") or {},
-                    call.metadata.get("verification_contract"),
-                )
-            ):
-                success, reason = False, ""
-                break
     charges = [plan_forecast(c.cost_units, None, False)[0] for c in calls] if not unknown else []
     cost = sum(charges) if charges and None not in charges else None
     duration = _call_makespan(calls) if not unknown else None
@@ -290,7 +263,7 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
         "duration_scope": _DURATION_SCOPE,
         "predictions": predictions,
         "verified_call_ids": sorted(item["call_id"] for item in verified),
-        "contract_verified_read_call_ids": sorted(call.call_id for call in contract_reads),
+        "contract_verified_read_call_ids": read_ids,
         "observed_call_ids": sorted(identities),
         "receipt_digest": canonical_digest(
             [call.to_dict() for call in sorted(calls, key=lambda c: c.call_id)]
@@ -302,31 +275,13 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
 
 def calibrate_selection_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Brier/reliability summaries, without relabeling missing outcomes or training."""
-    if len(rows) > 256:
-        raise SelectionFeedbackBlocked("selection_calibration_window_exceeded")
-    unique: dict[str, dict] = {}
-    for row in rows:
-        identity = row.get("observation_id")
-        if not isinstance(identity, str) or not identity:
-            raise SelectionFeedbackBlocked("selection_observation_changed")
-        if identity != canonical_digest({k: v for k, v in row.items() if k != "observation_id"}):
-            raise SelectionFeedbackBlocked("selection_observation_changed")
-        key = row.get("decision_id")
-        if not isinstance(key, str) or not key:
-            raise SelectionFeedbackBlocked("selection_observation_identity_missing")
-        if key in unique and unique[key] != row:
-            raise SelectionFeedbackBlocked("selection_conflicting_observation")
-        unique[key] = row
-    samples = [
-        (r["success"], (r.get("predictions", {}).get("success_probability") or {}).get("value"))
-        for r in unique.values()
-        if type(r.get("success")) is bool
-    ]
-    predicted, rate, brier, bins = plan_calibration(samples)
+    count, labeled, (predicted, rate, brier, bins) = selection_calibration(
+        rows, canonical_digest, SelectionFeedbackBlocked
+    )
     return {
-        "observations": len(unique),
-        "labeled": len(samples),
-        "unknown": len(unique) - len(samples),
+        "observations": count,
+        "labeled": labeled,
+        "unknown": count - labeled,
         "predicted": predicted,
         "success_rate": rate,
         "brier_score": brier,
@@ -344,9 +299,7 @@ def selection_history(
     if type(limit) is not int or not 1 <= limit <= _MAX_HISTORY:
         raise SelectionFeedbackBlocked("selection_history_limit_invalid")
     state = run.metadata.get("plan_selection") or {}
-    keys = _HISTORY_CONTEXT_KEYS
-    context = state.get("evaluation_context") or {}
-    if not isinstance(state.get("goal_comparison_digest"), str) or not _context_key(context, keys):
+    if not selection_history_match(state, None):
         return {
             "status": "BLOCKED",
             "blocked_reason": "selection_context_incomplete",
@@ -363,11 +316,7 @@ def selection_history(
             outcome = selection_outcome(previous)
         except (SelectionFeedbackBlocked, ValueError, TypeError, KeyError):
             continue
-        if (
-            outcome["goal_comparison_digest"] == state.get("goal_comparison_digest")
-            and outcome["policy_version"] == state.get("policy_version")
-            and all(outcome["evaluation_context"].get(k) == context[k] for k in keys)
-        ):
+        if selection_history_match(state, outcome):
             rows.append(outcome)
     return {
         "status": "observational",
@@ -385,52 +334,19 @@ def compare_selection_cohorts(
     candidate_run_ids: list[str],
 ) -> dict[str, Any]:
     """Compare original SQL receipts for frozen paired cases; never grant release."""
-    cohorts = []
     scope = _scope(reference)
-    for ids in (baseline_run_ids, candidate_run_ids):
-        if (
-            not 1 <= len(ids) <= 64
-            or len(set(ids)) != len(ids)
-            or any(not isinstance(item, str) or not item for item in ids)
-        ):
-            raise SelectionFeedbackBlocked("selection_cohort_invalid")
-        cohort = {}
-        for identity in ids:
-            run = repository.get(identity)
-            if run is None or _scope(run) != scope:
-                raise SelectionFeedbackBlocked("selection_cohort_scope_changed")
-            row = selection_outcome(run)
-            context = _context_key(row["evaluation_context"], ("case_id", *_CONTEXT_KEYS))
-            if not context or context[0] in cohort:
-                raise SelectionFeedbackBlocked("selection_cohort_context_incomplete")
-            cohort[context[0]] = (context, row["goal_comparison_digest"], row)
-        cohorts.append(cohort)
-    baseline, candidate = cohorts
-    if baseline.keys() != candidate.keys() or set(baseline_run_ids).intersection(candidate_run_ids):
-        raise SelectionFeedbackBlocked("selection_cohort_cases_changed")
-    cases = sorted(baseline)
-    pairs = []
-    for key in cases:
-        a, b = baseline[key], candidate[key]
-        if a[:2] != b[:2]:
-            raise SelectionFeedbackBlocked("selection_cohort_context_changed")
-        pairs.append((a[2], b[2]))
 
-    def delta(key):
-        return paired_delta([(a[key], b[key]) for a, b in pairs], key != "success")
+    def load(identity):
+        run = repository.get(identity)
+        if run is None or _scope(run) != scope:
+            raise SelectionFeedbackBlocked("selection_cohort_scope_changed")
+        return selection_outcome(run)
 
-    labeled, rate = delta("success")
+    report = selection_pairs(baseline_run_ids, candidate_run_ids, load, SelectionFeedbackBlocked)
+    evidence = report.pop("evidence")
     return {
-        "status": "comparable" if labeled == len(pairs) else "incomplete",
-        "case_ids": cases,
-        "pairs": len(pairs),
-        "labeled_pairs": labeled,
-        "success_rate_delta": rate,
-        "cost_units_delta": delta("cost_units")[1],
-        "duration_ms_delta": delta("duration_ms")[1],
-        "evidence_digest": canonical_digest(
-            [[a["observation_id"], b["observation_id"]] for a, b in pairs]
-        ),
+        **report,
+        "evidence_digest": canonical_digest(evidence),
         "success_scope": _SUCCESS_SCOPE,
         "causal_improvement_proven": False,
         "production_acceptance": False,

@@ -23,10 +23,11 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from xcagi_core import (
     queue_release,
+    stale_approval,
     stale_checkpoint,
     stale_delivery,
-    stale_handoff,
     stale_interruption,
+    stale_ownership,
     stale_parked,
 )
 
@@ -108,50 +109,15 @@ def _parked_xiaox_parent(payload: dict[str, Any], execution: Any) -> bool:
 def _approved_unsubmitted_step(db: Any, run: AgentRun) -> str:
     """Recognize a committed queue approval that never reached its tool."""
     from app.application.agent_orchestrator.approval_grant import _params_hash
+    from app.application.workflow.workflow_types import plan_fingerprint, plan_from_dict
     from app.db.models.agent_approval import AgentApprovalConsumption
 
-    dispatch = run.metadata.get("dispatch")
-    receipt = run.metadata.get("approval_receipt")
-    if not isinstance(dispatch, dict) or not isinstance(receipt, dict):
-        return ""
-    step_id = dispatch.get("approved_step_id")
-    step = next((step for step in run.steps if step.step_id == step_id), None)
-    if (
-        step is None
-        or step.status != "pending"
-        or step.output
-        or step.started_at
-        or step.attempt_count
-        or any(call.step_id == step_id for call in run.tool_calls)
-        or (receipt.get("step_id"), receipt.get("tool_id"), receipt.get("action"))
-        != (step_id, step.tool_id, step.action)
-        or receipt.get("params_sha256") != _params_hash(step)
-    ):
-        return ""
-    if receipt.get("queue_approval") == "workspace_claim":
-        from app.application.workflow.workflow_types import plan_fingerprint, plan_from_dict
-
-        plan = plan_from_dict(run.metadata.get("plan"))
-        return (
-            str(step_id)
-            if (
-                receipt.get("approval_request_id")
-                and receipt.get("approved_by")
-                and (step.tool_id, step.action) == ("elt_import", "execute")
-                and plan is not None
-                and plan.metadata.get("durable_elt_batch") is True
-                and receipt.get("plan_sha256") == plan_fingerprint(plan)
-            )
-            else ""
-        )
-    grant_id = receipt.get("grant_id")
-    if not isinstance(grant_id, str) or not grant_id or receipt.get("approved_by") != run.user_id:
-        return ""
-    consumed = db.get(AgentApprovalConsumption, grant_id)
-    return (
-        str(step_id)
-        if consumed and (consumed.run_id, consumed.step_id) == (run.run_id, step_id)
-        else ""
+    return stale_approval(
+        run,
+        _params_hash,
+        plan_from_dict,
+        plan_fingerprint,
+        lambda grant: db.get(AgentApprovalConsumption, grant),
     )
 
 
@@ -181,68 +147,43 @@ def _owns_current_task(
         .one_or_none()
     )
     target = observed.active_run_id if observed is not None else run.run_id
-    live_states = {"planning", "queued", "running", "retrying", "waiting_user"}
-    if allow_parked:
-        live_states.add("blocked")
-    seen: set[str] = set()
-    child = run
-    for _ in range(16):
-        command = (
+
+    def latest_command(run_id):
+        return (
             db.query(AgentTaskCommandRecord)
-            .filter_by(run_id=child.run_id)
+            .filter_by(run_id=run_id)
             .order_by(
                 AgentTaskCommandRecord.created_at.desc(), AgentTaskCommandRecord.command_id.desc()
             )
             .first()
         )
-        # A verified completed handoff can be the historical middle employee of
-        # a later signed handoff. It supplies ancestry only, never admission of
-        # its own execution or of a terminal active Task.
-        completed_ancestor = (
-            child.run_id != run.run_id
-            and child.run_id != target
-            and child.status == "completed"
-            and _declares_handoff(child.metadata)
-            and bool(child.steps)
-            and all(step.status in {"completed", "skipped"} for step in child.steps)
-            and not unresolved_effects(db, child)
-        )
-        if child.run_id in seen or not stale_handoff(child, command, live_states, completed_ancestor):
-            return False
-        seen.add(child.run_id)
-        if child.run_id == target:
-            # Follow the ordinary repository's run -> Task lock order. A new
-            # attempt admitted while ancestors were read invalidates this chain.
-            current = repository._lock_task_record(db, task) if fence else observed
-            return (
-                current is not None
-                and current.active_run_id == child.run_id
-                and current.attempt == task_from_run(child).attempt
-                and current.status in live_states
-            )
-        context = child.metadata.get("runtime_context") or {}
-        child_task = task_context_of(child)
-        parent_id = str(context.get("parent_run_id") or "")
+
+    def parent(child, parent_id):
         scope = _result_scope(child)
-        if (
-            not parent_id
-            or scope is None
-            or child_task.get("parent_run_id") != parent_id
-            or child_task.get("task_id") != task.task_id
-            or context.get("task_id") != task.task_id
-            or context.get("parent_task_id") != task.task_id
-        ):
-            return False
+        if scope is None:
+            return None
         record = (
             db.query(AgentRunRecord).filter_by(run_id=parent_id).populate_existing().one_or_none()
         )
         if record is None or (fence and not _fence_run(db, record)):
-            return False
-        parent = agent_run_from_dict(_load_payload(record.payload_json))
-        if not _matches_recovery_parent(parent, child, task.task_id, scope):
-            return False
-        child = parent
-    return False
+            return None
+        ancestor = agent_run_from_dict(_load_payload(record.payload_json))
+        return ancestor if _matches_recovery_parent(ancestor, child, task.task_id, scope) else None
+
+    # The Rust walk calls the Task lock only after fencing every ancestor.
+    return stale_ownership(
+        run,
+        task.task_id,
+        target,
+        allow_parked,
+        latest_command,
+        _declares_handoff,
+        lambda child: unresolved_effects(db, child),
+        lambda: repository._lock_task_record(db, task) if fence else observed,
+        task_from_run,
+        task_context_of,
+        parent,
+    )
 
 
 def _checkpoint_recovery_steps(

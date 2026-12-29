@@ -1,6 +1,7 @@
 //! As with Codex select_input_compaction, a superseded inventory cannot
 //! replace an ineligible goal review. Only the host can fence its generation.
 use crate::{
+    dimensions::RunData,
     outcomes::Receipt,
     plan::{required, Record},
 };
@@ -172,9 +173,154 @@ pub fn handoff<V: Receipt + Record>(
             return Ok(false);
         }
     }
-    Ok(command.is_null()
-        || !one_of(&required!(command, "status"), &["requested", "applied"])?
-        || !one_of(&required!(command, "action"), &["pause", "cancel"])?)
+    Ok(!crate::lifecycle::active_control(command)?)
+}
+
+/// Resume only through a consistent chain of registered owners, as in Codex
+/// agent/control/spawn.rs. A finished middle link can establish ancestry but
+/// cannot admit the interrupted run or authorize a terminal active task.
+pub struct Ownership<V> {
+    pub task_id: V,
+    pub target: V,
+    pub allow_parked: bool,
+}
+
+impl<V: Receipt + Record> Ownership<V> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn check(
+        &self,
+        mut child: V,
+        command: impl Fn(&V) -> Result<V, V::Error>,
+        declared: impl Fn(V) -> Result<bool, V::Error>,
+        effects: impl Fn(&V) -> Result<bool, V::Error>,
+        lock: impl FnOnce() -> Result<V, V::Error>,
+        task: impl FnOnce(&V) -> Result<V, V::Error>,
+        context: impl Fn(&V) -> Result<V, V::Error>,
+        parent: impl Fn(&V, &V) -> Result<V, V::Error>,
+        lookup: impl Fn(V, &'static str) -> Result<V, V::Error>,
+    ) -> Result<bool, V::Error> {
+        let live = |status: V| {
+            Ok(one_of(
+                &status,
+                &["planning", "queued", "running", "retrying", "waiting_user"],
+            )? || (self.allow_parked && status.equals("blocked")?))
+        };
+        let mut seen = BTreeSet::new();
+        for depth in 0..16 {
+            let id = required!(child, "run_id");
+            let Some(key) = id.string() else {
+                return Ok(false);
+            };
+            let latest = command(&id)?;
+            let target = id.same(&self.target)?;
+            let ancestor = depth != 0
+                && !target
+                && required!(child, "status").equals("completed")?
+                && declared(required!(child, "metadata"))?
+                && required!(child, "steps")
+                    .every(|step| one_of(&required!(step, "status"), &["completed", "skipped"]))?
+                && !effects(&child)?;
+            if !seen.insert(key.to_owned()) || !handoff(&child, &latest, ancestor, live, &lookup)? {
+                return Ok(false);
+            }
+            if target {
+                let current = lock()?;
+                return Ok(!current.is_null()
+                    && required!(current, "active_run_id").same(&id)?
+                    && required!(current, "attempt")
+                        .same(&required!(task(&child)?, "attempt"))?
+                    && live(required!(current, "status"))?);
+            }
+            let runtime = required!(child, "metadata").field("runtime_context")?;
+            let stored = context(&child)?;
+            let owner = runtime.field("parent_run_id")?;
+            if !owner.is_string()
+                || !owner.truthy()?
+                || stored.field("parent_run_id")?.different(&owner)?
+                || stored.field("task_id")?.different(&self.task_id)?
+                || runtime.field("task_id")?.different(&self.task_id)?
+                || runtime.field("parent_task_id")?.different(&self.task_id)?
+            {
+                return Ok(false);
+            }
+            child = parent(&child, &owner)?;
+            if child.is_null() || required!(child, "run_id").different(&owner)? {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// A queued grant is usable after restart only before the first tool call.
+/// A workspace claim binds the entire durable plan instead of a grant row.
+pub fn approval<V: RunData>(
+    run: &V,
+    digest: impl FnOnce(&V) -> Result<V, V::Error>,
+    restore: impl FnOnce(V) -> Result<V, V::Error>,
+    fingerprint: impl FnOnce(V) -> Result<V, V::Error>,
+    consumed: impl FnOnce(V) -> Result<V, V::Error>,
+) -> Result<Option<V>, V::Error> {
+    let meta = run.attr("metadata")?;
+    let dispatch = meta.field("dispatch")?;
+    let receipt = meta.field("approval_receipt")?;
+    if !dispatch.is_object() || !receipt.is_object() {
+        return Ok(None);
+    }
+    let id = dispatch.field("approved_step_id")?;
+    for step in run.attr("steps")?.entries()? {
+        let step = step?;
+        if !step.attr("step_id")?.same(&id)? {
+            continue;
+        }
+        if !step.attr("status")?.equals("pending")?
+            || step.attr("output")?.truthy()?
+            || step.attr("started_at")?.truthy()?
+            || step.attr("attempt_count")?.truthy()?
+        {
+            return Ok(None);
+        }
+        for call in run.attr("tool_calls")?.entries()? {
+            if call?.attr("step_id")?.same(&id)? {
+                return Ok(None);
+            }
+        }
+        let tool = step.attr("tool_id")?;
+        let action = step.attr("action")?;
+        if !receipt.field("step_id")?.same(&id)?
+            || !receipt.field("tool_id")?.same(&tool)?
+            || !receipt.field("action")?.same(&action)?
+            || receipt.field("params_sha256")?.different(&digest(&step)?)?
+        {
+            return Ok(None);
+        }
+        let valid = if receipt.field("queue_approval")?.equals("workspace_claim")? {
+            let plan = restore(meta.field("plan")?)?;
+            receipt.marked("approval_request_id")?
+                && receipt.marked("approved_by")?
+                && tool.equals("elt_import")?
+                && action.equals("execute")?
+                && !plan.is_null()
+                && plan.attr("metadata")?.yes("durable_elt_batch")?
+                && receipt.field("plan_sha256")?.same(&fingerprint(plan)?)?
+        } else {
+            let grant = receipt.field("grant_id")?;
+            if !grant.is_string()
+                || !grant.truthy()?
+                || receipt
+                    .field("approved_by")?
+                    .different(&run.attr("user_id")?)?
+            {
+                return Ok(None);
+            }
+            let row = consumed(grant)?;
+            row.truthy()?
+                && row.attr("run_id")?.same(&run.attr("run_id")?)?
+                && row.attr("step_id")?.same(&id)?
+        };
+        return Ok(valid.then_some(id));
+    }
+    Ok(None)
 }
 
 pub type Interruption = (&'static str, Option<Vec<String>>);
@@ -286,6 +432,57 @@ mod python {
         )
     }
     #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn stale_ownership<'py>(
+        child: Value<'py>,
+        task_id: Value<'py>,
+        target: Value<'py>,
+        allow_parked: bool,
+        command: &Value<'py>,
+        declared: &Value<'py>,
+        effects: &Value<'py>,
+        lock: &Value<'py>,
+        task: &Value<'py>,
+        context: &Value<'py>,
+        parent: &Value<'py>,
+    ) -> PyResult<bool> {
+        super::Ownership {
+            task_id,
+            target,
+            allow_parked,
+        }
+        .check(
+            child,
+            |id| command.call1((id,)),
+            |meta| declared.call1((meta,))?.is_truthy(),
+            |run| effects.call1((run,))?.is_truthy(),
+            || lock.call0(),
+            |run| task.call1((run,)),
+            |run| context.call1((run,)),
+            |run, owner| parent.call1((run, owner)),
+            |item, key| item.call_method1("get", (key,)),
+        )
+    }
+    #[pyfunction]
+    fn stale_approval<'py>(
+        run: &Value<'py>,
+        digest: &Value<'py>,
+        restore: &Value<'py>,
+        fingerprint: &Value<'py>,
+        consumed: &Value<'py>,
+    ) -> PyResult<String> {
+        match super::approval(
+            run,
+            |v| digest.call1((v,)),
+            |v| restore.call1((v,)),
+            |v| fingerprint.call1((v,)),
+            |v| consumed.call1((v,)),
+        )? {
+            Some(id) => id.str()?.extract(),
+            None => Ok(String::new()),
+        }
+    }
+    #[pyfunction]
     fn stale_interruption(
         metadata: &Row<'_>,
         steps: &Value<'_>,
@@ -305,6 +502,8 @@ mod python {
         m.add_function(wrap_pyfunction!(stale_parked, m)?)?;
         m.add_function(wrap_pyfunction!(stale_checkpoint, m)?)?;
         m.add_function(wrap_pyfunction!(stale_handoff, m)?)?;
+        m.add_function(wrap_pyfunction!(stale_ownership, m)?)?;
+        m.add_function(wrap_pyfunction!(stale_approval, m)?)?;
         m.add_function(wrap_pyfunction!(stale_interruption, m)?)
     }
 }
@@ -327,4 +526,86 @@ fn stale_review_does_not_revive_old_inventory() {
     assert!(!claimed(Some(&review), Some(true)));
     assert!(!claimed(None, None));
     assert!(claimed(None, Some(true)));
+}
+
+#[test]
+fn recovery_locks_only_the_original_active_attempt() {
+    use serde_json::json;
+    use std::cell::Cell;
+
+    let child = json!({"run_id":"child","status":"running","metadata":{"runtime_context":{
+        "parent_run_id":"p","parent_task_id":"t","task_id":"t"
+    }}});
+    let context = &child["metadata"]["runtime_context"];
+    let check = |owner: &str, attempt, parked, state: &str| {
+        let parent = json!({"run_id":owner,"status":state,"metadata":{},"attempt":3});
+        let task = json!({"active_run_id":"p","attempt":attempt,"status":state});
+        let locked = Cell::new(false);
+        let allowed = Ownership {
+            task_id: &context["task_id"],
+            target: &task["active_run_id"],
+            allow_parked: parked,
+        }
+        .check(
+            &child,
+            |_| Ok(&serde_json::Value::Null),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            || {
+                locked.set(true);
+                Ok(&task)
+            },
+            |v| Ok(*v),
+            |_| Ok(context),
+            |_, id| {
+                assert_eq!(*id, "p");
+                Ok(&parent)
+            },
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        (allowed, locked.get())
+    };
+    assert_eq!(check("p", 3, false, "waiting_user"), (true, true));
+    assert_eq!(check("other", 3, false, "running"), (false, false));
+    assert_eq!(check("p", 4, false, "waiting_user"), (false, true));
+    assert_eq!(check("p", 3, false, "blocked"), (false, false));
+    assert_eq!(check("p", 3, true, "blocked"), (true, true));
+}
+
+#[test]
+fn restart_approval_requires_original_unsubmitted_step() {
+    use serde_json::{json, Value};
+    let mut run = json!({
+        "run_id":"r","user_id":"u",
+        "steps":[{"step_id":"s","status":"pending","tool_id":"elt_import","action":"execute"}],
+        "tool_calls":[],
+        "metadata":{"dispatch":{"approved_step_id":"s"},"approval_receipt":{
+            "step_id":"s","tool_id":"elt_import","action":"execute","params_sha256":"exact",
+            "grant_id":"g","approved_by":"u"
+        }}
+    });
+    let approved = |run: &Value, owner: &str| {
+        let row = json!({"step_id":"s","run_id":owner});
+        let digest = json!("exact");
+        approval(
+            &run,
+            |_| Ok(&digest),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |grant| {
+                assert_eq!(grant, "g");
+                Ok(&row)
+            },
+        )
+        .unwrap()
+        .is_some()
+    };
+    assert!(approved(&run, "r"));
+    assert!(!approved(&run, "another"));
+    run["tool_calls"] = json!([{"step_id":"s"}]);
+    assert!(!approved(&run, "r"));
+    run["tool_calls"] = json!([]);
+    run["metadata"]["approval_receipt"]["params_sha256"] = json!("stale");
+    assert!(!approved(&run, "r"));
 }
