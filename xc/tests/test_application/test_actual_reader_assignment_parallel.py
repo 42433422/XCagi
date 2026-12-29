@@ -192,7 +192,6 @@ def test_two_real_signed_reader_instances_overlap(
             },
         },
     )
-    print("OUTER", outer.get("status"), outer.get("error_code"), outer.get("pending_approval"))
     assert outer["pending_approval"] is True
     child = approve(outer)
     assert len(child.tool_calls) == 1
