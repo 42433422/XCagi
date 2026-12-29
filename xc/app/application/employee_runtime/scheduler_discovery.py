@@ -93,17 +93,7 @@ def _employees_root() -> Path | None:
 
 
 def _parse_manifest_schedule(manifest: dict[str, Any]) -> dict[str, Any] | None:
-    """解析 manifest 的 employee_config_v2.metadata.schedule 声明。
-
-    schedule 格式::
-        {"enabled": true, "hour": 9, "minute": 0,
-         "task": "...", "max_retries": 2, "weekdays": [1, 2, 3, 4, 5],
-         "timezone": "Asia/Tokyo"}
-
-    可用 monthdays: [1, 15] 代替 weekdays，短月缺失的日期跳过。
-    timezone 省略时沿用宿主时区，显式非法 IANA 名称拒绝该包。
-    未声明 schedule 或 enabled=false 返回 None。
-    """
+    """Read the explicit opt-in. Calendar validation is per enabled pack."""
     schedule = manifest
     for key in ("employee_config_v2", "metadata", "schedule"):
         if not isinstance(schedule, dict):
@@ -147,28 +137,23 @@ def _job_from_manifest(
         not isinstance(item, str) or not item.strip() for item in schedule_dependencies
     ):
         raise ValueError("invalid scheduled employee dependencies")
-    monthdays = schedule.get("monthdays", [])
-    if "monthdays" in schedule and (
-        "weekdays" in schedule or not isinstance(monthdays, list)
-        or not 1 <= len(monthdays) <= 31
-        or any(type(day) is not int or not 1 <= day <= 31 for day in monthdays)
-        or len(set(monthdays)) != len(monthdays)
-    ):
-        raise ValueError("invalid employee schedule monthdays")
-    weekdays = schedule.get("weekdays", list(_facade().DAILY_WEEKDAYS))
+    monthly = "monthdays" in schedule
+    key, maximum = ("monthdays", 31) if monthly else ("weekdays", 7)
+    days = schedule.get(key, list(_facade().DAILY_WEEKDAYS))
     if (
-        not isinstance(weekdays, list)
-        or not weekdays
-        or any(type(day) is not int or not 1 <= day <= 7 for day in weekdays)
-        or len(set(weekdays)) != len(weekdays)
+        (monthly and "weekdays" in schedule)
+        or not isinstance(days, list) or not 1 <= len(days) <= maximum
+        or any(type(day) is not int or not 1 <= day <= maximum for day in days)
+        or len(set(days)) != len(days)
     ):
-        raise ValueError("invalid employee schedule weekdays")
+        raise ValueError(f"invalid employee schedule {key}")
+    calendar = tuple(sorted(days))
     now = datetime.now(tz)
     job = _facade().EmployeeCronJob(
         job_id=employee_id,
         employee_id=employee_id,
         task=task,
-        schedule="monthly" if monthdays else "daily",
+        schedule="monthly" if monthly else "daily",
         hour=hour,
         minute=minute,
         timezone=str(tz.key),
@@ -177,14 +162,12 @@ def _job_from_manifest(
         source="manifest",
         depends_on=depends_on,
         schedule_depends_on=list(dict.fromkeys(item.strip() for item in schedule_dependencies)),
-        weekdays=() if monthdays else tuple(sorted(weekdays)),
-        monthdays=tuple(sorted(monthdays)),
+        weekdays=() if monthly else calendar,
+        monthdays=calendar if monthly else (),
         timezone_explicit="timezone" in schedule,
     )
     # Validate every plan digest inside the per-pack error boundary.
-    _ = job.schedule_rule
-    if monthdays:
-        _ = job.monthly_rule
+    job.calendar_fields()
     job.next_run_at = _facade()._initial_scheduled_run(now, hour, minute, job.weekdays, job.monthdays)
     return cast("EmployeeCronJob", job)
 

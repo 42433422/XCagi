@@ -8,7 +8,11 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any, Protocol, cast
 
-from app.application.agent_orchestrator.run_events import events_after, notify_control, sequence_run_events
+from app.application.agent_orchestrator.run_events import (
+    events_after,
+    notify_control,
+    sequence_run_events,
+)
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
@@ -18,14 +22,13 @@ from app.application.agent_orchestrator.run_models import (
 from app.application.agent_orchestrator.run_sql_repository import (
     SQLAlchemyAgentRunRepository,
     preserve_run_evidence,
-    validate_preserved_result,
     valid_stream_interruption_update,
     valid_stream_tool_audit_update,
+    validate_preserved_result,
 )
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import (
     AgentTask,
-    TaskControlAction,
     TaskControlCommand,
     TaskControlStatus,
     acknowledge_task_projection,
@@ -608,21 +611,15 @@ class InMemoryAgentRunRepository:
     ) -> TaskControlCommand:
         with self._lock:
             run = self._runs.get(str(run_id or ""))
-            task_id = task_id_of_run(run)
+            command = TaskControlCommand.request(run, run_id, action, requested_by)
             now = utc_now_iso()
             for previous in self._commands.values():
-                if previous.run_id == str(run_id or "") and previous.status == "requested":
+                if previous.run_id == command.run_id and previous.status == "requested":
                     previous.status = "superseded"
                     previous.applied_at = now
-            command = TaskControlCommand(
-                task_id=task_id,
-                run_id=str(run_id or ""),
-                action=cast(TaskControlAction, str(action)),
-                requested_by=requested_by,
-            )
             self._commands[command.command_id] = copy.deepcopy(command)
             notify_control(command.run_id)
-            return copy.deepcopy(command)
+            return command
 
     def latest_task_controls(self, run_ids: list[str]) -> dict[str, TaskControlCommand]:
         wanted = set(run_ids)

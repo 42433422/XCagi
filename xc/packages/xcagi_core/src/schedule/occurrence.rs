@@ -5,6 +5,47 @@ use crate::{
     surface::Source,
 };
 
+/// Own the civil calendar in Rust. Resolve only matching dates against the
+/// enrolled IANA zone on the host. A skipped local date can cost a whole month.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn employee_cron_dates(
+    ordinal: i32,
+    weekdays: Vec<u8>,
+    monthdays: Vec<u8>,
+    direction: i8,
+) -> Vec<i32> {
+    use chrono::{Datelike, NaiveDate};
+    let monthly = !monthdays.is_empty();
+    let horizon = if monthly { 93 } else { 8 };
+    let step = if direction < 0 { -1 } else { 1 };
+    (0..horizon)
+        .map(|i| i * step)
+        .filter(|offset| {
+            ordinal
+                .checked_add(*offset)
+                .and_then(NaiveDate::from_num_days_from_ce_opt)
+                .is_some_and(|date| {
+                    if monthly {
+                        monthdays.contains(&(date.day() as u8))
+                    } else {
+                        weekdays.contains(&(date.weekday().number_from_monday() as u8))
+                    }
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn civil_slots_keep_elapsed_day_and_skip_missing_month_ends() {
+    use employee_cron_dates as dates;
+    assert_eq!(dates(1, vec![1], vec![], 0), [0, 7]);
+    assert_eq!(dates(2, vec![1], vec![], -1), [-1]);
+    let feb = chrono::NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+    let start = chrono::Datelike::num_days_from_ce(&feb);
+    assert_eq!(dates(start, vec![], vec![31], 1), [59]);
+    assert_eq!(dates(start, vec![], vec![29], 1), [28, 57, 88]);
+}
+
 type Keys = (String, String, String);
 
 pub fn correlated<V: Source>(
@@ -118,6 +159,7 @@ mod host {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(super::employee_cron_dates, m)?)?;
         m.add_function(wrap_pyfunction!(employee_cron_correlation, m)?)
     }
 }

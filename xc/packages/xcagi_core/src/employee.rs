@@ -413,6 +413,22 @@ pub fn employee_cron_state(
     }
 }
 
+/// Return (record, notify). A verified original occurrence closes an open
+/// incident even if this tick failed. Missing evidence never closes it.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_incident(
+    open: bool,
+    failed: bool,
+    verified: bool,
+    since_notice_secs: Option<f64>,
+) -> (bool, bool) {
+    if verified {
+        return (open, false);
+    }
+    let due = !open || since_notice_secs.is_none_or(|age| age >= 300.0);
+    (failed, failed && due)
+}
+
 // A confirmed SQL admission releases the slot even on business failure.
 // No admission retries after cancellation or a change in schedule ownership.
 #[cfg_attr(feature = "python", pyfunction)]
@@ -816,6 +832,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
     m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_cron_incident, m)?)?;
     m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
     m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
@@ -860,6 +877,16 @@ fn memory_is_private_by_default_and_modality_order_is_stable() {
         perception_options("image", [true, true, false]),
         ("image", vec!["document", "image", "text"])
     );
+}
+
+#[test]
+fn cron_incident_needs_evidence_and_throttles_only_the_notice() {
+    use employee_cron_incident as decide;
+    assert_eq!(decide(false, true, true, None), (false, false));
+    assert_eq!(decide(true, true, true, None), (true, false));
+    assert_eq!(decide(true, false, false, None), (false, false));
+    assert_eq!(decide(true, true, false, Some(299.999999)), (true, false));
+    assert_eq!(decide(true, true, false, Some(300.0)), (true, true));
 }
 
 #[test]

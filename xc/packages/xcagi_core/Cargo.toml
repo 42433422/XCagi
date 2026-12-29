@@ -13,6 +13,7 @@ crate-type = ["rlib", "cdylib"]
 python = ["dep:pyo3"]
 
 [dependencies]
+chrono = { version = "=0.4.43", default-features = false }
 indexmap = "=2.15.0"
 lru = { version = "=0.18.2", default-features = false }
 memchr = "=2.8.4"

@@ -45,26 +45,17 @@ def window_state(record: dict, when: datetime) -> str:
         return "invalid"
 
 
-def weekdays_match(value: Any, expected: tuple[int, ...]) -> bool:
-    """Old registrations are daily; malformed persisted scopes fail closed."""
-    return (
-        isinstance(value, list)
-        and all(type(day) is int for day in value)
-        and value == list(expected)
-    )
-
-
-def registered_schedule_matches(record: dict[str, Any], job: Any) -> bool:
-    """A missing calendar is a legacy daily plan, never a monthly enrollment."""
-    if not weekdays_match(record.get("weekdays", [1, 2, 3, 4, 5, 6, 7]), job.weekdays):
-        return False
-    if not job.monthdays:
-        return (
-            "monthdays" not in record and "monthly_rule" not in record
-            and record.get("schedule_rule") == job.schedule_rule
-        )
-    return (
-        weekdays_match(record.get("monthdays"), job.monthdays)
-        and record.get("monthly_rule") == job.monthly_rule
-        and ("schedule_rule" not in record or record["schedule_rule"] == job.schedule_rule)
-    )
+def registered_schedule_matches(record: dict[str, Any], job: Any, *, prefix: str = "") -> bool:
+    """Match the same frozen fields on enrollments and original cron runs."""
+    for name, expected in job.calendar_fields().items():
+        key = prefix + name
+        if key not in record and name == "schedule_rule" and job.monthdays:
+            continue  # Legacy monthly grants were bound by monthly_rule alone.
+        value = record.get(key, list(range(1, 8)) if name == "weekdays" else None)
+        if isinstance(expected, list) and (
+            not isinstance(value, list) or any(type(day) is not int for day in value)
+        ):
+            return False
+        if value != expected:
+            return False
+    return bool(job.monthdays) or not any(prefix + k in record for k in ("monthdays", "monthly_rule"))

@@ -113,25 +113,18 @@ def set_registration(
             old["registered_at"] if unchanged else cron.datetime.now(cron.UTC).isoformat()
         )
         generation = cron._registration_generation(old) if unchanged else uuid.uuid4().hex
-        if (
-            notify_on_execution_failure is not None
-            and type(notify_on_execution_failure) is not bool
+        grants = {}
+        for key, selection, label in (
+            ("failure_notice_grant", notify_on_execution_failure, "失败"),
+            ("result_notice_grant", notify_on_result_ready, "结果"),
         ):
-            raise cron.UnifiedTaskConflictError("失败提醒需要登记负责人明确选择")
-        notice_grant = registration_notice_grant(
-            enabled=enabled,
-            same_enrollment=unchanged,
-            previous=old.get("failure_notice_grant"),
-            requested=notify_on_execution_failure,
-        )
-        if notify_on_result_ready is not None and type(notify_on_result_ready) is not bool:
-            raise cron.UnifiedTaskConflictError("结果提醒需要登记负责人明确选择")
-        result_grant = registration_notice_grant(
-            enabled=enabled,
-            same_enrollment=unchanged,
-            previous=old.get("result_notice_grant"),
-            requested=notify_on_result_ready,
-        )
+            if selection is not None and type(selection) is not bool:
+                raise cron.UnifiedTaskConflictError(f"{label}提醒需要登记负责人明确选择")
+            grant = registration_notice_grant(
+                enabled=enabled, same_enrollment=unchanged, previous=old.get(key), requested=selection
+            )
+            if grant:
+                grants[key] = grant
         value = json.dumps(
             {
                 "enabled": enabled,
@@ -140,17 +133,10 @@ def set_registration(
                 "registered_at": registered_at,
                 "scope_hash": scope_hash,
                 "generation": generation,
-                "weekdays": list(job.weekdays),
-                "schedule_rule": job.schedule_rule,
-                **(
-                    {"monthdays": list(job.monthdays), "monthly_rule": job.monthly_rule}
-                    if job.monthdays
-                    else {}
-                ),
+                **job.calendar_fields(),
                 "context": safe if enabled else {},
                 **bounds,
-                **({"failure_notice_grant": notice_grant} if notice_grant else {}),
-                **({"result_notice_grant": result_grant} if result_grant else {}),
+                **grants,
             },
             allow_nan=False,
         )

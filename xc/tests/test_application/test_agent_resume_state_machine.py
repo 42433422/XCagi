@@ -31,6 +31,19 @@ def repository(request, tmp_path):
         engine.dispose()
 
 
+@pytest.mark.parametrize("state,action", [("cancelled", "pause"), ("queued", "resume")])
+def test_control_admission_preserves_authoritative_receipt(repository, state, action):
+    from app.application.agent_orchestrator.task_execution_models import ExecutionControlConflict
+
+    run = AgentRun("owner", "original control", status=state)
+    run.metadata.update(runtime_type="xiaox", _xiaox_queued_request={"state": "queued"})
+    repository.save(run)
+    prior = repository.request_task_control(run.run_id, "cancel")
+    with pytest.raises(ExecutionControlConflict):
+        repository.request_task_control(run.run_id, action)
+    assert repository.latest_task_control(run.run_id).to_dict() == prior.to_dict()
+
+
 class Lifecycle(RunLifecycleMixin):
     def __init__(self, repository):
         self._repo = repository

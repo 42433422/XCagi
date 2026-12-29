@@ -10,6 +10,32 @@ use crate::{
     surface::Source,
 };
 
+/// Evaluate under the repository run fence, before superseding any command.
+/// A requested cancellation can be replaced until the run itself is cancelled.
+pub fn command_conflict<V: RunData>(
+    run: &V,
+    action: &str,
+) -> Result<Option<&'static str>, V::Error> {
+    if run.is_null() {
+        return Ok(None);
+    }
+    let status = run.attr("status")?;
+    if action == "pause" && status.equals("cancelled")? {
+        return Ok(Some("任务已结束，迟到的暂停命令不能覆盖原控制回执"));
+    }
+    if action == "resume" && status.equals("queued")? {
+        let meta = run.attr("metadata")?;
+        let pending = meta.field("_xiaox_queued_request")?;
+        if meta.field("runtime_type")?.equals("xiaox")?
+            && pending.is_object()
+            && pending.field("state")?.equals("queued")?
+        {
+            return Ok(Some("原任务已在排队，不能覆盖原控制回执"));
+        }
+    }
+    Ok(None)
+}
+
 pub fn active_control<V: Record + Receipt>(command: &V) -> Result<bool, V::Error> {
     if command.is_null() {
         return Ok(false);
@@ -185,6 +211,19 @@ pub fn rewind<V: RunData>(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn commands_respect_original_control_receipts() {
+        let mut run = json!({"status":"running","metadata":{"runtime_type":"xiaox","_xiaox_queued_request":{"state":"queued"}}});
+        assert_eq!(command_conflict(&&run, "pause").unwrap(), None);
+        run["status"] = json!("cancelled");
+        assert!(command_conflict(&&run, "pause").unwrap().is_some());
+        assert_eq!(command_conflict(&&run, "cancel").unwrap(), None);
+        run["status"] = json!("queued");
+        assert!(command_conflict(&&run, "resume").unwrap().is_some());
+        run["metadata"]["runtime_type"] = json!("other");
+        assert_eq!(command_conflict(&&run, "resume").unwrap(), None);
+    }
+
     #[test]
     fn resume_does_not_reopen_terminal_or_unsettled_work() {
         let cancelled = json!({"status":"cancelled"});

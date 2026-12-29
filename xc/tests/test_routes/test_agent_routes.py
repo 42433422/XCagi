@@ -21,7 +21,6 @@ from app.application.agent_orchestrator import (
     get_agent_run_repository,
     set_agent_run_repository_for_tests,
 )
-from app.application.agent_orchestrator.run_control import clear_run_controls_for_tests
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.task_dispatcher import (
     set_agent_task_dispatcher_for_tests,
@@ -1580,7 +1579,6 @@ def test_pause_resume_and_cancel_historical_run(
     local_tools, trusted_actor, monkeypatch, route_read_source
 ) -> None:
     get_agent_run_repository().clear()
-    clear_run_controls_for_tests()
     actor, client = _enterprise_admin(trusted_actor, monkeypatch)
     source_output, source_reads = route_read_source(actor, "products", [], "XG-5003")
     with patch(
@@ -2401,47 +2399,48 @@ def test_queue_recovery_stop_projects_consistently_without_overwriting_receipts(
         assert runs.get_task(user_id="u1", task_id="recovery-projection").to_dict() == task_before
 
 
-def test_task_control_command_survives_process_local_control_reset() -> None:
-    repository = get_agent_run_repository()
-    repository.clear()
-    clear_run_controls_for_tests()
-    run = AgentRun(user_id="task-owner", message="长任务", status="running")
-    run.metadata["runtime_context"] = {"task_id": "durable-control-task"}
-    run.metadata["execution"] = {"state": "active"}
-    run.metadata["task_context"] = {
-        "task_id": "durable-control-task",
-        "title": "长任务",
-        "root_run_id": run.run_id,
-        "attempt": 1,
-    }
-    repository.save(run)
+@pytest.mark.parametrize("durable", [False, True])
+def test_worker_applies_original_task_control_command(tmp_path, durable):
+    path = tmp_path / "worker-control.db"
+    with _task_repositories(path, durable) as (repository, _, _, _):
+        run = AgentRun(user_id="task-owner", message="长任务", status="running")
+        run.metadata["runtime_context"] = {"task_id": "durable-control-task"}
+        run.metadata["execution"] = {"state": "active"}
+        run.metadata["task_context"] = {
+            "task_id": "durable-control-task",
+            "title": "长任务",
+            "root_run_id": run.run_id,
+            "attempt": 1,
+        }
+        repository.save(run)
 
-    orchestrator = AgentOrchestrator(repository=repository)
-    paused = orchestrator.pause_run(run.run_id, requested_by="task-owner")
-    assert paused is not None
-    assert paused.status == "running"
-    assert paused.metadata["control_request"]["status"] == "requested"
-    command = repository.latest_task_control(run.run_id)
-    assert command is not None
-    assert command.action == "pause"
-    assert command.status == "requested"
+        orchestrator = AgentOrchestrator(repository=repository)
+        paused = orchestrator.pause_run(run.run_id, requested_by="task-owner")
+        assert paused is not None
+        assert paused.status == "running"
+        assert paused.metadata["control_request"]["status"] == "requested"
+        command = repository.latest_task_control(run.run_id)
+        assert command is not None
+        assert command.action == "pause"
+        assert command.status == "requested"
 
-    clear_run_controls_for_tests()
-    worker_snapshot = repository.get(run.run_id)
-    assert worker_snapshot is not None
-    assert worker_snapshot.status == "running"
-    assert "control_request" not in worker_snapshot.metadata
-    assert (
-        AgentOrchestrator(repository=repository)._apply_requested_control(worker_snapshot) is True
-    )
-    applied = repository.latest_task_control(run.run_id)
-    assert applied is not None
-    assert applied.command_id == command.command_id
-    assert applied.status == "applied"
-    assert applied.applied_at
-    persisted = repository.get(run.run_id)
-    assert persisted is not None
-    assert persisted.status == "paused"
+    # Reopen SQL from disk so the worker cannot reuse the controller's connection.
+    with _task_repositories(path, durable) as (repository, _, _, _):
+        worker_snapshot = repository.get(run.run_id)
+        assert worker_snapshot is not None
+        assert worker_snapshot.status == "running"
+        assert "control_request" not in worker_snapshot.metadata
+        assert (
+            AgentOrchestrator(repository=repository)._apply_requested_control(worker_snapshot) is True
+        )
+        applied = repository.latest_task_control(run.run_id)
+        assert applied is not None
+        assert applied.command_id == command.command_id
+        assert applied.status == "applied"
+        assert applied.applied_at
+        persisted = repository.get(run.run_id)
+        assert persisted is not None
+        assert persisted.status == "paused"
 
 
 def _start_clarification_run():
