@@ -289,7 +289,50 @@ def validate_run_contract_output(run: Any, output: Any | None = None) -> None:
         raise SubtaskContractError("contract_missing", "原子任务缺少冻结合同")
     revised = (run.metadata.get("plan_revision") or {}).get("version")
     schema = _actions_and_output(run)[1] if revised else None
+    if output is None and not revised:
+        output = _assignment_contract_envelope(run, contract)
     validate_contract_output(contract, run.final_output if output is None else output, output_schema=schema)
+
+
+def _assignment_contract_envelope(run: Any, contract: dict[str, Any]) -> Any:
+    """Validate the declared business envelope, not duplicated host audit copies.
+
+    The original tool receipt and accepted verification stay intact in SQL and
+    the scoped manifest. The existing readback checks those independently. The
+    frozen contract's JSON bound applies to its business node output, not three
+    repeat copies of that output in the host's final diagnostic envelope.
+    """
+    final = run.final_output
+    if (
+        run.status != "completed" or len(run.steps) != 1
+        or contract.get("delivery_kind") != "envelope" or contract.get("delivery_schema")
+    ):
+        return final
+    step = run.steps[0]
+    payload = step.params.get("input")
+    if (step.tool_id, step.action) != ("employee", "execute") or not (
+        isinstance(payload, dict) and isinstance(payload.get("assignments"), list)
+    ):
+        return final
+    if contract.get("output_schema") != _actions_and_output(run)[1]:
+        return final
+    from app.application.agent_orchestrator.result_verification import latest_step_call
+
+    call = latest_step_call(run, step)
+    nodes = final.get("node_outputs")
+    node = nodes.get(step.node_id) if isinstance(nodes, dict) else None
+    if (
+        call is None or not isinstance(node, dict) or set(nodes) != {step.node_id}
+        or step.status != "completed" or call.status != "completed"
+        or node.get("execution_receipt") != call.output
+        or node.get("verification") != call.metadata.get("verification")
+    ):
+        return final
+    # Only the two exact host copies are omitted; every actual business field
+    # stays in the same bounded schema, and the ledger is never rewritten.
+    return {"node_outputs": {step.node_id: {
+        key: value for key, value in node.items() if key not in {"verification", "execution_receipt"}
+    }}}
 
 
 def _bind_first_child_goal_scope(run: Any, context: dict[str, Any]) -> None:

@@ -656,6 +656,14 @@ async def run_xiaox_agent(
                     )
                 run.error = str(result.get("error") or run.error or "")
                 output_files = released_runtime_artifacts(result)
+                if result.get("ok") is True and result.get("execution_state") == "completed":
+                    from app.infrastructure.xiaox.receipts import released_descendant_artifacts
+
+                    known_files = {(item["run_id"], item["artifact_id"]) for item in output_files}
+                    output_files.extend(
+                        item for item in released_descendant_artifacts(run, store.repository.get)
+                        if (item["run_id"], item["artifact_id"]) not in known_files
+                    )
                 result["artifacts"] = [
                     artifact.to_dict() for artifact in run.artifacts
                 ] + output_files

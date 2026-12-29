@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from app.domain.workbook_write_contract import WORKBOOK_READER
+from app.domain.workbook_write_contract import WORKBOOK_READER, WORKBOOK_WRITER
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,14 @@ EMPLOYEE_BY_SUFFIX: dict[str, str] = {
     ".pptx": "ppt-full-read-employee",
     ".ppt": "ppt-full-read-employee",
 }
+
+
+def employee_office_execution_route(
+    candidates: list[str], *, actor_bound: bool
+) -> tuple[str | None, bool]:
+    """The original scoped executor route, including aliases already resolved by the loader."""
+    reader = next((pack for pack in candidates if pack in EMPLOYEE_BY_SUFFIX.values()), None)
+    return reader, WORKBOOK_WRITER in candidates and actor_bound
 
 
 def resolve_office_read_employee(filename: str) -> str:

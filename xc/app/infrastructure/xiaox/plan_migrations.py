@@ -335,6 +335,11 @@ def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
                         ):
                             db.rollback()
                             continue
+                        # Desktop and host session factories disable autoflush.
+                        # Flush this prepared CAS inside the original transaction
+                        # before refreshing the ORM row, or the refresh reads
+                        # the old snapshot and discards the pending migration.
+                        db.flush()
                         record = db.get(AgentRunRecord, run_id, populate_existing=True)
                         prepared = store.repository._record_to_run(record)
                         if prepared is None:

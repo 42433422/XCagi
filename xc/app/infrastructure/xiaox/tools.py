@@ -147,12 +147,90 @@ def action_identity(args: dict[str, Any]) -> tuple[str, str]:
     return tool, action
 
 
+_EMPLOYEE_ASSIGNMENT_HINT = (
+    "需要同时安排互不依赖的员工任务时，用一次 employee.execute 的 input.assignments 提交全部节点，"
+    "每个节点独立 task_id、employee_id、objective、input，独立节点 depends_on=[]；同一员工可分配多个实例。"
+    "顶层 employee_id 是本次协调入口，须从本轮已授权名单选择支持通用执行的员工；"
+    "专用办公文件读取（表格、文档等）或模板写入员工只能作为实际节点，不能同时作为批次顶层入口。"
+    "每个节点依该员工自己的 input 契约传参；本轮上传工作簿的专用读取节点使用已授权附件 upload_id，"
+    "不可将文件名当作文件路径；required_capabilities 仅填写已确认可用的实际能力，未知可省略。"
+    "独立节点由现有调度器在原权限、审批和预算允许时并行，不能保证所有动作同时执行。"
+    "不要把两次顺序 execute_action 称为并行。"
+)
+
+
+
+def _scoped_office_assignment_root(employee_id: str) -> bool:
+    """Match the trusted actor's real office executor route, not a separate roster."""
+    from app.application.employee_runtime.loader import candidate_pack_ids
+    from app.application.office_parse_app_service import employee_office_execution_route
+
+    reader, writer = employee_office_execution_route(
+        candidate_pack_ids(employee_id), actor_bound=True
+    )
+    return bool(reader or writer)
+
+
+def _assignment_root_hint(employees: list[dict[str, Any]]) -> str:
+    """Use only current authorized directory rows, not a static employee roster."""
+    candidates = [
+        row["employee_id"] for row in employees
+        if not _scoped_office_assignment_root(row["employee_id"])
+    ]
+    if not candidates:
+        return "当前返回名单没有通用批次根候选；可继续查询本轮已授权员工目录。"
+    return "当前返回名单中的通用批次根候选（仍须通过原授权和参数检查）：" + "、".join(candidates) + "。"
+
+
 def tool_refusal(code: str, message: str, **details: Any) -> dict[str, Any]:
     """Only for requests declined before claiming a business child."""
     return {
         "success": False, "verified": False, "status": "not_started",
         "error_code": code, "message": message, **details,
     }
+
+
+# The accepted plan supplies the only identifiers that may enter this
+# diagnostic. Never log caller arguments, model text, or exception messages.
+_PLANNED_REFUSAL_CODES = CONTRACT_ERRORS | {
+    "invalid_arguments", "invalid_call", "identity_override", "schema_validation_failed",
+    "contract_not_published", "execution_mode_plan_blocked", "complexity_assessment_required",
+    "complexity_plan_required", "hierarchy_node_required", "hierarchy_capability_mismatch",
+    "hierarchy_dependency_pending", "hierarchy_call_conflict", "hierarchy_authority_changed",
+    "hierarchy_version_conflict", "management_dispatch_changed", "subtask_budget_unknown",
+    "binding_conflict", "binding_missing", "goal_changed", "verification_required",
+    "workbook_plan_invalid", "workbook_manual_approval_required",
+    "waiting_user", "call_in_progress", "autonomy_level_denied", "budget_exceeded",
+    "budget_required", "call_limit", "reconciliation_required", "invalid_budget",
+    "invalid_cost", "goal_required", "goal_mismatch", "call_conflict",
+    "draft_scope_changed", "verification_only", "run_inactive", "user_feedback_pending",
+    "employee_patch_budget_scope",
+}
+
+
+def _log_planned_refusal(binding: XiaoxBinding, arguments: dict[str, Any], code: Any) -> None:
+    nodes = (binding.run.metadata.get("runtime_hierarchy") or {}).get("nodes")
+    if not isinstance(nodes, dict) or not nodes:
+        return
+    identity = action_identity(arguments)
+    matched = [
+        node_id for node_id, row in nodes.items()
+        if isinstance(row, dict)
+        and isinstance(capability := row.get("capability"), dict)
+        and (capability.get("tool_id"), capability.get("action")) == identity
+    ]
+    # Only accepted public capability identifiers, not arbitrary attempted tool
+    # strings. Hash bound node IDs to avoid logging a model-authored label.
+    tool, action = (identity if matched and all(
+        re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", value) for value in identity
+    ) else ("unbound", "unbound"))
+    requested = arguments.get("goal_node_id")
+    node_ref = canonical_digest(requested)[:16] if isinstance(requested, str) and requested in matched else "unbound"
+    public_code = code if isinstance(code, str) and code in _PLANNED_REFUSAL_CODES else "other_refusal"
+    logger.warning(
+        "planned_action_failed run=%s tool=%s action=%s node_ref=%s code=%s",
+        binding.run_id, tool, action, node_ref, public_code,
+    )
 
 
 @contextmanager
@@ -213,6 +291,107 @@ def _catalog_view(binding, arguments, receipt):
     ) if k in verification}
     public = {k: call[k] for k in ("call_id", "tool_id", "action", "status", "cost_units") if k in call}
     return {**view, "tool_calls": [{**public, "output": summary}]}
+
+
+def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Thin the repeated audit envelope, never the authorized employee roster.
+
+    Only the successful model-facing list with a published execution contract
+    is eligible. The complete original call, including audit metadata, stays
+    in the SQL receipt and remains available through task_evidence.
+    """
+    if (
+        receipt.get("status") != "completed"
+        or receipt.get("success") is not True
+        or receipt.get("contract_checked") is not True
+        or receipt.get("execution_receipt_verified") is not True
+        or receipt.get("reconciliation_required")
+        or receipt.get("pending_approval")
+        or receipt.get("needs_user_input")
+        or not isinstance(receipt.get("call_id"), str)
+        or not receipt["call_id"]
+        or not isinstance(receipt.get("employee_execution_contract"), dict)
+        or (receipt["employee_execution_contract"].get("tool_id"),
+            receipt["employee_execution_contract"].get("action")) != ("employee", "execute")
+        or not receipt["employee_execution_contract"].get("schema_digest")
+    ):
+        return receipt
+    calls = receipt.get("tool_calls")
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        return receipt
+    call = calls[0]
+    output = call.get("output")
+    if (
+        (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "list", "completed")
+        or not isinstance(output, dict)
+        or output.get("success") is not True
+        or not isinstance(output.get("data"), list)
+        or not output["data"]
+    ):
+        return receipt
+
+    # Keep the model's employee choices, every roster value, verification,
+    # status, approval feedback, published schema, and identity intact. Only
+    # the duplicated inner call metadata and independent audit envelope are
+    # omitted; neither carries a new model-action authorization.
+    view = {k: value for k, value in receipt.items() if k not in {"call_receipts", "result_manifest"}}
+    view["tool_calls"] = [{k: value for k, value in call.items() if k != "metadata"}]
+    view["receipt_detail"] = {"tool": "task_evidence", "call_id": receipt["call_id"]}
+    return view
+
+
+def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Return one canonical copy of an already delivered employee batch to the model.
+
+    The host's SQL receipt, verification evidence and result manifest are never
+    changed. Failures, approvals, and non-assignment operations stay intact.
+    """
+    group = receipt.get("receipts")
+    if isinstance(group, list):
+        return {**receipt, "receipts": [_assignment_model_view(item) if isinstance(item, dict) else item for item in group]}
+    calls = receipt.get("tool_calls") or []
+    manifest = receipt.get("result_manifest") or {}
+    verification = receipt.get("verification") or {}
+    if (
+        receipt.get("status") != "completed" or receipt.get("success") is not True
+        or receipt.get("verified") is not True or receipt.get("contract_checked") is not True
+        or receipt.get("pending_approval") or receipt.get("needs_user_input") or receipt.get("reconciliation_required")
+        or not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict)
+        or not isinstance(manifest, dict) or manifest.get("complete") is not True
+        or not isinstance(verification, dict) or verification.get("accepted") is not True
+    ):
+        return receipt
+    call = calls[0]
+    if (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "execute", "completed"):
+        return receipt
+    proof = (call.get("metadata") or {}).get("verification") or {}
+    if not isinstance(proof, dict) or proof.get("accepted") is not True:
+        return receipt
+    delivery = next((check.get("evidence", {}).get("verified_delivery")
+                     for check in proof.get("checks", []) if isinstance(check, dict)
+                     and check.get("source") == "employee_assignment_run" and check.get("status") == "passed"
+                     and isinstance(check.get("evidence"), dict)
+                     and check["evidence"].get("business_effect_verified") is True), None)
+    if not isinstance(delivery, dict) or not isinstance(delivery.get("assignment_outputs"), dict):
+        return receipt
+    # assignment_outputs and node_outputs are two names for the same original
+    # results. Retain all actual fields under local task IDs; omit audit copies.
+    data = {key: value for key, value in delivery.items() if key != "node_outputs"}
+    refs = [artifact for source in manifest.get("sources", []) if isinstance(source, dict)
+            for artifact in source.get("artifacts", []) if isinstance(artifact, dict)]
+    view = {key: receipt[key] for key in (
+        "call_id", "run_id", "task_id", "status", "success", "verified", "contract_checked",
+        "ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required",
+        "state_dimensions", "message", "feedback",
+    ) if key in receipt}
+    view["verification"] = {key: verification[key] for key in (
+        "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
+    ) if key in verification}
+    public_call = {key: call[key] for key in ("call_id", "tool_id", "action", "status", "cost_units") if key in call}
+    return {**view, "tool_calls": [{**public_call, "output": {"success": True, "data": data}}],
+            "original_artifact_refs": refs,
+            "model_view": "assignment_outputs_once",
+            "result_manifest_digest": manifest.get("digest")}
 
 
 class XiaoxToolBridge:
@@ -700,6 +879,8 @@ class XiaoxToolBridge:
             generation = binding.generation
             self.store.admit_tool_invocation(binding.run_id, name, {}, generation=generation)
             self.store.observe_tool_result(binding.run_id, name, {}, result, generation=generation)
+            if name == "execute_action":
+                _log_planned_refusal(binding, {}, result.get("error_code"))
         return result
 
     def invoke(self, token: str, name: str, arguments: dict[str, Any], *, model_view=False) -> dict[str, Any]:
@@ -730,7 +911,12 @@ class XiaoxToolBridge:
                 # Expand before policy, validation, idempotency and receipt accounting.
                 arguments["params"] = original
             if name in {"execute_action", "execute_read"} and isinstance(arguments.get("params"), dict):
-                params = self.action_parameters(arguments, host_read=name == "execute_read")
+                try:
+                    params = self.action_parameters(arguments, host_read=name == "execute_read")
+                except XiaoxBindingError as exc:
+                    if name == "execute_action":
+                        _log_planned_refusal(binding, arguments, exc.code)
+                    raise
                 if target == ("desktop_automation", "computer_observe"):
                     from app.application.desktop_consent import local_input_session
 
@@ -795,28 +981,87 @@ class XiaoxToolBridge:
             except XiaoxBindingError as exc:
                 if name == "task_plan_revise":
                     logger.warning("task_plan_revise rejected run=%s code=%s", binding.run_id, exc.code)
+                elif name == "execute_action" and not host_read:
+                    _log_planned_refusal(binding, arguments, exc.code)
                 # Execution errors can follow dispatch. Do not infer not_started.
                 if exc.before_dispatch or (name in {"capability_search", "capability_describe"} and exc.code in DISCOVERY_ERRORS):
                     observe(name, {"success": False, "status": "not_started", "error_code": exc.code})
                 raise
+            if (
+                name == "execute_action" and not host_read
+                and result.get("success") is False and result.get("status") == "not_started"
+            ):
+                _log_planned_refusal(binding, arguments, result.get("error_code"))
             observe(name, result)
             from app.application.agent_runtime.task_complexity import observe_complexity
 
             observed = observe_complexity(self, binding, name, result)
             # Durable business results already carry their call identity from
             # _evidence. Preserve the projected read identity on validation refusals.
+            if model_view and name == "execute_action" and target == ("employee", "list"):
+                observed = self._employee_list_contract(binding, observed)
+                observed = _employee_list_model_view(observed)
             if host_read and "call_id" not in observed:
                 return {**observed, "call_id": arguments["call_id"]}
             if model_view and name == "execute_action" and arguments.get("tool_id") in ("products", "customers"):
                 return _catalog_view(binding, arguments, observed)
+            if model_view and name in {"execute_action", "task_evidence"}:
+                return _assignment_model_view(observed)
             return observed
+
+    def _employee_list_contract(self, binding: XiaoxBinding, receipt: dict[str, Any]) -> dict[str, Any]:
+        """Publish the same live contract as discovery after a genuine employee list receipt."""
+        if (
+            receipt.get("status") != "completed" or receipt.get("success") is not True
+            or receipt.get("contract_checked") is not True
+            or receipt.get("execution_receipt_verified") is not True
+            or receipt.get("pending_approval") or receipt.get("reconciliation_required")
+            or receipt.get("needs_user_input")
+        ):
+            return receipt
+        calls = receipt.get("tool_calls") or []
+        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+            return receipt
+        call = calls[0]
+        output = call.get("output")
+        if (
+            (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "list", "completed")
+            or not isinstance(output, dict) or output.get("success") is not True
+            or not isinstance(output.get("data"), list)
+        ):
+            return receipt
+        listed = {
+            row["employee_id"] for row in output["data"]
+            if isinstance(row, dict) and isinstance(row.get("employee_id"), str)
+        }
+        if not listed:
+            return receipt
+        current = self.store.check_current(binding.run_id, generation=binding.generation, check_budget=False)
+        try:
+            employees, spec = self._discover_employees(current, "")
+        except XiaoxBindingError as exc:
+            if exc.code in DISCOVERY_ERRORS:
+                return receipt
+            raise
+        if spec is None or not any(row["employee_id"] in listed for row in employees):
+            return receipt
+        contract = self._contract_for_run(current, spec)
+        self._remember_contracts(current, [(spec, contract["schema_digest"])])
+        return {
+            **receipt,
+            "employee_execution_contract": contract,
+            "next_step": "按本轮已授权员工名单选择 employee_id，并依 employee_execution_contract 使用 execute_action；"
+                         "无需重复检索。执行时仍校验员工权限、参数、审批和预算。",
+        }
 
     def _contract_for_run(self, binding: XiaoxBinding, spec: ToolActionSpecV2) -> dict[str, Any]:
         contract = capability_contract(spec)
         if (spec.tool_id, spec.action) == OFFICE_ACTION:
             contract = {**contract, "description": WORD_DRAFT_HINT + (contract.get("description") or "")}
-        if (spec.tool_id, spec.action) == ("employee", "execute") and self._original_employee_call(binding):
-            return {**contract, "description": _EMPLOYEE_DISPATCH_HINT}
+        if (spec.tool_id, spec.action) == ("employee", "execute"):
+            if self._original_employee_call(binding):
+                return {**contract, "description": _EMPLOYEE_DISPATCH_HINT}
+            return {**contract, "description": (contract.get("description") or "") + _EMPLOYEE_ASSIGNMENT_HINT}
         return contract
 
     def _invoke_bound(
@@ -857,13 +1102,14 @@ class XiaoxToolBridge:
                 "employee_id", "label", "department", "area", "description", "allowed_actions", "actions_status"
             )
             if employee_spec is not None and employee_page:
-                employee_contract = capability_contract(employee_spec)
+                employee_contract = self._contract_for_run(binding, employee_spec)
                 published.append((employee_spec, employee_contract["schema_digest"]))
             self._remember_contracts(binding, published)
             next_step = ("选中后直接用 execute_action，传 tool_id、action、params，不必再 describe。"
                          "execute_read 仅支持首层列出的只读项。" if page else "没有匹配动作，不重复相同查询。")
             if employee_page and not page:
-                next_step = "按岗位和职责选择 employee_id，用 employee_execution_contract 提交 execute_action；协作用 input.assignments。"
+                next_step = ("按岗位和职责选择 employee_id，用 employee_execution_contract 提交 execute_action；"
+                             + _EMPLOYEE_ASSIGNMENT_HINT + _assignment_root_hint(employee_page))
             if offset == 0 and not staff_only:
                 from app.application.desktop_consent import device_guidance, local_input_session
 
@@ -1204,10 +1450,20 @@ class XiaoxToolBridge:
             # diagnostics only on rejection, not on every successful call.
             violation = action_schema_violation(spec, params)
             error_code = validation.error_code or "schema_validation_failed"
+            message = (
+                "参数未通过校验，请按当前 input_schema 修正。"
+                if error_code == "schema_validation_failed" else validation.message
+            )
+            if (
+                action == ("employee", "execute")
+                and isinstance(params.get("input"), dict)
+                and "assignments" in params["input"]
+                and _scoped_office_assignment_root(params.get("employee_id", ""))
+            ):
+                message += "批次顶层 employee_id 不可使用专用办公文件员工。" + _EMPLOYEE_ASSIGNMENT_HINT
             return tool_refusal(
                 error_code,
-                "参数未通过校验，请按当前 input_schema 修正。"
-                if error_code == "schema_validation_failed" else validation.message,
+                message,
                 **({"schema_violation": violation} if violation else {}),
             )
         # The shared validator returns the exact execution payload, including
@@ -1215,6 +1471,16 @@ class XiaoxToolBridge:
         assert validation.normalized_params is not None
         params = validation.normalized_params
         args["params"] = params
+        if (
+            action == ("employee", "execute")
+            and isinstance(params.get("input"), dict)
+            and "assignments" in params["input"]
+            and _scoped_office_assignment_root(params.get("employee_id", ""))
+        ):
+            return tool_refusal(
+                "employee_assignment_scope_denied",
+                "批次顶层 employee_id 不可使用专用办公文件员工。" + _EMPLOYEE_ASSIGNMENT_HINT,
+            )
         if spec.tool_id == "aiopen" and not spec.is_read_only_call(params):
             from app.application.aiopen.agent_bridge import inline_verification
 
