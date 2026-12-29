@@ -212,15 +212,10 @@ def _failed_execution_receipt(child: Any, step: Any, record: Any) -> dict[str, A
 
 
 def _attest_attempt(child, step, record, report):
-    original = replace(step, params=record.params, output=record.output)
-    if not report:
-        return _bound_call(child, original, record)
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
-    try:
-        return _accepted_report_valid(child, original, record)
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False
+    verify = _accepted_report_valid if report else _bound_call
+    return verify(child, replace(step, params=record.params, output=record.output), record)
 
 
 def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
@@ -228,17 +223,22 @@ def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
     return _failure_proof(child, {})
 
 
-def _failure_proof(child: AgentRun, settled: dict[str, str]) -> dict[str, Any] | None:
+def _failure_proof(
+    child: AgentRun, settled: dict[str, str], *, steps: dict[str, Any] | None = None, compensations: list[Any] | None = None
+) -> dict[str, Any] | None:
     if len(child.steps) == len(child.tool_calls) == 1:
         return _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
     from app.application.agent_orchestrator.compensation import registered_compensation_steps
 
     revised = (child.metadata.get("plan_revision") or {}).get("version")
-    if not (revised or registered_compensation_steps(child)):
+    if child.status != "failed" or not child.tool_calls:
         return None
-    if child.status != "failed" or run_lifecycle.requires_retry_reconciliation(child) or not child.tool_calls:
+    if not revised and not (registered_compensation_steps(child) if compensations is None else compensations):
         return None
-    steps = {step.step_id: step for step in child.steps}
+    if run_lifecycle.requires_retry_reconciliation(child):
+        return None
+    if steps is None:
+        steps = {step.step_id: step for step in child.steps}
     calls = {record.call_id: record for record in child.tool_calls}
     if len(steps) != len(child.steps) or len(calls) != len(child.tool_calls):
         return None
@@ -291,7 +291,7 @@ def read_call_receipt(
     return result(store.repository.get) if callable(result) else result
 
 
-def _observe_call(store, binding, call, read_child):
+def _observe_call(store, binding, call, read_child) -> dict[str, Any] | Callable[..., dict[str, Any]]:
     metadata = binding.run.metadata["xiaox_runtime"]
     if (call.get("tool_id"), call.get("action")) == ("xcmax_workflow", "execute"):
         return {**_unknown(call), "error_code": "retired_runtime_contract"}
@@ -328,7 +328,7 @@ def _observe_call(store, binding, call, read_child):
         raise XiaoxBindingError("owner_changed", "业务回执不属于当前运行范围")
     # Contract matching itself reads the original revision. Until it can be
     # checked, expose only the existing call identity and adopt no new child.
-    def unreadable():
+    def unreadable() -> dict[str, Any]:
         return {**_unknown(call), "error_code": "child_history_unreadable", "failure_stage": "receipt_readback"}
 
     history = read_result_history(child, require_plan=True)
@@ -356,6 +356,7 @@ def _observe_call(store, binding, call, read_child):
     total_cost = _child_cost_units(child)
     if total_cost is None:
         return {**unreadable(), "message": "子任务费用记录无法核对，请查看原任务，不可重复提交"}
+    from app.application.agent_orchestrator.compensation import registered_compensation_steps
     from app.application.agent_orchestrator.result_verification import (
         _verified_effect_for_call,
         summarize_verification,
@@ -365,8 +366,9 @@ def _observe_call(store, binding, call, read_child):
 
     verification = summarize_verification(child)
     settled: dict[str, str] = {}
-    execution = _failure_proof(child, settled)
     steps = {step.step_id: step for step in child.steps}
+    compensations = registered_compensation_steps(child)
+    execution = _failure_proof(child, settled, steps=steps, compensations=compensations)
     if child.status in ACTIVE_STATES:
         pending_calls, unverified_effect = set(), False  # The live worker still owns QC.
     else:
@@ -379,9 +381,6 @@ def _observe_call(store, binding, call, read_child):
         and (child.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
     )
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
-    from app.application.agent_orchestrator.compensation import registered_compensation_steps
-
-    compensations = registered_compensation_steps(child)
     superseded, _ = history
     undo = {step.step_id for step in compensations}
     active = [step for step in child.steps if step.step_id not in superseded]
@@ -885,7 +884,7 @@ def _ordered_ids(calls):
     return sorted(calls, key=lambda key: (calls[key].get("created_at", ""), key))
 
 
-def _receipt_index(calls, *, snapshot):
+def _receipt_index(calls, *, snapshot) -> tuple[dict[str, list[str]], dict[str, Any], list[str]]:
     index = receipt_index(calls, _ordered_ids(calls), snapshot)
     if index is None:
         raise XiaoxBindingError("evidence_mismatch", "重复调用的原任务与成果身份冲突")
@@ -914,7 +913,8 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
     # observations. Subtasks keep their own live permission and tree checks.
     many = getattr(store.repository, "get_many", None)
     batch = (many(bound) if len(bound) > 1 and callable(many) else None) or {}
-    observed, pending = {}, {}
+    observed: dict[str, dict[str, Any]] = {}
+    pending = {}
     for task_id, call in heads.items():
         child = batch.get(str(call.get("child_run_id") or ""))
         if call.get("read_only") is not True or child is None or child.status != "completed":
@@ -922,16 +922,20 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
         elif child.metadata.keys() & {"child_results", "subtask_contract", "xiaox_runtime"}:
             observed[task_id] = read_call_receipt(store, binding, call, read_child=batch.get)
         else:
-            observed[task_id] = _observe_call(store, binding, call, batch.get)
-            if callable(observed[task_id]):
-                pending[task_id] = child.run_id
+            result = _observe_call(store, binding, call, batch.get)
+            if callable(result):
+                observed[task_id] = {}  # Preserve call order through the second read.
+                pending[task_id] = (child.run_id, result)
+            else:
+                observed[task_id] = result
     if pending:
+        assert callable(many)
         try:
-            current = many(list(pending.values())).get
+            current = many([child_id for child_id, _ in pending.values()]).get
         except RECOVERABLE_ERRORS:
             current = None
-        for task_id in pending:
-            observed[task_id] = observed[task_id](current)
+        for task_id, (_, finish) in pending.items():
+            observed[task_id] = finish(current)
 
     # Different branches may not count the same original result twice or
     # publish different bytes under one artifact identity. Preserve both

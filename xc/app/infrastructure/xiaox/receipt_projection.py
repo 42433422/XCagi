@@ -6,7 +6,7 @@ import copy
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, TypeGuard, cast
 
 from xcagi_core import (
     claim_receipt,
@@ -15,6 +15,7 @@ from xcagi_core import (
     models_closed,
     receipt_candidate,
     reservation_settled,
+    revision_calls,
     single_gateway_attempt,
 )
 
@@ -446,7 +447,7 @@ def _settle_original_no_effects(
     db: Any, child: AgentRun, execution: Any, reject: Callable[[], NoReturn]
 ) -> None:
     """Settle original refusals under the already held child queue and run locks."""
-    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
+    from app.application.agent_orchestrator.plan_revision import _effects_safe
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.task_models import tenant_id_of_run
     from app.domain.task_lifecycle.control import SessionBook, remember
@@ -459,20 +460,14 @@ def _settle_original_no_effects(
         if execution is not None and execution.last_error_code == "needs_verification":
             reject()
         return
-    proven = set()
-    for step in child.steps:
-        if step.step_id not in effects:
-            continue
-        calls = [call for call in child.tool_calls if call.step_id == step.step_id]
-        if (
-            calls
-            and replacement_effects_safe(child, step)
-            and all(
-                call.status == "failed" and execution_result_proven_not_executed(call.output)
-                for call in calls
-            )
-        ):
-            proven.add(step.step_id)
+    # Index only this locked snapshot. A later attempt cannot erase an earlier effect.
+    attempts = revision_calls(child.tool_calls)
+    proven = {
+        step.step_id for step in child.steps
+        if step.step_id in effects and (calls := attempts.get(step.step_id))
+        and _effects_safe(child, step, calls)
+        and all(call.status == "failed" and execution_result_proven_not_executed(call.output) for call in calls)
+    }
     if execution is None or effects != proven:
         reject()
     now = utc_now_iso()
@@ -575,7 +570,7 @@ def _validate_settled_child_receipts(
             reject()
 
 
-def _binding_closed(run: AgentRun, metadata: Any) -> bool:
+def _binding_closed(metadata: Any, run: AgentRun) -> TypeGuard[dict[str, Any]]:
     return (
         run.metadata.get("runtime_type") == "xiaox" and isinstance(metadata, dict)
         and type(metadata.get("version")) is int and metadata["version"] == 1
@@ -599,7 +594,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
     if (
         previous.status != "failed"
         or run.status != "queued"
-        or not _binding_closed(previous, metadata)
+        or not _binding_closed(metadata, previous)
         or requires_retry_reconciliation(previous)
         or not isinstance(metadata.get("model_requests", {}), dict)
         or model_unsettled(metadata)
@@ -667,7 +662,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
     if (
         run.status != "running"
         or run.intent != "xiaox.runtime"
-        or not _binding_closed(run, metadata)
+        or not _binding_closed(metadata, run)
         or metadata.get("waiting_input")
         or "active_started_at" in metadata
         or "_xiaox_queued_request" in run.metadata
@@ -680,6 +675,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
     calls = metadata.get("calls")
     if refusal := continuation_refusal(metadata, requests, models, calls):
         raise XiaoxBindingError(*refusal)
+    assert isinstance(calls, dict)  # continuation_refusal checks every original call.
     goal = XiaoxBindingStore._validate_goal(run, metadata)
     rows = [{"call_id": call_id, **call} for call_id, call in calls.items()]
     if (

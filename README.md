@@ -264,6 +264,7 @@
 
 沿用上文固定版本的 Codex，参考 tools/registry.rs 的工具绑定、mcp_tool_approval_templates.rs 的参数遍历和 AdditionalContextStore 的增量合并。XCAGI 按节点复用原生工具契约，外部 MCP 和 Mod 在校验时重新解析。Rust 处理引用位置与工作流状态，宿主保留动态格式检查、员工权限和原计划审计。
 
+沿用 Codex 0.171.0（Apache-2.0）的 codex-client/retry、tools/context 与 executed_tool_calls 的重试分层、输出筛选和调用关联方式。XCAGI 在 Rust 内核检查剩余时间，按步骤索引全部尝试。宿主保留授权路由、扣费结算和补偿凭证，结果不明时禁止重发。
 同版 Codex 的 tools/sandboxing.rs 区分拒绝、需审批和放行，agent/control 按任务身份处理中断、汇集状态，compact.rs 保留原始历史位置。XCAGI 在 Rust 中复用上述判定顺序，按派工步骤索引最新回执，沿用 OpenHands 的工具配对边界切分摘要。宿主负责岗位与 Mod 核验、审批登记和数据库事务。
 同版 Codex 的 thread_status、thread_history_projection 与 agent/control/resume 分别用于任务提醒、进度和原员工续办。XCAGI 依照原授权、工具验签、文件检查点及写入回执判断任务结果。Rust 内核的 Python 函数按模块声明，沿用 [PyO3 0.27.2](https://github.com/PyO3/pyo3/tree/v0.27.2)（MIT 或 Apache-2.0）注册和公开签名。
 工作流对照同版 Codex 的工具注册、审批、派生子代理、等待汇报和检查点恢复。参考 mcp_tool_approval_templates、tools/json_schema 和 guardian/review_session_context，Rust 统一解析跨步骤引用、校验输出并按当前授权生成目标核验约束。工具示例按工具、动作、示例名、输入、输出登记，按原顺序展开。指标沿用协议中先核对分母的做法，业务相对比例可超过 100%。Rust 统一核对员工直派条件、原调用、冻结输入、租户、Mod 和步骤回执，区分普通协作、派工准入和业务完成。计划续评和 SQL 提交共用历史校验。调用回执对照同版 Codex 的 context_manager/normalize、media_availability、rollout_reconstruction 和会话用量累计。Rust 复用一次响应遍历，按原调用与事件顺序还原证据。XCAGI 保留冲突及未结算记录，附件无写入授权。员工定时任务对照同版 Codex 的 resume、queued_items、retry 和 completion，由 Rust 核对原日程、有效期、退避和通知终态。XCAGI 继续按账号、岗位及 Mod 授权核验回执。对照同版 Codex 的 tools/sandboxing、tools/registry、tasks 和 agent/control/runtime，Rust 按原始参数复核审批，关联单次写入回执，取消时先核对未决调用，再发布终止事件。调度器等待所有在途员工退出，只有当前租约可续期。LangGraph 负责执行与持久化。

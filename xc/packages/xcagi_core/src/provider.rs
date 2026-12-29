@@ -433,8 +433,18 @@ impl GatewayAttempts {
         remaining: impl FnOnce() -> Result<f64, E>,
     ) -> Result<(f64, bool), E> {
         self.denials += 1;
-        let wait = delay(self.denials)?;
-        Ok((wait, self.denials < Self::LIMIT && remaining()? > wait))
+        Self::backoff(self.denials, delay, remaining)
+    }
+
+    // Local refusals and physical attempts have independent counters but one
+    // absolute deadline. Never shorten a provider's Retry-After to fit it.
+    fn backoff<E>(
+        count: usize,
+        delay: impl FnOnce(usize) -> Result<f64, E>,
+        remaining: impl FnOnce() -> Result<f64, E>,
+    ) -> Result<(f64, bool), E> {
+        let wait = delay(count)?;
+        Ok((wait, count < Self::LIMIT && remaining()? > wait))
     }
 
     pub fn retryable(&self, scope: &str, portable: bool) -> bool {
@@ -780,7 +790,24 @@ mod python {
         }
 
         fn retryable(&self, scope: &str, body: &Row<'_>) -> PyResult<bool> {
-            Ok(self.0.retryable(scope, self.portable(body)?))
+            Ok(self
+                .0
+                .retryable(scope, scope == "portable" && self.portable(body)?))
+        }
+
+        fn backoff(
+            &self,
+            after: &Obj<'_>,
+            delay: &Obj<'_>,
+            remaining: &Obj<'_>,
+            deadline: f64,
+        ) -> PyResult<Option<f64>> {
+            let (wait, allowed) = GatewayAttempts::backoff(
+                self.0.attempt,
+                |n| delay.call1((n, after))?.extract(),
+                || remaining.call1((deadline,))?.extract(),
+            )?;
+            Ok(allowed.then_some(wait))
         }
 
         fn advance(&mut self, body: &Row<'_>) -> PyResult<bool> {
@@ -1053,6 +1080,12 @@ mod tests {
         for expected in [true, true, false] {
             let (_, allowed) = state.defer::<()>(|_| Ok(1.0), || Ok(2.0)).unwrap();
             assert_eq!(allowed, expected);
+        }
+        for (left, allowed) in [(0.5, false), (1.0, false), (1.1, true)] {
+            assert_eq!(
+                GatewayAttempts::backoff::<()>(state.attempt, |n| Ok(n as f64), || Ok(left)),
+                Ok((1.0, allowed))
+            );
         }
         assert!(!state.retryable("portable", false));
         assert!(state.retryable("portable", true));

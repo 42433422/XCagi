@@ -25,6 +25,7 @@ from xcagi_core import (
     parallel_read_eligible,
     publish_contracts,
     published_digest,
+    tool_model_fields,
     tool_projection,
 )
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
@@ -146,16 +147,12 @@ _EMPLOYEE_ASSIGNMENT_HINT = (
 )
 
 
-
 def _scoped_office_assignment_root(employee_id: str) -> bool:
     """Match the trusted actor's real office executor route, not a separate roster."""
     from app.application.employee_runtime.loader import candidate_pack_ids
     from app.application.office_parse_app_service import employee_office_execution_route
 
-    reader, writer = employee_office_execution_route(
-        candidate_pack_ids(employee_id), actor_bound=True
-    )
-    return bool(reader or writer)
+    return any(employee_office_execution_route(candidate_pack_ids(employee_id), actor_bound=True))
 
 
 def _assignment_root_hint(employees: list[dict[str, Any]]) -> str:
@@ -249,15 +246,9 @@ def _original_batches(binding):
 
 def _model_result(receipt, call, output, *, assignment=False) -> dict[str, Any]:
     """Keep only public fields in the model view. SQL retains the original audit evidence."""
-    ids = ("call_id", "run_id", "task_id", "status", "success", "verified")
-    state = ("ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required")
-    keys = ids + ("contract_checked",) + state + ("state_dimensions", "message", "feedback") if assignment else ids + state
-    view = {key: receipt[key] for key in keys if key in receipt}
-    verification = receipt["verification"]
-    view["verification"] = {key: verification[key] for key in (
-        "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
-    ) if key in verification}
-    public = {key: call[key] for key in ("call_id", "tool_id", "action", "status", "cost_units") if key in call}
+    view = tool_model_fields(receipt, "assignment" if assignment else "catalog")
+    view["verification"] = tool_model_fields(receipt["verification"], "verification")
+    public = tool_model_fields(call, "call")
     public["output"] = output
     view["tool_calls"] = [public]
     return view
@@ -987,9 +978,6 @@ class XiaoxToolBridge:
             published = [(s, c["schema_digest"]) for s, c in zip(page, capabilities, strict=True)]
             employee_page = employees[offset:end]
             employee_contract = {}
-            employee_fields = (
-                "employee_id", "label", "department", "area", "description", "allowed_actions", "actions_status"
-            )
             if employee_spec is not None and employee_page:
                 employee_contract = self._contract_for_run(binding, employee_spec)
                 published.append((employee_spec, employee_contract["schema_digest"]))
@@ -1019,9 +1007,7 @@ class XiaoxToolBridge:
                 "next_step": next_step,
                 "total": len(matches),
                 "next_offset": end if end < len(matches) else None,
-                "employees": [
-                    {key: row[key] for key in employee_fields if key in row} for row in employee_page
-                ],
+                "employees": [tool_model_fields(row, "employee") for row in employee_page],
                 "employee_total": len(employees),
                 "employee_next_offset": end if end < len(employees) else None,
                 **({"employee_execution_contract": employee_contract} if employee_contract else {}),
@@ -1330,43 +1316,29 @@ class XiaoxToolBridge:
         validation = validate_tool_call(
             spec.tool_id, spec.action, params, resolved_spec=spec, require_exact_input=True
         )
-        if not validation.ok:
-            # The exact-payload validator already runs Draft 2020-12 with
-            # stricter required/format checks. Build the model-facing field
-            # diagnostics only on rejection, not on every successful call.
-            violation = action_schema_violation(spec, params)
-            error_code = validation.error_code or "schema_validation_failed"
-            message = (
-                "参数未通过校验，请按当前 input_schema 修正。"
-                if error_code == "schema_validation_failed" else validation.message
-            )
-            if (
-                action == ("employee", "execute")
-                and isinstance(params.get("input"), dict)
-                and "assignments" in params["input"]
-                and _scoped_office_assignment_root(params.get("employee_id", ""))
-            ):
-                message += "批次顶层 employee_id 不可使用专用办公文件员工。" + _EMPLOYEE_ASSIGNMENT_HINT
-            return tool_refusal(
-                error_code,
-                message,
-                **({"schema_violation": violation} if violation else {}),
-            )
-        # The shared validator returns the exact execution payload, including
-        # established scalar/array normalizations, not a domain-only projection.
-        assert validation.normalized_params is not None
-        params = validation.normalized_params
-        args["params"] = params
+        if validation.ok:
+            # Only the exact, normalized execution payload may pass the scope check.
+            assert validation.normalized_params is not None
+            params = args["params"] = validation.normalized_params
+        denial = ""
         if (
             action == ("employee", "execute")
             and isinstance(params.get("input"), dict)
             and "assignments" in params["input"]
             and _scoped_office_assignment_root(params.get("employee_id", ""))
         ):
-            return tool_refusal(
-                "employee_assignment_scope_denied",
-                "批次顶层 employee_id 不可使用专用办公文件员工。" + _EMPLOYEE_ASSIGNMENT_HINT,
+            denial = "批次顶层 employee_id 不可使用专用办公文件员工。" + _EMPLOYEE_ASSIGNMENT_HINT
+            if validation.ok:
+                return tool_refusal("employee_assignment_scope_denied", denial)
+        if not validation.ok:
+            # Build field diagnostics only for the original rejected payload.
+            violation = action_schema_violation(spec, params)
+            error_code = validation.error_code or "schema_validation_failed"
+            message = (
+                "参数未通过校验，请按当前 input_schema 修正。"
+                if error_code == "schema_validation_failed" else validation.message
             )
+            return tool_refusal(error_code, message + denial, **({"schema_violation": violation} if violation else {}))
         if spec.tool_id == "aiopen" and not spec.is_read_only_call(params):
             from app.application.aiopen.agent_bridge import inline_verification
 

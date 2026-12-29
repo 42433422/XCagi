@@ -475,28 +475,13 @@ impl Node for Bound<'_, PyAny> {
         Ok(self.get_item(k)?)
     }
     fn lookup(&self, key: &'static str) -> Result<Option<Self>> {
-        // The closed field set avoids allocating a Python string per frame field.
-        macro_rules! read {
-            ($($field:literal),+) => {
-                match key { $($field=>intern!(self.py(),$field),)+ _=>unreachable!() }
-            };
-        }
-        let key = read!(
-            "type",
-            "name",
-            "namespace",
-            "tools",
-            "output",
-            "status",
-            "arguments",
-            "call_id",
-            "id",
-            "item",
-            "item_id",
-            "output_index",
-            "delta"
-        );
-        Ok(self.cast::<PyDict>().map_err(PyErr::from)?.get_item(key)?)
+        // Preserve malformed frame errors and use the shared cache for common fields.
+        let row = self.cast::<PyDict>().map_err(PyErr::from)?;
+        Ok(match key {
+            "delta" => row.get_item(intern!(self.py(), "delta")),
+            "output_index" => row.get_item(intern!(self.py(), "output_index")),
+            _ => crate::context::View::get(self, key),
+        }?)
     }
     fn index(&self) -> (bool, Option<usize>) {
         (self.is_exact_instance_of::<PyInt>(), self.extract().ok())
@@ -728,9 +713,48 @@ fn tool_projection<'py>(
     projection(row, kind)
 }
 
+/// Ordered public fields for authorized search hits and settled model receipts.
+/// Borrow values so full audit data and original artifact references stay intact.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_model_fields<'py>(row: &Bound<'py, PyAny>, kind: &str) -> PyResult<Bound<'py, PyDict>> {
+    let py = row.py();
+    let view = PyDict::new(py);
+    macro_rules! copy {
+        ($($field:ident)+) => {
+            for key in [$(intern!(py, stringify!($field))),+] {
+                if row.contains(key)? {
+                    view.set_item(key, row.get_item(key)?)?;
+                }
+            }
+        };
+    }
+    match kind {
+        "employee" => {
+            copy!(employee_id label department area description allowed_actions actions_status)
+        }
+        "verification" => {
+            copy!(protocol status accepted independently_verified_steps contract_only_steps)
+        }
+        "call" => copy!(call_id tool_id action status cost_units),
+        "catalog" | "assignment" => {
+            copy!(call_id run_id task_id status success verified);
+            if kind == "assignment" {
+                copy!(contract_checked);
+            }
+            copy!(ai_cost_units_total needs_user_input pending_approval reconciliation_required);
+            if kind == "assignment" {
+                copy!(state_dimensions message feedback);
+            }
+        }
+        _ => return Err(PyValueError::new_err("unknown tool model projection")),
+    }
+    Ok(view)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    native_functions!(m; normalize_action, tool_projection, model_authority_override)?;
+    native_functions!(m; normalize_action, tool_projection, tool_model_fields, model_authority_override)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {
