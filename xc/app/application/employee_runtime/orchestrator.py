@@ -524,6 +524,7 @@ def verify_assignment_completion(
     run, step, call, context, *, output: dict[str, Any] | None = None
 ) -> dict[str, Any] | None:
     """Read the original assignment graph and business proofs; never dispatch it."""
+    from app.application.agent_orchestrator.artifact_attachment import _declared_files
     from app.application.agent_orchestrator.param_references import resolve_references
     from app.application.agent_orchestrator.result_verification import (
         summarize_verification,
@@ -600,6 +601,7 @@ def verify_assignment_completion(
     ):
         return _report("inconclusive", "employee_assignment_unverified", source)
     outputs = projected["node_outputs"]
+    artifact_checks = []
     for original in child.steps:
         node = expected[original.node_id]
         spec = get_tool_action_spec(node.tool_id, node.action)
@@ -627,10 +629,28 @@ def verify_assignment_completion(
             if receipt is not None or original.status not in {"pending", "waiting_user"}:
                 return _report("inconclusive", "employee_assignment_unverified", source)
             continue
-        if receipt is None or not verify_step_result(
-            run=child, step=original, call=receipt, context=observed
-        ).get("accepted"):
+        if receipt is None:
             return _report("inconclusive", "employee_assignment_unverified", source)
+        verified = verify_step_result(run=child, step=original, call=receipt, context=observed)
+        if not verified.get("accepted"):
+            return _report("inconclusive", "employee_assignment_unverified", source)
+        # Preserve the original, independently verified file evidence of this scoped
+        # child. Do not promote a claimed output or rewrite its originating run.
+        files = {
+            (item.get("artifact_id"), (item.get("metadata") or {}).get("sha256"))
+            for item in _declared_files(receipt.output)
+        }
+        for check in verified.get("checks", []):
+            evidence = check.get("evidence") or {}
+            if (
+                check.get("source") == "run_artifact"
+                and check.get("status") == "passed"
+                and evidence.get("run_id") == child.run_id
+                and str(evidence.get("owner_user_id")) == str(child.user_id)
+                and str(evidence.get("tenant_id")) == str(observed.get("tenant_id"))
+                and (evidence.get("artifact_id"), evidence.get("sha256")) in files
+            ):
+                artifact_checks.append(deepcopy(check))
     claimed = data.get("node_outputs")
     if not isinstance(claimed, dict) or not (
         claimed == outputs if data.get("status") == "completed" else claimed.items() <= outputs.items()
@@ -649,7 +669,7 @@ def verify_assignment_completion(
             contracted_task_id=saved["task_id"],
             parent_run_id=run.run_id,
         )
-    return _report(
+    report = _report(
         "verified",
         "result_verified",
         source,
@@ -661,6 +681,8 @@ def verify_assignment_completion(
         assignment_sha256=canonical_digest(plan.metadata["assignment_contracts"]),
         verified_delivery=deepcopy(projected),
     )
+    report["checks"].extend(artifact_checks)
+    return report
 
 
 __all__ = [

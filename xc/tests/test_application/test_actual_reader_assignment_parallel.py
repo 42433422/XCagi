@@ -1,0 +1,260 @@
+"""Real signed workbook reader assignments through the existing approved MCP path."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from io import BytesIO
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
+
+from app.application.agent_orchestrator.attachment_inputs import resolve_attachment_inputs
+from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.task_conversation_store import TaskConversationStore
+from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, canonical_digest
+from app.domain.task_lifecycle.replanning import pin_planning_instructions
+from app.domain.workbook_write_contract import WORKBOOK_READER
+from app.fastapi_routes.platform_shell_routes import router as platform_shell_router
+from app.infrastructure.tenant_scope import tenant_scope
+from app.infrastructure.xiaox.queued_runtime import admit_runtime_request, stage_queued_request
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import original_goal_runtime_config
+from tests.fixtures.xiaox_http_runtime import inventory_route
+from tests.fixtures.xiaox_workbook_runtime import approved_native_actions
+from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime
+
+
+def test_two_real_signed_reader_instances_overlap(
+    workbook_runtime, trusted_actor, monkeypatch, tmp_path
+):
+    state = workbook_runtime
+    actor = trusted_actor(
+        role="isolated-reader-assignment",
+        permissions=["employee.list", "employee.execute", "tool.excel_analysis.read"],
+    )
+    repo, store = state.repository, state.store
+    message = "只读两个独立合成表，同时由专业表格读取员工各核对原数据，保持原文件不改。"
+    session, turn = "real-readers-two", "reader-turn"
+    app = FastAPI()
+    app.include_router(platform_shell_router)
+    uploads = []
+    originals = {}
+    with TestClient(app, headers=actor.headers) as client:
+        for name, factor in (("north-fixture.xlsx", 1), ("south-fixture.xlsx", 2)):
+            wb = Workbook()
+            sheet = wb.active
+            sheet.title = "Data"
+            sheet.append(["item", "amount"])
+            for i in range(1000):
+                sheet.append([f"synthetic-{i}", i * factor])
+            stream = BytesIO()
+            wb.save(stream)
+            wb.close()
+            content = stream.getvalue()
+            response = client.post(
+                "/api/platform-shell/chat-office-file-upload",
+                files={
+                    "file": (
+                        name,
+                        content,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            )
+            assert response.status_code == 200
+            upload = response.json()["data"]
+            uploads.append(upload)
+            originals[upload["upload_id"]] = (hashlib.sha256(content).hexdigest(), factor)
+    context = {
+        **actor.context,
+        "execution_autonomy_level": 3,
+        "chat_approval_mode": "manual",
+        "local_user_id": actor.user_id,
+        "session_id": session,
+        "conversation_id": session,
+        "turn_id": turn,
+        "_conversation_revision": 0,
+        "attachment_upload_ids": [u["upload_id"] for u in uploads],
+    }
+    parent = AgentRun(str(actor.user_id), message, status="running")
+    parent.metadata.update(
+        runtime_type="xiaox",
+        runtime_completion_basis="receipts",
+        runtime_completion_mode="auto",
+        runtime_context=context,
+    )
+    with tenant_scope(actor.tenant_id):
+        TaskConversationStore().save_message(
+            session_id=session, user_id=actor.user_id, role="user", content=message
+        )
+        attachments = resolve_attachment_inputs(context)
+    contract = build_goal_contract(parent, attachments=attachments)
+    parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    repo.save(parent)
+    runtime = original_goal_runtime_config(tmp_path / "readers-runtime")
+    runtime.runtime_config.update(
+        inventory_route().runtime_identity(), completion_basis="receipts", completion_mode="auto"
+    )
+    grant = store.create(parent.run_id, runtime_config=runtime.runtime_config)
+    key = canonical_digest({"turn_id": turn, "owner": parent.user_id})
+
+    def register(run, metadata):
+        pin_planning_instructions(
+            run, "Use original scoped read-only assignments.", source_sha=None, strategy_sha256=None
+        )
+        admit_runtime_request(run, key, "original", turn)
+        stage_queued_request(run, key, {})
+        run.status = "running"
+        run.metadata["_xiaox_system_prompt"] = "继续原任务"
+        metadata["deadline_at"] = time.time() + runtime.config.turn_timeout_seconds
+
+    store.update(parent.run_id, register)
+    bridge, _queue, _unused, approve = approved_native_actions(repo, store, actor, grant)
+    desc = bridge.invoke(
+        grant.mcp_token, "capability_describe", {"tool_id": "employee", "action": "execute"}
+    )
+    cap = desc["capability"]
+    assignments = [
+        {
+            "task_id": name,
+            "employee_id": WORKBOOK_READER,
+            "objective": f"读取{name}合成表，保留零值",
+            "input": {"upload_id": u["upload_id"]},
+            "depends_on": [],
+        }
+        for name, u in zip(("north", "south"), uploads, strict=True)
+    ]
+    outer = bridge.invoke(
+        grant.mcp_token,
+        "execute_action",
+        {
+            "tool_id": "employee",
+            "action": "execute",
+            "schema_digest": cap["schema_digest"],
+            "call_id": "reader-batch",
+            "params": {
+                "employee_id": "excel-generate-employee",
+                "task": message,
+                "input": {"assignments": assignments},
+            },
+        },
+    )
+    print("OUTER", outer.get("status"), outer.get("error_code"), outer.get("pending_approval"))
+    assert outer["pending_approval"] is True
+    child = approve(outer)
+    assert len(child.tool_calls) == 1
+    outer_call = child.tool_calls[0]
+    data = outer_call.output["data"]
+    assigned = repo.get(data["agent_run_id"])
+    from datetime import datetime
+
+    from app.application.agent_orchestrator.artifact_files import read_verified_run_file
+    from app.db.models.elt import EltUpload
+
+    assert assigned is not None and assigned.status == "completed" and len(assigned.tool_calls) == 2
+    assert len({c.node_id for c in assigned.tool_calls}) == 2
+    assert all(
+        c.params["employee_id"] == WORKBOOK_READER
+        and c.status == "completed"
+        and c.metadata["verification"]["accepted"]
+        for c in assigned.tool_calls
+    )
+    first, second = assigned.tool_calls
+    overlap = min(
+        datetime.fromisoformat(first.finished_at), datetime.fromisoformat(second.finished_at)
+    ) - max(datetime.fromisoformat(first.started_at), datetime.fromisoformat(second.started_at))
+    print("REAL_WORKER_OVERLAP_SECONDS", overlap.total_seconds())
+    assert overlap.total_seconds() > 0
+    results = []
+    for tool in assigned.tool_calls:
+        uid = tool.params["input"]["upload_id"]
+        artifacts = tool.output["artifacts"]
+        assert len(artifacts) == 1
+        content = read_verified_run_file(assigned.run_id, artifacts[0])
+        factor = originals[uid][1]
+        sheet = json.loads(content)["sheets"][0]
+        cells = {(cell["row"], cell["col"]): cell["value"] for cell in sheet["cells"]}
+        assert cells[2, 2] == 0 and cells[1001, 2] == 999 * factor
+        with tenant_scope(actor.tenant_id), actor.factory() as db:
+            import pathlib
+
+            path = pathlib.Path(db.get(EltUpload, uid).storage_path)
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == originals[uid][0]
+        results.append(factor)
+        print(
+            "REAL_SIGNED_READER_FILE",
+            factor,
+            "zero",
+            cells[2, 2],
+            "last",
+            cells[1001, 2],
+            "checks",
+            [(v.get("source"), v.get("status")) for v in tool.metadata["verification"]["checks"]],
+        )
+    assert sorted(results) == [1, 2]
+    assert child.status == "completed", child.error
+    assert outer_call.metadata["verification"]["accepted"]
+    checks = [
+        c for c in outer_call.metadata["verification"]["checks"] if c["source"] == "run_artifact"
+    ]
+    assert len(checks) == 2
+    assert {c["evidence"]["run_id"] for c in checks} == {assigned.run_id}
+    assert {c["evidence"]["artifact_id"] for c in checks} == {
+        c.output["artifacts"][0]["artifact_id"] for c in assigned.tool_calls
+    }
+
+    from copy import deepcopy
+
+    from app.application.agent_orchestrator.artifact_files import (
+        artifact_path,
+        verified_delivery_artifacts,
+    )
+    from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.employee_runtime.orchestrator import verify_assignment_completion
+
+    delivered = verified_delivery_artifacts([], {child.run_id: child, assigned.run_id: assigned})
+    assert {(item["run_id"], item["artifact_id"]) for item in delivered} == {
+        (assigned.run_id, call.output["artifacts"][0]["artifact_id"])
+        for call in assigned.tool_calls
+    }
+    outer_step = child.steps[0]
+    outer_context = {
+        **child.metadata["runtime_context"],
+        **task_execution_context(child, outer_step),
+        "run_id": child.run_id,
+        "step_id": outer_step.step_id,
+        "node_id": outer_step.node_id,
+    }
+
+    def original_report():
+        return verify_assignment_completion(child, outer_step, outer_call, outer_context)
+
+    assert original_report()["status"] == "verified"
+    original_get = repo.get
+    for attribute, invalid in (("user_id", "999999"), ("status", "failed")):
+        damaged = deepcopy(assigned)
+        setattr(damaged, attribute, invalid)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                repo,
+                "get",
+                lambda run_id: damaged if run_id == assigned.run_id else original_get(run_id),
+            )
+            report = original_report()
+            assert report["status"] != "verified"
+            assert not any(c["source"] == "run_artifact" for c in report["checks"])
+    path = artifact_path(
+        assigned.run_id, assigned.tool_calls[0].output["artifacts"][0]["artifact_id"]
+    )
+    original_bytes = path.read_bytes()
+    try:
+        path.write_bytes(b"tampered synthetic artifact")
+        report = original_report()
+        assert report["status"] != "verified"
+        assert not any(c["source"] == "run_artifact" for c in report["checks"])
+    finally:
+        path.write_bytes(original_bytes)
+    assert original_report()["status"] == "verified"
