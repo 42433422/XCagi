@@ -14,6 +14,16 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from xcagi_core import (
+    DIAGNOSTIC_ACTIVE as _ACTIVE,
+)
+from xcagi_core import (
+    DIAGNOSTIC_WAITING as _WAITING,
+)
+from xcagi_core import (
+    diagnose_snapshot,
+)
+
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
     build_diagnostic_evidence as _evidence,
 )
@@ -27,56 +37,14 @@ from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
-from app.domain.task_lifecycle.agent_runtime_results import runtime_failure_diagnostics
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 logger = logging.getLogger(__name__)
-_WAITING = {"waiting_user", "waiting_input", "waiting_approval", "waiting_auth", "paused"}
-_ACTIVE = {"queued", "claimed", "planning", "running", "retrying", "submitted", "accepted"}
-# Explicit human/control waits always return None and need no payload hydration.
-_CANDIDATES = _ACTIVE | {"blocked", "unknown"} | AGENT_TERMINAL_STATES
-_LAYERS = {
-    "model": "model",
-    "planning": "planning",
-    "planner": "planning",
-    "tool": "tool",
-    "business": "tool",
-    "persistence": "persistence",
-    "database": "persistence",
-    "storage": "persistence",
-    "goal_verification": "verification",
-    "verification": "verification",
-    "quality_control": "verification",
-    "collaboration": "collaboration",
-    "handoff": "collaboration",
-    "delivery": "delivery",
-    "runtime": "runtime",
-}
+_LIVE = _ACTIVE | _WAITING
 
 
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
-
-
-def _waiting_layer(run: AgentRun) -> str:
-    runtime = _dict(run.metadata.get("xiaox_runtime"))
-    if runtime.get("waiting_input"):
-        return "runtime"
-    children = list(_dict(run.metadata.get("child_results")).values())
-    children += list(_dict(runtime.get("calls")).values())
-    if runtime.get("coordinator_active") is not True and any(
-        isinstance(child, dict)
-        and str(child.get("status") or child.get("state")) in _ACTIVE | _WAITING
-        for child in children
-    ):
-        return "collaboration"
-    if any(
-        call.status == "completed"
-        and _dict(call.metadata.get("verification")).get("status") == "pending"
-        for call in run.tool_calls
-    ):
-        return "verification"
-    return ""
 
 
 def _scope(run: AgentRun) -> tuple[str, str, str]:
@@ -88,9 +56,7 @@ def _child_refs(run: AgentRun) -> dict[str, tuple[Any, ...]]:
     return {
         str(row["child_run_id"]): (*_scope(run), run.run_id, row.get("child_task_id"))
         for row in _dict(runtime.get("calls")).values()
-        if isinstance(row, dict)
-        and row.get("child_run_id")
-        and row.get("state") in _ACTIVE | _WAITING
+        if isinstance(row, dict) and row.get("child_run_id") and row.get("state") in _LIVE
     }
 
 
@@ -103,115 +69,23 @@ def diagnose_run(
     missing_child_refs: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Classify structured evidence; a timeout finding is suspicion, not a verdict."""
-    queue_state = str(getattr(execution, "state", ""))
-    if run.status in AGENT_TERMINAL_STATES and queue_state in AGENT_TERMINAL_STATES:
-        from app.domain.task_lifecycle.adapters import canonical_execution_state
-
-        updated = normalize_diagnostic_timestamp(run.updated_at)
-        queue_updated = normalize_diagnostic_timestamp(getattr(execution, "updated_at", None))
-        lease = normalize_diagnostic_timestamp(getattr(execution, "lease_expires_at", None))
-        if (
-            updated is not None
-            and queue_updated is not None
-            and now - max(updated, queue_updated) > max(30.0, stale_after_seconds)
-            and (lease is None or lease <= now)
-            and canonical_execution_state(run.status) != canonical_execution_state(queue_state)
-        ):
-            # Observe a stable contradiction. Never choose a winner, overwrite a
-            # receipt or reopen the task on the strength of a diagnostic alone.
-            return {
-                "layer": "runtime",
-                "kind": "state_conflict",
-                "code": "run_queue_state_conflict",
-            }
-    if run.status in {"completed", "succeeded", "cancelled", "rejected"}:
-        return None
-    if run.status in _WAITING or queue_state in _WAITING:
-        return None
-    result = _dict(run.final_output.get("xiaox_result")) or run.final_output
-    recovery = _dict(run.metadata.get("verification_recovery"))
-    diagnostics = runtime_failure_diagnostics(run, result)
-    stage, code = diagnostics["failure_stage"], diagnostics["failure_kind"]
-    waiting = _waiting_layer(run)
-    if waiting:
-        updated = normalize_diagnostic_timestamp(run.updated_at)
-        if (
-            waiting == "collaboration"
-            and missing_child_refs
-            and updated is not None
-            and now - updated > max(30.0, stale_after_seconds)
-        ):
-            return {
-                "layer": "collaboration",
-                "kind": "child_receipt_missing",
-                "code": "child_receipt_missing",
-                "missing_child_refs": missing_child_refs,
-            }
-        lease = (
-            normalize_diagnostic_timestamp(recovery.get("lease_until"))
-            if waiting == "verification"
-            else None
-        )
-        if lease is not None and lease + 5 < now:
-            return {
-                "layer": waiting,
-                "kind": "deadline_exceeded",
-                "code": "verification_lease_expired",
-            }
-        # Approval, child receipts and active readback are not dead workers.
-        # Their owners/children are independently observed in this same ledger.
-        if not (
-            run.status in {"failed", "blocked", "unknown"}
-            and stage
-            and code not in {"goal_evidence_pending", "goal_verification_required"}
-        ):
-            return None
-    if code in {"model_usage_unknown", "business_outcome_unknown"}:
-        return {
-            "layer": "model" if code == "model_usage_unknown" else "tool",
-            "kind": code,
-            "code": code,
-        }
-    if run.status == "unknown" or queue_state == "unknown":
-        return {"layer": "unknown", "kind": "outcome_unknown", "code": "outcome_unknown"}
-    if stage or run.status in {"failed", "timed_out"}:
-        layer = _LAYERS.get(
-            stage or str(run.metadata.get("runtime_failure_stage") or ""), "unknown"
-        )
-        return {
-            "layer": layer,
-            "kind": f"{layer}_failed" if layer != "unknown" else "unclassified_failure",
-            "code": code or "unclassified_failure",
-        }
-    runtime = _dict(run.metadata.get("xiaox_runtime"))
-    deadline = (
-        normalize_diagnostic_timestamp(runtime.get("deadline_at"))
-        if runtime.get("coordinator_active") is True
-        else None
+    outcome = diagnose_snapshot(
+        run, execution, now, stale_after_seconds, bool(missing_child_refs), normalize_diagnostic_timestamp
     )
-    if deadline is not None and deadline + 5 < now:
-        return {"layer": "runtime", "kind": "deadline_exceeded", "code": "active_deadline_exceeded"}
-    lease = normalize_diagnostic_timestamp(getattr(execution, "lease_expires_at", None))
-    if queue_state in {"running", "claimed"} and lease is not None and lease + 5 < now:
-        return {"layer": "runtime", "kind": "lease_expired", "code": "worker_lease_expired"}
-    updated = normalize_diagnostic_timestamp(run.updated_at)
-    available = normalize_diagnostic_timestamp(getattr(execution, "available_at", None))
-    threshold = max(30.0, float(stale_after_seconds))
-    if queue_state == "queued" or run.status == "queued":
-        if available is not None and now - available > threshold:
-            return {"layer": "runtime", "kind": "queue_overdue", "code": "queue_overdue"}
+    if outcome is None:
         return None
-    if run.status in _ACTIVE and updated is not None and now - updated > threshold:
-        if deadline is None or deadline + 5 < now:
-            return {"layer": "runtime", "kind": "progress_stalled", "code": "progress_stalled"}
-    return None
+    layer, kind, code = outcome
+    finding = {"layer": layer, "kind": kind, "code": code}
+    if kind == "child_receipt_missing":
+        finding["missing_child_refs"] = missing_child_refs
+    return finding
 
 
 def _eligible(record, cutoff):
     from sqlalchemy import and_, or_
 
     return or_(
-        record.status.in_(_CANDIDATES - AGENT_TERMINAL_STATES),
+        record.status.in_(_ACTIVE | {"blocked", "unknown"}),
         and_(record.status.in_(AGENT_TERMINAL_STATES), record.updated_at >= cutoff),
     )
 

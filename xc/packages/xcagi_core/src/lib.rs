@@ -34,6 +34,7 @@ pub mod continuation;
 pub mod contract_samples;
 pub mod cost;
 pub mod development;
+pub mod diagnostics;
 pub mod dialogue;
 pub mod dimensions;
 pub mod discovery;
@@ -270,6 +271,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cost::register(m)?;
     continuation::register(m)?;
     queue_state::register(m)?;
+    diagnostics::register(m)?;
     stale::register(m)?;
     failure::register(m)?;
     surface::register(m)?;

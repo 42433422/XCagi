@@ -12,6 +12,90 @@ fn one_of<V: Receipt>(value: &V, choices: &[&str]) -> Result<bool, V::Error> {
     Ok(value.string().is_some_and(|s| choices.contains(&s)))
 }
 
+/// A stored callback supersedes the synchronous deadline, even when stale.
+/// Never treat another employee's child as proof of a live delivery.
+pub fn delivery<V: Receipt + Record>(
+    payload: &V,
+    before: impl FnOnce(V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    let meta = payload.field("metadata")?;
+    if !meta.truthy()?
+        || !meta.dictionary()?
+        || !meta.marked("admin_employee_key")?
+        || !meta.marked("non_retryable")?
+    {
+        return Ok(false);
+    }
+    let request = meta.field("task_request")?;
+    if !request.field("tool_id")?.equals("employee")?
+        || !request.field("action")?.equals("execute")?
+    {
+        return Ok(false);
+    }
+    let output = payload.field("final_output")?;
+    if output.truthy()? && !output.dictionary()? {
+        return Ok(false);
+    }
+    let receipt = output.field("admin_employee_receipt")?;
+    if receipt.is_object() {
+        let child = meta.field("admin_employee_child_run_id")?;
+        return Ok(child.truthy()? && receipt.field("agent_run_id")?.same(&child)?);
+    }
+    before(meta.field("admin_employee_receipt_deadline")?)
+}
+
+/// Like Codex's live shutdown versus persisted spawn-edge closure, a stopped
+/// coordinator may still own its original child. Hydrate only unleased waits.
+pub fn parked<V: Receipt + Record>(
+    queue: &V,
+    load: impl FnOnce() -> Result<(V, V), V::Error>,
+    allowed: impl FnOnce(&V) -> Result<bool, V::Error>,
+    validate: impl FnOnce(V, V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    let waits = ["waiting_approval", "waiting_input", "waiting_auth"];
+    if queue.is_null()
+        || !one_of(&required!(queue, "state"), &waits)?
+        || required!(queue, "lease_owner").truthy()?
+        || required!(queue, "lease_expires_at").truthy()?
+        || required!(queue, "heartbeat_at").truthy()?
+        || required!(queue, "finished_at").truthy()?
+        || required!(queue, "last_error_code").equals("needs_verification")?
+    {
+        return Ok(false);
+    }
+    let (run, task) = load()?;
+    for (record, field) in [(&run, "run_id"), (&run, "user_id"), (&task, "task_id")] {
+        if required!(queue, field).different(&required!(record, field))? {
+            return Ok(false);
+        }
+    }
+    let stored = required!(queue, "tenant_id");
+    let tenant = required!(task, "tenant_id");
+    let same_tenant =
+        (stored.truthy()? && stored.same(&tenant)?) || (!stored.truthy()? && tenant.equals("")?);
+    if !same_tenant || !required!(run, "intent").equals("xiaox.runtime")? || !allowed(&run)? {
+        return Ok(false);
+    }
+    let meta = required!(run, "metadata");
+    let runtime = meta.field("xiaox_runtime")?;
+    let result = required!(run, "final_output").field("xiaox_result")?;
+    let recovery = meta.field("recovery")?;
+    let live = ["running", "waiting_user"];
+    let exits = ["running", "waiting_user", "continuation_pending"];
+    if !runtime.no("coordinator_active")?
+        || meta.marked("non_retryable")?
+        || (recovery.truthy()? && !recovery.dictionary()?)
+        || recovery.field("state")?.string() == Some("manual_reconciliation_required")
+        || (result.truthy()? && !result.dictionary()?)
+        || result.marked("reconciliation_required")?
+        || !one_of(&result.field("execution_state")?, &live)?
+        || !one_of(&result.field("exit_status")?, &exits)?
+    {
+        return Ok(false);
+    }
+    validate(run, runtime)
+}
+
 /// Pass the nonempty review object, if present, and the inventory snapshot.
 /// Discovery needs only the newest checkpoint. A restart also requires
 /// the same coordinator generation and a queue or synchronous grant.
@@ -146,6 +230,27 @@ mod python {
     use crate::verification::{child, Row};
     use pyo3::prelude::*;
     type Value<'py> = Bound<'py, PyAny>;
+    #[pyfunction]
+    fn stale_delivery(payload: &Value<'_>, now: &Value<'_>, parse: &Value<'_>) -> PyResult<bool> {
+        super::delivery(payload, |raw| {
+            let deadline = parse.call1((raw,))?;
+            Ok(!deadline.is_none() && now.lt(deadline)?)
+        })
+    }
+    #[pyfunction]
+    fn stale_parked<'py>(
+        queue: &Value<'py>,
+        load: &Value<'py>,
+        allowed: &Value<'py>,
+        validate: &Value<'py>,
+    ) -> PyResult<bool> {
+        super::parked(
+            queue,
+            || load.call0()?.extract(),
+            |run| allowed.call1((run,))?.is_truthy(),
+            |run, runtime| validate.call1((run, runtime))?.extract(),
+        )
+    }
     #[pyfunction(signature=(metadata,job,inventory,*,now=None,dispatchable=None))]
     fn stale_checkpoint(
         metadata: &Row<'_>,
@@ -196,6 +301,8 @@ mod python {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(stale_delivery, m)?)?;
+        m.add_function(wrap_pyfunction!(stale_parked, m)?)?;
         m.add_function(wrap_pyfunction!(stale_checkpoint, m)?)?;
         m.add_function(wrap_pyfunction!(stale_handoff, m)?)?;
         m.add_function(wrap_pyfunction!(stale_interruption, m)?)

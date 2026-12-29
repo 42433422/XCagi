@@ -558,45 +558,24 @@ def check_subtask_execution(
         return
     if read_control is None:
         read_control = getattr(getattr(read_run, "__self__", None), "latest_task_control", None)
-    current = run
-    visited: set[str] = set()
-    for _ in range(64):
-        if current.run_id in visited:
-            raise SubtaskContractError("subtask_parent_cycle", "子任务祖先关系存在循环")
-        visited.add(current.run_id)
-        control = current.metadata.get("control") or {}
-        command = read_control(current.run_id) if read_control is not None else None
-        if xcagi_core.subtask_stopped(
-            current.status, admitting and current is run, control.get("state")
-        ) or task_models.control_stops_execution(command):
-            raise SubtaskContractError("subtask_parent_stopped", "原任务或父任务已停止或暂停")
-        if not contracted:
-            return  # Only the original run is authoritative for an uncontracted write.
-        ancestor = (current.metadata.get("runtime_context") or {}).get("parent_run_id")
-        if not ancestor:
-            break
-        parent = _parent(current, read_run)
-        contract = validate_subtask_binding(current, parent)
-        if (
-            current.run_id == run.run_id
-            and action
-            and (action not in contract.allowed_actions or action in contract.forbidden_actions)
-        ):
-            raise SubtaskContractError("subtask_action_denied", "动作不在冻结子任务合同范围内")
-        if contract.deadline and datetime.now(UTC) >= datetime.fromisoformat(contract.deadline):
-            raise SubtaskContractError(
-                "subtask_deadline_exceeded", "原任务截止时间已到，未开始新操作"
-            )
-        current_budget = costs.extract_ai_cost_budget_units(
-            current.metadata, current.metadata.get("runtime_context")
-        )
-        if contract.budget.cost_units is not None and (
-            current_budget is None or current_budget > contract.budget.cost_units
-        ):
-            raise SubtaskContractError("subtask_budget_changed", "子任务预算不得在恢复时扩张")
-        current = parent
-    else:
-        raise SubtaskContractError("subtask_ancestry_limit", "子任务祖先深度超限")
+
+    def binding(current):
+        if contracted and (current.metadata.get("runtime_context") or {}).get("parent_run_id"):
+            parent = _parent(current, read_run)
+            return parent, validate_subtask_binding(current, parent)
+        return None
+
+    def stopped(identity):
+        return read_control is not None and task_models.control_stops_execution(read_control(identity))
+
+    def expired(contract):
+        return contract.deadline and datetime.now(UTC) >= datetime.fromisoformat(contract.deadline)
+
+    refusal = xcagi_core.subtask_execution(
+        run, action, admitting, stopped, binding, expired, costs.extract_ai_cost_budget_units
+    )
+    if refusal:
+        raise SubtaskContractError(*refusal)
 
 
 def native_child_result_verified(child: Any, read_run: Callable[[str], Any]) -> bool:

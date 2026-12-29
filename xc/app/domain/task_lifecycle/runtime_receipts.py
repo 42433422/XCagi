@@ -30,28 +30,7 @@ from app.domain.task_lifecycle.results import (
 
 def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
     """Describe the current failure; recovered attempts remain in their own ledger."""
-    stage = kind = reason = ""
-    status, error = result.get("exit_status"), result.get("error") or ""
-    if status in {"goal_verification_required", "goal_verification_invalid_gap"}:
-        report = run.metadata.get("runtime_goal_verification") or {}
-        stage = "goal_verification"
-        kind = status if status == "goal_verification_invalid_gap" else str(report.get("error_code") or status)
-        reason = str(report.get("feedback") or error)
-    elif result.get("execution_state") == "unknown" or result.get("model_reconciliation_required"):
-        unknown = any(model_unsettled(run.metadata.get(k) or {}) for k in ("xiaox_runtime", "codex_runtime"))
-        stage = "model" if unknown else "business"
-        kind = "model_usage_unknown" if unknown else "business_outcome_unknown"
-        reason = str(error)
-    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
-        meta = run.metadata
-        kind = str(meta.get("runtime_failure_kind") or result.get("error_code") or status or "runtime_failed")
-        reason = str(meta.get("runtime_failure_reason") or error)
-        if kind == "model_call_budget_exhausted":
-            stage = "model"
-        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
-            stage = "planning"
-        else:
-            stage = str(meta.get("runtime_failure_stage") or "runtime")
+    stage, kind, reason = xcagi_core.runtime_fault(run.metadata, result)
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 

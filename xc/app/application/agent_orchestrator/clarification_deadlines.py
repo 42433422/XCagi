@@ -7,16 +7,15 @@ from copy import deepcopy
 
 from sqlalchemy import inspect, select
 from sqlalchemy.exc import OperationalError
+from xcagi_core import clarification_event, unexecuted_target
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_execution_models import _deadline, same_execution_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.clarification_deadline import (
-    clarification_event_step_id,
     input_deadline_elapsed,
     input_wait_binding,
     pending_question,
-    unexecuted_target,
 )
 from app.utils.operational_errors import is_database_transaction_conflict
 from app.utils.time import utc_now_iso
@@ -36,15 +35,7 @@ def publish_deadline(db, run: AgentRun, previous: AgentRun | None) -> None:
     prior_step = (
         next((s for s in previous.steps if s.step_id == step.step_id), None) if previous else None
     )
-    if (
-        previous is not None
-        and prior_step
-        and any(
-            e.event_type == "step.clarification_required"
-            and clarification_event_step_id(e) == step.step_id
-            for e in previous.events
-        )
-    ):
+    if prior_step and clarification_event(previous.events, step.step_id) is not None:
         # Re-rendering the original question (including after pause) cannot
         # renew an existing deadline or impose a new one on a historical wait.
         receipt = prior_step.output.get("input_deadline")
@@ -68,16 +59,7 @@ def publish_deadline(db, run: AgentRun, previous: AgentRun | None) -> None:
             or run.metadata.get("runtime_type") == "xiaox"
         ):
             return
-        event = next(
-            (
-                e
-                for e in reversed(run.events)
-                if e.run_id == run.run_id
-                and e.event_type == "step.clarification_required"
-                and clarification_event_step_id(e) == step.step_id
-            ),
-            None,
-        )
+        event = clarification_event(reversed(run.events), step.step_id, run)
         if event is None:
             return
         schema = inspect(db.connection())

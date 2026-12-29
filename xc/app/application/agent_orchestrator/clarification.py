@@ -11,7 +11,11 @@ from xcagi_core import (
     clarification_candidates,
     clarification_fields,
     clarification_target,
+    question_target,
     same_planned_call,
+)
+from xcagi_core import (
+    waiting_question as _waiting_question,
 )
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -29,14 +33,6 @@ class ClarificationAnswerError(ValueError):
     """The answer does not resolve the currently pending input request."""
 
 
-def _waiting_question(run: AgentRun, step_id: str) -> AgentStep | None:
-    step = next((item for item in run.steps if item.step_id == step_id), None)
-    if run.status == "waiting_user" and step and step.status == "waiting_user":
-        if (step.tool_id, step.action) == ("clarify", "ask"):
-            return step
-    return None
-
-
 def validate_workbook_upload_answer(
     run: AgentRun, *, step_id: str, parameters: dict[str, Any], upload_id: Any
 ) -> str:
@@ -47,7 +43,7 @@ def validate_workbook_upload_answer(
     if step is None:
         raise ClarificationAnswerError("当前没有对应的待回答问题")
     detail = step.params.get("clarification")
-    target = next((item for item in run.steps if item.node_id == step.params.get("target_node_id")), None)
+    target = question_target(run, step)
     if (
         not isinstance(detail, dict)
         or detail.get("reason") != "missing_required"
@@ -187,15 +183,10 @@ def control_verification_report(run: AgentRun, step: AgentStep) -> dict[str, Any
 def find_waiting_step(run: AgentRun, *, approved_step_id: str = "") -> AgentStep | None:
     """Select the pending interaction, optionally constrained to an approved step."""
     wanted = str(approved_step_id or "").strip()
-    return next(
-        (
-            step
-            for step in run.steps
-            if step.status == "waiting_user"
-            and (not wanted or wanted in {step.step_id, step.node_id})
-        ),
-        None,
-    )
+    for step in run.steps:
+        if step.status == "waiting_user" and (not wanted or wanted in {step.step_id, step.node_id}):
+            return step
+    return None
 
 
 def is_planning_clarification(run: AgentRun, step: AgentStep) -> bool:
@@ -237,18 +228,20 @@ def is_plan_confirmation(step: AgentStep) -> bool:
     return not isinstance(detail, dict) or not detail
 
 
+def _answer_step(step: AgentStep, confirmed: bool, *, accepted: bool = True) -> None:
+    step.status = "completed" if accepted else "failed"
+    step.output = {
+        **step.output, "answer_confirmed": accepted,
+        "requires_confirmation": False, "confirmed": bool(confirmed),
+    }
+
+
 def apply_plan_confirmation(run: AgentRun, *, step_id: str, confirmed: bool) -> None:
     """把计划级确认的答复写回同一个持久化计划（不重建计划）。"""
     step = _waiting_question(run, step_id)
     if step is None or not is_plan_confirmation(step):
         raise ClarificationAnswerError("当前没有等待确认的计划")
-    step.status = "completed" if confirmed else "failed"
-    step.output = {
-        **step.output,
-        "answer_confirmed": bool(confirmed),
-        "requires_confirmation": False,
-        "confirmed": bool(confirmed),
-    }
+    _answer_step(step, confirmed, accepted=bool(confirmed))
     run.status = "queued" if confirmed else "cancelled"
     run.error = "" if confirmed else "用户取消确认"
     if not confirmed:
@@ -283,8 +276,7 @@ def apply_clarification_answer(
     step = _waiting_question(run, step_id)
     if step is None:
         raise ClarificationAnswerError("当前没有对应的待回答问题")
-    target_id = step.params.get("target_node_id")
-    target = next((item for item in run.steps if item.node_id == target_id), None)
+    target = question_target(run, step)
     if target is None or target.status != "pending":
         raise ClarificationAnswerError("澄清目标已变化，请重新规划任务")
     reference_receipts = run.metadata.get("reference_clarifications", {})
@@ -476,13 +468,7 @@ def apply_clarification_answer(
         }
     step.params = deepcopy(candidate_clarification.params)
     run.metadata["plan"] = plan_to_dict(candidate_plan)
-    step.status = "completed"
-    step.output = {
-        **step.output,
-        "answer_confirmed": True,
-        "requires_confirmation": False,
-        "confirmed": bool(confirmed),
-    }
+    _answer_step(step, confirmed)
     answered_steps = [step]
     for other, fields in siblings:
         if fields.isdisjoint(candidate_missing):
@@ -551,9 +537,7 @@ def pause_for_clarification(run: AgentRun, step: AgentStep, outputs: dict | None
         "question": str(step.params.get("question") or "请补充执行所需的信息"),
         "target_node_id": str(step.params.get("target_node_id") or ""),
     }
-    target = next(
-        (item for item in run.steps if item.node_id == step.params.get("target_node_id")), None
-    )
+    target = question_target(run, step)
     spec = get_tool_action_spec(target.tool_id, target.action) if target else None
     labels = {
         "unit_name": "客户单位",
@@ -617,6 +601,11 @@ def _candidate_rows(rows: list[Any], projections: list[Any] | None = None) -> li
             row["source_value"] = sources[index]
         candidates.append(row)
     return candidates
+
+
+def _insert_before(items: list, question: Any, key: str, value: str) -> None:
+    position = next((i for i, item in enumerate(items) if getattr(item, key) == value), len(items))
+    items.insert(position, question)
 
 
 def pause_for_ambiguous_target(
@@ -698,20 +687,12 @@ def pause_for_ambiguous_target(
                 if source.node_id in step.depends_on and source.status == "completed"
             },
         }
-    index = next(
-        (position for position, item in enumerate(run.steps) if item.step_id == step.step_id),
-        len(run.steps),
-    )
-    run.steps.insert(index, clarify_step)
+    _insert_before(run.steps, clarify_step, "step_id", step.step_id)
     step.status = "pending"
     step.error = ""
     step.output = {}
     if plan is not None:
-        node_index = next(
-            (position for position, node in enumerate(plan.nodes) if node.node_id == step.node_id),
-            len(plan.nodes),
-        )
-        plan.nodes.insert(node_index, clarify_node)
+        _insert_before(plan.nodes, clarify_node, "node_id", step.node_id)
         run.metadata["plan"] = plan_to_dict(plan)
     run.status = "waiting_user"
     run.error = ""
