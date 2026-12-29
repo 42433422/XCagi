@@ -245,7 +245,7 @@ def test_mod_identity_conflict_stops_export_before_any_write(tmp_path, second_pa
 def test_optional_market_packages_cannot_be_copied_into_the_flat_host_export(tmp_path):
     from scripts.dev.mods_ssot import compare_mod, sync_mod
 
-    for mid in ("xcagi-bi", "xcagi-crm", "xcagi-crm-after-sales", "xcagi-crm-sales-planning", "xcagi-mes"):
+    for mid in ("xcagi-bi", "xcagi-crm", "xcagi-crm-after-sales", "xcagi-crm-sales-planning", "xcagi-mes", "xcagi-ai-quota-manager"):
         assert compare_mod(mid, export_root=tmp_path) == []
         with pytest.raises(SystemExit, match="不允许导出"):
             sync_mod(mid, dry_run=True, prune=False, export_root=tmp_path)
