@@ -158,28 +158,11 @@ def guard_answer(db, previous, candidate, *, now):
 def _fence_expiry(db, run_id):
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         fence_unleased_observation,
+        poll_write_budget,
     )
 
-    connection = db.connection()
-    if connection.dialect.name == "postgresql":
-        # Cover the queue, parent and receipt locks for this transaction only.
-        timeout = int(
-            connection.exec_driver_sql(
-                "SELECT setting FROM pg_settings WHERE name = 'lock_timeout'"
-            ).scalar_one()
-        )
-        if timeout == 0 or timeout > 50:
-            connection.exec_driver_sql("SET LOCAL lock_timeout = '50ms'")
-    elif connection.dialect.name == "sqlite":
-        # The queue fence acquires the SQLite writer. Restore the pooled setting.
-        timeout = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
-        if timeout > 50:
-            connection.exec_driver_sql("PRAGMA busy_timeout=50")
-            try:
-                return fence_unleased_observation(db, run_id)
-            finally:
-                connection.exec_driver_sql(f"PRAGMA busy_timeout={timeout}")
-    return fence_unleased_observation(db, run_id)
+    with poll_write_budget(db):
+        return fence_unleased_observation(db, run_id)
 
 
 def _expire(repository, run_id):

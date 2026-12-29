@@ -1,4 +1,5 @@
 """Read bounded development-workspace files and the Git worktree identity used in verification."""
+
 from __future__ import annotations
 
 import hashlib
@@ -6,6 +7,8 @@ import os
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from xcagi_core import workspace_name_valid
 
 _MAX_BYTES = 2 * 1024 * 1024
 
@@ -22,33 +25,31 @@ def _root() -> Path:
 def _path(root: Path, value: Any) -> Path:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("development path must be a nonempty relative path")
-    relative = Path(value)
-    if (
-        relative.is_absolute()
-        or relative.drive
-        or any(part in {"", ".", "..", ".git"} for part in value.split("/"))
-        or any(char in value for char in ("\\", "\0", ":"))
-    ):
+    if not workspace_name_valid(str.encode(value, errors="surrogatepass"), True):
         raise ValueError("development path escapes the approved workspace")
-    path = root.joinpath(relative)
     cursor = root
-    for part in relative.parts:
+    for part in str.split(value, "/"):
         cursor = cursor / part
         if cursor.is_symlink():
             raise ValueError("development paths cannot traverse symbolic links")
-    return path
+    return cursor
 
 
-def development_file(root: Path, value: str, *, missing: bool = False) -> dict:
+def _read(root: Path, path: Path) -> bytes:
     from app.application.shipment_excel_elt_security import open_elt_input_file
 
-    path = _path(root, value)
-    if missing and not os.path.lexists(path):
-        return {"path": value, "exists": False}
     with open_elt_input_file(path, workspace_root=root) as stream:
         content = stream.read(_MAX_BYTES + 1)
     if len(content) > _MAX_BYTES:
         raise ValueError("development file exceeds the evidence budget")
+    return content
+
+
+def development_file(root: Path, value: str, *, missing: bool = False) -> dict:
+    path = _path(root, value)
+    if missing and not os.path.lexists(path):
+        return {"path": value, "exists": False}
+    content = _read(root, path)
     return {
         "path": value,
         "exists": True,
@@ -58,13 +59,7 @@ def development_file(root: Path, value: str, *, missing: bool = False) -> dict:
 
 
 def read_development_file(root: Path, value: str) -> bytes:
-    from app.application.shipment_excel_elt_security import open_elt_input_file
-
-    with open_elt_input_file(_path(root, value), workspace_root=root) as stream:
-        content = stream.read(_MAX_BYTES + 1)
-    if len(content) > _MAX_BYTES:
-        raise ValueError("development file exceeds the evidence budget")
-    return content
+    return _read(root, _path(root, value))
 
 
 def _git(root: Path, *args: str) -> str:

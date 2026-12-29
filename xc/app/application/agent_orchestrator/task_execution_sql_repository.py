@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import and_, bindparam, or_, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval, queue_release
 
@@ -165,19 +166,35 @@ def _begin_queue_write(db: Session) -> None:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
-def _begin_poll_write(db: Session) -> None:
-    """Keep a polling writer from spending other workers' leases in SQLite."""
+@contextmanager
+def poll_write_budget(db: Session, *, sqlite_only: bool = False) -> Iterator[Connection]:
+    """Limit observer lock waits without relaxing a shorter caller timeout."""
     connection = db.connection()
+    sql = connection.exec_driver_sql
+    if connection.dialect.name == "postgresql" and not sqlite_only:
+        # PostgreSQL zero is unlimited. SET LOCAL ends at commit or rollback.
+        timeout = int(sql("SELECT setting FROM pg_settings WHERE name = 'lock_timeout'").scalar_one())
+        if timeout == 0 or timeout > 50:
+            sql("SET LOCAL lock_timeout = '50ms'")
     if connection.dialect.name != "sqlite":
+        yield connection
         return
-    budget = int(connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+    budget = int(sql("PRAGMA busy_timeout").scalar_one())
     try:
         if budget > 50:
-            connection.exec_driver_sql("PRAGMA busy_timeout=50")
-        _begin_queue_write(db)
+            sql("PRAGMA busy_timeout=50")
+        yield connection
     finally:
+        # SQLite stores the timeout on the pooled connection. Restore it
+        # as soon as the writer is acquired, including a failed attempt.
         if budget > 50:
-            connection.exec_driver_sql(f"PRAGMA busy_timeout={budget}")
+            sql(f"PRAGMA busy_timeout={budget}")
+
+
+def _begin_poll_write(db: Session) -> None:
+    with poll_write_budget(db, sqlite_only=True) as connection:
+        if connection.dialect.name == "sqlite":
+            _begin_queue_write(db)
 
 
 def _queue_history(db: Session, *columns: Any) -> Any:

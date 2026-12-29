@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import errno
 import os
-import re
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+
+from xcagi_core import workspace_name_valid
 
 _WINDOWS = os.name == "nt"
 
@@ -22,7 +23,7 @@ def _require_secure_handles():
 
 
 def component(value: str) -> str:
-    if not re.fullmatch(r"[^/\\\x00]+", value) or value in (".", ".."):
+    if not workspace_name_valid(str.encode(value, errors="surrogatepass"), False):
         raise ValueError("workspace filename must be one component")
     return value
 
@@ -31,45 +32,32 @@ def component(value: str) -> str:
 def workspace_directory(workspace: str | Path, directory: str | Path, *, create=False):
     # Do not resolve links: opening every component with NOFOLLOW rejects them.
     root, target = Path(os.path.abspath(workspace)), Path(os.path.abspath(directory))
-    target.relative_to(root)
+    relative = target.relative_to(root)
     if _WINDOWS:
-        from app.application.shipment_excel_elt_security import (
-            _windows_open_anchor,
-            _windows_open_relative,
-        )
+        from app.application import shipment_excel_elt_security as security
 
-        fd = _windows_open_anchor(root.anchor, list_directory=True)
-        try:
-            for part in (*root.parts[1:], *target.relative_to(root).parts):
-                next_fd = _windows_open_relative(
-                    fd, component(part), directory=True, create=False, list_directory=True
-                )
-                os.close(fd)
-                fd = next_fd
-            if create:
-                raise OSError(errno.ENOTSUP, "Windows workspace ledger writes are unavailable")
-            yield fd
-        finally:
-            os.close(fd)
-        return
-    _require_secure_handles()
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(root.anchor, flags)
+        fd = security._windows_open_anchor(root.anchor, list_directory=True)
+    else:
+        _require_secure_handles()
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(root.anchor, flags)
     try:
-        for part in root.parts[1:]:
-            next_fd = os.open(component(part), flags, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-        for part in target.relative_to(root).parts:
+        # As in Codex exec-server/no_follow, walk only from pinned parents.
+        for index, part in enumerate((*root.parts[1:], *relative.parts), 1):
             name = component(part)
-            if create:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            next_fd = os.open(name, flags, dir_fd=fd)
+            if _WINDOWS:
+                next_fd = security._windows_open_relative(
+                    fd, name, directory=True, create=False, list_directory=True
+                )
+            else:
+                if create and index >= len(root.parts):
+                    with suppress(FileExistsError):
+                        os.mkdir(name, 0o700, dir_fd=fd)
+                next_fd = os.open(name, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
+        if _WINDOWS and create:
+            raise OSError(errno.ENOTSUP, "Windows workspace ledger writes are unavailable")
         yield fd
     finally:
         os.close(fd)
@@ -77,32 +65,25 @@ def workspace_directory(workspace: str | Path, directory: str | Path, *, create=
 
 @contextmanager
 def workspace_file(parent_fd: int, name: str, flags: int, mode: str):
+    name = component(name)
     if _WINDOWS:
         if flags != os.O_RDONLY or mode != "r":
             raise OSError(errno.ENOTSUP, "Windows workspace ledger writes are unavailable")
         from app.application.shipment_excel_elt_security import _windows_open_relative
 
-        fd = _windows_open_relative(
-            parent_fd, component(name), directory=False, create=False, for_input=True
-        )
+        fd = _windows_open_relative(parent_fd, name, directory=False, create=False, for_input=True)
     else:
         _require_secure_handles()
-        fd = os.open(
-            component(name),
-            flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            0o600,
-            dir_fd=parent_fd,
-        )
+        flags |= os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(name, flags, 0o600, dir_fd=parent_fd)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("workspace file must be a single-link regular file")
-        stream = os.fdopen(fd, mode, encoding="utf-8")
-        fd = -1
-        with stream:
+        with os.fdopen(fd, mode, encoding="utf-8", closefd=False) as stream:
             yield stream
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(fd)
 
 
 def workspace_names(parent_fd: int) -> list[str]:

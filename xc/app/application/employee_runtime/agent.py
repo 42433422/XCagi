@@ -11,7 +11,7 @@ from functools import partialmethod
 from pathlib import Path
 from typing import Any
 
-from xcagi_core import employee_failure, summarize_employee_result
+from xcagi_core import employee_cognition, employee_failure, summarize_employee_result
 
 from app.application.agent_runtime.pipeline import memory_capture_enabled
 from app.application.employee_runtime import executor as _ex
@@ -28,7 +28,7 @@ from app.application.employee_runtime.loader import (
 )
 from app.application.employee_runtime.memory import EmployeeMemoryManager, MemoryContext
 from app.application.employee_runtime.office_workers import (
-    is_deterministic_office_worker,
+    is_office_pack,
     is_trusted_workbook_pack,
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
@@ -633,73 +633,38 @@ class EmployeeAgent:
             build_employee_context(employee_id, payload)
             perceived = self._perceive(config, payload)
 
-            explicit_skill_tool = (
-                bool(skill_id) and payload.get("handler") == "specialized" and not context_reply
-            )
-            reply_only = context_reply or (
-                not explicit_skill_tool
-                and (
-                    chat
-                    or bool(handler_list)
-                    and set(handler_list) <= {"echo", "llm_md"}
-                )
-            )
-            defer_cognition = reply_only or ("agent" in handler_list and not explicit_skill_tool)
             file_path_fast = str(payload.get("file_path") or payload.get("path") or "").strip()
-            direct_only = (
-                not reply_only
-                and handler_list == ["direct_python"]
-                and (
-                    bool(pack_entry)
-                    or solution_task
-                    or bool(skill_id)
-                    or bool(file_path_fast)
-                    or is_audit_employee(employee_id)
-                    or is_deterministic_office_worker(employee_id, handler_list)
-                )
+            reply_only, defer_cognition, skip_cognition, direct_handler = employee_cognition(
+                handler_list,
+                (chat, context_reply),
+                (bool(skill_id), payload.get("handler") == "specialized"),
+                bool(pack_entry or solution_task or file_path_fast),
+                lambda: is_audit_employee(employee_id) or is_office_pack(employee_id),
             )
-            if direct_only or explicit_skill_tool:
+            if skip_cognition:
                 reasoning: dict[str, Any] = {
-                    "input": management_input
-                    if mixed_skill
-                    else dict(input_data or {})
-                    if pack_entry
-                    else dict(payload),
+                    "input": management_input if mixed_skill else dict(
+                        (input_data or {}) if pack_entry else payload
+                    ),
                     "reasoning": "",
                     "skipped_cognition": True,
-                    **{
-                        k: payload[k] for k in ("file_path", "path", "user_request") if k in payload
-                    },
+                    **{k: payload[k] for k in ("file_path", "path", "user_request") if k in payload},
                 }
             else:
                 memory = _ex._memory_light({"employee_id": employee_id})
-                reasoning = (
-                    _ex._cognition_fhd(config, perceived, memory, task, defer_to_runtime=True)
-                    if defer_cognition
-                    else _ex._cognition_fhd(config, perceived, memory, task)
+                reasoning = _ex._cognition_fhd(
+                    config, perceived, memory, task, defer_to_runtime=defer_cognition
                 )
-                if reasoning.get("error") and handler_list != ["direct_python"]:
+                if reasoning.get("error") and not direct_handler:
                     return cognition_failure(reasoning)
 
-            agent_tools = (
-                []
-                if context_reply
-                else self._build_chat_tools(manifest, config, trusted_context)
-                if reply_only
-                else self._build_agent_tools(manifest, config, trusted_context)
-                if defer_cognition
-                else None
-            )
-            agent_gate = (
-                self._build_agent_gate(manifest, config, workspace_root, trusted_context)
-                if defer_cognition
-                else None
-            )
+            agent_tools = agent_gate = None
             if defer_cognition:
+                build = self._build_chat_tools if reply_only else self._build_agent_tools
+                agent_tools = [] if context_reply else build(manifest, config, trusted_context)
+                agent_gate = self._build_agent_gate(manifest, config, workspace_root, trusted_context)
                 trusted_context["_employee_gate_contract"] = _employee_gate_contract(
-                    manifest,
-                    declared_config,
-                    agent_tools or [],
+                    manifest, declared_config, agent_tools or []
                 )
             if reply_only:
                 from app.application.employee_runtime.agent_runner import run_agent_handler

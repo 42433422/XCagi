@@ -26,6 +26,26 @@ pub fn read_retry_allowed(
         }
 }
 
+/// Like Codex default_exec_approval_requirement, select the route before
+/// consulting live authority. Staging and resumption have distinct barriers.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn approval_route(
+    mode: &str,
+    risk: &str,
+    idempotent: bool,
+    staged: bool,
+    continuation: bool,
+) -> Option<&'static str> {
+    match mode {
+        _ if staged && !matches!(mode, "auto" | "full") => None,
+        _ if continuation && !matches!(risk, "low" | "medium") => None,
+        _ if !continuation && risk == "low" && idempotent => Some("allow"),
+        "full" => Some("full"),
+        "auto" if !continuation => Some("auto"),
+        _ => None,
+    }
+}
+
 /// The live host policy has already evaluated the bound actor. A lower
 /// registered risk may never override a higher frozen declaration.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
@@ -77,6 +97,7 @@ fn repair_limit(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(approval_route, m)?)?;
     m.add_function(wrap_pyfunction!(approved_risk, m)?)?;
     m.add_function(wrap_pyfunction!(read_retry_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(repair_limit, m)?)

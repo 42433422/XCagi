@@ -47,32 +47,13 @@ def mark_result_notice_pending(db: Session, run: AgentRun) -> None:
 
 def _begin_notice_write(db: Session, enrollment: str | None = None) -> None:
     """Bound observer lock acquisition without changing foreground writes."""
-    connection = db.connection()
-    if connection.dialect.name == "postgresql":
-        # lock_timeout is per lock, in milliseconds. Zero means unlimited.
-        budget = int(
-            connection.exec_driver_sql(
-                "SELECT setting FROM pg_settings WHERE name = 'lock_timeout'"
-            ).scalar_one()
-        )
-        if budget == 0 or budget > 50:
-            connection.exec_driver_sql("SET LOCAL lock_timeout = '50ms'")
-    if connection.dialect.name != "sqlite":
+    from app.application.agent_orchestrator.task_execution_sql_repository import poll_write_budget
+
+    with poll_write_budget(db) as connection:
         if enrollment is not None:
             _lock_preference_write(db, enrollment, cron._REGISTRATION_KEY)
-        return
-
-    budget = int(connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
-    try:
-        if budget > 50:
-            connection.exec_driver_sql("PRAGMA busy_timeout=50")
-        if enrollment is None:
+        elif connection.dialect.name == "sqlite":
             connection.exec_driver_sql("BEGIN IMMEDIATE")
-        else:
-            _lock_preference_write(db, enrollment, cron._REGISTRATION_KEY)
-    finally:
-        if budget > 50:
-            connection.exec_driver_sql(f"PRAGMA busy_timeout={budget}")
 
 
 def _forget_result_notice(repository, snapshot):

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app.application.agent_orchestrator.run_models import AgentStep
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repair import RunRepair
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
@@ -20,6 +20,21 @@ def test_medium_write_step_still_waits_without_auto_mode():
     assert RunRepair.can_auto_execute(_step()) is False
     assert RunRepair.can_auto_execute(_step(), {}) is False
     assert RunRepair.can_auto_execute(_step(), {"chat_approval_mode": "manual"}) is False
+
+
+@pytest.mark.parametrize("mode,wait", [("manual", True), ("AUTO", True), (" auto ", False), ("full", False)])
+def test_read_shortcut_respects_staging_and_never_resumes_user_wait(mode, wait):
+    from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
+    from app.application.workflow.workflow_types import PlanGraph
+
+    step = AgentStep("n1", "customers", "query", idempotent=True)
+    run = AgentRun("owner", "query", steps=[step])
+    context = {"chat_approval_mode": mode}
+    assert RunRepair.can_auto_execute(step, context)
+    UnifiedTaskPlanMixin._stage_first_task_approval(run, PlanGraph("p", "query"), context)
+    assert (run.status, step.status) == (("waiting_user", "waiting_user") if wait else ("queued", "pending"))
+    assert [e.data["step_id"] for e in run.events] == ([step.step_id] if wait else [])
+    assert RunRepair.auto_execution_decision(step, context, waiting_continuation=True) is None
 
 
 @pytest.fixture

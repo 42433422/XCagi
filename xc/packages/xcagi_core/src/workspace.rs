@@ -7,6 +7,17 @@ use std::path::{Component, Path};
 pub mod process;
 pub mod snapshot;
 
+// Validate raw segments before Path normalizes empty and dot components.
+// Only development evidence permits nested paths and reserves Git metadata.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn workspace_name_valid(name: &[u8], development: bool) -> bool {
+    let blocked = if development { b"\\:\0" } else { b"\\/\0" };
+    !name.iter().any(|b| blocked.contains(b))
+        && name
+            .split(|&b| b == b'/')
+            .all(|part| !matches!(part, b"" | b"." | b"..") && (!development || part != b".git"))
+}
+
 pub fn tools() -> Vec<Value> {
     [("exec_command","Run a non-login /bin/sh command inside the private task directory. Use a standalone apply_patch heredoc to edit files. Set tty for interactive input.",
       json!({"cmd":{"type":"string"},"workdir":{"type":"string","description":"Relative directory within the task"},"tty":{"type":"boolean"},"login":{"const":false,"type":"boolean"}}),vec!["cmd"]),
@@ -234,6 +245,7 @@ pub mod host {
 #[cfg(feature = "python")]
 pub fn register(_m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
     use pyo3::{types::PyModuleMethods, wrap_pyfunction};
+    _m.add_function(wrap_pyfunction!(workspace_name_valid, _m)?)?;
     _m.add_function(wrap_pyfunction!(snapshot::snapshot_record_valid, _m)?)?;
     _m.add_function(wrap_pyfunction!(snapshot::patch_git_args, _m)?)?;
     _m.add_function(wrap_pyfunction!(snapshot::patch_changes_mode, _m)?)?;
@@ -242,6 +254,17 @@ pub fn register(_m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<(
         _m.add_class::<host::WorkspaceSession>()?;
     }
     Ok(())
+}
+
+#[test]
+fn evidence_and_ledger_names_have_distinct_scopes() {
+    assert!(workspace_name_valid(b"src/app.py", true));
+    assert!(!workspace_name_valid(b"src/app.py", false));
+    for path in [
+        "", "/x", "a//b", "a/./b", "..", "a\\b", "x\0", ".git/x", "C:x",
+    ] {
+        assert!(!workspace_name_valid(path.as_bytes(), true));
+    }
 }
 
 #[test]

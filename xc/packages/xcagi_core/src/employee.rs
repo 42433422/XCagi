@@ -378,6 +378,17 @@ pub fn memory_options(kind: &str, scope: &str, long_term: bool) -> (bool, bool, 
     (active, active && long_term, !active || !shared)
 }
 
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn perception_file(suffix: &str) -> &'static str {
+    match suffix {
+        ".txt" | ".md" | ".markdown" | ".csv" | ".tsv" | ".json" | ".log" | ".yaml" | ".yml"
+        | ".py" | ".html" | ".xml" | ".rst" => "document",
+        ".png" | ".jpg" | ".jpeg" | ".bmp" | ".gif" | ".tiff" | ".tif" | ".webp" => "image",
+        ".wav" | ".mp3" | ".m4a" | ".flac" | ".ogg" | ".aac" => "audio",
+        _ => "binary",
+    }
+}
+
 /// An explicit primary already enabled in the manifest retains its original position.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn perception_options(primary: &str, enabled: [bool; 3]) -> (&'static str, Vec<&'static str>) {
@@ -1042,6 +1053,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_conversation, m)?)?;
     m.add_function(wrap_pyfunction!(employee_flag, m)?)?;
     m.add_function(wrap_pyfunction!(memory_options, m)?)?;
+    m.add_function(wrap_pyfunction!(perception_file, m)?)?;
     m.add_function(wrap_pyfunction!(perception_options, m)?)
 }
 

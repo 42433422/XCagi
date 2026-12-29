@@ -399,6 +399,7 @@ def test_employee_conversation_uses_the_core_without_granting_tools(
     config["actions"]["handlers"] = handlers
     forbidden = Mock(side_effect=AssertionError("A reply must not dispatch employee actions"))
     monkeypatch.setattr(executor, "_actions_fhd", forbidden)
+    monkeypatch.setattr("app.application.employee_runtime.agent.is_office_pack", forbidden)
     result = actor.run(
         "explain this task",
         {"handler": "specialized", "file_path": "input.xlsx"},
@@ -422,7 +423,7 @@ def test_employee_conversation_uses_the_core_without_granting_tools(
     forbidden.assert_not_called()
 
 
-@pytest.mark.parametrize("handlers", [["echo"], ["llm_md"]])
+@pytest.mark.parametrize("handlers", [["echo"], ["llm_md"], ["echo", "llm_md"]])
 def test_text_only_employee_handlers_delegate_to_the_same_runtime(
     employee, runtime_boundary, handlers
 ):
