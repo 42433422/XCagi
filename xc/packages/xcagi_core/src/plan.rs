@@ -742,8 +742,56 @@ fn clarification_fields(
     Ok(None)
 }
 
+/// Checked on both sides of approval against the caller's owned ELT preview.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn product_preview_error(
+    target: &str,
+    status: &str,
+    rollback: bool,
+    busy: bool,
+    counts: (i64, i64, i64),
+    valid_only: bool,
+) -> Option<&'static str> {
+    let (new, updates, invalid) = counts;
+    if target != "products"
+        || status != "preview_ready"
+        || rollback
+        || busy
+        || updates != 0
+        || new == 0
+    {
+        Some("此产品导入仅接受已就绪的新建行预演，请核对原 ELT 任务")
+    } else if invalid != 0 && !valid_only {
+        Some("预演包含错误行，必须明确确认仅导入正确行")
+    } else {
+        None
+    }
+}
+
+/// As in Codex FunctionCallOutputPayload, tool success is metadata. Acceptance
+/// requires both an observed file and a complete count of persisted products.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn product_import_verdict(
+    qualifying: i64,
+    anomalies: i64,
+    stored: i64,
+    tool_success: bool,
+    expected: &str,
+    observed: Option<&str>,
+) -> (bool, &'static str, bool) {
+    let accepted = qualifying >= 0 && qualifying == stored && observed == Some(expected);
+    let status = match (accepted, anomalies) {
+        (false, _) => "failed",
+        (true, 0) => "completed",
+        _ => "partial",
+    };
+    (accepted, status, tool_success && qualifying != stored)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(product_preview_error, m)?)?;
+    m.add_function(wrap_pyfunction!(product_import_verdict, m)?)?;
     m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
     m.add_function(wrap_pyfunction!(plan_bindings, m)?)?;
     m.add_function(wrap_pyfunction!(revision_calls, m)?)?;

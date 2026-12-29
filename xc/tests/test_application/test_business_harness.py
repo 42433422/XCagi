@@ -678,3 +678,21 @@ def test_attach_visible_business_result_keeps_failed_terminal_payload() -> None:
     )
     assert payload["businessResult"]["status"] == "failed"
     assert payload["success"] is False
+
+
+def test_latest_approval_keeps_envelope_priority_and_nested_facts():
+    run = AgentRun(user_id="7", message="新建订单", status="completed")
+    run.final_output = {
+        "node_outputs": {"old": {"pending_approval": True, "message": "old"}},
+        "chat_payload": {
+            "pending_approval": True, "message": "待批 " * 180,
+            "approval": {"approval_request_ids": [" request "]},
+            "count": 3, "data": {"count": 0, "created": False, "pending_approval": True},
+        },
+        "xiaox_result": {"pending_approval": 1, "name": [], "secret": "private"},
+    }
+    result = ensure_terminal_business_result(run)
+    assert result["status"] == "pending_approval" and result["success"] is False
+    assert result["summary"] == ("待批 " * 180)[:512].rstrip()
+    assert result["evidence"]["approval_request_ids"] == ["request"]
+    assert result["facts"] == {"count": 0, "created": False}

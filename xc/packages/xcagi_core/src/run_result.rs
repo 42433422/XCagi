@@ -18,6 +18,78 @@ use pyo3::{
 #[cfg(feature = "python")]
 type Value<'py> = Bound<'py, PyAny>;
 
+/// The latest pending request wins, with the envelope ahead of its data.
+/// Facts overwrite in source order without exposing the entire tool response.
+pub fn business_receipts<V: Receipt>(
+    payloads: impl IntoIterator<Item = V>,
+    mut emit: impl FnMut(&'static str, V) -> Result<(), V::Error>,
+) -> Result<Option<V>, V::Error> {
+    let mut pending = None;
+    for row in payloads {
+        let nested = row.field("data")?;
+        if let Some(source) = if row.yes("pending_approval")? {
+            Some(&row)
+        } else {
+            nested.yes("pending_approval")?.then_some(&nested)
+        } {
+            pending = Some(source.clone());
+        }
+        if let Some(summary) = row.get("numeric_summary")? {
+            let sum = summary.field("total_amount")?.field("sum")?;
+            if sum.numeric_scalar() {
+                emit("amount_total", sum)?;
+            }
+        }
+        for source in [row, nested] {
+            if !source.is_object() {
+                continue;
+            }
+            for key in [
+                "id",
+                "customer_id",
+                "product_id",
+                "material_id",
+                "order_id",
+                "record_id",
+                "request_id",
+                "request_no",
+                "order_number",
+                "document_id",
+                "doc_name",
+                "name",
+                "created",
+                "updated",
+                "deleted",
+                "deleted_documents",
+                "deleted_chunks",
+                "deleted_templates",
+                "deleted_memories",
+                "skipped_templates",
+                "count",
+                "total",
+                "row_count",
+            ] {
+                if let Some(v) = source.get(key)? {
+                    if v.numeric_scalar() || (v.is_string() && !v.equals("")?) {
+                        emit(key, v)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(pending)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn business_result_receipts<'py>(
+    payloads: &Bound<'py, PyList>,
+) -> PyResult<(Row<'py>, Option<Value<'py>>)> {
+    let facts = PyDict::new(payloads.py());
+    let pending = business_receipts(payloads.iter(), |key, v| facts.set_item(key, v))?;
+    Ok((facts, pending))
+}
+
 pub type CallPair<V> = Result<(V, V), <V as View>::Error>;
 
 /// Preserve the original manifest's nonempty flag independently of the
@@ -206,6 +278,7 @@ fn runtime_goal_status(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     publication::register(m)?;
+    m.add_function(wrap_pyfunction!(business_result_receipts, m)?)?;
     m.add("WAITING_STATES", PyFrozenSet::new(m.py(), WAITING)?)?;
     m.add("ACTIVE_STATES", PyFrozenSet::new(m.py(), ACTIVE)?)?;
     m.add_function(wrap_pyfunction!(runtime_receipt_status, m)?)?;

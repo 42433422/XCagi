@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
+from xcagi_core import owns_lease
+
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_repository import AgentRunRepository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -23,23 +25,18 @@ class TaskStorageMismatch(ValueError):
 
 def assert_shared_task_storage(run_repository: object, execution_repository: object) -> object:
     """Check the current HOST bind; explicit memory adapters remain testable together."""
+    from app.application.agent_orchestrator import task_execution_repository as queues
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_repository import (
-        InMemoryTaskExecutionRepository,
-    )
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
 
     if isinstance(run_repository, ClaimedRunRepository):
         run_repository = run_repository._repository
     if isinstance(run_repository, InMemoryAgentRunRepository) and isinstance(
-        execution_repository, InMemoryTaskExecutionRepository
+        execution_repository, queues.InMemoryTaskExecutionRepository
     ):
         return None
     if not isinstance(run_repository, SQLAlchemyAgentRunRepository) or not isinstance(
-        execution_repository, SQLAlchemyTaskExecutionRepository
+        execution_repository, queues.SQLAlchemyTaskExecutionRepository
     ):
         raise TaskStorageMismatch("task run and execution queue require matching SQL storage")
     with (
@@ -54,30 +51,24 @@ def assert_shared_task_storage(run_repository: object, execution_repository: obj
 
 def execution_queue_for_runs(runs, *, execution_queue=None):
     """Use the original run database or its explicitly paired memory queue."""
+    from app.application.agent_orchestrator import task_execution_repository as queues
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_repository import (
-        InMemoryTaskExecutionRepository,
-        local_queue_for_runs,
-    )
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
 
     if isinstance(runs, ClaimedRunRepository):
         runs = runs._repository
     if execution_queue is not None:
         assert_shared_task_storage(runs, execution_queue)
-        if isinstance(execution_queue, InMemoryTaskExecutionRepository) and (
+        if isinstance(execution_queue, queues.InMemoryTaskExecutionRepository) and (
             execution_queue._run_repository is not None
             and execution_queue._run_repository is not runs
         ):
             raise TaskStorageMismatch("execution queue belongs to another in-memory run store")
         return execution_queue
     if isinstance(runs, SQLAlchemyAgentRunRepository):
-        return SQLAlchemyTaskExecutionRepository(
+        return queues.SQLAlchemyTaskExecutionRepository(
             session_factory=runs._session_factory, auto_create=runs.allows_schema_setup
         )
-    return local_queue_for_runs(runs)
+    return queues.local_queue_for_runs(runs)
 
 
 @contextmanager
@@ -167,24 +158,22 @@ def lock_execution_claim(db, *, run_id, owner_id, execution_count, execution=Non
     """Hold the queue row's conditional write lock until the caller commits."""
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.task_execution_sql_repository import owned_claim
-    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.db.models.agent import AgentTaskExecutionRecord as Row
 
-    claim = owned_claim(
-        db.query(AgentTaskExecutionRecord).filter_by(run_id=run_id), owner_id, execution_count
-    ).filter(AgentTaskExecutionRecord.lease_expires_at > utc_now_iso())
+    claim = owned_claim(db.query(Row).filter_by(run_id=run_id), owner_id, execution_count)
+    claim = claim.filter(Row.lease_expires_at > utc_now_iso())
     if execution is not None:
         claim = claim.filter_by(
             task_id=execution.task_id, user_id=execution.user_id, tenant_id=execution.tenant_id
         )
-    owned = claim.update({AgentTaskExecutionRecord.lease_owner: owner_id}, synchronize_session=False)
-    # The UPDATE can wait past the deadline bound in its predicate. Read the
-    # locked row's actual deadline (including a renewal) before checking time again.
-    deadline = (
-        claim.with_entities(AgentTaskExecutionRecord.lease_expires_at).scalar()
-        if owned == 1
-        else None
-    )
-    if not deadline or deadline <= utc_now_iso():
+    # UPDATE may wait past expiry or a renewal. Read the locked values directly,
+    # bypassing the identity map, before sampling the clock again.
+    locked = None
+    if claim.update({Row.lease_owner: owner_id}, synchronize_session=False) == 1:
+        locked = claim.with_entities(
+            Row.state, Row.lease_owner, Row.execution_count, Row.lease_expires_at
+        ).one_or_none()
+    if locked is None or not owns_lease(locked, owner_id, execution_count, utc_now_iso()):
         raise WorkerLeaseLost("worker lease expired or replaced before business write")
 
 

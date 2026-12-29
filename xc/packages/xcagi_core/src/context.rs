@@ -25,6 +25,7 @@ pub trait View: Clone {
     fn is_null(&self) -> bool;
     fn is_object(&self) -> bool;
     fn is_list(&self) -> bool;
+    fn numeric_scalar(&self) -> bool;
     fn is_string(&self) -> bool;
     fn string(&self) -> Option<&str>;
     fn truthy(&self) -> Result<bool, Self::Error>;
@@ -79,6 +80,9 @@ impl View for &Value {
     }
     fn is_object(&self) -> bool {
         Value::is_object(self)
+    }
+    fn numeric_scalar(&self) -> bool {
+        self.is_number() || self.is_boolean()
     }
     fn is_string(&self) -> bool {
         Value::is_string(self)
@@ -138,6 +142,10 @@ impl View for Obj<'_> {
             return Ok(None);
         };
         cached!(obj, get_item, key;
+            customer_id product_id material_id order_id record_id request_no order_number
+            document_id doc_name created updated deleted deleted_documents deleted_chunks
+            deleted_templates deleted_memories skipped_templates total row_count numeric_summary total_amount
+            sum
             fingerprint hierarchy_parent_node_id narrowed_allowed_actions draft_scope context_keys committed
             compensation_pending_node_ids plan plan_revision history base_version version
             attempts attempt_id progress_digest proposal_digest limits max_attempts max_without_progress base_fingerprint
@@ -206,6 +214,9 @@ impl View for Obj<'_> {
     }
     fn is_object(&self) -> bool {
         self.is_instance_of::<PyDict>()
+    }
+    fn numeric_scalar(&self) -> bool {
+        self.is_instance_of::<PyInt>() || self.is_instance_of::<PyFloat>()
     }
     fn is_string(&self) -> bool {
         self.is_instance_of::<PyString>()

@@ -11,9 +11,21 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing, suppress
 from multiprocessing.connection import wait
 
 import psutil
+from xcagi_core import worker_receipt
+
+
+def _close_all(connections) -> bool:
+    clean = True
+    for connection in connections:
+        try:
+            connection.close()
+        except (OSError, ValueError):
+            clean = False
+    return clean
 
 
 def _stop_owned_descendants(root):
@@ -23,15 +35,11 @@ def _stop_owned_descendants(root):
         for child in root.children(recursive=True):
             if child not in children:
                 children.append(child)
-                try:
+                with suppress(psutil.NoSuchProcess):
                     child.suspend()
-                except psutil.NoSuchProcess:
-                    pass
     for child in reversed(children):
-        try:
+        with suppress(psutil.NoSuchProcess):
             child.kill()
-        except psutil.NoSuchProcess:
-            pass
     return children
 
 
@@ -39,11 +47,9 @@ def _descendants_stopped(children) -> bool:
     try:
         _, alive = psutil.wait_procs(children, timeout=1)
         for child in alive:
-            try:
+            with suppress(psutil.NoSuchProcess):
                 if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
                     return False
-            except psutil.NoSuchProcess:
-                pass
     except psutil.Error:
         return False
     return True
@@ -130,12 +136,7 @@ def supervise_worker(
             "tool worker supervision interrupted: %s", type(exc).__name__
         )
     finally:
-        clean = True
-        for connection in connections:
-            try:
-                connection.close()
-            except (OSError, ValueError):
-                clean = False
+        clean = _close_all(connections)
         exitcode = None
         if worker is not None and worker.pid is not None:
             try:
@@ -149,9 +150,8 @@ def supervise_worker(
             except (OSError, ValueError):
                 clean = False
         if adopts_orphans:
-            adopted_clean = _reap_adopted_descendants(namespace_matches)
-            clean = clean and adopted_clean
-        try:
+            clean = _reap_adopted_descendants(namespace_matches) and clean
+        with closing(lifecycle), suppress(OSError, ValueError):
             if owner is not None and not wait((owner.sentinel,), timeout=0):
                 lifecycle.send_bytes(
                     json.dumps(
@@ -161,10 +161,6 @@ def supervise_worker(
                 # Keep our own ancestry/PID until the caller's original _reap runs.
                 # Its namespace and kill/join checks remain a separate requirement.
                 wait((owner.sentinel,))
-        except (OSError, ValueError):
-            pass
-        finally:
-            lifecycle.close()
 
 
 class OwnedWorker:
@@ -215,34 +211,27 @@ class OwnedWorker:
                 except EOFError:
                     self._closed = True
                     break  # Supervisor exit alone proves neither execution nor cleanup.
-                if not isinstance(frame, dict):
-                    raise ValueError("invalid worker lifecycle receipt")
-                if frame.get("kind") == "ready" and type(frame.get("pid")) is int:
-                    self.worker_pid = frame["pid"]
-                elif frame.get("kind") == "exited":
-                    self.worker_exited = True
-                elif frame.get("kind") == "closed":
-                    self._closed = True
-                    self._worker_clean = frame.get("clean") is True
-                    self.worker_exited = frame.get("exited") is True
-                    code = frame.get("exitcode")
-                    self.worker_exitcode = code if type(code) is int else None
-                else:
-                    raise ValueError("invalid worker lifecycle receipt")
+                self.worker_pid, self.worker_exited, self.worker_exitcode, self._worker_clean = (
+                    worker_receipt(frame, self.worker_pid, self.worker_exited)
+                )
+                self._closed = self._worker_clean is not None
+
+    def _wait_lifecycle(self, timeout: float) -> bool:
+        if not wait((self._lifecycle, self.process.sentinel), timeout=timeout):
+            return False
+        self._poll_lifecycle()
+        return True
 
     def wait_ready(self, deadline: float, *, check: Callable[[], None] | None = None) -> bool:
         while self.worker_pid is None and not self._closed:
             if check is not None:
                 check()
             remaining = max(0, deadline - time.monotonic())
-            if not wait(
-                (self._lifecycle, self.process.sentinel),
-                timeout=min(remaining, 0.1) if check is not None else remaining,
-            ):
+            timeout = min(remaining, 0.1) if check is not None else remaining
+            if not self._wait_lifecycle(timeout):
                 if check is not None and time.monotonic() < deadline:
                     continue
                 return False
-            self._poll_lifecycle()
         if check is not None:
             check()
         return self.worker_pid is not None and not self._closed
@@ -257,20 +246,14 @@ class OwnedWorker:
         clean = self.process.pid is None
         try:
             if self.process.pid is not None:
-                try:
+                with suppress(OSError, EOFError, ValueError):
                     # At most one byte is sent; the other direction has three small
                     # frames. Neither pipe can fill while the consumer is stopped.
                     self._lifecycle.send_bytes(b"x")
                     deadline = time.monotonic() + max(0.0, min(float(receipt_timeout), 30.0))
                     while not self._closed and time.monotonic() < deadline:
-                        if not wait(
-                            (self._lifecycle, self.process.sentinel),
-                            timeout=max(0, deadline - time.monotonic()),
-                        ):
+                        if not self._wait_lifecycle(max(0, deadline - time.monotonic())):
                             break
-                        self._poll_lifecycle()
-                except (OSError, EOFError, ValueError):
-                    pass
                 # Also runs when the supervisor/receipt failed. A missing or false
                 # child cleanup proof cannot become true by killing the supervisor.
                 reaped = (
@@ -285,13 +268,6 @@ class OwnedWorker:
             clean = False
         finally:
             with self._read_lock:
-                try:
-                    self._lifecycle.close()
-                except (OSError, ValueError):
-                    clean = False
-            try:
-                self._child_lifecycle.close()
-            except (OSError, ValueError):
-                clean = False
+                clean = _close_all((self._lifecycle, self._child_lifecycle)) and clean
             self.clean = clean
         return clean

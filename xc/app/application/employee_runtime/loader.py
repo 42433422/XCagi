@@ -8,7 +8,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import employee_pack_match
+
 from app.application.employee_runtime.config_v2_adapter import (
+    _mapping,
+    _stripped_items,
     needs_executor_translation,
     translate_v2_to_executor_config,
 )
@@ -80,11 +84,8 @@ def candidate_pack_ids(pack_id: str) -> list[str]:
     raw = str(pack_id or "").strip()
     if not raw:
         return []
-    candidates = [raw]
-    for item in (raw.replace("_", "-"), raw.replace("-", "_"), f"{raw.replace('_', '-')}-employee"):
-        if item and item not in candidates:
-            candidates.append(item)
-    return candidates
+    dashed = raw.replace("_", "-")
+    return list(dict.fromkeys((raw, dashed, raw.replace("-", "_"), f"{dashed}-employee")))
 
 
 def _seed_content_hash(path: Path) -> str:
@@ -131,24 +132,9 @@ def resolve_pack_dir(pack_id: str) -> Path | None:
 
 
 def normalize_manifest_legacy_deepseek_to_auto(manifest: dict[str, Any]) -> None:
-    if not isinstance(manifest, dict):
-        return
-    v2 = manifest.get("employee_config_v2")
-    if not isinstance(v2, dict):
-        return
-    cog = v2.get("cognition")
-    if not isinstance(cog, dict):
-        return
-    agent = cog.get("agent")
-    if not isinstance(agent, dict):
-        return
-    model = agent.get("model")
-    if not isinstance(model, dict):
-        return
-    if str(model.get("provider") or "").strip().lower() != "deepseek":
-        return
-    model["provider"] = "auto"
-    model["model_name"] = "auto"
+    model = _mapping(manifest, "employee_config_v2", "cognition", "agent", "model")
+    if str(model.get("provider") or "").strip().lower() == "deepseek":
+        model.update(provider="auto", model_name="auto")
 
 
 class EmployeePackNotFound(ValueError):
@@ -192,14 +178,11 @@ def resolve_employee_identifier(identifier: str) -> str:
     raw = str(identifier or "").strip()
     if not raw or resolve_pack_dir(raw) is not None:
         return raw
-    needle = raw.casefold()
-    matches: set[str] = set()
-    for dirname, pid, manifest in _iter_installed_manifests():
-        names = {str(manifest.get("name") or "").strip().casefold(), dirname.casefold()}
-        names.discard("")
-        if needle in names:
-            matches.add(pid)
-    return next(iter(matches)) if len(matches) == 1 else raw
+    rows = (
+        (pid, dirname.casefold(), str(manifest.get("name") or "").strip().casefold())
+        for dirname, pid, manifest in _iter_installed_manifests()
+    )
+    return employee_pack_match(raw.casefold(), rows) or raw
 
 
 def available_pack_summaries(limit: int = 8) -> list[str]:
@@ -236,7 +219,7 @@ def _read_pack(pack_id: str, pdir: Path) -> dict[str, Any]:
     manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise ValueError(f"manifest 无效：{pack_id}")
-    if is_retired_duty_employee_id(manifest.get("id")):
+    if is_retired_duty_employee_id(str(manifest.get("id") or "")):
         raise ValueError("员工岗位已退役")
     normalize_manifest_legacy_deepseek_to_auto(manifest)
     resolved_id = str(manifest.get("id") or pdir.name).strip() or pdir.name
@@ -250,34 +233,19 @@ def _read_pack(pack_id: str, pdir: Path) -> dict[str, Any]:
 
 
 def parse_employee_config_v2(manifest: dict[str, Any]) -> dict[str, Any]:
-    v2 = manifest.get("employee_config_v2") if isinstance(manifest, dict) else None
+    v2 = _mapping(manifest).get("employee_config_v2")
     if isinstance(v2, dict):
-        if needs_executor_translation(v2):
-            return translate_v2_to_executor_config(v2)
-        return v2
-    employee = manifest.get("employee") if isinstance(manifest.get("employee"), dict) else {}
-    label = employee.get("label") if isinstance(employee, dict) else None
-    return {
-        "perception": {"type": "text"},
-        "memory": {"type": "session"},
-        "cognition": {
-            "agent": {
-                "system_prompt": (f"你是员工助手：{label or manifest.get('name') or 'assistant'}"),
-                "model": {"provider": "auto", "model_name": "auto", "max_tokens": 4000},
-            }
-        },
-        "actions": {"handlers": ["echo"]},
-    }
+        return translate_v2_to_executor_config(v2) if needs_executor_translation(v2) else v2
+    label = _mapping(manifest, "employee").get("label") or manifest.get("name") or "assistant"
+    config = translate_v2_to_executor_config({})
+    config["cognition"]["agent"]["system_prompt"] = f"你是员工助手：{label}"
+    return config
 
 
 def manifest_actions_handlers(manifest: dict[str, Any]) -> list[str]:
-    cfg = parse_employee_config_v2(manifest)
-    actions = cfg.get("actions") if isinstance(cfg.get("actions"), dict) else {}
-    if not isinstance(actions, dict):
-        actions = {}
-    inner = actions.get("actions") if isinstance(actions.get("actions"), dict) else actions
-    raw = (inner or {}).get("handlers") or actions.get("handlers") or []
-    return [str(x).strip() for x in raw if str(x).strip()]
+    actions = _mapping(parse_employee_config_v2(manifest), "actions")
+    raw = _mapping(actions, "actions").get("handlers") or actions.get("handlers") or []
+    return _stripped_items(raw)
 
 
 def pack_has_direct_python_runtime(pack_dir: Path | str) -> bool:
@@ -305,11 +273,7 @@ def pack_has_direct_python_runtime(pack_dir: Path | str) -> bool:
         if "def convert" in text and "_import_runtime" in text:
             return True
     emp_dir = backend / "employees"
-    if emp_dir.is_dir():
-        for py in emp_dir.glob("*.py"):
-            if not py.name.startswith("_"):
-                return True
-    return False
+    return emp_dir.is_dir() and any(not py.name.startswith("_") for py in emp_dir.glob("*.py"))
 
 
 def _is_within(path: Path, parent: Path) -> bool:

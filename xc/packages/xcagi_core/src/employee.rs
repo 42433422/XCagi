@@ -249,6 +249,130 @@ pub fn employee_flag(value: &str) -> bool {
     matches!(value, "1" | "true" | "yes" | "on")
 }
 
+/// Presence of a UI section (including null) and an explicit disabled
+/// channel both require translation. An already-executable pack stays intact.
+pub fn needs_translation<V: crate::context::View>(v2: &V) -> Result<bool, V::Error> {
+    for key in [
+        "identity",
+        "collaboration",
+        "management",
+        "commerce",
+        "workflow_employees",
+    ] {
+        if v2.get(key)?.is_some() {
+            return Ok(true);
+        }
+    }
+    let perception = v2.field("perception")?;
+    for key in [
+        "vision",
+        "document",
+        "audio",
+        "data_input",
+        "event_listener",
+    ] {
+        if !perception.field(key)?.field("enabled")?.is_null() {
+            return Ok(true);
+        }
+    }
+    let agent = v2.field("cognition")?.field("agent")?;
+    for key in ["role", "behavior_rules", "few_shot_examples"] {
+        if !agent.field(key)?.is_null() {
+            return Ok(true);
+        }
+    }
+    v2.field("actions")?
+        .field("voice_output")?
+        .field("enabled")?
+        .truthy()
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_needs_translation(v2: &Bound<'_, PyAny>) -> PyResult<bool> {
+    needs_translation(v2)
+}
+
+// Codex agent-roles/src/loader.rs resolves one declaration per name. XCAGI
+// also accepts display names, but a collision across distinct IDs never routes.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_pack_match<'py>(
+    needle: &Bound<'py, PyString>,
+    rows: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let matches = PySet::empty(rows.py())?;
+    for row in rows.try_iter()? {
+        let row = row?;
+        if row.get_item(1)?.eq(needle)? || row.get_item(2)?.eq(needle)? {
+            matches.add(row.get_item(0)?)?;
+        }
+    }
+    Ok(if matches.len() == 1 {
+        matches.iter().next()
+    } else {
+        None
+    })
+}
+
+/// Keep dependency order. Calendar days form a set, with duplicates rejected
+/// before the host computes the plan digest or the first zoned slot.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_schedule<'py>(
+    schedule: &Bound<'py, PyDict>,
+    daily: &Bound<'py, PyTuple>,
+) -> PyResult<(Vec<Bound<'py, PyAny>>, Vec<u16>)> {
+    use pyo3::exceptions::PyValueError;
+    let mut dependencies = Vec::new();
+    if let Some(items) = schedule.get_item("depends_on")? {
+        let invalid = || PyValueError::new_err("invalid scheduled employee dependencies");
+        let seen = PySet::empty(schedule.py())?;
+        for item in items.cast::<PyList>().map_err(|_| invalid())? {
+            let name = item
+                .cast::<PyString>()
+                .map_err(|_| invalid())?
+                .call_method0("strip")?;
+            if !name.is_truthy()? {
+                return Err(invalid());
+            }
+            if !seen.contains(&name)? {
+                seen.add(&name)?;
+                dependencies.push(name);
+            }
+        }
+    }
+    let monthly = schedule.contains("monthdays")?;
+    let (key, limit) = if monthly {
+        ("monthdays", 31)
+    } else {
+        ("weekdays", 7)
+    };
+    let invalid = || PyValueError::new_err(format!("invalid employee schedule {key}"));
+    let Some(value) = schedule.get_item(key)? else {
+        return Ok((dependencies, daily.extract()?));
+    };
+    let days = value.cast::<PyList>().map_err(|_| invalid())?;
+    if monthly && schedule.contains("weekdays")? || !(1..=limit as usize).contains(&days.len()) {
+        return Err(invalid());
+    }
+    let mut mask = 0u32;
+    for day in days {
+        if !day.is_exact_instance_of::<PyInt>() {
+            return Err(invalid());
+        }
+        let d = day.extract::<u16>().map_err(|_| invalid())?;
+        if !(1..=limit).contains(&d) || mask & (1 << d) != 0 {
+            return Err(invalid());
+        }
+        mask |= 1 << d;
+    }
+    Ok((
+        dependencies,
+        (1..=limit).filter(|&d| mask & (1 << d) != 0).collect(),
+    ))
+}
+
 /// Return short-term enabled, long-term enabled and user-scoped.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn memory_options(kind: &str, scope: &str, long_term: bool) -> (bool, bool, bool) {
@@ -858,6 +982,9 @@ fn employee_failure<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dispatch::register(m)?;
+    m.add_function(wrap_pyfunction!(employee_needs_translation, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_pack_match, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(employee_gate_action, m)?)?;
     m.add_function(wrap_pyfunction!(employee_identity_card, m)?)?;
     m.add_function(wrap_pyfunction!(employee_failure, m)?)?;

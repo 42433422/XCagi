@@ -14,6 +14,37 @@ use pyo3::{
 #[cfg(feature = "python")]
 type Value<'py> = Bound<'py, PyAny>;
 
+// Codex exec-server publishes Exited separately from Closed. XCAGI requires
+// explicit supervisor proof on Closed, independently of the parent's reap.
+#[cfg(feature = "python")]
+type WorkerReceipt<'py> = (Value<'py>, bool, Option<Value<'py>>, Option<bool>);
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn worker_receipt<'py>(
+    frame: &Value<'py>,
+    pid: Value<'py>,
+    exited: bool,
+) -> PyResult<WorkerReceipt<'py>> {
+    use crate::{context::View, outcomes::Receipt};
+    let integer = |key| {
+        let value = frame.field(key)?;
+        Ok::<_, PyErr>(value.is_exact_instance_of::<PyInt>().then_some(value))
+    };
+    let invalid = || pyo3::exceptions::PyValueError::new_err("invalid worker lifecycle receipt");
+    match frame.field("kind")?.string() {
+        Some("ready") => Ok((integer("pid")?.ok_or_else(invalid)?, exited, None, None)),
+        Some("exited") => Ok((pid, true, None, None)),
+        Some("closed") => Ok((
+            pid,
+            frame.yes("exited")?,
+            integer("exitcode")?,
+            Some(frame.yes("clean")?),
+        )),
+        _ => Err(invalid()),
+    }
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 fn valid_claim(owner: &Value<'_>, count: &Value<'_>) -> PyResult<bool> {
@@ -185,6 +216,7 @@ pub fn renewal_delay(poll: f64, failed: bool, remaining: Option<f64>) -> f64 {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<workers::WorkerSlots>()?;
+    m.add_function(wrap_pyfunction!(worker_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(renewal_delay, m)?)?;
     m.add_function(wrap_pyfunction!(valid_claim, m)?)?;
     m.add_function(wrap_pyfunction!(owns_lease, m)?)?;
