@@ -1,5 +1,5 @@
 {
-  "lines": 3159568,
+  "lines": 3159504,
   "updated": "2026-12-29",
-  "note": "Reuse database model imports and retire unscoped utility"
+  "note": "Unify employee configuration and original-run recovery, and retire repeated verification code"
 }
