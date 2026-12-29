@@ -5,9 +5,8 @@ from typing import Optional
 from sqlalchemy import ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
-from app.utils.records import public_record
 
 # 地址类型（Odoo res.partner 收货/发票地址吸收）
 ADDRESS_TYPES = {"invoice", "delivery"}

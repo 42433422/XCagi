@@ -7,9 +7,8 @@ from typing import Optional
 from sqlalchemy import DateTime, Index, Integer, Numeric, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import TenantScopedMixin
-from app.utils.records import public_record
 from app.utils.time import utc_now_naive
 
 

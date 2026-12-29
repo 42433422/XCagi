@@ -8,8 +8,7 @@ from sqlalchemy import DateTime, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func as sql_func
 
-from app.db.db_base import Base
-from app.utils.records import public_record
+from app.db.db_base import Base, public_record
 
 
 class ServiceRequestStatus(str, Enum):

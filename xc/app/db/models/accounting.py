@@ -17,9 +17,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
-from app.utils.records import public_record
 
 # 会计科目类型（Odoo account.account 吸收）
 ACCOUNT_TYPES = {"asset", "liability", "equity", "revenue", "expense"}

@@ -5,9 +5,8 @@ from typing import Optional
 from sqlalchemy import Boolean, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
-from app.utils.records import public_record
 
 
 class PurchaseUnit(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):

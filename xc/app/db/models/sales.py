@@ -18,9 +18,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
-from app.utils.records import public_record
 
 # 销售订单正交维度状态（Odoo 派生，替代单一线性状态机）
 # 商业单状态（commercial order state）：draft/quote/sent/confirmed/cancel

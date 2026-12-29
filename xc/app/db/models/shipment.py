@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from sqlalchemy import DateTime, Float, Index, Integer, Numeric, String, Text, event, inspect
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
 from app.db.shipment_order_lookup import (
     INDEX_NAME,
@@ -17,7 +17,6 @@ from app.db.shipment_order_lookup import (
     order_number_digest,
     shipment_order_number,
 )
-from app.utils.records import public_record
 
 if TYPE_CHECKING:
     from app.infrastructure.database.fk_validation import ForeignKeyValidator

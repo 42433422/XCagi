@@ -328,7 +328,7 @@ def test_workflow_public_fields_are_explicit_and_defaults_are_isolated():
 def test_public_record_preserves_zero_sequence_and_rejects_ambiguous_layouts():
     from types import SimpleNamespace
 
-    from app.utils.records import public_record
+    from app.db.db_base import public_record
 
     assert public_record("sequence")(SimpleNamespace(sequence=0)) == {"sequence": 0}
     with pytest.raises(TypeError):

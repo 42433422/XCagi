@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.domain.conversation.builtin_sessions import BUILTIN_SESSION_IDS
-from app.utils.records import public_record
 
 if TYPE_CHECKING:
     from app.db.models.user import User

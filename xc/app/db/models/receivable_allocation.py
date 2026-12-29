@@ -7,9 +7,8 @@ from typing import Optional
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
-from app.utils.records import public_record
 
 RECEIVABLE_STATUS_UNPAID = "unpaid"
 RECEIVABLE_STATUS_PARTIAL = "partial"
