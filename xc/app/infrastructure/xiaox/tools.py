@@ -805,11 +805,58 @@ class XiaoxToolBridge:
             observed = observe_complexity(self, binding, name, result)
             # Durable business results already carry their call identity from
             # _evidence. Preserve the projected read identity on validation refusals.
+            if model_view and name == "execute_action" and target == ("employee", "list"):
+                observed = self._employee_list_contract(binding, observed)
             if host_read and "call_id" not in observed:
                 return {**observed, "call_id": arguments["call_id"]}
             if model_view and name == "execute_action" and arguments.get("tool_id") in ("products", "customers"):
                 return _catalog_view(binding, arguments, observed)
             return observed
+
+    def _employee_list_contract(self, binding: XiaoxBinding, receipt: dict[str, Any]) -> dict[str, Any]:
+        """Publish the same live contract as discovery after a genuine employee list receipt."""
+        if (
+            receipt.get("status") != "completed" or receipt.get("success") is not True
+            or receipt.get("contract_checked") is not True
+            or receipt.get("execution_receipt_verified") is not True
+            or receipt.get("pending_approval") or receipt.get("reconciliation_required")
+            or receipt.get("needs_user_input")
+        ):
+            return receipt
+        calls = receipt.get("tool_calls") or []
+        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+            return receipt
+        call = calls[0]
+        output = call.get("output")
+        if (
+            (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "list", "completed")
+            or not isinstance(output, dict) or output.get("success") is not True
+            or not isinstance(output.get("data"), list)
+        ):
+            return receipt
+        listed = {
+            row["employee_id"] for row in output["data"]
+            if isinstance(row, dict) and isinstance(row.get("employee_id"), str)
+        }
+        if not listed:
+            return receipt
+        current = self.store.check_current(binding.run_id, generation=binding.generation, check_budget=False)
+        try:
+            employees, spec = self._discover_employees(current, "")
+        except XiaoxBindingError as exc:
+            if exc.code in DISCOVERY_ERRORS:
+                return receipt
+            raise
+        if spec is None or not any(row["employee_id"] in listed for row in employees):
+            return receipt
+        contract = self._contract_for_run(current, spec)
+        self._remember_contracts(current, [(spec, contract["schema_digest"])])
+        return {
+            **receipt,
+            "employee_execution_contract": contract,
+            "next_step": "按本轮已授权员工名单选择 employee_id，并依 employee_execution_contract 使用 execute_action；"
+                         "无需重复检索。执行时仍校验员工权限、参数、审批和预算。",
+        }
 
     def _contract_for_run(self, binding: XiaoxBinding, spec: ToolActionSpecV2) -> dict[str, Any]:
         contract = capability_contract(spec)
