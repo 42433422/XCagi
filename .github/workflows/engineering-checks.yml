@@ -871,13 +871,15 @@ jobs:
               "test_invalid_sample": 24,
               "test_valid_sample": 1,
               "test_zero_probability_not_invented": 1,
-              "test_reject_features_outside_float32": 6,
+              "test_reject_features_outside_float32": 7,
               "test_direct_window_preserves_healthy_sample": 4,
               "test_direct_invalid_numeric_rejected": 12,
               "test_accept_finite_float32_bounds": 5,
           }
           numeric_names = [case.attrib["name"] for case in numeric_cases]
-          assert len(numeric_names) == len(set(numeric_names)) == sum(expected_numeric.values())
+          first_overflow = int(3.4028234663852886e38) + 1
+          assert f"test_reject_features_outside_float32[{first_overflow}]" in numeric_names
+          assert len(numeric_names) == len(set(numeric_names)) == sum(expected_numeric.values()), numeric_names
           for test, count in expected_numeric.items():
               assert sum(name == test or name.startswith(test + "[") for name in numeric_names) == count, test
           assert all(

@@ -159,7 +159,8 @@ def _remaining_effects(
 def _compare_status(db, run_id, payload, status) -> bool:
     """Fence exactly the observed run before updating its projection, even on SQLite."""
     row = db.query(AgentRunRecord).filter_by(run_id=run_id, payload_json=payload)
-    return row.update({AgentRunRecord.status: status}, synchronize_session=False) == 1
+    affected: int = row.update({AgentRunRecord.status: status}, synchronize_session=False)
+    return affected == 1
 
 
 def _locked_row(db, model, run_id):

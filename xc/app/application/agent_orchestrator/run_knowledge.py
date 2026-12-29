@@ -19,17 +19,33 @@ from app.utils.path_io.json_records import canonical_digest
 
 logger = logging.getLogger(__name__)
 _WRITEBACK = "runtime.memory_writeback"
+# Ordered fields are part of the persisted digest, including absent values.
+_DELIVERY_SCOPE = (
+    "_actor_authorization", "_mod_authorization", "session_id", "conversation_id", "_conversation_revision",
+)
+_SOURCE_SCOPE = (
+    "user_id", "actor_id", "local_user_id", "tenant_id", "mod_id", "active_mod_id",
+    "memory_capture_enabled", "_conversation_revision",
+)
 _DELIVERY_ERRORS: tuple[type[Exception], ...] = (SQLAlchemyTimeoutError, *RECOVERABLE_ERRORS)
 _INTENT_ERRORS: tuple[type[Exception], ...] = (*_DELIVERY_ERRORS, TypeError, KeyError)
 
 
+def _delivery_events(run: AgentRun):
+    # The native verifier asks for the earlier intent only after a failed acknowledgement.
+    stream = reversed(run.events)
+    for event in stream:
+        if event.event_type in {"runtime.memory_writeback", "runtime.memory_writeback.queued"}:
+            yield event
+            break
+    for event in stream:
+        if event.event_type == "runtime.memory_writeback.queued":
+            yield event
+            break
+
+
 def _matches_delivery_event(run: AgentRun, receipt: dict[str, Any]) -> bool:
-    # Avoid passing unrelated tool events across the native boundary.
-    newest = (
-        event for event in reversed(run.events)
-        if event.event_type in {"runtime.memory_writeback", "runtime.memory_writeback.queued"}
-    )
-    return memory_delivery(run.run_id, receipt, newest)
+    return memory_delivery(run.run_id, receipt, _delivery_events(run))
 
 
 def _skip_memory(run: AgentRun, message: str, reason: str, *, event=_WRITEBACK) -> None:
@@ -306,43 +322,19 @@ class RunKnowledge:
             "verification_status": report["status"],
             "evidence_sha256": evidence,
             "feedback_id": feedback_id,
-            "delivery_scope_sha256": canonical_digest(
-                [
-                    run.user_id,
-                    ctx.get("_actor_authorization"),
-                    ctx.get("_mod_authorization"),
-                    ctx.get("session_id"),
-                    ctx.get("conversation_id"),
-                    ctx.get("_conversation_revision"),
-                ]
-            ),
+            "delivery_scope_sha256": canonical_digest([run.user_id, *map(ctx.get, _DELIVERY_SCOPE)]),
         }
         return summary, metadata
 
     @staticmethod
     def _delivery_source(run: AgentRun, ctx: dict[str, Any]) -> str:
         """Bind the original message and action names without copying them into the intent."""
-        scope = (
-            "user_id",
-            "actor_id",
-            "local_user_id",
-            "tenant_id",
-            "mod_id",
-            "active_mod_id",
-            "memory_capture_enabled",
-            "_conversation_revision",
-        )
-        return canonical_digest(
-            [
-                run.message,
-                run.metadata.get("plan_revision"),
-                {key: ctx[key] for key in scope if key in ctx},
-                [
-                    (call.step_id, call.call_id, call.tool_id, call.action, call.status)
-                    for call in run.tool_calls
-                ],
-            ]
-        )
+        return canonical_digest([
+            run.message,
+            run.metadata.get("plan_revision"),
+            {key: ctx[key] for key in _SOURCE_SCOPE if key in ctx},
+            [(c.step_id, c.call_id, c.tool_id, c.action, c.status) for c in run.tool_calls],
+        ])
 
     def stage_terminal_feedback(self, run: AgentRun) -> None:
         """Stage both observers in the terminal commit before any external delivery."""
@@ -545,11 +537,7 @@ class RunKnowledge:
             if run.metadata.get("memory_feedback") == feedback:
                 return
             run.metadata["memory_feedback"] = feedback
-            run.add_event(
-                _WRITEBACK,
-                "已记录终态记忆处理结果",
-                feedback,
-            )
+            run.add_event(_WRITEBACK, "已记录终态记忆处理结果", feedback)
         except _DELIVERY_ERRORS:
             logger.warning("terminal memory source verification unavailable", exc_info=True)
             if not retry:
