@@ -225,7 +225,6 @@ function hasPhaseDetails(phase: TracePhase): boolean {
         canConfirmTool(phase),
     )
   }
-  if (isPlanner(phase)) return Boolean(phase.detail)
   return Boolean(phase.final_output_preview)
 }
 
