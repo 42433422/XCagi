@@ -263,19 +263,17 @@ def _original_batches(binding):
 
 def _model_result(receipt, call, output, *, assignment=False):
     """Keep only public fields in the model view. SQL retains the original audit evidence."""
-    keys: tuple[str, ...] = ("call_id", "run_id", "task_id", "status", "success", "verified")
-    if assignment:
-        keys += ("contract_checked",)
-    keys += ("ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required")
-    if assignment:
-        keys += ("state_dimensions", "message", "feedback")
+    ids = ("call_id", "run_id", "task_id", "status", "success", "verified")
+    state = ("ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required")
+    keys = ids + ("contract_checked",) + state + ("state_dimensions", "message", "feedback") if assignment else ids + state
     view = {key: receipt[key] for key in keys if key in receipt}
     verification = receipt["verification"]
     view["verification"] = {key: verification[key] for key in (
         "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
     ) if key in verification}
     public = {key: call[key] for key in ("call_id", "tool_id", "action", "status", "cost_units") if key in call}
-    view["tool_calls"] = [{**public, "output": output}]
+    public["output"] = output
+    view["tool_calls"] = [public]
     return view
 
 
@@ -310,14 +308,15 @@ def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
     if delivery is None:
         return receipt
     manifest = receipt["result_manifest"]
-    data = {key: value for key, value in delivery.items() if key != "node_outputs"}
-    sources = manifest.get("sources", [])
-    if not isinstance(sources, Iterable):
+    data = delivery.copy()
+    data.pop("node_outputs", None)
+    sources = manifest.get("sources", ())
+    if not isinstance(sources, (list, Iterable)):
         return receipt
-    groups = [source.get("artifacts", []) for source in sources if isinstance(source, dict)]
-    if not all(isinstance(items, Iterable) for items in groups):
+    groups = [s.get("artifacts", ()) for s in sources if isinstance(s, dict)]
+    if not all(isinstance(items, (list, Iterable)) for items in groups):
         return receipt
-    refs = [artifact for items in groups for artifact in items if isinstance(artifact, dict)]
+    refs = [item for items in groups for item in items if isinstance(item, dict)]
     view = _model_result(receipt, receipt["tool_calls"][0], {"success": True, "data": data}, assignment=True)
     return {**view, "original_artifact_refs": refs, "model_view": "assignment_outputs_once",
             "result_manifest_digest": manifest.get("digest")}
