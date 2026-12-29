@@ -165,6 +165,11 @@ _PLANNED_REFUSAL_CODES = CONTRACT_ERRORS | {
     "hierarchy_version_conflict", "management_dispatch_changed", "subtask_budget_unknown",
     "binding_conflict", "binding_missing", "goal_changed", "verification_required",
     "workbook_plan_invalid", "workbook_manual_approval_required",
+    "waiting_user", "call_in_progress", "autonomy_level_denied", "budget_exceeded",
+    "budget_required", "call_limit", "reconciliation_required", "invalid_budget",
+    "invalid_cost", "goal_required", "goal_mismatch", "call_conflict",
+    "draft_scope_changed", "verification_only", "run_inactive", "user_feedback_pending",
+    "employee_patch_budget_scope",
 }
 
 

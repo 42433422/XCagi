@@ -529,8 +529,13 @@ def test_planned_refusals_leave_only_safe_diagnostic_identity(bridge_setup, capl
             bridge_setup.grant.mcp_token, "execute_action",
             {"success": False, "status": "not_started", "error_code": marker},
         )
+        for code in ("waiting_user", "call_in_progress"):
+            bridge_setup.bridge.reject_invalid_schema(
+                bridge_setup.grant.mcp_token, "execute_action",
+                {"success": False, "status": "not_started", "error_code": code},
+            )
     logs = [r.getMessage() for r in caplog.records if "planned_action_failed" in r.getMessage()]
-    assert len(logs) == 5, logs
+    assert len(logs) == 7, logs
     node_ref = canonical_digest("lookup")[:16]
     assert all("run=" + bridge_setup.run.run_id in log for log in logs)
     assert f"tool=customers action=query node_ref={node_ref} code=schema_changed" in logs[0]
@@ -538,5 +543,8 @@ def test_planned_refusals_leave_only_safe_diagnostic_identity(bridge_setup, capl
     assert "node_ref=unbound" in logs[2]
     assert f"node_ref={node_ref} code=identity_override" in logs[3]
     assert "tool=unbound action=unbound node_ref=unbound code=other_refusal" in logs[4]
+    assert [log.rsplit("code=", 1)[-1] for log in logs[5:]] == [
+        "waiting_user", "call_in_progress",
+    ]
     assert marker not in "\n".join(logs)
     assert bridge_setup.store.get(bridge_setup.run.run_id).metadata["calls"] == {}
