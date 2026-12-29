@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlalchemy import and_, bindparam, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
-from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval, queue_release
+from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval
 
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
@@ -60,7 +60,6 @@ from app.domain.task_lifecycle.control import (
     SessionBook,
     TaskLifecycleError,
     approval_actor_allowed,
-    claim_target,
     record_queue_event,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -703,33 +702,26 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
                                 # Let only the exact native router reconcile. The
                                 # stored effect remains open until a final receipt.
                                 effects = []
-                target, code = claim_target(
-                    recovered, bool(effects) or ownership_mismatch, candidate.execution_count
+                values, code = claim_fields(
+                    AgentTaskExecutionRecord, candidate.execution_count, recovered,
+                    bool(effects) or ownership_mismatch, current, owner_id, lease_seconds,
+                    lambda: str(now or utc_now_iso()),
                 )
-                if target != "running":
-                    if claim.update(queue_release(target, code, current), synchronize_session=False) != 1:
+                if claim.update(values, synchronize_session=False) != 1:
+                    continue
+                target = values["state"]
+                record = candidate
+                if target == "running":
+                    db.flush()
+                    claimed = db.get(AgentTaskExecutionRecord, candidate.run_id)
+                    if claimed is None:
                         continue
-                    record_queue_event(
-                        book, candidate, current, previous, target, code, str(owner_id or "")
-                    )
-                    continue
-                # Eligibility and takeover stay fenced by the original scan
-                # time. A slow preflight, approval sweep or receipt read must
-                # not spend the new worker's lease before it has been claimed.
-                claimed_at = str(now or utc_now_iso())
-                updated = claim.update(
-                    claim_fields(AgentTaskExecutionRecord, owner_id, claimed_at, lease_seconds, recovered),
-                    synchronize_session=False,
+                    db.refresh(claimed)
+                    record = claimed
+                record_queue_event(
+                    book, record, values["updated_at"], previous, target, code, str(owner_id or "")
                 )
-                if updated != 1:
-                    continue
-                db.flush()
-                record = db.get(AgentTaskExecutionRecord, candidate.run_id)
-                if record is not None:
-                    db.refresh(record)
-                    record_queue_event(
-                        book, record, claimed_at, previous, target, code, str(owner_id or "")
-                    )
+                if target == "running":
                     return self._to_model(record)
         return None
 
@@ -766,7 +758,7 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
                 lease_fields(current, lease_seconds),
                 synchronize_session=False,
             )
-            return updated == 1
+            return bool(updated == 1)
 
     def finish(
         self,

@@ -423,15 +423,18 @@ def lease_fields(now: str, seconds: float) -> dict[str, str]:
     return {"heartbeat_at": now, "lease_expires_at": _deadline(now, seconds), "updated_at": now}
 
 
-def claim_fields(row: Any, owner: str, now: str, seconds: float, recovered: bool) -> dict[str, Any]:
-    """Pass the SQL model to increment the live counters in the fenced UPDATE."""
-    return {
-        **lease_fields(now, seconds),
-        "state": "running",
-        "lease_owner": str(owner or ""),
-        "execution_count": row.execution_count + 1,
-        "recovery_count": row.recovery_count + int(recovered),
-    }
+def claim_fields(
+    row: Any, attempts: int, recovered: bool, unverified: bool,
+    current: str, owner: str, seconds: float, clock: Callable[[], str],
+) -> tuple[dict[str, Any], str]:
+    """Fence eligibility at scan time. Start a lease only after preflight and receipt checks."""
+    def lease() -> tuple[str, dict[str, str]]:
+        fields = lease_fields(clock(), seconds)
+        return str(owner or ""), fields
+
+    return xcagi_core.queue_takeover(
+        row, recovered, unverified, int(attempts or 0) >= DEFAULT_MAX_ATTEMPTS, current, lease
+    )
 
 
 def approval_outcome(decision: str) -> tuple[str, str]:

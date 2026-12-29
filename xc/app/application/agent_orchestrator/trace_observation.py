@@ -9,17 +9,23 @@ import math
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import TRACE_CHECKS, dependency_order, replay_observations, trace_grade
+from xcagi_core import OBSERVATION_ENVELOPE as ENVELOPE_KEY
+from xcagi_core import (
+    OBSERVATION_PROTOCOL,
+    TRACE_CHECKS,
+    commit_history,
+    dependency_order,
+    replay_observations,
+    trace_grade,
+)
+from xcagi_core import stamp_event as stamp_event
 
 from app.infrastructure.xiaox.lifecycle import METHODS as NATIVE_METHODS
 from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
 
 if TYPE_CHECKING:
-    from .run_events import RunEvent
     from .run_models import AgentRun
 
-OBSERVATION_PROTOCOL = "agent-loop-observation.v1"
-ENVELOPE_KEY = "_loop_observation"
 SDK_METHODS = NATIVE_METHODS | {"turn/plan/updated"}
 
 
@@ -33,45 +39,32 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def stamp_event(run: AgentRun, event: RunEvent, *, index: int | None = None) -> None:
-    if index is None:
-        index = len(run.events)
-    event.data[ENVELOPE_KEY] = {
-        "protocol": OBSERVATION_PROTOCOL,
-        "sequence": index + 1,
-        "previous_event_id": run.events[index - 1].event_id if index else "",
-    }
-
-
-def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
-    """Resequence only unpublished additions under the original SQL lock."""
-    persisted = {event.event_id for event in previous.events} if previous is not None else set()
-    for index, event in enumerate(run.events):
-        if event.event_id not in persisted and _dict(event.data.get(ENVELOPE_KEY)).get("protocol") == OBSERVATION_PROTOCOL:
-            stamp_event(run, event, index=index)
+def reconcile_appended_events(
+    run: AgentRun, previous: AgentRun | None, *, merged: bool = False,
+) -> tuple[int, Any]:
+    """Project committed history and its two possible checkpoints under the save lock."""
     old = (previous.metadata.get("loop_observation") or {}) if previous is not None else {}
     incoming = run.metadata.get("loop_observation") or {}
-    if not old and not incoming:
-        return
-    state = {**copy.deepcopy(old), **incoming}
-    state["duplicate_deliveries"] = max(int(v.get("duplicate_deliveries", 0)) for v in (old, incoming))
-    state["identity_conflicts"] = sorted(
-        set(old.get("identity_conflicts", [])) | set(incoming.get("identity_conflicts", []))
-    )
     checkpoint = copy.deepcopy(incoming.get("checkpoint") or {})
-    last = checkpoint.get("last_event_id")
     saved = old.get("checkpoint") or {}
-    prior, current = str(saved.get("last_event_id") or ""), str(last or "")
-    # Only the two checkpoints can advance; never retain the entire event index.
-    tracked = {prior, current, last}
-    positions = {e.event_id: i for i, e in enumerate(run.events, 1) if e.event_id in tracked}
-    if last not in persisted and last in positions:
-        checkpoint["event_count"] = positions[last]
-    if positions.get(prior, 0) > positions.get(current, 0):
-        checkpoint = copy.deepcopy(saved)
-    if checkpoint:
-        state["checkpoint"] = checkpoint
-    run.metadata["loop_observation"] = state
+    sequence, cause, restore, count = commit_history(
+        run, previous, merged, str(saved.get("last_event_id") or ""),
+        str(checkpoint.get("last_event_id") or ""), copy.deepcopy,
+    )
+    if old or incoming:
+        state = {**copy.deepcopy(old), **incoming}
+        state["duplicate_deliveries"] = max(int(v.get("duplicate_deliveries", 0)) for v in (old, incoming))
+        state["identity_conflicts"] = sorted(
+            set(old.get("identity_conflicts", [])) | set(incoming.get("identity_conflicts", []))
+        )
+        if restore:
+            state["checkpoint"] = copy.deepcopy(saved)
+        elif checkpoint:
+            if count is not None:
+                checkpoint["event_count"] = count
+            state["checkpoint"] = checkpoint
+        run.metadata["loop_observation"] = state
+    return sequence, cause
 
 
 def sdk_event_summary(event: dict[str, Any], *, round_number: int) -> dict[str, Any] | None:

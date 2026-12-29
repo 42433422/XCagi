@@ -161,6 +161,34 @@ mod python {
         fields(&Release::parked(state, code, parked), now, None)
     }
 
+    /// Codex state/runtime/memories.rs refreshes ownership and lease together.
+    /// Keep live SQL expressions for both counters, never a stale scan value.
+    #[pyfunction]
+    fn queue_takeover<'py>(
+        row: &Value<'py>,
+        recovered: bool,
+        unverified: bool,
+        exhausted: bool,
+        current: &Value<'py>,
+        lease: &Value<'py>,
+    ) -> PyResult<(Row<'py>, &'static str)> {
+        let (state, code) = crate::queue::queue_claim(recovered, unverified, exhausted);
+        if state != "running" {
+            return Ok((queue_release(state, code, current, true)?, code));
+        }
+        let py = row.py();
+        let (owner, values): (Value<'_>, Row<'_>) = lease.call0()?.extract()?;
+        values.set_item(intern!(py, "state"), state)?;
+        values.set_item(intern!(py, "lease_owner"), owner)?;
+        for (key, increment) in [
+            (intern!(py, "execution_count"), 1),
+            (intern!(py, "recovery_count"), i32::from(recovered)),
+        ] {
+            values.set_item(key, row.getattr(key)?.add(increment)?)?;
+        }
+        Ok((values, code))
+    }
+
     #[pyfunction]
     fn queue_enqueue<'py>(now: &Value<'py>) -> PyResult<Row<'py>> {
         let values = queue_release("queued", "", now, true)?;
@@ -429,7 +457,7 @@ mod python {
             queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
             queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
-            queue_change,
+            queue_change, queue_takeover,
         )?;
         super::worker::register(m)?;
         super::strict_json::register(m)

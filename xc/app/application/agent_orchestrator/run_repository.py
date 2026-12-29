@@ -11,22 +11,21 @@ from typing import Any, Protocol, cast
 from xcagi_core import recent_run_refs, task_run_scopes
 
 from app.application.agent_orchestrator.run_events import (
-    events_after,
     notify_control,
     sequence_run_events,
 )
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
-    RunEvent,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_sql_repository import (
     SQLAlchemyAgentRunRepository,
+    _checked_projection,
+    _matches_task,
+    _RunOperations,
     preserve_run_evidence,
     run_identity,
-    valid_stream_interruption_update,
-    valid_stream_tool_audit_update,
     validate_preserved_result,
 )
 from app.application.agent_orchestrator.task_context import task_id_of_run
@@ -50,16 +49,12 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
-class AgentRunRepository(Protocol):
+class AgentRunRepository(_RunOperations, Protocol):
     def create_task_run(
         self, run: AgentRun, *, initial_only: bool = True, queue: Any = None
     ) -> tuple[AgentRun, bool]: ...
 
     def save(self, run: AgentRun) -> AgentRun: ...
-
-    def save_if_unchanged(
-        self, run: AgentRun, previous: AgentRun, *, require_uncontrolled: bool = False
-    ) -> bool: ...
 
     def commit_plan_revision(
         self,
@@ -70,13 +65,7 @@ class AgentRunRepository(Protocol):
         parent_previous: AgentRun | None = None,
     ) -> bool: ...
 
-    def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool: ...
-
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool: ...
-
-    def save_stream_tool_audit_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool: ...
-
-    def get(self, run_id: str) -> AgentRun | None: ...
 
     def get_many(self, run_ids: list[str]) -> dict[str, AgentRun]: ...
 
@@ -146,12 +135,10 @@ class AgentRunRepository(Protocol):
         self, command_id: str, status: str, *, applied_at: str = ""
     ) -> TaskControlCommand | None: ...
 
-    def list_events(self, run_id: str, *, after_event_id: str | None = None) -> list[RunEvent]: ...
-
     def clear(self) -> None: ...
 
 
-class InMemoryAgentRunRepository:
+class InMemoryAgentRunRepository(_RunOperations):
     def __init__(self) -> None:
         self._runs: dict[str, AgentRun] = {}
         self._tasks: dict[tuple[str, str, str], AgentTask] = {}
@@ -251,7 +238,7 @@ class InMemoryAgentRunRepository:
         with self._lock:
             previous = self._runs.get(run.run_id)
             requested_status = run.status
-            preserve_run_evidence(
+            merged = preserve_run_evidence(
                 run,
                 previous,
                 allow_safe_retry=allow_safe_retry,
@@ -264,7 +251,7 @@ class InMemoryAgentRunRepository:
                 record_terminal_transition,
             )
 
-            record_state_transition(run, previous, requested_status=requested_status)
+            record_state_transition(run, previous, requested_status=requested_status, merged=merged)
             sequence_run_events(run)
             run.touch()
             self._runs[run.run_id] = copy.deepcopy(run)
@@ -276,11 +263,6 @@ class InMemoryAgentRunRepository:
             self._tasks[key] = copy.deepcopy(task_from_run(run, existing=self._tasks.get(key)))
             record_terminal_transition(run, previous)
             return copy.deepcopy(run)
-
-    def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
-        if not valid_stream_interruption_update(run, previous):
-            return False
-        return self.save_if_unchanged(run, previous)
 
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         from app.application.agent_orchestrator.run_state_dimensions import (
@@ -303,11 +285,6 @@ class InMemoryAgentRunRepository:
                 command.applied_at = utc_now_iso()
                 self._commands[command.command_id] = command
             return saved
-
-    def save_stream_tool_audit_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
-        return valid_stream_tool_audit_update(run, previous) and self.save_if_unchanged(
-            run, previous
-        )
 
     def save_if_unchanged(
         self,
@@ -455,8 +432,7 @@ class InMemoryAgentRunRepository:
                 copy.deepcopy(run)
                 for run in self._runs.values()
                 if run.user_id == wanted_user
-                and isinstance(run.metadata.get("task_context"), dict)
-                and str(run.metadata["task_context"].get("task_id") or "") == wanted_task
+                and _matches_task(run, wanted_task)
             ]
         runs.sort(key=lambda run: (run.created_at, run.run_id))
         return runs
@@ -508,11 +484,7 @@ class InMemoryAgentRunRepository:
             run = None
             if task.active_run_id:
                 run = self._runs.get(task.active_run_id)
-                if run is None:
-                    raise ValueError("任务账本缺少执行记录")
-                projection = task_from_run(run)
-                if (projection.tenant_id, projection.user_id, projection.task_id) != key:
-                    raise ValueError("任务投影与原执行记录身份不一致")
+                run, projection = _checked_projection(run, key)
                 if current is None:
                     assert_backfill_run_authority(run, list(self._runs.values()))
                     current = projection
@@ -635,10 +607,6 @@ class InMemoryAgentRunRepository:
             command.applied_at = applied_at
             self._commands[command.command_id] = copy.deepcopy(command)
             return copy.deepcopy(command)
-
-    def list_events(self, run_id: str, *, after_event_id: str | None = None) -> list[RunEvent]:
-        run = self.get(run_id)
-        return events_after(run_id, run.events if run else [], after_event_id)
 
     def clear(self) -> None:
         with self._lock:

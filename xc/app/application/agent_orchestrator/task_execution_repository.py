@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
-from xcagi_core import dispatch_candidates, queue_enqueue, queue_release
+from xcagi_core import dispatch_candidates, queue_enqueue
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_execution_models import (
@@ -55,7 +55,6 @@ from app.domain.task_lifecycle.control import (
     MemoryBook,
     TaskLifecycleError,
     approval_actor_allowed,
-    claim_target,
     record_queue_event,
     remember,
 )
@@ -241,13 +240,12 @@ class InMemoryTaskExecutionRepository:
                 recovered = row.state in LEASED_STATES
                 previous = row.state
                 body = self._book.get("agent", row.tenant_id, row.run_id)
-                target, code = claim_target(
-                    recovered, bool(body.get("effects")), row.execution_count
+                values, code = claim_fields(
+                    row, row.execution_count, recovered, bool(body.get("effects")),
+                    current, owner_id, lease_seconds, lambda: current,
                 )
-                if target == "running":
-                    _apply(row, claim_fields(row, owner_id, current, lease_seconds, recovered))
-                else:
-                    _apply(row, queue_release(target, code, current))
+                _apply(row, values)
+                target = values["state"]
                 record_queue_event(self._book, row, current, previous, target, code, owner_id)
                 self._publish_locked(row)
                 if target == "running":
