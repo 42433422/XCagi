@@ -1,5 +1,5 @@
 {
-  "lines": 3159253,
+  "lines": 3159242,
   "updated": "2026-12-29",
-  "note": "Share tool waiting, delivery and upload rules across runtime and recovery"
+  "note": "Consolidate polling lock budgets and native session ownership checks"
 }
