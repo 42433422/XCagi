@@ -23,6 +23,38 @@ def queued(sessions, count=1):
     return queue, tasks
 
 
+def test_resume_rechecks_original_queue_snapshot(admission_sessions):
+    from app.application.agent_orchestrator.queue_claim_filters import lock_queue_snapshot
+
+    _, (task,) = queued(admission_sessions)
+    with admission_sessions.begin() as db:
+        snapshot = db.get(Record, task.run_id)
+        db.expunge(snapshot)
+        assert lock_queue_snapshot(db, task.run_id, snapshot)
+    with admission_sessions.begin() as db:
+        db.get(Record, task.run_id).updated_at = _deadline(snapshot.updated_at, 5)
+    with admission_sessions.begin() as db:
+        assert not lock_queue_snapshot(db, task.run_id, snapshot)
+        assert db.get(Record, task.run_id).updated_at != snapshot.updated_at
+
+
+@pytest.mark.parametrize("admission_sessions", ["sqlite"], indirect=True)
+def test_claim_rechecks_tenant_after_scan(admission_sessions, monkeypatch):
+    queue = sql_queue.SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    row = queue.enqueue(AgentRun("alice", "status", metadata={"runtime_context": {"tenant_id": "A"}}))
+    begin = sql_queue._begin_queue_write
+
+    def replace_before_lock(db):
+        with admission_sessions.begin() as peer:
+            peer.get(Record, row.run_id).tenant_id = "B"
+        begin(db)
+
+    monkeypatch.setattr(sql_queue, "_begin_queue_write", replace_before_lock)
+    assert queue.claim("worker", tenant_id="A", run_id=row.run_id, lease_seconds=30) is None
+    saved = queue.get(row.run_id)
+    assert (saved.tenant_id, saved.state, saved.execution_count) == ("B", "queued", 0)
+
+
 @pytest.mark.parametrize("admission_sessions", ["postgres"], indirect=True)
 def test_claim_skips_busy_queue_window(admission_sessions):
     queue, tasks = queued(admission_sessions, 9)

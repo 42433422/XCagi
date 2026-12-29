@@ -375,6 +375,7 @@ def migrate_queued_subtasks(
 
 def defer_queue_candidate(db: Any, candidate: Any, *, current: str, reason: str) -> None:
     """Rotate one unreadable snapshot without acquiring or renewing a lease."""
+    from app.application.agent_orchestrator.queue_claim_filters import queue_snapshot
     from app.application.agent_orchestrator.task_execution_models import _deadline
     from app.db.models.agent import AgentTaskExecutionRecord as Row
     from app.domain.task_lifecycle.adapters import LEASED_STATES
@@ -393,21 +394,9 @@ def defer_queue_candidate(db: Any, candidate: Any, *, current: str, reason: str)
     # Match the complete observed lease, including an expired claim. A heartbeat,
     # takeover or approval that won since the scan must not be deferred.
     changed = (
-        db.query(Row)
-        .filter_by(
-            run_id=candidate.run_id,
-            task_id=candidate.task_id,
-            user_id=candidate.user_id,
-            tenant_id=candidate.tenant_id,
-            state=candidate.state,
-            execution_count=candidate.execution_count,
-            recovery_count=candidate.recovery_count,
-            lease_owner=candidate.lease_owner,
-            lease_expires_at=candidate.lease_expires_at,
-            heartbeat_at=candidate.heartbeat_at,
-            finished_at=None,
-            updated_at=candidate.updated_at,
-            available_at=candidate.available_at,
+        queue_snapshot(db, candidate).filter_by(
+            recovery_count=candidate.recovery_count, heartbeat_at=candidate.heartbeat_at,
+            finished_at=None, available_at=candidate.available_at,
         )
         .update(
             {Row.available_at: _deadline(current, 5), Row.updated_at: current},

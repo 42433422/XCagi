@@ -86,6 +86,38 @@ mod python {
     };
     type Value<'py> = Bound<'py, PyAny>;
 
+    /// A live claim defers startup (None), a parked state never dispatches
+    /// (false). Check the retry budget only after proving the checkpoint safe.
+    #[pyfunction(signature=(row, *, now=None, limit=None))]
+    fn queue_recovery_admission(
+        row: &Value<'_>,
+        now: Option<&Value<'_>>,
+        limit: Option<&Value<'_>>,
+    ) -> PyResult<Option<bool>> {
+        let py = row.py();
+        let state = row.getattr(intern!(py, "state"))?;
+        match super::task_state("execution", state.extract().unwrap_or("")) {
+            Some("running") => {
+                if let Some(at) = now {
+                    let until = row.getattr(intern!(py, "lease_expires_at"))?;
+                    if until.is_truthy()? && until.str()?.as_any().gt(at)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            Some("queued") => {}
+            _ => return Ok(Some(false)),
+        }
+        if let Some(max) = limit {
+            let count = row.getattr(intern!(py, "execution_count"))?;
+            if count.is_truthy()? {
+                return Ok(Some(py.get_type::<PyInt>().call1((count,))?.lt(max)?));
+            }
+            return Ok(Some(max.gt(0)?));
+        }
+        Ok(Some(true))
+    }
+
     fn fields<'py>(
         release: &Release<'_>,
         now: &Value<'py>,
@@ -389,6 +421,7 @@ mod python {
         m.add_function(wrap_pyfunction!(queue_release, m)?)?;
         m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
         m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_recovery_admission, m)?)?;
         m.add_function(wrap_pyfunction!(queue_remember, m)?)?;
         m.add_function(wrap_pyfunction!(queue_change, m)?)?;
         super::strict_json::register(m)

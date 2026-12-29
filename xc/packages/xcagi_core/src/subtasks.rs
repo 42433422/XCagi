@@ -119,6 +119,45 @@ macro_rules! same {
         $($a.field(stringify!($key))?.same(&$b.field(stringify!($key))?)?)&&+
     };
 }
+/// Codex resume::load_suspended_child checks every stored parent edge.
+/// A sibling shares its parent's goal; a revision shares the child's identity.
+pub fn contract_link<R: Record + Meter>(
+    prior: &R,
+    next: &R,
+    sibling: bool,
+) -> Result<bool, R::Error> {
+    use crate::plan::same_fields;
+    if !same_fields(
+        prior,
+        next,
+        &[
+            "parent_task_id",
+            "parent_run_id",
+            "root_run_id",
+            "owner_id",
+            "tenant_id",
+            "mod_id",
+        ],
+    )? {
+        return Ok(false);
+    }
+    if sibling {
+        return same_fields(prior, next, &["parent_goal_digest"]);
+    }
+    let Some(n) = required!(prior, "revision").count(1)? else {
+        return Ok(false);
+    };
+    let Some(revision) = required!(next, "revision").count(1)? else {
+        return Ok(false);
+    };
+    let Some(expected) = R::sum(&n, &prior.constant(1))? else {
+        return Ok(false);
+    };
+    Ok(R::compare(&expected, &revision)?.is_eq()
+        && required!(prior, "digest").same(&required!(next, "previous_digest"))?
+        && same_fields(prior, next, &["task_id", "run_id", "relation"])?)
+}
+
 pub fn authority<R: View>(a: &R, b: &R, canonical: bool) -> Result<bool, R::Error> {
     Ok(a.is_object()
         && b.is_object()
@@ -506,6 +545,24 @@ mod python {
     type Value<'py> = Bound<'py, PyAny>;
 
     #[pyfunction]
+    fn subtask_contract_link<'p>(
+        prior: &Value<'p>,
+        next: &Value<'p>,
+        sibling: bool,
+    ) -> PyResult<bool> {
+        super::contract_link(prior, next, sibling)
+    }
+
+    #[pyfunction]
+    fn subtask_context_matches<'p>(prior: &Row<'p>, next: &Row<'p>) -> PyResult<bool> {
+        let (a, b) = (prior.as_any(), next.as_any());
+        Ok(
+            same!(a,b; task_id parent_task_id parent_run_id root_run_id employee_id
+            workspace_root workspace_path workspace_id worktree_path cwd workspace_isolation workspace),
+        )
+    }
+
+    #[pyfunction]
     fn independent_handoff_read<'p>(
         old: &Value<'p>,
         new: &Value<'p>,
@@ -665,6 +722,8 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(subtask_contract_link, m)?)?;
+        m.add_function(wrap_pyfunction!(subtask_context_matches, m)?)?;
         m.add_function(wrap_pyfunction!(independent_handoff_read, m)?)?;
         m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
         m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;

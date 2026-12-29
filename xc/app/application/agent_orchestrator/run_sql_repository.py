@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-import threading
-from collections.abc import Callable, Hashable, Iterator
-from contextlib import ExitStack, closing, contextmanager
+from collections.abc import Callable, Hashable
 from dataclasses import asdict
 from typing import Any, cast
 
@@ -18,6 +16,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from xcagi_core import (
+    child_receipt_updates,
     event_delta,
     merge_actions,
     merge_run_events,
@@ -26,6 +25,7 @@ from xcagi_core import (
 )
 
 from app.application.agent_orchestrator import run_terminal_metrics
+from app.application.agent_orchestrator.queue_claim_filters import lock_queue_snapshot
 from app.application.agent_orchestrator.run_events import (
     _RUNEVENT,
     events_after,
@@ -57,6 +57,7 @@ from app.application.agent_orchestrator.run_state_dimensions import (
     valid_stream_tool_audit_update as valid_stream_tool_audit_update,
 )
 from app.application.agent_orchestrator.task_context import task_id_of_run
+from app.application.agent_orchestrator.task_execution_models import ExecutionStorage
 from app.application.agent_orchestrator.task_models import (
     AgentTask,
     TaskControlCommand,
@@ -707,29 +708,10 @@ def preserve_run_evidence(
     if "receipt" in previous.final_output:
         run.final_output.setdefault("receipt", copy.deepcopy(previous.final_output["receipt"]))
     originals = old.get("child_results") or {}
-    children = {}
-    tenant = tenant_id_of_run(run)
-    terminal = AGENT_TERMINAL_STATES
-    for child_id, receipt in (run.metadata.get("child_results") or {}).items():
-        if (
-            not isinstance(receipt, dict)
-            or receipt.get("parent_run_id") != run.run_id
-            or receipt.get("tenant_id") != tenant
-        ):
-            raise ValueError("child result does not belong to this parent run")
-        prior = originals.get(child_id)
-        if prior is not None:
-            if any(
-                prior.get(key) != receipt.get(key)
-                for key in ("parent_task_id", "parent_run_id", "tenant_id", "employee_id")
-            ):
-                raise ValueError("child result identity cannot change")
-            if prior.get("status") in terminal:
-                if receipt.get("status") not in terminal:
-                    continue
-                if prior != receipt:
-                    raise ValueError("terminal child result cannot change")
-        children[child_id] = receipt
+    incoming = run.metadata.get("child_results")
+    children = child_receipt_updates(
+        run.run_id, tenant_id_of_run(run), originals, incoming, AGENT_TERMINAL_STATES
+    ) if incoming else {}
     if originals and children:
         # Keep SQL order and shared references, copying only retained evidence.
         merged = {**originals, **children}
@@ -740,7 +722,7 @@ def preserve_run_evidence(
         children = merged
     if originals or children:
         run.metadata["child_results"] = children or copy.deepcopy(originals)
-    if not allow_safe_retry and previous.status in terminal and "control" in old:
+    if not allow_safe_retry and previous.status in AGENT_TERMINAL_STATES and "control" in old:
         # A delayed whole-run save may contribute receipts, but it cannot erase
         # or replace the command that permanently stopped the original run.
         run.metadata["control"] = copy.deepcopy(old["control"])
@@ -764,7 +746,7 @@ def preserve_run_evidence(
                   settled=settled_para, preview=preview_continuation_params, restore=restore)
     run.events = merge_run_events(previous.events, run.events, copy.deepcopy)
     if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
-        (previous.status in terminal and run.status != previous.status)
+        (previous.status in AGENT_TERMINAL_STATES and run.status != previous.status)
         or (previous.status == "unknown" and run.status != previous.status)
         or (
             previous.status in {"paused", "blocked"}
@@ -828,19 +810,7 @@ def _sqlite_writer(db, model):
             return conn.get_nested_transaction() or conn.get_transaction()
 
 
-class SQLAlchemyAgentRunRepository:
-    def __init__(
-        self,
-        *,
-        session_factory: Callable[[], Session] | None = None,
-        auto_create: bool = True,
-    ) -> None:
-        self._session_factory = session_factory
-        self._auto_create = auto_create
-        self._schema_ready = False
-        self._schema_bind: object | None = None
-        self._schema_lock = threading.RLock()
-
+class SQLAlchemyAgentRunRepository(ExecutionStorage):
     @property
     def allows_schema_setup(self) -> bool:
         """Native checkpoints share the repository's explicit provisioning policy."""
@@ -1034,21 +1004,7 @@ class SQLAlchemyAgentRunRepository:
                         or record.lease_expires_at
                     ):
                         raise RevisionConflict("original queue is not stopped and replay-safe")
-                    matched = (
-                        db.query(AgentTaskExecutionRecord)
-                        .filter(
-                            AgentTaskExecutionRecord.run_id == previous.run_id,
-                            AgentTaskExecutionRecord.state == record.state,
-                            AgentTaskExecutionRecord.execution_count == record.execution_count,
-                            AgentTaskExecutionRecord.lease_owner == record.lease_owner,
-                            AgentTaskExecutionRecord.lease_expires_at == record.lease_expires_at,
-                        )
-                        .update(
-                            {AgentTaskExecutionRecord.updated_at: record.updated_at},
-                            synchronize_session=False,
-                        )
-                    )
-                    if matched != 1:
+                    if not lock_queue_snapshot(db, previous.run_id, record):
                         raise RevisionConflict("original execution lease changed")
                 settled = settle_revision_no_effects(db, previous, run)
                 if record is not None and record.state == "unknown" and not settled:
@@ -1921,33 +1877,6 @@ class SQLAlchemyAgentRunRepository:
             db.query(AgentRunRecord).filter(AgentRunRecord.run_id.not_in(retained.run_ids)).delete(
                 synchronize_session=False
             )
-
-    @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[Session]:
-        """Own one initialized storage transaction for cross-repository operations.
-
-        The caller may use session-bound writes but must not commit or close the
-        session. Successful writes commit once on exit; failures roll back.
-        """
-        self._ensure_schema()
-        with self._session_scope(read_only=read_only) as db:
-            yield db
-
-    @contextmanager
-    def _session_scope(self, *, read_only: bool = False) -> Iterator[Session]:
-        session_factory = self._session_factory
-        if session_factory is None:
-            from app.db import HostSessionLocal
-
-            # Scheduling state must be visible outside the originating Mod request.
-            session_factory = HostSessionLocal
-        with closing(session_factory()) as db, ExitStack() as rollback:
-            # Failed reads also roll back; inactive sessions only need closing.
-            rollback.callback(lambda: db.rollback() if db.is_active else None)
-            yield db
-            if not read_only:
-                db.commit()
-            rollback.pop_all()
 
     def _ensure_schema(self) -> None:
         from app.application.agent_orchestrator.task_execution_models import ensure_execution_schema

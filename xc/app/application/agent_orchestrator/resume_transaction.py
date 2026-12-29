@@ -4,11 +4,13 @@ import json
 import time
 from typing import Any
 
-from sqlalchemy import or_
-
 from app.application.agent_orchestrator.approval_grant import (
     ApprovalGrantError,
     ApprovalGrantStorageError,
+)
+from app.application.agent_orchestrator.queue_claim_filters import (
+    lock_queue_snapshot,
+    observation_unleased,
 )
 from app.application.agent_orchestrator.run_lifecycle import (
     requires_retry_reconciliation,
@@ -248,21 +250,7 @@ def reconcile_xiaox_receipts(
                 or execution.lease_expires_at
             ):
                 return None
-            fenced = (
-                db.query(AgentTaskExecutionRecord)
-                .filter(
-                    AgentTaskExecutionRecord.run_id == previous.run_id,
-                    AgentTaskExecutionRecord.state == execution.state,
-                    AgentTaskExecutionRecord.execution_count == execution.execution_count,
-                    AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
-                    AgentTaskExecutionRecord.lease_expires_at == execution.lease_expires_at,
-                )
-                .update(
-                    {AgentTaskExecutionRecord.updated_at: execution.updated_at},
-                    synchronize_session=False,
-                )
-            )
-            if fenced != 1:
+            if not lock_queue_snapshot(db, previous.run_id, execution):
                 return None
             book = SessionBook(db)
             try:
@@ -389,14 +377,7 @@ def retry_and_enqueue(
                 AgentTaskExecutionRecord.user_id == execution.user_id,
                 AgentTaskExecutionRecord.state.in_(states),
                 AgentTaskExecutionRecord.execution_count == execution.execution_count,
-                or_(
-                    AgentTaskExecutionRecord.lease_owner.is_(None),
-                    AgentTaskExecutionRecord.lease_owner == "",
-                ),
-                or_(
-                    AgentTaskExecutionRecord.lease_expires_at.is_(None),
-                    AgentTaskExecutionRecord.lease_expires_at == "",
-                ),
+                observation_unleased(),
             )
             if verification_lease_token:
                 from app.application.agent_orchestrator.verification_recovery import (
@@ -527,24 +508,7 @@ def resume_and_enqueue(
         if execution is not None:
             # SQLite ignores FOR UPDATE. A conditional write both rechecks the
             # observation and holds the queue row through run/command updates.
-            fenced = (
-                db.query(AgentTaskExecutionRecord)
-                .filter(
-                    AgentTaskExecutionRecord.run_id == run_id,
-                    AgentTaskExecutionRecord.task_id == execution.task_id,
-                    AgentTaskExecutionRecord.tenant_id == execution.tenant_id,
-                    AgentTaskExecutionRecord.user_id == execution.user_id,
-                    AgentTaskExecutionRecord.state == execution.state,
-                    AgentTaskExecutionRecord.execution_count == execution.execution_count,
-                    AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
-                    AgentTaskExecutionRecord.lease_expires_at == execution.lease_expires_at,
-                )
-                .update(
-                    {AgentTaskExecutionRecord.updated_at: execution.updated_at},
-                    synchronize_session=False,
-                )
-            )
-            if fenced != 1:
+            if not lock_queue_snapshot(db, run_id, execution):
                 raise ApprovalGrantError("任务执行权已变化，请刷新后重试")
         record = db.query(AgentRunRecord).filter_by(run_id=run_id).with_for_update().one_or_none()
         if record is None:

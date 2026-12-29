@@ -6,6 +6,29 @@ from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
 
+def queue_snapshot(db: Session, row: Any) -> Any:
+    """A queue replacement must match the complete original identity and lease."""
+    from app.db.models.agent import AgentTaskExecutionRecord
+
+    return db.query(AgentTaskExecutionRecord).filter_by(
+        run_id=row.run_id, task_id=row.task_id, user_id=row.user_id, tenant_id=row.tenant_id,
+        state=row.state, execution_count=row.execution_count, updated_at=row.updated_at,
+        lease_owner=row.lease_owner, lease_expires_at=row.lease_expires_at,
+    )
+
+
+def lock_queue_snapshot(db: Session, run_id: str, row: Any) -> bool:
+    """Fence the original observation even on SQLite, which ignores FOR UPDATE."""
+    from app.db.models.agent import AgentTaskExecutionRecord as Row
+
+    if row.run_id != run_id:
+        return False
+    matched: int = queue_snapshot(db, row).update(
+        {Row.updated_at: Row.updated_at}, synchronize_session=False
+    )
+    return matched == 1
+
+
 def claimable_fields(db: Session) -> Any:
     from app.db.models.agent import AgentTaskExecutionRecord as Row
 

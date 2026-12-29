@@ -246,6 +246,13 @@ class EmployeeAgent:
         employee_id = resolve_employee_identifier(self.employee_id)
         self.employee_id = employee_id
         t0 = time.perf_counter()
+
+        def failure(**details: Any) -> dict[str, Any]:
+            return {
+                "employee_id": employee_id, "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
+                "success": False, "executed_at": datetime.now(UTC).isoformat(), **details,
+            }
+
         payload = dict(input_data or {})
         payload.pop("workspace_root", None)
         trusted_context = dict(runtime_context or {})
@@ -333,19 +340,11 @@ class EmployeeAgent:
                         detail += f"。当前可用员工包（ID（名称））：{'、'.join(hints)}"
                     code = "employee_pack_not_found" if missing else "employee_pack_load_failed"
                     logger.info("employee pack pre-execution refusal %s", code)
-                    return PackLookupFailure({
-                        "employee_id": employee_id,
-                        "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
-                        "success": False,
-                        "executed_at": datetime.now(UTC).isoformat(),
-                        "error_code": code,
-                        "error": detail,
-                        "message": detail,
-                        "outcome": "failed",
-                        "execution_state": "failed",
-                        "execution": {"outcome": "not_executed", "committed": False},
-                        "effect": "none",
-                    })
+                    return PackLookupFailure(failure(
+                        error_code=code, error=detail, message=detail, outcome="failed",
+                        execution_state="failed", execution={"outcome": "not_executed", "committed": False},
+                        effect="none",
+                    ))
             from app.application.employee_runtime.tool_scope import store_employee_denial
 
             if denial := store_employee_denial(
@@ -363,17 +362,11 @@ class EmployeeAgent:
 
             boundary_reason = employee_execution_block_reason(employee_id, manifest, trusted_context)
             if boundary_reason:
-                return {
-                    "employee_id": employee_id,
-                    "pack": {"id": pack["pack_id"], "version": pack.get("version")},
-                    "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
-                    "success": False,
-                    "blocked_by_product_plane": True,
-                    "error": boundary_reason,
-                    "error_code": "control_plane_employee_not_available",
-                    "retryable": False,
-                    "executed_at": datetime.now(UTC).isoformat(),
-                }
+                return failure(
+                    pack={"id": pack["pack_id"], "version": pack.get("version")},
+                    blocked_by_product_plane=True, error=boundary_reason,
+                    error_code="control_plane_employee_not_available", retryable=False,
+                )
             pack_root = Path(str(pack.get("pack_dir") or resolve_pack_dir(employee_id) or ""))
             skill_id = payload.pop("management_skill_id", None)
             owner_root = pack_root
@@ -413,17 +406,14 @@ class EmployeeAgent:
             handler_list = _ex._handler_list(actions_cfg)
             upstream: dict[str, Any] | None = None
 
-            gate = gate_action_or_block(employee_id, manifest, handler_list, trusted_context)
-            if not gate.get("ok"):
+            def record_block(summary: str) -> None:
                 from app.application.employee_runtime.metrics import record_employee_run
 
-                record_employee_run(
-                    employee_id,
-                    success=False,
-                    blocked=True,
-                    task=task,
-                    summary=str(gate.get("reason") or gate.get("message") or ""),
-                )
+                record_employee_run(employee_id, success=False, blocked=True, task=task, summary=summary)
+
+            gate = gate_action_or_block(employee_id, manifest, handler_list, trusted_context)
+            if not gate.get("ok"):
+                record_block(str(gate.get("reason") or gate.get("message") or ""))
                 return self._blocked_result(pack, task, handler_list, gate, t0)
 
             mixed_skill = bool(skill_id) and len(handler_list) > 1
@@ -584,27 +574,12 @@ class EmployeeAgent:
                     authenticated_user_id=user_id,
                 )
             if upstream and upstream.get("success") is False:
-                from app.application.employee_runtime.metrics import record_employee_run
-
                 message = str(upstream.get("message") or "上游员工协作未完成，当前员工未执行")
-                record_employee_run(
-                    employee_id,
-                    success=False,
-                    blocked=True,
-                    task=task,
-                    summary=message,
+                record_block(message)
+                return failure(
+                    error_code=str(upstream.get("error_code") or "employee_collaboration_failed"),
+                    error=message, collaboration=upstream,
                 )
-                return {
-                    "employee_id": employee_id,
-                    "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
-                    "success": False,
-                    "error_code": str(
-                        upstream.get("error_code") or "employee_collaboration_failed"
-                    ),
-                    "error": message,
-                    "collaboration": upstream,
-                    "executed_at": datetime.now(UTC).isoformat(),
-                }
             if upstream and upstream.get("node_outputs"):
                 payload["upstream_outputs"] = upstream["node_outputs"]
                 payload["collaboration"] = {
@@ -827,15 +802,9 @@ class EmployeeAgent:
                 **pending,
             }
         except RECOVERABLE_ERRORS:
-            duration_ms = round((time.perf_counter() - t0) * 1000, 3)
+            result = failure(error="员工运行失败，请查看服务日志")
             logger.exception("employee_agent_run failed")
-            return {
-                "employee_id": employee_id,
-                "duration_ms": duration_ms,
-                "success": False,
-                "error": "员工运行失败，请查看服务日志",
-                "executed_at": datetime.now(UTC).isoformat(),
-            }
+            return result
 
     def _failed_result(self, pack, task, handler_list, evidence, t0, *, blocked) -> dict[str, Any]:
         result: dict[str, Any] = employee_failure(

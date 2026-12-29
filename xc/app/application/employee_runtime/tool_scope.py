@@ -125,6 +125,16 @@ __all__ = [
 ]
 
 
+def platform_dispatch(employee_id: str, context: dict[str, Any]) -> bool:
+    """A management role and the current platform binding are both required."""
+    from app.application.admin_control.duty_dispatch import (
+        management_dispatch_target,
+        platform_employee_actor,
+    )
+
+    return management_dispatch_target(employee_id) and platform_employee_actor(context)
+
+
 def store_employee_denial(
     employee_ids: list[str], payload: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any] | None:
