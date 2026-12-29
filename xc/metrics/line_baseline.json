@@ -1,5 +1,5 @@
 {
-  "lines": 3159619,
+  "lines": 3159607,
   "updated": "2026-12-29",
-  "note": "Reuse employee calendar offsets and scheduler bindings"
+  "note": "Reuse recovery checks and tenant ledger readers across receipt paths"
 }
