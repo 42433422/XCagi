@@ -21,7 +21,6 @@ from app.domain.task_lifecycle.subtask_contract import (
 )
 
 CONTRACT_KEY = "subtask_contract"
-_NATIVE_PENDING = frozenset({"queued", "running", "waiting_approval", "waiting_input"})
 
 
 def _workspace(run: Any) -> dict[str, str]:
@@ -652,45 +651,26 @@ def verify_native_employee_completion(
     proof = originals.get(child.run_id)
     if proof is None:
         return _report("inconclusive", "employee_native_unverified", source)
-    rows = [
-        row
-        for row in results.execution_result_envelopes(output)
-        if row.get("runtime") == "xiaox" and row.get("handler") == "agent"
-    ]
-    expected = public_runtime_result(child.final_output.get("xiaox_result") or {})
-    if len(rows) != 1 or rows[0].get("run_id") != child.run_id or not expected:
-        return _report("failed", "employee_native_receipt_changed", source)
-    actual = {key: value for key, value in rows[0].items() if key != "deduplicated"}
-    events = actual.get("run_events")
-    if events != expected.get("run_events"):
-        original_events = public_runtime_result(
-            [event.to_dict() for event in child.events if event.event_type.startswith("runtime.")]
-        )
-        # The host adds this display projection after persisting the business
-        # result. Later lease-release events may extend the original SQL prefix.
-        if not isinstance(events, list) or events != original_events[: len(events)]:
-            return _report("failed", "employee_native_receipt_changed", source)
-        actual["run_events"] = expected.get("run_events")
-    retained_admission = (
-        rows[0].get("business_completed") is False
-        and results.execution_result_pending_state(rows[0]) in _NATIVE_PENDING
+    verdict, expected = xcagi_core.native_employee_receipt(
+        output, child, proof, results.StepOutputs, public_runtime_result
     )
-    if actual != expected and not retained_admission:
+    if verdict == "changed":
         return _report("failed", "employee_native_receipt_changed", source)
-    completed = proof.get("success") is True and child.status == "completed"
-    state = proof.get("status")
-    if not completed and state not in _NATIVE_PENDING:
+    if verdict == "unverified":
         return _report("inconclusive", "employee_native_unverified", source)
-    delivery = {
-        "employee_id": employee,
-        "agent_run_id": child.run_id,
-        "task_id": contract.task_id,
-        "business_success": completed,
-        "status": state,
-        "output": expected.get("output", "") if completed else "",
-    }
-    if completed and contract.delivery_kind == "json_text":
-        delivery["delivery"] = json.loads(expected["output"])
+    state = proof.get("status")
+    completed = expected is not None
+    if expected is not None:
+        delivery = {
+            "employee_id": employee,
+            "agent_run_id": child.run_id,
+            "task_id": contract.task_id,
+            "business_success": True,
+            "status": state,
+            "output": expected.get("output", ""),
+        }
+        if contract.delivery_kind == "json_text":
+            delivery["delivery"] = json.loads(expected["output"])
     return _report(
         "verified",
         "result_verified",

@@ -249,6 +249,58 @@ pub fn recovery_plan(durable: bool, pending: bool) -> (Vec<Scan>, Vec<Scan>) {
     (scans, consumers)
 }
 
+// Codex ModelsRefreshWorker rechecks its original cancellation token. Imports
+// may block: never start an observer after the dispatcher has been replaced.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn feedback_cycle<'py>(
+    stopped: &Value<'py>,
+    load: &Value<'py>,
+    repository: &Value<'py>,
+    recoverable: &Value<'py>,
+    warning: &Value<'py>,
+    snapshot: &Value<'py>,
+) -> PyResult<(bool, Option<Row<'py>>)> {
+    use pyo3::types::{IntoPyDict, PyDict};
+    use std::sync::LazyLock;
+    static CONSUMERS: LazyLock<Vec<Scan>> = LazyLock::new(|| recovery_plan(false, false).1);
+    let py = stopped.py();
+    let status = PyDict::new(py);
+    let cancelled = || stopped.call0()?.is_truthy();
+    for &(name, module, function, mode) in CONSUMERS.iter() {
+        let consume = || -> PyResult<_> {
+            let callback = load.call1((module, function))?;
+            if cancelled()? {
+                return Ok(None);
+            }
+            let value = match mode {
+                "repository" => {
+                    let kw = [("repository", repository), ("stopped", stopped)].into_py_dict(py)?;
+                    callback.call((), Some(&kw))?
+                }
+                "snapshot" => snapshot.call1((callback.call0()?,))?,
+                _ => callback.call0()?,
+            };
+            Ok(Some(value))
+        };
+        match consume() {
+            Ok(Some(row)) => status.set_item(name, row)?,
+            Ok(None) => return Ok((false, (mode == "checkpoint").then_some(status))),
+            Err(exc) if exc.is_instance(py, recoverable) => {
+                let code = exc.get_type(py).name()?;
+                let row = [("status", intern!(py, "error")), ("error", &code)].into_py_dict(py)?;
+                status.set_item(name, row)?;
+                warning.call1(("agent %s feedback remains pending (%s)", name, code))?;
+            }
+            Err(exc) => return Err(exc),
+        }
+        if matches!(mode, "checkpoint" | "repository") && cancelled()? {
+            return Ok((false, Some(status)));
+        }
+    }
+    Ok((true, Some(status)))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     native_functions!(m; recovery_plan)?;
@@ -256,7 +308,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<workers::DeferredHandoffs>()?;
     native_functions!(m;
         worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
-        dispatch_intervals, worker_outcome,
+        dispatch_intervals, worker_outcome, feedback_cycle,
     )
 }
 

@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from xcagi_core import AgentTurn, reserve_turn_retry, settle_runtime_exit
+from xcagi_core import AgentTurn, employee_runtime_events, reserve_turn_retry, settle_runtime_exit
 
 from app.application.agent_orchestrator import run_events, run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
@@ -748,11 +748,7 @@ async def run_xiaox_agent(
                 saved.run,
                 runtime_context=saved.run.metadata.get("runtime_context") or {},
             )
-            result["run_events"] = [
-                event.to_dict()
-                for event in saved.run.events
-                if event.event_type.startswith("runtime.")
-            ]
+            result["run_events"] = employee_runtime_events(saved.run)
             # Repository-level Business Harness may further reject a purported success.
             if result["ok"] and saved.run.status != "completed":
                 withhold_runtime_output(result, status=saved.run.status, error="业务结果未通过核验")
@@ -1374,7 +1370,7 @@ async def run_xiaox_agent(
                                 requires_host_tool_evidence,
                             )
 
-                            conflicts = not rows and binding.context.get("employee_id") and employee_numeric_conflicts(output)
+                            conflicts = employee_numeric_conflicts(output) if not rows and binding.context.get("employee_id") else []
                             missing_file = bool(office_suffix) and all(
                                 row.get("read_only") is True and receipt_read_complete(row) for row in rows
                             )

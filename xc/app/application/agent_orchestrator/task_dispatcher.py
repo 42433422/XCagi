@@ -13,7 +13,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, cast
 
 import xcagi_core as core
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
@@ -117,6 +117,14 @@ def _configured_worker_count() -> int:
 _HANDOFF_RETRY_SECONDS = 30.0
 _recovery_plan = lru_cache(maxsize=4)(core.recovery_plan)
 _FEEDBACK_COMPONENTS = _recovery_plan(False, False)[1]
+
+
+def _feedback_consumer(module: str, function: str) -> Callable:
+    source = importlib.import_module(module)
+    try:
+        return cast(Callable, getattr(source, function))
+    except AttributeError as exc:
+        raise ImportError(function) from exc
 
 
 class AgentTaskDispatcher:
@@ -536,31 +544,14 @@ class AgentTaskDispatcher:
         if stopped():
             return
         self._feedback_started_at = time.time()
-        status: dict[str, object] = {}
-        # Load each consumer only in its own failure boundary. Check cancellation
-        # after imports too: an old dispatcher may have stopped while waiting.
-        for name, module, function, mode in _FEEDBACK_COMPONENTS:
-            try:
-                source = importlib.import_module(module)
-                try:
-                    consume = getattr(source, function)
-                except AttributeError as exc:
-                    raise ImportError(function) from exc
-                if stopped():
-                    if mode == "checkpoint":
-                        self._feedback_status = status
-                    return
-                result = (
-                    consume(repository=self._run_repo, stopped=stopped)
-                    if mode == "repository" else consume()
-                )
-                status[name] = core.learning_snapshot(result) if mode == "snapshot" else result
-            except RECOVERABLE_ERRORS as exc:
-                status[name] = {"status": "error", "error": type(exc).__name__}
-                logger.warning("agent %s feedback remains pending (%s)", name, type(exc).__name__)
-            if mode in {"repository", "checkpoint"} and stopped():
-                self._feedback_status = status
-                return
+        proceed, status = core.feedback_cycle(
+            stopped, _feedback_consumer, self._run_repo, RECOVERABLE_ERRORS, logger.warning, core.learning_snapshot
+        )
+        if status is None:
+            return
+        if not proceed:
+            self._feedback_status = status
+            return
         try:
             from app.application.enterprise_cognition.projection import (
                 register_enterprise_subscriptions,

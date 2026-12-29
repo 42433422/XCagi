@@ -813,6 +813,96 @@ mod python {
     }
 
     #[pyfunction]
+    fn employee_runtime_events<'p>(run: &Value<'p>) -> PyResult<Bound<'p, PyList>> {
+        let events = PyList::empty(run.py());
+        for entry in run.getattr("events")?.try_iter()? {
+            let event = entry?;
+            let kind = event.getattr("event_type")?;
+            if kind
+                .call_method1("startswith", ("runtime.",))?
+                .is_truthy()?
+            {
+                events.append(event.call_method0("to_dict")?)?;
+            }
+        }
+        Ok(events)
+    }
+
+    /// A Codex wait wakeup is not completion. Only the original SQL proof
+    /// can promote a retained admission to a verified employee delivery.
+    #[pyfunction]
+    fn native_employee_receipt<'p>(
+        output: &Row<'p>,
+        child: &Value<'p>,
+        proof: &Row<'p>,
+        steps: &Bound<'p, pyo3::types::PyType>,
+        public: &Value<'p>,
+    ) -> PyResult<(&'static str, Option<Row<'p>>)> {
+        use crate::envelopes::python_rows;
+        use crate::outcomes::{Outcome, Receipt};
+        let changed = ("changed", None);
+        let mut original = None;
+        for item in python_rows(output, steps, false) {
+            let row = item?;
+            if row.field("runtime")?.eq("xiaox")?
+                && row.field("handler")?.eq("agent")?
+                && original.replace(row).is_some()
+            {
+                return Ok(changed);
+            }
+        }
+        let Some(row) = original else {
+            return Ok(changed);
+        };
+        let result = child.getattr("final_output")?.field("xiaox_result")?;
+        if row.field("run_id")?.ne(child.getattr("run_id")?)? || !result.is_truthy()? {
+            return Ok(changed);
+        }
+        let expected = public.call1((result,))?;
+        if !expected.is_truthy()? {
+            return Ok(changed);
+        }
+        let actual = row.cast::<PyDict>()?.copy()?;
+        actual.call_method1("pop", ("deduplicated", output.py().None()))?;
+        let events = row.field("run_events")?;
+        let saved = expected.field("run_events")?;
+        if events.ne(&saved)? {
+            // Lease release may append events after the host's display snapshot.
+            let Ok(prefix) = events.cast::<PyList>() else {
+                return Ok(changed);
+            };
+            let projected = public.call1((employee_runtime_events(child)?,))?;
+            if prefix.ne(projected.cast::<PyList>()?.get_slice(0, prefix.len()))? {
+                return Ok(changed);
+            }
+            actual.set_item("run_events", saved)?;
+        }
+        let pending = |s: &str| {
+            matches!(
+                s,
+                "queued" | "running" | "waiting_approval" | "waiting_input"
+            )
+        };
+        let retained = if row.no("business_completed")? {
+            let nested = python_rows(row.cast()?, steps, false);
+            pending(Outcome::scan(nested, true, true)?.project().1)
+        } else {
+            false
+        };
+        if actual.as_any().ne(&expected)? && !retained {
+            return Ok(changed);
+        }
+        let proof = proof.as_any();
+        if proof.yes("success")? && child.getattr("status")?.eq("completed")? {
+            Ok(("completed", Some(expected.cast_into::<PyDict>()?)))
+        } else if proof.field("status")?.string().is_some_and(pending) {
+            Ok(("pending", None))
+        } else {
+            Ok(("unverified", None))
+        }
+    }
+
+    #[pyfunction]
     fn employee_call_matches<'py>(
         saved_step: &Value<'py>,
         saved_call: &Value<'py>,
@@ -875,7 +965,7 @@ mod python {
         super::authority::hierarchy_authority, subtask_input_changes, subtask_answer_valid,
         subtask_contract_link, subtask_context_matches, independent_handoff_read,
         hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
-        subtask_execution, child_commitment, native_employee_child, employee_call_matches,
+        subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
         employee_authority_matches, employee_projection_matches, employee_plan_matches,
     );
 }

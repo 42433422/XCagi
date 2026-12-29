@@ -176,6 +176,20 @@ class TestBuildClarifyNode:
             Branch(target="delete_customer", condition={"key": "answer_confirmed", "equals": True})
         ]
 
+    @pytest.mark.parametrize("confirmation", [1, "true", False, None])
+    def test_only_explicit_confirmation_can_defer_the_original_field(self, confirmation):
+        from app.application.workflow.planning_graph_policy import validate_required_params
+
+        target = WorkflowNode("delete", "customers", "delete")
+        question = build_clarify_node("哪条记录？", ambient={
+            "target_node_id": target.node_id,
+            "clarification": {"reason": "ambiguous_target", "field": "id"},
+        })
+        plan = PlanGraph("p", "delete", nodes=[question, target])
+        question.branches[0].condition["equals"] = confirmation
+        error = validate_required_params(plan, {})
+        assert error == f"澄清节点 {question.node_id} 未安全绑定到目标节点 delete"
+
     def test_insert_is_idempotent(self):
         plan = PlanGraph(plan_id="p", intent="x", nodes=[])
         node = build_clarify_node("q", ambient={"target_node_id": "delete_customer"})

@@ -176,6 +176,8 @@ jobs:
           tests/test_application/test_goal_verification_budget.py::test_phase_deadline_uses_original_finite_time_authority
           tests/test_application/test_goal_verification_budget.py::test_phase_deadline_keeps_original_fallback_and_verifier_identity
           tests/test_application/test_tool_process_cleanup.py::test_supervisor_continues_cleanup_after_connection_close_failure
+          tests/test_application/test_tool_process_cleanup.py::test_ownership_api_failure_prevents_real_executor_admission
+          tests/test_application/test_tool_process_memory.py::test_supervised_release_preserves_external_address_space_hard_limit
           tests/test_application/test_native_task_recovery_receipts.py::test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim
           tests/test_routes/test_mobile_component_boundaries.py
           tests/test_routes/test_mobile_api_extensions_ext3.py

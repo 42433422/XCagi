@@ -1,5 +1,5 @@
 {
-  "lines": 3159769,
+  "lines": 3160052,
   "updated": "2026-12-30",
-  "note": "Move tool claim, owner transfer and tenant-scoped readback to native rusqlite with legacy schema support, typed tool boundaries and cross-tenant regression coverage"
+  "note": "Bind deferred plan fields to confirmed edges in Rust, share employee proof and event projection, and preserve cancellation and interrupted worker outcomes with typed host contracts, lazy field projection and Linux ownership checks"
 }

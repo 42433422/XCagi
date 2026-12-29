@@ -170,8 +170,60 @@ mod python {
     use pyo3::{
         intern,
         prelude::*,
-        types::{PyBool, PyDict, PyFloat, PyInt, PyList},
+        types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString},
     };
+
+    // Codex shell_environment::create_env filters inherited names before spawn.
+    // Keep XCAGI's own configuration and preserve opaque OS values verbatim.
+    #[pyfunction]
+    fn worker_environment<'py>(source: &Row<'py>) -> PyResult<Row<'py>> {
+        const BLOCKED: [&str; 6] = [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "COOKIE",
+        ];
+        let py = source.py();
+        let result = PyDict::new(py);
+        for (key, value) in source.iter() {
+            let upper = key.call_method0(intern!(py, "upper"))?;
+            let name = upper.cast::<PyString>()?.to_string_lossy();
+            if name.starts_with("XCAGI_") || !BLOCKED.iter().any(|part| name.contains(part)) {
+                result.set_item(key, value)?;
+            }
+        }
+        Ok(result)
+    }
+
+    // Only an accepted, drained receipt may reach the host's invocation budget.
+    #[pyfunction]
+    fn worker_interruption<'py>(
+        py: Python<'py>,
+        clean: bool,
+        early_exit: bool,
+        armed: bool,
+        received: bool,
+        resource: Option<Witnesses<'py>>,
+    ) -> PyResult<Option<Row<'py>>> {
+        use crate::memory_graph::object;
+        let status = worker_disposition(clean, early_exit, resource.is_some(), received, armed);
+        let result = match (status, resource) {
+            ("receipt", _) => return Ok(None),
+            ("resource", Some((code, limit, rss))) => {
+                let outcome = if armed { "unknown" } else { "not_started" };
+                object!(py; success: false, error_code: code, retryable: false, outcome: outcome,
+                    execution_status: outcome, reconciliation_required: armed,
+                    memory_limit_bytes: limit, observed_rss_bytes: rss)
+            }
+            ("tool_worker_not_started", _) => {
+                object!(py; success: false, error_code: status, retryable: false)
+            }
+            _ => object!(py; outcome: "unknown", error_code: status, retryable: false),
+        };
+        Ok(Some(result))
+    }
 
     #[pyfunction]
     fn executor_employee_call<'py>(
@@ -401,7 +453,7 @@ mod python {
         super::process::register(m)?;
         native_functions!(m;
             executor_employee_call, executor_deadline, executor_unknown, executor_settlement,
-            worker_disposition, executor_receipt, executor_failure,
+            worker_disposition, executor_receipt, executor_failure, worker_environment, worker_interruption,
         )
     }
 }

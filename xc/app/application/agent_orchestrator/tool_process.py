@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import psutil
-from xcagi_core import worker_disposition, worker_stream_frame
+from xcagi_core import worker_environment, worker_interruption, worker_stream_frame
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -277,21 +277,9 @@ def _json_scalar(value):
     raise TypeError(f"unsupported tool result value:{type(value).__name__}")
 
 
-# 明显敏感的环境键片段：子进程不应继承调用方凭据。
-_SENSITIVE_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY", "COOKIE")
-# 子进程自身配置前缀，始终透传。
-_ENV_KEEP_PREFIXES = ("XCAGI_",)
-
-
 def _scrubbed_env(environ: dict[str, str] | None = None) -> dict[str, str]:
     """清洗继承环境：删除敏感键，保留系统必需变量与 XCAGI_* 配置。"""
-    source = os.environ if environ is None else environ
-    return {
-        key: value
-        for key, value in source.items()
-        if key.upper().startswith(_ENV_KEEP_PREFIXES)
-        or not any(marker in key.upper() for marker in _SENSITIVE_ENV_MARKERS)
-    }
+    return worker_environment(dict(os.environ) if environ is None else environ)
 
 
 def _sandbox_enabled() -> bool:
@@ -452,11 +440,14 @@ def _worker(
     finish_stream = None
     failure_stage = "worker_setup"
 
+    def deliver(encoded: bytes) -> None:
+        Path(folder, "result").write_bytes(encoded)
+        control.send_bytes(b"d")
+
     def send_unknown(code, **details):
         output = _worker_failure(code, outcome="unknown", reconciliation_required=True, **details)
         envelope = {"output": output, "uncertain": [], "llm_route_metadata": route_metadata}
-        Path(folder, "result").write_text(json.dumps(envelope), encoding="utf-8")
-        control.send_bytes(b"d")
+        deliver(json.dumps(envelope).encode())
 
     def restore_llm_scope():
         nonlocal worker_client
@@ -533,12 +524,11 @@ def _worker(
             {"output": output, "uncertain": budget.uncertain, "llm_route_metadata": route_metadata},
             allow_nan=False,
             default=_json_scalar,
-        )
-        if len(encoded.encode()) > _PAYLOAD_LIMIT:
+        ).encode()
+        if len(encoded) > _PAYLOAD_LIMIT:
             raise ValueError("tool result exceeds transport limit")
         failure_stage = "result_delivery"
-        Path(folder, "result").write_text(encoded, encoding="utf-8")
-        control.send_bytes(b"d")
+        deliver(encoded)
     except BOUNDARY_ERRORS as exc:
         # Dispatch may already have written: preserve uncertainty without waiting
         # out the deadline or inviting a duplicate write. Never expose raw errors.
@@ -960,15 +950,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
                     }
                 supervisor.check()
     except _WorkerResourceError as exc:
-        outcome = "unknown" if armed else "not_started"
-        resource_error = _worker_failure(
-            exc.code,
-            outcome=outcome,
-            execution_status=outcome,
-            reconciliation_required=armed,
-            memory_limit_bytes=exc.limit_bytes,
-            observed_rss_bytes=exc.rss_bytes,
-        )
+        resource_error = (exc.code, exc.limit_bytes, exc.rss_bytes)
     except (OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).warning("tool worker boundary failed: %s", type(exc).__name__)
     finally:
@@ -983,15 +965,10 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         clean = _finish_cleanup(executor, folder, supervisor.clean)
     if result:
         record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
-    status = worker_disposition(clean, early_exit, resource_error is not None, bool(result), armed)
-    if status == "resource":
-        return cast(dict[str, Any], resource_error)
-    if status == "receipt":
+    failure = worker_interruption(clean, early_exit, armed, bool(result), resource_error)
+    if failure is None:
         return _accept_result(result, deadline)
-    if status == "tool_worker_not_started":
-        return _worker_failure(status)
-    failure = {"outcome": "unknown", "error_code": status, "retryable": False}
-    if status != "tool_worker_exited":
+    if resource_error is not None or failure["error_code"] != "tool_worker_exited":
         return failure
     if elt_claim is not None and clean:
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
