@@ -29,6 +29,7 @@ from xcagi_core import (
     employee_flag,
 )
 
+from app.application.employee_runtime import scheduler_discovery, scheduler_execution
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,8 @@ DAILY_WEEKDAYS = (1, 2, 3, 4, 5, 6, 7)
 @lru_cache(maxsize=128)
 def _date_offsets(ordinal, weekdays, monthdays, direction):
     # Only civil offsets can be shared. Re-resolve timezone, clock and consent on every tick.
-    return tuple(employee_cron_dates(ordinal, weekdays, monthdays, direction))
+    offsets = employee_cron_dates(ordinal, weekdays, monthdays, direction)
+    return tuple(timedelta(days=days) for days in offsets)
 
 
 def _calendar_slot(
@@ -87,11 +89,12 @@ def _calendar_slot(
     # Weekly calendars repeat every seven days (ordinal 1 is Monday).
     start = now.toordinal() if monthdays else now.isoweekday()
     for offset in _date_offsets(start, tuple(weekdays), tuple(monthdays), direction or 1):
-        day = now + timedelta(days=offset) if offset else now
-        slot = _initial_daily_run(day, hour, minute)
-        if monthdays and slot.date() != day.date():
+        day = now + offset if offset else now
+        candidate = _daily_instant(day, hour, minute)
+        if direction and (candidate > instant) != (direction > 0):
             continue
-        if not direction or (slot.astimezone(UTC) > instant) == (direction > 0):
+        slot = candidate.astimezone(now.tzinfo)
+        if not monthdays or slot.date() == day.date():
             return slot
     raise ValueError("employee cron has no enabled calendar slot")
 
@@ -101,10 +104,14 @@ _next_daily_run = partial(_calendar_slot, direction=1)
 _latest_daily_run = partial(_calendar_slot, direction=-1)
 
 
-def _initial_daily_run(now: datetime, hour: int, minute: int) -> datetime:
+def _daily_instant(now: datetime, hour: int, minute: int) -> datetime:
     """Use the first occurrence of an ambiguous time and shift gaps forward."""
     local = now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
-    return local.astimezone(UTC).astimezone(now.tzinfo)
+    return local.astimezone(UTC)
+
+
+def _initial_daily_run(now: datetime, hour: int, minute: int) -> datetime:
+    return _daily_instant(now, hour, minute).astimezone(now.tzinfo)
 
 
 def _manual_daily_slot(job: EmployeeCronJob, now: datetime) -> datetime:
@@ -200,7 +207,7 @@ class EmployeeCronJob:
         if not self.monthdays:
             return local.isoweekday() in self.weekdays
         return local.day in self.monthdays and (
-            _initial_daily_run(local, self.hour, self.minute).astimezone(UTC)
+            _daily_instant(local, self.hour, self.minute)
             == slot.astimezone(UTC)
         )
 
@@ -263,30 +270,15 @@ _last_error = ""
 _alert_hook: AlertHook | None = None
 
 
-from app.application.employee_runtime.scheduler_discovery import (
-    _configured_jobs as _configured_jobs,
-)
-from app.application.employee_runtime.scheduler_discovery import (
-    _discover_manifest_jobs as _discover_manifest_jobs,
-)
-from app.application.employee_runtime.scheduler_discovery import (
-    _employees_root as _employees_root,
-)
-from app.application.employee_runtime.scheduler_discovery import (
-    _job_from_manifest as _job_from_manifest,
-)
-from app.application.employee_runtime.scheduler_discovery import (
-    _parse_manifest_schedule as _parse_manifest_schedule,
-)
-from app.application.employee_runtime.scheduler_execution import (
-    _apply_job_outcome as _apply_job_outcome,
-)
-from app.application.employee_runtime.scheduler_execution import (
-    _execute_job_task as _execute_job_task,
-)
-from app.application.employee_runtime.scheduler_execution import (
-    run_employee_cron_job as run_employee_cron_job,
-)
+# Existing host integrations bind discovery and execution through this facade.
+_configured_jobs = scheduler_discovery._configured_jobs
+_discover_manifest_jobs = scheduler_discovery._discover_manifest_jobs
+_employees_root = scheduler_discovery._employees_root
+_job_from_manifest = scheduler_discovery._job_from_manifest
+_parse_manifest_schedule = scheduler_discovery._parse_manifest_schedule
+_apply_job_outcome = scheduler_execution._apply_job_outcome
+_execute_job_task = scheduler_execution._execute_job_task
+run_employee_cron_job = scheduler_execution.run_employee_cron_job
 
 
 def refresh_employee_scheduler_jobs() -> dict[str, Any]:
