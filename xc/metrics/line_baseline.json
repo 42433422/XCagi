@@ -1,5 +1,5 @@
 {
-  "lines": 3159238,
+  "lines": 3159237,
   "updated": "2026-12-29",
-  "note": "Consolidate employee projections and platform billing validation"
+  "note": "Reuse the verified delivery mapping and public call fields"
 }
