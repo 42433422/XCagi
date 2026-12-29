@@ -1,5 +1,5 @@
 {
-  "lines": 3159627,
+  "lines": 3159619,
   "updated": "2026-12-29",
-  "note": "Consolidate employee cron and task control in Rust"
+  "note": "Reuse employee calendar offsets and scheduler bindings"
 }
