@@ -1,5 +1,5 @@
 {
-  "lines": 3159603,
+  "lines": 3159581,
   "updated": "2026-12-29",
-  "note": "Unify task authority, receipts, learning lineage and employee handoff policy in Rust"
+  "note": "Shared worker and approval receipts, employee pack discovery and schedule validation"
 }
