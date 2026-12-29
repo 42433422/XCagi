@@ -7,6 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from xcagi_core import memory_adjust_patterns
+
 from app.application.user_memory.protocols import JsonObject, MemoryAccess, memory_transaction
 from app.domain.user_memory.analysis import feedback_stats
 from app.domain.user_memory.records import FeedbackRecord, UserMemory
@@ -77,26 +79,10 @@ class FeedbackMemory:
         feedback: str,
     ) -> None:
         """调整模式权重"""
-        weight_delta = 0.0
-        target_intent = recognized_intent
-        if feedback == "confirmed":
-            weight_delta = 0.1
-        elif feedback == "negated":
-            weight_delta = -0.15
-        elif feedback == "corrected" and corrected_intent:
-            target_intent = corrected_intent
-            if self.ports.corrected_policy == "legacy_penalty":
-                weight_delta = -0.1
-            else:
-                for action in memory.frequent_actions:
-                    if action.get("intent") == recognized_intent:
-                        new_confidence = action.get("confidence", 0.5) - 0.1
-                        action["confidence"] = max(0.1, min(0.99, new_confidence))
-                weight_delta = 0.1
-        for action in memory.frequent_actions:
-            if action.get("intent") == target_intent:
-                new_confidence = action.get("confidence", 0.5) + weight_delta
-                action["confidence"] = max(0.1, min(0.99, new_confidence))
+        memory_adjust_patterns(
+            memory.frequent_actions, recognized_intent, corrected_intent, feedback,
+            self.ports.corrected_policy == "legacy_penalty",
+        )
 
     def get_feedback_stats(self, user_id: str) -> dict[str, Any]:
         """获取反馈统计"""

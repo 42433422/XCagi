@@ -4,6 +4,8 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
+from xcagi_core import memory_transitions
+
 from app.domain.user_memory.records import UserMemory
 
 
@@ -55,22 +57,10 @@ def feedback_stats(memory: UserMemory | None) -> dict[str, Any]:
 
 
 def analyze_action_sequence(memory: UserMemory) -> list[dict[str, Any]]:
-    sequences: dict[str, dict[str, Any]] = defaultdict(lambda: {"count": 0})
     contexts = chronological_contexts(memory.historical_contexts)
-    for index in range(len(contexts) - 1):
-        current = contexts[index]
-        next_context = contexts[index + 1]
-        sequence_key = f"{current.get('intent')}->{next_context.get('intent')}"
-        sequences[sequence_key]["count"] += 1
-
     return [
-        {
-            "actions": sequence_key.split("->"),
-            "confidence": min(0.95, stats["count"] * 0.15),
-            "count": stats["count"],
-        }
-        for sequence_key, stats in sequences.items()
-        if stats["count"] >= 2
+        {"actions": actions, "confidence": confidence, "count": count}
+        for actions, confidence, count in memory_transitions([f"{c.get('intent')}" for c in contexts])
     ]
 
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from xcagi_core import is_recallable_memory as is_recallable_memory
-from xcagi_core import memory_position
+from xcagi_core import memory_position, memory_source_review
 
 from app.domain.user_memory.records import UserMemory
 
@@ -59,55 +59,20 @@ class MemoryPolicy:
     def govern_candidate(
         self, *, source: str, confidence: float, evidence: list[dict[str, Any]] | None
     ) -> dict[str, Any]:
-        normalized_source = str(source or "agent_observation").strip().lower()
-        normalized_source = normalized_source.replace(" ", "_")[:80] or "agent_observation"
-        flags: list[str] = []
-        source_policy = "requires_confirmation"
-        source_trust = "observed"
+        normalized = str(source or "agent_observation").strip().lower().replace(" ", "_")[:80]
         try:
-            effective_confidence = max(0.0, min(1.0, float(confidence)))
+            score: float | None = float(confidence)
         except (TypeError, ValueError):
-            effective_confidence = 0.5
-            flags.append("invalid_confidence_defaulted")
-        evidence_items = [
-            dict(item) for item in list(evidence or []) if isinstance(item, dict) and item
-        ][:10]
-        evidence_required = False
-        if normalized_source in self.ports.blocked_sources():
-            source_policy = "blocked"
-            source_trust = "blocked"
-            flags.append("blocked_source")
-            effective_confidence = min(effective_confidence, 0.0)
-        elif normalized_source in self.ports.trusted_sources():
-            source_policy = "trusted_pending"
-            source_trust = "trusted_user"
-        elif normalized_source in self.ports.observed_sources():
-            source_policy = "observed_pending"
-            source_trust = "observed"
-            evidence_required = True
-        else:
-            source_policy = "needs_evidence"
-            source_trust = "unverified"
-            evidence_required = True
-            flags.append("unknown_source")
-        if evidence_required and (not evidence_items):
-            flags.append("missing_evidence")
-            effective_confidence = min(effective_confidence, 0.35)
-        return {
-            "source": normalized_source,
-            "source_policy": source_policy,
-            "source_trust": source_trust,
-            "source_evidence_required": evidence_required,
-            "requires_user_confirmation": True,
-            "auto_confirm_allowed": False,
-            "eligible_for_planner": False,
-            "governance_flags": flags,
-            "confidence": effective_confidence,
-            "evidence": evidence_items,
-        }
+            score = None
+        items = [dict(item) for item in list(evidence or []) if isinstance(item, dict) and item]
+        result: dict[str, Any] = memory_source_review(self.ports, normalized or "agent_observation", items[:10], score)
+        return result
 
     def find_record(self, memory: UserMemory, memory_id: str) -> tuple[int, dict[str, Any] | None]:
-        return memory_position(memory.memory_v2_records, str(memory_id or ""), False)
+        position: tuple[int, dict[str, Any] | None] = memory_position(
+            memory.memory_v2_records, str(memory_id or ""), False
+        )
+        return position
 
 
 def is_scoped_memory_owner(user_id: str) -> bool:

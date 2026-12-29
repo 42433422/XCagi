@@ -24,11 +24,12 @@ from dataclasses import fields as fields
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec, Protocol, Self, TypeVar, cast
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar
 
 from app.application.user_memory.candidates import CandidateMemory, CandidatePorts
 from app.application.user_memory.composition import (
     MemoryOperations,
+    MemorySingleton,
     create_memory_repository,
     memory_operation,
     resolve_memory_path,
@@ -125,17 +126,8 @@ def configured_memory_path() -> Path:
     return resolve_memory_path(MEMORY_DIR, JSON_MEMORY_PATH)
 
 
-class UserMemoryStore:
+class UserMemoryStore(MemorySingleton):
     """Legacy singleton facade over the replaceable memory-store port."""
-
-    _instance: UserMemoryStore | None = None
-    _initialized: bool
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cast(Self, cls._instance)
 
     def __init__(
         self, storage_type: str = "json", *, repository: MemoryStore | None = None
@@ -170,18 +162,8 @@ class UserMemoryStore:
         return getattr(object.__getattribute__(self, "_repository"), name)
 
 
-class UserMemoryService(MemoryOperations, NeuroEventPublisherMixin):
+class UserMemoryService(MemorySingleton, MemoryOperations, NeuroEventPublisherMixin):
     """Stable user-memory API assembled from independently usable components."""
-
-    _instance: UserMemoryService | None = None
-    _initialized: bool
-    _store: MemoryStore
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cast(Self, cls._instance)
 
     def __init__(self, storage_type: str = "json") -> None:
         if getattr(self, "_initialized", False):

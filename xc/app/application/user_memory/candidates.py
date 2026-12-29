@@ -41,6 +41,18 @@ def _advance_revision(record: JsonObject, updated: JsonObject, *, action: str, a
     ]
 
 
+def _activate_capture(record: JsonObject, scope: str, policy: str, now: str) -> None:
+    record.update(
+        status="active",
+        source_policy="personal_auto_saved" if scope == "user" else "capture_auto_reviewed",
+        auto_review_policy=policy,
+        auto_confirm_allowed=True,
+        requires_user_confirmation=False,
+        eligible_for_planner=True,
+        auto_saved_at=now,
+    )
+
+
 def _conflict_response(conflicts: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "success": False,
@@ -93,6 +105,7 @@ class CandidateMemory:
         if invalid is not None:
             return invalid
         governance = self.ports.govern(source=source, confidence=confidence, evidence=evidence)
+        proposed = {"memory_type": normalized_type, "key": normalized_key, "value": value}
         personal = user_id.startswith("personal-memory:v1:")
         expected_scope = "user" if personal else "tenant" if user_id.startswith("enterprise-memory:v1:") else ""
         observed = governance["source"] == "chat_trace" and governance["source_policy"] == "observed_pending"
@@ -112,17 +125,10 @@ class CandidateMemory:
 
             # Recheck the actual canonical value at the authority boundary;
             # the caller's review flag alone is not sufficient to activate it.
-            proposed = {
-                "memory_type": normalized_type,
-                "key": normalized_key,
-                "value": value,
-            }
+            expected = {**proposed, "confidence": governance["confidence"]}
             reviewed_capture = any(
-                review_explicit_capture(
-                    proposed, str(item.get("user_excerpt") or ""), expected_scope
-                )
-                == {**proposed, "confidence": governance["confidence"]}
-                for item in turns
+                review_explicit_capture(proposed, str(turn.get("user_excerpt") or ""), expected_scope) == expected
+                for turn in turns
             )
         activate = (activate_personal_capture and personal_capture) or reviewed_capture
         memory = self.access.get_memory(user_id) or self.access.new_memory(user_id)
@@ -133,7 +139,7 @@ class CandidateMemory:
         )
         if conflict:
             index, reason = conflict
-            result = {"success": True, "created": False}
+            result: JsonObject = {"success": True, "created": False}
             if reason == "existing":
                 result["candidate"] = dict(memory.memory_v2_records[index])
             return result
@@ -172,9 +178,7 @@ class CandidateMemory:
         candidate = {
             **governance,
             "memory_id": f"mem_{self.ports.new_id()}",
-            "memory_type": normalized_type,
-            "key": normalized_key,
-            "value": value,
+            **proposed,
             "status": "rejected" if governance["source_policy"] == "blocked" else "pending",
             "fingerprint": fingerprint,
             "created_at": now,
@@ -202,17 +206,8 @@ class CandidateMemory:
             candidate["governance_flags"].append("auto_review_conflicting_key")
             activate = False
         if activate:
-            candidate.update(
-                status="active",
-                source_policy=(
-                    "personal_auto_saved" if expected_scope == "user" else "capture_auto_reviewed"
-                ),
-                auto_review_policy="direct_assertion_v1" if reviewed_capture else "legacy_personal",
-                auto_confirm_allowed=True,
-                requires_user_confirmation=False,
-                eligible_for_planner=True,
-                auto_saved_at=now,
-            )
+            policy = "direct_assertion_v1" if reviewed_capture else "legacy_personal"
+            _activate_capture(candidate, expected_scope, policy, now)
             sync_preference_projection(memory, {}, candidate, now)
         memory.memory_v2_records.insert(0, candidate)
         self.access.save_memory(user_id, memory)
@@ -226,18 +221,25 @@ class CandidateMemory:
             result["memory"] = candidate
         return result
 
-    @project_after_commit
-    @memory_transaction
-    def confirm(
-        self, user_id: str, memory_id: str, *, correction: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        """确认候选记忆，确认后才进入 active 状态并可被 planner 使用。"""
+    def _locate(self, user_id: str, memory_id: str) -> tuple[UserMemory, int, JsonObject] | JsonObject:
         memory = self.access.get_memory(user_id)
         if memory is None:
             return {"success": False, "message": "用户记忆不存在"}
         idx, record = self.ports.find_record(memory, memory_id)
         if record is None:
             return {"success": False, "message": "记忆不存在"}
+        return memory, idx, record
+
+    @project_after_commit
+    @memory_transaction
+    def confirm(
+        self, user_id: str, memory_id: str, *, correction: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """确认候选记忆，确认后才进入 active 状态并可被 planner 使用。"""
+        located = self._locate(user_id, memory_id)
+        if isinstance(located, dict):
+            return located
+        memory, idx, record = located
         if record.get("status") == "deleted":
             return {"success": False, "message": "记忆已删除"}
         if record.get("status") == "rejected":
@@ -350,14 +352,8 @@ class CandidateMemory:
             return pending("conflicting_relation")
         now = self.access.now()
         updated.pop("conflict_review", None)
+        _activate_capture(updated, scope, "historical_direct_assertion_v1", now)
         updated.update(
-            status="active",
-            source_policy="personal_auto_saved" if scope == "user" else "capture_auto_reviewed",
-            auto_review_policy="historical_direct_assertion_v1",
-            auto_confirm_allowed=True,
-            requires_user_confirmation=False,
-            eligible_for_planner=True,
-            auto_saved_at=now,
             confirmed_at=now,
             updated_at=now,
             auto_review_receipt={
@@ -385,12 +381,10 @@ class CandidateMemory:
         self, user_id: str, memory_id: str, status: str, *, reason: str = ""
     ) -> dict[str, Any]:
         normalized_status = self.ports.normalize_status(status)
-        memory = self.access.get_memory(user_id)
-        if memory is None:
-            return {"success": False, "message": "用户记忆不存在"}
-        idx, record = self.ports.find_record(memory, memory_id)
-        if record is None:
-            return {"success": False, "message": "记忆不存在"}
+        located = self._locate(user_id, memory_id)
+        if isinstance(located, dict):
+            return located
+        memory, idx, record = located
         if record.get("status") == normalized_status:
             return {"success": True, "memory": dict(record)}
         if record.get("status") == "deleted":
@@ -418,12 +412,10 @@ class CandidateMemory:
         reason: str = "",
     ) -> dict[str, Any]:
         """纠正 active/pending 记忆，保留同一个 memory_id 便于审计。"""
-        memory = self.access.get_memory(user_id)
-        if memory is None:
-            return {"success": False, "message": "用户记忆不存在"}
-        idx, record = self.ports.find_record(memory, memory_id)
-        if record is None:
-            return {"success": False, "message": "记忆不存在"}
+        located = self._locate(user_id, memory_id)
+        if isinstance(located, dict):
+            return located
+        memory, idx, record = located
         if record.get("status") == "deleted":
             return {"success": False, "message": "记忆已删除"}
         if record.get("status") not in {"active", "pending"}:

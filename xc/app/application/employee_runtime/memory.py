@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.messages import trim_messages
-from xcagi_core import employee_memory_matches
+from xcagi_core import employee_memory_matches, memory_authority_hits
 
 from app.domain.conversation.message_visibility import EMPLOYEE_MEMORY_SOURCE, is_employee_memory
 from app.domain.employee.memory_scope import MemoryScope, has_employee_run_source
@@ -180,33 +180,19 @@ class EmployeeMemoryManager:
             for row in get_user_memory_service().list_memories(owner)
             if row.get("memory_id")
         }
-        accepted = []
-        for hit in candidates:
-            meta = hit.get("metadata") if isinstance(hit, dict) else None
-            if not isinstance(meta, dict) or meta.get("source_owner_id") != owner:
-                continue
-            record = current.get(str(meta.get("source_memory_id") or ""))
-            revision = meta.get("source_revision")
-            if record is None or type(revision) is not int or revision != record.get("revision"):
-                continue
+
+        def observe(owner: str, record: dict[str, Any]) -> dict[str, Any] | None:
             observation = employee_observation_metadata(owner, record)
-            if observation is None or not self._meta_matches_employee(
+            if observation is not None and self._meta_matches_employee(
                 observation, user_id=user_id, allow_shared=True
             ):
-                continue
-            statement = memory_statement(record)
-            metadata = {
-                **observation,
-                "source_owner_id": owner,
-                "source_memory_id": record["memory_id"],
-                "source_revision": record["revision"],
-                "status": record["status"],
-                "eligible_for_planner": False,
-            }
-            accepted.append(
-                dict(hit, content=statement, text=statement, memory=statement, metadata=metadata)
-            )
-        return accepted
+                return observation
+            return None
+
+        hits: list[dict[str, Any]] = memory_authority_hits(
+            owner, candidates, current, memory_statement, employee=observe
+        )
+        return hits
 
     def _recall_long_term(
         self, task: str, *, user_id: Any, top_k: int

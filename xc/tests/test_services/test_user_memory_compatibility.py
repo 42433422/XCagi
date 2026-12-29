@@ -246,6 +246,31 @@ def test_corrected_feedback_preserves_each_entry_points_policy(shared_path: Path
     assert current_weights == pytest.approx({"recognized": 0.4, "corrected": 0.6})
 
 
+def test_same_intent_correction_clamps_each_step(shared_path: Path) -> None:
+    for module, expected in ((canonical, 0.2), (legacy, 0.1)):
+        owner = module.__name__
+        service = module.UserMemoryService()
+        service.record_action(owner, "ship", {})
+        for _ in range(3):
+            service.add_feedback(owner, "", "ship", "negated")
+        service.add_feedback(owner, "", "ship", "corrected", "ship")
+        assert service.get_recent_actions(owner)[0]["confidence"] == pytest.approx(expected)
+
+
+def test_pattern_identity_and_first_tied_result(shared_path: Path) -> None:
+    import hashlib
+
+    service = canonical.UserMemoryService()
+    for unit in ("甲", "乙"):
+        slots = {"product_name": "单", "unit_name": unit, "quantity": 1, "model_number": 0}
+        service.record_action("alice", "ship", slots)
+    match = service.get_similar_pattern("alice", "ship", {"quantity": "1"})
+    assert match is not None and match["slots"]["unit_name"] == "乙"
+    material = "ship|unit_name=乙|product_name=单".encode()
+    assert match["pattern"] == hashlib.sha256(material).hexdigest()[:16]
+    assert match["match_score"] == 1.0
+
+
 def test_legacy_clock_limits_and_value_factories_are_late_bound(
     shared_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

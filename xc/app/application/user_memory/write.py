@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, Protocol
 
 MAX_MEMORY_CHARS = 500
@@ -11,31 +10,7 @@ MAX_MEMORY_CHARS = 500
 _END_PARTICLES = frozenset("呢吧啊哦嘛呀哈啦喔噢呐咯")
 
 # 全角标点/空格转半角，保证相似文本归一结果一致。
-_FULLWIDTH_TABLE = str.maketrans(
-    {
-        "，": ",",
-        "。": ".",
-        "！": "!",
-        "？": "?",
-        "；": ";",
-        "：": ":",
-        "、": ",",
-        "（": "(",
-        "）": ")",
-        "【": "[",
-        "】": "]",
-        "「": '"',
-        "」": '"',
-        "『": "'",
-        "』": "'",
-        "“": '"',
-        "”": '"',
-        "‘": "'",
-        "’": "'",
-        "～": "~",
-        "　": " ",
-    }
-)
+_FULLWIDTH_TABLE = str.maketrans('，。！？；：、（）【】「」『』“”‘’～\u3000', ',.!?;:,()[]""\'\'""\'\'~ ')
 _TRAILING_PUNCT = " ,;:.!?~"
 
 
@@ -49,18 +24,10 @@ class MemoryFactsStore(Protocol):
 
 def normalize_memory_text(text: str) -> str:
     """归一化记忆文本：全角标点转半角、合并连续空白、去掉结尾语气词。"""
-    normalized = str(text or "").translate(_FULLWIDTH_TABLE)
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    while normalized:
-        stripped = normalized.rstrip(_TRAILING_PUNCT)
-        if stripped != normalized:
-            normalized = stripped
-            continue
-        if stripped[-1:] in _END_PARTICLES and len(stripped) > 1:
-            normalized = stripped[:-1].rstrip(_TRAILING_PUNCT)
-            continue
-        normalized = stripped
-        break
+    translated = str(text or "").translate(_FULLWIDTH_TABLE)
+    normalized = " ".join(translated.split()).rstrip(_TRAILING_PUNCT)
+    while len(normalized) > 1 and normalized[-1] in _END_PARTICLES:
+        normalized = normalized[:-1].rstrip(_TRAILING_PUNCT)
     return normalized
 
 

@@ -7,8 +7,8 @@ use crate::{
 
 mod control;
 mod requests;
-pub use requests::{queue_worker_turn, runtime_request_key};
 pub use control::*;
+pub use requests::{queue_worker_turn, runtime_request_key};
 
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";
 pub const METHODS: [&str; 4] = [

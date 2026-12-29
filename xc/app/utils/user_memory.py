@@ -14,9 +14,9 @@ import os
 import sys
 from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import Any
 
-from app.application.user_memory.composition import MemoryOperations
+from app.application.user_memory.composition import MemoryOperations, MemorySingleton
 from app.domain.user_memory.analysis import analyze_action_sequence as analyze_action_sequence
 from app.domain.user_memory.analysis import feedback_stats as feedback_stats
 from app.domain.user_memory.analysis import habit_suggestions as habit_suggestions
@@ -27,9 +27,6 @@ from app.domain.user_memory.models import FeedbackRecord as FeedbackRecord
 from app.domain.user_memory.models import UserMemory as UserMemory
 from app.domain.user_memory.records import UserMemory as MemoryRecord
 from app.utils.operational_errors import RECOVERABLE_ERRORS as RECOVERABLE_ERRORS
-
-if TYPE_CHECKING:
-    from app.application.user_memory.protocols import MemoryStore
 
 logger = logging.getLogger(__name__)
 
@@ -42,17 +39,8 @@ MAX_FREQUENT_ACTIONS = 20
 MAX_CONTEXT_SUMMARIES = 10
 
 
-class UserMemoryStore:
+class UserMemoryStore(MemorySingleton):
     """Preserve the legacy store API while owning one snapshot repository."""
-
-    _instance: UserMemoryStore | None = None
-    _initialized: bool
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cast(Self, cls._instance)
 
     def __init__(self, storage_type: str = "json") -> None:
         if getattr(self, "_initialized", False):
@@ -108,18 +96,8 @@ class UserMemoryStore:
         return any(self._cache_dirty.values())
 
 
-class UserMemoryService(MemoryOperations):
+class UserMemoryService(MemorySingleton, MemoryOperations):
     """Legacy preference, action and feedback API with explicit component ports."""
-
-    _instance: UserMemoryService | None = None
-    _initialized: bool
-    _store: MemoryStore
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cast(Self, cls._instance)
 
     def __init__(self, storage_type: str = "json") -> None:
         if getattr(self, "_initialized", False):

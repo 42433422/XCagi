@@ -4,6 +4,57 @@ use crate::context::View;
 use indexmap::IndexMap;
 use std::hash::Hash;
 
+/// Like Codex stage-1 admission, resolve the live source allowlist before use.
+/// XCAGI keeps even trusted evidence pending until separately authorized.
+pub struct SourceReview {
+    pub policy: &'static str,
+    pub trust: &'static str,
+    pub evidence_required: bool,
+    pub flags: Vec<&'static str>,
+    pub confidence: f64,
+}
+
+pub fn review_source<E>(
+    contains: impl Fn(&'static str) -> Result<bool, E>,
+    has_evidence: bool,
+    confidence: Option<f64>,
+) -> Result<SourceReview, E> {
+    let mut flags = Vec::new();
+    let mut confidence = match confidence {
+        // Preserve max(0, min(1, n)) for NaN and signed zero.
+        Some(n) if n.is_nan() => 1.,
+        Some(n) if n > 0. => n.min(1.),
+        Some(_) => 0.,
+        None => {
+            flags.push("invalid_confidence_defaulted");
+            0.5
+        }
+    };
+    let (policy, trust, evidence_required) = if contains("blocked_sources")? {
+        flags.push("blocked_source");
+        confidence = 0.;
+        ("blocked", "blocked", false)
+    } else if contains("trusted_sources")? {
+        ("trusted_pending", "trusted_user", false)
+    } else if contains("observed_sources")? {
+        ("observed_pending", "observed", true)
+    } else {
+        flags.push("unknown_source");
+        ("needs_evidence", "unverified", true)
+    };
+    if evidence_required && !has_evidence {
+        flags.push("missing_evidence");
+        confidence = confidence.min(0.35);
+    }
+    Ok(SourceReview {
+        policy,
+        trust,
+        evidence_required,
+        flags,
+        confidence,
+    })
+}
+
 pub struct Family<R> {
     pub failed: bool,
     pending: bool,
@@ -147,6 +198,25 @@ mod python {
     use pyo3::{intern, prelude::*};
     type Value<'py> = Bound<'py, PyAny>;
     type Dict<'py> = Bound<'py, PyDict>;
+
+    #[pyfunction]
+    fn memory_source_review<'p>(
+        ports: &Value<'p>,
+        source: &Value<'p>,
+        evidence: &Bound<'p, PyList>,
+        confidence: Option<f64>,
+    ) -> PyResult<Dict<'p>> {
+        let review = super::review_source(
+            |group| ports.getattr(group)?.call0()?.contains(source),
+            !evidence.is_empty(),
+            confidence,
+        )?;
+        Ok(object!(ports.py();
+            source:source, source_policy:review.policy, source_trust:review.trust,
+            source_evidence_required:review.evidence_required, requires_user_confirmation:true,
+            auto_confirm_allowed:false, eligible_for_planner:false, governance_flags:review.flags,
+            confidence:review.confidence, evidence:evidence))
+    }
 
     #[pyfunction]
     fn recovery_score<'py>(
@@ -356,6 +426,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(memory_source_review, m)?)?;
         m.add_function(wrap_pyfunction!(recovery_evidence, m)?)?;
         m.add_function(wrap_pyfunction!(recovery_decision, m)?)?;
         m.add_function(wrap_pyfunction!(recovery_score, m)?)?;

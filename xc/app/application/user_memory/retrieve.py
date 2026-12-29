@@ -7,7 +7,7 @@ from datetime import datetime
 from operator import itemgetter
 from typing import Any
 
-from xcagi_core import exact_matches, rank_recall, relation_score
+from xcagi_core import exact_matches, memory_authority_hits, rank_recall, relation_score
 
 from app.application.ai_feature_isolation import (
     allows_channel,
@@ -127,57 +127,10 @@ def filter_recalled_memories(
     current = {
         key: row for key, row in current.items() if allows_memory_source(row, user_id, channel)
     }
-    accepted: list[dict[str, Any]] = []
-    for hit in hits:
-        metadata = hit.get("metadata") if isinstance(hit, dict) else None
-        if not isinstance(metadata, dict) or metadata.get("source_owner_id") != user_id:
-            continue
-        source_id = str(metadata.get("source_memory_id") or "")
-        record = current.get(source_id)
-        if record is None or not allows_channel(metadata, channel):
-            continue
-        revision = metadata.get("source_revision")
-        if type(revision) is not int:
-            continue
-        if revision <= 0 or revision != int(record.get("revision") or 1):
-            continue
-        path = metadata.get("relation_path")
-        checked_path: list[dict[str, Any]] = []
-        if path:
-            if not isinstance(path, list) or len(path) > 3:
-                continue
-            for step in path:
-                if not isinstance(step, dict):
-                    break
-                step_id = str(step.get("memory_id") or "")
-                previous = current.get(step_id)
-                if (
-                    previous is None
-                    or step.get("scope") != "owner"
-                    or type(step.get("revision")) is not int
-                    or step.get("revision") != previous.get("revision")
-                ):
-                    break
-                checked_path.append({**step, "statement": memory_statement(previous)})
-            if len(checked_path) != len(path) or checked_path[-1]["memory_id"] != source_id:
-                continue
-        text = memory_statement(record)
-        accepted.append(
-            {
-                **hit,
-                "content": text,
-                "memory": text,
-                "text": text,
-                "metadata": {
-                    **metadata,
-                    "status": "active",
-                    "eligible_for_planner": True,
-                    "source_policy": record.get("source_policy"),
-                    **({"relation_path": checked_path} if checked_path else {}),
-                },
-            }
-        )
-    return accepted
+    result: list[dict[str, Any]] = memory_authority_hits(
+        user_id, hits, current, memory_statement, admit=lambda meta: allows_channel(meta, channel)
+    )
+    return result
 
 
 def recall_authoritative_memories(
@@ -185,7 +138,8 @@ def recall_authoritative_memories(
 ) -> list[dict[str, Any]]:
     """Direct and graph candidates share a snapshot and a final authority recheck."""
     hits = _recall(user_id, query, direct=True)
-    direct, related = [], []
+    direct: list[dict[str, Any]] = []
+    related: list[dict[str, Any]] = []
     for hit in hits:
         (related if hit["metadata"].get("relation_path") else direct).append(hit)
     return merge_relation_hits(direct, related, limit=limit, min_score=min_score)

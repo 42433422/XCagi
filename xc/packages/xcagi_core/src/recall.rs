@@ -102,8 +102,13 @@ pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
     use super::{Check, Recall};
-    use crate::verification::{flag, Row};
-    use pyo3::{intern, prelude::*, types::PyDict};
+    use crate::memory_graph::key;
+    use crate::verification::{child, flag, Row};
+    use pyo3::{
+        intern,
+        prelude::*,
+        types::{PyDict, PyInt, PyList},
+    };
     type Value<'py> = Bound<'py, PyAny>;
 
     fn rows<'py>(records: &Value<'py>) -> PyResult<impl Iterator<Item = PyResult<Row<'py>>>> {
@@ -175,13 +180,10 @@ mod python {
         exact: bool,
     ) -> PyResult<(isize, Option<Row<'py>>)> {
         let found = super::position(rows(records)?, |row| {
-            let raw = dict_field!(row, "memory_id");
             if exact {
-                raw.eq(id)
-            } else if raw.is_truthy()? {
-                raw.str()?.as_any().eq(id)
+                dict_field!(row, "memory_id").eq(id)
             } else {
-                id.eq("")
+                key(row, intern!(row.py(), "memory_id"))?.as_any().eq(id)
             }
         })?;
         Ok(found.map_or((-1, None), |(i, row)| (i as isize, Some(row))))
@@ -210,9 +212,124 @@ mod python {
         super::memory_records(rows, matches)
     }
 
+    // Indexed text and path statements are never evidence. Rehydrate every hop
+    // from one authorized snapshot; employee summaries are never planner facts.
+    #[pyfunction(signature=(owner, hits, current, statement, *, employee=None, admit=None))]
+    fn memory_authority_hits<'py>(
+        owner: &Value<'py>,
+        hits: &Value<'py>,
+        current: &Row<'py>,
+        statement: &Value<'py>,
+        employee: Option<&Value<'py>>,
+        admit: Option<&Value<'py>>,
+    ) -> PyResult<Vec<Row<'py>>> {
+        let py = owner.py();
+        let mut result = vec![];
+        'hit: for hit in hits.try_iter()? {
+            let Ok(hit) = hit?.cast_into::<PyDict>() else {
+                continue;
+            };
+            let Some(meta) = child(&hit, "metadata")? else {
+                continue;
+            };
+            if dict_field!(&meta, "source_owner_id").ne(owner)? {
+                continue;
+            }
+            let id = key(&meta, intern!(py, "source_memory_id"))?;
+            let Some(record) = current.get_item(&id)? else {
+                continue;
+            };
+            let record = record.cast::<PyDict>()?;
+            let revision = dict_field!(&meta, "source_revision");
+            let expected = dict_field!(record, "revision");
+            let metadata = if let Some(observe) = employee {
+                if !revision.is_exact_instance_of::<PyInt>() || revision.ne(&expected)? {
+                    continue;
+                }
+                let observation = observe.call1((owner, record))?;
+                if observation.is_none() {
+                    continue;
+                }
+                let data = observation.cast::<PyDict>()?.copy()?;
+                data.set_item("source_owner_id", owner)?;
+                data.set_item("source_memory_id", record.as_any().get_item("memory_id")?)?;
+                data.set_item("source_revision", expected)?;
+                data.set_item("status", record.as_any().get_item("status")?)?;
+                data
+            } else {
+                let Some(allow) = admit else { continue };
+                if !allow.call1((&meta,))?.is_truthy()?
+                    || !revision.is_exact_instance_of::<PyInt>()
+                    || revision.le(0)?
+                {
+                    continue;
+                }
+                let stale = if expected.is_truthy()? {
+                    revision.ne(py.get_type::<PyInt>().call1((expected,))?)?
+                } else {
+                    revision.ne(1)?
+                };
+                if stale {
+                    continue;
+                }
+                let data = meta.copy()?;
+                let path = dict_field!(&meta, "relation_path");
+                if path.is_truthy()? {
+                    let Ok(steps) = path.cast::<PyList>() else {
+                        continue;
+                    };
+                    if !(1..=3).contains(&steps.len()) {
+                        continue;
+                    }
+                    let checked = PyList::empty(py);
+                    for step in steps {
+                        let Ok(step) = step.cast::<PyDict>() else {
+                            continue 'hit;
+                        };
+                        let mid = key(step, intern!(py, "memory_id"))?;
+                        let Some(prior) = current.get_item(mid)? else {
+                            continue 'hit;
+                        };
+                        let rev = dict_field!(step, "revision");
+                        if dict_field!(step, "scope").ne("owner")?
+                            || !rev.is_exact_instance_of::<PyInt>()
+                            || rev.ne(dict_field!(prior.cast::<PyDict>()?, "revision"))?
+                        {
+                            continue 'hit;
+                        }
+                        let entry = step.copy()?;
+                        entry.set_item("statement", statement.call1((prior,))?)?;
+                        checked.append(entry)?;
+                    }
+                    if checked
+                        .get_item(checked.len().saturating_sub(1))?
+                        .get_item("memory_id")?
+                        .ne(id)?
+                    {
+                        continue;
+                    }
+                    data.set_item("relation_path", checked)?;
+                }
+                data.set_item("status", "active")?;
+                data.set_item("source_policy", record.get_item("source_policy")?)?;
+                data
+            };
+            metadata.set_item("eligible_for_planner", employee.is_none())?;
+            let text = statement.call1((record,))?;
+            let row = hit.copy()?;
+            row.set_item("metadata", metadata)?;
+            for field in ["content", "memory", "text"] {
+                row.set_item(field, &text)?;
+            }
+            result.push(row);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(memory_candidate_conflict, m)?)?;
         m.add_function(wrap_pyfunction!(memory_position, m)?)?;
+        m.add_function(wrap_pyfunction!(memory_authority_hits, m)?)?;
         m.add_function(wrap_pyfunction!(is_recallable_memory, m)?)?;
         m.add_function(wrap_pyfunction!(memory_records, m)?)
     }

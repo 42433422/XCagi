@@ -1,6 +1,7 @@
 //! MemoryV2 lexical overlap and retrieval ranking. One query serves all active hits.
 #[cfg(feature = "python")]
 use pyo3::{
+    intern,
     prelude::*,
     types::{PyBytes, PyDict, PyList, PyString},
 };
@@ -278,4 +279,173 @@ pub fn table_batches(lengths: Vec<usize>, target: usize) -> Vec<(usize, usize)> 
         batches.push((first, lengths.len()));
     }
     batches
+}
+
+/// Group transitions in encounter order, including legacy composite intent names.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn memory_transitions(intents: Vec<String>) -> Vec<(Vec<String>, f64, usize)> {
+    let mut counts = indexmap::IndexMap::new();
+    for pair in intents.windows(2) {
+        *counts.entry(pair.join("->")).or_insert(0usize) += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .map(|(key, n)| {
+            (
+                key.split("->").map(str::to_owned).collect(),
+                (n as f64 * 0.15).min(0.95),
+                n,
+            )
+        })
+        .collect()
+}
+
+/// Reassignment must debit first, even when both intents coincide at a clamp.
+pub fn adjust_patterns<E>(
+    recognized: &str,
+    corrected: Option<&str>,
+    feedback: &str,
+    legacy: bool,
+    mut apply: impl FnMut(&str, f64) -> Result<(), E>,
+) -> Result<(), E> {
+    match (feedback, corrected.filter(|s| !s.is_empty())) {
+        ("confirmed", _) => apply(recognized, 0.1),
+        ("negated", _) => apply(recognized, -0.15),
+        ("corrected", Some(target)) if legacy => apply(target, -0.1),
+        ("corrected", Some(target)) => {
+            apply(recognized, -0.1)?;
+            apply(target, 0.1)
+        }
+        _ => apply(recognized, 0.0),
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(signature=(actions, recognized, corrected, feedback, legacy))]
+pub fn memory_adjust_patterns(
+    actions: &Bound<'_, PyList>,
+    recognized: &str,
+    corrected: Option<&str>,
+    feedback: &str,
+    legacy: bool,
+) -> PyResult<()> {
+    adjust_patterns(recognized, corrected, feedback, legacy, |intent, delta| {
+        for row in actions {
+            let action = row.cast::<PyDict>()?;
+            if dict_field!(action, "intent").eq(intent)? {
+                let key = pyo3::intern!(actions.py(), "confidence");
+                let score = action
+                    .get_item(key)?
+                    .map(|v| v.extract::<f64>())
+                    .transpose()?
+                    .unwrap_or(0.5);
+                action.set_item(
+                    key,
+                    if score.is_nan() {
+                        0.99
+                    } else {
+                        (score + delta).clamp(0.1, 0.99)
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn memory_slot_similarity(
+    left: &Bound<'_, PyDict>,
+    right: &Bound<'_, PyDict>,
+) -> PyResult<f64> {
+    if left.is_empty() && right.is_empty() {
+        return Ok(1.0);
+    }
+    let (mut matched, mut common) = (0, 0);
+    let py = left.py();
+    for key in [
+        intern!(py, "unit_name"),
+        intern!(py, "spec"),
+        intern!(py, "model_number"),
+        intern!(py, "quantity"),
+        intern!(py, "product_name"),
+    ] {
+        if let (Some(a), Some(b)) = (left.get_item(key)?, right.get_item(key)?) {
+            if a.is_truthy()? && b.is_truthy()? {
+                common += 1;
+                matched += i32::from(a.str()?.as_any().eq(b.str()?)?);
+            }
+        }
+    }
+    Ok(if common == 0 {
+        0.5
+    } else {
+        matched as f64 / common as f64
+    })
+}
+
+/// Pattern identity excludes changing quantities and specs. Match the persisted
+/// 64-bit prefix and slot order so a migration cannot split a user's history.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn memory_pattern_key(intent: &str, slots: &Bound<'_, PyDict>) -> PyResult<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(intent.as_bytes());
+    for name in ["unit_name", "product_name", "model_number"] {
+        if let Some(value) = slots.get_item(name)? {
+            if value.is_truthy()? {
+                hash.update(b"|");
+                hash.update(name.as_bytes());
+                hash.update(b"=");
+                let text = value.call_method1(intern!(slots.py(), "__format__"), ("",))?;
+                hash.update(text.cast::<PyString>()?.to_str()?.as_bytes());
+            }
+        }
+    }
+    let prefix: [u8; 8] = hash.finalize()[..8]
+        .try_into()
+        .expect("SHA256 has 32 bytes");
+    Ok(format!("{:016x}", u64::from_be_bytes(prefix)))
+}
+
+/// Preserve the first maximum and defer confidence access until it is relevant.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn memory_best_pattern<'py>(
+    actions: &Bound<'py, PyList>,
+    intent: &Bound<'py, PyAny>,
+    slots: &Bound<'py, PyDict>,
+    threshold: f64,
+    similarity: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<(Bound<'py, PyDict>, f64)>> {
+    let mut best = None;
+    let mut high = 0.0;
+    for row in actions {
+        let action = row.cast_into::<PyDict>()?;
+        if dict_field!(&action, "intent").ne(intent)? {
+            continue;
+        }
+        let prior = action
+            .get_item(intern!(actions.py(), "slots"))?
+            .unwrap_or_else(|| PyDict::new(actions.py()).into_any());
+        let mut score: f64 = match similarity {
+            Some(custom) => custom.call1((slots, prior))?.extract()?,
+            None => memory_slot_similarity(slots, prior.cast::<PyDict>()?)?,
+        };
+        if score < 0.5 {
+            score *= action
+                .get_item("confidence")?
+                .map(|v| v.extract::<f64>())
+                .transpose()?
+                .unwrap_or(0.5);
+        }
+        if score > high && score >= threshold {
+            high = score;
+            best = Some((action, high));
+        }
+    }
+    Ok(best)
 }

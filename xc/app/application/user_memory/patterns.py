@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+from xcagi_core import memory_best_pattern, memory_pattern_key, memory_slot_similarity
 
 from app.application.user_memory.protocols import JsonObject, MemoryAccess, memory_transaction
 from app.domain.user_memory.analysis import (
@@ -48,6 +49,7 @@ class PatternPorts:
     analyze_sequence: Callable[[UserMemory], list[JsonObject]]
     max_actions: Callable[[], int]
     max_contexts: Callable[[], int]
+    native_similarity: Callable[[], bool] = lambda: False
 
 
 class ActionMemory:
@@ -65,18 +67,13 @@ class ActionMemory:
         if memory is None:
             memory = self.access.new_memory(user_id)
         pattern_key = self.ports.pattern_key(intent, slots)
-        existing_pattern = None
-        pattern_idx = -1
-        for idx, action in enumerate(memory.frequent_actions):
-            if action.get("pattern") == pattern_key:
-                existing_pattern = action
-                pattern_idx = idx
-                break
+        existing_pattern = next(
+            (a for a in memory.frequent_actions if a.get("pattern") == pattern_key), None
+        )
         if existing_pattern:
             existing_pattern["frequency"] += 1
             existing_pattern["last_used"] = self.access.now()
             existing_pattern["confidence"] = min(0.99, existing_pattern["confidence"] + 0.05)
-            memory.frequent_actions[pattern_idx] = existing_pattern
         else:
             new_pattern = self.ports.action_factory(
                 pattern=pattern_key,
@@ -95,13 +92,7 @@ class ActionMemory:
 
     def make_pattern_key(self, intent: str, slots: dict[str, Any]) -> str:
         """生成模式唯一键"""
-        key_parts = [intent]
-        important_slots = ["unit_name", "product_name", "model_number"]
-        for slot_key in important_slots:
-            if slot_key in slots and slots[slot_key]:
-                key_parts.append(f"{slot_key}={slots[slot_key]}")
-        key_str = "|".join(key_parts)
-        return hashlib.sha256(key_str.encode()).hexdigest()[:16]
+        return str(memory_pattern_key(intent, slots))
 
     def save_context_summary(
         self, memory: UserMemory, intent: str, slots: dict[str, Any], message: str
@@ -136,41 +127,19 @@ class ActionMemory:
         memory = self.access.get_memory(user_id)
         if not memory:
             return None
-        best_match = None
-        best_score = 0.0
-        for action in memory.frequent_actions:
-            if action.get("intent") != intent:
-                continue
-            score = self.ports.similarity(slots, action.get("slots", {}))
-            action_confidence = action.get("confidence", 0.5)
-            if score >= 0.5:
-                combined_score = score
-            else:
-                combined_score = score * action_confidence
-            if combined_score > best_score and combined_score >= threshold:
-                best_score = combined_score
-                best_match = action
-        if best_match:
-            best_match["match_score"] = round(best_score, 3)
-        return best_match
+        best: tuple[JsonObject, float] | None = memory_best_pattern(
+            memory.frequent_actions, intent, slots, threshold,
+            None if self.ports.native_similarity() else self.ports.similarity,
+        )
+        if best is None:
+            return None
+        action, score = best
+        action["match_score"] = round(score, 3)
+        return action
 
     def calculate_similarity(self, slots1: dict[str, Any], slots2: dict[str, Any]) -> float:
         """计算槽位相似度"""
-        if not slots1 and (not slots2):
-            return 1.0
-        important_keys = ["unit_name", "spec", "model_number", "quantity", "product_name"]
-        match_count = 0
-        total_count = 0
-        for key in important_keys:
-            v1 = slots1.get(key, "") or slots1.get(key)
-            v2 = slots2.get(key, "") or slots2.get(key)
-            if v1 and v2:
-                total_count += 1
-                if str(v1) == str(v2):
-                    match_count += 1
-        if total_count == 0:
-            return 0.5
-        return match_count / total_count
+        return float(memory_slot_similarity(slots1, slots2))
 
     def get_habit_suggestions(self, user_id: str) -> list[dict[str, Any]]:
         """获取操作习惯建议"""
