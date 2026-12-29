@@ -103,6 +103,9 @@ export function executionProgressDisplayText(raw: unknown, fallback = '执行记
   const key = labelKey(value)
   const exact = HOST_TOOL_LABELS.get(key)
   if (exact) return exact
+  // Runtime diagnostics are not user-facing status text. Keep the public status
+  // neutral instead of echoing tool ids, arguments or technical JSON.
+  if (/^[\[【{]|(?:tool_id|params_json|toolCallId|node_id|mcp__|(?:调用工具|工具调用)[：:\s]*[A-Za-z][\w-]*[._][A-Za-z_][\w-]*)/i.test(value)) return executionActorLabel(fallback)
   const text = value.replace(/(?:[\w.-]+__)*\bexecute[ _-]+action\b/gi, '执行任务')
   return executionActorLabel(HAS_CHINESE.test(text) ? text : fallback)
 }

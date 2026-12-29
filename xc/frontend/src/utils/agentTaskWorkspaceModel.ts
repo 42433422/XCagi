@@ -2,6 +2,7 @@ import type { AgentArtifact, AgentRun, AgentRunEvent, AgentRunStep, AgentTaskCap
 import type { TaskItem, TaskStatus } from '@/composables/useChatPersistence'
 import { asArray, asRecord, asString } from '@/utils/typeGuards'
 import { activeRunOfSummary, runHasUncertainReceipt, taskHasUncertainReceipt } from '@/utils/agentRunExecution'
+import { projectAttachedEmployeeRuns } from '@/utils/agentRunTraceModel'
 import { taskStateDimensions, taskStatusOf } from '@/utils/taskWorkspacePresentation'
 
 export type TaskWorkspaceRun = AgentRun & { capabilities?: AgentTaskCapabilities }
@@ -192,6 +193,7 @@ export function groupAgentRunsIntoTasks(runs: TaskWorkspaceRun[], activeRunId?: 
           steps,
           toolCalls,
           agentEvents: events,
+          agentChildProgress: projectAttachedEmployeeRuns(current.run_id, current.metadata?.child_results),
           artifacts: evidence.artifacts,
           deliveryEvidence: evidence.delivery,
           artifactCount: evidence.artifact_count,

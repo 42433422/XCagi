@@ -263,7 +263,7 @@ describe('ChatMessageList', () => {
       },
     }] } })
     const chain = wrapper.get('[data-testid="chat-task-trace"]')
-    expect(chain.get('.chat-typing-indicator').text()).toContain('正在生成执行计划')
+    expect(chain.get('.chat-typing-indicator').text()).toContain('正在制定执行计划')
     expect(chain.find('[data-testid="chat-turn-trace"]').exists()).toBe(true)
     expect(chain.find('[data-testid="agent-run-trace"]').exists()).toBe(true)
     expect(chain.find('[data-testid="agent-step-chain"]').exists()).toBe(false)
@@ -498,10 +498,8 @@ describe('ChatMessageList', () => {
       },
     })
     expect(wrapper.find('.context-summary').exists()).toBe(false)
-    const chain = wrapper.get('[data-testid="chat-task-trace"]')
-    expect(chain.text()).not.toContain('dataset_rag.clear_dataset')
-    await chain.get('.message-task-trace__trigger').trigger('click')
-    expect(chain.text()).toContain('dataset_rag.clear_dataset')
+    expect(wrapper.text()).not.toContain('dataset_rag.clear_dataset')
+    expect(wrapper.find('.message-task-trace__trigger').exists()).toBe(false)
     expect(wrapper.find('.trace-panel').exists()).toBe(false)
   })
 
@@ -529,7 +527,7 @@ describe('ChatMessageList', () => {
     const wrapper = mount(ChatMessageList, { props: { ...defaultProps, messages: [{
       role: 'ai', content: '本轮回复', time: '12:00', thinkingSteps: '正在分析你的需求…',
     }] } })
-    expect(wrapper.get('.message-task-trace__activity').text()).toContain('正在分析你的需求')
+    expect(wrapper.text()).not.toContain('正在分析你的需求')
     expect(wrapper.find('.message-task-trace__trigger').exists()).toBe(false)
   })
 
@@ -541,34 +539,39 @@ describe('ChatMessageList', () => {
     expect(wrapper.text()).not.toContain('正在分析你的需求')
   })
 
-  it('keeps a long process record collapsed during streaming', async () => {
+  it('does not render private planning fragments during streaming or on expansion', () => {
     const wrapper = mount(ChatMessageList, { props: { ...defaultProps, messages: [{
       role: 'ai', content: '正文', time: '12:00', streamStatus: 'streaming',
-      thinkingSteps: Array.from({ length: 18 }, (_, index) => `步骤 ${index + 1}`).join('\n'),
+      thinkingSteps: 'Need\nContract\n步骤 18',
     }] } })
-    const trigger = wrapper.get('.message-task-trace__trigger')
-    expect(trigger.attributes('aria-expanded')).toBe('false')
-    await trigger.trigger('click')
-    expect(wrapper.get('.message-task-trace__activity').text()).toContain('步骤 18')
+    expect(wrapper.text()).not.toContain('Need')
+    expect(wrapper.text()).not.toContain('Contract')
+    expect(wrapper.text()).not.toContain('步骤 18')
+    expect(wrapper.find('.message-task-trace__trigger').exists()).toBe(false)
+    expect(wrapper.text()).toContain('正文')
   })
 
-  it('opens and closes the original blocked qualification process record', async () => {
-    const message: ChatMessage = {
+  it('shows blocked status from structured receipt rather than raw reasoning', () => {
+    const wrapper = mount(ChatMessageList, { props: { ...defaultProps, messages: [{
       role: 'ai', content: '原模型验收终态待确认。', time: '12:00',
       streamStatus: 'ready', workflowAction: 'blocked',
       thinkingSteps: '模型运行资格：原验收回执尚待核对。\n业务执行：本轮未开始。',
       execution: { idempotencyKey: '', intent: '', committed: false, effect: 'none', outcome: 'not_executed' },
-    }
-    const wrapper = mount(ChatMessageList, { props: { ...defaultProps, messages: [message] } })
-    const trigger = wrapper.get('.message-task-trace__trigger')
-    expect(trigger.attributes('aria-expanded')).toBe('false')
-    await trigger.trigger('click')
-    expect(trigger.attributes('aria-expanded')).toBe('true')
-    expect(wrapper.get('.message-task-trace__activity').text()).toContain('业务执行：本轮未开始')
-    await trigger.trigger('click')
-    expect(trigger.attributes('aria-expanded')).toBe('false')
-    await trigger.trigger('click')
-    expect(trigger.attributes('aria-expanded')).toBe('true')
+    }] } })
+    expect(wrapper.get('.message-receipt__status').text()).toBe('未开始')
+    expect(wrapper.text()).not.toContain('模型运行资格：')
+    expect(wrapper.text()).toContain('原模型验收终态待确认')
+  })
+
+  it('explicit cancellation overrides stale streaming and never shows raw planning fragments', () => {
+    const wrapper = mount(ChatMessageList, {props: { ...defaultProps, messages: [{
+      role: 'ai', content: '后台已取消本轮任务。', time: '12:00', streamStatus: 'streaming',
+      workflowAction: 'cancelled', thinkingSteps: 'Need\nContract', toolProgressLabel: '正在分析任务',
+    }]}})
+    expect(wrapper.find('.chat-typing-indicator').exists()).toBe(false)
+    expect(wrapper.get('.message-receipt__status').text()).toBe('已取消')
+    expect(wrapper.text()).not.toContain('Need')
+    expect(wrapper.text()).not.toContain('正在分析任务')
   })
 
   it('allows an explicit diagnostic surface to show context metadata', async () => {
@@ -647,7 +650,7 @@ describe('ChatMessageList', () => {
         agentRunTrace: { run_id: 'parent', status: 'waiting', terminal: false, intent: '', phases: [] } }],
     } })
     expect(wrapper.find('[data-testid="chat-run-approve"]').exists()).toBe(false)
-    wrapper.getComponent(AgentRunTrace).vm.$emit('auto-approve-tool', 'business_db')
+    expect(wrapper.findComponent(AgentRunTrace).exists()).toBe(false)
     expect(wrapper.emitted('approve-run')).toBeUndefined()
   })
 
@@ -917,7 +920,6 @@ it('animates a bare tool progress label and removes the activity when the turn s
 
 it.each([
   { workflowAction: 'queued' },
-  { workflowAction: 'waiting_approval' },
   { waitingHint: '模型正在分析任务…' },
   { toolProgressLabel: 'thinking' },
   { toolProgressLabel: '' },
@@ -1045,4 +1047,20 @@ it.each(['unknown', 'partial', 'succeeded'])('does not confirm a preview with a 
   ] } })
   expect(wrapper.find('[data-testid="chat-destructive-preview"]').exists()).toBe(false)
   wrapper.unmount()
+})
+
+it('merges repeated public execution observations without hiding independent phases', async () => {
+  const wrapper = mount(ChatMessageList, {props:{...defaultProps,messages:[{
+    role:'ai', content:'正在处理。', time:'12:00', streamStatus:'streaming',
+    executionProgress:[
+      { phase:'read', label:'已读取 1 条', status:'running', at:'1' },
+      { phase:'read', label:'已读取 2 条', status:'running', at:'2' },
+      { phase:'write', label:'等待处理文件', status:'waiting', at:'3' },
+    ],
+  }]}})
+  await wrapper.get('.message-receipt__summary').trigger('click')
+  const list = wrapper.get('.execution-timeline__list').text()
+  expect(list).not.toContain('已读取 1 条')
+  expect(list).toContain('已读取 2 条')
+  expect(list).toContain('等待处理文件')
 })

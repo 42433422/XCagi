@@ -48,7 +48,7 @@ import type { AgentRun, AgentRunEvent } from '@/api/agentRuns'
 import { buildFullApiUrl } from '@/api/core'
 import { AuthenticatedEventStream } from '@/utils/authenticatedEventStream'
 import { readWithDeadline } from '@/utils/readDeadline'
-import { buildAgentRunTraceFromEvents, pendingTraceApproval, withAgentRunReceipt } from '@/utils/agentRunTraceModel'
+import { buildAgentRunTraceFromEvents, pendingTraceApproval, withAgentRunReceipt, projectAttachedEmployeeRuns, type AttachedEmployeeRun } from '@/utils/agentRunTraceModel'
 import { runtimeRunChatEvents, runtimeRunFeedbackText, runtimeRunThinkingSteps } from '@/utils/runtimeRunChatEvents'
 import { approvalCardId, parseApprovalCardFromPayload } from '@/utils/chatApprovalCard'
 import { pendingRuntimeRunId, runtimeContinuationFromPayload } from '@/utils/chatRuntimeContinuation'
@@ -427,12 +427,16 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         // The approval or input may be completed in another view while both feeds are silent.
         if (['queued', 'running', 'waiting_auth', 'waiting_input', 'waiting_approval', 'paused'].includes(message.workflowAction || ''))
           await reconcileObservedTurn(true)
+        if (isCurrent() && !observation.terminalDue && observation.events.some(event =>
+          ['task.contract_admitted', 'task.child_run_attached'].includes(event.event_type)))
+          void refreshIntermediateArtifacts()
         if (observation.idleTimer === undefined) checkSilentTurn(Math.min(30_000, delay * 2))
       }, delay)
     }
     const stopUnavailableRun = (status: number) => {
       delete message.intermediateArtifacts
       delete message.draftArtifacts
+      if (message.agentRunTrace) delete message.agentRunTrace.attachedEmployeeRuns
       if (status === 404 || status === 410) finishObservedTurn(observation, 'unknown', '原任务已不可用，无法核对执行结果。')
       else finishObservedTurn(observation, 'waiting_auth', '当前授权无法读取原任务回执，请核对授权。')
     }
@@ -447,6 +451,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       // receipt can deliver a result, never the run status or draft output.
       void reconcileObservedTurn()
     }
+    let projectedChildren: AttachedEmployeeRun[] | undefined
     const restoreEvents = (events: AgentRunEvent[]) => {
       observation.events = events
       observation.seenEvents = new Set(events.map(event => event.event_id))
@@ -462,7 +467,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
           break
         }
       }
-      message.agentRunTrace = buildAgentRunTraceFromEvents(events, turn.runId)
+      message.agentRunTrace = buildAgentRunTraceFromEvents(events, turn.runId, projectedChildren)
       message.thinkingSteps = runtimeRunThinkingSteps(events, turn.turnId)
       renderObservedFeedback(observation)
     }
@@ -492,6 +497,8 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         const snapshot = response.data
         if (!isCurrent() || controller.signal.aborted || sequence !== artifactReadSequence
           || snapshot?.run_id !== turn.runId) return
+        projectedChildren = projectAttachedEmployeeRuns(turn.runId, snapshot.metadata?.child_results)
+        if (observation.events.length) message.agentRunTrace = buildAgentRunTraceFromEvents(observation.events, turn.runId, projectedChildren)
         // A proxy can delay the event stream. Seed from the already requested
         // snapshot only before the first event, so a slow GET cannot rewind it.
         if (!observation.events.length && snapshot.events?.length && Array.isArray(snapshot.events)
@@ -506,6 +513,10 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         message.intermediateArtifacts = readIntermediateArtifactDownloads(snapshot.intermediate_artifacts)
         message.draftArtifacts = readDraftArtifactDownloads(snapshot.draft_artifacts)
       } catch (error) {
+        if (isCurrent() && sequence === artifactReadSequence && projectedChildren?.length) {
+          projectedChildren = projectedChildren.map(child => ({ ...child, status: ['completed', 'succeeded', 'failed', 'cancelled', 'interrupted', 'timed_out'].includes(child.status) ? child.status : 'unknown' }))
+          message.agentRunTrace = buildAgentRunTraceFromEvents(observation.events, turn.runId, projectedChildren)
+        }
         if (isCurrent() && sequence === artifactReadSequence && error instanceof ApiError
           && [401, 403, 404, 410].includes(error.status)) {
           stopUnavailableRun(error.status)
@@ -538,7 +549,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         checkSilentTurn()
         observation.lastEventId = event.event_id
         observation.events.push(event)
-        message.agentRunTrace = buildAgentRunTraceFromEvents(observation.events, turn.runId)
+        message.agentRunTrace = buildAgentRunTraceFromEvents(observation.events, turn.runId, projectedChildren)
         const projectedEvents = runtimeRunChatEvents(event, turn.turnId)
         for (const projected of projectedEvents) {
           if (projected.type === 'model_activity') message.waitingHint = '模型正在分析任务…'
@@ -552,7 +563,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
             delete message.waitingHint
           }
         }
-        if (event.event_type === 'artifact.attached' || (event.event_type === 'runtime.xiaox.item.completed'
+        if (['artifact.attached', 'task.contract_admitted', 'task.child_run_attached', 'run.completed', 'run.failed'].includes(event.event_type) || (event.event_type === 'runtime.xiaox.item.completed'
           && event.data?.item_type === 'mcpToolCall'))
           void refreshIntermediateArtifacts()
         if (projectedEvents.length) renderObservedFeedback(observation)
@@ -587,7 +598,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         'runtime.model.delta', 'runtime.model.receipt_pending', 'runtime.model.reconciled',
         'runtime.model.admission_deferred', 'runtime.model.admission_denied',
         'runtime.goal.verification.started', 'runtime.goal.verified', 'runtime.xiaox.finished',
-        'run.state_changed', 'artifact.attached']) stream.addEventListener(name, handle)
+        'run.state_changed', 'artifact.attached', 'task.contract_admitted', 'task.child_run_attached']) stream.addEventListener(name, handle)
       stream.addEventListener('stream.resync_required', (raw: Event) => {
         if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
         let signal: Record<string, unknown>
@@ -601,6 +612,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
             const snapshot = (await readRunSnapshot())?.data
             if (!isCurrent() || controller.signal.aborted || snapshot?.run_id !== turn.runId || !Array.isArray(snapshot.events)) return
             if (snapshot.events.some(event => event.run_id !== turn.runId || !event.event_id)) return
+            projectedChildren = projectAttachedEmployeeRuns(turn.runId, snapshot.metadata?.child_results)
             restoreEvents(snapshot.events)
             checkRunStatus(snapshot.status)
             observation.stageDue = true
@@ -1171,7 +1183,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   function applyApprovalReceipt(run: AgentRun, stepId?: string, eventId?: string) {
     const events = run.events
     const updated = events?.length && events.every(event => event.run_id === run.run_id && event.event_id)
-      ? buildAgentRunTraceFromEvents(events, run.run_id) : undefined
+      ? buildAgentRunTraceFromEvents(events, run.run_id, projectAttachedEmployeeRuns(run.run_id, run.metadata?.child_results)) : undefined
     const waiting = run.status === 'waiting_user' || run.status === 'waiting_approval'
     let projected = false
     for (const msg of messages.value) {
