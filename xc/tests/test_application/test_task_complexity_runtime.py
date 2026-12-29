@@ -221,6 +221,29 @@ def test_empty_assess_task_returns_a_query_not_a_committed_assessment(setup):
     assert complexity_view(setup.binding().run) == before
 
 
+def test_empty_assessment_feedback_crosses_original_mcp_wire(setup):
+    from fastapi.testclient import TestClient
+
+    from tests.test_application.test_xiaox_mcp_tools import (
+        MCP_PATH,
+        _initialize_mcp,
+        _mcp_app,
+        _tool_call,
+    )
+
+    app, headers = _mcp_app(setup)
+    with TestClient(app) as client:
+        _initialize_mcp(client, MCP_PATH, headers)
+        result = _tool_call(client, headers, 1, "assess_task")
+    assert result["isError"] is False
+    response = result["structuredContent"]
+    assert response["assessment_operation"] == "read"
+    assert response["assessment_submitted"] is False
+    assert response["complexity"]["status"] == "unknown"
+    assert response["assessment_submission"]["observation_digest"] == response["complexity"]["observation_digest"]
+    assert response["available_direct_actions"] == []
+
+
 def test_direct_employee_guidance_only_reflects_existing_host_fast_path(setup):
     from app.application.agent_runtime.task_complexity import (
         _available_direct_actions,
