@@ -713,8 +713,10 @@ def _build_corp_messages(
     partner_start = public_partner_start(body.messages)
     messages = body.messages if partner_start is None else body.messages[partner_start:]
     system_content = xiaoc_system_prompt(
-        mode="corp_partner" if partner_start is not None else (
-            "corp_advisor" if body.page_id == "solutions" else "corp"
+        mode=(
+            "corp_partner"
+            if partner_start is not None
+            else ("corp_advisor" if body.page_id == "solutions" else "corp")
         )
     )
     user_q = last_user_text(messages)
