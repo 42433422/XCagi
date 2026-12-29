@@ -483,7 +483,7 @@ fn preserve_time_budget<'p>(
                 ensure!(held.is_object() && held.call_method1("get", (key,))?.eq(expected)? => LEGACY);
             }
         }
-        ensure!(seconds(&new, "legacy_reserved_seconds")? >= seconds(&old, "legacy_reserved_seconds")? => LEGACY);
+        ensure!(seconds(&new, "legacy_reserved_seconds")?.ge(&seconds(&old, "legacy_reserved_seconds")?) => LEGACY);
         ensure!(new.field("version")?.eq(1)? => "original active time accounting is invalid");
         validate_active_time(&current, &new, Some(&old))?;
         ensure!(old.get_item("limit")?.ge(seconds(&config, "max_active_seconds")?)?
