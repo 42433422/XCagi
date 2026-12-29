@@ -156,9 +156,27 @@ def test_two_real_signed_reader_instances_overlap(
     )
     assert invalid["status"] == "not_started"
     assert invalid["error_code"] == "schema_validation_failed"
-    assert "批次顶层 employee_id 不可使用专用工作簿员工" in invalid["message"]
+    assert "批次顶层 employee_id 不可使用专用办公文件员工" in invalid["message"]
     assert "upload_id" in invalid["message"]
     assert not store.get(parent.run_id).metadata.get("calls")
+    # The real failed classroom chose the CSV reader as a batch root with valid
+    # upload IDs in both nodes. All authoritative office routes must now decline
+    # before admission; neither an approval nor an employee run is created.
+    from types import SimpleNamespace
+
+    from tests.test_application.test_xiaox_mcp_tools import _mcp_client, _tool_call
+
+    previous_calls = set(store.get(parent.run_id).metadata.get("calls", {}))
+    with _mcp_client(SimpleNamespace(store=store, bridge=bridge, run=parent, grant=grant)) as (client, headers):
+        denied = _tool_call(
+            client, headers, 1, "execute_action", tool_id="employee", action="execute",
+            schema_digest=cap["schema_digest"], call_id="invalid-csv-batch",
+            params={"employee_id": "csv-full-read-employee", "task": message, "input": {"assignments": assignments}},
+        )["structuredContent"]
+    assert denied["status"] == "not_started"
+    assert denied["error_code"] == "employee_assignment_scope_denied", denied
+    assert "批次顶层 employee_id 不可使用专用办公文件员工" in denied["message"]
+    assert set(store.get(parent.run_id).metadata.get("calls", {})) == previous_calls
     outer = bridge.invoke(
         grant.mcp_token,
         "execute_action",
@@ -324,10 +342,6 @@ def test_two_real_signed_reader_instances_overlap(
         )
 
     assert not fits(request_body(batch))
-    from types import SimpleNamespace
-
-    from tests.test_application.test_xiaox_mcp_tools import _mcp_client, _tool_call
-
     setup = SimpleNamespace(store=store, bridge=bridge, run=parent, grant=grant)
     with _mcp_client(setup) as (client, headers):
         model_receipt = _tool_call(

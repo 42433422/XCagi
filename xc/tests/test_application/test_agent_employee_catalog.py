@@ -108,7 +108,9 @@ def test_model_employee_search_and_assignment_recheck_live_roster(
     spec = first["employee_execution_contract"]
     assert spec["schema_digest"] == second["employee_execution_contract"]["schema_digest"]
     assert "input.assignments" in first["next_step"]
-    assert "当前返回名单中的通用批次根候选" in first["next_step"]
+    assert "当前返回名单没有通用批次根候选" in first["next_step"]
+    assert "当前返回名单中的通用批次根候选" in second["next_step"]
+    assert lead in second["next_step"] and reader not in second["next_step"]
     assert "untrusted-direct" not in first["next_step"]
     assert "denied-by-tenant" not in first["next_step"]
     assert "depends_on=[]" in spec["description"]
@@ -132,3 +134,29 @@ def test_model_employee_search_and_assignment_recheck_live_roster(
     child = setup.store.repository.get(saved["child_run_id"])
     assert child.metadata["plan"]["nodes"][0]["params"] == params
     assert child.metadata["runtime_context"]["parent_run_id"] == setup.run.run_id
+
+@pytest.mark.parametrize("specialized", ["word-full-read-employee", "pdf-full-read-employee", "ppt-full-read-employee"])
+def test_specialized_office_employee_never_batch_root(
+    specialized, agent_and_direct_packs, trusted_actor, monkeypatch, tmp_path
+):
+    from app.infrastructure.xiaox.tools import _assignment_root_hint, _scoped_office_assignment_root
+    from tests.test_application.test_xiaox_tools import _make_bridge
+
+    assert _scoped_office_assignment_root(specialized)
+    assert _scoped_office_assignment_root(specialized.replace("-", "_"))
+    assert specialized not in _assignment_root_hint([{"employee_id": specialized}])
+    setup = _make_bridge(
+        trusted_actor, monkeypatch, tmp_path, kind="write", customer_names=(), extra_permissions=PERMS
+    )
+    capability = setup.bridge.invoke(
+        setup.grant.mcp_token, "capability_describe", {"tool_id": "employee", "action": "execute"}
+    )["capability"]
+    denied = setup.bridge.invoke(
+        setup.grant.mcp_token, "execute_action",
+        {"tool_id": "employee", "action": "execute", "schema_digest": capability["schema_digest"],
+         "params": {"employee_id": specialized, "task": "synthetic",
+                    "input": {"assignments": [{"task_id": "one", "employee_id": "xc-smart-accountant", "objective": "synthetic"}]}}},
+    )
+    assert denied["status"] == "not_started"
+    assert denied["error_code"] == "employee_assignment_scope_denied"
+    assert not setup.store.get(setup.run.run_id).metadata.get("calls")
