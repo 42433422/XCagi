@@ -215,6 +215,53 @@ def _catalog_view(binding, arguments, receipt):
     return {**view, "tool_calls": [{**public, "output": summary}]}
 
 
+def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Thin the repeated audit envelope, never the authorized employee roster.
+
+    Only the successful model-facing list with a published execution contract
+    is eligible. The complete original call, including audit metadata, stays
+    in the SQL receipt and remains available through task_evidence.
+    """
+    if (
+        receipt.get("status") != "completed"
+        or receipt.get("success") is not True
+        or receipt.get("contract_checked") is not True
+        or receipt.get("execution_receipt_verified") is not True
+        or receipt.get("reconciliation_required")
+        or receipt.get("pending_approval")
+        or receipt.get("needs_user_input")
+        or not isinstance(receipt.get("call_id"), str)
+        or not receipt["call_id"]
+        or not isinstance(receipt.get("employee_execution_contract"), dict)
+        or (receipt["employee_execution_contract"].get("tool_id"),
+            receipt["employee_execution_contract"].get("action")) != ("employee", "execute")
+        or not receipt["employee_execution_contract"].get("schema_digest")
+    ):
+        return receipt
+    calls = receipt.get("tool_calls")
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        return receipt
+    call = calls[0]
+    output = call.get("output")
+    if (
+        (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "list", "completed")
+        or not isinstance(output, dict)
+        or output.get("success") is not True
+        or not isinstance(output.get("data"), list)
+        or not output["data"]
+    ):
+        return receipt
+
+    # Keep the model's employee choices, every roster value, verification,
+    # status, approval feedback, published schema, and identity intact. Only
+    # the duplicated inner call metadata and independent audit envelope are
+    # omitted; neither carries a new model-action authorization.
+    view = {k: value for k, value in receipt.items() if k not in {"call_receipts", "result_manifest"}}
+    view["tool_calls"] = [{k: value for k, value in call.items() if k != "metadata"}]
+    view["receipt_detail"] = {"tool": "task_evidence", "call_id": receipt["call_id"]}
+    return view
+
+
 class XiaoxToolBridge:
     def __init__(
         self,
@@ -807,6 +854,7 @@ class XiaoxToolBridge:
             # _evidence. Preserve the projected read identity on validation refusals.
             if model_view and name == "execute_action" and target == ("employee", "list"):
                 observed = self._employee_list_contract(binding, observed)
+                observed = _employee_list_model_view(observed)
             if host_read and "call_id" not in observed:
                 return {**observed, "call_id": arguments["call_id"]}
             if model_view and name == "execute_action" and arguments.get("tool_id") in ("products", "customers"):

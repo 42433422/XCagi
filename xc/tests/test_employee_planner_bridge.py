@@ -786,11 +786,52 @@ def test_mcp_employee_list_publishes_fresh_execution_contract(
         assert listed["success"] and listed["status"] == "completed", listed
         if case in {"scope", "empty"}:
             assert "employee_execution_contract" not in listed
+            assert "receipt_detail" not in listed
+            assert "result_manifest" in listed and "call_receipts" in listed
             return
         assert pack_id in {row["employee_id"] for row in listed["tool_calls"][0]["output"]["data"]}
         assert "employee_execution_contract" in listed, listed
         assert listed["employee_execution_contract"]["tool_id"] == "employee", listed
         assert listed["employee_execution_contract"]["action"] == "execute"
+        if case == "success":
+            from app.infrastructure.xiaox.tools import _employee_list_model_view
+
+            # Independent original receipt lookup uses the actual same MCP wire.
+            # It does not issue a fresh employee.list or change its business result.
+            full = call(30, "task_evidence", call_id=listed["call_id"])
+            assert full["call_id"] == listed["call_id"]
+            assert full["tool_calls"][0]["output"] == listed["tool_calls"][0]["output"]
+            assert full["verification"] == listed["verification"]
+            assert {"result_manifest", "call_receipts"} <= set(full)
+            assert "metadata" in full["tool_calls"][0]
+            assert "metadata" not in listed["tool_calls"][0]
+            assert not {"result_manifest", "call_receipts"} & set(listed)
+            assert listed["receipt_detail"] == {"tool": "task_evidence", "call_id": full["call_id"]}
+            prior = {
+                **full, "employee_execution_contract": listed["employee_execution_contract"],
+                "next_step": listed["next_step"],
+            }
+            before = json.dumps(prior, ensure_ascii=False, separators=(",", ":")).encode()
+            projected = _employee_list_model_view(prior)
+            after = json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode()
+            print(f"employee.list original+published contract bytes={len(before)}, model view bytes={len(after)}")
+            assert len(after) < len(before)
+            assert json.dumps(prior, ensure_ascii=False, separators=(",", ":")).encode() == before
+            assert projected["employee_execution_contract"] == prior["employee_execution_contract"]
+            assert projected["tool_calls"][0]["output"] == prior["tool_calls"][0]["output"]
+            assert "result_manifest" in setup.store.get(run.run_id).metadata["calls"][listed["call_id"]]["receipt"]
+            for refusal in (
+                {**prior, "reconciliation_required": True},
+                {**prior, "pending_approval": True},
+                {**prior, "needs_user_input": True},
+                {**prior, "status": "unknown"},
+                {**prior, "success": False, "error_code": "permission_denied"},
+                {**prior, "employee_execution_contract": {}},
+                {**prior, "employee_execution_contract": {
+                    **prior["employee_execution_contract"], "action": "list",
+                }},
+            ):
+                assert _employee_list_model_view(refusal) is refusal
         if case in {"unknown", "approval", "revoked", "uninstalled"}:
             original = dict(listed)
             original.pop("employee_execution_contract", None)
