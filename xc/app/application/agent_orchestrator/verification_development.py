@@ -388,7 +388,7 @@ def development_context(params: dict, context: dict) -> dict:
 
     original = run.metadata.get("runtime_context") or {}
     if (
-        contract.get("protocol") != "xcagi.result-verification.v1"
+        contract.get("protocol") != core.VERIFICATION_PROTOCOL
         or contract.get("contract_sha256")
         != canonical_hash(
             {key: value for key, value in contract.items() if key != "contract_sha256"}

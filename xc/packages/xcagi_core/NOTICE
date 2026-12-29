@@ -211,6 +211,11 @@ history selection from codex-rs/core/src/{agent/control/{completion,spawn},
 tools/parallel,session/rollout_reconstruction}.rs at the same Apache-2.0 revision.
 XCAGI retains plan approval, receipt and SQL reconciliation requirements.
 
+Verification adapts the original invocation and post-tool acceptance flow of
+codex-rs/core/src/tools/{registry,orchestrator}.rs and child completion in
+agent/control/completion.rs at that revision. XCAGI binds its own evidence,
+tenant, Mod and independent business readbacks.
+
 SQLite 3.55.0 (public domain). MIT dependencies of this integration:
 rusqlite 0.44.0 and libsqlite3-sys 0.41.0
 fallible-iterator-0.3.0 — Copyright (c) 2015 The rust-openssl-verify Developers

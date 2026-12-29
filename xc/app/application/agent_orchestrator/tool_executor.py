@@ -48,7 +48,6 @@ from app.application.tool_execution_deadline import (
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.domain.task_lifecycle.results import (
     StepOutputs,
-    execution_result_envelopes,
     execution_result_proven_not_executed,
     execution_result_requires_reconciliation,
 )
@@ -829,7 +828,7 @@ class AgentToolExecutor:
             call_read_only,
             StepOutputs,
             _UNKNOWN,
-            (execution_result_envelopes, invocation_requires_reconciliation, _confirmed_no_effect, runtime_context),
+            (invocation_requires_reconciliation, _confirmed_no_effect, runtime_context),
         )
         if "recovery_action" in result:
             result.update(recovery_decision(result))

@@ -5,6 +5,14 @@ from __future__ import annotations
 import copy
 import hmac
 
+from xcagi_core import (
+    VERIFICATION_PROTOCOL as PROTOCOL,
+)
+from xcagi_core import (
+    verification_binding,
+    verification_observation,
+)
+
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 
@@ -43,41 +51,14 @@ def _catalog_observation_proof(call, report) -> str | None:
 
 def unchanged_receipt_observation(previous, current) -> dict | None:
     """Retain bound observations while every execution fact stays frozen."""
-    from app.application.agent_orchestrator.result_verification import PROTOCOL
-
     before, after = copy.deepcopy(previous.to_dict()), copy.deepcopy(current.to_dict())
     before["metadata"].pop("verification", None)
     report = after["metadata"].pop("verification", None)
     contract = previous.metadata.get("verification_contract") or {}
-    if (
-        before != after
-        or not isinstance(contract, dict)
-        or not isinstance(report, dict)
-        or report.get("protocol") != contract.get("protocol")
-        or contract.get("protocol") != PROTOCOL
-    ):
+    if before != after or not isinstance(report, dict):
         return None
     try:
-        valid = (
-            contract.get("contract_sha256")
-            == canonical_hash(
-                {key: value for key, value in contract.items() if key != "contract_sha256"}
-            )
-            and report.get("call_id") == contract.get("call_id") == previous.call_id
-            and report.get("step_id") == previous.step_id
-            and contract.get("step_id") == previous.step_id
-            and contract.get("input_sha256") == canonical_hash(previous.params)
-            and report.get("scope") == contract.get("scope")
-            and report.get("contract_sha256") == contract.get("contract_sha256")
-            and report.get("output_sha256")
-            == previous.metadata.get("verification_output_sha256")
-            == canonical_hash(previous.output)
-            and report.get("evidence_sha256") == canonical_hash(report.get("checks"))
-            and report.get("report_sha256")
-            == canonical_hash(
-                {key: value for key, value in report.items() if key != "report_sha256"}
-            )
-        )
+        valid = verification_observation(previous, contract, report, canonical_hash)
         negative = report.get("status") in {"inconclusive", "failed"} and (
             report.get("accepted") is False
         )
@@ -105,8 +86,6 @@ def preserve_verification_receipts(
     run: AgentRun, previous: AgentRun, *, submitted_approval: object
 ) -> None:
     from app.application.agent_orchestrator.result_verification import (
-        PROTOCOL,
-        _scope,
         pending_execution_receipt,
         preview_continuation_params,
     )
@@ -153,7 +132,6 @@ def preserve_verification_receipts(
                 same_step_calls[position + 1] if 0 <= position < len(same_step_calls) - 1 else None
             )
             contract = successor.metadata.get("verification_contract") if successor else None
-            report = successor.metadata.get("verification") if successor else None
             if not (
                 proposed is not None
                 and successor is not None
@@ -189,35 +167,14 @@ def preserve_verification_receipts(
                         and not successor.output
                         and not successor.finished_at
                         and not successor.metadata.get("verification_output_sha256")
-                        and isinstance(contract, dict)
-                        and contract.get("protocol") == PROTOCOL
-                        and contract.get("contract_sha256")
-                        == canonical_hash(
-                            {
-                                key: value
-                                for key, value in contract.items()
-                                if key != "contract_sha256"
-                            }
+                        and verification_binding(
+                            current_step,
+                            successor,
+                            contract,
+                            (run, run.metadata.get("runtime_context") or {}),
+                            canonical_hash,
+                            successor=True,
                         )
-                        and contract.get("scope")
-                        == _scope(run, run.metadata.get("runtime_context") or {})
-                        and (
-                            contract.get("step_id"),
-                            contract.get("node_id"),
-                            contract.get("call_id"),
-                        )
-                        == (successor.step_id, successor.node_id, successor.call_id)
-                        and (contract.get("tool_id"), contract.get("action"))
-                        == (successor.tool_id, successor.action)
-                        and contract.get("input_sha256") == canonical_hash(successor.params)
-                        and contract.get("attempt") == current_step.attempt_count
-                        and isinstance(report, dict)
-                        and report.get("protocol") == PROTOCOL
-                        and report.get("call_id") == successor.call_id
-                        and report.get("status") == "pending"
-                        and report.get("accepted") is False
-                        and report.get("code") == "awaiting_execution_receipt"
-                        and report.get("checks") == []
                         and preview_continuation_params(
                             run, current_step, incoming.get(old.call_id, old)
                         )

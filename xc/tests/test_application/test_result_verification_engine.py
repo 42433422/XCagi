@@ -346,6 +346,21 @@ def test_completed_step_cannot_skip_static_proof_binding(monkeypatch, mutation):
     assert not summarize_verification(run)["accepted"]
 
 
+@pytest.mark.parametrize("field", ["protocol", "call_id", "step_id", "scope"])
+def test_report_must_still_describe_the_frozen_call(monkeypatch, field):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    _adapter(monkeypatch, lambda **_: _passed())
+    run, step, call, context = _receipt()
+    assert verify_step_result(run=run, step=step, call=call, context=context)["accepted"]
+    report = call.metadata["verification"]
+    report[field] = {"tenant_id": "another"} if field == "scope" else "another"
+    report.pop("report_sha256")
+    report["report_sha256"] = canonical_digest(report)
+    assert step_verification_blocked(run, step)
+    assert not summarize_verification(run)["accepted"]
+
+
 @pytest.mark.parametrize("has_call", [False, True])
 def test_historical_completed_step_does_not_disappear_from_coverage(monkeypatch, has_call):
     from app.application.agent_orchestrator.result_verification import (

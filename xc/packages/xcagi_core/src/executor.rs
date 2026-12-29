@@ -234,7 +234,7 @@ mod python {
     }
 
     type Value<'py> = Bound<'py, PyAny>;
-    type Witnesses<'py> = (Value<'py>, Value<'py>, Value<'py>, Value<'py>);
+    type Witnesses<'py> = (Value<'py>, Value<'py>, Value<'py>);
 
     #[pyfunction]
     fn executor_unknown(result: &Row<'_>, steps: &Value<'_>) -> PyResult<bool> {
@@ -261,7 +261,7 @@ mod python {
         unresolved: &Row<'py>,
         witnesses: Witnesses<'py>,
     ) -> PyResult<Row<'py>> {
-        let (envelopes, interrupted, attest, context) = witnesses;
+        let (interrupted, attest, context) = witnesses;
         let py = step.py();
         let tool = step.getattr(intern!(py, "tool_id"))?;
         let requested = step.getattr(intern!(py, "action"))?;
@@ -275,7 +275,7 @@ mod python {
             retention: if executor_unknown(output, steps)? {
                 None
             } else {
-                Some(receipt_retention(output, true, &envelopes)?)
+                Some(receipt_retention(output, true, steps.cast()?)?)
             },
         };
         let (proof, preserve) = attempt.resolve(
