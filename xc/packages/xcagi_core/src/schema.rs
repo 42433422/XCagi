@@ -130,6 +130,45 @@ pub fn allows_empty_value(value: &Bound<'_, PyAny>, prop: &Bound<'_, PyAny>) -> 
         }))
 }
 
+/// Compare the projection with the original execution copy before normalization.
+/// The native cloner preserves scalar identities. Never treat Python's True, 1,
+/// 1.0 or signed zeros as interchangeable. Unusual Mod data takes both checks.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn same_contract_input(projected: &Bound<'_, PyAny>, original: &Bound<'_, PyAny>) -> bool {
+    type Item<'a> = Bound<'a, PyAny>;
+    fn same(a: &Item<'_>, b: &Item<'_>, depth: u8, remaining: &mut usize) -> bool {
+        if depth == 0 || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        if a.is(b) {
+            return a.is_none()
+                || a.is_exact_instance_of::<PyBool>()
+                || a.is_exact_instance_of::<PyString>()
+                || a.is_exact_instance_of::<PyInt>()
+                || a.is_exact_instance_of::<PyFloat>();
+        }
+        if let (Ok(x), Ok(y)) = (a.cast_exact::<PyList>(), b.cast_exact::<PyList>()) {
+            return x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(v, w)| same(&v, &w, depth - 1, remaining));
+        }
+        if let (Ok(x), Ok(y)) = (a.cast_exact::<PyDict>(), b.cast_exact::<PyDict>()) {
+            return x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|((k, v), (l, w))| {
+                    k.is(&l)
+                        && k.is_exact_instance_of::<PyString>()
+                        && same(&v, &w, depth - 1, remaining)
+                });
+        }
+        false
+    }
+    let mut remaining = 65536;
+    same(projected, original, 64, &mut remaining)
+}
+
 // Preserve aliases within a schema but never share mutable data across tools.
 #[cfg(feature = "python")]
 #[pyfunction]

@@ -117,5 +117,5 @@ pub(crate) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
     fn attachment_tools(operations: Vec<String>) -> String {
         attachments(&operations).to_string()
     }
-    native_functions!(m; intake_schemas, attachment_tools)
+    native_functions!(m; intake_schemas, attachment_tools, crate::schema::same_contract_input)
 }

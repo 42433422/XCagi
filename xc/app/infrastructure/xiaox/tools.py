@@ -21,6 +21,7 @@ from xcagi_core import (
     XIAOX_INLINE_LIMIT,
     XIAOX_TOOL_NAMES,
     discovery_order,
+    model_authority_override,
     parallel_read_eligible,
     publish_contracts,
     published_digest,
@@ -119,21 +120,6 @@ def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
         ):
             items[key] = {"id": key, "kind": kind, "label": label, "breadcrumb": parents.copy()}
     return list(items.values())
-
-
-# These contracts use run_id to select an existing business object. The host's
-# current execution identity remains exclusively in the bound runtime context.
-_BUSINESS_RUN_TARGETS = frozenset(
-    {("elt_import", "preview"), ("elt_import", "execute"), ("enterprise_cognition", "evaluate")}
-)
-_AUTHORITY_KEYS = frozenset({
-    "tenant_id", "user_id", "actor_id", "local_user_id", "mod_id", "active_mod_id",
-    "approved", "human_approved", "approved_by", "approved_step_id", "auto_approve", "skip_approval",
-    "approval_id", "approval_grant", "approval_request_id", "approval_receipt",
-    "permissions", "permission", "runtime_context", "employee_tool_allowlist", "system_prompt",
-    "tool_schema_digest", "idempotency_key", "business_action_id", "call_id", "tool_call_id",
-    "step_id", "node_id", "task_id", "parent_run_id", "run_id",
-})
 
 
 DISCOVERY_ERRORS = frozenset({"capability_not_found", "permission_denied", "capability_catalog_unavailable"})
@@ -261,7 +247,7 @@ def _original_batches(binding):
     return {} if batches and goal_answers(binding.run) else batches
 
 
-def _model_result(receipt, call, output, *, assignment=False):
+def _model_result(receipt, call, output, *, assignment=False) -> dict[str, Any]:
     """Keep only public fields in the model view. SQL retains the original audit evidence."""
     ids = ("call_id", "run_id", "task_id", "status", "success", "verified")
     state = ("ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required")
@@ -277,7 +263,7 @@ def _model_result(receipt, call, output, *, assignment=False):
     return view
 
 
-def _catalog_view(binding, arguments, receipt):
+def _catalog_view(binding: XiaoxBinding, arguments: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     from app.domain.task_lifecycle.runtime_receipts import catalog_summary
 
     call = tool_projection(receipt, "catalog")
@@ -1233,11 +1219,8 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("invalid_arguments", "业务参数必须是对象")
         if "original_batch" in params and not host_read:
             raise _before_dispatch("invalid_arguments", "原名单批号仅限本轮提供的 execute_read")
-        business_run_target = (str(args.get("tool_id") or ""), str(args.get("action") or "")) in _BUSINESS_RUN_TARGETS
-        if any(
-            str(key).startswith("_")
-            or (key in _AUTHORITY_KEYS and not (key == "run_id" and business_run_target))
-            for key in params
+        if model_authority_override(
+            list(map(str, params)), str(args.get("tool_id") or ""), str(args.get("action") or "")
         ):
             raise XiaoxBindingError("identity_override", "模型不得提交身份、授权或执行控制字段")
         return params
@@ -1278,7 +1261,7 @@ class XiaoxToolBridge:
 
                 params = {"request_id": params["snapshot_id"], **params}
                 steps = params.get("steps")
-                if sys.platform == "darwin" and "verification" not in params and navigation_assertion(steps) and len(steps) == 3:
+                if sys.platform == "darwin" and "verification" not in params and isinstance(steps, list) and len(steps) == 3 and navigation_assertion(steps):
                     # Commit the edited location before Return, before freezing approval and deduplication.
                     params["steps"] = [steps[0], steps[1], copy.deepcopy(steps[0]), steps[2]]
         office = action == OFFICE_ACTION
@@ -1614,32 +1597,19 @@ class XiaoxToolBridge:
     @staticmethod
     def _child_context(binding: XiaoxBinding, call: dict[str, Any]) -> dict[str, Any]:
         from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS
-
-        context = binding.context
-        context.pop("desktop_navigation", None)
         from app.infrastructure.xiaox.hierarchy_tools import CHILD_DATA_FIELDS
 
         selected = call.get("context_keys")
+        excluded = {
+            *AI_COST_BUDGET_KEYS, WORKBOOK_WRITE_REVIEW, "desktop_navigation", "attachment_upload_ids",
+            "run_id", "agent_run_id", "task_id", "approved_step_id", "approval_receipt", "idempotency_key",
+            "plan_id", "node_outputs", "_tool_approval_grants", "_tool_approval_scope", "tool_schema_digest",
+        }
         if selected is not None:
-            for key in CHILD_DATA_FIELDS - set(selected):
-                context.pop(key, None)
-        for key in (
-            *AI_COST_BUDGET_KEYS,
-            "run_id",
-            "agent_run_id",
-            "task_id",
-            "approved_step_id",
-            "approval_receipt",
-            "idempotency_key",
-            "plan_id",
-            "node_outputs",
-            "_tool_approval_grants",
-            "_tool_approval_scope",
-            WORKBOOK_WRITE_REVIEW,
-            "tool_schema_digest",
-        ):
+            excluded.update(CHILD_DATA_FIELDS - set(selected))
+        context = binding.context
+        for key in excluded:
             context.pop(key, None)
-        context.pop("attachment_upload_ids", None)
         goal = binding.run.metadata.get("runtime_goal_contract") or {}
         upload_ids = [
             artifact["metadata"]["upload_id"]

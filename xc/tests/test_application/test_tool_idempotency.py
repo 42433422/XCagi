@@ -97,6 +97,22 @@ def claims(tmp_path, monkeypatch):
     permissions.clear_idempotent_replay_for_tests()
 
 
+def test_receipt_lookup_filters_before_decoding_and_matches_literal_turn_keys(claims):
+    turn = "出库_%:A"
+    context = {**CONTEXT, "idempotency_key": turn}
+    key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
+    assert replay is None
+    permissions.finish_idempotent_replay(key, {"success": True})
+    with sqlite3.connect(claims) as db:
+        for scope in ("4210:x:" + turn, "421:x:出库_abc:A", "421:x:出库_%:a"):
+            db.execute(
+                "insert into tool_idempotency values (?, 'foreign', 'owner', 0, cast(x'ff' as text), 'write')",
+                (scope,),
+            )
+    effect = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key=turn)
+    assert effect["committed"] and effect["records"] == 1
+
+
 def test_reconcile_turn_effect_reports_committed(claims):
     key, replay = _begin()
     assert replay is None
@@ -210,7 +226,7 @@ def test_reconcile_pre_upgrade_ledger_is_unknown_and_not_mutated(tmp_path, monke
     result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
     assert result["effect"] == "unknown" and not result["committed"]
     with sqlite3.connect(path) as conn:
-        assert not permissions._has_effect_kind(conn)
+        assert "effect_kind" not in {r[1] for r in conn.execute("pragma table_info(tool_idempotency)")}
     assert permissions.begin_idempotent_replay(CONTEXT, "products", "query", PARAMS)[1] == {
         "success": True,
     }

@@ -12,7 +12,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, cast
@@ -21,6 +21,7 @@ from xcagi_core import ENTITY_READ_PERMISSIONS as _ENTITY_READ_PERMISSIONS
 from xcagi_core import (
     QUERY_IDENTITY_FIELDS,
     TOOL_CONTROL_FIELDS,
+    ToolLedger,
     actor_access_denial,
     employee_tool_denial,
     execution_scope_matches,
@@ -390,29 +391,10 @@ def _idempotency_scope_keys(
     return server_scope or f"{tenant}:{task or run_id}:{tool_id}:{action}:", server_scope
 
 
-def _has_claim_bindings(conn: sqlite3.Connection) -> bool:
-    return conn.execute(
-        "select 1 from sqlite_master where type = 'table' and name = 'tool_idempotency_bindings'"
-    ).fetchone() is not None
-
-
-def _bound_idempotency_scope(conn: sqlite3.Connection | None, key: str, server_key: str) -> str:
+def _memory_scope(key: str, server_key: str) -> str:
     if not server_key:
         return key
-    if conn is None:
-        return _IDEMPOTENCY_BINDINGS.get(server_key, server_key if server_key in _IDEMPOTENCY else key)
-    # Readers also handle ledgers created before the identity index existed.
-    if _has_claim_bindings(conn):
-        bound = conn.execute(
-            "select scope_key from tool_idempotency_bindings where server_scope_key = ?",
-            (server_key,),
-        ).fetchone()
-        if bound is not None:
-            return str(bound[0])
-    # A pre-upgrade server-only claim is already evidence for this intent. A
-    # newly supplied client key must not move it to a fresh execution claim.
-    legacy = conn.execute("select 1 from tool_idempotency where scope_key = ?", (server_key,)).fetchone()
-    return server_key if legacy is not None else key
+    return _IDEMPOTENCY_BINDINGS.get(server_key, server_key if server_key in _IDEMPOTENCY else key)
 
 
 def idempotency_scope_key(
@@ -424,15 +406,10 @@ def idempotency_scope_key(
         return key
     path = _idempotency_path(create_parent=False)
     if path is None:
-        return _bound_idempotency_scope(None, key, server_key)
+        return _memory_scope(key, server_key)
     if not path.exists():
         return key
-    with closing(_read_ledger(path)) as conn:
-        return _bound_idempotency_scope(conn, key, server_key)
-
-
-def _read_ledger(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    return ToolLedger(path).scope(key, server_key)
 
 
 def _idempotency_path(*, create_parent: bool = True) -> Path | None:
@@ -452,40 +429,6 @@ def _idempotency_path(*, create_parent: bool = True) -> Path | None:
     return path
 
 
-def _has_effect_kind(conn: sqlite3.Connection) -> bool:
-    return any(row[1] == "effect_kind" for row in conn.execute("pragma table_info(tool_idempotency)"))
-
-
-def _idempotency_conn() -> sqlite3.Connection | None:
-    path = _idempotency_path()
-    if path is None:
-        return None
-    conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
-    try:
-        conn.execute(
-            "create table if not exists tool_idempotency("
-            "scope_key text primary key, fingerprint text, owner text, "
-            "inflight integer, output_json text, effect_kind text)"
-        )
-        conn.execute(
-            "create table if not exists tool_idempotency_bindings("
-            "server_scope_key text primary key, scope_key text not null)"
-        )
-        if not _has_effect_kind(conn):
-            # Serialize upgrades across processes; historical effects stay unknown.
-            with conn:
-                conn.execute("begin immediate")
-                if not _has_effect_kind(conn):
-                    conn.execute("alter table tool_idempotency add column effect_kind text")
-        return conn
-    except sqlite3.Error:
-        conn.close()
-        raise
-
-
-_CLAIM_QUERY = "select fingerprint, owner, inflight, output_json from tool_idempotency"
-
-
 def _stored_claim(row: tuple[Any, ...]) -> dict[str, Any]:
     try:
         parsed = json.loads(row[3]) if row[3] else None
@@ -499,33 +442,16 @@ def _try_claim(
     key: str, record: dict[str, Any], *, server_key: str = ""
 ) -> tuple[str, dict[str, Any] | None]:
     """Bind the server intent and claim its original receipt in one transaction."""
-    conn = _idempotency_conn()
-    if conn is None:
-        key = _bound_idempotency_scope(None, key, server_key)
+    path = _idempotency_path()
+    if path is None:
+        key = _memory_scope(key, server_key)
         if server_key:
             _IDEMPOTENCY_BINDINGS.setdefault(server_key, key)
         return key, _IDEMPOTENCY.get(key)
-    with closing(conn), conn:
-        conn.execute("begin immediate")
-        key = _bound_idempotency_scope(conn, key, server_key)
-        if server_key:
-            conn.execute(
-                "insert into tool_idempotency_bindings(server_scope_key, scope_key) "
-                "values (?, ?) on conflict(server_scope_key) do nothing",
-                (server_key, key),
-            )
-        inserted = conn.execute(
-            "insert into tool_idempotency("
-            "scope_key, fingerprint, owner, inflight, output_json, effect_kind) "
-            "values (?, ?, ?, 1, '', ?) on conflict(scope_key) do nothing",
-            (key, record["fingerprint"], record["owner"], record["effect_kind"]),
-        ).rowcount
-        if inserted == 1:
-            return key, None
-        row = conn.execute(_CLAIM_QUERY + " where scope_key = ?", (key,)).fetchone()
-        if row is None:
-            raise RuntimeError("工具幂等记录不可用，已拒绝重复执行")
-        return key, _stored_claim(row)
+    key, stored = ToolLedger(path).claim(
+        key, server_key, (record["fingerprint"], record["owner"], record["effect_kind"]),
+    )
+    return key, _stored_claim(stored) if stored is not None else None
 
 
 def _update_claim(
@@ -533,40 +459,21 @@ def _update_claim(
     recovering: bool = False, replacement: tuple[str, str, str] | None = None,
 ) -> bool:
     """Release, settle or transfer only the exact in-flight owner."""
-    conn = _idempotency_conn()
-    if conn is None:
+    path = _idempotency_path()
+    if path is None:
         return False
-    recovering = recovering or replacement is not None
-    try:
-        with closing(conn), conn:
-            if recovering:
-                conn.execute("begin immediate")
-            values: tuple[str, ...] = ()
-            if replacement is not None:
-                # Recovery cannot retroactively classify a historical effect.
-                sql = (
-                    "update tool_idempotency set fingerprint = ?, owner = ?, output_json = '', "
-                    "effect_kind = case when effect_kind = ? then effect_kind else 'unknown' end"
-                )
-                values = replacement
-            elif output is None:
-                sql = "delete from tool_idempotency"
-            else:
-                from app.application.agent_orchestrator.tool_process import dump_tool_output
+    from app.application.agent_orchestrator.tool_process import dump_tool_output
 
-                sql = "update tool_idempotency set inflight = 0, output_json = ?"
-                values = (dump_tool_output(output),)
-            sql += " where scope_key = ? and owner = ? and inflight = 1"
-            if conn.execute(sql, (*values, key, owner)).rowcount == 1:
-                return True
-            if not recovering:
-                raise RuntimeError("工具幂等执行权已变化，必须核验原调用结果")
-            conn.rollback()
-            return False
+    receipt = dump_tool_output(output) if output is not None else None
+    try:
+        changed = ToolLedger(path).update(key, owner, receipt, replacement)
     except sqlite3.Error:
-        if not recovering:
-            raise
-        return False
+        if recovering or replacement is not None:
+            return False
+        raise
+    if not changed and not recovering and replacement is None:
+        raise RuntimeError("工具幂等执行权已变化，必须核验原调用结果")
+    return changed
 
 
 def _retained_result(output: dict[str, Any]) -> dict[str, Any] | None:
@@ -598,39 +505,22 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
         return empty
     suffix = f":{key}"
     prefix = f"{tenant}:"
-    matched: list[dict[str, Any]] = []
     path = _idempotency_path(create_parent=False)
-    # A missing/incompatible ledger is missing evidence, never a fresh empty
-    # ledger proving no effect. Propagate storage errors to the caller.
-    with closing(_read_ledger(path)) if path is not None else nullcontext() as conn:
-        if conn is not None:
-            conn.execute("begin")
-            bindings = (
-                conn.execute("select server_scope_key, scope_key from tool_idempotency_bindings")
-                if _has_claim_bindings(conn)
-                else ()
-            )
-        else:
-            bindings = list(_IDEMPOTENCY_BINDINGS.items())
-        bound_scopes = {
-            str(scope) for server, scope in bindings
-            if str(server).startswith(prefix) and str(server).endswith(suffix)
-            and str(scope).startswith(prefix)
+    if path is None:
+        bound = {
+            scope for server, scope in list(_IDEMPOTENCY_BINDINGS.items())
+            if server.startswith(prefix) and server.endswith(suffix) and scope.startswith(prefix)
         }
-        # Do not migrate historical ledgers or decode another tenant's receipts.
-        if conn is not None:
-            rows = conn.execute(
-                "select scope_key, fingerprint, owner, inflight, output_json, effect_kind from tool_idempotency"
-                if _has_effect_kind(conn)
-                else "select scope_key, fingerprint, owner, inflight, output_json, null from tool_idempotency"
-            )
-        else:
-            rows = list(_IDEMPOTENCY.items())
-        for scope, *fields in rows:
-            if scope in bound_scopes or (str(scope).endswith(suffix) and str(scope).startswith(prefix)):
-                matched.append(
-                    dict(fields[0]) if conn is None else {**_stored_claim(tuple(fields)), "effect_kind": fields[4]}
-                )
+        matched = [
+            dict(record) for scope, record in list(_IDEMPOTENCY.items())
+            if scope in bound or (scope.startswith(prefix) and scope.endswith(suffix))
+        ]
+    else:
+        # A missing ledger must raise. Only read this tenant's original effects.
+        matched = [
+            {**_stored_claim(row), "effect_kind": kind}
+            for row, kind in ToolLedger(path).effects(prefix, suffix)
+        ]
     if not matched:
         return empty
     effect, committed, in_flight, unknown, failed = tool_effect_summary(matched, _retained_result)
@@ -730,39 +620,34 @@ def _customer_create_effect(
 
 
 def _reread_claim(key: str, *, durable_read_only: bool = False) -> dict[str, Any] | None:
-    conn: sqlite3.Connection | None
-    if durable_read_only:
-        path = _idempotency_path(create_parent=False)
-        if path is None:
-            return None
-        try:
-            conn = _read_ledger(path)
-        except (OSError, sqlite3.Error):
-            return None
-    else:
-        conn = _idempotency_conn()
-        if conn is None:
-            return _IDEMPOTENCY.get(key)
+    path = _idempotency_path(create_parent=not durable_read_only)
+    if path is None:
+        return None if durable_read_only else _IDEMPOTENCY.get(key)
     try:
-        row = conn.execute(_CLAIM_QUERY + " where scope_key = ?", (key,)).fetchone()
-    except sqlite3.Error:
+        row = ToolLedger(path).read(key, durable_read_only)
+    except (OSError, sqlite3.Error):
+        if not durable_read_only:
+            raise
         return None
-    finally:
-        conn.close()
     return _stored_claim(row) if row is not None else None
 
 
 def recover_idempotent_claims() -> dict[str, int]:
     """Retain unfinished claims: another process may still run or have committed an effect."""
     report = {"cleared_unknown": 0, "retained_unknown": 0, "replayable": 0}
+
+    def count(record: dict[str, Any]) -> None:
+        saved = _saved_result(record)
+        replay = not record.get("inflight") and saved and saved.get("success") is True
+        report["replayable" if replay else "retained_unknown"] += 1
+
     with _IDEMPOTENCY_LOCK:
-        conn = _idempotency_conn()
-        with closing(conn) if conn is not None else nullcontext():
-            records = map(_stored_claim, conn.execute(_CLAIM_QUERY)) if conn is not None else _IDEMPOTENCY.values()
-            for record in records:
-                saved = _saved_result(record)
-                replay = not record.get("inflight") and saved and saved.get("success") is True
-                report["replayable" if replay else "retained_unknown"] += 1
+        path = _idempotency_path()
+        if path is None:
+            for record in _IDEMPOTENCY.values():
+                count(record)
+        else:
+            ToolLedger(path).scan(lambda row: count(_stored_claim(row)))
     return report
 
 
@@ -829,7 +714,7 @@ def _begin_idempotent_replay(
     if key.endswith(":"):
         return "", None
 
-    def refuse(code, message, *, reason=None, uncertain=False):
+    def refuse(code: str, message: str, *, reason: str | None = None, uncertain: bool = False) -> tuple[str, dict[str, Any]]:
         denial = _denial(
             code, message, context=context, tool_id=tool_id, action=action, reason=reason or code
         )
@@ -859,7 +744,7 @@ def _begin_idempotent_replay(
     }
     key, current = _try_claim(key, record, server_key=server_key)
 
-    def acquired(new_owner):
+    def acquired(new_owner: str) -> tuple[str, None]:
         record["owner"] = new_owner
         _IDEMPOTENCY[key] = record
         _LIVE_OWNERS.add(new_owner)
@@ -944,12 +829,9 @@ def finish_idempotent_replay(key: str, output: dict[str, Any]) -> None:
 
 def clear_idempotent_replay_for_tests() -> None:
     drop_process_idempotency_memory()
-    conn = _idempotency_conn()
-    if conn is not None:
-        with closing(conn):
-            conn.execute("delete from tool_idempotency_bindings")
-            conn.execute("delete from tool_idempotency")
-            conn.commit()
+    path = _idempotency_path()
+    if path is not None:
+        ToolLedger(path).clear_for_tests()
 
 
 def classify_http_status(status: int) -> dict[str, Any]:

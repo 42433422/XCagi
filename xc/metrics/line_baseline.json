@@ -1,5 +1,5 @@
 {
-  "lines": 3159592,
+  "lines": 3159769,
   "updated": "2026-12-30",
-  "note": "Migrate event reconciliation, plan generation and atomic takeover to typed Rust. Move private SQL snapshots without deep copies and test caller isolation across both stores"
+  "note": "Move tool claim, owner transfer and tenant-scoped readback to native rusqlite with legacy schema support, typed tool boundaries and cross-tenant regression coverage"
 }

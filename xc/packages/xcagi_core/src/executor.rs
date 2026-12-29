@@ -310,6 +310,33 @@ mod python {
     type Value<'py> = Bound<'py, PyAny>;
     type Witnesses<'py> = (Value<'py>, Value<'py>, Value<'py>);
 
+    #[pyfunction(signature = (failure, exception_type, category=None))]
+    fn executor_failure<'py>(
+        failure: &Row<'py>,
+        exception_type: &str,
+        category: Option<&str>,
+    ) -> PyResult<Row<'py>> {
+        use crate::{execution::tool_failure_policy, memory_graph::object};
+        let py = failure.py();
+        let out = if let Some(category) = category {
+            let field = |key: &str| failure.as_any().get_item(key)?.extract::<bool>();
+            let reconcile = field("reconciliation_required")?;
+            let (code, strategy, stop) =
+                tool_failure_policy(category, field("retryable")?, reconcile);
+            if stop {
+                failure.set_item("retryable", false)?;
+                failure.set_item("recovery_action", "stop")?;
+            }
+            object!(py; success: false, error_code: code, message: "工具执行失败",
+                exception_type: exception_type, failure_category: if reconcile { "unknown_side_effects" } else { category },
+                recovery_strategy: strategy)
+        } else {
+            object!(py; success: false, error_code: "tool_exception", error_type: exception_type, message: "工具执行失败")
+        };
+        out.update(failure.as_mapping())?;
+        Ok(out)
+    }
+
     #[pyfunction]
     fn executor_unknown(result: &Row<'_>, steps: &Value<'_>) -> PyResult<bool> {
         if unknown_output(result.as_any(), steps)? {
@@ -374,7 +401,7 @@ mod python {
         super::process::register(m)?;
         native_functions!(m;
             executor_employee_call, executor_deadline, executor_unknown, executor_settlement,
-            worker_disposition, executor_receipt,
+            worker_disposition, executor_receipt, executor_failure,
         )
     }
 }

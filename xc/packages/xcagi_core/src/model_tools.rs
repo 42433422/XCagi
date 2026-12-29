@@ -13,6 +13,31 @@ use pyo3::{
 use serde_json::{value::RawValue, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Model proposals and live dispatch share the same authority boundary.
+/// The three business targets select an existing object, never the host run.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn model_authority_override(keys: Vec<String>, tool: &str, action: &str) -> bool {
+    use crate::arguments::{CONTROL, IDENTITY};
+    let business = matches!(
+        (tool, action),
+        ("elt_import", "preview" | "execute") | ("enterprise_cognition", "evaluate")
+    );
+    #[rustfmt::skip]
+    const DISPATCH: &[&str] = &[
+        "human_approved", "approved_by", "approved_step_id", "approval_id", "approval_grant",
+        "approval_request_id", "approval_receipt", "runtime_context", "tool_schema_digest",
+        "idempotency_key", "business_action_id", "call_id", "tool_call_id", "step_id", "node_id",
+        "task_id", "parent_run_id",
+    ];
+    keys.iter().map(String::as_str).any(|key| {
+        key.starts_with('_')
+            || CONTROL.contains(&key)
+            || DISPATCH.contains(&key)
+            || (key == "run_id" && !business)
+            || (key != "authenticated_local_user_id" && IDENTITY.contains(&key))
+    })
+}
+
 #[derive(Debug)]
 pub enum ToolError {
     Request(u16, &'static str),
@@ -705,7 +730,7 @@ fn tool_projection<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    native_functions!(m; normalize_action, tool_projection)?;
+    native_functions!(m; normalize_action, tool_projection, model_authority_override)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

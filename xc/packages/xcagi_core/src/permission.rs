@@ -8,6 +8,7 @@ use pyo3::{
     types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple},
 };
 
+pub mod ledger;
 #[cfg(feature = "python")]
 mod turn;
 
@@ -935,6 +936,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_COST", COST)?;
     m.add("DEFAULT_LOW_RISK_COST", LOW_COST)?;
     turn::register(m)?;
+    m.add_class::<ledger::ToolLedger>()?;
     native_functions!(m;
         tool_context_fields, replay_scope_fields, tool_http_error, tool_permission,
         tool_action_policy, tool_cost_units, aiopen_tool_risk, tool_approval_review,
