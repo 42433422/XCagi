@@ -11,6 +11,8 @@ from typing import Any
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
+from xcagi_core import MAX_ATTACHMENT_BYTES, owned_uploads, upload_read_limit, valid_upload_ids
+
 from app.application.shipment_excel_elt_security import open_elt_input_file
 from app.db.models.elt import EltUpload
 from app.db.session import get_db
@@ -18,13 +20,11 @@ from app.domain.task_lifecycle.attachment_coverage import MAX_PAGED_TEXT
 from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from app.infrastructure.tenant_scope import tenant_scope
 
-MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
 MAX_TEXT = 24_000
 MAX_PAGED_PDF_PAGES = 2_000
 _CONTEXT_FILE_BYTES = 256 * 1024
 _CONTEXT_PACKAGE_BYTES = 2 * 1024 * 1024
 _CONTEXT_TEXT_BYTES = 16 * 1024
-_CONTEXT_SUFFIXES = frozenset({".csv", ".docx"})
 
 
 class AttachmentInputError(ValueError):
@@ -329,14 +329,9 @@ def _decode(
     if suffix == ".csv":
         return finish(raw.decode("utf-8-sig"))
     if suffix == ".docx":
-        return finish(
-            _docx_preview(
-                raw,
-                coverage,
-                budget=budget or (_InlineReadBudget() if inline_context else None),
-                paged=offset is not None,
-            )
-        )
+        if budget is None and inline_context:
+            budget = _InlineReadBudget()
+        return finish(_docx_preview(raw, coverage, budget=budget, paged=offset is not None))
     raise AttachmentInputError("附件格式暂不支持，请重新上传 PDF、图片、CSV 或 XLSX")
 
 
@@ -348,12 +343,7 @@ def resolve_attachment_inputs(
     ids = context.get("attachment_upload_ids")
     if ids is None:
         return []  # Legacy evidence remains untrusted context, never an ingestible artifact.
-    if (
-        not isinstance(ids, list)
-        or not 1 <= len(ids) <= 16
-        or any(not isinstance(item, str) or not item or len(item) > 80 for item in ids)
-        or len(set(ids)) != len(ids)
-    ):
+    if not valid_upload_ids(ids):
         raise AttachmentInputError("附件引用无效，请重新上传")
     if validate_actor_context(context) is not None:
         raise AttachmentInputError("附件需要有效登录授权，请重新登录")
@@ -378,21 +368,15 @@ def resolve_attachment_inputs(
             expiry = row.expires_at
             if expiry is None or expiry.replace(tzinfo=UTC) <= datetime.now(UTC):
                 raise AttachmentInputError("附件已过期，请重新上传")
-            max_bytes = budget.file_bytes if budget is not None else MAX_ATTACHMENT_BYTES
-            if budget is not None and (
-                row.suffix not in _CONTEXT_SUFFIXES or row.size_bytes > max_bytes
-            ):
+            max_bytes = upload_read_limit(row.suffix, row.size_bytes, budget.file_bytes if budget else None)
+            if max_bytes is None:
                 return []
             try:
                 with open_elt_input_file(row.storage_path, owner_user_id=owner) as stream:
                     raw = stream.read(max_bytes + 1)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise AttachmentInputError("附件无法安全读取，请重新上传") from exc
-            if (
-                len(raw) > max_bytes
-                or len(raw) != row.size_bytes
-                or hashlib.sha256(raw).hexdigest() != row.sha256
-            ):
+            if len(raw) > max_bytes or len(raw) != row.size_bytes or hashlib.sha256(raw).hexdigest() != row.sha256:
                 raise AttachmentInputError("附件内容校验失败，请重新上传")
             try:
                 text, coverage = _decode(raw, row.suffix, budget=budget, offset=offset)
@@ -466,11 +450,9 @@ def read_bound_chat_attachment(
             raise AttachmentInputError("附件读取需要原对话任务")
         _, binding, _ = parent
         request = binding.run.metadata["runtime_goal_contract"]["request"]
-        selected, expected = upload_id, None
-        for item in request["attachments"]:
-            if item.get("source") == "owned_elt_upload" and item["metadata"]["upload_id"] == upload_id:
-                expected = item["metadata"]["sha256"]
-                break
+        selected = upload_id
+        matches = [sha for key, sha, _ in owned_uploads(request["attachments"], False) if key == selected]
+        expected = matches[0] if len(matches) == 1 else None
     if not expected:
         raise AttachmentInputError("附件未绑定到当前对话任务")
     [artifact] = resolve_attachment_inputs(

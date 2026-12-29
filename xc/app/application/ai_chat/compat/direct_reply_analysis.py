@@ -11,10 +11,7 @@ from typing import Any
 
 from app.application.agent_runtime.prompt_registry import get_prompt
 from app.domain.task_lifecycle.metric_answer import (
-    DELIVERY_CATEGORIES,
-    MARKET_CATEGORIES,
     compute_metric_answer,
-    percentage,
     requests_arithmetic,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -111,73 +108,6 @@ class _Inventory(str):
 
 def _requires_read_answer(message: str) -> bool:
     return requests_arithmetic(message) or bool(_OPEN_ANALYSIS_RE.search(message or ""))
-
-
-def _derived_metrics(rows: dict[str, Any]) -> dict[str, Any]:
-    derived: dict[str, Any] = {}
-    market = rows.get("market")
-    if isinstance(market, dict) and isinstance(market.get("counts"), dict):
-        counts = market["counts"]
-        total = counts.get("total")
-        if type(total) is int and total >= 0:
-            ratios = {
-                label: percentage(counts[key], total)
-                for key, label, _ in MARKET_CATEGORIES
-                if type(counts.get(key)) is int
-            }
-            ranked = sorted(
-                (
-                    (label, counts[key])
-                    for key, label, _ in MARKET_CATEGORIES
-                    if type(counts.get(key)) is int
-                ),
-                key=lambda item: item[1],
-                reverse=True,
-            )
-            market_derived: dict[str, Any] = {"ratios_of_total": ratios}
-            if ranked:
-                market_derived["ranking_desc"] = [{"name": n, "count": v} for n, v in ranked]
-            if type(counts.get("listed")) is int and type(counts.get("delisted")) is int:
-                listed, delisted = counts["listed"], counts["delisted"]
-                market_derived["listed_vs_delisted"] = {
-                    "listed": listed,
-                    "delisted": delisted,
-                    "more": (
-                        "在架" if listed > delisted else ("下架" if delisted > listed else "一样多")
-                    ),
-                    "diff": abs(listed - delisted),
-                }
-            derived["market"] = market_derived
-    delivery = rows.get("delivery")
-    if isinstance(delivery, dict):
-        totals = {
-            label: delivery[key]["total"]
-            for key, label, _ in DELIVERY_CATEGORIES
-            if isinstance(delivery.get(key), dict) and type(delivery[key].get("total")) is int
-        }
-        if totals:
-            sum_total = sum(totals.values())
-            ranked = sorted(totals.items(), key=lambda item: item[1], reverse=True)
-            derived["delivery"] = {
-                "sum_total": sum_total,
-                "ratios_of_sum": {label: percentage(val, sum_total) for label, val in totals.items()},
-                "ranking_desc": [{"name": n, "count": v} for n, v in ranked],
-            }
-    tasks = rows.get("tasks")
-    if (
-        isinstance(tasks, dict)
-        and type(tasks.get("checked")) is int
-        and isinstance(tasks.get("failed"), list)
-    ):
-        checked = tasks["checked"]
-        failed = len(tasks["failed"])
-        derived["tasks"] = {
-            "checked": checked,
-            "failed": failed,
-            "verified": tasks.get("verified"),
-            "failed_ratio": percentage(failed, checked),
-        }
-    return derived
 
 
 def _deterministic_read_answer(message: str, rows: dict[str, Any]) -> str:

@@ -48,42 +48,19 @@ def _pending_rows(repository, after):
 
 def _scan_question(repository, run, stopped):
     from app.application.agent_orchestrator.kellai_owner_question import (
-        owner_question,
+        bound_question,
         resume_owner_reply,
     )
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-    from app.application.tools.kellai import delivery_request_id
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     marker = run.metadata.get(_MARKER)
     if run.status != "waiting_user" or not isinstance(marker, dict):
         return False
-    if not all(
-        isinstance(marker.get(key), str) and marker[key]
-        for key in (
-            "step_id",
-            "send_run_id",
-            "send_step_id",
-            "request_id",
-            "owner_binding_id",
-            "life_id",
-            "question_sha256",
-        )
-    ):
+    if not all(isinstance(marker.get(key), str) and marker[key] for key in ("step_id", "send_run_id", "send_step_id")):
         return False
     context = run.metadata.get("runtime_context") or {}
     owner = binding.owner_contact_for(context)
-    if (
-        marker["life_id"] != owner["life_id"]
-        or marker["owner_binding_id"] != owner["owner_binding_id"]
-    ):
-        return False
-    question = owner_question(run, marker["step_id"], owner)
-    request_id = delivery_request_id(marker["send_run_id"], marker["send_step_id"])
-    if marker["request_id"] != request_id or marker["question_sha256"] != canonical_digest(
-        question["send_params"]
-    ):
-        return False
+    _, request_id = bound_question(run, marker["step_id"], owner, marker)
     prior = run.metadata.get(_CURSOR) or {}
     prior = prior if isinstance(prior, dict) and prior.get("request_id") == request_id else {}
     after = prior.get("after_id", 0)

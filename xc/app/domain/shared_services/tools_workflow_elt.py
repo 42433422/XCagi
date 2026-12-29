@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import time
 from collections.abc import Callable
 from functools import partial
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from sqlalchemy import or_
+from xcagi_core import io_seconds
 
 from app.application.elt.auxiliary_assets import _knowledge_receipt, _template_receipt
 from app.application.elt.availability import elt_unavailability
@@ -29,6 +31,11 @@ from app.application.tools.workflow_spreadsheet_scope import (
 )
 from app.db.models.elt import EltUpload
 from app.db.session import get_db
+from app.domain.task_lifecycle.tool_timeouts import (
+    ELT_LINKED_PREVIEW_TIMEOUT_SECONDS,
+    EXECUTION_TIMEOUT_SECONDS,
+    PREVIEW_TIMEOUT_SECONDS,
+)
 from app.domain.workflow.elt_receipts import (
     CONFIRMATION_KEY,
     PREVIEW_PENDING,
@@ -56,8 +63,6 @@ if TYPE_CHECKING:
 
 EXECUTION_PENDING = {"queued", "executing", "persisting"}
 EXECUTION_UNCERTAIN = EXECUTION_PENDING | {"outcome_unknown"}
-PREVIEW_TIMEOUT_SECONDS = 120
-EXECUTION_TIMEOUT_SECONDS = 240
 POLL_INTERVAL_SECONDS = 0.5
 
 
@@ -203,8 +208,6 @@ def _renew_file_stage(runtime_context: dict[str, Any], stage: str) -> None:
 
 
 def _linked_preview_cap(runtime_context: dict[str, Any]) -> float:
-    from app.domain.task_lifecycle.tool_timeouts import ELT_LINKED_PREVIEW_TIMEOUT_SECONDS
-
     if runtime_context.get("_elt_linked_preview_used") is not True:
         _renew_file_stage(runtime_context, "linked_preview")
         runtime_context["_elt_linked_preview_used"] = True
@@ -215,9 +218,14 @@ def _wait_timeout(params: dict[str, Any], runtime_context: dict[str, Any], cap: 
     declared = params.get("_wait_timeout")
     limit = float(declared) if isinstance(declared, (int, float)) and declared > 0 else cap
     remaining = _remaining_budget(runtime_context)
-    if remaining is None:
-        return min(limit, cap)
-    return max(0.0, min(limit, cap, remaining))
+    return float(io_seconds(min(limit, cap), math.inf if remaining is None else remaining))
+
+
+def _wait_preview(service, run_id, owner_id, params, context, cap=PREVIEW_TIMEOUT_SECONDS):
+    return _wait(
+        service, run_id, owner_id, pending=PREVIEW_PENDING,
+        timeout=_wait_timeout(params, context, cap), runtime_context=context,
+    )
 
 
 def _batch_result_text(action: str, label: str, out: dict[str, Any]) -> str:
@@ -367,9 +375,9 @@ def _wait(
         previous_record, previous_stage = record, stage
         if str(data.get("status") or "") not in pending:
             return data
-        if time.monotonic() >= deadline:
+        if not (delay := io_seconds(POLL_INTERVAL_SECONDS, deadline - time.monotonic())):
             return data
-        time.sleep(POLL_INTERVAL_SECONDS)
+        time.sleep(delay)
 
 
 def _execution_message(summary: dict, notes: str) -> str:
@@ -802,14 +810,7 @@ def _preview(
     except EltError as exc:
         return _failure(exc.code, exc.message)
     run_id = str(created.get("id") or "")
-    data = _wait(
-        service,
-        run_id,
-        actor.id,
-        pending=PREVIEW_PENDING,
-        timeout=_wait_timeout(params, runtime_context, PREVIEW_TIMEOUT_SECONDS),
-        runtime_context=runtime_context,
-    )
+    data = _wait_preview(service, run_id, actor.id, params, runtime_context)
     summary = _summary(data)
     summary["customer_products"] = _read_linked_companion(service, actor, data)
     if not summary.get("target_type"):
@@ -1173,14 +1174,7 @@ def _execute(params: dict, runtime_context: dict) -> dict:
                 if _linked_shipment_id(current)
                 else PREVIEW_TIMEOUT_SECONDS
             )
-            current = _wait(
-                service,
-                run_id,
-                actor.id,
-                pending=PREVIEW_PENDING,
-                timeout=_wait_timeout(params, runtime_context, wait_cap),
-                runtime_context=runtime_context,
-            )
+            current = _wait_preview(service, run_id, actor.id, params, runtime_context, wait_cap)
             if (
                 not resumed
                 and _interrupted_linked_preview(current)
@@ -1188,14 +1182,7 @@ def _execute(params: dict, runtime_context: dict) -> dict:
             ):
                 with get_db() as db:
                     _resume_linked_preview(service, db, actor.id, current)
-                current = _wait(
-                    service,
-                    run_id,
-                    actor.id,
-                    pending=PREVIEW_PENDING,
-                    timeout=_wait_timeout(params, runtime_context, wait_cap),
-                    runtime_context=runtime_context,
-                )
+                current = _wait_preview(service, run_id, actor.id, params, runtime_context, wait_cap)
             status = str(current.get("status") or "")
         if status in PREVIEW_PENDING or _interrupted_linked_preview(current):
             return _failure(
@@ -1415,24 +1402,10 @@ def _wait_linked_preview(service, owner_id: int, data: dict, context: dict) -> d
         return {}
     try:
         can_renew = callable(context.get("_renew_elt_file_deadline"))
-        current = _wait(
-            service,
-            run_id,
-            owner_id,
-            pending=PREVIEW_PENDING,
-            timeout=0.0 if can_renew else _wait_timeout({}, context, PREVIEW_TIMEOUT_SECONDS),
-            runtime_context=context,
-        )
+        cap = 0.0 if can_renew else PREVIEW_TIMEOUT_SECONDS
+        current = _wait_preview(service, run_id, owner_id, {}, context, cap)
         if can_renew and current.get("status") in PREVIEW_PENDING:
-            cap = _linked_preview_cap(context)
-            current = _wait(
-                service,
-                run_id,
-                owner_id,
-                pending=PREVIEW_PENDING,
-                timeout=_wait_timeout({}, context, cap),
-                runtime_context=context,
-            )
+            current = _wait_preview(service, run_id, owner_id, {}, context, _linked_preview_cap(context))
     except EltError as exc:
         current = {"status": "failed", "error": {"code": exc.code}}
     return {**(current or {"status": "outcome_unknown"}), "id": run_id}

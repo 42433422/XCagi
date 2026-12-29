@@ -565,7 +565,7 @@ async def test_visual_turn_with_untrusted_history_defers_before_model(monkeypatc
 
 def _patch_market(monkeypatch, counts=None):
     if counts is None:
-        counts = {"total": 198, "listed": 140, "pending": 0, "restricted": 0, "delisted": 58}
+        counts = _market_rows(140, 58)["market"]["counts"]
     monkeypatch.setattr("app.application.tools.platform_read.platform_read_allowed", lambda ctx: True)
     observe = AsyncMock(return_value={"counts": counts, "source": "market_admin_catalog"})
     monkeypatch.setattr(lane, "_observe", observe)
@@ -577,14 +577,17 @@ async def _read_market(question, *, analysis=False, **kwargs):
     return await lane._read_reply(_body(question), _context(), route, None, **kwargs)
 
 
-@pytest.mark.asyncio
-async def test_read_reply_computes_exact_difference_even_when_router_sets_analysis_false(monkeypatch):
+@pytest.mark.parametrize(("question", "analysis", "conclusion"), [
+    ("在架和下架哪个多、多多少？", False, "在架更多，比下架多 82 个（140 - 58 = 82）。"),
+    ("下架商品占总数的百分之几？", True, "下架 58 个，占商品总数 198 的 29.29%（58 / 198）。"),
+])
+async def test_exact_market_answer_without_model(monkeypatch, question, analysis, conclusion):
     _patch_market(monkeypatch)
     llm_call = _patch_answer(monkeypatch, "should not be called")
-    payload = await _read_market("在架和下架哪个多、多多少？", analysis=False)
+    payload = await _read_market(question, analysis=analysis)
     assert payload["success"] is True
     assert "商品总数 198，在架 140，待审 0，受限 0，下架 58。" in payload["response"]
-    assert "在架更多，比下架多 82 个（140 - 58 = 82）。" in payload["response"]
+    assert conclusion in payload["response"]
     llm_call.assert_not_awaited()
 
 
@@ -646,16 +649,6 @@ async def test_task_rates_exclude_unfinished_and_unverified_success(monkeypatch)
                                     {"action": "read", "queries": ["tasks"]}, None)
     assert "已核验成功率 16.67%（1 / 6）" in result["response"]
     assert "失败率 16.67%（1 / 6）" in result["response"]
-
-
-@pytest.mark.asyncio
-async def test_read_reply_computes_exact_ratio_without_entering_enterprise(monkeypatch):
-    _patch_market(monkeypatch)
-    llm_call = _patch_answer(monkeypatch, "should not be called")
-    payload = await _read_market("下架商品占总数的百分之几？", analysis=True)
-    assert payload["success"] is True
-    assert "下架 58 个，占商品总数 198 的 29.29%（58 / 198）。" in payload["response"]
-    llm_call.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -728,36 +721,22 @@ def test_capability_summary_projects_authorized_tools_and_business_db_entities(m
     assert "business_db(read[customers,products]):受控业务数据库读取" in summary
 
 
-@pytest.mark.parametrize(
-    ("message", "rows", "expected"),
-    [
-        (
-            "在架和下架哪个少、少多少？",
-            {"market": {"counts": {"total": 198, "listed": 140, "pending": 0, "restricted": 0, "delisted": 58}}},
-            "下架更少，比在架少 82 个（140 - 58 = 82）。",
-        ),
-        (
-            "在架和下架哪个多？",
-            {"market": {"counts": {"total": 100, "listed": 50, "pending": 0, "restricted": 0, "delisted": 50}}},
-            "在架与下架一样多，均为 50 个（差值 0）。",
-        ),
-        (
-            "购买交付和体验交付哪个多、多多少？",
-            {"delivery": {"enterprise_customers": 10, "standard": {"total": 12}, "trial": {"total": 30}, "custom": {"total": 4}}},
-            "体验交付更多，比购买交付多 18 单（30 - 12 = 18）。",
-        ),
-        (
-            "最近任务失败率是多少？",
-            {"tasks": {"checked": 20, "failed": [{"task_id": "t1", "error": "x"}, {"task_id": "t2", "error": "y"}, {"task_id": "t3", "error": "z"}]}},
-            "最近 20 个任务中失败 3 个，失败率 15%（3 / 20）。",
-        ),
-        (
-            "下架占比是多少？",
-            {"market": {"counts": {"total": 0, "listed": 0, "pending": 0, "restricted": 0, "delisted": 0}}},
-            "商品总数为 0，无法计算占比。",
-        ),
-    ],
-)
+def _market_rows(listed, delisted):
+    return {"market": {"counts": {"total": listed + delisted, "listed": listed,
+                                   "pending": 0, "restricted": 0, "delisted": delisted}}}
+
+
+@pytest.mark.parametrize(("message", "rows", "expected"), [
+    ("在架和下架哪个少、少多少？", _market_rows(140, 58), "下架更少，比在架少 82 个（140 - 58 = 82）。"),
+    ("在架和下架哪个多？", _market_rows(50, 50), "在架与下架一样多，均为 50 个（差值 0）。"),
+    ("购买交付和体验交付哪个多、多多少？",
+     {"delivery": {"enterprise_customers": 10, "standard": {"total": 12}, "trial": {"total": 30}, "custom": {"total": 4}}},
+     "体验交付更多，比购买交付多 18 单（30 - 12 = 18）。"),
+    ("最近任务失败率是多少？",
+     {"tasks": {"checked": 20, "failed": [{"task_id": t, "error": e} for t, e in zip(("t1", "t2", "t3"), "xyz", strict=True)]}},
+     "最近 20 个任务中失败 3 个，失败率 15%（3 / 20）。"),
+    ("下架占比是多少？", _market_rows(0, 0), "商品总数为 0，无法计算占比。"),
+])
 def test_deterministic_read_answer_covers_comparison_and_ratio_edge_cases(message, rows, expected):
     assert _deterministic_read_answer(message, rows) == expected
 
@@ -889,7 +868,7 @@ async def test_bound_module_read_uses_registered_receipt_after_long_catalog(monk
     assert payload["message"] == "共3项" and payload["data"]["module_run_id"] == "real"
     assert payload["run_id"] == "direct-run"
     spec.read_only = False
-    assert await lane._module_read(dict(tool_id=tool, operation="query_list"), body.context, "", None, None) is None
+    assert await lane._module_read({"tool_id": tool, "operation": "query_list"}, body.context, "", None, None) is None
     execute.assert_called_once()
 
 def test_module_selection_rejects_unregistered_calls_and_unsubstantiated_answers():

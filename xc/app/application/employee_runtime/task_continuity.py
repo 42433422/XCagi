@@ -27,6 +27,9 @@ from xcagi_core import (
     employee_continuity_scope,
     employee_historical_task,
 )
+from xcagi_core import (
+    named_tool_timeout_seconds as _named_timeout,
+)
 
 from app.application.employee_runtime.workspace_io import workspace_directory, workspace_file
 
@@ -69,10 +72,8 @@ def task_admission_origin(context: dict[str, Any], workspace: str | Path) -> dic
 
 def named_tool_timeout_seconds(name: str) -> float | None:
     """ELT skips the short 8s limit; a trusted invocation budget still applies."""
-    key = str(name or "")
-    if key in {"parse_office_file", "office_parse_elt", "data_docking"} or key.startswith("elt_"):
-        return None
-    return 8.0
+    seconds: float | None = _named_timeout(str(name or ""))
+    return seconds
 
 
 def _step_from(task_id: str, raw: dict[str, Any], index: int) -> dict[str, Any]:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from xcagi_core import delivery_reply
+
 from app.application import kellai_binding_app_service as binding
 from app.application.agent_orchestrator.clarification import ClarificationAnswerError
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -60,19 +62,10 @@ def owner_question(run, step_id, owner):
         or spec.input_schema.get("properties", {}).get(fields[0], {}).get("type") != "string"
     ):
         raise ClarificationAnswerError("该原始问题需要在任务界面回答")
-    reference = canonical_digest(
-        [
-            run.run_id,
-            step.step_id,
-            step.started_at,
-            step.params,
-            target.step_id,
-            target.tool_id,
-            target.action,
-            target.params,
-            owner,
-        ]
-    )
+    reference = canonical_digest([
+        run.run_id, step.step_id, step.started_at, step.params,
+        target.step_id, target.tool_id, target.action, target.params, owner,
+    ])
     return {
         "field": fields[0],
         "send_params": {
@@ -83,6 +76,26 @@ def owner_question(run, step_id, owner):
             "content": f"{question}\n提问编号 {reference}",
         },
     }
+
+
+def _marker(params, owner, sent_run, sent_step):
+    return {
+        "step_id": params["owner_question"]["step_id"],
+        "send_run_id": sent_run,
+        "send_step_id": sent_step,
+        "request_id": delivery_request_id(sent_run, sent_step),
+        "owner_binding_id": owner["owner_binding_id"],
+        "life_id": owner["life_id"],
+        "question_sha256": canonical_digest(params),
+    }
+
+
+def bound_question(run, step_id, owner, source):
+    question = owner_question(run, step_id, owner)
+    expected = _marker(question["send_params"], owner, source["send_run_id"], source["send_step_id"])
+    if run.metadata.get("kellai_owner_question") != expected:
+        raise ClarificationAnswerError("入站通知没有关联这个原始提问的已批准发送")
+    return question, expected["request_id"]
 
 
 def register_owner_question(params, context, request_id):
@@ -99,15 +112,9 @@ def register_owner_question(params, context, request_id):
             prepared = owner_question(run, target["step_id"], owner)
             if params != prepared["send_params"]:
                 raise PermissionError("发送参数或联系人已不同于原提问")
-            marker = {
-                "step_id": target["step_id"],
-                "send_run_id": context["run_id"],
-                "send_step_id": context["step_id"],
-                "request_id": request_id,
-                "owner_binding_id": owner["owner_binding_id"],
-                "life_id": owner["life_id"],
-                "question_sha256": canonical_digest(params),
-            }
+            marker = _marker(params, owner, context["run_id"], context["step_id"])
+            if request_id != marker["request_id"]:
+                raise PermissionError("发送请求与原提问不匹配")
             previous = run.metadata.get("kellai_owner_question")
             if (
                 previous != marker
@@ -125,34 +132,18 @@ def register_owner_question(params, context, request_id):
 
 
 def resume_owner_reply(run, step_id, source, *, context, repository, orchestrator, queue):
-    if not isinstance(source, dict) or set(source) != {
-        "send_run_id",
-        "send_step_id",
-        "provider_message_id",
-    }:
+    if not isinstance(source, dict) or source.keys() != {"send_run_id", "send_step_id", "provider_message_id"}:
         raise ClarificationAnswerError("必须提供原提问发送任务、发送步骤及渠道入站消息编号")
-    if (
-        not all(
-            isinstance(source[k], str) and 0 < len(source[k]) <= 160
-            for k in ("send_run_id", "send_step_id")
-        )
-        or type(source["provider_message_id"]) is not int
-        or not 1 <= source["provider_message_id"] <= 2_147_483_647
+    incoming = source["provider_message_id"]
+    if type(incoming) is not int or not 1 <= incoming <= 2_147_483_647 or not all(
+        isinstance(source[k], str) and 0 < len(source[k]) <= 160 for k in ("send_run_id", "send_step_id")
     ):
         raise ClarificationAnswerError("原提问或入站消息编号无效")
 
     owner = binding.owner_contact_for(context)
-    question = owner_question(run, step_id, owner)
-    marker = run.metadata.get("kellai_owner_question")
-    if not isinstance(marker, dict) or (
-        marker.get("step_id") != step_id
-        or marker.get("owner_binding_id") != owner["owner_binding_id"]
-        or marker.get("question_sha256") != canonical_digest(question["send_params"])
-        or any(marker.get(k) != source[k] for k in ("send_run_id", "send_step_id"))
-    ):
-        raise ClarificationAnswerError("入站通知没有关联这个原始提问的已批准发送")
+    question, request_id = bound_question(run, step_id, owner, source)
     sent = repository.get(source["send_run_id"])
-    if sent is None or not same_owner(sent, owner):
+    if sent is None or sent.run_id != source["send_run_id"] or not same_owner(sent, owner):
         raise ClarificationAnswerError("原提问发送任务与当前主人不一致")
     step = next((s for s in sent.steps if s.step_id == source["send_step_id"]), None)
     grant = sent.metadata.get("approval_receipt") or {}
@@ -162,8 +153,7 @@ def resume_owner_reply(run, step_id, source, *, context, repository, orchestrato
         or step.params != question["send_params"]
         or grant.get("step_id") != step.step_id
         or not grant.get("approved_by")
-        or grant.get("tool_id") != "kellai"
-        or grant.get("action") != "send"
+        or (grant.get("tool_id"), grant.get("action")) != (step.tool_id, step.action)
     ):
         raise ClarificationAnswerError("未找到这个原始问题发给已绑定联系人的发送审批")
     try:
@@ -182,24 +172,9 @@ def resume_owner_reply(run, step_id, source, *, context, repository, orchestrato
     if proof["status"] != "verified":
         raise ClarificationAnswerError("原始提问的送达尚未核实")
     original = proof["checks"][0]["evidence"]
-    request_id = delivery_request_id(sent.run_id, step.step_id)
-    reply = binding.read_owner_reply(context, request_id, source["provider_message_id"])
+    reply = binding.read_owner_reply(context, request_id, incoming)
     origin = delivery_origin(sent)
-    if (
-        not all(origin.values())
-        or any(reply.get(k) != v for k, v in origin.items())
-        or reply.get("source") != "chatwoot_api"
-        or reply.get("direction") != "inbound"
-        or reply.get("channel_type") != "chatwoot"
-        or reply.get("request_id") != request_id
-        or reply.get("provider_message_id") != str(source["provider_message_id"])
-        or not original.get("provider_message_id")
-        or reply.get("reply_to_provider_message_id") != original["provider_message_id"]
-        or reply.get("contact_id") != owner["contact_id"]
-        or reply.get("provider_contact_id") != owner["provider_contact_id"]
-        or not isinstance(reply.get("content"), str)
-        or not 0 < len(reply["content"].strip()) <= 8000
-    ):
+    if not delivery_reply(reply, request_id, origin, owner, original, str(incoming)):
         raise ClarificationAnswerError("渠道原件未能核实主人的身份或回复所指向的原始问题")
     evidence = {
         "request_id": request_id,

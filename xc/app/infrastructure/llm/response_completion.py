@@ -21,7 +21,7 @@ from xcagi_core import (
     unique_json_object,
 )
 
-_unique_pairs = partial(unique_json_object, message="Duplicate JSON object key")
+unique_model_pairs = partial(unique_json_object, message="Duplicate JSON object key")
 
 # 模型偶尔在 JSON 字符串值里输出裸控制字符（\x00-\x1f），json.loads 会直接拒绝。
 _BARE_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -30,7 +30,7 @@ _BARE_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Reject ambiguous keys and non-finite numbers at model protocol boundaries."""
 
-    parsed = json.loads(raw, object_pairs_hook=_unique_pairs)
+    parsed = json.loads(raw, object_pairs_hook=unique_model_pairs)
     json.dumps(parsed, allow_nan=False)
     return parsed
 

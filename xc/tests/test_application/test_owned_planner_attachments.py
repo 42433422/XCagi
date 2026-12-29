@@ -8,15 +8,43 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from openpyxl import Workbook, load_workbook
 from starlette.requests import Request
 
-from app.application.agent_orchestrator.attachment_inputs import resolve_attachment_inputs
+from app.application.agent_orchestrator.attachment_inputs import (
+    MAX_TEXT,
+    _decode,
+    read_bound_chat_attachment,
+    resolve_attachment_inputs,
+)
+from app.application.elt.service_uploads import register_chat_upload
+from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
+from app.db import session as db_session
 from app.db.models.elt import EltUpload
 from app.fastapi_routes.domains.agent.route_support import authenticated_runtime_context
 from app.infrastructure.auth.agent_principal import require_agent_principal
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.owned_attachments import owned as owned
+
+
+@pytest.mark.parametrize("ids", [(), [], [0], ["x", "x"], ["中" * 81], [str(i) for i in range(17)]])
+def test_invalid_upload_selection_refused_before_session_or_file_lookup(ids):
+    with pytest.raises(ValueError, match="附件引用无效"):
+        resolve_attachment_inputs({"attachment_upload_ids": ids})
+
+
+def test_ambiguous_goal_upload_cannot_be_reopened(owned, monkeypatch):
+    context, _ = owned
+    [row] = resolve_attachment_inputs(context)
+    request = {"attachments": [row, {**row, "metadata": {**row["metadata"], "sha256": "0" * 64}}]}
+    run = SimpleNamespace(metadata={"runtime_goal_contract": {"request": request}})
+    monkeypatch.setattr(
+        "app.infrastructure.xiaox.receipts.action_parent",
+        lambda _: (None, SimpleNamespace(run=run), None),
+    )
+    with pytest.raises(ValueError, match="未绑定"):
+        read_bound_chat_attachment("owned-file", context)
 
 
 def test_owned_input_is_readable_without_path_or_implicit_ingestion(owned):
@@ -40,9 +68,7 @@ def test_owned_input_is_readable_without_path_or_implicit_ingestion(owned):
 )
 def test_rejects_changed_ownership_expiry_digest_and_path(owned, field, value):
     context, _ = owned
-    from app.db.session import get_db
-
-    with tenant_scope(int(context["tenant_id"])), get_db() as db:
+    with tenant_scope(int(context["tenant_id"])), db_session.get_db() as db:
         row = db.query(EltUpload).filter(EltUpload.id == "owned-file").one()
         setattr(row, field, value)
     with pytest.raises((ValueError, RuntimeError)):
@@ -79,8 +105,6 @@ def native_page_probes(monkeypatch):
 
 
 def _native_page_workbook(last="last"):
-    from openpyxl import Workbook
-
     workbook = Workbook()
     workbook.active.append([0, False, last])
     with io.BytesIO() as stream:
@@ -97,7 +121,6 @@ def _native_page_workbook(last="last"):
 def test_native_fact_next_page_rechecks_original_account_ownership(
     owned, native_page_probes, change
 ):
-    from app.db.session import get_db
     from app.domain.shared_services.tools_workflow_excel_ocr import (
         _registered_router_excel_analysis,
     )
@@ -107,7 +130,7 @@ def test_native_fact_next_page_rechecks_original_account_ownership(
     body = _native_page_workbook()
     file.write_bytes(body)
     tenant = int(context["tenant_id"])
-    with tenant_scope(tenant), get_db() as db:
+    with tenant_scope(tenant), db_session.get_db() as db:
         upload = db.query(EltUpload).filter(EltUpload.id == "owned-file").one()
         upload.storage_path, upload.file_name, upload.suffix = str(file), "facts.xlsx", ".xlsx"
         upload.size_bytes, upload.sha256 = len(body), hashlib.sha256(body).hexdigest()
@@ -152,7 +175,7 @@ def test_native_fact_next_page_rechecks_original_account_ownership(
         )
         file.write_bytes(changed)
         if change == "replaced_snapshot":
-            with tenant_scope(tenant), get_db() as db:
+            with tenant_scope(tenant), db_session.get_db() as db:
                 upload = db.query(EltUpload).filter(EltUpload.id == "owned-file").one()
                 upload.size_bytes, upload.sha256 = len(changed), hashlib.sha256(changed).hexdigest()
     else:
@@ -161,7 +184,7 @@ def test_native_fact_next_page_rechecks_original_account_ownership(
             "tenant": ("tenant_id", 99),
             "upload_expiry": ("expires_at", datetime(2000, 1, 1)),
         }[change]
-        with tenant_scope(tenant), get_db() as db:
+        with tenant_scope(tenant), db_session.get_db() as db:
             setattr(db.query(EltUpload).filter(EltUpload.id == "owned-file").one(), field, value)
     with tenant_scope(tenant):
         denied = _registered_router_excel_analysis("read", args, context, "shared", "")
@@ -184,7 +207,6 @@ def test_native_fact_next_page_rechecks_original_account_ownership(
 def test_native_fact_page_cache_isolates_real_session_and_mod_scopes(
     trusted_actor, native_page_probes, monkeypatch, tmp_path, boundary
 ):
-    from app.application.elt.service_uploads import register_chat_upload
     from app.db.models.user import Session as UserSession
     from app.domain.shared_services.tools_workflow_excel_ocr import (
         _registered_router_excel_analysis,
@@ -278,11 +300,9 @@ def test_unregistered_legacy_upload_is_never_adopted(owned, monkeypatch, tmp_pat
         lambda: str(tmp_path),
     )
     from app.application.tools.workflow_spreadsheet_scope import resolve_owned_upload_path
-    from app.db.session import get_db
-
     with tenant_scope(int(context["tenant_id"])):
         assert resolve_owned_upload_path("uploads/foreign.csv", context) == "uploads/foreign.csv"
-        with get_db() as db:
+        with db_session.get_db() as db:
             assert db.query(EltUpload).filter(EltUpload.storage_path == str(shared)).count() == 0
 
 
@@ -290,14 +310,11 @@ def test_prefixed_chat_upload_path_resolves_by_original_file_name(
     trusted_actor, monkeypatch, tmp_path
 ):
     """Use the real route's random path, never invent a prefix in the positive control."""
-    import io
     from pathlib import Path
 
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from openpyxl import Workbook
 
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
     from app.fastapi_routes.platform_shell_routes import router
 
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
@@ -348,11 +365,6 @@ def test_prefixed_chat_upload_path_resolves_by_original_file_name(
 
 
 def test_selected_upload_does_not_switch_to_newer_same_name(owned):
-    import io
-
-    from app.application.elt.service_uploads import register_chat_upload
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-
     context, original = owned
     user = SimpleNamespace(id=int(context["user_id"]), tenant_id=int(context["tenant_id"]))
     register_chat_upload(
@@ -372,10 +384,6 @@ def test_selected_upload_does_not_switch_to_newer_same_name(owned):
 
 
 def test_registered_upload_round_trip_and_missing_tenant(owned):
-    import io
-
-    from app.application.elt.service_uploads import register_chat_upload
-
     context, _ = owned
     user = SimpleNamespace(id=int(context["user_id"]), tenant_id=int(context["tenant_id"]))
     receipt = register_chat_upload(
@@ -410,28 +418,24 @@ def test_expired_login_cannot_resolve_even_owned_upload(owned):
         resolve_attachment_inputs(context)
 
 
+def _workbook_preview(workbook):
+    raw = io.BytesIO()
+    workbook.save(raw)
+    return _decode(raw.getvalue(), ".xlsx")
+
+
 def test_workbook_preview_preserves_zero_false_and_declares_partial_coverage():
-    import io
-
-    from openpyxl import Workbook
-
-    from app.application.agent_orchestrator.attachment_inputs import _decode
-
     workbook = Workbook()
     sheet = workbook.active
     sheet.append([0, False, None, "value"])
-    raw = io.BytesIO()
-    workbook.save(raw)
-    text, coverage = _decode(raw.getvalue(), ".xlsx")
+    text, coverage = _workbook_preview(workbook)
     _, row = text.splitlines()
     assert row.startswith("[A1:D1] ")
     assert json.loads(row.split("] ", 1)[1]) == ["0", "False", "", "value"]
     assert coverage["truncated"] is False
     sheet.cell(201, 1, "outside preview")
     sheet.cell(2, 41, "outside column budget")
-    raw = io.BytesIO()
-    workbook.save(raw)
-    text, coverage = _decode(raw.getvalue(), ".xlsx")
+    text, coverage = _workbook_preview(workbook)
     assert "outside preview" not in text
     assert "outside column budget" not in text
     assert coverage["truncated"] is True
@@ -440,12 +444,6 @@ def test_workbook_preview_preserves_zero_false_and_declares_partial_coverage():
 
 
 def test_workbook_preview_preserves_sparse_physical_addresses_and_sheet_boundaries():
-    import io
-
-    from openpyxl import Workbook
-
-    from app.application.agent_orchestrator.attachment_inputs import _decode
-
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "First"
@@ -456,11 +454,8 @@ def test_workbook_preview_preserves_sparse_physical_addresses_and_sheet_boundari
     sheet["D5"] = "multiline\nvalue | literal separator"
     second = workbook.create_sheet("Second")
     second["C1"] = "independent position"
-    raw = io.BytesIO()
-    workbook.save(raw)
+    text, coverage = _workbook_preview(workbook)
     workbook.close()
-
-    text, coverage = _decode(raw.getvalue(), ".xlsx")
     lines = text.splitlines()
     assert lines[0] == '[工作表] "First"'
     first = [line.split("] ", 1) for line in lines[1:6]]
@@ -477,20 +472,11 @@ def test_workbook_preview_preserves_sparse_physical_addresses_and_sheet_boundari
 
 
 def test_workbook_character_cap_never_returns_part_of_an_addressed_row():
-    import io
-
-    from openpyxl import Workbook
-
-    from app.application.agent_orchestrator.attachment_inputs import MAX_TEXT, _decode
-
     workbook = Workbook()
     for _ in range(6):
         workbook.active.append(["x" * 500] * 40)
-    raw = io.BytesIO()
-    workbook.save(raw)
+    text, coverage = _workbook_preview(workbook)
     workbook.close()
-
-    text, coverage = _decode(raw.getvalue(), ".xlsx")
     assert coverage["truncated"] is True and len(text) <= MAX_TEXT
     header, row = text.splitlines()
     assert header.startswith("[工作表] ")
@@ -499,8 +485,6 @@ def test_workbook_character_cap_never_returns_part_of_an_addressed_row():
 
 
 def test_text_preview_reports_character_limit():
-    from app.application.agent_orchestrator.attachment_inputs import MAX_TEXT, _decode
-
     text, coverage = _decode(b"a" * (MAX_TEXT + 1), ".csv")
     assert len(text) == MAX_TEXT
     assert coverage["truncated"] is True
@@ -508,12 +492,6 @@ def test_text_preview_reports_character_limit():
 
 @pytest.fixture
 def duplicate_workbooks(owned):
-    import io
-
-    from openpyxl import Workbook
-
-    from app.application.elt.service_uploads import register_chat_upload
-
     context, _ = owned
     user = SimpleNamespace(id=int(context["user_id"]), tenant_id=int(context["tenant_id"]))
     receipts = []
@@ -537,10 +515,6 @@ def duplicate_workbooks(owned):
 
 
 def _read_snapshot(context, reference, receipt):
-    from openpyxl import load_workbook
-
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-
     with (
         tenant_scope(int(context["tenant_id"])),
         workflow_file_snapshot(reference, context) as snapshot,
@@ -551,6 +525,13 @@ def _read_snapshot(context, reference, receipt):
             return workbook.active["B2"].value
         finally:
             workbook.close()
+
+
+def _assert_explicit_reselection_required(context, second):
+    with pytest.raises(PermissionError):
+        _read_snapshot(context, second["upload_id"], second)
+    selected_second = {**context, "attachment_upload_ids": [second["upload_id"]]}
+    assert _read_snapshot(selected_second, second["upload_id"], second) == 999
 
 
 def test_current_workbook_attachment_is_pinned_despite_newer_same_name(duplicate_workbooks):
@@ -564,15 +545,10 @@ def test_current_workbook_attachment_is_pinned_despite_newer_same_name(duplicate
     assert context["file_context"]["verified_uploads"][0]["upload_id"] == first["upload_id"]
     assert _read_snapshot(context, "report.xlsx", first) == 120
     assert _read_snapshot(context, "uploads/chat/7a9193dba432-report.xlsx", first) == 120
-    with pytest.raises(PermissionError):
-        _read_snapshot(context, second["upload_id"], second)
-    selected_second = {**context, "attachment_upload_ids": [second["upload_id"]]}
-    assert _read_snapshot(selected_second, second["upload_id"], second) == 999
+    _assert_explicit_reselection_required(context, second)
 
 
 def test_same_name_is_ambiguous_without_unique_conversation_binding(duplicate_workbooks):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-
     context, first, second = duplicate_workbooks
     unbound = {key: value for key, value in context.items() if key != "attachment_upload_ids"}
     both = {**context, "attachment_upload_ids": [first["upload_id"], second["upload_id"]]}
@@ -598,35 +574,19 @@ def test_followup_reuses_original_excel_reference(duplicate_workbooks):
 
 
 def test_expired_bound_workbook_never_falls_back_to_newer_upload(duplicate_workbooks):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-    from app.db.session import get_db
-
     context, first, second = duplicate_workbooks
     context = {**context, "attachment_upload_ids": [first["upload_id"]]}
     with tenant_scope(int(context["tenant_id"])):
-        with get_db() as db:
+        with db_session.get_db() as db:
             row = db.query(EltUpload).filter(EltUpload.id == first["upload_id"]).one()
             row.expires_at = datetime(2000, 1, 1)
-        for reference in ("report.xlsx", "uploads/chat/7a9193dba432-report.xlsx"):
-            with (
-                pytest.raises(PermissionError, match="过期"),
-                workflow_file_snapshot(reference, context),
-            ):
+        for reference in ("report.xlsx", "uploads/chat/7a9193dba432-report.xlsx", first["upload_id"]):
+            with pytest.raises(PermissionError, match="过期"), workflow_file_snapshot(reference, context):
                 pytest.fail("expired bound attachment must not produce a snapshot")
-        with (
-            pytest.raises(PermissionError, match="过期"),
-            workflow_file_snapshot(first["upload_id"], context),
-        ):
-            pytest.fail("expired explicit ID must not produce a snapshot")
-    with pytest.raises(PermissionError):
-        _read_snapshot(context, second["upload_id"], second)
-    selected_second = {**context, "attachment_upload_ids": [second["upload_id"]]}
-    assert _read_snapshot(selected_second, second["upload_id"], second) == 999
+    _assert_explicit_reselection_required(context, second)
 
 
 def test_missing_bound_workbook_and_unregistered_path_fail_closed(duplicate_workbooks):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-
     context, first, _ = duplicate_workbooks
     missing = {**context, "attachment_upload_ids": ["missing-upload", first["upload_id"]]}
     unbound = {key: value for key, value in context.items() if key != "attachment_upload_ids"}
@@ -641,10 +601,6 @@ def test_missing_bound_workbook_and_unregistered_path_fail_closed(duplicate_work
 
 
 def test_verified_workbook_reader_and_result_receipt(duplicate_workbooks, monkeypatch, tmp_path):
-    import io
-
-    from openpyxl import Workbook, load_workbook
-
     from app.application.agent_orchestrator.artifact_files import (
         read_verified_run_file,
         store_scoped_run_file,
@@ -693,13 +649,10 @@ def test_verified_workbook_reader_and_result_receipt(duplicate_workbooks, monkey
 
 
 def test_exact_path_cannot_override_same_name_conversation_binding(duplicate_workbooks):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-    from app.db.session import get_db
-
     context, first, second = duplicate_workbooks
     context = {**context, "attachment_upload_ids": [first["upload_id"]]}
     with tenant_scope(int(context["tenant_id"])):
-        with get_db() as db:
+        with db_session.get_db() as db:
             other_path = (
                 db.query(EltUpload.storage_path)
                 .filter(EltUpload.id == second["upload_id"])
@@ -710,23 +663,17 @@ def test_exact_path_cannot_override_same_name_conversation_binding(duplicate_wor
             workflow_file_snapshot(other_path, context),
         ):
             pytest.fail("a conflicting exact path must not replace the bound attachment")
-    with pytest.raises(PermissionError):
-        _read_snapshot(context, second["upload_id"], second)
-    selected_second = {**context, "attachment_upload_ids": [second["upload_id"]]}
-    assert _read_snapshot(selected_second, second["upload_id"], second) == 999
+    _assert_explicit_reselection_required(context, second)
 
 
 @pytest.mark.parametrize("foreign_field", ["owner_user_id", "tenant_id"])
 @pytest.mark.parametrize("reference", ["owned-file", "price.csv", "7a9193dba432-price.csv"])
 def test_foreign_account_or_tenant_cannot_resolve_id_or_name(owned, foreign_field, reference):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-    from app.db.session import get_db
-
     context, _ = owned
     # The absence of a conversation binding must not broaden account or tenant scope.
     unbound = {key: value for key, value in context.items() if key != "attachment_upload_ids"}
     with tenant_scope(int(context["tenant_id"])):
-        with get_db() as db:
+        with db_session.get_db() as db:
             row = db.query(EltUpload).filter(EltUpload.id == "owned-file").one()
             setattr(row, foreign_field, int(getattr(row, foreign_field)) + 1000)
         with pytest.raises(PermissionError, match="文件不属于"):
@@ -735,13 +682,10 @@ def test_foreign_account_or_tenant_cannot_resolve_id_or_name(owned, foreign_fiel
 
 
 def test_expired_unbound_filename_does_not_resolve(owned):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
-    from app.db.session import get_db
-
     context, _ = owned
     unbound = {key: value for key, value in context.items() if key != "attachment_upload_ids"}
     with tenant_scope(int(context["tenant_id"])):
-        with get_db() as db:
+        with db_session.get_db() as db:
             row = db.query(EltUpload).filter(EltUpload.id == "owned-file").one()
             row.expires_at = datetime(2000, 1, 1)
         with pytest.raises(PermissionError, match="文件不属于"):
